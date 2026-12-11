@@ -17,11 +17,9 @@ import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Extension
-import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -78,14 +76,8 @@ fun SettingsHubScreen(
             listOf(
                 SettingsEntry(Icons.Rounded.Memory, "记忆与人设", DalappDestination.MEMORY_PERSONA, state.settings.assistantName),
                 SettingsEntry(Icons.Rounded.AutoAwesome, "技能", DalappDestination.SKILLS, countSummary(enabledSkills)),
-            ),
-        ),
-        SettingsSection(
-            "工作区",
-            listOf(
+                // 文件与终端从执行环境页进入，属于当前环境的工具，不在这里并列
                 SettingsEntry(Icons.Rounded.Dns, "执行环境", DalappDestination.ENVIRONMENTS, state.workspaceStatus.name),
-                SettingsEntry(Icons.Rounded.FolderOpen, "文件", DalappDestination.WORKSPACE),
-                SettingsEntry(Icons.Rounded.Terminal, "终端", DalappDestination.TERMINAL),
             ),
         ),
         SettingsSection(

@@ -95,7 +95,7 @@ fun EnvironmentsScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("工作环境") },
+                title = { Text("执行环境") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")

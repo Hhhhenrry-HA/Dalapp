@@ -141,16 +141,16 @@ class MainActivity : ComponentActivity() {
                         )
 
                         DalappDestination.PRESETS -> PresetsScreen(
-                            presets = state.presets,
+                            profiles = state.providerProfiles,
                             activePresetId = state.activePreset?.id,
                             onBack = { vm.navigate(DalappDestination.CHAT) },
                             onSelectPreset = { preset ->
                                 vm.selectPresetForCurrent(preset)
                                 vm.navigate(DalappDestination.CHAT)
                             },
-                            onSavePreset = vm::savePreset,
-                            onDeletePreset = vm::deletePreset,
-                            onFetchModels = vm::fetchModelsForPreset,
+                            onSaveProfile = vm::saveProviderProfile,
+                            onDeleteProfile = vm::deleteProviderProfile,
+                            onFetchModels = vm::fetchModelsForProfile,
                         )
 
                         DalappDestination.MEMORY_PERSONA -> MemoryAndPersonaScreen(

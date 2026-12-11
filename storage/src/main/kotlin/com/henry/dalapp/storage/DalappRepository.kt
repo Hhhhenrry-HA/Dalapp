@@ -5,6 +5,8 @@ import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MarkdownSkillRepository
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.ProviderModel
+import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.agent.SkillMarkdownCodec
@@ -12,6 +14,7 @@ import com.henry.dalapp.env.SshEnvironmentConfig
 import androidx.room.withTransaction
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -66,7 +69,7 @@ class DalappRepository(
 ) {
     private val writeMutex = Mutex()
     private val convDao = db.conversationDao()
-    private val presetDao = db.modelPresetDao()
+    private val providerDao = db.providerProfileDao()
     private val logDao = db.requestLogDao()
     private val mcpDao = db.mcpServerDao()
     private val sshDao = db.sshEnvironmentDao()
@@ -92,8 +95,24 @@ class DalappRepository(
     fun observeMessages(conversationId: String): Flow<List<AgentMessage>> =
         convDao.observeMessages(conversationId).map { list -> list.map { it.toDomain() } }
 
+    fun observeProviderProfiles(): Flow<List<ProviderProfile>> =
+        combine(providerDao.observeProfiles(), providerDao.observeModels()) { profiles, models ->
+            val modelsByProfile = models.groupBy { it.profileId }
+            profiles.map { entity ->
+                entity.toDomain(modelsByProfile[entity.id].orEmpty().map { it.toDomain() })
+            }
+        }
+
     fun observePresets(): Flow<List<ModelPreset>> =
-        presetDao.observeAll().map { list -> list.map { it.toDomain() } }
+        observeProviderProfiles().map { profiles -> profiles.flatMap { it.toPresets() } }
+
+    suspend fun getProviderProfiles(): List<ProviderProfile> {
+        val profiles = providerDao.getProfiles()
+        val modelsByProfile = providerDao.getModels().groupBy { it.profileId }
+        return profiles.map { entity ->
+            entity.toDomain(modelsByProfile[entity.id].orEmpty().map { it.toDomain() })
+        }
+    }
 
     fun observeRequestLogs(): Flow<List<RequestLogEntry>> =
         logDao.observeRecent().map { list -> list.map { it.toDomain() } }
@@ -197,12 +216,18 @@ class DalappRepository(
         convDao.updateTranslation(messageId, translation)
     }
 
-    suspend fun savePreset(preset: ModelPreset) {
-        presetDao.upsert(preset.copy(updatedAt = System.currentTimeMillis()).toEntity())
+    suspend fun saveProviderProfile(profile: ProviderProfile) {
+        val stamped = profile.copy(updatedAt = System.currentTimeMillis())
+        val modelEntities = stamped.models.mapIndexed { idx, m -> m.toEntity(stamped.id, idx) }
+        providerDao.saveProfileWithModels(stamped.toEntity(), modelEntities)
     }
 
-    suspend fun deletePreset(id: String) {
-        presetDao.deleteById(id)
+    suspend fun deleteProviderProfile(id: String) {
+        providerDao.deleteProfileById(id)
+    }
+
+    suspend fun deleteProviderModel(modelId: String) {
+        providerDao.deleteModelById(modelId)
     }
 
     suspend fun recordRequestLog(entry: RequestLogEntry) {
@@ -281,7 +306,7 @@ class DalappRepository(
         }
         DalappBackupPayload(
             conversations = convs,
-            presets = presetDao.getAll().map { it.toDomain() },
+            presets = getProviderProfiles().flatMap { it.toPresets() },
             mcpServers = mcpDao.getAll().map { it.toDomain() },
             sshEnvironments = sshDao.getAll().map { it.toDomain() },
             memories = memories,
@@ -373,9 +398,23 @@ class DalappRepository(
             }
             convDao.replaceMessages(item.id, entities, item.updatedAt)
         }
-        for (preset in payload.presets) {
-            val keep = if (payload.includeSecrets) null else presetDao.findById(preset.id)?.toDomain()
-            presetDao.upsert((keep?.let { preset.copy(apiKey = it.apiKey) } ?: preset).toEntity())
+        val groupedProfiles = groupPresetsIntoProfiles(payload.presets)
+        for (profile in groupedProfiles) {
+            val existingProfile = providerDao.findProfileById(profile.id)
+            val resolvedKey = if (payload.includeSecrets || existingProfile == null) {
+                profile.apiKey
+            } else {
+                SecretCipher.decrypt(existingProfile.apiKey)
+            }
+            val mergedProfile = profile.copy(apiKey = resolvedKey)
+            providerDao.upsertProfile(mergedProfile.toEntity())
+            val existingModels = providerDao.getModelsForProfile(mergedProfile.id)
+            var nextSort = existingModels.maxOfOrNull { it.sortOrder }?.plus(1) ?: 0
+            for (model in mergedProfile.models) {
+                val existingModel = existingModels.firstOrNull { it.id == model.id }
+                val order = existingModel?.sortOrder ?: nextSort++
+                providerDao.upsertModel(model.toEntity(mergedProfile.id, order))
+            }
         }
         for (mcp in payload.mcpServers) {
             val keep = if (payload.includeSecrets) null else mcpDao.findById(mcp.id)?.toDomain()
@@ -390,6 +429,43 @@ class DalappRepository(
         }
         val memoryDao = db.memoryDao()
         for (row in memoryRows) memoryDao.upsert(row)
+    }
+
+    internal fun groupPresetsIntoProfiles(presets: List<ModelPreset>): List<ProviderProfile> {
+        val grouped = LinkedHashMap<String, MutableList<ModelPreset>>()
+        for (preset in presets) {
+            val key = preset.providerProfileId?.takeIf { it.isNotBlank() }
+                ?: "${preset.provider.name}\u0000${preset.baseUrl.trim().trimEnd('/')}\u0000${preset.apiKey}"
+            grouped.getOrPut(key) { ArrayList() }.add(preset)
+        }
+        return grouped.map { (_, items) ->
+            val first = items.first()
+            val profileId = first.providerProfileId?.takeIf { it.isNotBlank() }
+                ?: UUID.nameUUIDFromBytes("${first.provider.name}|${first.baseUrl.trim().trimEnd('/')}".toByteArray()).toString()
+            ProviderProfile(
+                id = profileId,
+                name = first.providerName.ifBlank { first.name.ifBlank { first.provider.label } },
+                provider = first.provider,
+                baseUrl = first.baseUrl,
+                apiKey = first.apiKey,
+                modelListAuth = first.modelListAuth,
+                models = items.map { p ->
+                    ProviderModel(
+                        id = p.id,
+                        modelId = p.model,
+                        displayName = p.name.ifBlank { p.model },
+                        contextLength = p.contextLength,
+                        maxOutputTokens = p.maxOutputTokens,
+                        supportsVision = p.supportsVision,
+                        supportsReasoning = p.supportsReasoning,
+                        supportsTools = p.supportsTools,
+                        reasoningLevel = p.reasoningLevel,
+                        temperature = p.temperature,
+                    )
+                },
+                updatedAt = items.maxOfOrNull { it.updatedAt } ?: System.currentTimeMillis(),
+            )
+        }
     }
 }
 

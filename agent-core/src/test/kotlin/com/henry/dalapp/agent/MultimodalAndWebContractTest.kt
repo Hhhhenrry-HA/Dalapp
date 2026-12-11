@@ -43,7 +43,7 @@ class MultimodalAndWebContractTest {
 
     @Test
     fun openAiChatSendsImageAsDataUrlAndInlinesTextDocument() {
-        val parts = userContent(DirectLlmClient().buildOpenAiCompatibleBody(request(ProviderType.OPENAI_COMPATIBLE)), "messages")
+        val parts = userContent(OpenAiChatAdapter.buildBody(request(ProviderType.OPENAI_COMPATIBLE)), "messages")
         val text = parts.single { it["type"]!!.jsonPrimitive.content == "text" }["text"]!!.jsonPrimitive.content
         assertTrue(text.contains("secret-token-42"))
         val url = parts.single { it["type"]!!.jsonPrimitive.content == "image_url" }["image_url"]!!.jsonObject["url"]!!.jsonPrimitive.content
@@ -52,7 +52,7 @@ class MultimodalAndWebContractTest {
 
     @Test
     fun anthropicSendsBase64ImageSource() {
-        val parts = userContent(DirectLlmClient().buildAnthropicBody(request(ProviderType.ANTHROPIC)), "messages")
+        val parts = userContent(AnthropicAdapter.buildBody(request(ProviderType.ANTHROPIC)), "messages")
         val source = parts.single { it["type"]!!.jsonPrimitive.content == "image" }["source"]!!.jsonObject
         assertEquals("base64", source["type"]!!.jsonPrimitive.content)
         assertEquals("image/png", source["media_type"]!!.jsonPrimitive.content)
@@ -61,7 +61,7 @@ class MultimodalAndWebContractTest {
 
     @Test
     fun geminiSendsInlineData() {
-        val parts = userContent(DirectLlmClient().buildGoogleBody(request(ProviderType.GOOGLE)), "contents")
+        val parts = userContent(GoogleGeminiAdapter.buildBody(request(ProviderType.GOOGLE)), "contents")
         val inline = parts.single { it.containsKey("inlineData") }["inlineData"]!!.jsonObject
         assertEquals("image/png", inline["mimeType"]!!.jsonPrimitive.content)
         assertEquals(b64, inline["data"]!!.jsonPrimitive.content)
@@ -69,7 +69,7 @@ class MultimodalAndWebContractTest {
 
     @Test
     fun responsesApiSendsInputImage() {
-        val parts = userContent(DirectLlmClient().buildOpenAiResponsesBody(request(ProviderType.OPENAI_RESPONSES)), "input")
+        val parts = userContent(OpenAiResponsesAdapter.buildBody(request(ProviderType.OPENAI_RESPONSES)), "input")
         val img = parts.single { it["type"]!!.jsonPrimitive.content == "input_image" }
         assertEquals("data:image/png;base64,$b64", img["image_url"]!!.jsonPrimitive.content)
     }
@@ -78,7 +78,7 @@ class MultimodalAndWebContractTest {
     fun missingAttachmentFileFailsInsteadOfSilentlyDroppingIt() {
         val req = request(ProviderType.OPENAI_COMPATIBLE)
         req.messages.single().attachments.forEach { java.io.File(it.localPath).delete() }
-        DirectLlmClient().buildOpenAiCompatibleBody(req)
+        OpenAiChatAdapter.buildBody(req)
     }
 
     @Test

@@ -10,6 +10,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.migration.Migration
+import com.henry.dalapp.agent.ModelListAuth
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
@@ -91,21 +92,54 @@ interface ConversationDao {
 }
 
 @Dao
-interface ModelPresetDao {
-    @Query("SELECT * FROM model_presets ORDER BY updatedAt DESC")
-    fun observeAll(): Flow<List<ModelPresetEntity>>
+interface ProviderProfileDao {
+    @Query("SELECT * FROM provider_profiles ORDER BY updatedAt DESC")
+    fun observeProfiles(): Flow<List<ProviderProfileEntity>>
 
-    @Query("SELECT * FROM model_presets ORDER BY updatedAt DESC")
-    suspend fun getAll(): List<ModelPresetEntity>
+    @Query("SELECT * FROM provider_models ORDER BY sortOrder ASC, displayName ASC")
+    fun observeModels(): Flow<List<ProviderModelEntity>>
 
-    @Query("SELECT * FROM model_presets WHERE id = :id LIMIT 1")
-    suspend fun findById(id: String): ModelPresetEntity?
+    @Query("SELECT * FROM provider_profiles ORDER BY updatedAt DESC")
+    suspend fun getProfiles(): List<ProviderProfileEntity>
+
+    @Query("SELECT * FROM provider_models ORDER BY sortOrder ASC, displayName ASC")
+    suspend fun getModels(): List<ProviderModelEntity>
+
+    @Query("SELECT * FROM provider_profiles WHERE id = :id LIMIT 1")
+    suspend fun findProfileById(id: String): ProviderProfileEntity?
+
+    @Query("SELECT * FROM provider_models WHERE id = :id LIMIT 1")
+    suspend fun findModelById(id: String): ProviderModelEntity?
+
+    @Query("SELECT * FROM provider_models WHERE profileId = :profileId ORDER BY sortOrder ASC, displayName ASC")
+    suspend fun getModelsForProfile(profileId: String): List<ProviderModelEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(entity: ModelPresetEntity)
+    suspend fun upsertProfile(entity: ProviderProfileEntity)
 
-    @Query("DELETE FROM model_presets WHERE id = :id")
-    suspend fun deleteById(id: String)
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertModel(entity: ProviderModelEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertModels(entities: List<ProviderModelEntity>)
+
+    @Query("DELETE FROM provider_models WHERE profileId = :profileId")
+    suspend fun deleteModelsForProfile(profileId: String)
+
+    @Query("DELETE FROM provider_models WHERE id = :id")
+    suspend fun deleteModelById(id: String)
+
+    @Query("DELETE FROM provider_profiles WHERE id = :id")
+    suspend fun deleteProfileById(id: String)
+
+    @Transaction
+    suspend fun saveProfileWithModels(profile: ProviderProfileEntity, models: List<ProviderModelEntity>) {
+        upsertProfile(profile)
+        deleteModelsForProfile(profile.id)
+        if (models.isNotEmpty()) {
+            upsertModels(models)
+        }
+    }
 }
 
 @Dao
@@ -199,19 +233,20 @@ interface SshEnvironmentDao {
     entities = [
         ConversationEntity::class,
         MessageEntity::class,
-        ModelPresetEntity::class,
+        ProviderProfileEntity::class,
+        ProviderModelEntity::class,
         RequestLogEntity::class,
         MemoryDocEntity::class,
         MemoryDocFtsEntity::class,
         McpServerEntity::class,
         SshEnvironmentEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class DalappDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
-    abstract fun modelPresetDao(): ModelPresetDao
+    abstract fun providerProfileDao(): ProviderProfileDao
     abstract fun requestLogDao(): RequestLogDao
     abstract fun memoryDao(): MemoryDao
     abstract fun mcpServerDao(): McpServerDao
@@ -248,10 +283,98 @@ abstract class DalappDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * 3 → 4：由平级 `model_presets` 升级为「供应商预设（协议 + URL）→ 多模型元数据」两级结构。
+         * 按 (provider, baseUrl, apiKey) 归组，保留原 model_presets.id 作为 provider_models.id，
+         * 确保已有对话的 presetId 与默认活跃模型无缝衔接。
+         */
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `provider_profiles` (" +
+                        "`id` TEXT NOT NULL, `name` TEXT NOT NULL, `provider` TEXT NOT NULL, " +
+                        "`baseUrl` TEXT NOT NULL, `apiKey` TEXT NOT NULL, `modelListAuth` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`))",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `provider_models` (" +
+                        "`id` TEXT NOT NULL, `profileId` TEXT NOT NULL, `modelId` TEXT NOT NULL, " +
+                        "`displayName` TEXT NOT NULL, `contextLength` INTEGER NOT NULL, `maxOutputTokens` INTEGER NOT NULL, " +
+                        "`supportsVision` INTEGER NOT NULL, `supportsReasoning` INTEGER NOT NULL, `supportsTools` INTEGER NOT NULL, " +
+                        "`reasoningLevel` TEXT NOT NULL, `temperature` REAL, `sortOrder` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`), " +
+                        "FOREIGN KEY(`profileId`) REFERENCES `provider_profiles`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_provider_models_profileId_sortOrder` " +
+                        "ON `provider_models` (`profileId`, `sortOrder`)",
+                )
+
+                val profileByGroupKey = LinkedHashMap<String, String>()
+                val orderByProfile = HashMap<String, Int>()
+                db.query(
+                    "SELECT id, name, provider, baseUrl, apiKey, model, contextLength, maxOutputTokens, " +
+                        "supportsReasoning, reasoningLevel, temperature, updatedAt FROM model_presets ORDER BY updatedAt DESC",
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val oldId = c.getString(0)
+                        val oldName = c.getString(1)
+                        val provider = c.getString(2)
+                        val baseUrl = c.getString(3)
+                        val apiKeyEnc = c.getString(4)
+                        val modelId = c.getString(5)
+                        val contextLength = c.getInt(6)
+                        val maxOutputTokens = c.getInt(7)
+                        val supportsReasoning = c.getInt(8)
+                        val reasoningLevel = c.getString(9)
+                        val temperature: Any? = if (c.isNull(10)) null else c.getDouble(10)
+                        val updatedAt = c.getLong(11)
+
+                        // AES-GCM 每次加密都会生成随机 IV，必须按解密后的明文做归组键（落库仍保留原密文 apiKeyEnc）
+                        val plainApiKey = SecretCipher.decrypt(apiKeyEnc)
+                        val groupKey = "$provider\u0000${baseUrl.trim().trimEnd('/')}\u0000$plainApiKey"
+                        val profileId = profileByGroupKey.getOrPut(groupKey) {
+                            val newProfileId = java.util.UUID.randomUUID().toString()
+                            val profileName = oldName.trim().ifBlank { provider }
+                            db.execSQL(
+                                "INSERT INTO `provider_profiles` (`id`, `name`, `provider`, `baseUrl`, `apiKey`, `modelListAuth`, `updatedAt`) " +
+                                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                arrayOf<Any>(newProfileId, profileName, provider, baseUrl, apiKeyEnc, ModelListAuth.BEARER.name, updatedAt),
+                            )
+                            newProfileId
+                        }
+                        val sortOrder = orderByProfile.getOrDefault(profileId, 0)
+                        orderByProfile[profileId] = sortOrder + 1
+                        val visionInt = if (com.henry.dalapp.agent.ModelCapabilitiesInference.inferVision(modelId.lowercase())) 1 else 0
+                        db.execSQL(
+                            "INSERT INTO `provider_models` (" +
+                                "`id`, `profileId`, `modelId`, `displayName`, `contextLength`, `maxOutputTokens`, " +
+                                "`supportsVision`, `supportsReasoning`, `supportsTools`, `reasoningLevel`, `temperature`, `sortOrder`" +
+                                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                            arrayOf<Any?>(
+                                oldId,
+                                profileId,
+                                modelId,
+                                oldName.ifBlank { modelId },
+                                contextLength,
+                                maxOutputTokens,
+                                visionInt,
+                                supportsReasoning,
+                                reasoningLevel,
+                                temperature,
+                                sortOrder,
+                            ),
+                        )
+                    }
+                }
+                db.execSQL("DROP TABLE IF EXISTS `model_presets`")
+            }
+        }
+
         fun build(context: Context): DalappDatabase = Room.databaseBuilder(
             context.applicationContext,
             DalappDatabase::class.java,
             "dalapp.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
     }
 }

@@ -103,8 +103,8 @@ class AgentCoreContractTest {
     @Test
     fun providerBodyBuildersPreserveNativeReplayAndReasoningParameters() {
         val client = DirectLlmClient()
-        assertEquals("https://api.deepseek.com/v1", DirectLlmClient.normalizeOpenAiBaseUrl("https://api.deepseek.com"))
-        assertEquals("https://api.deepseek.com/v1", DirectLlmClient.normalizeOpenAiBaseUrl("https://api.deepseek.com/v1/"))
+        assertEquals("https://api.deepseek.com/v1", ProviderEndpoints.openAiBase("https://api.deepseek.com"))
+        assertEquals("https://api.deepseek.com/v1", ProviderEndpoints.openAiBase("https://api.deepseek.com/v1/"))
 
         val geminiPreset = ModelPreset(
             name = "Gemini",
@@ -113,7 +113,7 @@ class AgentCoreContractTest {
             reasoningLevel = ReasoningLevel.XHIGH,
         )
         val googlePayload = """{"googleContent":{"role":"model","parts":[{"text":"hi","thoughtSignature":"sig_abc"}]}}"""
-        val googleBody = client.buildGoogleBody(
+        val googleBody = GoogleGeminiAdapter.buildBody(
             LlmChatRequest(
                 preset = geminiPreset,
                 systemPrompt = "sys",
@@ -134,7 +134,7 @@ class AgentCoreContractTest {
             model = "claude-sonnet-4",
             reasoningLevel = ReasoningLevel.HIGH,
         )
-        val claudeBody = client.buildAnthropicBody(
+        val claudeBody = AnthropicAdapter.buildBody(
             LlmChatRequest(
                 preset = claudePreset,
                 systemPrompt = "sys",

@@ -29,6 +29,8 @@ import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.McpToolDescriptor
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.ProviderModel
+import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.agent.SkillActivationProjector
@@ -104,6 +106,7 @@ data class ChatUiState(
     val streamingMessage: AgentMessage? = null,
     val runningToolCall: ToolCall? = null,
     val pendingApproval: PendingApproval? = null,
+    val providerProfiles: List<ProviderProfile> = emptyList(),
     val presets: List<ModelPreset> = emptyList(),
     val activePreset: ModelPreset? = null,
     val activeReasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
@@ -211,7 +214,7 @@ class DalappViewModel(
         SharingStarted.Eagerly,
         emptyList(),
     )
-    private val presetsFlow = repo.observePresets().stateIn(
+    private val providerProfilesFlow = repo.observeProviderProfiles().stateIn(
         viewModelScope,
         SharingStarted.Eagerly,
         emptyList(),
@@ -272,15 +275,16 @@ class DalappViewModel(
         conversationsFlow,
         activeConvIdFlow,
         messagesFlow,
-        presetsFlow,
-    ) { settings, convs, activeId, msgs, presets ->
+        providerProfilesFlow,
+    ) { settings, convs, activeId, msgs, profiles ->
+        val presets = profiles.flatMap { it.toPresets() }
         val currentConv = convs.firstOrNull { it.id == activeId }
         val activePreset = presets.firstOrNull { it.id == currentConv?.presetId }
             ?: presets.firstOrNull { it.id == settings.defaultPresetId }
             ?: presets.firstOrNull()
         val reasoning = currentConv?.reasoningLevel ?: activePreset?.reasoningLevel ?: ReasoningLevel.AUTO
         val approval = currentConv?.approvalMode ?: ApprovalMode.ASK
-        DataSlice(settings, convs, currentConv, msgs, presets, activePreset, reasoning, approval)
+        DataSlice(settings, convs, currentConv, msgs, profiles, presets, activePreset, reasoning, approval)
     }.combine(runtimeSliceFlow) { data, rt ->
         Pair(data, rt)
     }.combine(metaSliceFlow) { (data, rt), meta ->
@@ -318,6 +322,7 @@ class DalappViewModel(
             streamingMessage = rt.streamingMessage,
             runningToolCall = rt.runningToolCall,
             pendingApproval = rt.pendingApproval,
+            providerProfiles = data.providerProfiles,
             presets = data.presets,
             activePreset = data.activePreset,
             activeReasoningLevel = data.reasoning,
@@ -440,7 +445,13 @@ class DalappViewModel(
             }
             val activePreset = uiState.value.activePreset
             if (activePreset != null) {
-                repo.savePreset(activePreset.copy(reasoningLevel = level))
+                val owner = providerProfilesFlow.value.firstOrNull { p -> p.models.any { it.id == activePreset.id } }
+                if (owner != null) {
+                    val updatedModels = owner.models.map { m ->
+                        if (m.id == activePreset.id) m.copy(reasoningLevel = level) else m
+                    }
+                    repo.saveProviderProfile(owner.copy(models = updatedModels))
+                }
             }
         }
     }
@@ -864,7 +875,6 @@ class DalappViewModel(
                 // Handled by stopGeneration
             } catch (e: Throwable) {
                 val msg = e.message ?: "请求失败"
-                errorBannerFlow.value = msg
                 repo.appendMessage(
                     conversationId,
                     AgentMessage(
@@ -882,27 +892,35 @@ class DalappViewModel(
         }
     }
 
-    // ---- Presets ----
+    // ---- Provider Profiles & Models ----
 
-    fun savePreset(preset: ModelPreset, makeDefault: Boolean = false) {
+    fun saveProviderProfile(profile: ProviderProfile, preferredDefaultModelId: String? = null) {
         viewModelScope.launch {
-            repo.savePreset(preset)
-            if (makeDefault || settingsFlow.value.defaultPresetId == null) {
-                repo.preferences.update { it.copy(defaultPresetId = preset.id) }
+            repo.saveProviderProfile(profile)
+            val fallbackId = preferredDefaultModelId ?: profile.models.firstOrNull()?.id
+            if (fallbackId != null && (preferredDefaultModelId != null || settingsFlow.value.defaultPresetId == null)) {
+                repo.preferences.update { it.copy(defaultPresetId = fallbackId) }
             }
-            toastMessageFlow.value = "已保存预设「${preset.name}」"
+            toastMessageFlow.value = "已保存供应商「${profile.effectiveName()}」"
         }
     }
 
-    fun deletePreset(id: String) {
+    fun deleteProviderProfile(profileId: String) {
         viewModelScope.launch {
-            repo.deletePreset(id)
-            toastMessageFlow.value = "已删除预设"
+            repo.deleteProviderProfile(profileId)
+            toastMessageFlow.value = "已删除供应商预设"
         }
     }
 
-    suspend fun fetchModelsForPreset(preset: ModelPreset): Result<List<String>> = runCatching {
-        llmClient.fetchModels(preset)
+    suspend fun fetchModelsForProfile(profile: ProviderProfile): Result<List<String>> = runCatching {
+        val probe = ModelPreset(
+            name = profile.effectiveName(),
+            provider = profile.provider,
+            baseUrl = profile.baseUrl.trim().ifBlank { profile.provider.defaultBaseUrl },
+            apiKey = profile.apiKey.trim(),
+            modelListAuth = profile.modelListAuth,
+        )
+        llmClient.fetchModels(probe)
     }
 
     // ---- Memory & Persona ----
@@ -1279,6 +1297,7 @@ class DalappViewModel(
         val conversations: List<ConversationSummary>,
         val currentConversation: ConversationSummary?,
         val messages: List<AgentMessage>,
+        val providerProfiles: List<ProviderProfile>,
         val presets: List<ModelPreset>,
         val activePreset: ModelPreset?,
         val reasoning: ReasoningLevel,

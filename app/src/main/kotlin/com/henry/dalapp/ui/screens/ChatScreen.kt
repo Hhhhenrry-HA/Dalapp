@@ -4,18 +4,21 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -23,6 +26,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -47,6 +52,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
@@ -92,7 +98,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.DEFAULT_MODEL_CONTEXT_LENGTH
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.ui.markdown.MarkdownText
 import android.app.Activity
 import android.content.ActivityNotFoundException
@@ -406,8 +414,8 @@ fun ChatScreen(
                         }
                     }
 
-                    // 长对话消息快速定位浮钮（保留用户指定的消息定位功能）
-                    if (displayMessages.size >= 4) {
+                    // 长对话消息快速定位浮钮：仅在对话足够长且可上下滚动时显示，避免遮挡短对话气泡
+                    if (displayMessages.size >= 8 && (listState.canScrollForward || listState.canScrollBackward)) {
                         MessageLocatorRail(
                             modifier = Modifier
                                 .align(Alignment.CenterEnd)
@@ -454,7 +462,7 @@ fun ChatScreen(
                 reasoningLevel = state.activeReasoningLevel,
                 approvalMode = state.activeApprovalMode,
                 estimatedTokens = state.estimatedContextTokens,
-                contextLimit = state.activePreset?.contextLength ?: 128_000,
+                contextLimit = state.activePreset?.contextLength ?: DEFAULT_MODEL_CONTEXT_LENGTH,
                 isGenerating = state.isGenerating,
                 isCompacting = state.isCompacting,
                 onOpenModelReasoning = { showModelReasoningSheet = true },
@@ -470,11 +478,11 @@ fun ChatScreen(
         }
     }
 
-    // 模型与思考二合一弹卡
+    // 模型与思考弹卡（按供应商预设分组 + 搜索 + 能力徽标）
     if (showModelReasoningSheet) {
         ModalBottomSheet(onDismissRequest = { showModelReasoningSheet = false }) {
             ModelAndReasoningSheet(
-                presets = state.presets,
+                profiles = state.providerProfiles,
                 activePreset = state.activePreset,
                 reasoningLevel = state.activeReasoningLevel,
                 onSelectPreset = {
@@ -495,7 +503,7 @@ fun ChatScreen(
         ModalBottomSheet(onDismissRequest = { showContextSheet = false }) {
             ContextUsageSheet(
                 estimatedTokens = state.estimatedContextTokens,
-                contextLimit = state.activePreset?.contextLength ?: 128_000,
+                contextLimit = state.activePreset?.contextLength ?: DEFAULT_MODEL_CONTEXT_LENGTH,
                 messageCount = state.messages.size,
                 isCompacting = state.isCompacting,
                 onCompact = {
@@ -1302,101 +1310,142 @@ private fun ComposerDock(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // 模型与思考二合一入口胶囊
-                Surface(
-                    onClick = onOpenModelReasoning,
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
+                // 左侧可横滑的独立快捷按钮组，绝不挤占右侧固定操作键与正圆发送键
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            Icons.Rounded.Tune,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        val modelLabel = activePreset?.name?.take(14) ?: "未配置模型"
-                        val suffix = if (activePreset?.supportsReasoning == true) " · 思考:${reasoningLevel.labelZh}" else ""
-                        Text(
-                            text = modelLabel + suffix,
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                Spacer(Modifier.width(6.dp))
-
-                // 权限模式快切
-                FilledTonalIconButton(
-                    onClick = onToggleApproval,
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(
-                        imageVector = if (approvalMode == ApprovalMode.ASK) Icons.Rounded.Shield else Icons.Rounded.Bolt,
-                        contentDescription = approvalMode.labelZh,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-
-                Spacer(Modifier.weight(1f))
-
-                IconButton(onClick = onPickAttachment, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.AttachFile, contentDescription = "添加附件", modifier = Modifier.size(18.dp))
-                }
-                IconButton(onClick = onVoiceInput, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.Mic, contentDescription = "语音输入", modifier = Modifier.size(18.dp))
-                }
-                Spacer(Modifier.width(4.dp))
-
-                // 常驻上下文占用圆环（零文字噪声，点开看详情与一键压缩）
-                ContextUsageRingButton(
-                    usedTokens = estimatedTokens,
-                    maxTokens = contextLimit,
-                    isCompacting = isCompacting,
-                    onClick = onOpenContextRing,
-                )
-
-                Spacer(Modifier.width(8.dp))
-
-                // 发送 / 停止
-                if (isGenerating) {
+                    // 模型选择按钮（紧凑胶囊，最多展示简短名称）
                     Surface(
-                        onClick = onStop,
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(38.dp),
+                        onClick = onOpenModelReasoning,
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Icon(
-                                Icons.Rounded.Stop,
-                                contentDescription = "停止生成",
-                                tint = MaterialTheme.colorScheme.onError,
-                                modifier = Modifier.size(20.dp),
+                                Icons.Rounded.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            val modelLabel = activePreset?.name?.take(12) ?: "选择模型"
+                            Text(
+                                text = modelLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
-                } else {
-                    val enabled = (text.isNotBlank() || attachments.isNotEmpty()) && !isImportingAttachment && activePreset != null
-                    Surface(
-                        onClick = { if (enabled) onSend() },
-                        shape = CircleShape,
-                        color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier.size(38.dp),
+
+                    // 思考强度独立按钮（仅模型支持思考时展示）
+                    if (activePreset?.supportsReasoning == true) {
+                        Surface(
+                            onClick = onOpenModelReasoning,
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (reasoningLevel.isEnabled) {
+                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainer
+                            },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Psychology,
+                                    contentDescription = "思考强度",
+                                    modifier = Modifier.size(15.dp),
+                                    tint = if (reasoningLevel.isEnabled) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                                Text(
+                                    text = reasoningLevel.labelZh,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+
+                    // 权限模式独立圆形按钮
+                    FilledTonalIconButton(
+                        onClick = onToggleApproval,
+                        modifier = Modifier.requiredSize(34.dp),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Rounded.ArrowUpward,
-                                contentDescription = "发送",
-                                tint = if (enabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp),
-                            )
+                        Icon(
+                            imageVector = if (approvalMode == ApprovalMode.ASK) Icons.Rounded.Shield else Icons.Rounded.Bolt,
+                            contentDescription = approvalMode.labelZh,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+
+                // 右侧固定独立按钮组：固定宽度，不被左侧挤变形
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    IconButton(onClick = onPickAttachment, modifier = Modifier.requiredSize(34.dp)) {
+                        Icon(Icons.Rounded.AttachFile, contentDescription = "添加附件", modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = onVoiceInput, modifier = Modifier.requiredSize(34.dp)) {
+                        Icon(Icons.Rounded.Mic, contentDescription = "语音输入", modifier = Modifier.size(18.dp))
+                    }
+                    ContextUsageRingButton(
+                        usedTokens = estimatedTokens,
+                        maxTokens = contextLimit,
+                        isCompacting = isCompacting,
+                        onClick = onOpenContextRing,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    // 发送 / 停止：严格正圆 requiredSize(38.dp)
+                    if (isGenerating) {
+                        Surface(
+                            onClick = onStop,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.requiredSize(38.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Rounded.Stop,
+                                    contentDescription = "停止生成",
+                                    tint = MaterialTheme.colorScheme.onError,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        val enabled = (text.isNotBlank() || attachments.isNotEmpty()) && !isImportingAttachment && activePreset != null
+                        Surface(
+                            onClick = { if (enabled) onSend() },
+                            shape = CircleShape,
+                            color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.requiredSize(38.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Rounded.ArrowUpward,
+                                    contentDescription = "发送",
+                                    tint = if (enabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1424,7 +1473,7 @@ private fun ContextUsageRingButton(
         onClick = onClick,
         shape = CircleShape,
         color = Color.Transparent,
-        modifier = Modifier.size(34.dp),
+        modifier = Modifier.requiredSize(34.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
             if (isCompacting) {
@@ -1445,7 +1494,7 @@ private fun ContextUsageRingButton(
 
 @Composable
 private fun ModelAndReasoningSheet(
-    presets: List<ModelPreset>,
+    profiles: List<ProviderProfile>,
     activePreset: ModelPreset?,
     reasoningLevel: ReasoningLevel,
     onSelectPreset: (ModelPreset) -> Unit,
@@ -1454,65 +1503,134 @@ private fun ModelAndReasoningSheet(
 ) {
     val levels = ReasoningLevel.entries
     val currentIdx = levels.indexOf(reasoningLevel).coerceAtLeast(0)
+    var searchQuery by remember { mutableStateOf("") }
+
+    val filteredGroups = remember(profiles, searchQuery) {
+        val q = searchQuery.trim()
+        profiles.mapNotNull { profile ->
+            val matchedModels = if (q.isEmpty()) {
+                profile.models
+            } else {
+                profile.models.filter { m ->
+                    m.effectiveDisplayName().contains(q, ignoreCase = true) ||
+                        m.modelId.contains(q, ignoreCase = true) ||
+                        profile.effectiveName().contains(q, ignoreCase = true)
+                }
+            }
+            if (matchedModels.isEmpty()) null else profile to matchedModels
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = "模型与思考强度",
+                text = "切换模型与思考强度",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(onClick = onManagePresets) { Text("管理预设") }
+            TextButton(onClick = onManagePresets) { Text("管理供应商") }
         }
 
-        if (presets.isEmpty()) {
+        if (profiles.sumOf { it.models.size } >= 5) {
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("搜索模型或供应商…") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        if (filteredGroups.isEmpty()) {
             Text(
-                text = "还没有模型预设，点击右上角「管理预设」添加一个。",
+                text = if (profiles.isEmpty()) {
+                    "还没有配置模型，点击右上角「管理供应商」添加。"
+                } else {
+                    "没有匹配的模型。"
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(vertical = 12.dp),
             )
         } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                presets.forEach { preset ->
-                    val selected = preset.id == activePreset?.id
-                    Surface(
-                        onClick = { onSelectPreset(preset) },
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                filteredGroups.forEach { (profile, models) ->
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = preset.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = "${preset.provider.label} · ${preset.model}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (selected) {
-                                Icon(
-                                    Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp),
-                                )
+                            Text(
+                                text = profile.effectiveName(),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = profile.provider.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        models.forEach { model ->
+                            val preset = profile.toPreset(model)
+                            val selected = preset.id == activePreset?.id
+                            Surface(
+                                onClick = { onSelectPreset(preset) },
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerLow
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = model.effectiveDisplayName(),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (model.displayName.isNotBlank() && model.displayName != model.modelId) {
+                                            Text(
+                                                text = model.modelId,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        Spacer(Modifier.height(4.dp))
+                                        ModelCapabilityBadgesRow(model)
+                                    }
+                                    if (selected) {
+                                        Icon(
+                                            Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1520,44 +1638,46 @@ private fun ModelAndReasoningSheet(
             }
         }
 
-        Spacer(Modifier.height(18.dp))
-        HorizontalDivider()
-        Spacer(Modifier.height(14.dp))
+        if (activePreset == null || activePreset.supportsReasoning) {
+            Spacer(Modifier.height(18.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(14.dp))
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = "思考强度",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = reasoningLevel.labelZh,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-            )
-        }
-
-        Slider(
-            value = currentIdx.toFloat(),
-            onValueChange = { value ->
-                val idx = value.roundToInt().coerceIn(0, levels.lastIndex)
-                onSetReasoning(levels[idx])
-            },
-            valueRange = 0f..levels.lastIndex.toFloat(),
-            steps = (levels.size - 2).coerceAtLeast(0),
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            levels.forEach { lv ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = lv.labelZh,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (lv == reasoningLevel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = "思考强度",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
                 )
+                Text(
+                    text = reasoningLevel.labelZh,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            Slider(
+                value = currentIdx.toFloat(),
+                onValueChange = { value ->
+                    val idx = value.roundToInt().coerceIn(0, levels.lastIndex)
+                    onSetReasoning(levels[idx])
+                },
+                valueRange = 0f..levels.lastIndex.toFloat(),
+                steps = (levels.size - 2).coerceAtLeast(0),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                levels.forEach { lv ->
+                    Text(
+                        text = lv.labelZh,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (lv == reasoningLevel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }

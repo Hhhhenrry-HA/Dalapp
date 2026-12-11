@@ -11,7 +11,10 @@ import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ModelListAuth
 import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.ProviderModel
+import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.RequestLogEntry
@@ -68,20 +71,42 @@ data class MessageEntity(
     val translation: String? = null,
 )
 
-@Entity(tableName = "model_presets")
-data class ModelPresetEntity(
+@Entity(tableName = "provider_profiles")
+data class ProviderProfileEntity(
     @PrimaryKey val id: String,
     val name: String,
     val provider: String,
     val baseUrl: String,
     val apiKey: String,
-    val model: String,
+    val modelListAuth: String,
+    val updatedAt: Long,
+)
+
+@Entity(
+    tableName = "provider_models",
+    foreignKeys = [
+        ForeignKey(
+            entity = ProviderProfileEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["profileId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index(value = ["profileId", "sortOrder"])],
+)
+data class ProviderModelEntity(
+    @PrimaryKey val id: String,
+    val profileId: String,
+    val modelId: String,
+    val displayName: String,
     val contextLength: Int,
     val maxOutputTokens: Int,
+    val supportsVision: Boolean,
     val supportsReasoning: Boolean,
+    val supportsTools: Boolean,
     val reasoningLevel: String,
     val temperature: Double?,
-    val updatedAt: Long,
+    val sortOrder: Int,
 )
 
 @Entity(
@@ -197,34 +222,53 @@ fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity 
     translation = translation,
 )
 
-fun ModelPresetEntity.toDomain(): ModelPreset = ModelPreset(
+fun ProviderProfileEntity.toDomain(models: List<ProviderModel>): ProviderProfile = ProviderProfile(
     id = id,
     name = name,
     provider = runCatching { ProviderType.valueOf(provider) }.getOrDefault(ProviderType.OPENAI_COMPATIBLE),
     baseUrl = baseUrl,
     apiKey = SecretCipher.decrypt(apiKey),
-    model = model,
-    contextLength = contextLength,
-    maxOutputTokens = maxOutputTokens,
-    supportsReasoning = supportsReasoning,
-    reasoningLevel = runCatching { ReasoningLevel.valueOf(reasoningLevel) }.getOrDefault(ReasoningLevel.AUTO),
-    temperature = temperature,
+    modelListAuth = ModelListAuth.valueOf(modelListAuth),
+    models = models,
     updatedAt = updatedAt,
 )
 
-fun ModelPreset.toEntity(): ModelPresetEntity = ModelPresetEntity(
+fun ProviderProfile.toEntity(): ProviderProfileEntity = ProviderProfileEntity(
     id = id,
-    name = name,
+    name = effectiveName(),
     provider = provider.name,
-    baseUrl = baseUrl,
+    baseUrl = baseUrl.trim().ifBlank { provider.defaultBaseUrl },
     apiKey = SecretCipher.encrypt(apiKey),
-    model = model,
+    modelListAuth = modelListAuth.name,
+    updatedAt = updatedAt,
+)
+
+fun ProviderModelEntity.toDomain(): ProviderModel = ProviderModel(
+    id = id,
+    modelId = modelId,
+    displayName = displayName,
     contextLength = contextLength,
     maxOutputTokens = maxOutputTokens,
+    supportsVision = supportsVision,
     supportsReasoning = supportsReasoning,
+    supportsTools = supportsTools,
+    reasoningLevel = runCatching { ReasoningLevel.valueOf(reasoningLevel) }.getOrDefault(ReasoningLevel.AUTO),
+    temperature = temperature,
+)
+
+fun ProviderModel.toEntity(profileId: String, sortOrder: Int): ProviderModelEntity = ProviderModelEntity(
+    id = id,
+    profileId = profileId,
+    modelId = modelId.trim(),
+    displayName = effectiveDisplayName(),
+    contextLength = contextLength,
+    maxOutputTokens = maxOutputTokens,
+    supportsVision = supportsVision,
+    supportsReasoning = supportsReasoning,
+    supportsTools = supportsTools,
     reasoningLevel = reasoningLevel.name,
     temperature = temperature,
-    updatedAt = updatedAt,
+    sortOrder = sortOrder,
 )
 
 fun McpServerEntity.toDomain(): McpServerConfig {

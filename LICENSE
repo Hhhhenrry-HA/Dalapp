@@ -1,0 +1,47 @@
+Koma 署名—非商业使用许可 1.0
+Koma Attribution-NonCommercial License 1.0 (Koma-BY-NC-1.0)
+
+Copyright (c) 2026 Koma / Henry (Hhhhenrry-HA)
+Repository: https://github.com/Hhhhenrry-HA/Dalapp
+
+本许可协议适用于本仓库中由作者原创的源代码、用户界面（UI）与交互设计、品牌标识与视觉资产、提示词、内置 Agent 技能、文档及其他原创内容（统称“本作品”）。
+本项目中引用的第三方开源依赖库分别受其各自原始开源许可证约束，不因本许可而改变其原有授权条款。
+
+一、允许的使用范围
+在严格遵守本许可全部条款的前提下，作者授予您全球范围内、非独占、不可转让、免版税的非商业使用许可，允许您：
+1. 个人使用：出于个人非商业目的下载、编译、安装和运行本作品；
+2. 学习与研究：出于个人学习、技术研究或非商业交流目的阅读、分析本作品；
+3. 非商业二改与分享：在完整保留原始署名与本许可声明的前提下，对本作品进行非商业性的修改、衍生开发与公开分享。衍生作品须清晰说明修改之处，且不得放宽本许可中的署名与非商业限制。
+
+二、署名要求（必须遵守）
+无论以源码、安装包、衍生版本还是截图/说明形式再分发或分享本作品（含其任何实质性部分），您必须：
+1. 完整保留原始版权声明、作者署名（Koma / Hhhhenrry-HA）及本许可全文；
+2. 在项目主页、关于页或显著位置标注本作品的原始出处链接（https://github.com/Hhhhenrry-HA/Dalapp）；
+3. 明确标明您所做的修改，且不得以任何方式暗示原作者为您或您的衍生作品提供认可、背书或官方支持。
+
+三、明确禁止的行为
+未经版权方事先书面授权，严禁以下任何行为：
+1. 任何形式的商业用途：包括但不限于直接或间接销售、付费下载、收费订阅、提供商业化托管或 SaaS 服务、收费代打包/代部署、嵌入广告或导流变现、捆绑销售，以及将本作品或其衍生版本用于企业或组织的商业产品与营利性业务；
+2. 去署名套壳与换皮发布：包括但不限于删除、隐藏或篡改作者署名与版权信息，仅通过更换名称、Logo、包名或配色等方式伪装为原创/自有作品进行分发或上架应用市场；
+3. 未经授权的品牌使用：不得将“Dalapp”“Koma”或本项目的图标、UI 视觉资产用于商业宣传或容易与原项目产生混淆的第三方发行。
+
+四、商业授权
+如需将本作品用于任何超出本许可范围的商业用途、企业内部集成或特殊授权需求，须事先联系版权方并取得正式书面许可。
+
+五、授权终止
+一旦您违反本许可的任何条款，本许可授予您的全部权利将自动立即终止。您须立即停止使用、分发相关副本并删除侵权内容；授权终止不影响版权方依法追究责任的权利。
+
+六、免责声明
+本作品按“现状（AS IS）”提供，不附带任何明示或默示的担保，包括但不限于适销性、特定用途适用性及不侵权的保证。在任何情况下，作者或版权方不对因使用或无法使用本作品而产生的任何直接、间接、附带或后果性损害承担责任。
+
+----------------------------------------------------------------------
+English Summary (For convenience only; the Chinese text above governs):
+
+This project's original source code, UI/UX design, brand assets, prompts,
+and built-in Agent skills are licensed under the Koma Attribution-NonCommercial
+License 1.0 (Koma-BY-NC-1.0):
+- Permitted: Personal non-commercial use, learning/research, and non-commercial
+  modification/sharing with clear attribution and this license intact.
+- Prohibited: Any commercial use (paid distribution, SaaS, ads, commercial
+  bundling, or business deployment) and removing attribution / rebranding /
+  repackaging as your own work without prior written permission.

@@ -28,6 +28,7 @@ object DalappPrompts {
         personaPrompt: String = "",
         memoryContext: String = "",
         workspaceSummary: String = "",
+        skillCatalog: String = "",
         isFirstRun: Boolean = false,
     ): String = buildString {
         append(BASE_SYSTEM_PROMPT.trim())
@@ -42,6 +43,10 @@ object DalappPrompts {
         if (workspaceSummary.isNotBlank()) {
             append("\n\n[当前工作区]\n")
             append(workspaceSummary.trim())
+        }
+        if (skillCatalog.isNotBlank()) {
+            append("\n\n[可用技能目录]\n")
+            append(skillCatalog.trim())
         }
         if (isFirstRun && personaPrompt.isBlank() && memoryContext.isBlank()) {
             append("\n\n")

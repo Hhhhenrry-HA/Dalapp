@@ -20,9 +20,13 @@ import com.henry.dalapp.ui.DalappViewModel
 import com.henry.dalapp.ui.screens.ChatScreen
 import com.henry.dalapp.ui.screens.DalappDrawerContent
 import com.henry.dalapp.ui.screens.DiagnosticsScreen
+import com.henry.dalapp.ui.screens.EnvironmentsScreen
+import com.henry.dalapp.ui.screens.McpServersScreen
 import com.henry.dalapp.ui.screens.MemoryAndPersonaScreen
 import com.henry.dalapp.ui.screens.PresetsScreen
 import com.henry.dalapp.ui.screens.SettingsScreen
+import com.henry.dalapp.ui.screens.SkillsScreen
+import com.henry.dalapp.ui.screens.TerminalScreen
 import com.henry.dalapp.ui.screens.WorkspaceScreen
 import com.henry.dalapp.ui.theme.DalappTheme
 import kotlinx.coroutines.launch
@@ -123,6 +127,24 @@ class MainActivity : ComponentActivity() {
                             onBack = { vm.navigate(DalappDestination.CHAT) },
                         )
 
+                        DalappDestination.SKILLS -> SkillsScreen(
+                            skills = state.skills,
+                            activeSkillIds = state.activeSkillIds,
+                            onSaveSkill = vm::saveSkill,
+                            onToggleSkill = vm::toggleSkillEnabled,
+                            onDeleteSkill = vm::deleteSkill,
+                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                        )
+
+                        DalappDestination.MCP -> McpServersScreen(
+                            servers = state.mcpServers,
+                            discoveredTools = state.mcpDiscoveredTools,
+                            onSaveServer = vm::saveMcpServer,
+                            onDeleteServer = vm::deleteMcpServer,
+                            onRefreshServer = vm::refreshMcpServerTools,
+                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                        )
+
                         DalappDestination.WORKSPACE -> WorkspaceScreen(
                             status = state.workspaceStatus,
                             memories = state.memories,
@@ -136,6 +158,28 @@ class MainActivity : ComponentActivity() {
                             saveMemory = vm::saveMemoryDoc,
                             deleteMemory = vm::deleteMemoryDoc,
                             onQuoteToChat = vm::insertDraftSnippet,
+                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                        )
+
+                        DalappDestination.ENVIRONMENTS -> EnvironmentsScreen(
+                            activeEnvironmentId = state.settings.activeEnvironmentId,
+                            sshEnvironments = state.sshEnvironments,
+                            onSelectEnvironment = vm::selectActiveEnvironment,
+                            onSaveSsh = vm::saveSshEnvironment,
+                            onDeleteSsh = vm::deleteSshEnvironment,
+                            onTestSsh = vm::testSshConnection,
+                            onOpenTerminal = { vm.navigate(DalappDestination.TERMINAL) },
+                            onOpenFiles = { vm.navigate(DalappDestination.WORKSPACE) },
+                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                        )
+
+                        DalappDestination.TERMINAL -> TerminalScreen(
+                            state = state.terminal,
+                            onConnect = vm::openTerminalSession,
+                            onSendCommand = vm::sendTerminalCommand,
+                            onSendRaw = vm::sendTerminalRaw,
+                            onClear = vm::clearTerminalOutput,
+                            onCloseSession = vm::closeTerminalSession,
                             onBack = { vm.navigate(DalappDestination.CHAT) },
                         )
 

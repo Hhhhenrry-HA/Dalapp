@@ -35,6 +35,7 @@ data class AppSettings(
     val hapticFeedback: Boolean = true,
     val defaultPresetId: String? = null,
     val lastConversationId: String? = null,
+    val activeEnvironmentId: String? = null,
     val personaPrompt: String = "",
     val assistantName: String = "Dalapp",
 )
@@ -52,6 +53,7 @@ class AppPreferencesStore(private val context: Context) {
         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
         val DEFAULT_PRESET_ID = stringPreferencesKey("default_preset_id")
         val LAST_CONVERSATION_ID = stringPreferencesKey("last_conversation_id")
+        val ACTIVE_ENVIRONMENT_ID = stringPreferencesKey("active_environment_id")
         val PERSONA_PROMPT = stringPreferencesKey("persona_prompt")
         val ASSISTANT_NAME = stringPreferencesKey("assistant_name")
     }
@@ -68,6 +70,7 @@ class AppPreferencesStore(private val context: Context) {
             hapticFeedback = p[Keys.HAPTIC_FEEDBACK] ?: true,
             defaultPresetId = p[Keys.DEFAULT_PRESET_ID],
             lastConversationId = p[Keys.LAST_CONVERSATION_ID],
+            activeEnvironmentId = p[Keys.ACTIVE_ENVIRONMENT_ID],
             personaPrompt = p[Keys.PERSONA_PROMPT] ?: "",
             assistantName = p[Keys.ASSISTANT_NAME]?.takeIf { it.isNotBlank() } ?: "Dalapp",
         )
@@ -86,6 +89,7 @@ class AppPreferencesStore(private val context: Context) {
                 hapticFeedback = p[Keys.HAPTIC_FEEDBACK] ?: true,
                 defaultPresetId = p[Keys.DEFAULT_PRESET_ID],
                 lastConversationId = p[Keys.LAST_CONVERSATION_ID],
+                activeEnvironmentId = p[Keys.ACTIVE_ENVIRONMENT_ID],
                 personaPrompt = p[Keys.PERSONA_PROMPT] ?: "",
                 assistantName = p[Keys.ASSISTANT_NAME]?.takeIf { it.isNotBlank() } ?: "Dalapp",
             )
@@ -100,6 +104,7 @@ class AppPreferencesStore(private val context: Context) {
             p[Keys.HAPTIC_FEEDBACK] = next.hapticFeedback
             if (next.defaultPresetId != null) p[Keys.DEFAULT_PRESET_ID] = next.defaultPresetId else p.remove(Keys.DEFAULT_PRESET_ID)
             if (next.lastConversationId != null) p[Keys.LAST_CONVERSATION_ID] = next.lastConversationId else p.remove(Keys.LAST_CONVERSATION_ID)
+            if (next.activeEnvironmentId != null) p[Keys.ACTIVE_ENVIRONMENT_ID] = next.activeEnvironmentId else p.remove(Keys.ACTIVE_ENVIRONMENT_ID)
             p[Keys.PERSONA_PROMPT] = next.personaPrompt
             p[Keys.ASSISTANT_NAME] = next.assistantName
         }

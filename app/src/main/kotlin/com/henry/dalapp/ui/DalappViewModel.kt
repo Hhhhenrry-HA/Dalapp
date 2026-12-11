@@ -14,15 +14,27 @@ import com.henry.dalapp.agent.DalappPrompts
 import com.henry.dalapp.agent.DirectLlmClient
 import com.henry.dalapp.agent.HistoryProjector
 import com.henry.dalapp.agent.LlmChatRequest
+import com.henry.dalapp.agent.McpHttpClient
+import com.henry.dalapp.agent.McpServerConfig
+import com.henry.dalapp.agent.McpToolDescriptor
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.RequestLogEntry
+import com.henry.dalapp.agent.SkillActivationProjector
+import com.henry.dalapp.agent.SkillDocument
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolDefinition
 import com.henry.dalapp.agent.ToolRegistry
 import com.henry.dalapp.env.EnvironmentStatus
+import com.henry.dalapp.env.InteractiveTerminalSession
 import com.henry.dalapp.env.LocalDirectoryWorkspace
+import com.henry.dalapp.env.LocalShellPort
+import com.henry.dalapp.env.ShellExecutionPort
+import com.henry.dalapp.env.SshEnvironmentConfig
+import com.henry.dalapp.env.SshRemoteWorkspace
+import com.henry.dalapp.env.WorkspacePort
+import com.henry.dalapp.env.createShellAgentTool
 import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.storage.ConversationSummary
 import com.henry.dalapp.storage.DalappRepository
@@ -46,7 +58,11 @@ enum class DalappDestination {
     CHAT,
     PRESETS,
     MEMORY_PERSONA,
+    SKILLS,
+    MCP,
     WORKSPACE,
+    ENVIRONMENTS,
+    TERMINAL,
     DIAGNOSTICS,
     SETTINGS,
 }
@@ -55,6 +71,13 @@ data class PendingApproval(
     val call: ToolCall,
     val tool: ToolDefinition,
     val deferred: CompletableDeferred<Boolean>,
+)
+
+data class TerminalUiState(
+    val sessionLabel: String = "",
+    val outputText: String = "",
+    val isConnected: Boolean = false,
+    val isConnecting: Boolean = false,
 )
 
 data class ChatUiState(
@@ -79,7 +102,14 @@ data class ChatUiState(
     val requestLogs: List<RequestLogEntry> = emptyList(),
     val usageOverview: UsageOverview = UsageOverview(0, 0, 0, 0, 0),
     val memories: List<MemoryDocEntity> = emptyList(),
+    val skills: List<SkillDocument> = emptyList(),
+    val activeSkillIds: Set<String> = emptySet(),
+    val mcpServers: List<McpServerConfig> = emptyList(),
+    val mcpDiscoveredTools: Map<String, List<McpToolDescriptor>> = emptyMap(),
+    val sshEnvironments: List<SshEnvironmentConfig> = emptyList(),
+    val activeSshEnvironment: SshEnvironmentConfig? = null,
     val workspaceStatus: EnvironmentStatus,
+    val terminal: TerminalUiState = TerminalUiState(),
     val draftInsertion: String? = null,
 )
 
@@ -89,7 +119,9 @@ class DalappViewModel(
     private val llmClient: DirectLlmClient,
     private val runner: AgentRunner,
     private val compactor: ContextCompactor,
+    private val mcpClient: McpHttpClient,
     private val workspace: LocalDirectoryWorkspace,
+    private val localShell: LocalShellPort,
 ) : ViewModel() {
 
     private val destinationFlow = MutableStateFlow(DalappDestination.CHAT)
@@ -103,13 +135,29 @@ class DalappViewModel(
     private val errorBannerFlow = MutableStateFlow<String?>(null)
     private val toastMessageFlow = MutableStateFlow<String?>(null)
     private val draftInsertionFlow = MutableStateFlow<String?>(null)
+    private val skillsFlow = MutableStateFlow<List<SkillDocument>>(emptyList())
+    private val mcpDiscoveredToolsFlow = MutableStateFlow<Map<String, List<McpToolDescriptor>>>(emptyMap())
+    private val terminalStateFlow = MutableStateFlow(TerminalUiState())
 
     private var activeGenerationJob: Job? = null
+    private var terminalCollectJob: Job? = null
+    private var activeTerminalSession: InteractiveTerminalSession? = null
+    private var cachedSshWorkspace: SshRemoteWorkspace? = null
 
     private val settingsFlow = repo.preferences.settings.stateIn(
         viewModelScope,
         SharingStarted.Eagerly,
         AppSettings(),
+    )
+    private val mcpServersFlow = repo.observeMcpServers().stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        emptyList(),
+    )
+    private val sshEnvironmentsFlow = repo.observeSshEnvironments().stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        emptyList(),
     )
     private val conversationsFlow = repo.observeConversations().stateIn(
         viewModelScope,
@@ -162,6 +210,16 @@ class DalappViewModel(
         MetaSlice(dest, translating, err, toast, logs)
     }
 
+    private val capabilitySliceFlow = combine(
+        skillsFlow,
+        mcpServersFlow,
+        mcpDiscoveredToolsFlow,
+        sshEnvironmentsFlow,
+        terminalStateFlow,
+    ) { skills, mcpServers, mcpTools, sshEnvs, terminal ->
+        CapabilitySlice(skills, mcpServers, mcpTools, sshEnvs, terminal)
+    }
+
     val uiState: StateFlow<ChatUiState> = combine(
         settingsFlow,
         conversationsFlow,
@@ -184,10 +242,24 @@ class DalappViewModel(
         Triple(Triple(data, rt, meta), usage, Unit)
     }.combine(memoriesFlow) { (triple, usage, _), memories ->
         Triple(triple, usage, memories)
-    }.combine(draftInsertionFlow) { (triple, usage, memories), draftInsert ->
+    }.combine(capabilitySliceFlow) { (triple, usage, memories), cap ->
+        Pair(Triple(triple, usage, memories), cap)
+    }.combine(draftInsertionFlow) { (bundle, cap), draftInsert ->
+        val (triple, usage, memories) = bundle
         val (data, rt, meta) = triple
         val displayMsgs = if (rt.streamingMessage != null) data.messages + rt.streamingMessage else data.messages
         val estTokens = HistoryProjector.estimateContextTokens(displayMsgs, DalappPrompts.BASE_SYSTEM_PROMPT)
+        val activeSsh = cap.sshEnvironments.firstOrNull { it.id == data.settings.activeEnvironmentId }
+        val activeStatus = activeSsh?.let { ssh ->
+            EnvironmentStatus(
+                id = ssh.id,
+                name = ssh.name,
+                kind = com.henry.dalapp.env.EnvironmentKind.SSH_REMOTE,
+                rootPath = ssh.remoteRootDir.ifBlank { "${ssh.username}@${ssh.host}:${ssh.port}" },
+                ready = true,
+            )
+        } ?: workspace.status
+        val activeSkills = SkillActivationProjector.activeSkillIds(data.messages)
         ChatUiState(
             destination = meta.destination,
             settings = data.settings,
@@ -210,7 +282,14 @@ class DalappViewModel(
             requestLogs = meta.logs,
             usageOverview = usage,
             memories = memories,
-            workspaceStatus = workspace.status,
+            skills = cap.skills,
+            activeSkillIds = activeSkills,
+            mcpServers = cap.mcpServers,
+            mcpDiscoveredTools = cap.mcpTools,
+            sshEnvironments = cap.sshEnvironments,
+            activeSshEnvironment = activeSsh,
+            workspaceStatus = activeStatus,
+            terminal = cap.terminal,
             draftInsertion = draftInsert,
         )
     }.stateIn(
@@ -232,6 +311,7 @@ class DalappViewModel(
             }
         }
         refreshMemories()
+        refreshSkills()
     }
 
     fun navigate(destination: DalappDestination) {
@@ -533,15 +613,24 @@ class DalappViewModel(
                 val history = repo.getMessages(conversationId)
                 val settings = settingsFlow.value
                 val memorySummary = repo.memoryRepo.buildPromptSummary()
+                val skillCatalog = SkillActivationProjector.buildCatalogPrompt(skillsFlow.value)
+                val (activeWorkspacePort, activeShellPort, envDesc) = resolveActiveExecutionEnvironment()
                 val isFirstRun = conversationsFlow.value.size <= 1 && history.size <= 1
                 val systemPrompt = DalappPrompts.buildSystemPrompt(
                     personaPrompt = settings.personaPrompt,
                     memoryContext = memorySummary,
-                    workspaceSummary = "当前本机工作区目录：${workspace.status.name}（可使用 read/write/edit/list_dir/glob/grep 工具安全读写该目录内文件）",
+                    workspaceSummary = envDesc,
+                    skillCatalog = skillCatalog,
                     isFirstRun = isFirstRun,
                 )
 
-                val toolRegistry = ToolRegistry(workspace.createTools() + repo.memoryRepo.createTools())
+                val mcpTools = buildMcpAgentTools()
+                val toolRegistry = ToolRegistry(
+                    activeWorkspacePort.createTools() +
+                        listOf(createShellAgentTool(activeShellPort), repo.skillRepo.createReadSkillTool()) +
+                        repo.memoryRepo.createTools() +
+                        mcpTools,
+                )
                 val approver = object : ApprovalRequester {
                     override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean {
                         val deferred = CompletableDeferred<Boolean>()
@@ -767,6 +856,232 @@ class DalappViewModel(
         return if (within) canonical else null
     }
 
+    // ---- Skills ----
+
+    fun refreshSkills() {
+        skillsFlow.value = repo.skillRepo.listSkills()
+    }
+
+    fun saveSkill(skill: SkillDocument) {
+        viewModelScope.launch {
+            runCatching { repo.skillRepo.saveSkill(skill) }
+                .onSuccess {
+                    skillsFlow.value = repo.skillRepo.listSkills()
+                    toastMessageFlow.value = "已保存技能「${it.name}」"
+                }
+                .onFailure { errorBannerFlow.value = "保存技能失败：${it.message}" }
+        }
+    }
+
+    fun toggleSkillEnabled(skill: SkillDocument, enabled: Boolean) {
+        saveSkill(skill.copy(enabled = enabled))
+    }
+
+    fun deleteSkill(id: String) {
+        viewModelScope.launch {
+            repo.skillRepo.deleteSkill(id)
+            skillsFlow.value = repo.skillRepo.listSkills()
+            toastMessageFlow.value = "已删除技能 $id"
+        }
+    }
+
+    // ---- MCP Servers ----
+
+    fun saveMcpServer(server: McpServerConfig) {
+        viewModelScope.launch {
+            repo.saveMcpServer(server)
+            toastMessageFlow.value = "已保存 MCP 服务「${server.name}」"
+            if (server.enabled) {
+                refreshMcpServerTools(server)
+            }
+        }
+    }
+
+    fun deleteMcpServer(id: String) {
+        viewModelScope.launch {
+            repo.deleteMcpServer(id)
+            mcpDiscoveredToolsFlow.value = mcpDiscoveredToolsFlow.value - id
+            toastMessageFlow.value = "已删除 MCP 服务"
+        }
+    }
+
+    fun refreshMcpServerTools(server: McpServerConfig, onResult: ((Result<List<McpToolDescriptor>>) -> Unit)? = null) {
+        viewModelScope.launch {
+            val res = runCatching { mcpClient.discoverTools(server) }
+            res.onSuccess { list ->
+                mcpDiscoveredToolsFlow.value = mcpDiscoveredToolsFlow.value + (server.id to list)
+                toastMessageFlow.value = "「${server.name}」发现 ${list.size} 个工具"
+            }.onFailure { err ->
+                errorBannerFlow.value = "MCP 连接失败（${server.name}）：${err.message ?: "未知错误"}"
+            }
+            onResult?.invoke(res)
+        }
+    }
+
+    private fun buildMcpAgentTools(): List<com.henry.dalapp.agent.AgentTool> {
+        val enabledById = mcpServersFlow.value.filter { it.enabled }.associateBy { it.id }
+        val result = mutableListOf<com.henry.dalapp.agent.AgentTool>()
+        for ((serverId, descriptors) in mcpDiscoveredToolsFlow.value) {
+            val cfg = enabledById[serverId] ?: continue
+            for (desc in descriptors) {
+                result.add(mcpClient.toAgentTool(cfg, desc))
+            }
+        }
+        return result
+    }
+
+    // ---- Execution Environments & Interactive Terminal ----
+
+    private fun resolveActiveExecutionEnvironment(): Triple<WorkspacePort, ShellExecutionPort, String> {
+        val activeId = settingsFlow.value.activeEnvironmentId
+        val sshCfg = sshEnvironmentsFlow.value.firstOrNull { it.id == activeId }
+        if (sshCfg != null) {
+            val existing = cachedSshWorkspace
+            val sshWorkspace = if (existing != null && existing.config == sshCfg) {
+                existing
+            } else {
+                existing?.close()
+                SshRemoteWorkspace(sshCfg).also { cachedSshWorkspace = it }
+            }
+            val desc = "当前远程 SSH 服务器：${sshCfg.name}（${sshCfg.username}@${sshCfg.host}:${sshCfg.port}，目录 ${sshCfg.remoteRootDir.ifBlank { "用户主目录" }}；可使用 shell/read/write/edit/list_dir/glob/grep 工具）"
+            return Triple(sshWorkspace, sshWorkspace, desc)
+        }
+        cachedSshWorkspace?.close()
+        cachedSshWorkspace = null
+        val desc = "当前本机工作区：${workspace.status.name}（可使用 shell/read/write/edit/list_dir/glob/grep 工具安全操作本机工作目录）"
+        return Triple(workspace, localShell, desc)
+    }
+
+    fun selectActiveEnvironment(environmentId: String?) {
+        viewModelScope.launch {
+            repo.preferences.update { it.copy(activeEnvironmentId = environmentId) }
+            closeTerminalSession()
+            val label = if (environmentId == null) {
+                workspace.status.name
+            } else {
+                sshEnvironmentsFlow.value.firstOrNull { it.id == environmentId }?.name ?: "SSH 环境"
+            }
+            toastMessageFlow.value = "已切换执行环境为：$label"
+        }
+    }
+
+    fun saveSshEnvironment(config: SshEnvironmentConfig) {
+        viewModelScope.launch {
+            repo.saveSshEnvironment(config)
+            if (cachedSshWorkspace?.config?.id == config.id) {
+                cachedSshWorkspace?.close()
+                cachedSshWorkspace = null
+            }
+            toastMessageFlow.value = "已保存 SSH 环境「${config.name}」"
+        }
+    }
+
+    fun deleteSshEnvironment(id: String) {
+        viewModelScope.launch {
+            if (settingsFlow.value.activeEnvironmentId == id) {
+                repo.preferences.update { it.copy(activeEnvironmentId = null) }
+            }
+            if (cachedSshWorkspace?.config?.id == id) {
+                cachedSshWorkspace?.close()
+                cachedSshWorkspace = null
+            }
+            repo.deleteSshEnvironment(id)
+            toastMessageFlow.value = "已删除 SSH 环境"
+        }
+    }
+
+    fun testSshConnection(config: SshEnvironmentConfig, onResult: (Result<String>) -> Unit) {
+        viewModelScope.launch {
+            val res = runCatching {
+                SshRemoteWorkspace(config).use { temp -> temp.testConnection() }
+            }
+            onResult(res)
+        }
+    }
+
+    fun openTerminalSession() {
+        viewModelScope.launch {
+            closeTerminalSession()
+            val (_, shellPort, _) = resolveActiveExecutionEnvironment()
+            val envName = uiState.value.workspaceStatus.name
+            terminalStateFlow.value = TerminalUiState(
+                sessionLabel = envName,
+                outputText = "正在连接到 $envName …\n",
+                isConnected = false,
+                isConnecting = true,
+            )
+            runCatching { shellPort.openInteractiveTerminal() }
+                .onSuccess { session ->
+                    activeTerminalSession = session
+                    terminalStateFlow.value = TerminalUiState(
+                        sessionLabel = session.label,
+                        outputText = "",
+                        isConnected = true,
+                        isConnecting = false,
+                    )
+                    terminalCollectJob = viewModelScope.launch {
+                        session.output.collect { chunk ->
+                            val current = terminalStateFlow.value.outputText
+                            val next = (current + chunk).let { combined ->
+                                if (combined.length > 60_000) combined.takeLast(50_000) else combined
+                            }
+                            terminalStateFlow.value = terminalStateFlow.value.copy(
+                                outputText = next,
+                                isConnected = session.isConnected,
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    terminalStateFlow.value = TerminalUiState(
+                        sessionLabel = envName,
+                        outputText = "终端连接失败：${err.message ?: "未知错误"}\n",
+                        isConnected = false,
+                        isConnecting = false,
+                    )
+                }
+        }
+    }
+
+    fun sendTerminalCommand(command: String) {
+        val session = activeTerminalSession ?: return
+        viewModelScope.launch {
+            runCatching { session.writeLine(command) }
+                .onFailure { err ->
+                    terminalStateFlow.value = terminalStateFlow.value.copy(
+                        outputText = terminalStateFlow.value.outputText + "\n[发送失败: ${err.message}]\n",
+                        isConnected = session.isConnected,
+                    )
+                }
+        }
+    }
+
+    fun sendTerminalRaw(raw: String) {
+        val session = activeTerminalSession ?: return
+        viewModelScope.launch {
+            runCatching { session.writeRaw(raw) }
+        }
+    }
+
+    fun clearTerminalOutput() {
+        terminalStateFlow.value = terminalStateFlow.value.copy(outputText = "")
+    }
+
+    fun closeTerminalSession() {
+        terminalCollectJob?.cancel()
+        terminalCollectJob = null
+        runCatching { activeTerminalSession?.close() }
+        activeTerminalSession = null
+        terminalStateFlow.value = terminalStateFlow.value.copy(isConnected = false, isConnecting = false)
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        closeTerminalSession()
+        runCatching { cachedSshWorkspace?.close() }
+        cachedSshWorkspace = null
+    }
+
     // ---- Diagnostics & Settings ----
 
     fun clearRequestLogs() {
@@ -809,6 +1124,14 @@ class DalappViewModel(
         val logs: List<RequestLogEntry>,
     )
 
+    private data class CapabilitySlice(
+        val skills: List<SkillDocument>,
+        val mcpServers: List<McpServerConfig>,
+        val mcpTools: Map<String, List<McpToolDescriptor>>,
+        val sshEnvironments: List<SshEnvironmentConfig>,
+        val terminal: TerminalUiState,
+    )
+
     class Factory(private val app: DalappApplication) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -817,7 +1140,9 @@ class DalappViewModel(
                 llmClient = app.llmClient,
                 runner = app.agentRunner,
                 compactor = app.compactor,
+                mcpClient = app.mcpClient,
                 workspace = app.workspace,
+                localShell = app.localShell,
             ) as T
         }
     }

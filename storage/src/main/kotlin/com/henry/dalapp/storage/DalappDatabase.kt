@@ -132,6 +132,39 @@ interface MemoryDao {
     suspend fun searchLike(query: String): List<MemoryDocEntity>
 }
 
+@Dao
+interface McpServerDao {
+    @Query("SELECT * FROM mcp_servers ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<McpServerEntity>>
+
+    @Query("SELECT * FROM mcp_servers ORDER BY updatedAt DESC")
+    suspend fun getAll(): List<McpServerEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: McpServerEntity)
+
+    @Query("DELETE FROM mcp_servers WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface SshEnvironmentDao {
+    @Query("SELECT * FROM ssh_environments ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<SshEnvironmentEntity>>
+
+    @Query("SELECT * FROM ssh_environments ORDER BY updatedAt DESC")
+    suspend fun getAll(): List<SshEnvironmentEntity>
+
+    @Query("SELECT * FROM ssh_environments WHERE id = :id LIMIT 1")
+    suspend fun findById(id: String): SshEnvironmentEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: SshEnvironmentEntity)
+
+    @Query("DELETE FROM ssh_environments WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
 @Database(
     entities = [
         ConversationEntity::class,
@@ -140,8 +173,10 @@ interface MemoryDao {
         RequestLogEntity::class,
         MemoryDocEntity::class,
         MemoryDocFtsEntity::class,
+        McpServerEntity::class,
+        SshEnvironmentEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class DalappDatabase : RoomDatabase() {
@@ -149,12 +184,14 @@ abstract class DalappDatabase : RoomDatabase() {
     abstract fun modelPresetDao(): ModelPresetDao
     abstract fun requestLogDao(): RequestLogDao
     abstract fun memoryDao(): MemoryDao
+    abstract fun mcpServerDao(): McpServerDao
+    abstract fun sshEnvironmentDao(): SshEnvironmentDao
 
     companion object {
         fun build(context: Context): DalappDatabase = Room.databaseBuilder(
             context.applicationContext,
             DalappDatabase::class.java,
             "dalapp.db",
-        ).build()
+        ).fallbackToDestructiveMigration(dropAllTables = true).build()
     }
 }

@@ -30,6 +30,7 @@ kotlin {
 
 dependencies {
     api(project(":agent-core"))
+    api(project(":environment"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)

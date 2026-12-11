@@ -8,6 +8,7 @@ import androidx.room.PrimaryKey
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
+import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ProviderType
@@ -17,6 +18,8 @@ import com.henry.dalapp.agent.ThoughtBlock
 import com.henry.dalapp.agent.TokenUsage
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.env.SshAuthType
+import com.henry.dalapp.env.SshEnvironmentConfig
 import kotlinx.serialization.encodeToString
 
 @Entity(tableName = "conversations")
@@ -118,6 +121,31 @@ data class MemoryDocFtsEntity(
     val body: String,
 )
 
+@Entity(tableName = "mcp_servers")
+data class McpServerEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val url: String,
+    val encryptedHeadersJson: String = "",
+    val enabled: Boolean = true,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(tableName = "ssh_environments")
+data class SshEnvironmentEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val host: String,
+    val port: Int = 22,
+    val username: String,
+    val authType: String = SshAuthType.PASSWORD.name,
+    val encryptedPassword: String = "",
+    val encryptedPrivateKeyPem: String = "",
+    val encryptedPassphrase: String = "",
+    val remoteRootDir: String = "",
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
 fun MessageEntity.toDomain(): AgentMessage = AgentMessage(
     id = id,
     role = runCatching { MessageRole.valueOf(role) }.getOrDefault(MessageRole.USER),
@@ -160,7 +188,7 @@ fun ModelPresetEntity.toDomain(): ModelPreset = ModelPreset(
     name = name,
     provider = runCatching { ProviderType.valueOf(provider) }.getOrDefault(ProviderType.OPENAI_COMPATIBLE),
     baseUrl = baseUrl,
-    apiKey = apiKey,
+    apiKey = SecretCipher.decrypt(apiKey),
     model = model,
     contextLength = contextLength,
     maxOutputTokens = maxOutputTokens,
@@ -175,13 +203,67 @@ fun ModelPreset.toEntity(): ModelPresetEntity = ModelPresetEntity(
     name = name,
     provider = provider.name,
     baseUrl = baseUrl,
-    apiKey = apiKey,
+    apiKey = SecretCipher.encrypt(apiKey),
     model = model,
     contextLength = contextLength,
     maxOutputTokens = maxOutputTokens,
     supportsReasoning = supportsReasoning,
     reasoningLevel = reasoningLevel.name,
     temperature = temperature,
+    updatedAt = updatedAt,
+)
+
+fun McpServerEntity.toDomain(): McpServerConfig {
+    val rawHeaders = SecretCipher.decrypt(encryptedHeadersJson)
+    val parsed = if (rawHeaders.isBlank()) {
+        emptyMap()
+    } else {
+        runCatching { AgentJson.decodeFromString<Map<String, String>>(rawHeaders) }.getOrDefault(emptyMap())
+    }
+    return McpServerConfig(
+        id = id,
+        name = name,
+        url = url,
+        headers = parsed,
+        enabled = enabled,
+        updatedAt = updatedAt,
+    )
+}
+
+fun McpServerConfig.toEntity(): McpServerEntity = McpServerEntity(
+    id = id,
+    name = name,
+    url = url,
+    encryptedHeadersJson = if (headers.isEmpty()) "" else SecretCipher.encrypt(AgentJson.encodeToString(headers)),
+    enabled = enabled,
+    updatedAt = updatedAt,
+)
+
+fun SshEnvironmentEntity.toDomain(): SshEnvironmentConfig = SshEnvironmentConfig(
+    id = id,
+    name = name,
+    host = host,
+    port = port,
+    username = username,
+    authType = runCatching { SshAuthType.valueOf(authType) }.getOrDefault(SshAuthType.PASSWORD),
+    password = SecretCipher.decrypt(encryptedPassword),
+    privateKeyPem = SecretCipher.decrypt(encryptedPrivateKeyPem),
+    passphrase = SecretCipher.decrypt(encryptedPassphrase),
+    remoteRootDir = remoteRootDir,
+    updatedAt = updatedAt,
+)
+
+fun SshEnvironmentConfig.toEntity(): SshEnvironmentEntity = SshEnvironmentEntity(
+    id = id,
+    name = name,
+    host = host,
+    port = port,
+    username = username,
+    authType = authType.name,
+    encryptedPassword = SecretCipher.encrypt(password),
+    encryptedPrivateKeyPem = SecretCipher.encrypt(privateKeyPem),
+    encryptedPassphrase = SecretCipher.encrypt(passphrase),
+    remoteRootDir = remoteRootDir,
     updatedAt = updatedAt,
 )
 

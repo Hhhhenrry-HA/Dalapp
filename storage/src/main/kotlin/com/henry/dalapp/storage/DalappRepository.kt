@@ -2,9 +2,12 @@ package com.henry.dalapp.storage
 
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
+import com.henry.dalapp.agent.MarkdownSkillRepository
+import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.RequestLogEntry
+import com.henry.dalapp.env.SshEnvironmentConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -53,19 +56,27 @@ private fun ConversationEntity.toSummary(): ConversationSummary = ConversationSu
 class DalappRepository(
     private val db: DalappDatabase,
     val memoryRepo: MarkdownMemoryRepository,
+    val skillRepo: MarkdownSkillRepository,
     val preferences: AppPreferencesStore,
 ) {
     private val writeMutex = Mutex()
     private val convDao = db.conversationDao()
     private val presetDao = db.modelPresetDao()
     private val logDao = db.requestLogDao()
+    private val mcpDao = db.mcpServerDao()
+    private val sshDao = db.sshEnvironmentDao()
 
     companion object {
-        fun create(context: android.content.Context, memoryRoot: java.io.File): DalappRepository {
+        fun create(
+            context: android.content.Context,
+            memoryRoot: java.io.File,
+            skillsRoot: java.io.File,
+        ): DalappRepository {
             val db = DalappDatabase.build(context)
             val memoryRepo = MarkdownMemoryRepository(memoryRoot, db.memoryDao())
+            val skillRepo = MarkdownSkillRepository(skillsRoot)
             val prefs = AppPreferencesStore(context)
-            return DalappRepository(db, memoryRepo, prefs)
+            return DalappRepository(db, memoryRepo, skillRepo, prefs)
         }
     }
 
@@ -182,5 +193,31 @@ class DalappRepository(
 
     suspend fun clearRequestLogs() {
         logDao.clearAll()
+    }
+
+    // ---- MCP Servers ----
+
+    fun observeMcpServers(): Flow<List<McpServerConfig>> =
+        mcpDao.observeAll().map { list -> list.map { it.toDomain() } }
+
+    suspend fun saveMcpServer(server: McpServerConfig) {
+        mcpDao.upsert(server.copy(updatedAt = System.currentTimeMillis()).toEntity())
+    }
+
+    suspend fun deleteMcpServer(id: String) {
+        mcpDao.deleteById(id)
+    }
+
+    // ---- SSH Environments ----
+
+    fun observeSshEnvironments(): Flow<List<SshEnvironmentConfig>> =
+        sshDao.observeAll().map { list -> list.map { it.toDomain() } }
+
+    suspend fun saveSshEnvironment(config: SshEnvironmentConfig) {
+        sshDao.upsert(config.copy(updatedAt = System.currentTimeMillis()).toEntity())
+    }
+
+    suspend fun deleteSshEnvironment(id: String) {
+        sshDao.deleteById(id)
     }
 }

@@ -23,6 +23,7 @@ object ToolNames {
     const val LIST_DIR = "list_dir"
     const val GLOB = "glob"
     const val GREP = "grep"
+    const val SHELL = "shell"
     const val MEMORY_LIST = "memory_list"
     const val MEMORY_READ = "memory_read"
     const val MEMORY_WRITE = "memory_write"

@@ -1,0 +1,223 @@
+package com.henry.dalapp.storage
+
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Fts4
+import androidx.room.Index
+import androidx.room.PrimaryKey
+import com.henry.dalapp.agent.AgentJson
+import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.ApprovalMode
+import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.ProviderType
+import com.henry.dalapp.agent.ReasoningLevel
+import com.henry.dalapp.agent.RequestLogEntry
+import com.henry.dalapp.agent.ThoughtBlock
+import com.henry.dalapp.agent.TokenUsage
+import com.henry.dalapp.agent.ToolCall
+import com.henry.dalapp.agent.ToolOutcomeStatus
+import kotlinx.serialization.encodeToString
+
+@Entity(tableName = "conversations")
+data class ConversationEntity(
+    @PrimaryKey val id: String,
+    val title: String,
+    val presetId: String? = null,
+    val reasoningLevel: String = ReasoningLevel.AUTO.name,
+    val approvalMode: String = ApprovalMode.ASK.name,
+    val workspacePath: String = "",
+    val pinned: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "messages",
+    foreignKeys = [
+        ForeignKey(
+            entity = ConversationEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["conversationId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index(value = ["conversationId", "position"])],
+)
+data class MessageEntity(
+    @PrimaryKey val id: String,
+    val conversationId: String,
+    val position: Int,
+    val role: String,
+    val content: String,
+    val thoughtsJson: String = "[]",
+    val toolCallsJson: String = "[]",
+    val toolCallId: String? = null,
+    val toolName: String? = null,
+    val toolStatus: String? = null,
+    val providerPayloadJson: String? = null,
+    val usageJson: String? = null,
+    val modelName: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val isError: Boolean = false,
+    val translation: String? = null,
+)
+
+@Entity(tableName = "model_presets")
+data class ModelPresetEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val provider: String,
+    val baseUrl: String,
+    val apiKey: String,
+    val model: String,
+    val contextLength: Int,
+    val maxOutputTokens: Int,
+    val supportsReasoning: Boolean,
+    val reasoningLevel: String,
+    val temperature: Double?,
+    val updatedAt: Long,
+)
+
+@Entity(
+    tableName = "request_logs",
+    indices = [Index(value = ["createdAt"])],
+)
+data class RequestLogEntity(
+    @PrimaryKey val id: String,
+    val conversationId: String?,
+    val provider: String,
+    val model: String,
+    val url: String,
+    val statusCode: Int?,
+    val durationMs: Long,
+    val promptTokens: Int,
+    val completionTokens: Int,
+    val cachedPromptTokens: Int,
+    val reasoningTokens: Int,
+    val requestBodyPreview: String,
+    val responsePreview: String,
+    val errorMessage: String?,
+    val createdAt: Long,
+)
+
+@Entity(tableName = "memory_docs")
+data class MemoryDocEntity(
+    @PrimaryKey(autoGenerate = true) val rowid: Long = 0,
+    val path: String,
+    val title: String,
+    val body: String,
+    val updatedAt: Long,
+)
+
+@Fts4(contentEntity = MemoryDocEntity::class)
+@Entity(tableName = "memory_docs_fts")
+data class MemoryDocFtsEntity(
+    val path: String,
+    val title: String,
+    val body: String,
+)
+
+fun MessageEntity.toDomain(): AgentMessage = AgentMessage(
+    id = id,
+    role = runCatching { MessageRole.valueOf(role) }.getOrDefault(MessageRole.USER),
+    content = content,
+    thoughts = runCatching { AgentJson.decodeFromString<List<ThoughtBlock>>(thoughtsJson) }.getOrDefault(emptyList()),
+    toolCalls = runCatching { AgentJson.decodeFromString<List<ToolCall>>(toolCallsJson) }.getOrDefault(emptyList()),
+    toolCallId = toolCallId,
+    toolName = toolName,
+    toolStatus = toolStatus?.let { runCatching { ToolOutcomeStatus.valueOf(it) }.getOrNull() },
+    providerPayloadJson = providerPayloadJson,
+    usage = usageJson?.let { runCatching { AgentJson.decodeFromString<TokenUsage>(it) }.getOrNull() },
+    modelName = modelName,
+    createdAt = createdAt,
+    isError = isError,
+    isStreaming = false,
+    translation = translation,
+)
+
+fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity = MessageEntity(
+    id = id,
+    conversationId = conversationId,
+    position = position,
+    role = role.name,
+    content = content,
+    thoughtsJson = AgentJson.encodeToString(thoughts),
+    toolCallsJson = AgentJson.encodeToString(toolCalls),
+    toolCallId = toolCallId,
+    toolName = toolName,
+    toolStatus = toolStatus?.name,
+    providerPayloadJson = providerPayloadJson,
+    usageJson = usage?.let { AgentJson.encodeToString(it) },
+    modelName = modelName,
+    createdAt = createdAt,
+    isError = isError,
+    translation = translation,
+)
+
+fun ModelPresetEntity.toDomain(): ModelPreset = ModelPreset(
+    id = id,
+    name = name,
+    provider = runCatching { ProviderType.valueOf(provider) }.getOrDefault(ProviderType.OPENAI_COMPATIBLE),
+    baseUrl = baseUrl,
+    apiKey = apiKey,
+    model = model,
+    contextLength = contextLength,
+    maxOutputTokens = maxOutputTokens,
+    supportsReasoning = supportsReasoning,
+    reasoningLevel = runCatching { ReasoningLevel.valueOf(reasoningLevel) }.getOrDefault(ReasoningLevel.AUTO),
+    temperature = temperature,
+    updatedAt = updatedAt,
+)
+
+fun ModelPreset.toEntity(): ModelPresetEntity = ModelPresetEntity(
+    id = id,
+    name = name,
+    provider = provider.name,
+    baseUrl = baseUrl,
+    apiKey = apiKey,
+    model = model,
+    contextLength = contextLength,
+    maxOutputTokens = maxOutputTokens,
+    supportsReasoning = supportsReasoning,
+    reasoningLevel = reasoningLevel.name,
+    temperature = temperature,
+    updatedAt = updatedAt,
+)
+
+fun RequestLogEntity.toDomain(): RequestLogEntry = RequestLogEntry(
+    id = id,
+    conversationId = conversationId,
+    provider = runCatching { ProviderType.valueOf(provider) }.getOrDefault(ProviderType.OPENAI_COMPATIBLE),
+    model = model,
+    url = url,
+    statusCode = statusCode,
+    durationMs = durationMs,
+    usage = if (promptTokens > 0 || completionTokens > 0 || cachedPromptTokens > 0 || reasoningTokens > 0) {
+        TokenUsage(promptTokens, completionTokens, cachedPromptTokens, reasoningTokens)
+    } else {
+        null
+    },
+    requestBodyPreview = requestBodyPreview,
+    responsePreview = responsePreview,
+    errorMessage = errorMessage,
+    createdAt = createdAt,
+)
+
+fun RequestLogEntry.toEntity(): RequestLogEntity = RequestLogEntity(
+    id = id,
+    conversationId = conversationId,
+    provider = provider.name,
+    model = model,
+    url = url,
+    statusCode = statusCode,
+    durationMs = durationMs,
+    promptTokens = usage?.promptTokens ?: 0,
+    completionTokens = usage?.completionTokens ?: 0,
+    cachedPromptTokens = usage?.cachedPromptTokens ?: 0,
+    reasoningTokens = usage?.reasoningTokens ?: 0,
+    requestBodyPreview = requestBodyPreview,
+    responsePreview = responsePreview,
+    errorMessage = errorMessage,
+    createdAt = createdAt,
+)

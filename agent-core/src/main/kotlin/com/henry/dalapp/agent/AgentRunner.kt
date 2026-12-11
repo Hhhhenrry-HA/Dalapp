@@ -1,0 +1,203 @@
+package com.henry.dalapp.agent
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import java.util.UUID
+
+interface AgentTool {
+    val definition: ToolDefinition
+    suspend fun execute(arguments: JsonObject): ToolExecutionResult
+}
+
+class ToolRegistry(tools: List<AgentTool> = emptyList()) {
+    private val map = LinkedHashMap<String, AgentTool>()
+
+    init {
+        tools.forEach(::register)
+    }
+
+    fun register(tool: AgentTool) {
+        map[tool.definition.name] = tool
+    }
+
+    fun definitions(): List<ToolDefinition> = map.values.map { it.definition }
+
+    fun find(name: String): AgentTool? = map[name]
+}
+
+interface ApprovalRequester {
+    suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean
+}
+
+sealed interface AgentRunEvent {
+    data class AssistantCommitted(val message: AgentMessage) : AgentRunEvent
+    data class ToolStarted(val call: ToolCall) : AgentRunEvent
+    data class ToolFinished(val message: AgentMessage) : AgentRunEvent
+    data class RequestLogged(val log: RequestLogEntry) : AgentRunEvent
+}
+
+/**
+ * 唯一主执行循环：
+ * - 流式输出期间仅回调草稿，不提前执行工具；
+ * - 仅在流结束后校验工具参数 JSON 合法性并执行；
+ * - 非只读工具在 ASK 模式下先请求确认，拒绝记录真实 SKIPPED 回执；
+ * - 取消（CancellationException）立即向上传播，绝不伪造成功回执。
+ */
+class AgentRunner(
+    private val adapter: LlmAdapter,
+    private val maxSteps: Int = 12,
+) {
+    suspend fun run(
+        preset: ModelPreset,
+        systemPrompt: String,
+        initialHistory: List<AgentMessage>,
+        toolRegistry: ToolRegistry,
+        approvalMode: ApprovalMode,
+        approvalRequester: ApprovalRequester,
+        conversationId: String? = null,
+        reasoningLevel: ReasoningLevel = preset.reasoningLevel,
+        onStreamDraft: (AgentMessage) -> Unit = {},
+        onEvent: suspend (AgentRunEvent) -> Unit = {},
+    ): List<AgentMessage> {
+        val working = initialHistory.toMutableList()
+        val produced = ArrayList<AgentMessage>()
+
+        for (step in 0 until maxSteps) {
+            val draftId = UUID.randomUUID().toString()
+            val result = try {
+                adapter.streamChat(
+                    request = LlmChatRequest(
+                        preset = preset,
+                        systemPrompt = systemPrompt,
+                        messages = working.toList(),
+                        tools = toolRegistry.definitions(),
+                        conversationId = conversationId,
+                        reasoningLevel = reasoningLevel,
+                    ),
+                    onDraft = { draft ->
+                        onStreamDraft(
+                            AgentMessage(
+                                id = draftId,
+                                role = MessageRole.ASSISTANT,
+                                content = draft.text,
+                                thoughts = draft.thoughts,
+                                toolCalls = draft.provisionalToolCalls,
+                                modelName = preset.model,
+                                isStreaming = true,
+                            ),
+                        )
+                    },
+                )
+            } catch (e: ProviderRequestException) {
+                onEvent(AgentRunEvent.RequestLogged(e.requestLog))
+                throw e
+            }
+
+            onEvent(AgentRunEvent.RequestLogged(result.requestLog))
+
+            val assistantMsg = AgentMessage(
+                id = draftId,
+                role = MessageRole.ASSISTANT,
+                content = result.text,
+                thoughts = result.thoughts,
+                toolCalls = result.toolCalls,
+                providerPayloadJson = result.providerPayloadJson,
+                usage = result.usage,
+                modelName = preset.model,
+                isStreaming = false,
+            )
+            working.add(assistantMsg)
+            produced.add(assistantMsg)
+            onEvent(AgentRunEvent.AssistantCommitted(assistantMsg))
+
+            if (result.toolCalls.isEmpty()) {
+                return produced
+            }
+
+            for (call in result.toolCalls) {
+                onEvent(AgentRunEvent.ToolStarted(call))
+                val toolMsg = executeSingleTool(call, toolRegistry, approvalMode, approvalRequester)
+                working.add(toolMsg)
+                produced.add(toolMsg)
+                onEvent(AgentRunEvent.ToolFinished(toolMsg))
+            }
+        }
+        return produced
+    }
+
+    private suspend fun executeSingleTool(
+        call: ToolCall,
+        toolRegistry: ToolRegistry,
+        approvalMode: ApprovalMode,
+        approvalRequester: ApprovalRequester,
+    ): AgentMessage {
+        val tool = toolRegistry.find(call.name)
+            ?: return toolResultMessage(
+                call = call,
+                status = ToolOutcomeStatus.FAILED,
+                contentJson = buildJsonObject {
+                    put("ok", JsonPrimitive(false))
+                    put("error", JsonPrimitive("Unknown tool: ${call.name}"))
+                }.toString(),
+            )
+
+        val parsedArgs = try {
+            AgentJson.parseToJsonElement(call.argumentsJson.ifBlank { "{}" }).jsonObject
+        } catch (e: Throwable) {
+            return toolResultMessage(
+                call = call,
+                status = ToolOutcomeStatus.FAILED,
+                contentJson = buildJsonObject {
+                    put("ok", JsonPrimitive(false))
+                    put("error", JsonPrimitive("Invalid JSON tool arguments: ${e.message}"))
+                }.toString(),
+            )
+        }
+
+        if (!tool.definition.readOnly && approvalMode == ApprovalMode.ASK) {
+            val approved = approvalRequester.requestApproval(call, tool.definition)
+            if (!approved) {
+                return toolResultMessage(
+                    call = call,
+                    status = ToolOutcomeStatus.SKIPPED,
+                    contentJson = buildJsonObject {
+                        put("ok", JsonPrimitive(false))
+                        put("approved", JsonPrimitive(false))
+                        put("message", JsonPrimitive("User declined tool execution."))
+                    }.toString(),
+                )
+            }
+        }
+
+        return try {
+            val res = tool.execute(parsedArgs)
+            toolResultMessage(call = call, status = res.status, contentJson = res.contentJson)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            toolResultMessage(
+                call = call,
+                status = ToolOutcomeStatus.FAILED,
+                contentJson = buildJsonObject {
+                    put("ok", JsonPrimitive(false))
+                    put("error", JsonPrimitive(e.message ?: "Tool execution failed"))
+                }.toString(),
+            )
+        }
+    }
+
+    private fun toolResultMessage(
+        call: ToolCall,
+        status: ToolOutcomeStatus,
+        contentJson: String,
+    ): AgentMessage = AgentMessage(
+        role = MessageRole.TOOL,
+        content = contentJson,
+        toolCallId = call.providerId?.ifBlank { call.id } ?: call.id,
+        toolName = call.name,
+        toolStatus = status,
+    )
+}

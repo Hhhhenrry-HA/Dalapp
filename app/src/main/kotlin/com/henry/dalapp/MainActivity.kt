@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
                             onTranslateMessage = vm::translateMessage,
                             onDeleteMessage = vm::deleteMessage,
                             onDismissError = vm::clearError,
+                            onConsumeDraftInsertion = vm::consumeDraftInsertion,
                             onNavigate = vm::navigate,
                         )
 
@@ -124,8 +125,17 @@ class MainActivity : ComponentActivity() {
 
                         DalappDestination.WORKSPACE -> WorkspaceScreen(
                             status = state.workspaceStatus,
-                            listFiles = vm::listWorkspaceFiles,
-                            onCreateSampleFile = vm::saveWorkspaceSampleFile,
+                            memories = state.memories,
+                            listEntries = vm::listWorkspaceEntries,
+                            searchFiles = vm::searchWorkspaceFiles,
+                            readFile = vm::readWorkspaceFile,
+                            saveFile = vm::saveWorkspaceFile,
+                            createDirectory = vm::createWorkspaceDirectory,
+                            renameEntry = vm::renameWorkspaceEntry,
+                            deleteEntry = vm::deleteWorkspaceEntry,
+                            saveMemory = vm::saveMemoryDoc,
+                            deleteMemory = vm::deleteMemoryDoc,
+                            onQuoteToChat = vm::insertDraftSnippet,
                             onBack = { vm.navigate(DalappDestination.CHAT) },
                         )
 

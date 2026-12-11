@@ -80,6 +80,7 @@ data class ChatUiState(
     val usageOverview: UsageOverview = UsageOverview(0, 0, 0, 0, 0),
     val memories: List<MemoryDocEntity> = emptyList(),
     val workspaceStatus: EnvironmentStatus,
+    val draftInsertion: String? = null,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -101,6 +102,7 @@ class DalappViewModel(
     private val translatingIdFlow = MutableStateFlow<String?>(null)
     private val errorBannerFlow = MutableStateFlow<String?>(null)
     private val toastMessageFlow = MutableStateFlow<String?>(null)
+    private val draftInsertionFlow = MutableStateFlow<String?>(null)
 
     private var activeGenerationJob: Job? = null
 
@@ -181,6 +183,8 @@ class DalappViewModel(
     }.combine(usageFlow) { (data, rt, meta), usage ->
         Triple(Triple(data, rt, meta), usage, Unit)
     }.combine(memoriesFlow) { (triple, usage, _), memories ->
+        Triple(triple, usage, memories)
+    }.combine(draftInsertionFlow) { (triple, usage, memories), draftInsert ->
         val (data, rt, meta) = triple
         val displayMsgs = if (rt.streamingMessage != null) data.messages + rt.streamingMessage else data.messages
         val estTokens = HistoryProjector.estimateContextTokens(displayMsgs, DalappPrompts.BASE_SYSTEM_PROMPT)
@@ -207,6 +211,7 @@ class DalappViewModel(
             usageOverview = usage,
             memories = memories,
             workspaceStatus = workspace.status,
+            draftInsertion = draftInsert,
         )
     }.stateIn(
         viewModelScope,
@@ -675,19 +680,91 @@ class DalappViewModel(
 
     // ---- Workspace ----
 
-    fun listWorkspaceFiles(): List<java.io.File> {
-        val dir = java.io.File(workspace.status.rootPath)
-        if (!dir.exists()) dir.mkdirs()
-        return dir.walkTopDown().filter { it.isFile }.sortedByDescending { it.lastModified() }.take(100).toList()
+    fun insertDraftSnippet(snippet: String) {
+        draftInsertionFlow.value = snippet
+        destinationFlow.value = DalappDestination.CHAT
     }
 
-    fun saveWorkspaceSampleFile(name: String, content: String) {
-        viewModelScope.launch {
-            val file = java.io.File(workspace.status.rootPath, name.trim().ifBlank { "note.md" })
-            file.parentFile?.mkdirs()
-            file.writeText(content, Charsets.UTF_8)
-            toastMessageFlow.value = "已写入工作区文件 ${file.name}"
-        }
+    fun consumeDraftInsertion(): String? {
+        val current = draftInsertionFlow.value
+        draftInsertionFlow.value = null
+        return current
+    }
+
+    fun listWorkspaceEntries(relativeDir: String = ""): List<java.io.File> {
+        val root = java.io.File(workspace.status.rootPath).canonicalFile
+        if (!root.exists()) root.mkdirs()
+        val target = resolveWorkspaceFile(relativeDir) ?: root
+        if (!target.exists() || !target.isDirectory) return emptyList()
+        return target.listFiles().orEmpty()
+            .sortedWith(compareBy<java.io.File> { !it.isDirectory }.thenBy { it.name.lowercase() })
+    }
+
+    fun searchWorkspaceFiles(query: String): List<java.io.File> {
+        val root = java.io.File(workspace.status.rootPath).canonicalFile
+        if (!root.exists()) root.mkdirs()
+        val q = query.trim()
+        if (q.isEmpty()) return emptyList()
+        return root.walkTopDown()
+            .filter { it.isFile }
+            .filter { f ->
+                val rel = root.toPath().relativize(f.canonicalFile.toPath()).toString().replace('\\', '/')
+                rel.contains(q, ignoreCase = true)
+            }
+            .take(100)
+            .toList()
+    }
+
+    fun readWorkspaceFile(relativePath: String): String {
+        val file = resolveWorkspaceFile(relativePath) ?: return ""
+        return if (file.exists() && file.isFile) runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("") else ""
+    }
+
+    fun saveWorkspaceFile(relativePath: String, content: String): Boolean {
+        val cleaned = relativePath.trim().removePrefix("/").removePrefix("\\")
+        if (cleaned.isEmpty()) return false
+        val file = resolveWorkspaceFile(cleaned) ?: return false
+        file.parentFile?.mkdirs()
+        file.writeText(content, Charsets.UTF_8)
+        toastMessageFlow.value = "已保存 $cleaned"
+        return true
+    }
+
+    fun createWorkspaceDirectory(relativePath: String): Boolean {
+        val cleaned = relativePath.trim().removePrefix("/").removePrefix("\\")
+        if (cleaned.isEmpty()) return false
+        val dir = resolveWorkspaceFile(cleaned) ?: return false
+        val ok = dir.mkdirs() || dir.isDirectory
+        if (ok) toastMessageFlow.value = "已创建目录 $cleaned"
+        return ok
+    }
+
+    fun renameWorkspaceEntry(oldRelativePath: String, newRelativePath: String): Boolean {
+        val src = resolveWorkspaceFile(oldRelativePath) ?: return false
+        val dst = resolveWorkspaceFile(newRelativePath) ?: return false
+        if (!src.exists() || dst.exists()) return false
+        dst.parentFile?.mkdirs()
+        val ok = src.renameTo(dst)
+        if (ok) toastMessageFlow.value = "已重命名为 ${newRelativePath.trim()}"
+        return ok
+    }
+
+    fun deleteWorkspaceEntry(relativePath: String): Boolean {
+        val target = resolveWorkspaceFile(relativePath) ?: return false
+        val root = java.io.File(workspace.status.rootPath).canonicalFile
+        if (target == root || !target.exists()) return false
+        val ok = target.deleteRecursively()
+        if (ok) toastMessageFlow.value = "已删除 $relativePath"
+        return ok
+    }
+
+    private fun resolveWorkspaceFile(relativePath: String): java.io.File? {
+        val root = java.io.File(workspace.status.rootPath).canonicalFile
+        val cleaned = relativePath.trim().removePrefix("/").removePrefix("\\")
+        val target = if (cleaned.isEmpty() || cleaned == ".") root else java.io.File(root, cleaned)
+        val canonical = target.canonicalFile
+        val within = canonical.path == root.path || canonical.path.startsWith(root.path + java.io.File.separator)
+        return if (within) canonical else null
     }
 
     // ---- Diagnostics & Settings ----

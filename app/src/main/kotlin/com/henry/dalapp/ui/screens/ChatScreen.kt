@@ -123,13 +123,24 @@ fun ChatScreen(
     onTranslateMessage: (AgentMessage) -> Unit,
     onDeleteMessage: (String) -> Unit,
     onDismissError: () -> Unit,
+    onConsumeDraftInsertion: () -> String?,
     onNavigate: (DalappDestination) -> Unit,
 ) {
     var inputText by remember { mutableStateOf("") }
+    var expandedActionMessageId by remember { mutableStateOf<String?>(null) }
     var showModelReasoningSheet by remember { mutableStateOf(false) }
     var showContextSheet by remember { mutableStateOf(false) }
     var editingMessage by remember { mutableStateOf<AgentMessage?>(null) }
     var editDraft by remember { mutableStateOf("") }
+
+    LaunchedEffect(state.draftInsertion) {
+        if (!state.draftInsertion.isNullOrBlank()) {
+            val snippet = onConsumeDraftInsertion()
+            if (!snippet.isNullOrBlank()) {
+                inputText = if (inputText.isBlank()) snippet else "$inputText\n$snippet"
+            }
+        }
+    }
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -235,23 +246,49 @@ fun ChatScreen(
                             when (msg.role) {
                                 MessageRole.USER -> UserBubble(
                                     message = msg,
+                                    actionsExpanded = expandedActionMessageId == msg.id,
                                     isTranslating = state.translatingMessageId == msg.id,
+                                    onToggleActions = {
+                                        expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
+                                    },
                                     onEdit = {
+                                        expandedActionMessageId = null
                                         editingMessage = msg
                                         editDraft = msg.content
                                     },
-                                    onTranslate = { onTranslateMessage(msg) },
-                                    onDelete = { onDeleteMessage(msg.id) },
+                                    onTranslate = {
+                                        expandedActionMessageId = null
+                                        onTranslateMessage(msg)
+                                    },
+                                    onDelete = {
+                                        expandedActionMessageId = null
+                                        onDeleteMessage(msg.id)
+                                    },
                                 )
 
                                 MessageRole.ASSISTANT -> AssistantBlock(
                                     message = msg,
                                     toolReceiptMap = toolReceiptMap,
                                     runningToolCall = state.runningToolCall,
+                                    actionsExpanded = expandedActionMessageId == msg.id && !msg.isStreaming,
                                     isTranslating = state.translatingMessageId == msg.id,
-                                    onRegenerate = { onRegenerateMessage(msg.id) },
-                                    onTranslate = { onTranslateMessage(msg) },
-                                    onDelete = { onDeleteMessage(msg.id) },
+                                    onToggleActions = {
+                                        if (!msg.isStreaming) {
+                                            expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
+                                        }
+                                    },
+                                    onRegenerate = {
+                                        expandedActionMessageId = null
+                                        onRegenerateMessage(msg.id)
+                                    },
+                                    onTranslate = {
+                                        expandedActionMessageId = null
+                                        onTranslateMessage(msg)
+                                    },
+                                    onDelete = {
+                                        expandedActionMessageId = null
+                                        onDeleteMessage(msg.id)
+                                    },
                                 )
 
                                 MessageRole.CHECKPOINT -> CheckpointDividerCard(message = msg)
@@ -589,28 +626,42 @@ private fun EmptyGreetingCanvas(
 @Composable
 private fun UserBubble(
     message: AgentMessage,
+    actionsExpanded: Boolean,
     isTranslating: Boolean,
+    onToggleActions: () -> Unit,
     onEdit: () -> Unit,
     onTranslate: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
+    var copied by remember(message.id, actionsExpanded) { mutableStateOf(false) }
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End,
     ) {
         Surface(
+            onClick = onToggleActions,
             shape = RoundedCornerShape(topStart = 20.dp, topEnd = 6.dp, bottomStart = 20.dp, bottomEnd = 20.dp),
             color = MaterialTheme.colorScheme.primaryContainer,
             modifier = Modifier.widthIn(max = 310.dp),
         ) {
-            SelectionContainer {
-                Text(
-                    text = message.content,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                )
+            Text(
+                text = message.content,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            )
+        }
+
+        if (isTranslating) {
+            Row(
+                modifier = Modifier.padding(top = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp)
+                Spacer(Modifier.width(6.dp))
+                Text("正在翻译…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
 
@@ -619,20 +670,23 @@ private fun UserBubble(
             TranslationCard(text = message.translation!!)
         }
 
-        Row(
-            modifier = Modifier.padding(top = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            TinyActionIcon(Icons.Rounded.ContentCopy, "复制") {
-                clipboard.setText(AnnotatedString(message.content))
+        AnimatedVisibility(visible = actionsExpanded) {
+            Row(
+                modifier = Modifier.padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                MessageActionPill(
+                    icon = Icons.Rounded.ContentCopy,
+                    label = if (copied) "已复制" else "复制",
+                    onClick = {
+                        clipboard.setText(AnnotatedString(message.content))
+                        copied = true
+                    },
+                )
+                MessageActionPill(Icons.Rounded.Edit, "编辑", onEdit)
+                MessageActionPill(Icons.Rounded.Translate, "翻译", onTranslate)
+                MessageActionPill(Icons.Rounded.DeleteOutline, "删除", onDelete)
             }
-            TinyActionIcon(Icons.Rounded.Edit, "编辑重发", onEdit)
-            if (isTranslating) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp).padding(2.dp), strokeWidth = 2.dp)
-            } else {
-                TinyActionIcon(Icons.Rounded.Translate, "翻译", onTranslate)
-            }
-            TinyActionIcon(Icons.Rounded.DeleteOutline, "删除", onDelete)
         }
     }
 }
@@ -642,13 +696,16 @@ private fun AssistantBlock(
     message: AgentMessage,
     toolReceiptMap: Map<String, AgentMessage>,
     runningToolCall: ToolCall?,
+    actionsExpanded: Boolean,
     isTranslating: Boolean,
+    onToggleActions: () -> Unit,
     onRegenerate: () -> Unit,
     onTranslate: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
     var thoughtsExpanded by remember(message.id) { mutableStateOf(false) }
+    var copied by remember(message.id, actionsExpanded) { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         // 思考折叠卡
@@ -708,9 +765,15 @@ private fun AssistantBlock(
             if (message.content.isNotBlank()) Spacer(Modifier.height(8.dp))
         }
 
-        // 正文直接自然铺开
+        // 正文直接自然铺开，轻点正文展开/收起操作栏（小白助手风格，平时零操作噪声）
         if (message.content.isNotBlank()) {
-            SelectionContainer {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(enabled = !message.isStreaming, onClick = onToggleActions)
+                    .padding(vertical = 2.dp),
+            ) {
                 Text(
                     text = message.content,
                     style = MaterialTheme.typography.bodyLarge,
@@ -725,30 +788,42 @@ private fun AssistantBlock(
             }
         }
 
+        if (isTranslating) {
+            Row(
+                modifier = Modifier.padding(top = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp)
+                Spacer(Modifier.width(6.dp))
+                Text("正在翻译…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+
         if (!message.translation.isNullOrBlank()) {
             Spacer(Modifier.height(8.dp))
             TranslationCard(text = message.translation!!)
         }
 
-        if (!message.isStreaming) {
-            Row(
-                modifier = Modifier.padding(top = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                if (message.content.isNotBlank()) {
-                    TinyActionIcon(Icons.Rounded.ContentCopy, "复制") {
-                        clipboard.setText(AnnotatedString(message.content))
+        AnimatedVisibility(visible = actionsExpanded) {
+            Column(modifier = Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (message.content.isNotBlank()) {
+                        MessageActionPill(
+                            icon = Icons.Rounded.ContentCopy,
+                            label = if (copied) "已复制" else "复制",
+                            onClick = {
+                                clipboard.setText(AnnotatedString(message.content))
+                                copied = true
+                            },
+                        )
+                        MessageActionPill(Icons.Rounded.Translate, "翻译", onTranslate)
                     }
-                    if (isTranslating) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp).padding(2.dp), strokeWidth = 2.dp)
-                    } else {
-                        TinyActionIcon(Icons.Rounded.Translate, "翻译", onTranslate)
-                    }
+                    MessageActionPill(Icons.Rounded.Refresh, "重答", onRegenerate)
+                    MessageActionPill(Icons.Rounded.DeleteOutline, "删除", onDelete)
                 }
-                TinyActionIcon(Icons.Rounded.Refresh, "重新生成", onRegenerate)
-                TinyActionIcon(Icons.Rounded.DeleteOutline, "删除", onDelete)
-                Spacer(Modifier.weight(1f))
                 val usageMeta = buildString {
                     message.modelName?.takeIf { it.isNotBlank() }?.let { append(it) }
                     message.usage?.let { u ->
@@ -767,6 +842,37 @@ private fun AssistantBlock(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MessageActionPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -1369,21 +1475,5 @@ private fun ContextUsageSheet(
             Spacer(Modifier.width(8.dp))
             Text(if (isCompacting) "正在压缩…" else "立即压缩上下文")
         }
-    }
-}
-
-@Composable
-private fun TinyActionIcon(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    onClick: () -> Unit,
-) {
-    IconButton(onClick = onClick, modifier = Modifier.size(28.dp)) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(15.dp),
-        )
     }
 }

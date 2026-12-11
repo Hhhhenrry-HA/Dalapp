@@ -19,8 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -53,13 +51,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.RequestLogEntry
-import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.storage.MemoryDocEntity
 import com.henry.dalapp.storage.StaticPalette
 import com.henry.dalapp.storage.ThemeMode
 import com.henry.dalapp.storage.UsageOverview
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -246,153 +242,7 @@ fun MemoryAndPersonaScreen(
 }
 
 // -----------------------------------------------------------------------------
-// 2. 工作环境页（本机工作区文件浏览 + Milestone 2 Linux/SSH 接入位）
-// -----------------------------------------------------------------------------
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun WorkspaceScreen(
-    status: EnvironmentStatus,
-    listFiles: () -> List<File>,
-    onCreateSampleFile: (String, String) -> Unit,
-    onBack: () -> Unit,
-) {
-    var refreshKey by remember { mutableStateOf(0) }
-    val files = remember(refreshKey) { listFiles() }
-    var showCreateDialog by remember { mutableStateOf(false) }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("工作环境") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { showCreateDialog = true }) {
-                        Icon(Icons.Rounded.Add, contentDescription = "新建文件")
-                    }
-                },
-            )
-        },
-    ) { padding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            item {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(status.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        }
-                        Text(
-                            text = "类型：${status.kind.labelZh} · 已就绪",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        Text(
-                            text = "可用工具：read / write / edit / list_dir / glob / grep",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                }
-            }
-
-            item {
-                Text("工作区文件 (${files.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            }
-
-            if (files.isEmpty()) {
-                item {
-                    Text(
-                        "目录还是空的。点击右上角 + 创建文件，或在聊天里让 Dalapp 帮你写一份笔记。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            } else {
-                items(files, key = { it.absolutePath }) { file ->
-                    val rel = file.absolutePath.removePrefix(status.rootPath).trimStart('/', '\\')
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(rel, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
-                                Text(
-                                    "${file.length()} bytes",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (showCreateDialog) {
-        var fileName by remember { mutableStateOf("hello.md") }
-        var fileContent by remember { mutableStateOf("# Dalapp 工作区笔记\n") }
-        AlertDialog(
-            onDismissRequest = { showCreateDialog = false },
-            title = { Text("新建工作区文件") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = fileName,
-                        onValueChange = { fileName = it },
-                        label = { Text("文件名") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = fileContent,
-                        onValueChange = { fileContent = it },
-                        label = { Text("内容") },
-                        minLines = 4,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onCreateSampleFile(fileName, fileContent)
-                        showCreateDialog = false
-                        refreshKey++
-                    },
-                ) { Text("创建") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCreateDialog = false }) { Text("取消") }
-            },
-        )
-    }
-}
-
-// -----------------------------------------------------------------------------
-// 3. 诊断与用量统计页（脱敏请求日志 + 缓存命中率）
+// 2. 诊断与用量统计页（脱敏请求日志 + 缓存命中率）
 // -----------------------------------------------------------------------------
 
 @OptIn(ExperimentalMaterial3Api::class)

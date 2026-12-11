@@ -14,3 +14,5 @@ captures/
 *.key
 .DS_Store
 Thumbs.db
+
+/.uitest/

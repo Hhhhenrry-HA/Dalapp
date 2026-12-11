@@ -1,5 +1,9 @@
 package com.henry.dalapp.ui.screens
 
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.drop
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -1498,6 +1502,13 @@ private fun ModelReasoningControl(
                 )
             }
             val preview = levels[sliderState.value.roundToInt().coerceIn(0, levels.lastIndex)]
+            // 每跨过一档轻震一下，像 iOS 滚轮的刻度感
+            val haptic = LocalHapticFeedback.current
+            LaunchedEffect(sliderState) {
+                snapshotFlow { sliderState.value.roundToInt() }
+                    .drop(1)
+                    .collect { haptic.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick) }
+            }
             DropdownMenu(
                 expanded = expanded,
                 onDismissRequest = { expanded = false },

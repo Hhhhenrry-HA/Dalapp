@@ -1,5 +1,11 @@
 package com.henry.dalapp.ui.screens
 
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import com.henry.dalapp.storage.ConversationSummary
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -109,27 +115,36 @@ private fun SectionCard(title: String, subtitle: String? = null, content: @Compo
 
 @Composable
 fun MessageSearchScreen(
+    conversations: List<ConversationSummary>,
     onSearch: suspend (String) -> List<MessageSearchHit>,
+    onOpenConversation: (String) -> Unit,
     onOpenHit: (MessageSearchHit) -> Unit,
     onBack: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
     var hits by remember { mutableStateOf<List<MessageSearchHit>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
+    val focusRequester = remember { FocusRequester() }
+    val trimmed = query.trim()
+    val titleMatches = remember(conversations, trimmed) {
+        if (trimmed.isEmpty()) emptyList() else conversations.filter { it.title.contains(trimmed, ignoreCase = true) }
+    }
 
-    LaunchedEffect(query) {
-        val q = query.trim()
-        if (q.isEmpty()) {
+    // 用户是专门来搜的，进页就聚焦弹键盘
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+
+    LaunchedEffect(trimmed) {
+        if (trimmed.isEmpty()) {
             hits = emptyList()
             return@LaunchedEffect
         }
         delay(250)
         searching = true
-        hits = onSearch(q)
+        hits = onSearch(trimmed)
         searching = false
     }
 
-    SubPageScaffold("搜索全部消息", onBack) { padding ->
+    SubPageScaffold("搜索聊天记录", onBack) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -139,28 +154,63 @@ fun MessageSearchScreen(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("输入关键词，搜索所有对话中的消息") },
+                placeholder = { Text("搜对话标题或消息内容") },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                 trailingIcon = { if (searching) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp) },
                 singleLine = true,
                 shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester),
             )
             Spacer(Modifier.height(10.dp))
             when {
-                query.isBlank() -> EmptyHint("在这里能找到任何一段聊过的话，点结果直接跳到原消息。")
-                !searching && hits.isEmpty() -> EmptyHint("没有找到包含「${query.trim()}」的消息。")
+                trimmed.isEmpty() -> EmptyHint("能找到任何一段聊过的话，点结果直接跳到原消息。")
+                !searching && hits.isEmpty() && titleMatches.isEmpty() -> EmptyHint("没有找到包含「$trimmed」的对话或消息。")
                 else -> LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 16.dp),
                 ) {
-                    items(hits, key = { it.messageId }) { hit ->
-                        SearchHitCard(hit, query.trim()) { onOpenHit(hit) }
+                    if (titleMatches.isNotEmpty()) {
+                        item(key = "h:titles") { SearchSectionHeader("对话") }
+                        items(titleMatches, key = { "c:" + it.id }) { conv ->
+                            Surface(
+                                onClick = { onOpenConversation(conv.id) },
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = conv.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+                                )
+                            }
+                        }
+                    }
+                    if (hits.isNotEmpty()) {
+                        item(key = "h:messages") { SearchSectionHeader("消息") }
+                        items(hits, key = { "m:" + it.messageId }) { hit ->
+                            SearchHitCard(hit, trimmed) { onOpenHit(hit) }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun SearchSectionHeader(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(start = 4.dp, top = 6.dp),
+    )
 }
 
 @Composable
@@ -503,7 +553,12 @@ fun BackupScreen(
                     title = "导出备份",
                     subtitle = "把对话、附件、模型预设、记忆、技能、MCP 与 SSH 配置，以及外观、联网、生图与语音设置打包成一个 ZIP 文件。",
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .toggleable(value = includeSecrets, role = Role.Switch, onValueChange = { includeSecrets = it }),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Column(Modifier.weight(1f)) {
                             Text("包含 API Key 与登录凭据", style = MaterialTheme.typography.bodyMedium)
                             Text(
@@ -513,7 +568,7 @@ fun BackupScreen(
                             )
                         }
                         Spacer(Modifier.width(12.dp))
-                        Switch(checked = includeSecrets, onCheckedChange = { includeSecrets = it })
+                        Switch(checked = includeSecrets, onCheckedChange = null)
                     }
                     Button(
                         onClick = { exportLauncher.launch("dalapp-backup-$stamp.zip") },

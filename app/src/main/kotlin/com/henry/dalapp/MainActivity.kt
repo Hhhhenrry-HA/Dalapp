@@ -122,7 +122,9 @@ class MainActivity : ComponentActivity() {
                         )
 
                         DalappDestination.SEARCH -> MessageSearchScreen(
+                            conversations = state.conversations,
                             onSearch = vm::searchMessages,
+                            onOpenConversation = vm::selectConversation,
                             onOpenHit = vm::openSearchHit,
                             onBack = { vm.navigate(DalappDestination.CHAT) },
                         )

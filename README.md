@@ -1,11 +1,19 @@
-# Dalapp
+<div align="center">
+  <img src="docs/icon.png" alt="Dalapp 图标" width="100" />
+  <h1>Dalapp</h1>
 
-私人单 Agent 原生 Android AI 工作台（Kotlin + Jetpack Compose + Material 3）。
+  私人单 Agent 原生 Android AI 工作台（Kotlin · Jetpack Compose · Material 3）
+</div>
+
+<div align="center">
+  <img src="docs/img/poster.png" alt="Dalapp" width="840" />
+</div>
 
 ## 下载安装
 
-前往 [Releases](https://github.com/Hhhhenrry-HA/Dalapp/releases/latest) 直接下载最新版正式签名安装包 `dalapp-v*.apk` 安装。
-装好后，应用内侧边栏底部支持自动检查 GitHub Release、弹窗查看更新说明并一键下载覆盖升级。
+🔗 [前往 GitHub Releases 下载最新签名 APK](https://github.com/Hhhhenrry-HA/Dalapp/releases/latest)
+
+安装后，应用内侧边栏底部支持自动检测 GitHub Release、弹窗查看更新内容并一键下载覆盖升级。
 
 ## 主要能力
 

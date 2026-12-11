@@ -2,10 +2,14 @@ package com.henry.dalapp.storage
 
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
+import com.henry.dalapp.agent.ImageGenConfig
+import com.henry.dalapp.agent.ImageGenProvider
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.WebSearchConfig
+import com.henry.dalapp.agent.WebSearchProvider
 import com.henry.dalapp.env.SshEnvironmentConfig
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -49,6 +53,11 @@ class BackupCodecTest {
         memories = mapOf("people/me.md" to "# me"),
         skills = mapOf("demo" to "---\nname: demo\n---\nbody"),
         attachments = mapOf("att_1.png" to attachmentBytes),
+        settings = AppSettings(
+            themeMode = ThemeMode.DARK,
+            webSearch = WebSearchConfig(provider = WebSearchProvider.TAVILY, apiKey = "tvly-secret"),
+            imageGen = ImageGenConfig(provider = ImageGenProvider.OPENAI, apiKey = "img-secret"),
+        ),
         includeSecrets = includeSecrets,
     )
 
@@ -64,6 +73,9 @@ class BackupCodecTest {
         assertEquals("# me", decoded.memories["people/me.md"])
         assertEquals(setOf("demo"), decoded.skills.keys)
         assertArrayEquals(attachmentBytes, decoded.attachments["att_1.png"])
+        assertEquals(ThemeMode.DARK, decoded.settings.themeMode)
+        assertEquals(WebSearchProvider.TAVILY, decoded.settings.webSearch.provider)
+        assertEquals("tvly-secret", decoded.settings.webSearch.apiKey)
         assertTrue(decoded.includeSecrets)
     }
 
@@ -73,8 +85,11 @@ class BackupCodecTest {
         assertEquals("", decoded.presets.single().apiKey)
         assertTrue(decoded.mcpServers.single().headers.isEmpty())
         assertEquals("", decoded.sshEnvironments.single().password)
+        assertEquals("", decoded.settings.webSearch.apiKey)
+        assertEquals("", decoded.settings.imageGen.apiKey)
+        assertEquals(ImageGenProvider.OPENAI, decoded.settings.imageGen.provider)
         val raw = String(encode(samplePayload(includeSecrets = false)), Charsets.ISO_8859_1)
-        assertTrue(!raw.contains("sk-secret") && !raw.contains("Bearer t"))
+        assertTrue(listOf("sk-secret", "Bearer t", "tvly-secret", "img-secret").none { raw.contains(it) })
     }
 
     @Test(expected = BackupFormatException::class)

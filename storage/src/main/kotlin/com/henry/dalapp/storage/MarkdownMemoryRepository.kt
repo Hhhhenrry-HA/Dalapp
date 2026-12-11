@@ -44,6 +44,18 @@ class MarkdownMemoryRepository(
         val (rel, file) = resolveSafeMarkdown(rawPath)
         file.parentFile?.mkdirs()
         file.writeText(content, Charsets.UTF_8)
+        val entity = indexEntityFor(rel, file, content)
+        memoryDao.upsert(entity)
+        entity
+    }
+
+    /** 备份恢复用：只解析目标文件与索引行，由调用方统一落盘与入库。 */
+    internal suspend fun prepareRestore(rawPath: String, content: String): Pair<File, MemoryDocEntity> {
+        val (rel, file) = resolveSafeMarkdown(rawPath)
+        return file to indexEntityFor(rel, file, content)
+    }
+
+    private suspend fun indexEntityFor(rel: String, file: File, content: String): MemoryDocEntity {
         val title = content.lineSequence()
             .firstOrNull { it.trim().startsWith("#") }
             ?.trim()
@@ -52,15 +64,13 @@ class MarkdownMemoryRepository(
             ?.takeIf { it.isNotBlank() }
             ?: file.nameWithoutExtension
         val existing = memoryDao.findByPath(rel)
-        val entity = MemoryDocEntity(
+        return MemoryDocEntity(
             rowid = existing?.rowid ?: 0L,
             path = rel,
             title = title,
             body = content,
             updatedAt = System.currentTimeMillis(),
         )
-        memoryDao.upsert(entity)
-        entity
     }
 
     suspend fun readMemory(rawPath: String): String? = withContext(Dispatchers.IO) {

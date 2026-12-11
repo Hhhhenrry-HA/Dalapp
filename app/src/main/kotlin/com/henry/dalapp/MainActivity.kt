@@ -110,6 +110,7 @@ class MainActivity : ComponentActivity() {
                             onToggleSpeak = vm::toggleSpeak,
                             onConsumeJumpTarget = vm::consumeJumpTarget,
                             onShowMessage = vm::showToast,
+                            onSaveImage = vm::saveImageToGallery,
                         )
 
                         DalappDestination.SEARCH -> MessageSearchScreen(

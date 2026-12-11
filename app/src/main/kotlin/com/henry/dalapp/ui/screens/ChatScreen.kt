@@ -115,6 +115,7 @@ import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.ui.ChatUiState
 import com.henry.dalapp.ui.DalappDestination
+import com.henry.dalapp.ui.GallerySaver
 import com.henry.dalapp.ui.PendingApproval
 import kotlinx.coroutines.launch
 import java.util.Calendar
@@ -145,6 +146,7 @@ fun ChatScreen(
     onToggleSpeak: (AgentMessage) -> Unit,
     onConsumeJumpTarget: () -> Unit,
     onShowMessage: (String) -> Unit,
+    onSaveImage: (MessageAttachment) -> Unit,
 ) {
     var inputText by remember { mutableStateOf("") }
     var expandedActionMessageId by remember { mutableStateOf<String?>(null) }
@@ -172,6 +174,26 @@ fun ChatScreen(
             voiceInput.launch(intent)
         } catch (e: ActivityNotFoundException) {
             onShowMessage("这台设备没有可用的语音识别服务")
+        }
+    }
+
+    var pendingGallerySave by remember { mutableStateOf<MessageAttachment?>(null) }
+    val galleryPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val target = pendingGallerySave
+        pendingGallerySave = null
+        if (target == null) return@rememberLauncherForActivityResult
+        if (granted) onSaveImage(target) else onShowMessage("未获得存储权限，无法保存到相册")
+    }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val saveImage: (MessageAttachment) -> Unit = { att ->
+        val permission = GallerySaver.legacyPermission
+        if (permission == null ||
+            androidx.core.content.ContextCompat.checkSelfPermission(context, permission) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            onSaveImage(att)
+        } else {
+            pendingGallerySave = att
+            galleryPermission.launch(permission)
         }
     }
 
@@ -342,6 +364,7 @@ fun ChatScreen(
                                         }
                                     },
                                     onSpeak = { onToggleSpeak(msg) },
+                                    onSaveImage = saveImage,
                                     onRegenerate = {
                                         expandedActionMessageId = null
                                         onRegenerateMessage(msg.id)
@@ -374,7 +397,7 @@ fun ChatScreen(
                                                 receipt = msg,
                                                 isRunning = false,
                                             )
-                                            MessageAttachmentsView(msg.attachments, alignEnd = false)
+                                            MessageAttachmentsView(msg.attachments, alignEnd = false, onSaveImage = saveImage)
                                         }
                                     }
                                 }
@@ -777,6 +800,7 @@ private fun AssistantBlock(
     isSpeaking: Boolean,
     onToggleActions: () -> Unit,
     onSpeak: () -> Unit,
+    onSaveImage: (MessageAttachment) -> Unit,
     onRegenerate: () -> Unit,
     onTranslate: () -> Unit,
     onDelete: () -> Unit,
@@ -838,7 +862,7 @@ private fun AssistantBlock(
                     val receipt = toolReceiptMap[call.providerId ?: call.id] ?: toolReceiptMap[call.id]
                     val isRunning = runningToolCall != null && (runningToolCall.id == call.id || runningToolCall.providerId == call.providerId)
                     ToolReceiptChip(call = call, receipt = receipt, isRunning = isRunning)
-                    receipt?.let { MessageAttachmentsView(it.attachments, alignEnd = false) }
+                    receipt?.let { MessageAttachmentsView(it.attachments, alignEnd = false, onSaveImage = onSaveImage) }
                 }
             }
             if (message.content.isNotBlank()) Spacer(Modifier.height(8.dp))

@@ -48,6 +48,7 @@ import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.storage.ConversationSummary
 import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.MemoryDocEntity
+import com.henry.dalapp.storage.RestoreIncompleteException
 import com.henry.dalapp.storage.UsageOverview
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -146,6 +147,7 @@ class DalappViewModel(
     private val imageGen: ImageGenClient,
     private val attachmentImporter: AttachmentImporter,
     private val speechOutput: SpeechOutput,
+    private val gallerySaver: GallerySaver,
     private val contentResolver: ContentResolver,
     private val workspace: LocalDirectoryWorkspace,
     private val localShell: LocalShellPort,
@@ -509,6 +511,19 @@ class DalappViewModel(
         viewModelScope.launch { attachmentImporter.discard(target) }
     }
 
+    fun saveImageToGallery(attachment: MessageAttachment) {
+        viewModelScope.launch {
+            try {
+                gallerySaver.save(attachment)
+                toastMessageFlow.value = "已保存到相册"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errorBannerFlow.value = "保存到相册失败：${e.message ?: "未知错误"}"
+            }
+        }
+    }
+
     fun toggleSpeak(message: AgentMessage) {
         if (speechOutput.speakingId.value == message.id) {
             speechOutput.stop()
@@ -569,6 +584,8 @@ class DalappViewModel(
                 toastMessageFlow.value = "已恢复 ${summary.conversations} 个对话$secretNote"
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: RestoreIncompleteException) {
+                errorBannerFlow.value = "恢复中断且未能完全撤回，部分附件、记忆、技能或设置可能已被备份内容替换：${e.message ?: "未知错误"}"
             } catch (e: Exception) {
                 errorBannerFlow.value = "恢复失败，现有数据未改动：${e.message ?: "未知错误"}"
             } finally {
@@ -1290,6 +1307,7 @@ class DalappViewModel(
                 imageGen = app.imageGen,
                 attachmentImporter = app.attachmentImporter,
                 speechOutput = app.speechOutput,
+                gallerySaver = app.gallerySaver,
                 contentResolver = app.contentResolver,
                 workspace = app.workspace,
                 localShell = app.localShell,

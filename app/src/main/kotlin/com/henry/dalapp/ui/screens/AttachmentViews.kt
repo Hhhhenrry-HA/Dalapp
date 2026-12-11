@@ -20,7 +20,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -118,16 +120,37 @@ fun AttachmentFileChip(
     }
 }
 
-/** 消息中的附件：图片直接预览，其余以文件条展示。 */
+/** 消息中的附件：图片直接预览，其余以文件条展示。提供 [onSaveImage] 时图片角落显示“保存到相册”。 */
 @Composable
-fun MessageAttachmentsView(attachments: List<MessageAttachment>, alignEnd: Boolean) {
+fun MessageAttachmentsView(
+    attachments: List<MessageAttachment>,
+    alignEnd: Boolean,
+    onSaveImage: ((MessageAttachment) -> Unit)? = null,
+) {
     if (attachments.isEmpty()) return
     androidx.compose.foundation.layout.Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         horizontalAlignment = if (alignEnd) Alignment.End else Alignment.Start,
     ) {
         for (att in attachments) {
-            if (att.kind == AttachmentKind.IMAGE) AttachmentImage(att, maxSize = 260.dp) else AttachmentFileChip(att)
+            if (att.kind != AttachmentKind.IMAGE) {
+                AttachmentFileChip(att)
+            } else if (onSaveImage == null) {
+                AttachmentImage(att, maxSize = 260.dp)
+            } else {
+                Box {
+                    AttachmentImage(att, maxSize = 260.dp)
+                    FilledTonalIconButton(
+                        onClick = { onSaveImage(att) },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .size(36.dp),
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = "保存到相册", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
         }
     }
 }

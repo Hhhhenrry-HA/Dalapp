@@ -10,10 +10,12 @@ import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.agent.SkillMarkdownCodec
 import com.henry.dalapp.env.SshEnvironmentConfig
 import androidx.room.withTransaction
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 data class ConversationSummary(
@@ -285,6 +287,7 @@ class DalappRepository(
             memories = memories,
             skills = skillRepo.listSkills().associate { it.id to SkillMarkdownCodec.format(it) },
             attachments = attachments,
+            settings = preferences.current().forBackup(),
             includeSecrets = includeSecrets,
         )
     }
@@ -292,53 +295,101 @@ class DalappRepository(
     /**
      * 合并式恢复：同 id 覆盖，本机多出的数据保留。
      * 备份不含密钥时，已有条目的密钥保持不变，不会被空值覆盖。
+     *
+     * 原子性：附件/记忆/技能文件先整体暂存再替换，随后写设置，最后在单个 Room 事务中写数据库。
+     * 任一步失败时，已替换的文件与设置都回滚到恢复前；回滚本身失败抛 [RestoreIncompleteException]。
      */
     internal suspend fun restoreFromBackup(payload: DalappBackupPayload) = writeMutex.withLock {
-        for ((name, bytes) in payload.attachments) attachmentStore.writeOwned(name, bytes)
-
-        db.withTransaction {
-            for (item in payload.conversations) {
-                convDao.upsert(
-                    ConversationEntity(
-                        id = item.id,
-                        title = item.title,
-                        presetId = item.presetId,
-                        reasoningLevel = item.reasoningLevel,
-                        approvalMode = item.approvalMode,
-                        workspacePath = item.workspacePath,
-                        pinned = item.pinned,
-                        createdAt = item.createdAt,
-                        updatedAt = item.updatedAt,
-                    ),
-                )
-                val entities = item.messages.mapIndexed { idx, msg ->
-                    msg.copy(
-                        attachments = msg.attachments.map { att ->
-                            att.copy(localPath = attachmentStore.pathFor(java.io.File(att.localPath).name))
-                        },
-                    ).toEntity(item.id, idx)
-                }
-                convDao.replaceMessages(item.id, entities, item.updatedAt)
-            }
-            for (preset in payload.presets) {
-                val keep = if (payload.includeSecrets) null else presetDao.findById(preset.id)?.toDomain()
-                presetDao.upsert((keep?.let { preset.copy(apiKey = it.apiKey) } ?: preset).toEntity())
-            }
-            for (mcp in payload.mcpServers) {
-                val keep = if (payload.includeSecrets) null else mcpDao.findById(mcp.id)?.toDomain()
-                mcpDao.upsert((keep?.let { mcp.copy(headers = it.headers) } ?: mcp).toEntity())
-            }
-            for (ssh in payload.sshEnvironments) {
-                val keep = if (payload.includeSecrets) null else sshDao.findById(ssh.id)?.toDomain()
-                val merged = keep?.let {
-                    ssh.copy(password = it.password, privateKeyPem = it.privateKeyPem, passphrase = it.passphrase)
-                } ?: ssh
-                sshDao.upsert(merged.toEntity())
-            }
+        val files = StagedFileWrites()
+        for ((name, bytes) in payload.attachments) files.put(attachmentStore.fileFor(name), bytes)
+        val memoryRows = payload.memories.map { (path, body) ->
+            val (file, row) = memoryRepo.prepareRestore(path, body)
+            files.put(file, body.toByteArray(Charsets.UTF_8))
+            row
+        }
+        for ((id, raw) in payload.skills) {
+            val (file, text) = skillRepo.prepareSave(SkillMarkdownCodec.parse(id, raw))
+            files.put(file, text.toByteArray(Charsets.UTF_8))
         }
 
-        for ((path, body) in payload.memories) memoryRepo.writeMemory(path, body)
-        for ((id, raw) in payload.skills) skillRepo.saveSkill(SkillMarkdownCodec.parse(id, raw))
+        val settingsBefore = preferences.current()
+        val applied = files.apply()
+        var settingsWritten = false
+        try {
+            preferences.update { current -> mergeRestoredSettings(current, payload) }
+            settingsWritten = true
+            db.withTransaction { restoreRows(payload, memoryRows) }
+        } catch (e: Throwable) {
+            // 取消也要回滚完；回滚不可再被取消打断。
+            withContext(NonCancellable) {
+                var settingsRollbackFailure: Throwable? = null
+                if (settingsWritten) {
+                    try {
+                        preferences.update { settingsBefore }
+                    } catch (rollbackError: Throwable) {
+                        settingsRollbackFailure = rollbackError
+                    }
+                }
+                applied.rollback(e)
+                if (settingsRollbackFailure != null) {
+                    throw RestoreIncompleteException(e).apply { addSuppressed(settingsRollbackFailure) }
+                }
+            }
+            throw e
+        }
+        applied.finish()
+    }
+
+    private fun mergeRestoredSettings(current: AppSettings, payload: DalappBackupPayload): AppSettings {
+        val restored = payload.settings.copy(lastConversationId = current.lastConversationId)
+        if (payload.includeSecrets) return restored
+        return restored.copy(
+            webSearch = restored.webSearch.copy(apiKey = current.webSearch.apiKey),
+            imageGen = restored.imageGen.copy(apiKey = current.imageGen.apiKey),
+        )
+    }
+
+    private suspend fun restoreRows(payload: DalappBackupPayload, memoryRows: List<MemoryDocEntity>) {
+        for (item in payload.conversations) {
+            convDao.upsert(
+                ConversationEntity(
+                    id = item.id,
+                    title = item.title,
+                    presetId = item.presetId,
+                    reasoningLevel = item.reasoningLevel,
+                    approvalMode = item.approvalMode,
+                    workspacePath = item.workspacePath,
+                    pinned = item.pinned,
+                    createdAt = item.createdAt,
+                    updatedAt = item.updatedAt,
+                ),
+            )
+            val entities = item.messages.mapIndexed { idx, msg ->
+                msg.copy(
+                    attachments = msg.attachments.map { att ->
+                        att.copy(localPath = attachmentStore.pathFor(java.io.File(att.localPath).name))
+                    },
+                ).toEntity(item.id, idx)
+            }
+            convDao.replaceMessages(item.id, entities, item.updatedAt)
+        }
+        for (preset in payload.presets) {
+            val keep = if (payload.includeSecrets) null else presetDao.findById(preset.id)?.toDomain()
+            presetDao.upsert((keep?.let { preset.copy(apiKey = it.apiKey) } ?: preset).toEntity())
+        }
+        for (mcp in payload.mcpServers) {
+            val keep = if (payload.includeSecrets) null else mcpDao.findById(mcp.id)?.toDomain()
+            mcpDao.upsert((keep?.let { mcp.copy(headers = it.headers) } ?: mcp).toEntity())
+        }
+        for (ssh in payload.sshEnvironments) {
+            val keep = if (payload.includeSecrets) null else sshDao.findById(ssh.id)?.toDomain()
+            val merged = keep?.let {
+                ssh.copy(password = it.password, privateKeyPem = it.privateKeyPem, passphrase = it.passphrase)
+            } ?: ssh
+            sshDao.upsert(merged.toEntity())
+        }
+        val memoryDao = db.memoryDao()
+        for (row in memoryRows) memoryDao.upsert(row)
     }
 }
 
@@ -355,9 +406,10 @@ class AttachmentStore(val root: java.io.File) {
         return file.takeIf { it.isFile && it.parentFile == root.canonicalFile }
     }
 
-    fun writeOwned(fileName: String, bytes: ByteArray) {
+    /** 目录内文件名对应的目标文件；名称逃逸出目录时拒绝。 */
+    fun fileFor(fileName: String): java.io.File {
         val target = java.io.File(root, fileName).canonicalFile
         require(target.parentFile == root.canonicalFile) { "Invalid attachment name: $fileName" }
-        target.writeBytes(bytes)
+        return target
     }
 }

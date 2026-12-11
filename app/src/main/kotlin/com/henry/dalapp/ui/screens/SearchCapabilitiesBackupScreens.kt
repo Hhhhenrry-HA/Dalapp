@@ -380,7 +380,7 @@ fun BackupScreen(
             item {
                 SectionCard(
                     title = "导出备份",
-                    subtitle = "把对话、附件、模型预设、记忆、技能、MCP 与 SSH 配置打包成一个 ZIP 文件。",
+                    subtitle = "把对话、附件、模型预设、记忆、技能、MCP 与 SSH 配置，以及外观、联网、生图与语音设置打包成一个 ZIP 文件。",
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -404,8 +404,8 @@ fun BackupScreen(
             item {
                 SectionCard(
                     title = "从备份恢复",
-                    subtitle = "恢复前会先完整校验文件，损坏或被改动的备份会被拒绝，现有数据不受影响。" +
-                        "校验通过后，备份中的条目会覆盖同一条目，本机其他数据保留。",
+                    subtitle = "恢复前会先完整校验文件，损坏或被改动的备份会被拒绝；恢复中途出错会整体撤回，现有数据不受影响。" +
+                        "校验通过后，备份中的条目会覆盖同一条目、设置整体替换，本机其他数据保留。",
                 ) {
                     FilledTonalButton(
                         onClick = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream")) },

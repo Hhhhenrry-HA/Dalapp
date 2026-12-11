@@ -3,6 +3,9 @@ package com.henry.dalapp.ui
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
 import com.henry.dalapp.agent.AttachmentKind
@@ -76,6 +79,47 @@ class AttachmentImporter(
         resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) c.getString(0) else null
         }
+}
+
+/**
+ * 把消息中的图片附件复制到系统相册（Pictures/Dalapp）。
+ * Android 10+ 走 MediaStore 分区存储，无需权限；Android 8–9 需调用方先取得 WRITE_EXTERNAL_STORAGE。
+ */
+class GallerySaver(
+    private val resolver: ContentResolver,
+    private val store: AttachmentStore,
+) {
+    suspend fun save(attachment: MessageAttachment) = withContext(Dispatchers.IO) {
+        val source = store.resolveOwned(attachment.localPath) ?: throw IllegalStateException("图片文件已不存在")
+        val mime = attachment.mimeType.takeIf { it.startsWith("image/") } ?: "image/png"
+        val values = android.content.ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, attachment.name.ifBlank { source.name })
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Dalapp")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("系统相册拒绝写入")
+        try {
+            val out = resolver.openOutputStream(uri) ?: throw IllegalStateException("系统相册拒绝写入")
+            out.use { o -> source.inputStream().use { it.copyTo(o) } }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                resolver.update(uri, android.content.ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+            }
+        } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            throw e
+        }
+        Unit
+    }
+
+    companion object {
+        /** Android 9 及以下写入相册需要的运行时权限；更高版本为 null。 */
+        val legacyPermission: String? =
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) android.Manifest.permission.WRITE_EXTERNAL_STORAGE else null
+    }
 }
 
 /** 系统 TextToSpeech 朗读；同一时间只朗读一条消息。 */

@@ -17,7 +17,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-const val DALAPP_BACKUP_FORMAT = "dalapp-backup-v1"
+const val DALAPP_BACKUP_FORMAT = "dalapp-backup-v2"
 
 private const val MAX_ENTRY_BYTES = 64L * 1024 * 1024
 private const val MAX_TOTAL_BYTES = 512L * 1024 * 1024
@@ -53,6 +53,7 @@ data class DalappBackupPayload(
     val memories: Map<String, String> = emptyMap(),
     val skills: Map<String, String> = emptyMap(),
     val attachments: Map<String, ByteArray> = emptyMap(),
+    val settings: AppSettings = AppSettings(),
     val includeSecrets: Boolean = false,
 )
 
@@ -80,8 +81,14 @@ private fun DalappBackupPayload.summary() = BackupSummary(
 
 class BackupFormatException(message: String) : IllegalArgumentException(message)
 
+/** 备份中的应用设置：凭据按 includeSecrets 剔除；本机界面指针（上次打开的对话）不属于备份。 */
+internal fun AppSettings.forBackup(): AppSettings = copy(lastConversationId = null)
+
+internal fun AppSettings.withoutSecrets(): AppSettings =
+    copy(webSearch = webSearch.copy(apiKey = ""), imageGen = imageGen.copy(apiKey = ""))
+
 /**
- * `dalapp-backup-v1` 编解码：纯函数，不触碰数据库或磁盘。
+ * `dalapp-backup-v2` 编解码（v1 仅存在于未发布的开发构建，不予支持）：纯函数，不触碰数据库或磁盘。
  * 读取时先完整解析并逐条校验 SHA-256，任何缺失、多余、篡改条目都在写入前拒绝。
  */
 object DalappBackupCodec {
@@ -94,12 +101,14 @@ object DalappBackupCodec {
         } else {
             payload.sshEnvironments.map { it.copy(password = "", privateKeyPem = "", passphrase = "") }
         }
+        val settings = if (payload.includeSecrets) payload.settings else payload.settings.withoutSecrets()
 
         val entries = LinkedHashMap<String, ByteArray>()
         entries[ENTRY_CONVERSATIONS] = AgentJson.encodeToString(payload.conversations).toByteArray(Charsets.UTF_8)
         entries[ENTRY_PRESETS] = AgentJson.encodeToString(presets).toByteArray(Charsets.UTF_8)
         entries[ENTRY_MCP] = AgentJson.encodeToString(mcps).toByteArray(Charsets.UTF_8)
         entries[ENTRY_SSH] = AgentJson.encodeToString(sshes).toByteArray(Charsets.UTF_8)
+        entries[ENTRY_SETTINGS] = AgentJson.encodeToString(settings).toByteArray(Charsets.UTF_8)
         for ((path, content) in payload.memories) {
             entries[DIR_MEMORIES + requireSafeRelPath(path)] = content.toByteArray(Charsets.UTF_8)
         }
@@ -127,7 +136,7 @@ object DalappBackupCodec {
                 zos.closeEntry()
             }
         }
-        return payload.copy(presets = presets, mcpServers = mcps, sshEnvironments = sshes).summary()
+        return payload.copy(presets = presets, mcpServers = mcps, sshEnvironments = sshes, settings = settings).summary()
     }
 
     fun read(input: InputStream): DalappBackupPayload {
@@ -173,6 +182,7 @@ object DalappBackupCodec {
                 presets = AgentJson.decodeFromString(text(ENTRY_PRESETS)),
                 mcpServers = AgentJson.decodeFromString(text(ENTRY_MCP)),
                 sshEnvironments = AgentJson.decodeFromString(text(ENTRY_SSH)),
+                settings = AgentJson.decodeFromString(text(ENTRY_SETTINGS)),
                 memories = memories,
                 skills = skills,
                 attachments = attachments,
@@ -233,6 +243,7 @@ object DalappBackupCodec {
     private const val ENTRY_PRESETS = "presets.json"
     private const val ENTRY_MCP = "mcp_servers.json"
     private const val ENTRY_SSH = "ssh_environments.json"
+    private const val ENTRY_SETTINGS = "settings.json"
     private const val DIR_MEMORIES = "memories/"
     private const val DIR_SKILLS = "skills/"
     private const val DIR_ATTACHMENTS = "attachments/"
@@ -245,7 +256,7 @@ class DalappBackupManager internal constructor(
         DalappBackupCodec.write(repo.snapshotForBackup(includeSecrets), output)
     }
 
-    /** 先完整读取并校验，校验通过后才写入；数据库部分在单个事务内完成。 */
+    /** 先完整读取并校验，校验通过后才写入；文件、设置与数据库任一步失败都整体回滚。 */
     suspend fun import(input: InputStream): BackupSummary = withContext(Dispatchers.IO) {
         val payload = DalappBackupCodec.read(input)
         repo.restoreFromBackup(payload)

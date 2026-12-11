@@ -11,6 +11,7 @@ import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.env.LocalShellPort
 import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.ui.AttachmentImporter
+import com.henry.dalapp.ui.GallerySaver
 import com.henry.dalapp.ui.SpeechOutput
 import java.io.File
 
@@ -31,6 +32,8 @@ class DalappApplication : Application() {
     lateinit var imageGen: ImageGenClient
         private set
     lateinit var attachmentImporter: AttachmentImporter
+        private set
+    lateinit var gallerySaver: GallerySaver
         private set
     lateinit var speechOutput: SpeechOutput
         private set
@@ -53,6 +56,7 @@ class DalappApplication : Application() {
         webTools = WebToolsClient()
         imageGen = ImageGenClient(repository.attachmentStore.root)
         attachmentImporter = AttachmentImporter(contentResolver, repository.attachmentStore)
+        gallerySaver = GallerySaver(contentResolver, repository.attachmentStore)
         speechOutput = SpeechOutput(this)
         workspace = LocalDirectoryWorkspace(workspaceDir)
         localShell = LocalShellPort(workspaceDir, displayName = workspace.status.name)

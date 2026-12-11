@@ -179,12 +179,19 @@ class MarkdownSkillRepository(private val rootDir: File) {
     }
 
     fun saveSkill(skill: SkillDocument): SkillDocument {
-        val normalizedId = safeId(skill.id)
-        val normalized = skill.copy(id = normalizedId, updatedAt = System.currentTimeMillis())
-        val file = fileFor(normalizedId)
-        file.writeText(SkillMarkdownCodec.format(normalized), Charsets.UTF_8)
+        val normalized = normalize(skill)
+        fileFor(normalized.id).writeText(SkillMarkdownCodec.format(normalized), Charsets.UTF_8)
         return normalized
     }
+
+    /** 备份恢复用：返回目标文件与规范化后的文件内容，由调用方统一落盘。 */
+    fun prepareSave(skill: SkillDocument): Pair<File, String> {
+        val normalized = normalize(skill)
+        return fileFor(normalized.id) to SkillMarkdownCodec.format(normalized)
+    }
+
+    private fun normalize(skill: SkillDocument): SkillDocument =
+        skill.copy(id = safeId(skill.id), updatedAt = System.currentTimeMillis())
 
     fun deleteSkill(id: String): Boolean {
         val file = runCatching { fileFor(id) }.getOrNull() ?: return false

@@ -27,6 +27,7 @@ import com.henry.dalapp.ui.screens.EnvironmentsScreen
 import com.henry.dalapp.ui.screens.McpServersScreen
 import com.henry.dalapp.ui.screens.MemoryAndPersonaScreen
 import com.henry.dalapp.ui.screens.PresetsScreen
+import com.henry.dalapp.ui.screens.SettingsHubScreen
 import com.henry.dalapp.ui.screens.SettingsScreen
 import com.henry.dalapp.ui.screens.SkillsScreen
 import com.henry.dalapp.ui.screens.TerminalScreen
@@ -60,7 +61,7 @@ class MainActivity : ComponentActivity() {
                 if (drawerState.isOpen) {
                     scope.launch { drawerState.close() }
                 } else {
-                    vm.navigate(DalappDestination.CHAT)
+                    vm.navigateBack()
                 }
             }
 
@@ -126,26 +127,26 @@ class MainActivity : ComponentActivity() {
                             onSearch = vm::searchMessages,
                             onOpenConversation = vm::selectConversation,
                             onOpenHit = vm::openSearchHit,
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                         )
 
                         DalappDestination.CAPABILITIES -> CapabilitiesScreen(
                             settings = state.settings,
                             onUpdate = vm::updateSettings,
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                         )
 
                         DalappDestination.BACKUP -> BackupScreen(
                             busy = state.media.backupBusy,
                             onExport = vm::exportBackup,
                             onImport = vm::importBackup,
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                         )
 
                         DalappDestination.PRESETS -> PresetsScreen(
                             profiles = state.providerProfiles,
                             activePresetId = state.activePreset?.id,
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                             onSelectPreset = { preset ->
                                 vm.selectPresetForCurrent(preset)
                                 vm.navigate(DalappDestination.CHAT)
@@ -162,7 +163,7 @@ class MainActivity : ComponentActivity() {
                             onSavePersona = vm::savePersona,
                             onSaveMemory = vm::saveMemoryDoc,
                             onDeleteMemory = vm::deleteMemoryDoc,
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                         )
 
                         DalappDestination.SKILLS -> SkillsScreen(
@@ -171,7 +172,7 @@ class MainActivity : ComponentActivity() {
                             onSaveSkill = vm::saveSkill,
                             onToggleSkill = vm::toggleSkillEnabled,
                             onDeleteSkill = vm::deleteSkill,
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                         )
 
                         DalappDestination.MCP -> McpServersScreen(
@@ -180,7 +181,7 @@ class MainActivity : ComponentActivity() {
                             onSaveServer = vm::saveMcpServer,
                             onDeleteServer = vm::deleteMcpServer,
                             onRefreshServer = vm::refreshMcpServerTools,
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                         )
 
                         DalappDestination.WORKSPACE -> WorkspaceScreen(
@@ -196,7 +197,7 @@ class MainActivity : ComponentActivity() {
                             saveMemory = vm::saveMemoryDoc,
                             deleteMemory = vm::deleteMemoryDoc,
                             onQuoteToChat = vm::insertDraftSnippet,
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                         )
 
                         DalappDestination.ENVIRONMENTS -> EnvironmentsScreen(
@@ -208,7 +209,7 @@ class MainActivity : ComponentActivity() {
                             onTestSsh = vm::testSshConnection,
                             onOpenTerminal = { vm.navigate(DalappDestination.TERMINAL) },
                             onOpenFiles = { vm.navigate(DalappDestination.WORKSPACE) },
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                         )
 
                         DalappDestination.TERMINAL -> TerminalScreen(
@@ -218,20 +219,26 @@ class MainActivity : ComponentActivity() {
                             onSendRaw = vm::sendTerminalRaw,
                             onClear = vm::clearTerminalOutput,
                             onCloseSession = vm::closeTerminalSession,
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                         )
 
                         DalappDestination.DIAGNOSTICS -> DiagnosticsScreen(
                             usage = state.usageOverview,
                             logs = state.requestLogs,
                             onClearLogs = vm::clearRequestLogs,
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                         )
 
-                        DalappDestination.SETTINGS -> SettingsScreen(
+                        DalappDestination.SETTINGS -> SettingsHubScreen(
+                            state = state,
+                            onNavigate = vm::navigate,
+                            onBack = vm::navigateBack,
+                        )
+
+                        DalappDestination.APPEARANCE -> SettingsScreen(
                             settings = state.settings,
                             onUpdate = vm::updateSettings,
-                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                            onBack = vm::navigateBack,
                         )
                     }
                 }

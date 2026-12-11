@@ -83,6 +83,7 @@ enum class DalappDestination {
     TERMINAL,
     DIAGNOSTICS,
     SETTINGS,
+    APPEARANCE,
     SEARCH,
     CAPABILITIES,
     BACKUP,
@@ -182,6 +183,8 @@ class DalappViewModel(
     }
 
     private val destinationFlow = MutableStateFlow(DalappDestination.CHAT)
+    // 页面返回栈只活在本次运行内
+    private val backStack = ArrayDeque<DalappDestination>()
     private val activeConvIdFlow = MutableStateFlow<String?>(null)
     private val streamingMessageFlow = MutableStateFlow<AgentMessage?>(null)
     private val runningToolFlow = MutableStateFlow<ToolCall?>(null)
@@ -378,10 +381,23 @@ class DalappViewModel(
     }
 
     fun navigate(destination: DalappDestination) {
+        val current = destinationFlow.value
+        if (destination == current) return
+        if (destination == DalappDestination.CHAT) backStack.clear() else backStack.addLast(current)
         destinationFlow.value = destination
         if (destination == DalappDestination.MEMORY_PERSONA) {
             refreshMemories()
         }
+    }
+
+    /** 返回上一页；栈空时回聊天。 */
+    fun navigateBack() {
+        destinationFlow.value = backStack.removeLastOrNull() ?: DalappDestination.CHAT
+    }
+
+    private fun returnToChat() {
+        backStack.clear()
+        destinationFlow.value = DalappDestination.CHAT
     }
 
     fun clearError() {
@@ -395,7 +411,7 @@ class DalappViewModel(
     fun selectConversation(id: String) {
         if (isGeneratingFlow.value) stopGeneration()
         activeConvIdFlow.value = id
-        destinationFlow.value = DalappDestination.CHAT
+        returnToChat()
         viewModelScope.launch {
             repo.preferences.update { it.copy(lastConversationId = id) }
         }
@@ -404,7 +420,7 @@ class DalappViewModel(
     fun startNewConversation() {
         if (isGeneratingFlow.value) stopGeneration()
         activeConvIdFlow.value = null
-        destinationFlow.value = DalappDestination.CHAT
+        returnToChat()
         errorBannerFlow.value = null
     }
 
@@ -972,7 +988,7 @@ class DalappViewModel(
 
     fun insertDraftSnippet(snippet: String) {
         draftInsertionFlow.value = snippet
-        destinationFlow.value = DalappDestination.CHAT
+        returnToChat()
     }
 
     fun consumeDraftInsertion(): String? {

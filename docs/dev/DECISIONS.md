@@ -38,7 +38,7 @@
   - 删掉 `WebToolsClient` 的提供方后，编译报 `[Metro/MissingBinding]`，并给出完整依赖链（`viewModelProviders → DalappViewModel → WebToolsClient`）。
   - 写法要点：图的创建用 `createGraphFactory<AppGraph.Factory>().create(app)`；Metro 会自己在 companion 上生成创建方法，手写同名 companion 方法会冲突。
   - 开 R8 能打出包（2.7 MB），但 R8 移除了 284 个 JSch 类；JSch 靠反射加载加密算法，SSH 很可能在运行时失败。这是 R8 本身的问题，与 Metro 无关，见 #7。
-  - **未验证：真机运行。** 本机没有连接设备，也没装模拟器。
+  - ~~未验证：真机运行。~~ 2026-12-12 主人真机确认能启动、能聊天，已合并进 `main`。
 
 ## 6. 先重做架构，再补功能（2026-12-11）
 
@@ -49,3 +49,10 @@
 - 试开 `isMinifyEnabled = true` 时，R8 移除了 284 个 JSch 类，JSch 的 jar 里没有自带 keep 规则。
 - 开 R8 时必须一起做：补 JSch（以及 BouncyCastle、kotlinx.serialization 等反射用法）的 keep 规则，并在真机上验证 SSH、备份、各家协议都能用。
 - 目前 release 仍是 `isMinifyEnabled = false`。
+
+## 8. 有子表的父表禁止用 `OnConflictStrategy.REPLACE`（2026-12-12）
+
+- SQLite 的 REPLACE 是先删旧行再插入，会触发子表的 `ON DELETE CASCADE`。曾因此导致切换模型后整段聊天记录被删。
+- 有外键子表的父表（`conversations`、`provider_profiles`，以及以后新增的）一律用 Room `@Upsert`。没有子表的表用 REPLACE 不受影响。
+- 由 `ParentUpdateKeepsChildrenTest` 守护；新增父表时在该测试里加一条。
+- 依据：[SQLite ON CONFLICT](https://www.sqlite.org/lang_conflict.html)。

@@ -9,6 +9,7 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.Upsert
 import androidx.room.migration.Migration
 import com.henry.dalapp.agent.ModelListAuth
 import androidx.sqlite.db.SupportSQLiteDatabase
@@ -50,7 +51,7 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations WHERE title LIKE '%' || :query || '%' ORDER BY updatedAt DESC LIMIT 50")
     suspend fun searchByTitle(query: String): List<ConversationEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: ConversationEntity)
 
     @Query("DELETE FROM conversations WHERE id = :id")
@@ -114,7 +115,7 @@ interface ProviderProfileDao {
     @Query("SELECT * FROM provider_models WHERE profileId = :profileId ORDER BY sortOrder ASC, displayName ASC")
     suspend fun getModelsForProfile(profileId: String): List<ProviderModelEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertProfile(entity: ProviderProfileEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)

@@ -1,43 +1,38 @@
 # 当前状态
 
-最后更新：2026-12-11
+最后更新：2026-12-12
 
-## 已发布
+## 分支与提交
 
-- 最新提交 `09814fc`，共 10 个提交；推送到 `main` 会自动发布（见 AGENTS.md）。已提交代码的数据库版本是 3。
-- 本文档之前的历史只能从 `git log` 还原，细节不全。
+- `main`：最新提交 `b66fc91`（开发文档），上一个 `0b7ec41`（供应商多模型、协议层拆分、Claude 版本规则、模型列表鉴权与分页、第二个缓存断点）。**均未推送**；推送到 `main` 会自动发布（见 AGENTS.md）。
+- `spike/metro`：从 `main` 拉出，接入 Metro，见下。
+- 数据库版本 4，3→4 迁移**尚未发布**，发布前还能改。
+- 协议层改动只用模拟响应测过，没连真实官方接口或中转验证。
 
-## 未提交的改动（全部测试 68 个通过，release 打包通过）
+## 进行中：Metro 验证（分支 `spike/metro`，未提交）
 
-1. **供应商改为「供应商 + 多个模型」**：新增 `ProviderProfile`、`ProviderModel`；数据库 3→4 迁移（建 `provider_profiles`、`provider_models`，迁移旧 `model_presets` 后删表）。**迁移未发布**，发布前还能改。
-2. **协议层拆分**：`ProviderAdapters.kt` 拆成 `OpenAiChatAdapter`、`OpenAiResponsesAdapter`、`AnthropicAdapter`、`GoogleGeminiAdapter`/`GoogleGeminiProtocol`、`ProviderTransport`、`ProviderProtocolRules`、`ModelCapabilities`、`DirectLlmClient`。
-3. **Claude 别名与按版本的思考规则**：识别 `L/claude-opus-5-5`、`claude-opus-5.5`、Bedrock ID、日期后缀等。
-4. **模型列表鉴权**：见 DECISIONS #1。
-5. **Anthropic 模型列表分页**：见 DECISIONS #2。
-6. **Anthropic 第二个缓存断点**：见 DECISIONS #3。
-7. 供应商页、聊天页相应改动。
+结果见 DECISIONS #5。改动：
 
-以上都只用模拟响应测过，没连真实官方接口或中转验证。
+- 加入 Metro 1.6.1 插件与 `metrox-viewmodel-compose`。
+- 新增 `app/.../di/AppGraph.kt`：全部单例依赖的提供方，加 ViewModel 工厂。
+- `DalappApplication` 只剩创建依赖图；`DalappViewModel` 改为 `@Inject` 注入，删掉手写的 Factory。
+- 68 个测试通过，release 打包通过。
+
+**等主人在真机上装一次**：确认能启动、能聊天。通过后合并到 `main`，开始搭模块骨架。
 
 ## 下一步
 
-**Metro 验证**（DECISIONS #5），之后按 ARCHITECTURE「迁移顺序」重做架构。验证内容：
-
-1. Kotlin 2.4.21 + AGP 9.4.0 + Metro 1.6.1 + `metrox-viewmodel-compose` 能否编译；
-2. 把一个 ViewModel 改成注入，故意删一个依赖，确认编译期报错；
-3. 开 R8 后 release 包能否正常运行。
-
-主人尚未回复「可以开始验证」。
+1. 真机确认 `spike/metro` → 合并。
+2. 按 ARCHITECTURE「迁移顺序」搭模块骨架、Navigation 3、设计系统。
 
 ## 待主人决定
 
-- 是否先提交当前未提交的改动，再开始架构重做（建议先提交，重做从干净的基线开始）。
 - FEATURE_GAPS 里哪些功能要做、优先级。
 - OpenAI Responses 是否发 `store: false`（之前讨论过，未定）。
-- Milestone 3 目标（附件、联网、生图、语音、备份、Markdown、搜索）已在提交 `567a1d2` 完成；会话里的目标记录还停在 active，是否关闭。
 
 ## 暂不做
 
 - 聊天请求 Bearer 鉴权（主人：没遇到）。
 - 工具结果图片挪进 `tool_result`（DECISIONS #4）。
+- 开 R8（DECISIONS #7，需先补 keep 规则并真机验证）。
 - 修改 LittleWhiteBox 代码（只做了分析）。

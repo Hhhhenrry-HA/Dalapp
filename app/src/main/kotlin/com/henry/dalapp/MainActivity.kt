@@ -41,7 +41,7 @@ class MainActivity : ComponentActivity() {
         val app = application as DalappApplication
 
         setContent {
-            val vm: DalappViewModel = viewModel(factory = DalappViewModel.Factory(app))
+            val vm: DalappViewModel = viewModel(factory = app.graph.metroViewModelFactory)
             val state by vm.uiState.collectAsStateWithLifecycle()
             val updateCheckState by vm.updateChecker.checkState.collectAsStateWithLifecycle()
             val updateInstallState by vm.updateChecker.installState.collectAsStateWithLifecycle()

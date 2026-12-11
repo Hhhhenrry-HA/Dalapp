@@ -33,7 +33,19 @@
 - Metro 1.6.1（2026-12-02）：Kotlin 编译器插件，不走 KSP；兼容表写明 2.4.20 由 1.2.0 起支持（[compatibility](https://raw.githubusercontent.com/ZacSweers/metro/main/docs/compatibility.md)）；缺依赖编译期报错；有 `metrox-viewmodel-compose`。
 - 不选原项目的 Koin：依赖错误到运行时才暴露。
 - **状态：待验证。** 2.4.21 不在兼容表里，按文档会落到 2.4.20 的兼容实现，必须实际编译确认。验证内容见 STATUS「下一步」。验证不过再议 Hilt。
+- **验证结果（2026-12-12，分支 `spike/metro`）：编译期部分通过。**
+  - Kotlin 2.4.21 + AGP 9.4.0 + Metro 1.6.1 + `metrox-viewmodel-compose` 正常编译，68 个测试通过，release 打包通过。
+  - 删掉 `WebToolsClient` 的提供方后，编译报 `[Metro/MissingBinding]`，并给出完整依赖链（`viewModelProviders → DalappViewModel → WebToolsClient`）。
+  - 写法要点：图的创建用 `createGraphFactory<AppGraph.Factory>().create(app)`；Metro 会自己在 companion 上生成创建方法，手写同名 companion 方法会冲突。
+  - 开 R8 能打出包（2.7 MB），但 R8 移除了 284 个 JSch 类；JSch 靠反射加载加密算法，SSH 很可能在运行时失败。这是 R8 本身的问题，与 Metro 无关，见 #7。
+  - **未验证：真机运行。** 本机没有连接设备，也没装模拟器。
 
 ## 6. 先重做架构，再补功能（2026-12-11）
 
 - 主人确认：先按 ARCHITECTURE 的目标结构重组，迁移期间不加功能、不改行为；之后在新结构里补 FEATURE_GAPS 里的功能。
+
+## 7. 开 R8 需要先补 keep 规则（2026-12-12）
+
+- 试开 `isMinifyEnabled = true` 时，R8 移除了 284 个 JSch 类，JSch 的 jar 里没有自带 keep 规则。
+- 开 R8 时必须一起做：补 JSch（以及 BouncyCastle、kotlinx.serialization 等反射用法）的 keep 规则，并在真机上验证 SSH、备份、各家协议都能用。
+- 目前 release 仍是 `isMinifyEnabled = false`。

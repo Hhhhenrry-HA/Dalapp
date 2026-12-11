@@ -54,6 +54,10 @@ import com.henry.dalapp.storage.MemoryDocEntity
 import com.henry.dalapp.storage.RestoreIncompleteException
 import com.henry.dalapp.storage.UsageOverview
 import com.henry.dalapp.update.UpdateChecker
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.ContributesIntoMap
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -142,6 +146,9 @@ data class MediaUiState(
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
+@Inject
+@ViewModelKey
+@ContributesIntoMap(AppScope::class)
 class DalappViewModel(
     private val repo: DalappRepository,
     private val llmClient: DirectLlmClient,
@@ -1327,25 +1334,4 @@ class DalappViewModel(
         val sshEnvironments: List<SshEnvironmentConfig>,
         val terminal: TerminalUiState,
     )
-
-    class Factory(private val app: DalappApplication) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return DalappViewModel(
-                repo = app.repository,
-                llmClient = app.llmClient,
-                runner = app.agentRunner,
-                compactor = app.compactor,
-                mcpClient = app.mcpClient,
-                webTools = app.webTools,
-                imageGen = app.imageGen,
-                attachmentImporter = app.attachmentImporter,
-                speechOutput = app.speechOutput,
-                gallerySaver = app.gallerySaver,
-                contentResolver = app.contentResolver,
-                workspace = app.workspace,
-                localShell = app.localShell,
-            ) as T
-        }
-    }
 }

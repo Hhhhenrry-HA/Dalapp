@@ -1,0 +1,83 @@
+package com.henry.dalapp.di
+
+import android.app.Application
+import android.content.ContentResolver
+import androidx.lifecycle.ViewModel
+import com.henry.dalapp.agent.AgentRunner
+import com.henry.dalapp.agent.ContextCompactor
+import com.henry.dalapp.agent.DirectLlmClient
+import com.henry.dalapp.agent.ImageGenClient
+import com.henry.dalapp.agent.McpHttpClient
+import com.henry.dalapp.agent.WebToolsClient
+import com.henry.dalapp.env.LocalDirectoryWorkspace
+import com.henry.dalapp.env.LocalShellPort
+import com.henry.dalapp.storage.DalappRepository
+import com.henry.dalapp.ui.AttachmentImporter
+import com.henry.dalapp.ui.GallerySaver
+import com.henry.dalapp.ui.SpeechOutput
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.DependencyGraph
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.Provides
+import dev.zacsweers.metro.SingleIn
+import dev.zacsweers.metrox.viewmodel.ManualViewModelAssistedFactory
+import dev.zacsweers.metrox.viewmodel.MetroViewModelFactory
+import dev.zacsweers.metrox.viewmodel.ViewModelAssistedFactory
+import dev.zacsweers.metrox.viewmodel.ViewModelGraph
+import java.io.File
+import kotlin.reflect.KClass
+
+@DependencyGraph(AppScope::class)
+interface AppGraph : ViewModelGraph {
+
+    @DependencyGraph.Factory
+    fun interface Factory {
+        fun create(@Provides application: Application): AppGraph
+    }
+
+    @Provides fun contentResolver(app: Application): ContentResolver = app.contentResolver
+
+    @Provides @SingleIn(AppScope::class)
+    fun repository(app: Application): DalappRepository = DalappRepository.create(
+        app,
+        File(app.filesDir, "memories"),
+        File(app.filesDir, "skills"),
+        File(app.filesDir, "attachments"),
+    )
+
+    @Provides @SingleIn(AppScope::class) fun llmClient(): DirectLlmClient = DirectLlmClient()
+    @Provides @SingleIn(AppScope::class) fun agentRunner(llm: DirectLlmClient): AgentRunner = AgentRunner(llm)
+    @Provides @SingleIn(AppScope::class) fun compactor(llm: DirectLlmClient): ContextCompactor = ContextCompactor(llm)
+    @Provides @SingleIn(AppScope::class) fun mcpClient(): McpHttpClient = McpHttpClient()
+    @Provides @SingleIn(AppScope::class) fun webTools(): WebToolsClient = WebToolsClient()
+
+    @Provides @SingleIn(AppScope::class)
+    fun imageGen(repo: DalappRepository): ImageGenClient = ImageGenClient(repo.attachmentStore.root)
+
+    @Provides @SingleIn(AppScope::class)
+    fun attachmentImporter(resolver: ContentResolver, repo: DalappRepository): AttachmentImporter =
+        AttachmentImporter(resolver, repo.attachmentStore)
+
+    @Provides @SingleIn(AppScope::class)
+    fun gallerySaver(resolver: ContentResolver, repo: DalappRepository): GallerySaver =
+        GallerySaver(resolver, repo.attachmentStore)
+
+    @Provides @SingleIn(AppScope::class) fun speechOutput(app: Application): SpeechOutput = SpeechOutput(app)
+
+    @Provides @SingleIn(AppScope::class)
+    fun workspace(app: Application): LocalDirectoryWorkspace = LocalDirectoryWorkspace(File(app.filesDir, "workspace"))
+
+    @Provides @SingleIn(AppScope::class)
+    fun localShell(app: Application, workspace: LocalDirectoryWorkspace): LocalShellPort =
+        LocalShellPort(File(app.filesDir, "workspace"), displayName = workspace.status.name)
+}
+
+@Inject
+@ContributesBinding(AppScope::class)
+@SingleIn(AppScope::class)
+class DalappViewModelFactory(
+    override val viewModelProviders: Map<KClass<out ViewModel>, () -> ViewModel>,
+    override val assistedFactoryProviders: Map<KClass<out ViewModel>, () -> ViewModelAssistedFactory>,
+    override val manualAssistedFactoryProviders: Map<KClass<out ManualViewModelAssistedFactory>, () -> ManualViewModelAssistedFactory>,
+) : MetroViewModelFactory()

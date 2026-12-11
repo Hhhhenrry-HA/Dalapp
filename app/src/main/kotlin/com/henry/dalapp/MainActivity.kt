@@ -43,6 +43,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             val vm: DalappViewModel = viewModel(factory = DalappViewModel.Factory(app))
             val state by vm.uiState.collectAsStateWithLifecycle()
+            val updateCheckState by vm.updateChecker.checkState.collectAsStateWithLifecycle()
+            val updateInstallState by vm.updateChecker.installState.collectAsStateWithLifecycle()
             val context = LocalContext.current
             val drawerState = rememberDrawerState(DrawerValue.Closed)
             val scope = rememberCoroutineScope()
@@ -69,6 +71,12 @@ class MainActivity : ComponentActivity() {
                     drawerContent = {
                         DalappDrawerContent(
                             state = state,
+                            updateCheckState = updateCheckState,
+                            updateInstallState = updateInstallState,
+                            onCheckUpdate = { vm.updateChecker.checkForUpdate(silent = false) },
+                            onStartUpdate = { dl -> vm.updateChecker.startInAppUpdate(context, dl) },
+                            onInstallUpdate = { file -> vm.updateChecker.installApk(context, file) },
+                            onCancelUpdateDownload = vm.updateChecker::cancelDownload,
                             onSelectConversation = { id ->
                                 vm.selectConversation(id)
                                 scope.launch { drawerState.close() }

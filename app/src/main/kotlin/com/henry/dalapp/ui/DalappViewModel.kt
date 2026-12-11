@@ -51,6 +51,7 @@ import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.MemoryDocEntity
 import com.henry.dalapp.storage.RestoreIncompleteException
 import com.henry.dalapp.storage.UsageOverview
+import com.henry.dalapp.update.UpdateChecker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -153,6 +154,8 @@ class DalappViewModel(
     private val workspace: LocalDirectoryWorkspace,
     private val localShell: LocalShellPort,
 ) : ViewModel() {
+
+    val updateChecker: UpdateChecker = UpdateChecker(viewModelScope)
 
     private val composerAttachmentsFlow = MutableStateFlow<List<MessageAttachment>>(emptyList())
     private val importingAttachmentFlow = MutableStateFlow(false)
@@ -359,6 +362,7 @@ class DalappViewModel(
         }
         refreshMemories()
         refreshSkills()
+        updateChecker.checkForUpdate(silent = true)
     }
 
     fun navigate(destination: DalappDestination) {

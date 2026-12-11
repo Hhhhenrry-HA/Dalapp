@@ -57,10 +57,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.ui.ChatUiState
 import com.henry.dalapp.ui.DalappDestination
+import com.henry.dalapp.update.DrawerUpdateFooter
+import com.henry.dalapp.update.UpdateCheckState
+import com.henry.dalapp.update.UpdateDownload
+import com.henry.dalapp.update.UpdateInstallState
+import java.io.File
 
 @Composable
 fun DalappDrawerContent(
     state: ChatUiState,
+    updateCheckState: UpdateCheckState,
+    updateInstallState: UpdateInstallState,
+    onCheckUpdate: () -> Unit,
+    onStartUpdate: (UpdateDownload) -> Unit,
+    onInstallUpdate: (File) -> Unit,
+    onCancelUpdateDownload: () -> Unit,
     onSelectConversation: (String) -> Unit,
     onNewChat: () -> Unit,
     onPinConversation: (String) -> Unit,
@@ -346,6 +357,16 @@ fun DalappDrawerContent(
                     }
                 }
             }
+
+            HorizontalDivider()
+            DrawerUpdateFooter(
+                checkState = updateCheckState,
+                installState = updateInstallState,
+                onCheckUpdate = onCheckUpdate,
+                onStartUpdate = onStartUpdate,
+                onInstallReady = onInstallUpdate,
+                onCancelDownload = onCancelUpdateDownload,
+            )
         }
     }
 }

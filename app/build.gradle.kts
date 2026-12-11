@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -17,12 +19,40 @@ android {
         minSdk = 26
         targetSdk = 37
         versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 1
-        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.1.0"
+        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.0.1"
+    }
+
+    signingConfigs {
+        create("release") {
+            val localPropertiesFile = rootProject.file("local.properties")
+            if (localPropertiesFile.exists()) {
+                val props = Properties()
+                localPropertiesFile.inputStream().use { props.load(it) }
+                val storeFilePath = props.getProperty("storeFile")
+                val storePasswordValue = props.getProperty("storePassword")
+                val keyAliasValue = props.getProperty("keyAlias")
+                val keyPasswordValue = props.getProperty("keyPassword")
+                if (!storeFilePath.isNullOrBlank() &&
+                    !storePasswordValue.isNullOrBlank() &&
+                    !keyAliasValue.isNullOrBlank() &&
+                    !keyPasswordValue.isNullOrBlank()
+                ) {
+                    storeFile = file(storeFilePath)
+                    storePassword = storePasswordValue
+                    keyAlias = keyAliasValue
+                    keyPassword = keyPasswordValue
+                }
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
+        }
+        debug {
+            applicationIdSuffix = ".debug"
         }
     }
 
@@ -61,6 +91,7 @@ dependencies {
     implementation(libs.androidx.material3)
     implementation(libs.androidx.material.icons.extended)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
 
     debugImplementation(libs.androidx.ui.tooling)

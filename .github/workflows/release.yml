@@ -1,0 +1,126 @@
+name: Release Dalapp
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check signing secrets
+        env:
+          KEY_BASE64: ${{ secrets.KEY_BASE64 }}
+          SIGNING_CONFIG: ${{ secrets.SIGNING_CONFIG }}
+        run: |
+          if [ -z "$KEY_BASE64" ] || [ -z "$SIGNING_CONFIG" ]; then
+            echo "::error::缺少签名 Secrets（KEY_BASE64 或 SIGNING_CONFIG）。请在仓库 Settings -> Secrets and variables -> Actions 中配置后重试。"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve build version
+        id: version
+        run: |
+          BASE_VERSION=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' app/build.gradle.kts | head -n 1)
+          if [ -z "$BASE_VERSION" ]; then
+            echo "::error::无法从 app/build.gradle.kts 解析 MAJOR.MINOR.PATCH 基础版本号"
+            exit 1
+          fi
+
+          IFS='.' read -r MAJOR MINOR BASE_PATCH <<< "$BASE_VERSION"
+          MAX_PATCH=$(git tag -l "v${MAJOR}.${MINOR}.*" \
+            | sed -nE "s/^v${MAJOR}\.${MINOR}\.([0-9]+)$/\1/p" \
+            | sort -n \
+            | tail -n 1)
+
+          if [ -z "$MAX_PATCH" ]; then
+            NEXT_PATCH="$BASE_PATCH"
+          elif [ "$BASE_PATCH" -gt "$MAX_PATCH" ]; then
+            NEXT_PATCH="$BASE_PATCH"
+          else
+            NEXT_PATCH=$((MAX_PATCH + 1))
+          fi
+
+          VERSION_NAME="${MAJOR}.${MINOR}.${NEXT_PATCH}"
+          TAG_NAME="v${VERSION_NAME}"
+          VERSION_CODE=$((MAJOR * 1000000 + MINOR * 1000 + NEXT_PATCH))
+
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${TAG_NAME} (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE})"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "$SDK_ROOT/licenses"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare signing files
+        env:
+          KEY_BASE64: ${{ secrets.KEY_BASE64 }}
+          SIGNING_CONFIG: ${{ secrets.SIGNING_CONFIG }}
+        run: |
+          printf '%s' "$KEY_BASE64" | base64 -d > app/app.key
+          printf '%s\n' "$SIGNING_CONFIG" > local.properties
+
+      - name: Run unit tests and assemble signed Release APK
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+        run: |
+          chmod +x gradlew
+          ./gradlew test :app:assembleRelease \
+            -PreleaseVersionName="$VERSION_NAME" \
+            -PreleaseVersionCode="$VERSION_CODE" \
+            --stacktrace
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/dalapp-${TAG_NAME}.apk"
+          ls -lh dist
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dalapp-${{ steps.version.outputs.tag_name }}
+          path: dist/dalapp-${{ steps.version.outputs.tag_name }}.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: ${{ steps.version.outputs.tag_name }}
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/dalapp-*.apk

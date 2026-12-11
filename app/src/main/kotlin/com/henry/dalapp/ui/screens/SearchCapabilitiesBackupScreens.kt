@@ -42,9 +42,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -53,11 +55,16 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.ImageGenProvider
 import com.henry.dalapp.agent.WebSearchProvider
 import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.storage.MessageSearchHit
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.jsonObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -270,21 +277,53 @@ fun CapabilitiesScreen(
 
             item {
                 val img = settings.imageGen
+                val context = LocalContext.current
+                val scope = rememberCoroutineScope()
+                var workflowStatus by remember { mutableStateOf<String?>(null) }
+                val pickWorkflow = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                    if (uri == null) return@rememberLauncherForActivityResult
+                    scope.launch {
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                                    ?: error("无法读取所选文件")
+                                AgentJson.parseToJsonElement(text).jsonObject
+                                text
+                            }
+                        }
+                        result.onSuccess { json ->
+                            onUpdate { it.copy(imageGen = it.imageGen.copy(comflyWorkflowJson = json)) }
+                            workflowStatus = "已导入工作流（${json.length} 字符）"
+                        }.onFailure { err ->
+                            workflowStatus = "导入失败：${err.message ?: "不是有效的 JSON 工作流"}"
+                        }
+                    }
+                }
+                val providerHint = when (img.provider) {
+                    ImageGenProvider.NONE -> "启用后，你可以直接让助手画图或改图，生成的图片会显示在对话里并可存相册。"
+                    ImageGenProvider.GPT_RESPONSES -> "支持文生图、引用对话图片改图、透明背景与 GIF 动图。"
+                    ImageGenProvider.GEMINI -> "支持文生图、引用对话图片改图、透明 PNG 与多画幅/高清尺寸。"
+                    ImageGenProvider.NOVELAI -> "支持 NovelAI V5 文生图与正负面提示词，直接输出原图 PNG。"
+                    ImageGenProvider.COMFLY -> "连接自定义 ComfyUI / Comfly API 工作流生图，支持正负面提示词与采样参数。"
+                    ImageGenProvider.OPENAI -> "兼容标准 OpenAI Images 文生图接口。"
+                }
                 SectionCard(
                     title = "图片生成",
-                    subtitle = "启用后，你可以直接让助手画图，生成的图片会显示在对话里。",
+                    subtitle = providerHint,
                 ) {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(ImageGenProvider.entries) { p ->
                             FilterChip(
                                 selected = img.provider == p,
                                 onClick = {
+                                    workflowStatus = null
                                     onUpdate {
                                         it.copy(
                                             imageGen = it.imageGen.copy(
                                                 provider = p,
                                                 baseUrl = p.defaultBaseUrl,
                                                 model = p.defaultModel,
+                                                size = p.defaultSize.ifEmpty { it.imageGen.size },
                                             ),
                                         )
                                     }
@@ -293,11 +332,70 @@ fun CapabilitiesScreen(
                             )
                         }
                     }
-                    if (img.provider != ImageGenProvider.NONE) {
-                        PlainField("接口地址", img.baseUrl) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(baseUrl = v)) } }
-                        SecretField("API Key", img.apiKey) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(apiKey = v)) } }
-                        PlainField("模型", img.model) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(model = v)) } }
-                        if (img.provider == ImageGenProvider.OPENAI) {
+                    when (img.provider) {
+                        ImageGenProvider.NONE -> Unit
+
+                        ImageGenProvider.GPT_RESPONSES -> {
+                            PlainField("接口地址（支持第三方网关）", img.baseUrl) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(baseUrl = v)) } }
+                            SecretField("API Key", img.apiKey) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(apiKey = v)) } }
+                            PlainField("外层主模型", img.mainModel) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(mainModel = v)) } }
+                            PlainField("图像模型", img.model) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(model = v)) } }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PlainField("默认尺寸", img.size, Modifier.weight(1f)) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(size = v)) } }
+                                PlainField("质量", img.quality, Modifier.weight(1f)) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(quality = v)) } }
+                            }
+                        }
+
+                        ImageGenProvider.GEMINI -> {
+                            PlainField("接口地址（支持第三方网关）", img.baseUrl) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(baseUrl = v)) } }
+                            SecretField("API Key", img.apiKey) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(apiKey = v)) } }
+                            PlainField("模型", img.model) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(model = v)) } }
+                        }
+
+                        ImageGenProvider.NOVELAI -> {
+                            SecretField("NovelAI Token", img.apiKey) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(apiKey = v)) } }
+                            PlainField("模型", img.model) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(model = v)) } }
+                            PlainField("接口地址（默认官方流地址）", img.baseUrl) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(baseUrl = v)) } }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PlainField("默认尺寸", img.size, Modifier.weight(1f)) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(size = v)) } }
+                                PlainField("步数", img.novelAiSteps.toString(), Modifier.weight(0.6f)) { v ->
+                                    v.toIntOrNull()?.let { n -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiSteps = n)) } }
+                                }
+                                PlainField("CFG", img.novelAiScale.toString(), Modifier.weight(0.6f)) { v ->
+                                    v.toDoubleOrNull()?.let { d -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiScale = d)) } }
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PlainField("采样器", img.novelAiSampler, Modifier.weight(1f)) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiSampler = v)) } }
+                                PlainField("调度器", img.novelAiScheduler, Modifier.weight(1f)) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiScheduler = v)) } }
+                            }
+                        }
+
+                        ImageGenProvider.COMFLY -> {
+                            PlainField("服务地址（http:// 或 https://）", img.baseUrl) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(baseUrl = v)) } }
+                            SecretField("登录凭据（可选，格式 用户名:密码）", img.apiKey) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(apiKey = v)) } }
+                            PlainField("默认尺寸", img.size) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(size = v)) } }
+                            FilledTonalButton(
+                                onClick = { pickWorkflow.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(if (img.comflyWorkflowJson.isBlank()) "从文件导入工作流 JSON" else "重新导入工作流 JSON（已配置）")
+                            }
+                            workflowStatus?.let { status ->
+                                Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            MultilineField("工作流 JSON（API 格式）", img.comflyWorkflowJson, maxLines = 5) { v ->
+                                onUpdate { it.copy(imageGen = it.imageGen.copy(comflyWorkflowJson = v)) }
+                            }
+                            MultilineField("节点映射 JSON", img.comflyNodeMapJson, maxLines = 4) { v ->
+                                onUpdate { it.copy(imageGen = it.imageGen.copy(comflyNodeMapJson = v)) }
+                            }
+                        }
+
+                        ImageGenProvider.OPENAI -> {
+                            PlainField("接口地址", img.baseUrl) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(baseUrl = v)) } }
+                            SecretField("API Key", img.apiKey) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(apiKey = v)) } }
+                            PlainField("模型", img.model) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(model = v)) } }
                             PlainField("默认尺寸", img.size) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(size = v)) } }
                         }
                     }
@@ -326,12 +424,35 @@ fun CapabilitiesScreen(
 }
 
 @Composable
-private fun PlainField(label: String, value: String, onChange: (String) -> Unit) {
+private fun PlainField(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+    onChange: (String) -> Unit,
+) {
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
         label = { Text(label) },
         singleLine = true,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun MultilineField(
+    label: String,
+    value: String,
+    maxLines: Int = 5,
+    onChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        minLines = 2,
+        maxLines = maxLines,
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth(),
     )

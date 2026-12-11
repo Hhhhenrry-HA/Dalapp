@@ -5,6 +5,7 @@ import android.content.ContentResolver
 import android.net.Uri
 import com.henry.dalapp.agent.ImageGenClient
 import com.henry.dalapp.agent.ImageGenProvider
+import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.WebToolsClient
 import com.henry.dalapp.storage.MessageSearchHit
@@ -778,11 +779,20 @@ class DalappViewModel(
                     isFirstRun = isFirstRun,
                 )
 
+                val conversationImages = history
+                    .flatMap { it.attachments }
+                    .filter { it.kind == AttachmentKind.IMAGE }
+                    .toMutableList()
                 val mcpTools = buildMcpAgentTools()
                 val capabilityTools = buildList {
                     addAll(webTools.createTools { settingsFlow.value.webSearch })
                     if (settings.imageGen.provider != ImageGenProvider.NONE) {
-                        add(imageGen.createTool { settingsFlow.value.imageGen })
+                        add(
+                            imageGen.createTool(
+                                configProvider = { settingsFlow.value.imageGen },
+                                conversationImagesProvider = { conversationImages.toList() },
+                            ),
+                        )
                     }
                 }
                 val toolRegistry = ToolRegistry(
@@ -834,6 +844,7 @@ class DalappViewModel(
                             is AgentRunEvent.ToolFinished -> {
                                 runningToolFlow.value = null
                                 repo.appendMessage(conversationId, event.message)
+                                conversationImages.addAll(event.message.attachments.filter { it.kind == AttachmentKind.IMAGE })
                                 if (event.message.toolName?.startsWith("memory_") == true) {
                                     refreshMemories()
                                 }

@@ -2,11 +2,13 @@ package com.henry.dalapp.storage
 
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.henry.dalapp.agent.DEFAULT_COMFLY_NODE_MAP
 import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.ImageGenProvider
 import com.henry.dalapp.agent.WebSearchConfig
@@ -77,7 +79,15 @@ class AppPreferencesStore(private val context: Context) {
         val IMAGE_GEN_BASE_URL = stringPreferencesKey("image_gen_base_url")
         val IMAGE_GEN_API_KEY = stringPreferencesKey("image_gen_api_key_enc")
         val IMAGE_GEN_MODEL = stringPreferencesKey("image_gen_model")
+        val IMAGE_GEN_MAIN_MODEL = stringPreferencesKey("image_gen_main_model")
         val IMAGE_GEN_SIZE = stringPreferencesKey("image_gen_size")
+        val IMAGE_GEN_QUALITY = stringPreferencesKey("image_gen_quality")
+        val IMAGE_GEN_NAI_STEPS = intPreferencesKey("image_gen_nai_steps")
+        val IMAGE_GEN_NAI_SCALE = doublePreferencesKey("image_gen_nai_scale")
+        val IMAGE_GEN_NAI_SAMPLER = stringPreferencesKey("image_gen_nai_sampler")
+        val IMAGE_GEN_NAI_SCHEDULER = stringPreferencesKey("image_gen_nai_scheduler")
+        val IMAGE_GEN_COMFLY_WORKFLOW = stringPreferencesKey("image_gen_comfly_workflow")
+        val IMAGE_GEN_COMFLY_NODE_MAP = stringPreferencesKey("image_gen_comfly_node_map")
         val TTS_SPEECH_RATE = floatPreferencesKey("tts_speech_rate")
     }
 
@@ -106,7 +116,15 @@ class AppPreferencesStore(private val context: Context) {
             baseUrl = p[Keys.IMAGE_GEN_BASE_URL].orEmpty(),
             apiKey = SecretCipher.decrypt(p[Keys.IMAGE_GEN_API_KEY].orEmpty()),
             model = p[Keys.IMAGE_GEN_MODEL].orEmpty(),
+            mainModel = p[Keys.IMAGE_GEN_MAIN_MODEL]?.takeIf { it.isNotBlank() } ?: "gpt-6-luna",
             size = p[Keys.IMAGE_GEN_SIZE]?.takeIf { it.isNotBlank() } ?: "1024x1024",
+            quality = p[Keys.IMAGE_GEN_QUALITY]?.takeIf { it.isNotBlank() } ?: "high",
+            novelAiSteps = (p[Keys.IMAGE_GEN_NAI_STEPS] ?: 28).coerceIn(1, 50),
+            novelAiScale = (p[Keys.IMAGE_GEN_NAI_SCALE] ?: 6.0).coerceIn(0.0, 20.0),
+            novelAiSampler = p[Keys.IMAGE_GEN_NAI_SAMPLER]?.takeIf { it.isNotBlank() } ?: "k_euler_ancestral",
+            novelAiScheduler = p[Keys.IMAGE_GEN_NAI_SCHEDULER]?.takeIf { it.isNotBlank() } ?: "karras",
+            comflyWorkflowJson = p[Keys.IMAGE_GEN_COMFLY_WORKFLOW].orEmpty(),
+            comflyNodeMapJson = p[Keys.IMAGE_GEN_COMFLY_NODE_MAP]?.takeIf { it.isNotBlank() } ?: DEFAULT_COMFLY_NODE_MAP,
         ),
         ttsSpeechRate = (p[Keys.TTS_SPEECH_RATE] ?: 1.0f).coerceIn(0.6f, 2.0f),
     )
@@ -140,7 +158,15 @@ class AppPreferencesStore(private val context: Context) {
             p[Keys.IMAGE_GEN_BASE_URL] = next.imageGen.baseUrl
             p[Keys.IMAGE_GEN_API_KEY] = SecretCipher.encrypt(next.imageGen.apiKey)
             p[Keys.IMAGE_GEN_MODEL] = next.imageGen.model
+            p[Keys.IMAGE_GEN_MAIN_MODEL] = next.imageGen.mainModel
             p[Keys.IMAGE_GEN_SIZE] = next.imageGen.size
+            p[Keys.IMAGE_GEN_QUALITY] = next.imageGen.quality
+            p[Keys.IMAGE_GEN_NAI_STEPS] = next.imageGen.novelAiSteps.coerceIn(1, 50)
+            p[Keys.IMAGE_GEN_NAI_SCALE] = next.imageGen.novelAiScale.coerceIn(0.0, 20.0)
+            p[Keys.IMAGE_GEN_NAI_SAMPLER] = next.imageGen.novelAiSampler
+            p[Keys.IMAGE_GEN_NAI_SCHEDULER] = next.imageGen.novelAiScheduler
+            p[Keys.IMAGE_GEN_COMFLY_WORKFLOW] = next.imageGen.comflyWorkflowJson
+            p[Keys.IMAGE_GEN_COMFLY_NODE_MAP] = next.imageGen.comflyNodeMapJson
             p[Keys.TTS_SPEECH_RATE] = next.ttsSpeechRate.coerceIn(0.6f, 2.0f)
         }
     }

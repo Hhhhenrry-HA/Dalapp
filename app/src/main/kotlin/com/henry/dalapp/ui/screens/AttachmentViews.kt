@@ -135,19 +135,36 @@ fun MessageAttachmentsView(
         for (att in attachments) {
             if (att.kind != AttachmentKind.IMAGE) {
                 AttachmentFileChip(att)
-            } else if (onSaveImage == null) {
-                AttachmentImage(att, maxSize = 260.dp)
             } else {
+                val isGif = att.mimeType.equals("image/gif", ignoreCase = true) || att.name.endsWith(".gif", ignoreCase = true)
                 Box {
                     AttachmentImage(att, maxSize = 260.dp)
-                    FilledTonalIconButton(
-                        onClick = { onSaveImage(att) },
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(6.dp)
-                            .size(36.dp),
-                    ) {
-                        Icon(Icons.Rounded.Download, contentDescription = "保存到相册", modifier = Modifier.size(18.dp))
+                    if (isGif) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.82f),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(6.dp),
+                        ) {
+                            Text(
+                                "GIF",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.inverseOnSurface,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    if (onSaveImage != null) {
+                        FilledTonalIconButton(
+                            onClick = { onSaveImage(att) },
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(6.dp)
+                                .size(36.dp),
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = "保存到相册", modifier = Modifier.size(18.dp))
+                        }
                     }
                 }
             }

@@ -1,0 +1,71 @@
+name: Build Dalapp APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "$SDK_ROOT/licenses"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests and assemble Debug APK
+        run: |
+          chmod +x gradlew
+          EXTRA_ARGS=()
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            EXTRA_ARGS+=("-PreleaseVersionName=${VER}" "-PreleaseVersionCode=${GITHUB_RUN_NUMBER}")
+            LABEL="${VER}"
+          else
+            LABEL="${GITHUB_SHA::7}"
+          fi
+          echo "APK_LABEL=${LABEL}" >> "$GITHUB_ENV"
+          ./gradlew test :app:assembleDebug "${EXTRA_ARGS[@]}" --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk "dalapp-debug-${LABEL}.apk"
+          ls -lh "dalapp-debug-${LABEL}.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dalapp-debug-${{ env.APK_LABEL }}
+          path: dalapp-debug-${{ env.APK_LABEL }}.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dalapp-debug-${{ env.APK_LABEL }}.apk

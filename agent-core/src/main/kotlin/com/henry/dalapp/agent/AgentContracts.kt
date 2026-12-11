@@ -100,10 +100,33 @@ data class TokenUsage(
 }
 
 @Serializable
+enum class AttachmentKind {
+    IMAGE,
+    TEXT_DOCUMENT,
+    BINARY,
+}
+
+@Serializable
+data class MessageAttachment(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val mimeType: String,
+    val localPath: String,
+    val kind: AttachmentKind = AttachmentKind.BINARY,
+    val sizeBytes: Long = 0L,
+) {
+    companion object {
+        /** 单个附件上限：导入时拒绝，发送给模型时同样按此判定。 */
+        const val MAX_BYTES: Long = 20L * 1024 * 1024
+    }
+}
+
+@Serializable
 data class AgentMessage(
     val id: String = UUID.randomUUID().toString(),
     val role: MessageRole,
     val content: String = "",
+    val attachments: List<MessageAttachment> = emptyList(),
     val thoughts: List<ThoughtBlock> = emptyList(),
     val toolCalls: List<ToolCall> = emptyList(),
     val toolCallId: String? = null,
@@ -132,6 +155,8 @@ data class ToolExecutionResult(
     val status: ToolOutcomeStatus,
     val contentJson: String,
     val summary: String = "",
+    /** 工具产出的文件（如生成的图片），随工具结果消息一并持久化与展示。 */
+    val attachments: List<MessageAttachment> = emptyList(),
 )
 
 @Serializable

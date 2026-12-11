@@ -1,6 +1,15 @@
 package com.henry.dalapp.ui
 
 import androidx.lifecycle.ViewModel
+import android.content.ContentResolver
+import android.net.Uri
+import com.henry.dalapp.agent.ImageGenClient
+import com.henry.dalapp.agent.ImageGenProvider
+import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.WebToolsClient
+import com.henry.dalapp.storage.MessageSearchHit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.henry.dalapp.DalappApplication
@@ -65,6 +74,9 @@ enum class DalappDestination {
     TERMINAL,
     DIAGNOSTICS,
     SETTINGS,
+    SEARCH,
+    CAPABILITIES,
+    BACKUP,
 }
 
 data class PendingApproval(
@@ -111,6 +123,16 @@ data class ChatUiState(
     val workspaceStatus: EnvironmentStatus,
     val terminal: TerminalUiState = TerminalUiState(),
     val draftInsertion: String? = null,
+    val media: MediaUiState = MediaUiState(),
+)
+
+data class MediaUiState(
+    val composerAttachments: List<MessageAttachment> = emptyList(),
+    val isImportingAttachment: Boolean = false,
+    val speakingMessageId: String? = null,
+    /** 全文搜索选中的消息，聊天页滚动到位后清除。 */
+    val jumpToMessageId: String? = null,
+    val backupBusy: Boolean = false,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -120,9 +142,28 @@ class DalappViewModel(
     private val runner: AgentRunner,
     private val compactor: ContextCompactor,
     private val mcpClient: McpHttpClient,
+    private val webTools: WebToolsClient,
+    private val imageGen: ImageGenClient,
+    private val attachmentImporter: AttachmentImporter,
+    private val speechOutput: SpeechOutput,
+    private val contentResolver: ContentResolver,
     private val workspace: LocalDirectoryWorkspace,
     private val localShell: LocalShellPort,
 ) : ViewModel() {
+
+    private val composerAttachmentsFlow = MutableStateFlow<List<MessageAttachment>>(emptyList())
+    private val importingAttachmentFlow = MutableStateFlow(false)
+    private val jumpToMessageFlow = MutableStateFlow<String?>(null)
+    private val backupBusyFlow = MutableStateFlow(false)
+    private val mediaSliceFlow = combine(
+        composerAttachmentsFlow,
+        importingAttachmentFlow,
+        speechOutput.speakingId,
+        jumpToMessageFlow,
+        backupBusyFlow,
+    ) { atts, importing, speaking, jump, backup ->
+        MediaUiState(atts, importing, speaking, jump, backup)
+    }
 
     private val destinationFlow = MutableStateFlow(DalappDestination.CHAT)
     private val activeConvIdFlow = MutableStateFlow<String?>(null)
@@ -245,6 +286,8 @@ class DalappViewModel(
     }.combine(capabilitySliceFlow) { (triple, usage, memories), cap ->
         Pair(Triple(triple, usage, memories), cap)
     }.combine(draftInsertionFlow) { (bundle, cap), draftInsert ->
+        Triple(bundle, cap, draftInsert)
+    }.combine(mediaSliceFlow) { (bundle, cap, draftInsert), media ->
         val (triple, usage, memories) = bundle
         val (data, rt, meta) = triple
         val displayMsgs = if (rt.streamingMessage != null) data.messages + rt.streamingMessage else data.messages
@@ -291,6 +334,7 @@ class DalappViewModel(
             workspaceStatus = activeStatus,
             terminal = cap.terminal,
             draftInsertion = draftInsert,
+            media = media,
         )
     }.stateIn(
         viewModelScope,
@@ -423,7 +467,8 @@ class DalappViewModel(
 
     fun sendMessage(rawText: String) {
         val text = rawText.trim()
-        if (text.isEmpty() || isGeneratingFlow.value) return
+        val attachments = composerAttachmentsFlow.value
+        if ((text.isEmpty() && attachments.isEmpty()) || isGeneratingFlow.value || importingAttachmentFlow.value) return
         val preset = uiState.value.activePreset
         if (preset == null || preset.model.isBlank()) {
             errorBannerFlow.value = "请先添加一个模型预设再发送消息。"
@@ -431,12 +476,104 @@ class DalappViewModel(
         }
 
         errorBannerFlow.value = null
+        composerAttachmentsFlow.value = emptyList()
         viewModelScope.launch {
-            val conv = ensureConversationForSend(text, preset)
+            val titleSeed = text.ifEmpty { attachments.first().name }
+            val conv = ensureConversationForSend(titleSeed, preset)
             // 先可靠落盘用户消息，落盘成功再启动模型请求
-            val userMsg = AgentMessage(role = MessageRole.USER, content = text)
+            val userMsg = AgentMessage(role = MessageRole.USER, content = text, attachments = attachments)
             repo.appendMessage(conv.id, userMsg)
             launchRun(conv.id, preset, uiState.value.activeReasoningLevel, uiState.value.activeApprovalMode)
+        }
+    }
+
+    fun addComposerAttachment(uri: Uri) {
+        importingAttachmentFlow.value = true
+        viewModelScope.launch {
+            try {
+                val att = attachmentImporter.import(uri)
+                composerAttachmentsFlow.value = composerAttachmentsFlow.value + att
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errorBannerFlow.value = "添加附件失败：${e.message ?: "未知错误"}"
+            } finally {
+                importingAttachmentFlow.value = false
+            }
+        }
+    }
+
+    fun removeComposerAttachment(id: String) {
+        val target = composerAttachmentsFlow.value.firstOrNull { it.id == id } ?: return
+        composerAttachmentsFlow.value = composerAttachmentsFlow.value.filterNot { it.id == id }
+        viewModelScope.launch { attachmentImporter.discard(target) }
+    }
+
+    fun toggleSpeak(message: AgentMessage) {
+        if (speechOutput.speakingId.value == message.id) {
+            speechOutput.stop()
+            return
+        }
+        if (!speechOutput.speak(message.id, message.content, settingsFlow.value.ttsSpeechRate)) {
+            errorBannerFlow.value = "系统没有可用的语音朗读引擎，请在系统设置中安装或启用文字转语音。"
+        }
+    }
+
+    suspend fun searchMessages(query: String): List<MessageSearchHit> = repo.searchMessages(query)
+
+    fun openSearchHit(hit: MessageSearchHit) {
+        selectConversation(hit.conversationId)
+        jumpToMessageFlow.value = hit.messageId
+    }
+
+    fun consumeJumpTarget() {
+        jumpToMessageFlow.value = null
+    }
+
+    fun showToast(message: String) {
+        toastMessageFlow.value = message
+    }
+
+    fun exportBackup(uri: Uri, includeSecrets: Boolean) {
+        if (backupBusyFlow.value) return
+        backupBusyFlow.value = true
+        viewModelScope.launch {
+            try {
+                val summary = withContext(Dispatchers.IO) {
+                    val out = contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入所选位置")
+                    out.use { repo.backupManager.export(it, includeSecrets) }
+                }
+                toastMessageFlow.value = "备份完成：${summary.conversations} 个对话、${summary.attachments} 个附件"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errorBannerFlow.value = "备份失败：${e.message ?: "未知错误"}"
+            } finally {
+                backupBusyFlow.value = false
+            }
+        }
+    }
+
+    fun importBackup(uri: Uri) {
+        if (backupBusyFlow.value || isGeneratingFlow.value) return
+        backupBusyFlow.value = true
+        viewModelScope.launch {
+            try {
+                val summary = withContext(Dispatchers.IO) {
+                    val input = contentResolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")
+                    input.use { repo.backupManager.import(it) }
+                }
+                refreshSkills()
+                refreshMemories()
+                val secretNote = if (summary.includeSecrets) "" else "（备份不含密钥，已有密钥保持不变）"
+                toastMessageFlow.value = "已恢复 ${summary.conversations} 个对话$secretNote"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errorBannerFlow.value = "恢复失败，现有数据未改动：${e.message ?: "未知错误"}"
+            } finally {
+                backupBusyFlow.value = false
+            }
         }
     }
 
@@ -625,10 +762,17 @@ class DalappViewModel(
                 )
 
                 val mcpTools = buildMcpAgentTools()
+                val capabilityTools = buildList {
+                    addAll(webTools.createTools { settingsFlow.value.webSearch })
+                    if (settings.imageGen.provider != ImageGenProvider.NONE) {
+                        add(imageGen.createTool { settingsFlow.value.imageGen })
+                    }
+                }
                 val toolRegistry = ToolRegistry(
                     activeWorkspacePort.createTools() +
                         listOf(createShellAgentTool(activeShellPort), repo.skillRepo.createReadSkillTool()) +
                         repo.memoryRepo.createTools() +
+                        capabilityTools +
                         mcpTools,
                 )
                 val approver = object : ApprovalRequester {
@@ -1078,6 +1222,7 @@ class DalappViewModel(
     override fun onCleared() {
         super.onCleared()
         closeTerminalSession()
+        speechOutput.stop()
         runCatching { cachedSshWorkspace?.close() }
         cachedSshWorkspace = null
     }
@@ -1141,6 +1286,11 @@ class DalappViewModel(
                 runner = app.agentRunner,
                 compactor = app.compactor,
                 mcpClient = app.mcpClient,
+                webTools = app.webTools,
+                imageGen = app.imageGen,
+                attachmentImporter = app.attachmentImporter,
+                speechOutput = app.speechOutput,
+                contentResolver = app.contentResolver,
                 workspace = app.workspace,
                 localShell = app.localShell,
             ) as T

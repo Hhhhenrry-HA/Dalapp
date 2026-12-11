@@ -174,7 +174,7 @@ class AgentRunner(
 
         return try {
             val res = tool.execute(parsedArgs)
-            toolResultMessage(call = call, status = res.status, contentJson = res.contentJson)
+            toolResultMessage(call = call, status = res.status, contentJson = res.contentJson, attachments = res.attachments)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -193,9 +193,11 @@ class AgentRunner(
         call: ToolCall,
         status: ToolOutcomeStatus,
         contentJson: String,
+        attachments: List<MessageAttachment> = emptyList(),
     ): AgentMessage = AgentMessage(
         role = MessageRole.TOOL,
         content = contentJson,
+        attachments = attachments,
         toolCallId = call.providerId?.ifBlank { call.id } ?: call.id,
         toolName = call.name,
         toolStatus = status,

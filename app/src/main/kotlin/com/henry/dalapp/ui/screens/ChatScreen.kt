@@ -92,6 +92,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.ui.markdown.MarkdownText
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.IconButton
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
@@ -125,6 +140,11 @@ fun ChatScreen(
     onDismissError: () -> Unit,
     onConsumeDraftInsertion: () -> String?,
     onNavigate: (DalappDestination) -> Unit,
+    onAddAttachment: (Uri) -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    onToggleSpeak: (AgentMessage) -> Unit,
+    onConsumeJumpTarget: () -> Unit,
+    onShowMessage: (String) -> Unit,
 ) {
     var inputText by remember { mutableStateOf("") }
     var expandedActionMessageId by remember { mutableStateOf<String?>(null) }
@@ -132,6 +152,28 @@ fun ChatScreen(
     var showContextSheet by remember { mutableStateOf(false) }
     var editingMessage by remember { mutableStateOf<AgentMessage?>(null) }
     var editDraft by remember { mutableStateOf("") }
+    var highlightedMessageId by remember { mutableStateOf<String?>(null) }
+
+    val pickAttachments = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        uris.forEach(onAddAttachment)
+    }
+    val voiceInput = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        if (result.resultCode == Activity.RESULT_OK && !spoken.isNullOrBlank()) {
+            inputText = if (inputText.isBlank()) spoken else "$inputText $spoken"
+        }
+    }
+    val startVoiceInput = {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "请说话")
+        }
+        try {
+            voiceInput.launch(intent)
+        } catch (e: ActivityNotFoundException) {
+            onShowMessage("这台设备没有可用的语音识别服务")
+        }
+    }
 
     LaunchedEffect(state.draftInsertion) {
         if (!state.draftInsertion.isNullOrBlank()) {
@@ -149,9 +191,21 @@ fun ChatScreen(
     }
 
     LaunchedEffect(displayMessages.size, state.streamingMessage?.content?.length) {
-        if (state.settings.autoScroll && displayMessages.isNotEmpty()) {
+        if (state.settings.autoScroll && displayMessages.isNotEmpty() && state.media.jumpToMessageId == null) {
             listState.animateScrollToItem(displayMessages.lastIndex)
         }
+    }
+
+    // 全文搜索跳转：等目标对话的消息加载出来后定位并短暂高亮
+    LaunchedEffect(state.media.jumpToMessageId, displayMessages) {
+        val target = state.media.jumpToMessageId ?: return@LaunchedEffect
+        val idx = displayMessages.indexOfFirst { it.id == target }
+        if (idx < 0) return@LaunchedEffect
+        listState.scrollToItem(idx)
+        onConsumeJumpTarget()
+        highlightedMessageId = target
+        kotlinx.coroutines.delay(1800)
+        if (highlightedMessageId == target) highlightedMessageId = null
     }
 
     val surfaceBg = MaterialTheme.colorScheme.background
@@ -243,6 +297,15 @@ fun ChatScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         itemsIndexed(displayMessages, key = { idx, m -> "${m.id}_$idx" }) { _, msg ->
+                          val highlightColor by animateColorAsState(
+                              if (highlightedMessageId == msg.id) MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f) else Color.Transparent,
+                              label = "jumpHighlight",
+                          )
+                          Box(
+                              modifier = Modifier
+                                  .clip(RoundedCornerShape(16.dp))
+                                  .background(highlightColor),
+                          ) {
                             when (msg.role) {
                                 MessageRole.USER -> UserBubble(
                                     message = msg,
@@ -272,11 +335,13 @@ fun ChatScreen(
                                     runningToolCall = state.runningToolCall,
                                     actionsExpanded = expandedActionMessageId == msg.id && !msg.isStreaming,
                                     isTranslating = state.translatingMessageId == msg.id,
+                                    isSpeaking = state.media.speakingMessageId == msg.id,
                                     onToggleActions = {
                                         if (!msg.isStreaming) {
                                             expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
                                         }
                                     },
+                                    onSpeak = { onToggleSpeak(msg) },
                                     onRegenerate = {
                                         expandedActionMessageId = null
                                         onRegenerateMessage(msg.id)
@@ -303,14 +368,18 @@ fun ChatScreen(
                                         }
                                     }
                                     if (!hasParent) {
-                                        ToolReceiptChip(
-                                            call = ToolCall(msg.toolCallId.orEmpty(), msg.toolName ?: "tool", "{}"),
-                                            receipt = msg,
-                                            isRunning = false,
-                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            ToolReceiptChip(
+                                                call = ToolCall(msg.toolCallId.orEmpty(), msg.toolName ?: "tool", "{}"),
+                                                receipt = msg,
+                                                isRunning = false,
+                                            )
+                                            MessageAttachmentsView(msg.attachments, alignEnd = false)
+                                        }
                                     }
                                 }
                             }
+                          }
                         }
                     }
 
@@ -353,6 +422,11 @@ fun ChatScreen(
             ComposerDock(
                 text = inputText,
                 onTextChange = { inputText = it },
+                attachments = state.media.composerAttachments,
+                isImportingAttachment = state.media.isImportingAttachment,
+                onPickAttachment = { pickAttachments.launch(arrayOf("*/*")) },
+                onRemoveAttachment = onRemoveAttachment,
+                onVoiceInput = startVoiceInput,
                 activePreset = state.activePreset,
                 reasoningLevel = state.activeReasoningLevel,
                 approvalMode = state.activeApprovalMode,
@@ -365,10 +439,8 @@ fun ChatScreen(
                 onOpenContextRing = { showContextSheet = true },
                 onSend = {
                     val toSend = inputText
-                    if (toSend.isNotBlank()) {
-                        inputText = ""
-                        onSend(toSend)
-                    }
+                    inputText = ""
+                    onSend(toSend)
                 },
                 onStop = onStop,
             )
@@ -640,7 +712,11 @@ private fun UserBubble(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End,
     ) {
-        Surface(
+        if (message.attachments.isNotEmpty()) {
+            MessageAttachmentsView(message.attachments, alignEnd = true)
+            if (message.content.isNotBlank()) Spacer(Modifier.height(6.dp))
+        }
+        if (message.content.isNotBlank()) Surface(
             onClick = onToggleActions,
             shape = RoundedCornerShape(topStart = 20.dp, topEnd = 6.dp, bottomStart = 20.dp, bottomEnd = 20.dp),
             color = MaterialTheme.colorScheme.primaryContainer,
@@ -698,7 +774,9 @@ private fun AssistantBlock(
     runningToolCall: ToolCall?,
     actionsExpanded: Boolean,
     isTranslating: Boolean,
+    isSpeaking: Boolean,
     onToggleActions: () -> Unit,
+    onSpeak: () -> Unit,
     onRegenerate: () -> Unit,
     onTranslate: () -> Unit,
     onDelete: () -> Unit,
@@ -760,6 +838,7 @@ private fun AssistantBlock(
                     val receipt = toolReceiptMap[call.providerId ?: call.id] ?: toolReceiptMap[call.id]
                     val isRunning = runningToolCall != null && (runningToolCall.id == call.id || runningToolCall.providerId == call.providerId)
                     ToolReceiptChip(call = call, receipt = receipt, isRunning = isRunning)
+                    receipt?.let { MessageAttachmentsView(it.attachments, alignEnd = false) }
                 }
             }
             if (message.content.isNotBlank()) Spacer(Modifier.height(8.dp))
@@ -774,9 +853,8 @@ private fun AssistantBlock(
                     .clickable(enabled = !message.isStreaming, onClick = onToggleActions)
                     .padding(vertical = 2.dp),
             ) {
-                Text(
-                    text = message.content,
-                    style = MaterialTheme.typography.bodyLarge,
+                MarkdownText(
+                    markdown = message.content,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             }
@@ -820,6 +898,11 @@ private fun AssistantBlock(
                             },
                         )
                         MessageActionPill(Icons.Rounded.Translate, "翻译", onTranslate)
+                        MessageActionPill(
+                            if (isSpeaking) Icons.Rounded.StopCircle else Icons.Rounded.VolumeUp,
+                            if (isSpeaking) "停止" else "朗读",
+                            onSpeak,
+                        )
                     }
                     MessageActionPill(Icons.Rounded.Refresh, "重答", onRegenerate)
                     MessageActionPill(Icons.Rounded.DeleteOutline, "删除", onDelete)
@@ -1130,6 +1213,11 @@ private fun ToolApprovalInlineCard(
 private fun ComposerDock(
     text: String,
     onTextChange: (String) -> Unit,
+    attachments: List<MessageAttachment>,
+    isImportingAttachment: Boolean,
+    onPickAttachment: () -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    onVoiceInput: () -> Unit,
     activePreset: ModelPreset?,
     reasoningLevel: ReasoningLevel,
     approvalMode: ApprovalMode,
@@ -1153,6 +1241,16 @@ private fun ComposerDock(
         shadowElevation = 3.dp,
     ) {
         Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            if (attachments.isNotEmpty() || isImportingAttachment) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ComposerAttachmentStrip(attachments, onRemoveAttachment)
+                    if (isImportingAttachment) {
+                        Spacer(Modifier.width(8.dp))
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1225,6 +1323,14 @@ private fun ComposerDock(
 
                 Spacer(Modifier.weight(1f))
 
+                IconButton(onClick = onPickAttachment, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.AttachFile, contentDescription = "添加附件", modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = onVoiceInput, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.Mic, contentDescription = "语音输入", modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(4.dp))
+
                 // 常驻上下文占用圆环（零文字噪声，点开看详情与一键压缩）
                 ContextUsageRingButton(
                     usedTokens = estimatedTokens,
@@ -1253,7 +1359,7 @@ private fun ComposerDock(
                         }
                     }
                 } else {
-                    val enabled = text.isNotBlank() && activePreset != null
+                    val enabled = (text.isNotBlank() || attachments.isNotEmpty()) && !isImportingAttachment && activePreset != null
                     Surface(
                         onClick = { if (enabled) onSend() },
                         shape = CircleShape,

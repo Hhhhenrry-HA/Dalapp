@@ -17,6 +17,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.henry.dalapp.ui.DalappDestination
 import com.henry.dalapp.ui.DalappViewModel
+import com.henry.dalapp.ui.screens.BackupScreen
+import com.henry.dalapp.ui.screens.CapabilitiesScreen
+import com.henry.dalapp.ui.screens.MessageSearchScreen
 import com.henry.dalapp.ui.screens.ChatScreen
 import com.henry.dalapp.ui.screens.DalappDrawerContent
 import com.henry.dalapp.ui.screens.DiagnosticsScreen
@@ -102,6 +105,30 @@ class MainActivity : ComponentActivity() {
                             onDismissError = vm::clearError,
                             onConsumeDraftInsertion = vm::consumeDraftInsertion,
                             onNavigate = vm::navigate,
+                            onAddAttachment = vm::addComposerAttachment,
+                            onRemoveAttachment = vm::removeComposerAttachment,
+                            onToggleSpeak = vm::toggleSpeak,
+                            onConsumeJumpTarget = vm::consumeJumpTarget,
+                            onShowMessage = vm::showToast,
+                        )
+
+                        DalappDestination.SEARCH -> MessageSearchScreen(
+                            onSearch = vm::searchMessages,
+                            onOpenHit = vm::openSearchHit,
+                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                        )
+
+                        DalappDestination.CAPABILITIES -> CapabilitiesScreen(
+                            settings = state.settings,
+                            onUpdate = vm::updateSettings,
+                            onBack = { vm.navigate(DalappDestination.CHAT) },
+                        )
+
+                        DalappDestination.BACKUP -> BackupScreen(
+                            busy = state.media.backupBusy,
+                            onExport = vm::exportBackup,
+                            onImport = vm::importBackup,
+                            onBack = { vm.navigate(DalappDestination.CHAT) },
                         )
 
                         DalappDestination.PRESETS -> PresetsScreen(

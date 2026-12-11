@@ -41,19 +41,14 @@ object SecretCipher {
 
     fun encrypt(plainText: String): String {
         if (plainText.isEmpty() || plainText.startsWith(PREFIX)) return plainText
-        return runCatching {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-            val iv = cipher.iv
-            val ciphertext = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
-            val combined = ByteArray(iv.size + ciphertext.size)
-            System.arraycopy(iv, 0, combined, 0, iv.size)
-            System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
-            PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
-        }.getOrElse {
-            // 若在非 Android Keystore 测试环境运行，回退不崩溃
-            plainText
-        }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(iv.size + ciphertext.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
+        return PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
     }
 
     fun decrypt(stored: String): String {

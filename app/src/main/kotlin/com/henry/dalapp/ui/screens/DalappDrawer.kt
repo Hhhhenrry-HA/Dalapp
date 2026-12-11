@@ -28,6 +28,8 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Backup
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
@@ -255,6 +257,24 @@ fun DalappDrawerContent(
                     onClick = { onNavigate(DalappDestination.SETTINGS) },
                 )
             }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                DrawerTile(
+                    icon = Icons.Rounded.Public,
+                    label = "联网生图",
+                    modifier = Modifier.weight(1f),
+                    onClick = { onNavigate(DalappDestination.CAPABILITIES) },
+                )
+                DrawerTile(
+                    icon = Icons.Rounded.Backup,
+                    label = "备份恢复",
+                    modifier = Modifier.weight(1f),
+                    onClick = { onNavigate(DalappDestination.BACKUP) },
+                )
+            }
 
             Spacer(Modifier.height(14.dp))
             HorizontalDivider()
@@ -270,8 +290,17 @@ fun DalappDrawerContent(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
+            Text(
+                text = "在全部消息内容中搜索 →",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onNavigate(DalappDestination.SEARCH) }
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+            )
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(4.dp))
 
             LazyColumn(
                 modifier = Modifier.weight(1f),

@@ -88,6 +88,15 @@ class MarkdownMemoryRepository(
         merged.values.toList()
     }
 
+    suspend fun listPaths(): List<String> = withContext(Dispatchers.IO) {
+        val rootPath = memoryRoot.canonicalFile.toPath()
+        memoryRoot.walkTopDown()
+            .filter { it.isFile && it.extension.equals("md", ignoreCase = true) }
+            .map { rootPath.relativize(it.canonicalFile.toPath()).toString().replace('\\', '/') }
+            .sorted()
+            .toList()
+    }
+
     suspend fun buildPromptSummary(maxChars: Int = 2_400): String = withContext(Dispatchers.IO) {
         val files = memoryRoot.walkTopDown()
             .filter { it.isFile && it.extension.equals("md", ignoreCase = true) }

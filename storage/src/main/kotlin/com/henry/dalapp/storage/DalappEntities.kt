@@ -9,6 +9,7 @@ import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.McpServerConfig
+import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ProviderType
@@ -53,6 +54,7 @@ data class MessageEntity(
     val position: Int,
     val role: String,
     val content: String,
+    val attachmentsJson: String = "[]",
     val thoughtsJson: String = "[]",
     val toolCallsJson: String = "[]",
     val toolCallId: String? = null,
@@ -146,10 +148,21 @@ data class SshEnvironmentEntity(
     val updatedAt: Long = System.currentTimeMillis(),
 )
 
+data class MessageSearchHit(
+    val messageId: String,
+    val conversationId: String,
+    val conversationTitle: String,
+    val position: Int,
+    val role: String,
+    val content: String,
+    val createdAt: Long,
+)
+
 fun MessageEntity.toDomain(): AgentMessage = AgentMessage(
     id = id,
     role = runCatching { MessageRole.valueOf(role) }.getOrDefault(MessageRole.USER),
     content = content,
+    attachments = runCatching { AgentJson.decodeFromString<List<MessageAttachment>>(attachmentsJson) }.getOrDefault(emptyList()),
     thoughts = runCatching { AgentJson.decodeFromString<List<ThoughtBlock>>(thoughtsJson) }.getOrDefault(emptyList()),
     toolCalls = runCatching { AgentJson.decodeFromString<List<ToolCall>>(toolCallsJson) }.getOrDefault(emptyList()),
     toolCallId = toolCallId,
@@ -170,6 +183,7 @@ fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity 
     position = position,
     role = role.name,
     content = content,
+    attachmentsJson = AgentJson.encodeToString(attachments),
     thoughtsJson = AgentJson.encodeToString(thoughts),
     toolCallsJson = AgentJson.encodeToString(toolCalls),
     toolCallId = toolCallId,

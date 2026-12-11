@@ -4,8 +4,13 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.henry.dalapp.agent.ImageGenConfig
+import com.henry.dalapp.agent.ImageGenProvider
+import com.henry.dalapp.agent.WebSearchConfig
+import com.henry.dalapp.agent.WebSearchProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -38,6 +43,9 @@ data class AppSettings(
     val activeEnvironmentId: String? = null,
     val personaPrompt: String = "",
     val assistantName: String = "Dalapp",
+    val webSearch: WebSearchConfig = WebSearchConfig(),
+    val imageGen: ImageGenConfig = ImageGenConfig(),
+    val ttsSpeechRate: Float = 1.0f,
 )
 
 class AppPreferencesStore(private val context: Context) {
@@ -56,43 +64,53 @@ class AppPreferencesStore(private val context: Context) {
         val ACTIVE_ENVIRONMENT_ID = stringPreferencesKey("active_environment_id")
         val PERSONA_PROMPT = stringPreferencesKey("persona_prompt")
         val ASSISTANT_NAME = stringPreferencesKey("assistant_name")
+        val WEB_SEARCH_PROVIDER = stringPreferencesKey("web_search_provider")
+        val WEB_SEARCH_API_KEY = stringPreferencesKey("web_search_api_key_enc")
+        val WEB_SEARCH_ENDPOINT = stringPreferencesKey("web_search_endpoint")
+        val WEB_SEARCH_MAX_RESULTS = intPreferencesKey("web_search_max_results")
+        val IMAGE_GEN_PROVIDER = stringPreferencesKey("image_gen_provider")
+        val IMAGE_GEN_BASE_URL = stringPreferencesKey("image_gen_base_url")
+        val IMAGE_GEN_API_KEY = stringPreferencesKey("image_gen_api_key_enc")
+        val IMAGE_GEN_MODEL = stringPreferencesKey("image_gen_model")
+        val IMAGE_GEN_SIZE = stringPreferencesKey("image_gen_size")
+        val TTS_SPEECH_RATE = floatPreferencesKey("tts_speech_rate")
     }
 
-    val settings: Flow<AppSettings> = context.dalappPrefs.data.map { p ->
-        AppSettings(
-            themeMode = p[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.SYSTEM,
-            dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
-            amoledDark = p[Keys.AMOLED_DARK] ?: false,
-            staticPalette = p[Keys.STATIC_PALETTE]?.let { runCatching { StaticPalette.valueOf(it) }.getOrNull() } ?: StaticPalette.SLATE_BLUE,
-            fontScale = (p[Keys.FONT_SCALE] ?: 1.0f).coerceIn(0.85f, 1.3f),
-            sendOnEnter = p[Keys.SEND_ON_ENTER] ?: false,
-            autoScroll = p[Keys.AUTO_SCROLL] ?: true,
-            hapticFeedback = p[Keys.HAPTIC_FEEDBACK] ?: true,
-            defaultPresetId = p[Keys.DEFAULT_PRESET_ID],
-            lastConversationId = p[Keys.LAST_CONVERSATION_ID],
-            activeEnvironmentId = p[Keys.ACTIVE_ENVIRONMENT_ID],
-            personaPrompt = p[Keys.PERSONA_PROMPT] ?: "",
-            assistantName = p[Keys.ASSISTANT_NAME]?.takeIf { it.isNotBlank() } ?: "Dalapp",
-        )
-    }
+    private fun decode(p: androidx.datastore.preferences.core.Preferences): AppSettings = AppSettings(
+        themeMode = p[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.SYSTEM,
+        dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
+        amoledDark = p[Keys.AMOLED_DARK] ?: false,
+        staticPalette = p[Keys.STATIC_PALETTE]?.let { runCatching { StaticPalette.valueOf(it) }.getOrNull() } ?: StaticPalette.SLATE_BLUE,
+        fontScale = (p[Keys.FONT_SCALE] ?: 1.0f).coerceIn(0.85f, 1.3f),
+        sendOnEnter = p[Keys.SEND_ON_ENTER] ?: false,
+        autoScroll = p[Keys.AUTO_SCROLL] ?: true,
+        hapticFeedback = p[Keys.HAPTIC_FEEDBACK] ?: true,
+        defaultPresetId = p[Keys.DEFAULT_PRESET_ID],
+        lastConversationId = p[Keys.LAST_CONVERSATION_ID],
+        activeEnvironmentId = p[Keys.ACTIVE_ENVIRONMENT_ID],
+        personaPrompt = p[Keys.PERSONA_PROMPT] ?: "",
+        assistantName = p[Keys.ASSISTANT_NAME]?.takeIf { it.isNotBlank() } ?: "Dalapp",
+        webSearch = WebSearchConfig(
+            provider = p[Keys.WEB_SEARCH_PROVIDER]?.let { runCatching { WebSearchProvider.valueOf(it) }.getOrNull() } ?: WebSearchProvider.NONE,
+            apiKey = SecretCipher.decrypt(p[Keys.WEB_SEARCH_API_KEY].orEmpty()),
+            endpointOverride = p[Keys.WEB_SEARCH_ENDPOINT].orEmpty(),
+            maxResults = (p[Keys.WEB_SEARCH_MAX_RESULTS] ?: 5).coerceIn(1, 10),
+        ),
+        imageGen = ImageGenConfig(
+            provider = p[Keys.IMAGE_GEN_PROVIDER]?.let { runCatching { ImageGenProvider.valueOf(it) }.getOrNull() } ?: ImageGenProvider.NONE,
+            baseUrl = p[Keys.IMAGE_GEN_BASE_URL].orEmpty(),
+            apiKey = SecretCipher.decrypt(p[Keys.IMAGE_GEN_API_KEY].orEmpty()),
+            model = p[Keys.IMAGE_GEN_MODEL].orEmpty(),
+            size = p[Keys.IMAGE_GEN_SIZE]?.takeIf { it.isNotBlank() } ?: "1024x1024",
+        ),
+        ttsSpeechRate = (p[Keys.TTS_SPEECH_RATE] ?: 1.0f).coerceIn(0.6f, 2.0f),
+    )
+
+    val settings: Flow<AppSettings> = context.dalappPrefs.data.map(::decode)
 
     suspend fun update(transform: (AppSettings) -> AppSettings) {
         context.dalappPrefs.edit { p ->
-            val current = AppSettings(
-                themeMode = p[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.SYSTEM,
-                dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
-                amoledDark = p[Keys.AMOLED_DARK] ?: false,
-                staticPalette = p[Keys.STATIC_PALETTE]?.let { runCatching { StaticPalette.valueOf(it) }.getOrNull() } ?: StaticPalette.SLATE_BLUE,
-                fontScale = (p[Keys.FONT_SCALE] ?: 1.0f).coerceIn(0.85f, 1.3f),
-                sendOnEnter = p[Keys.SEND_ON_ENTER] ?: false,
-                autoScroll = p[Keys.AUTO_SCROLL] ?: true,
-                hapticFeedback = p[Keys.HAPTIC_FEEDBACK] ?: true,
-                defaultPresetId = p[Keys.DEFAULT_PRESET_ID],
-                lastConversationId = p[Keys.LAST_CONVERSATION_ID],
-                activeEnvironmentId = p[Keys.ACTIVE_ENVIRONMENT_ID],
-                personaPrompt = p[Keys.PERSONA_PROMPT] ?: "",
-                assistantName = p[Keys.ASSISTANT_NAME]?.takeIf { it.isNotBlank() } ?: "Dalapp",
-            )
+            val current = decode(p)
             val next = transform(current)
             p[Keys.THEME_MODE] = next.themeMode.name
             p[Keys.DYNAMIC_COLOR] = next.dynamicColor
@@ -107,6 +125,16 @@ class AppPreferencesStore(private val context: Context) {
             if (next.activeEnvironmentId != null) p[Keys.ACTIVE_ENVIRONMENT_ID] = next.activeEnvironmentId else p.remove(Keys.ACTIVE_ENVIRONMENT_ID)
             p[Keys.PERSONA_PROMPT] = next.personaPrompt
             p[Keys.ASSISTANT_NAME] = next.assistantName
+            p[Keys.WEB_SEARCH_PROVIDER] = next.webSearch.provider.name
+            p[Keys.WEB_SEARCH_API_KEY] = SecretCipher.encrypt(next.webSearch.apiKey)
+            p[Keys.WEB_SEARCH_ENDPOINT] = next.webSearch.endpointOverride
+            p[Keys.WEB_SEARCH_MAX_RESULTS] = next.webSearch.maxResults.coerceIn(1, 10)
+            p[Keys.IMAGE_GEN_PROVIDER] = next.imageGen.provider.name
+            p[Keys.IMAGE_GEN_BASE_URL] = next.imageGen.baseUrl
+            p[Keys.IMAGE_GEN_API_KEY] = SecretCipher.encrypt(next.imageGen.apiKey)
+            p[Keys.IMAGE_GEN_MODEL] = next.imageGen.model
+            p[Keys.IMAGE_GEN_SIZE] = next.imageGen.size
+            p[Keys.TTS_SPEECH_RATE] = next.ttsSpeechRate.coerceIn(0.6f, 2.0f)
         }
     }
 }

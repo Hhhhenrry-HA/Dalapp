@@ -21,6 +21,7 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+private const val MAX_TEXT_ATTACHMENT_CHARS = 60_000
 
 class DirectLlmClient(
     private val httpClient: OkHttpClient = defaultHttpClient(),
@@ -156,7 +157,40 @@ class DirectLlmClient(
                             MessageRole.USER -> add(
                                 buildJsonObject {
                                     put("role", JsonPrimitive("user"))
-                                    put("content", JsonPrimitive(msg.content))
+                                    val expandedText = buildUserTextWithTextAttachments(msg)
+                                    val imageAttachments = msg.attachments.filter { it.kind == AttachmentKind.IMAGE }
+                                    if (imageAttachments.isEmpty()) {
+                                        put("content", JsonPrimitive(expandedText))
+                                    } else {
+                                        put(
+                                            "content",
+                                            buildJsonArray {
+                                                if (expandedText.isNotEmpty()) {
+                                                    add(
+                                                        buildJsonObject {
+                                                            put("type", JsonPrimitive("text"))
+                                                            put("text", JsonPrimitive(expandedText))
+                                                        },
+                                                    )
+                                                }
+                                                for (img in imageAttachments) {
+                                                    encodeImageBase64(img).let { (mime, b64) ->
+                                                        add(
+                                                            buildJsonObject {
+                                                                put("type", JsonPrimitive("image_url"))
+                                                                put(
+                                                                    "image_url",
+                                                                    buildJsonObject {
+                                                                        put("url", JsonPrimitive("data:$mime;base64,$b64"))
+                                                                    },
+                                                                )
+                                                            },
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    }
                                 },
                             )
 
@@ -357,7 +391,35 @@ class DirectLlmClient(
                             MessageRole.USER -> add(
                                 buildJsonObject {
                                     put("role", JsonPrimitive("user"))
-                                    put("content", JsonPrimitive(msg.content))
+                                    val expandedText = buildUserTextWithTextAttachments(msg)
+                                    val imageAttachments = msg.attachments.filter { it.kind == AttachmentKind.IMAGE }
+                                    if (imageAttachments.isEmpty()) {
+                                        put("content", JsonPrimitive(expandedText))
+                                    } else {
+                                        put(
+                                            "content",
+                                            buildJsonArray {
+                                                if (expandedText.isNotEmpty()) {
+                                                    add(
+                                                        buildJsonObject {
+                                                            put("type", JsonPrimitive("input_text"))
+                                                            put("text", JsonPrimitive(expandedText))
+                                                        },
+                                                    )
+                                                }
+                                                for (img in imageAttachments) {
+                                                    encodeImageBase64(img).let { (mime, b64) ->
+                                                        add(
+                                                            buildJsonObject {
+                                                                put("type", JsonPrimitive("input_image"))
+                                                                put("image_url", JsonPrimitive("data:$mime;base64,$b64"))
+                                                            },
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    }
                                 },
                             )
 
@@ -543,7 +605,42 @@ class DirectLlmClient(
                                 add(
                                     buildJsonObject {
                                         put("role", JsonPrimitive("user"))
-                                        put("content", JsonPrimitive(msg.content))
+                                        val expandedText = buildUserTextWithTextAttachments(msg)
+                                        val imageAttachments = msg.attachments.filter { it.kind == AttachmentKind.IMAGE }
+                                        if (imageAttachments.isEmpty()) {
+                                            put("content", JsonPrimitive(expandedText))
+                                        } else {
+                                            put(
+                                                "content",
+                                                buildJsonArray {
+                                                    for (img in imageAttachments) {
+                                                        encodeImageBase64(img).let { (mime, b64) ->
+                                                            add(
+                                                                buildJsonObject {
+                                                                    put("type", JsonPrimitive("image"))
+                                                                    put(
+                                                                        "source",
+                                                                        buildJsonObject {
+                                                                            put("type", JsonPrimitive("base64"))
+                                                                            put("media_type", JsonPrimitive(mime))
+                                                                            put("data", JsonPrimitive(b64))
+                                                                        },
+                                                                    )
+                                                                },
+                                                            )
+                                                        }
+                                                    }
+                                                    if (expandedText.isNotEmpty()) {
+                                                        add(
+                                                            buildJsonObject {
+                                                                put("type", JsonPrimitive("text"))
+                                                                put("text", JsonPrimitive(expandedText))
+                                                            },
+                                                        )
+                                                    }
+                                                },
+                                            )
+                                        }
                                     },
                                 )
                                 i++
@@ -848,7 +945,31 @@ class DirectLlmClient(
                                 add(
                                     buildJsonObject {
                                         put("role", JsonPrimitive("user"))
-                                        put("parts", buildJsonArray { add(buildJsonObject { put("text", JsonPrimitive(msg.content)) }) })
+                                        val expandedText = buildUserTextWithTextAttachments(msg)
+                                        val imageAttachments = msg.attachments.filter { it.kind == AttachmentKind.IMAGE }
+                                        put(
+                                            "parts",
+                                            buildJsonArray {
+                                                if (expandedText.isNotEmpty() || imageAttachments.isEmpty()) {
+                                                    add(buildJsonObject { put("text", JsonPrimitive(expandedText)) })
+                                                }
+                                                for (img in imageAttachments) {
+                                                    encodeImageBase64(img).let { (mime, b64) ->
+                                                        add(
+                                                            buildJsonObject {
+                                                                put(
+                                                                    "inlineData",
+                                                                    buildJsonObject {
+                                                                        put("mimeType", JsonPrimitive(mime))
+                                                                        put("data", JsonPrimitive(b64))
+                                                                    },
+                                                                )
+                                                            },
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                        )
                                     },
                                 )
                                 i++
@@ -1112,6 +1233,42 @@ class DirectLlmClient(
             call.cancel()
             throw e
         }
+    }
+
+    private fun buildUserTextWithTextAttachments(msg: AgentMessage): String {
+        val textDocs = msg.attachments.filter { it.kind == AttachmentKind.TEXT_DOCUMENT }
+        val binaries = msg.attachments.filter { it.kind == AttachmentKind.BINARY }
+        if (textDocs.isEmpty() && binaries.isEmpty()) return msg.content
+        return buildString {
+            if (msg.content.isNotBlank()) {
+                append(msg.content.trimEnd())
+                append("\n\n")
+            }
+            for (doc in textDocs) {
+                val full = String(readAttachmentBytes(doc), Charsets.UTF_8)
+                append("<attachment name=\"").append(doc.name).append("\" mime=\"").append(doc.mimeType).append("\">\n")
+                if (full.length > MAX_TEXT_ATTACHMENT_CHARS) {
+                    append(full.take(MAX_TEXT_ATTACHMENT_CHARS))
+                    append("\n[truncated: showing first $MAX_TEXT_ATTACHMENT_CHARS of ${full.length} characters]")
+                } else {
+                    append(full)
+                }
+                append("\n</attachment>\n")
+            }
+            for (bin in binaries) {
+                append("[attachment not readable as text: ").append(bin.name).append(" (").append(bin.mimeType).append(", ")
+                    .append(bin.sizeBytes).append(" bytes)]\n")
+            }
+        }.trim()
+    }
+
+    private fun encodeImageBase64(attachment: MessageAttachment): Pair<String, String> =
+        attachment.mimeType to java.util.Base64.getEncoder().encodeToString(readAttachmentBytes(attachment))
+
+    private fun readAttachmentBytes(attachment: MessageAttachment): ByteArray {
+        val file = java.io.File(attachment.localPath)
+        if (!file.isFile) throw IllegalStateException("附件「${attachment.name}」的文件已不存在")
+        return file.readBytes()
     }
 
     private data class MutableToolCall(

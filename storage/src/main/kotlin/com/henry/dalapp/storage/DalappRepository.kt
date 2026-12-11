@@ -7,7 +7,9 @@ import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.RequestLogEntry
+import com.henry.dalapp.agent.SkillMarkdownCodec
 import com.henry.dalapp.env.SshEnvironmentConfig
+import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -58,6 +60,7 @@ class DalappRepository(
     val memoryRepo: MarkdownMemoryRepository,
     val skillRepo: MarkdownSkillRepository,
     val preferences: AppPreferencesStore,
+    val attachmentStore: AttachmentStore,
 ) {
     private val writeMutex = Mutex()
     private val convDao = db.conversationDao()
@@ -71,12 +74,13 @@ class DalappRepository(
             context: android.content.Context,
             memoryRoot: java.io.File,
             skillsRoot: java.io.File,
+            attachmentsRoot: java.io.File,
         ): DalappRepository {
             val db = DalappDatabase.build(context)
             val memoryRepo = MarkdownMemoryRepository(memoryRoot, db.memoryDao())
             val skillRepo = MarkdownSkillRepository(skillsRoot)
             val prefs = AppPreferencesStore(context)
-            return DalappRepository(db, memoryRepo, skillRepo, prefs)
+            return DalappRepository(db, memoryRepo, skillRepo, prefs, AttachmentStore(attachmentsRoot))
         }
     }
 
@@ -157,7 +161,9 @@ class DalappRepository(
     }
 
     suspend fun deleteConversation(id: String) = writeMutex.withLock {
+        val dropped = convDao.getMessages(id).flatMap { it.toDomain().attachments }
         convDao.deleteById(id)
+        deleteUnreferencedAttachments(dropped)
     }
 
     suspend fun appendMessage(conversationId: String, message: AgentMessage) = writeMutex.withLock {
@@ -170,8 +176,19 @@ class DalappRepository(
 
     suspend fun replaceMessages(conversationId: String, messages: List<AgentMessage>) = writeMutex.withLock {
         if (convDao.findById(conversationId) == null) return@withLock
+        val before = convDao.getMessages(conversationId).flatMap { it.toDomain().attachments }
         val entities = messages.mapIndexed { idx, msg -> msg.toEntity(conversationId, idx) }
         convDao.replaceMessages(conversationId, entities, System.currentTimeMillis())
+        val kept = messages.flatMap { m -> m.attachments.map { it.localPath } }.toSet()
+        deleteUnreferencedAttachments(before.filterNot { it.localPath in kept })
+    }
+
+    /** 附件文件随最后一条引用它的消息一起删除。文件名为随机 id，按名称计数引用即可。 */
+    private suspend fun deleteUnreferencedAttachments(candidates: List<com.henry.dalapp.agent.MessageAttachment>) {
+        for (att in candidates) {
+            val file = attachmentStore.resolveOwned(att.localPath) ?: continue
+            if (convDao.countAttachmentReferences(file.name) == 0) file.delete()
+        }
     }
 
     suspend fun updateMessageTranslation(messageId: String, translation: String?) = writeMutex.withLock {
@@ -219,5 +236,128 @@ class DalappRepository(
 
     suspend fun deleteSshEnvironment(id: String) {
         sshDao.deleteById(id)
+    }
+
+    // ---- Full-text message search & Verified Backup ----
+
+    suspend fun searchMessages(query: String): List<MessageSearchHit> {
+        val cleaned = query.trim()
+        if (cleaned.isEmpty()) return emptyList()
+        return convDao.searchMessagesByContent(escapeLike(cleaned))
+    }
+
+    private fun escapeLike(raw: String): String =
+        raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    val backupManager: DalappBackupManager by lazy { DalappBackupManager(this) }
+
+    internal suspend fun snapshotForBackup(includeSecrets: Boolean): DalappBackupPayload = writeMutex.withLock {
+        val convs = convDao.getAll().map { c ->
+            ConversationBackupItem(
+                id = c.id,
+                title = c.title,
+                presetId = c.presetId,
+                reasoningLevel = c.reasoningLevel,
+                approvalMode = c.approvalMode,
+                workspacePath = c.workspacePath,
+                pinned = c.pinned,
+                createdAt = c.createdAt,
+                updatedAt = c.updatedAt,
+                messages = convDao.getMessages(c.id).map { it.toDomain() },
+            )
+        }
+        val attachments = LinkedHashMap<String, ByteArray>()
+        for (msg in convs.flatMap { it.messages }) {
+            for (att in msg.attachments) {
+                val file = attachmentStore.resolveOwned(att.localPath) ?: continue
+                attachments.getOrPut(file.name) { file.readBytes() }
+            }
+        }
+        val memories = LinkedHashMap<String, String>()
+        for (path in memoryRepo.listPaths()) {
+            memoryRepo.readMemory(path)?.let { memories[path] = it }
+        }
+        DalappBackupPayload(
+            conversations = convs,
+            presets = presetDao.getAll().map { it.toDomain() },
+            mcpServers = mcpDao.getAll().map { it.toDomain() },
+            sshEnvironments = sshDao.getAll().map { it.toDomain() },
+            memories = memories,
+            skills = skillRepo.listSkills().associate { it.id to SkillMarkdownCodec.format(it) },
+            attachments = attachments,
+            includeSecrets = includeSecrets,
+        )
+    }
+
+    /**
+     * 合并式恢复：同 id 覆盖，本机多出的数据保留。
+     * 备份不含密钥时，已有条目的密钥保持不变，不会被空值覆盖。
+     */
+    internal suspend fun restoreFromBackup(payload: DalappBackupPayload) = writeMutex.withLock {
+        for ((name, bytes) in payload.attachments) attachmentStore.writeOwned(name, bytes)
+
+        db.withTransaction {
+            for (item in payload.conversations) {
+                convDao.upsert(
+                    ConversationEntity(
+                        id = item.id,
+                        title = item.title,
+                        presetId = item.presetId,
+                        reasoningLevel = item.reasoningLevel,
+                        approvalMode = item.approvalMode,
+                        workspacePath = item.workspacePath,
+                        pinned = item.pinned,
+                        createdAt = item.createdAt,
+                        updatedAt = item.updatedAt,
+                    ),
+                )
+                val entities = item.messages.mapIndexed { idx, msg ->
+                    msg.copy(
+                        attachments = msg.attachments.map { att ->
+                            att.copy(localPath = attachmentStore.pathFor(java.io.File(att.localPath).name))
+                        },
+                    ).toEntity(item.id, idx)
+                }
+                convDao.replaceMessages(item.id, entities, item.updatedAt)
+            }
+            for (preset in payload.presets) {
+                val keep = if (payload.includeSecrets) null else presetDao.findById(preset.id)?.toDomain()
+                presetDao.upsert((keep?.let { preset.copy(apiKey = it.apiKey) } ?: preset).toEntity())
+            }
+            for (mcp in payload.mcpServers) {
+                val keep = if (payload.includeSecrets) null else mcpDao.findById(mcp.id)?.toDomain()
+                mcpDao.upsert((keep?.let { mcp.copy(headers = it.headers) } ?: mcp).toEntity())
+            }
+            for (ssh in payload.sshEnvironments) {
+                val keep = if (payload.includeSecrets) null else sshDao.findById(ssh.id)?.toDomain()
+                val merged = keep?.let {
+                    ssh.copy(password = it.password, privateKeyPem = it.privateKeyPem, passphrase = it.passphrase)
+                } ?: ssh
+                sshDao.upsert(merged.toEntity())
+            }
+        }
+
+        for ((path, body) in payload.memories) memoryRepo.writeMemory(path, body)
+        for ((id, raw) in payload.skills) skillRepo.saveSkill(SkillMarkdownCodec.parse(id, raw))
+    }
+}
+
+/** 聊天附件与生成图片的唯一落盘目录；备份/恢复只认此目录内的文件。 */
+class AttachmentStore(val root: java.io.File) {
+    init {
+        if (!root.exists()) root.mkdirs()
+    }
+
+    fun pathFor(fileName: String): String = java.io.File(root, fileName).absolutePath
+
+    fun resolveOwned(localPath: String): java.io.File? {
+        val file = java.io.File(localPath).canonicalFile
+        return file.takeIf { it.isFile && it.parentFile == root.canonicalFile }
+    }
+
+    fun writeOwned(fileName: String, bytes: ByteArray) {
+        val target = java.io.File(root, fileName).canonicalFile
+        require(target.parentFile == root.canonicalFile) { "Invalid attachment name: $fileName" }
+        target.writeBytes(bytes)
     }
 }

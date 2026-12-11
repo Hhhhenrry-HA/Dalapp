@@ -1,0 +1,39 @@
+# 技术决定记录
+
+按时间追加，新的在下面。每条写清：决定了什么、为什么、依据链接。被推翻时不删除，在原条目下注明「已被 #N 取代」。
+
+## 1. 模型列表鉴权默认 Bearer，原生鉴权可选（2026-12）
+
+- 拉模型列表时默认 `Authorization: Bearer`，因为主人主要用中转；Anthropic 和 Google 可以在供应商设置里切换为原生鉴权（`x-api-key` / `x-goog-api-key`）。
+- 字段 `ModelListAuth`，随 `provider_profiles` 存入数据库，迁移是 3→4（尚未发布，见 STATUS）。
+- **聊天请求**不跟随这个设置，仍按协议原生鉴权。主人说没遇到过需要 Bearer 的情况，暂不做。
+
+## 2. Anthropic 模型列表分页（2026-12）
+
+- 请求带 `limit=1000`；`has_more` 为 true 时用 `after_id` 翻页。游标优先取 `last_id`，没有就取本页最后一个 id，因为部分网关不返回 `last_id`。游标重复时报错，不死循环。
+- 依据：官方默认每页 20 条（[List Models](https://platform.claude.com/docs/en/api/models/list)）。
+- 只有返回 Anthropic 格式（含 `has_more`）的接口会翻页；中转返回 OpenAI 格式，仍一次请求。
+
+## 3. Anthropic 缓存使用 4 个断点（2026-12）
+
+- 工具末项、系统提示、本次请求末尾、**上一次请求末尾**（最后一条助手消息之前的最后一个可缓存块）。
+- 原因：每个断点读缓存时只向前回溯 20 个位置；一轮新增内容超过 20 个位置（多图工具结果、长串思考与工具交替）时，只靠末尾断点会错过上次的写入。
+- 依据：[Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)，上限 4 个断点。
+- 对话第一轮没有助手消息，只打末尾一个。
+
+## 4. 工具结果里的图片暂不挪进 `tool_result`（2026-12）
+
+- 现在放在同一条 user 消息里、`tool_result` 之后，API 不报错。
+- 挪进 `tool_result` 内部更准确，但不确定各家中转都支持，暂不改。
+
+## 5. 依赖注入选 Metro（2026-12-11，待验证）
+
+- 选 Metro 而不是 Hilt。
+- Hilt：Dagger 2.60 用 Kotlin 2.3.21 构建，读不了 Kotlin 2.4 元数据（[dagger#5177](https://github.com/google/dagger/issues/5177)），只能靠手动给 KSP 加 `kotlin-metadata-jvm:2.4.0` 绕过；2.61 的发布说明里没看到原生支持。Dalapp 用 Kotlin 2.4.21，选 Hilt 等于降版本或挂补丁。
+- Metro 1.6.1（2026-12-02）：Kotlin 编译器插件，不走 KSP；兼容表写明 2.4.20 由 1.2.0 起支持（[compatibility](https://raw.githubusercontent.com/ZacSweers/metro/main/docs/compatibility.md)）；缺依赖编译期报错；有 `metrox-viewmodel-compose`。
+- 不选原项目的 Koin：依赖错误到运行时才暴露。
+- **状态：待验证。** 2.4.21 不在兼容表里，按文档会落到 2.4.20 的兼容实现，必须实际编译确认。验证内容见 STATUS「下一步」。验证不过再议 Hilt。
+
+## 6. 先重做架构，再补功能（2026-12-11）
+
+- 主人确认：先按 ARCHITECTURE 的目标结构重组，迁移期间不加功能、不改行为；之后在新结构里补 FEATURE_GAPS 里的功能。

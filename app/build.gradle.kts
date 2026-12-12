@@ -75,9 +75,9 @@ kotlin {
 }
 
 dependencies {
-    implementation(project(":agent-core"))
-    implementation(project(":environment"))
-    implementation(project(":storage"))
+    implementation(project(":core:runtime"))
+    implementation(project(":core:environment"))
+    implementation(project(":core:data"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

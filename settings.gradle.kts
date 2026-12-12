@@ -21,8 +21,10 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "dalapp"
-include(":agent-core")
-include(":environment")
-include(":storage")
+include(":core:model")
+include(":core:llm")
+include(":core:runtime")
+include(":core:environment")
+include(":core:data")
 include(":dsh-client")
 include(":app")

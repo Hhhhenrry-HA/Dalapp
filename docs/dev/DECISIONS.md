@@ -92,3 +92,10 @@
 - **ViewModel**：拆成每页一个（聊天、外壳、供应商、记忆、技能、MCP、诊断、备份、外观、执行环境、终端、工作区）。跨页共享的状态放进 `:core:data` 的 `session` 包（`SettingsState`、`ChatSession`、`ExecutionEnvironments`、`SkillCatalog`、`McpToolbox`、`UiMessages`、`GenerationState`），由 Metro 依赖图按进程单例提供，挂在进程级协程作用域上。ViewModel 之间不互相依赖。
 - ViewModel 仍是 Activity 作用域（不用 Navigation 3 的页面级 ViewModel 装饰器），所以终端离开页面不断开、聊天生成不受页面切换影响，与改版前一致。
 - **功能模块（`:feature:*`）暂未拆成 Gradle 模块**：ViewModel 已按 `feature/<名字>` 包分好，页面文件仍在 `ui/screens`。下一步把页面和 ViewModel 一起挪进各自的 Gradle 模块；要先把 `UpdateChecker`、`MediaServices` 这类 app 专属依赖抽到合适位置。
+
+## 14. 六个功能模块（`:feature:*`）的划分与边界（2026-12-12）
+
+- 建 6 个独立 Android Library Gradle 模块：`:feature:chat`（聊天、消息搜索）、`:feature:providers`（供应商与模型预设）、`:feature:memory`（记忆与人设）、`:feature:extensions`（技能、MCP 服务）、`:feature:environment`（执行环境、终端、工作区）、`:feature:settings`（外观与交互、联网/生图/语音、备份与恢复、用量与日志）。
+- **编译器强制边界**：每个 `:feature:*` 只依赖 `:core:data` 和 `:core:designsystem`，不依赖其他 `:feature:*` 或 `:app`。跨功能共享的 UI（`SubPageScaffold`、`SectionCard`、表单输入组件、`ModelCapabilityBadgesRow`）挪入 `:core:designsystem`；附件导入/相册保存/TTS 朗读（`MediaServices`）挪入 `:core:data`。
+- **导航解耦**：`Route` 与 `NavDisplay` 留在 `:app`；`ChatScreen` 不再直接引用 `Route`，改收 `onOpenWorkspace` / `onOpenPresets` 两个回调。`:app` 只剩组装：Application、Metro `AppGraph`、`MainActivity`、路由、外壳（`ShellViewModel`、`DalappDrawer`、`SettingsHubScreen`）和版本更新（`UpdateChecker`/`UpdateDialog`）。
+- 原来的合并文件 `SearchCapabilitiesBackupScreens.kt` 和 `SecondaryScreens.kt` 已拆回每页一文件。`ChatScreen.kt`（约 1850 行）和 `PresetsScreen.kt`（约 1200 行）暂保持整文件，避免与模块迁移混在一起改。

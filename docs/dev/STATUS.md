@@ -1,6 +1,6 @@
 # 当前状态
 
-最后更新：2026-12-12（架构迁移第一阶段后）
+最后更新：2026-12-12（架构迁移 1–3 步完成）
 
 ## 分支与提交
 
@@ -56,18 +56,23 @@
 - 新增模块 `dsh-client`（纯 Kotlin）：`DshHttp`（登录、RPC）、`DshMux`（WebSocket 多路复用）、`DshConnection`（会话、审批薄封装）。8 个离线协议测试随 `gradlew test` 运行；7 个真实实例测试默认跳过。
 - 测试实例：`tools/dsh-verify/start-dsh.ps1` + 假模型 `tools/dsh-verify/mock-llm.mjs`；数据在 `E:\dalapp-dshtest`（不入库）。
 
-## 架构迁移第一阶段：完成（2026-12-12，本地提交未推送）
+## 架构迁移（第 1–3 步）：完成（2026-12-12，本地提交未推送）
 
-- 4 个提交：`bf7b169` 拆 `agent-core`；`ebe5b6e` 设计系统模块；`53b3060` Navigation 3；`13d2d7e` 拆 ViewModel。切法见 DECISIONS #13，结构见 ARCHITECTURE。
-- 测试：88 个（新增返回栈规则 3 个），全过；release 打包通过。
-- 模拟器自测（行为与改版前一致）：逐级返回、侧栏先关、子页面禁用侧栏手势；加供应商并拉取模型、流式回复、工具审批卡片与拒绝、搜索跳转到消息、侧栏对话列表、设置总页摘要、切主题、用量页、记忆页、终端执行命令、工作区新建文件并引用到聊天。
+- 第一阶段（4 个提交）：`bf7b169` 拆 `agent-core`；`ebe5b6e` 设计系统模块；`53b3060` Navigation 3；`13d2d7e` 拆 ViewModel（切法见 DECISIONS #13）。
+- 第二阶段（`cbf98a0`）：建 6 个独立功能模块（`:feature:chat`、`:feature:providers`、`:feature:memory`、`:feature:extensions`、`:feature:environment`、`:feature:settings`），只依赖 `:core:data` 与 `:core:designsystem`；拆分两个合并页面文件；公共 UI 组件进 `:core:designsystem`，`MediaServices` 进 `:core:data`；`:app` 只剩组装、外壳与更新（见 DECISIONS #14、ARCHITECTURE）。
+- 测试：88 个全过（7 个真实 DSH 实例测试默认跳过），release 打包通过。
+- 模拟器全流程自测通过（行为与改版前一致）：逐级返回、侧栏先关、子页面禁用侧栏手势；加供应商并拉取模型、流式回复、工具审批卡片与拒绝、搜索跳转到消息、侧栏对话列表、设置总页摘要、全部 9 个设置子页逐一打开、切主题、终端执行命令、工作区新建文件并引用到聊天。
 - 一处细节变化：终端改由自己的 ViewModel 管，切换执行环境时自动断开（原来是选环境的函数顺手断开），效果相同。
+- 顺带记录一个原有小现象（未改动，保持迁移行为不变）：聊天页软键盘展开时直接打开侧栏，软键盘不会自动收起，会遮住侧栏底部的「执行环境」和「设置」，后续可单独立项在打开抽屉时收起键盘。
 
 ## 下一步
 
-1. 迁移第二阶段：页面和 ViewModel 挪进 `:feature:*` Gradle 模块；拆 `ChatScreen.kt`、`PresetsScreen.kt` 和两个合并页面文件。
-2. 主人看一眼新输入栏手感（功能已在模拟器自测通过）。
-3. 远程模式接入 UI：连接管理（粘贴登录地址）、会话列表、聊天页共用展示模型、审批卡片（见 DSH_REMOTE 第 1 节「现有代码需要改的地方」）。
+1. 主人真机确认（本次本地提交推送发布前/后）：
+   - 新输入栏手感（模型+思考强度合并胶囊、滑条浮层、权限菜单）。
+   - 「切换模型不清空聊天记录」真机复测。
+   - 架构迁移（Navigation 3 + 多模块 + 拆 ViewModel）真机日常回归。
+2. 远程模式接入 UI：连接管理（粘贴登录地址）、会话列表、聊天页共用展示模型、审批卡片（见 DSH_REMOTE 第 1 节「现有代码需要改的地方」）。
+3. 架构第 4 步：前台生成服务、Room FTS 消息搜索、Paging 3、拆分 `ChatScreen.kt` / `PresetsScreen.kt` 内部子组件。
 
 ## 待主人决定
 

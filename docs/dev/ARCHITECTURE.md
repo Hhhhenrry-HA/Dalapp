@@ -1,21 +1,22 @@
 # 架构
 
-## 现状（2026-12-12，迁移第一阶段后）
+## 现状（2026-12-12，模块与功能迁移完成后）
 
-模块：`:core:model`、`:core:llm`、`:core:runtime`、`:core:environment`、`:core:data`、`:core:designsystem`、`:dsh-client`、`:app`。切法与依据见 [DECISIONS.md](DECISIONS.md) #13。
+模块：`:core:model`、`:core:llm`、`:core:runtime`、`:core:environment`、`:core:data`、`:core:designsystem`、`:dsh-client`、`:feature:chat`、`:feature:providers`、`:feature:memory`、`:feature:extensions`、`:feature:environment`、`:feature:settings`、`:app`。切法与依据见 [DECISIONS.md](DECISIONS.md) #13、#14。
 
 已解决：
 
-- 单个 1300 行 ViewModel → 每页一个 ViewModel（`app/.../feature/<名字>/`），共享状态在 `:core:data` 的 `session` 包。
+- 单个 1300 行 ViewModel → 每页一个 ViewModel，按功能放进各自的 `:feature:*` 模块；共享状态在 `:core:data` 的 `session` 包。
 - enum + `when` 导航 → Navigation 3 类型化路由（`app/.../ui/navigation/Routes.kt`）。
 - `agent-core` 一个大模块 → `model` / `llm` / `runtime` 三个模块。
-- 主题、Markdown、附件组件 → `:core:designsystem`。
+- 主题、Markdown、附件及通用页面组件 → `:core:designsystem`。
+- 功能边界由 Gradle 编译器强制：6 个 `:feature:*` 模块只依赖 `:core:data` 和 `:core:designsystem`，互不依赖，也不依赖 `:app`；`:app` 只剩组装、外壳与版本更新。
+- 两个合并页面文件（`SearchCapabilitiesBackupScreens.kt`、`SecondaryScreens.kt`）已拆成每页一文件。
 
 还剩的问题：
 
-- **功能还没拆成 Gradle 模块**：ViewModel 已按功能分包，页面仍在 `app/.../ui/screens`。
-- **巨型页面文件**：`ChatScreen.kt` 约 1850 行；`PresetsScreen.kt` 约 1290 行；`SearchCapabilitiesBackupScreens.kt`、`SecondaryScreens.kt` 各把三个无关页面塞在一起。
-- `:core:llm` 里没按厂商分子包。
+- **两个巨型页面文件**：`ChatScreen.kt` 约 1850 行、`PresetsScreen.kt` 约 1200 行，尚未在各自模块内拆成子组件文件。
+- `:core:llm` 里没按厂商分子包（见 DECISIONS #13）。
 - **生成跑在 `viewModelScope`**：Activity 销毁或进程被杀，回复中断。
 - **消息搜索是 `LIKE` 全表扫描**；对话和消息一次全量读入内存；图片自己解码。
 - 没有 Baseline Profile；release 未开 R8（`isMinifyEnabled = false`）。
@@ -39,7 +40,7 @@
 
 ### 技术选型
 
-- 依赖注入：Metro（见 DECISIONS #5，待验证）。
+- 依赖注入：Metro（见 DECISIONS #5，已上线）。
 - 导航：Navigation 3，类型化路由带参数，预测性返回；平板/折叠屏自适应双栏。
 - 每页单向数据流：一个 ViewModel、一个不可变 `UiState`、一组操作；SavedState 恢复。
 - 生成放进前台服务：离开页面继续生成，结果写库，完成发通知。
@@ -51,6 +52,6 @@
 
 1. ~~Metro 验证~~（已完成）。
 2. ~~搭模块骨架、依赖图、Navigation 3、设计系统~~（2026-12-12 完成）。
-3. 按功能把现有代码迁入，行为不变；每步跑测试和 release 打包。（ViewModel 已按功能拆分；页面与 ViewModel 挪进 :feature:* Gradle 模块待做）
+3. ~~按功能把现有代码迁入，行为不变；每步跑测试和 release 打包~~（2026-12-12 完成，6 个 `:feature:*` 模块已迁完）。
 4. 前台生成服务、FTS、Paging。
 5. 补功能（FEATURE_GAPS）。

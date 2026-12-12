@@ -67,3 +67,18 @@
 
 - 不走 DSH Go 那种「PRoot Ubuntu + Node + DSH」的本机路线：体积、启动、耗电和系统清理子进程的代价都压在日常聊天上，而长任务在手机上本来跑不稳。
 - 以后需要时作为第三种运行位置加入，复用 `DshClient`。详见 [DSH_REMOTE.md](DSH_REMOTE.md) 第 1 节。
+
+## 11. 原生客户端用启动令牌换浏览器 Cookie 登录 DSH（2026-12-12，已实测）
+
+- 首选 `GET /?token=<启动令牌>`，从 303 响应拿 `dsh-auth-*` Cookie（30 天，Host 重启后仍有效），之后 RPC 走 `POST /api/<ns>/<method>`，流走 WS `/api/remote.mux`。
+- 不用 `/connect`：它的 Cookie 绑定内存里的 Peer，WS 断开即失效，每个 Peer 只允许一条 WS。
+- 备选：配对码 `/pairing/*`，不需要复制令牌。
+- 依据见 [dsh-protocol-notes.md](dsh-protocol-notes.md) 第 1 节。
+- **实测（2026-12-12，上游 v0.3.0-alpha.1）**：通过；DSH 重启后旧 Cookie 仍可用。见 [DSH_REMOTE.md](DSH_REMOTE.md) 第 3 节。
+
+## 12. 远程模式只用官方 Remote API，暂不写增强插件（2026-12-12）
+
+- DSH_REMOTE 第 3 节 7 项实测全部通过：登录、列表、流式、多端互见、审批与提问、断线恢复与不重复执行都由官方 API 完成。
+- 原以为缺失的「远程创建定时任务」「切换权限模式」在上游 v0.3.0-alpha.1 已有。
+- 确实缺的只有「推送通知」和「用户直接写文件」，做到对应功能时再决定是否写插件。
+- `dsh-client` 先作为纯 Kotlin 模块（OkHttp + kotlinx.serialization），不依赖 Android，便于在 JVM 上直接连真实实例测试。

@@ -77,7 +77,7 @@ dsh-client     新增：DSH 连接、协议适配、会话观察、消息恢复�
 | 文件 | 读、读二进制、stat、列目录、变更观察。**没有用户直接写文件的接口** | `packages/api/workspace-files/src/index.ts` |
 | 终端 | 环境、shell 列表、创建、附着、重命名、关闭 | `packages/api/terminal-controller/src/index.ts` |
 | 后台任务 | 列表、跟随输出、停止 | `packages/api/job-controller/src/index.ts` |
-| 定时任务 | 查看、历史、修改、删除。**没找到直接的远程创建方法** | `packages/schedule/schedule/src/index.ts` |
+| 定时任务 | 查看、历史、修改、删除。Fork 里没找到远程创建；**上游 v0.3.0-alpha.1 有 `schedule/create`**（见第 3 节） | `packages/schedule/schedule/src/index.ts` |
 | 长期目标 | 查看、暂停、恢复、修改 | `packages/goal/goal/src/index.ts` |
 | 子 Agent | 会话、发消息、中断 | `packages/subagent/subagent/src/index.ts` |
 | 用户提问 | 回答、等待 | `packages/interaction/user-questions/src/index.ts` |
@@ -98,23 +98,51 @@ dsh-client     新增：DSH 连接、协议适配、会话观察、消息恢复�
 pnpm exec vitest run packages/api/gateway/tests/gateway-stream.host.spec.ts packages/api/session-controller/tests packages/api/job-controller/tests packages/interaction/user-questions/tests --testTimeout=30000 --maxWorkers=4
 ```
 
-## 3. 待验证
+## 3. 实测结果（2026-12-12，上游 v0.3.0-alpha.1）
 
-**环境**：在一台电脑上单独起一个上游 `v0.3.0-alpha.1` 的 `dsh web` 测试实例，与日常使用的 Fork 分开，不碰正式会话。用 Android 模拟器或真机连接。先写一个最小的 Kotlin 连接验证，不做 UI。
+**环境**：本机单独起一个上游 `@deepseek-ai/dsh@0.3.0-alpha.1` 的 `dsh web`（Node 24.24，`DSH_HOME=E:\dalapp-dshtest\home`，与日常 DSH 数据隔离），监听局域网 IP `192.168.1.6:47811`，模拟手机从非回环地址访问。模型用本地假模型 [mock-llm.mjs](../../tools/dsh-verify/mock-llm.mjs)（OpenAI Chat Completions 流式，关键词触发慢速输出 / 提权审批 / 提问）。没有装任何插件。启动脚本 [start-dsh.ps1](../../tools/dsh-verify/start-dsh.ps1)。
 
-逐项记录结果（通过 / 不通过 + 原因 + 用的接口）：
+**验证代码**：`dsh-client` 模块的 [LiveDshVerificationTest.kt](../../dsh-client/src/test/kotlin/com/henry/dalapp/dsh/LiveDshVerificationTest.kt)，纯 Kotlin + OkHttp，不经浏览器。默认跳过；设置 `DSH_VERIFY_URL`（`dsh web` 打印的登录地址）后运行：
 
-1. 原生客户端能否用官方远程登录或设备配对拿到凭据。**最大的未知**：官方方案面向浏览器 cookie，原生 App 能否正常走这条路、是否需要额外插件。
-2. 不装任何第三方插件，能否读取工作区和会话列表。
-3. 发消息，实时收到流式回复。
-4. Web 和手机同时打开同一会话，两边发的消息互相可见。
-5. 手机能否收到并回答审批和提问（取决于手机拿到的是不是 owner 身份）。
-6. 手机断网、App 被杀后，DSH 继续执行；重新打开能恢复完整过程和结果，且不重复执行。
-7. 哪些能力确实缺失、必须写增强插件。目前已知的候选：用户直接写文件、远程创建定时任务、Android 系统通知（宿主 → 手机推送）、DSH 重启后仍在的待处理审批。
+```powershell
+$env:DSH_VERIFY_URL='http://192.168.1.6:47811/?token=...'; $env:DSH_VERIFY_MODEL='mock/mock-1'
+.\gradlew.bat :dsh-client:test --tests '*LiveDshVerificationTest*'
+```
 
-另需确认：上游 `v0.3.0-alpha.1` 的 Remote API 与第 2 节（Fork 源码）是否一致。
+协议细节（端点、帧格式、参数名、源码行号）见 [dsh-protocol-notes.md](dsh-protocol-notes.md)。
 
-验证通过 → 按官方协议开发 `dsh-client`。不通过的部分 → 只为明确缺失的能力设计增强插件。
+| # | 项 | 结果 | 用的接口与观察 |
+|---|---|---|---|
+| 1 | 原生客户端拿凭据 | **通过** | `GET /?token=<启动令牌>`，关自动重定向，拿 303 的 `Set-Cookie: dsh-auth-*`（30 天，HttpOnly）。带 `Sec-CH-UA-Platform/Mobile/Model` 后设备列表显示 `kind=phone`。**DSH 重启后令牌变了，旧 Cookie 仍可用。** 不带 Cookie 返回 401；`Host` 不受信任返回 403。浏览器专用不是问题 |
+| 2 | 不装插件读工作区和会话列表 | **通过** | `session/list`（参数名 `_request`）；工作区没有一元 list，用流 `workspace/follow`，首帧 `baseline` |
+| 3 | 发消息 + 实时流式回复 | **通过** | `session/prompt` + mux 上 `session/follow`（`assistantStream:true`）：先 `snapshot`，之后 `event` 帧与 `assistant-stream` 帧（start / chunk / end，chunk 是 `block-start` / delta 等结构），最后 `assistant/message`、`turn/end` 事件 |
+| 4 | 两个客户端互相可见 | **通过** | 两条独立连接 follow 同一会话，各自发的用户消息与回复对方都实时收到 |
+| 5 | 手机回答审批和提问 | **通过** | Cookie 登录即 owner。mux 上开 `$events`，收 `waterfall`（`approval/request`、`user-questions/request`），用 `POST /api/$events/result` 回答。同一请求同时投给两个客户端（eventId 相同），一个答完另一个收到 `cancel`；迟到回答被接受但不生效，不报错。审批通过后工具确实执行 |
+| 6 | 断网 / App 被杀后继续执行并恢复，不重复执行 | **通过** | 慢速回复进行中直接关掉 WebSocket：8 秒后 DSH 仍在执行。用**同一 requestId** 重发 prompt，只产生一条用户消息。重连后重新 follow，快照里带进行中流的已有片段，最终拿到完整 40 段回复 |
+| 7 | 缺失能力 | 见下 | 逐个探测：404 = 没有该接口；`gateway/arguments-invalid` = 有接口、参数不对 |
+
+**第 7 项：上游 v0.3.0-alpha.1 已有，第 2 节（Fork 源码）里写的「缺失」需更正**：
+
+- `schedule/create`（远程创建定时任务）：**有**。
+- `goals/create`：有。`fileUploads/upload`（上传附件）：有。`permissionPresets/set`（切换权限模式）：有，社区项目说的「只能读不能改」在新版不成立。
+- `remoteConnection/create`（生成扫码登录）、`deviceHub/list`：有。
+
+**确实缺失（候选增强插件）**：
+
+- 用户直接写文件：`workspaceFiles/write` 404。只能让 Agent 写，或以后写插件。
+- 推送通知：没有注册推送的接口（`notifications/register` 404）。宿主 → 手机的系统通知需要插件，或 App 在前台服务里保持 `$events` / `session/control` 连接。
+- DSH 重启后仍在的待处理审批：未测，按源码待处理请求只在内存（见第 2 节）。
+- 列出待审批：没有一元 `approval/list`；新连接打开 `$events` 时会补发仍在等待的请求，够用。
+
+**实测中发现的协议要点**（写 `dsh-client` 时必须遵守）：
+
+- 会话里系统提醒也是 `user/message` 事件，区分真实用户消息要看 `data.source.kind == "user"`。
+- 回合结束看 `turn/end` 事件；`session/state` 的 `running` 在回合间隙会短暂为 false，不能作为结束判断。
+- 审批只在需要时出现：`workspace-write` 下在工作区外写文件**不一定**触发审批（实测直接执行了）；带 `sandbox_permissions` 申请提权的工具调用一定走审批。
+
+**结论**：官方 Remote API 足够支撑远程模式，不需要 Fork，不需要插件。按官方协议继续开发 `dsh-client`；增强插件只考虑「推送通知」和「用户直接写文件」两项，等做到时再定。
+
+尚未做：Android 模拟器 / 真机上跑（本次在 JVM 上跑同一份 OkHttp 代码）；HTTPS / 反向代理；配对码与扫码登录的原生流程。
 
 ## 4. 可参考项目
 

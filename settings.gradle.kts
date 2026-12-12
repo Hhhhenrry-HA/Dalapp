@@ -24,4 +24,5 @@ rootProject.name = "dalapp"
 include(":agent-core")
 include(":environment")
 include(":storage")
+include(":dsh-client")
 include(":app")

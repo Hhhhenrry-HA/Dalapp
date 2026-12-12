@@ -27,6 +27,7 @@
 | `:core:runtime` | Agent 循环、历史投影、提示词、工具（联网、MCP、技能） |
 | `:core:designsystem` | MD3 Expressive 组件、主题 |
 | `:core:environment` | 本机 Shell、SSH、终端（现 `environment`） |
+| `:dsh-client` | 远程模式：DSH 登录、RPC、WebSocket 多路复用、会话与审批（2026-12-12 已建，纯 Kotlin，见 [DSH_REMOTE.md](DSH_REMOTE.md)） |
 | `:feature:chat` `:feature:providers` `:feature:settings` `:feature:memory` `:feature:environment` … | 每个功能一个模块，自带页面、ViewModel、导航入口 |
 | `:app` | 只做组装：依赖图、导航宿主、Application |
 

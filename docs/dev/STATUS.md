@@ -4,7 +4,7 @@
 
 ## 分支与提交
 
-- `main`：2026-12-12 已全部推送到 `origin/main`（仓库已改为私有）。推送到 `main` 会自动发布（见 AGENTS.md）。
+- `main`：2026-12-12 已推送到 `origin/main`（仓库私有）。之后的提交**只在本地**，未推送；推送到 `main` 会自动发布，需主人同意（见 AGENTS.md）。
 - Metro 已在真机上验证能启动、能聊天，`spike/metro` 已快进合并进 `main` 并删除。
 - 数据库版本 4，3→4 迁移**尚未发布**，发布前还能改。
 - 协议层改动只用模拟响应测过，没连真实官方接口或中转验证。
@@ -43,11 +43,24 @@
 - 已修：开关行整行可点（模型能力、设置页、备份「包含密钥」），点文字即切换。
 - 已修：冷启动后打开侧栏必弹键盘（3/3 复现，原因是抽屉打开时焦点落到搜索输入框）。侧栏改为「搜索聊天记录」入口，进搜索页才聚焦；搜索页同时匹配对话标题和消息内容。修后 0/3。
 - 手感：主题换成 ``MaterialExpressiveTheme`` + ``MotionScheme.expressive()``（弹簧动效，与原项目一致）；开启系统预测性返回；强度滑条每跨一档轻震；侧栏对话列表增删/置顶有位移动画。
+## 本机开发环境（2026-12-12 新电脑）
+
+- JDK：Temurin 21（winget 安装，用户环境变量 `JAVA_HOME`）。Android SDK：`D:\Android\Sdk`（cmdline-tools + platform-tools，构建时 AGP 自动下载 platform 37.2 / build-tools 36）。
+- 网络：Gradle 走 Clash 代理 `127.0.0.1:7897`，写在用户级 `~/.gradle/gradle.properties`，不入库。
+- 签名：`local.properties` 指向本机临时测试密钥 `E:\dalapp-dshtest\local-test.keystore`（**不是正式密钥**，打出的包不能覆盖安装正式版）。正式包仍由 GitHub Actions 签。
+- 这台电脑还没有模拟器 `dalapp_test`，也没有 `D:\rikkahub`。界面自测要先装模拟器。
+
+## 远程模式技术验证：完成（2026-12-12）
+
+- 7 项全部实测通过，结果、接口、协议要点见 [DSH_REMOTE.md](DSH_REMOTE.md) 第 3 节；决定见 DECISIONS #11、#12。
+- 新增模块 `dsh-client`（纯 Kotlin）：`DshHttp`（登录、RPC）、`DshMux`（WebSocket 多路复用）、`DshConnection`（会话、审批薄封装）。8 个离线协议测试随 `gradlew test` 运行；7 个真实实例测试默认跳过。
+- 测试实例：`tools/dsh-verify/start-dsh.ps1` + 假模型 `tools/dsh-verify/mock-llm.mjs`；数据在 `E:\dalapp-dshtest`（不入库）。
+
 ## 下一步
 
-1. **远程模式技术验证（主人换电脑进行）**：按 [DSH_REMOTE.md](DSH_REMOTE.md) 第 3 节，起一个上游 `v0.3.0-alpha.1` 的 DSH 测试实例，写最小 Kotlin 连接验证，逐项记录结果。
+1. 按 ARCHITECTURE「迁移顺序」搭模块骨架、Navigation 3、设计系统，再把现有代码按功能迁入（行为不变）。
 2. 主人看一眼新输入栏手感（功能已在模拟器自测通过）。
-3. 按 ARCHITECTURE「迁移顺序」搭模块骨架、Navigation 3、设计系统。
+3. 远程模式接入 UI：连接管理（粘贴登录地址）、会话列表、聊天页共用展示模型、审批卡片（见 DSH_REMOTE 第 1 节「现有代码需要改的地方」）。
 
 ## 待主人决定
 

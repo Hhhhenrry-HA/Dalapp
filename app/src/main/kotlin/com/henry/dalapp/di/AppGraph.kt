@@ -11,7 +11,17 @@ import com.henry.dalapp.agent.McpHttpClient
 import com.henry.dalapp.agent.WebToolsClient
 import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.env.LocalShellPort
+import com.henry.dalapp.session.ChatSession
+import com.henry.dalapp.session.ExecutionEnvironments
+import com.henry.dalapp.session.GenerationState
+import com.henry.dalapp.session.McpToolbox
+import com.henry.dalapp.session.SettingsState
+import com.henry.dalapp.session.SkillCatalog
+import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.DalappRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import com.henry.dalapp.ui.AttachmentImporter
 import com.henry.dalapp.ui.GallerySaver
 import com.henry.dalapp.ui.SpeechOutput
@@ -67,6 +77,35 @@ interface AppGraph : ViewModelGraph {
 
     @Provides @SingleIn(AppScope::class)
     fun workspace(app: Application): LocalDirectoryWorkspace = LocalDirectoryWorkspace(File(app.filesDir, "workspace"))
+
+    /** 进程级协程作用域：共享状态的热流挂在这里，不随页面销毁。 */
+    @Provides @SingleIn(AppScope::class)
+    fun appScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    @Provides @SingleIn(AppScope::class) fun uiMessages(): UiMessages = UiMessages()
+    @Provides @SingleIn(AppScope::class) fun generationState(): GenerationState = GenerationState()
+
+    @Provides @SingleIn(AppScope::class)
+    fun settingsState(repo: DalappRepository, scope: CoroutineScope): SettingsState = SettingsState(repo, scope)
+
+    @Provides @SingleIn(AppScope::class)
+    fun chatSession(repo: DalappRepository, settings: SettingsState, scope: CoroutineScope): ChatSession =
+        ChatSession(repo, settings, scope)
+
+    @Provides @SingleIn(AppScope::class)
+    fun executionEnvironments(
+        repo: DalappRepository,
+        settings: SettingsState,
+        workspace: LocalDirectoryWorkspace,
+        shell: LocalShellPort,
+        scope: CoroutineScope,
+    ): ExecutionEnvironments = ExecutionEnvironments(repo, settings, workspace, shell, scope)
+
+    @Provides @SingleIn(AppScope::class) fun skillCatalog(repo: DalappRepository): SkillCatalog = SkillCatalog(repo)
+
+    @Provides @SingleIn(AppScope::class)
+    fun mcpToolbox(repo: DalappRepository, client: McpHttpClient, scope: CoroutineScope): McpToolbox =
+        McpToolbox(repo, client, scope)
 
     @Provides @SingleIn(AppScope::class)
     fun localShell(app: Application, workspace: LocalDirectoryWorkspace): LocalShellPort =

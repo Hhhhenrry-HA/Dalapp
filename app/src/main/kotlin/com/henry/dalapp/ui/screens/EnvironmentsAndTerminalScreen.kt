@@ -69,7 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.env.SshAuthType
 import com.henry.dalapp.env.SshEnvironmentConfig
-import com.henry.dalapp.ui.TerminalUiState
+import com.henry.dalapp.feature.environment.TerminalUiState
 
 // -----------------------------------------------------------------------------
 // 1. 执行环境管理页（本机工作区 + 远程 SSH/VPS 切换与测试）

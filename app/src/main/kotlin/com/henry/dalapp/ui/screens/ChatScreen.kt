@@ -132,10 +132,10 @@ import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
-import com.henry.dalapp.ui.ChatUiState
+import com.henry.dalapp.feature.chat.ChatUiState
 import com.henry.dalapp.ui.navigation.Route
 import com.henry.dalapp.ui.GallerySaver
-import com.henry.dalapp.ui.PendingApproval
+import com.henry.dalapp.feature.chat.PendingApproval
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import kotlin.math.roundToInt

@@ -41,7 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.henry.dalapp.ui.ChatUiState
+import com.henry.dalapp.feature.shell.ShellUiState
 import com.henry.dalapp.ui.navigation.Route
 
 private data class SettingsEntry(
@@ -57,7 +57,7 @@ private data class SettingsSection(val title: String, val entries: List<Settings
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsHubScreen(
-    state: ChatUiState,
+    state: ShellUiState,
     onNavigate: (Route) -> Unit,
     onBack: () -> Unit,
 ) {

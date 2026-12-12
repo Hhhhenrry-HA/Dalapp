@@ -40,7 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.henry.dalapp.ui.ChatUiState
+import com.henry.dalapp.feature.shell.ShellUiState
 import com.henry.dalapp.ui.navigation.Route
 import com.henry.dalapp.update.DrawerUpdateFooter
 import com.henry.dalapp.update.UpdateCheckState
@@ -50,7 +50,7 @@ import java.io.File
 
 @Composable
 fun DalappDrawerContent(
-    state: ChatUiState,
+    state: ShellUiState,
     updateCheckState: UpdateCheckState,
     updateInstallState: UpdateInstallState,
     onCheckUpdate: () -> Unit,

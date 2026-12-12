@@ -16,24 +16,11 @@ import com.henry.dalapp.agent.WebSearchProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import com.henry.dalapp.model.StaticPalette
+import com.henry.dalapp.model.ThemeMode
 import kotlinx.serialization.Serializable
 
 private val Context.dalappPrefs by preferencesDataStore(name = "dalapp_preferences")
-
-@Serializable
-enum class ThemeMode(val labelZh: String) {
-    SYSTEM("跟随系统"),
-    LIGHT("浅色"),
-    DARK("深色"),
-}
-
-@Serializable
-enum class StaticPalette(val labelZh: String) {
-    SLATE_BLUE("晨雾蓝"),
-    WARM_AMBER("暖砂金"),
-    FOREST_SAGE("松石绿"),
-    ROSE_QUARTZ("暮玫瑰"),
-}
 
 @Serializable
 data class AppSettings(

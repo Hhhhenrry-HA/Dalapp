@@ -65,7 +65,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            DalappTheme(settings = state.settings) {
+            DalappTheme(
+                themeMode = state.settings.themeMode,
+                dynamicColor = state.settings.dynamicColor,
+                amoledDark = state.settings.amoledDark,
+                staticPalette = state.settings.staticPalette,
+                fontScale = state.settings.fontScale,
+            ) {
                 ModalNavigationDrawer(
                     drawerState = drawerState,
                     gesturesEnabled = state.destination == DalappDestination.CHAT,

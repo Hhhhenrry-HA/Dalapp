@@ -78,6 +78,8 @@ dependencies {
     implementation(project(":core:runtime"))
     implementation(project(":core:environment"))
     implementation(project(":core:data"))
+    implementation(project(":core:designsystem"))
+    implementation(project(":dsh-client"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

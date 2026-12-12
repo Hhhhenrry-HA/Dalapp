@@ -1,5 +1,6 @@
 package com.henry.dalapp.storage
 
+import com.henry.dalapp.model.ThemeMode
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.ImageGenConfig

@@ -56,8 +56,8 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.storage.MemoryDocEntity
-import com.henry.dalapp.storage.StaticPalette
-import com.henry.dalapp.storage.ThemeMode
+import com.henry.dalapp.model.StaticPalette
+import com.henry.dalapp.model.ThemeMode
 import com.henry.dalapp.storage.UsageOverview
 import java.text.SimpleDateFormat
 import java.util.Date

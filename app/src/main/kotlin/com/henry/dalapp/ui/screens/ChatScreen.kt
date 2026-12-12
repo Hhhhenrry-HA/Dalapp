@@ -1,5 +1,7 @@
 package com.henry.dalapp.ui.screens
 
+import com.henry.dalapp.ui.components.MessageAttachmentsView
+import com.henry.dalapp.ui.components.ComposerAttachmentStrip
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.runtime.snapshotFlow

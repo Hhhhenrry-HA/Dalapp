@@ -1,4 +1,4 @@
-package com.henry.dalapp.ui.screens
+package com.henry.dalapp.ui.components
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory

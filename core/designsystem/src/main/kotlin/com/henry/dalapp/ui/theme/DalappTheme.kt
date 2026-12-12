@@ -16,9 +16,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
-import com.henry.dalapp.storage.AppSettings
-import com.henry.dalapp.storage.StaticPalette
-import com.henry.dalapp.storage.ThemeMode
+import com.henry.dalapp.model.StaticPalette
+import com.henry.dalapp.model.ThemeMode
 
 private fun staticLightScheme(palette: StaticPalette): ColorScheme = when (palette) {
     StaticPalette.SLATE_BLUE -> lightColorScheme(
@@ -135,21 +134,25 @@ private fun staticDarkScheme(palette: StaticPalette): ColorScheme = when (palett
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun DalappTheme(
-    settings: AppSettings,
+    themeMode: ThemeMode = ThemeMode.SYSTEM,
+    dynamicColor: Boolean = true,
+    amoledDark: Boolean = false,
+    staticPalette: StaticPalette = StaticPalette.SLATE_BLUE,
+    fontScale: Float = 1f,
     content: @Composable () -> Unit,
 ) {
-    val isDark = when (settings.themeMode) {
+    val isDark = when (themeMode) {
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
     }
     val context = LocalContext.current
-    val baseScheme = if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    val baseScheme = if (dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
     } else {
-        if (isDark) staticDarkScheme(settings.staticPalette) else staticLightScheme(settings.staticPalette)
+        if (isDark) staticDarkScheme(staticPalette) else staticLightScheme(staticPalette)
     }
-    val colorScheme = if (isDark && settings.amoledDark) {
+    val colorScheme = if (isDark && amoledDark) {
         baseScheme.copy(
             background = Color.Black,
             surface = Color.Black,
@@ -165,7 +168,7 @@ fun DalappTheme(
     CompositionLocalProvider(
         LocalDensity provides Density(
             density = currentDensity.density,
-            fontScale = currentDensity.fontScale * settings.fontScale,
+            fontScale = currentDensity.fontScale * fontScale,
         ),
     ) {
         MaterialExpressiveTheme(

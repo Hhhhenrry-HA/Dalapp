@@ -82,3 +82,13 @@
 - 原以为缺失的「远程创建定时任务」「切换权限模式」在上游 v0.3.0-alpha.1 已有。
 - 确实缺的只有「推送通知」和「用户直接写文件」，做到对应功能时再决定是否写插件。
 - `dsh-client` 先作为纯 Kotlin 模块（OkHttp + kotlinx.serialization），不依赖 Android，便于在 JVM 上直接连真实实例测试。
+
+## 13. 架构迁移第一阶段的切法（2026-12-12）
+
+- **模块**：`agent-core` 拆成 `:core:model`（领域模型、历史投影、模型能力）、`:core:llm`（四家协议、传输、SSE）、`:core:runtime`（Agent 循环、提示词、MCP、联网、生图、技能）；`environment`、`storage` 挪到 `core/` 下改名 `:core:environment`、`:core:data`；新增 `:core:designsystem`（主题、Markdown、附件组件）。包名不变，只挪文件，备份格式不受影响。
+- 依赖方向：`model ← llm ← runtime ← environment ← data`；`designsystem` 只依赖 `model`，所以主题改为接收外观参数，不再接收 `AppSettings`；外观枚举挪进 `:core:model`。
+- `:core:llm` 里按厂商分子包（ARCHITECTURE 写的 `openai/`、`anthropic/`、`google/`）**暂不做**：协议文件之间共享大量 `internal` 工具函数，分包要把它们改成 public，收益小。
+- **导航**：Navigation 3（`navigation3-runtime/ui` 1.2.2），`Route` 密封接口 + `AppNavigator` 保持原返回栈规则（单元测试覆盖）。返回栈仍只在内存里，与改版前一致。
+- **ViewModel**：拆成每页一个（聊天、外壳、供应商、记忆、技能、MCP、诊断、备份、外观、执行环境、终端、工作区）。跨页共享的状态放进 `:core:data` 的 `session` 包（`SettingsState`、`ChatSession`、`ExecutionEnvironments`、`SkillCatalog`、`McpToolbox`、`UiMessages`、`GenerationState`），由 Metro 依赖图按进程单例提供，挂在进程级协程作用域上。ViewModel 之间不互相依赖。
+- ViewModel 仍是 Activity 作用域（不用 Navigation 3 的页面级 ViewModel 装饰器），所以终端离开页面不断开、聊天生成不受页面切换影响，与改版前一致。
+- **功能模块（`:feature:*`）暂未拆成 Gradle 模块**：ViewModel 已按 `feature/<名字>` 包分好，页面文件仍在 `ui/screens`。下一步把页面和 ViewModel 一起挪进各自的 Gradle 模块；要先把 `UpdateChecker`、`MediaServices` 这类 app 专属依赖抽到合适位置。

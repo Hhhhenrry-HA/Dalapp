@@ -1,6 +1,6 @@
 # 当前状态
 
-最后更新：2026-12-12
+最后更新：2026-12-12（架构迁移第一阶段后）
 
 ## 分支与提交
 
@@ -16,7 +16,7 @@
 - 这个问题从提交 `08502a6`（Milestone 1）起就存在，不是 Metro 引入的。供应商表 `upsertProfile` 同样问题：会级联删掉 `provider_models`，但目前所有调用方都会重写模型，所以暂未表现出来。
 - **已丢失的数据无法恢复**：消息行已从数据库删除，原会话行仍在。
 - **修复**：两处改为 Room `@Upsert`（`INSERT … ON CONFLICT DO UPDATE`，不删旧行）。其余 `REPLACE` 的表没有子表，不受影响。
-- **回归测试**：`storage/src/test/.../ParentUpdateKeepsChildrenTest.kt`，Robolectric + 内存 Room，验证更新会话保留消息、更新供应商保留模型。首次运行需下载约 210 MB 的 Robolectric Android 运行库。
+- **回归测试**：`core/data/src/test/.../ParentUpdateKeepsChildrenTest.kt`，Robolectric + 内存 Room，验证更新会话保留消息、更新供应商保留模型。首次运行需下载约 210 MB 的 Robolectric Android 运行库。
 - **验证**：旧代码下 2 个回归测试都失败（更新会话后消息从 2 条变 0 条，更新供应商后模型从 1 个变 0 个）；修复后通过。全量 70 个测试通过，release 打包通过。
 
 ## 输入栏模型/强度/权限改版（待真机确认）
@@ -30,11 +30,11 @@
 - 只改了 `ChatScreen.kt` 的输入栏，ViewModel 与数据没动。
 ## 界面自测（模拟器）
 
-- 本机已装模拟器 `dalapp_test`（Android 35，x86_64，WHPX 硬件加速），无窗口运行，冷启动约 90 秒。
+- 本机已装模拟器 `dalapp_test`（Android 35 Google APIs，x86_64），硬件加速用 Google 的 AEHD 2.2 驱动（2026-12-12 经主人同意安装，卸载：在驱动目录运行 `silent_install.bat -u`；安装包在 `E:\dalapp-dshtest\aehd`）。无窗口运行，冷启动约 30 秒。
 - 启动：`D:\Android\Sdk\emulator\emulator.exe -avd dalapp_test -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot-save`（放后台）。
 - 安装：`adb install -r app\build\outputs\apk\release\app-release.apk`。
 - 操作：`. tools\ui.ps1` 后用 `Ui`（列出元素和坐标）、`Tap '文字'`、`TapXY x y`、`TypeText`（仅 ASCII）、`Key 4`（返回）、`Swipe`、`Shot 名字`（截图存 `.uitest/`，不入库）。
-- 局限：不能输入中文；不能测真实模型回复（模拟器里没配真实密钥）。
+- 局限：不能输入中文；不能测真实模型回复（模拟器里没配真实密钥）。可用假模型：`node tools\dsh-verify\mock-llm.mjs` + `adb reverse tcp:47900 tcp:47900`，在模拟器里加「OpenAI 兼容」供应商，地址 `http://127.0.0.1:47900/v1`，任意密钥；消息含 `RUN_TOOL` 会触发 shell 工具审批。
 
 ### 2026-12-12 自测结果
 
@@ -48,7 +48,7 @@
 - JDK：Temurin 21（winget 安装，用户环境变量 `JAVA_HOME`）。Android SDK：`D:\Android\Sdk`（cmdline-tools + platform-tools，构建时 AGP 自动下载 platform 37.2 / build-tools 36）。
 - 网络：Gradle 走 Clash 代理 `127.0.0.1:7897`，写在用户级 `~/.gradle/gradle.properties`，不入库。
 - 签名：`local.properties` 指向本机临时测试密钥 `E:\dalapp-dshtest\local-test.keystore`（**不是正式密钥**，打出的包不能覆盖安装正式版）。正式包仍由 GitHub Actions 签。
-- 这台电脑还没有模拟器 `dalapp_test`，也没有 `D:\rikkahub`。界面自测要先装模拟器。
+- 这台电脑没有 `D:\rikkahub`。
 
 ## 远程模式技术验证：完成（2026-12-12）
 
@@ -56,9 +56,16 @@
 - 新增模块 `dsh-client`（纯 Kotlin）：`DshHttp`（登录、RPC）、`DshMux`（WebSocket 多路复用）、`DshConnection`（会话、审批薄封装）。8 个离线协议测试随 `gradlew test` 运行；7 个真实实例测试默认跳过。
 - 测试实例：`tools/dsh-verify/start-dsh.ps1` + 假模型 `tools/dsh-verify/mock-llm.mjs`；数据在 `E:\dalapp-dshtest`（不入库）。
 
+## 架构迁移第一阶段：完成（2026-12-12，本地提交未推送）
+
+- 4 个提交：`bf7b169` 拆 `agent-core`；`ebe5b6e` 设计系统模块；`53b3060` Navigation 3；`13d2d7e` 拆 ViewModel。切法见 DECISIONS #13，结构见 ARCHITECTURE。
+- 测试：88 个（新增返回栈规则 3 个），全过；release 打包通过。
+- 模拟器自测（行为与改版前一致）：逐级返回、侧栏先关、子页面禁用侧栏手势；加供应商并拉取模型、流式回复、工具审批卡片与拒绝、搜索跳转到消息、侧栏对话列表、设置总页摘要、切主题、用量页、记忆页、终端执行命令、工作区新建文件并引用到聊天。
+- 一处细节变化：终端改由自己的 ViewModel 管，切换执行环境时自动断开（原来是选环境的函数顺手断开），效果相同。
+
 ## 下一步
 
-1. 按 ARCHITECTURE「迁移顺序」搭模块骨架、Navigation 3、设计系统，再把现有代码按功能迁入（行为不变）。
+1. 迁移第二阶段：页面和 ViewModel 挪进 `:feature:*` Gradle 模块；拆 `ChatScreen.kt`、`PresetsScreen.kt` 和两个合并页面文件。
 2. 主人看一眼新输入栏手感（功能已在模拟器自测通过）。
 3. 远程模式接入 UI：连接管理（粘贴登录地址）、会话列表、聊天页共用展示模型、审批卡片（见 DSH_REMOTE 第 1 节「现有代码需要改的地方」）。
 

@@ -9,7 +9,7 @@
 | | 本机模式 | 远程模式 |
 |---|---|---|
 | 运行在 | 手机 | VPS 或电脑上的 DSH |
-| Agent | Dalapp 自研的轻量 Kotlin Agent（`agent-core`） | DSH 本身 |
+| Agent | Dalapp 自研的轻量 Kotlin Agent（`:core:runtime`） | DSH 本身 |
 | 用途 | 日常聊天、轻量任务（产品形态参照 RikkaHub） | 长任务、开发、自动化、定时任务、子 Agent |
 | 手机离开后 | 停止 | DSH 继续执行，手机回来后恢复结果 |
 
@@ -35,10 +35,8 @@
 
 ```text
 app            原生 UI（聊天、设置、任务、文件、连接管理）
-agent-core     本机 Agent
-environment    本机执行环境、SSH
-storage        本机数据与必要的客户端缓存
-dsh-client     新增：DSH 连接、协议适配、会话观察、消息恢复、审批、能力识别
+core/*         本机 Agent、执行环境、数据（模块划分见 ARCHITECTURE.md）
+dsh-client     DSH 连接、协议适配、会话观察、消息恢复、审批、能力识别
 ```
 
 - 所有 DSH 协议差异只在 `dsh-client` 里处理，页面不直接依赖 DSH 的数据结构。

@@ -53,6 +53,8 @@ import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.MemoryDocEntity
 import com.henry.dalapp.storage.RestoreIncompleteException
 import com.henry.dalapp.storage.UsageOverview
+import com.henry.dalapp.ui.navigation.AppNavigator
+import com.henry.dalapp.ui.navigation.Route
 import com.henry.dalapp.update.UpdateChecker
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
@@ -72,23 +74,6 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-enum class DalappDestination {
-    CHAT,
-    PRESETS,
-    MEMORY_PERSONA,
-    SKILLS,
-    MCP,
-    WORKSPACE,
-    ENVIRONMENTS,
-    TERMINAL,
-    DIAGNOSTICS,
-    SETTINGS,
-    APPEARANCE,
-    SEARCH,
-    CAPABILITIES,
-    BACKUP,
-}
-
 data class PendingApproval(
     val call: ToolCall,
     val tool: ToolDefinition,
@@ -103,7 +88,6 @@ data class TerminalUiState(
 )
 
 data class ChatUiState(
-    val destination: DalappDestination = DalappDestination.CHAT,
     val settings: AppSettings = AppSettings(),
     val conversations: List<ConversationSummary> = emptyList(),
     val currentConversation: ConversationSummary? = null,
@@ -182,9 +166,8 @@ class DalappViewModel(
         MediaUiState(atts, importing, speaking, jump, backup)
     }
 
-    private val destinationFlow = MutableStateFlow(DalappDestination.CHAT)
-    // 页面返回栈只活在本次运行内
-    private val backStack = ArrayDeque<DalappDestination>()
+    /** 页面返回栈（Navigation 3）。只活在本次运行内。 */
+    val navigator = AppNavigator()
     private val activeConvIdFlow = MutableStateFlow<String?>(null)
     private val streamingMessageFlow = MutableStateFlow<AgentMessage?>(null)
     private val runningToolFlow = MutableStateFlow<ToolCall?>(null)
@@ -261,13 +244,12 @@ class DalappViewModel(
     }
 
     private val metaSliceFlow = combine(
-        destinationFlow,
         translatingIdFlow,
         errorBannerFlow,
         toastMessageFlow,
         logsFlow,
-    ) { dest, translating, err, toast, logs ->
-        MetaSlice(dest, translating, err, toast, logs)
+    ) { translating, err, toast, logs ->
+        MetaSlice(translating, err, toast, logs)
     }
 
     private val capabilitySliceFlow = combine(
@@ -324,7 +306,6 @@ class DalappViewModel(
         } ?: workspace.status
         val activeSkills = SkillActivationProjector.activeSkillIds(data.messages)
         ChatUiState(
-            destination = meta.destination,
             settings = data.settings,
             conversations = data.conversations,
             currentConversation = data.currentConversation,
@@ -380,25 +361,17 @@ class DalappViewModel(
         updateChecker.checkForUpdate(silent = true)
     }
 
-    fun navigate(destination: DalappDestination) {
-        val current = destinationFlow.value
-        if (destination == current) return
-        if (destination == DalappDestination.CHAT) backStack.clear() else backStack.addLast(current)
-        destinationFlow.value = destination
-        if (destination == DalappDestination.MEMORY_PERSONA) {
+    fun navigate(route: Route) {
+        navigator.navigate(route)
+        if (route == Route.MemoryPersona) {
             refreshMemories()
         }
     }
 
     /** 返回上一页；栈空时回聊天。 */
-    fun navigateBack() {
-        destinationFlow.value = backStack.removeLastOrNull() ?: DalappDestination.CHAT
-    }
+    fun navigateBack() = navigator.back()
 
-    private fun returnToChat() {
-        backStack.clear()
-        destinationFlow.value = DalappDestination.CHAT
-    }
+    private fun returnToChat() = navigator.returnToChat()
 
     fun clearError() {
         errorBannerFlow.value = null
@@ -1336,7 +1309,6 @@ class DalappViewModel(
     )
 
     private data class MetaSlice(
-        val destination: DalappDestination,
         val translatingId: String?,
         val errorBanner: String?,
         val toastMessage: String?,

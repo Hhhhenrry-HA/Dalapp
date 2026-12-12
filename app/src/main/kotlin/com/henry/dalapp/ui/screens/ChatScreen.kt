@@ -133,7 +133,7 @@ import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.ui.ChatUiState
-import com.henry.dalapp.ui.DalappDestination
+import com.henry.dalapp.ui.navigation.Route
 import com.henry.dalapp.ui.GallerySaver
 import com.henry.dalapp.ui.PendingApproval
 import kotlinx.coroutines.launch
@@ -159,7 +159,7 @@ fun ChatScreen(
     onDeleteMessage: (String) -> Unit,
     onDismissError: () -> Unit,
     onConsumeDraftInsertion: () -> String?,
-    onNavigate: (DalappDestination) -> Unit,
+    onNavigate: (Route) -> Unit,
     onAddAttachment: (Uri) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onToggleSpeak: (AgentMessage) -> Unit,
@@ -273,7 +273,7 @@ fun ChatScreen(
                 title = state.currentConversation?.title ?: state.settings.assistantName,
                 workspaceLabel = state.workspaceStatus.name,
                 onOpenDrawer = onOpenDrawer,
-                onWorkspaceClick = { onNavigate(DalappDestination.WORKSPACE) },
+                onWorkspaceClick = { onNavigate(Route.Workspace) },
                 onNewChat = onNewChat,
             )
 
@@ -321,7 +321,7 @@ fun ChatScreen(
                     EmptyGreetingCanvas(
                         assistantName = state.settings.assistantName,
                         hasPreset = state.activePreset != null,
-                        onOpenPresets = { onNavigate(DalappDestination.PRESETS) },
+                        onOpenPresets = { onNavigate(Route.Presets) },
                         onQuickPrompt = { prompt ->
                             if (state.activePreset != null) onSend(prompt) else inputText = prompt
                         },
@@ -502,7 +502,7 @@ fun ChatScreen(
                 },
                 onManagePresets = {
                     showModelPicker = false
-                    onNavigate(DalappDestination.PRESETS)
+                    onNavigate(Route.Presets)
                 },
             )
         }

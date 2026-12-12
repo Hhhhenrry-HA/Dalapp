@@ -15,7 +15,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.henry.dalapp.ui.DalappDestination
+import androidx.navigation3.runtime.entryProvider
+import androidx.navigation3.ui.NavDisplay
+import com.henry.dalapp.ui.navigation.Route
 import com.henry.dalapp.ui.DalappViewModel
 import com.henry.dalapp.ui.screens.BackupScreen
 import com.henry.dalapp.ui.screens.CapabilitiesScreen
@@ -57,7 +59,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            BackHandler(enabled = drawerState.isOpen || state.destination != DalappDestination.CHAT) {
+            BackHandler(enabled = drawerState.isOpen || vm.navigator.current != Route.Chat) {
                 if (drawerState.isOpen) {
                     scope.launch { drawerState.close() }
                 } else {
@@ -74,7 +76,7 @@ class MainActivity : ComponentActivity() {
             ) {
                 ModalNavigationDrawer(
                     drawerState = drawerState,
-                    gesturesEnabled = state.destination == DalappDestination.CHAT,
+                    gesturesEnabled = vm.navigator.current == Route.Chat,
                     drawerContent = {
                         DalappDrawerContent(
                             state = state,
@@ -101,152 +103,184 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                 ) {
-                    when (state.destination) {
-                        DalappDestination.CHAT -> ChatScreen(
-                            state = state,
-                            onOpenDrawer = { scope.launch { drawerState.open() } },
-                            onNewChat = vm::startNewConversation,
-                            onSend = vm::sendMessage,
-                            onStop = vm::stopGeneration,
-                            onSelectPreset = vm::selectPresetForCurrent,
-                            onSetReasoningLevel = vm::setReasoningLevel,
-                            onToggleApprovalMode = vm::toggleApprovalMode,
-                            onResolveApproval = vm::resolveApproval,
-                            onCompactContext = vm::compactCurrentConversation,
-                            onEditMessage = vm::editAndResend,
-                            onRegenerateMessage = vm::regenerateFrom,
-                            onTranslateMessage = vm::translateMessage,
-                            onDeleteMessage = vm::deleteMessage,
-                            onDismissError = vm::clearError,
-                            onConsumeDraftInsertion = vm::consumeDraftInsertion,
-                            onNavigate = vm::navigate,
-                            onAddAttachment = vm::addComposerAttachment,
-                            onRemoveAttachment = vm::removeComposerAttachment,
-                            onToggleSpeak = vm::toggleSpeak,
-                            onConsumeJumpTarget = vm::consumeJumpTarget,
-                            onShowMessage = vm::showToast,
-                            onSaveImage = vm::saveImageToGallery,
-                        )
+                    NavDisplay(
+                        backStack = vm.navigator.backStack,
+                        onBack = vm::navigateBack,
+                        entryProvider = entryProvider {
+                            entry<Route.Chat> {
+                                ChatScreen(
+                                    state = state,
+                                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                                    onNewChat = vm::startNewConversation,
+                                    onSend = vm::sendMessage,
+                                    onStop = vm::stopGeneration,
+                                    onSelectPreset = vm::selectPresetForCurrent,
+                                    onSetReasoningLevel = vm::setReasoningLevel,
+                                    onToggleApprovalMode = vm::toggleApprovalMode,
+                                    onResolveApproval = vm::resolveApproval,
+                                    onCompactContext = vm::compactCurrentConversation,
+                                    onEditMessage = vm::editAndResend,
+                                    onRegenerateMessage = vm::regenerateFrom,
+                                    onTranslateMessage = vm::translateMessage,
+                                    onDeleteMessage = vm::deleteMessage,
+                                    onDismissError = vm::clearError,
+                                    onConsumeDraftInsertion = vm::consumeDraftInsertion,
+                                    onNavigate = vm::navigate,
+                                    onAddAttachment = vm::addComposerAttachment,
+                                    onRemoveAttachment = vm::removeComposerAttachment,
+                                    onToggleSpeak = vm::toggleSpeak,
+                                    onConsumeJumpTarget = vm::consumeJumpTarget,
+                                    onShowMessage = vm::showToast,
+                                    onSaveImage = vm::saveImageToGallery,
+                                )
+                            }
 
-                        DalappDestination.SEARCH -> MessageSearchScreen(
-                            conversations = state.conversations,
-                            onSearch = vm::searchMessages,
-                            onOpenConversation = vm::selectConversation,
-                            onOpenHit = vm::openSearchHit,
-                            onBack = vm::navigateBack,
-                        )
+                            entry<Route.Search> {
+                                MessageSearchScreen(
+                                    conversations = state.conversations,
+                                    onSearch = vm::searchMessages,
+                                    onOpenConversation = vm::selectConversation,
+                                    onOpenHit = vm::openSearchHit,
+                                    onBack = vm::navigateBack,
+                                )
+                            }
 
-                        DalappDestination.CAPABILITIES -> CapabilitiesScreen(
-                            settings = state.settings,
-                            onUpdate = vm::updateSettings,
-                            onBack = vm::navigateBack,
-                        )
+                            entry<Route.Capabilities> {
+                                CapabilitiesScreen(
+                                    settings = state.settings,
+                                    onUpdate = vm::updateSettings,
+                                    onBack = vm::navigateBack,
+                                )
+                            }
 
-                        DalappDestination.BACKUP -> BackupScreen(
-                            busy = state.media.backupBusy,
-                            onExport = vm::exportBackup,
-                            onImport = vm::importBackup,
-                            onBack = vm::navigateBack,
-                        )
+                            entry<Route.Backup> {
+                                BackupScreen(
+                                    busy = state.media.backupBusy,
+                                    onExport = vm::exportBackup,
+                                    onImport = vm::importBackup,
+                                    onBack = vm::navigateBack,
+                                )
+                            }
 
-                        DalappDestination.PRESETS -> PresetsScreen(
-                            profiles = state.providerProfiles,
-                            activePresetId = state.activePreset?.id,
-                            onBack = vm::navigateBack,
-                            onSelectPreset = { preset ->
-                                vm.selectPresetForCurrent(preset)
-                                vm.navigate(DalappDestination.CHAT)
-                            },
-                            onSaveProfile = vm::saveProviderProfile,
-                            onDeleteProfile = vm::deleteProviderProfile,
-                            onFetchModels = vm::fetchModelsForProfile,
-                        )
+                            entry<Route.Presets> {
+                                PresetsScreen(
+                                    profiles = state.providerProfiles,
+                                    activePresetId = state.activePreset?.id,
+                                    onBack = vm::navigateBack,
+                                    onSelectPreset = { preset ->
+                                        vm.selectPresetForCurrent(preset)
+                                        vm.navigate(Route.Chat)
+                                    },
+                                    onSaveProfile = vm::saveProviderProfile,
+                                    onDeleteProfile = vm::deleteProviderProfile,
+                                    onFetchModels = vm::fetchModelsForProfile,
+                                )
+                            }
 
-                        DalappDestination.MEMORY_PERSONA -> MemoryAndPersonaScreen(
-                            settings = state.settings,
-                            memories = state.memories,
-                            onSearchMemories = vm::searchMemories,
-                            onSavePersona = vm::savePersona,
-                            onSaveMemory = vm::saveMemoryDoc,
-                            onDeleteMemory = vm::deleteMemoryDoc,
-                            onBack = vm::navigateBack,
-                        )
+                            entry<Route.MemoryPersona> {
+                                MemoryAndPersonaScreen(
+                                    settings = state.settings,
+                                    memories = state.memories,
+                                    onSearchMemories = vm::searchMemories,
+                                    onSavePersona = vm::savePersona,
+                                    onSaveMemory = vm::saveMemoryDoc,
+                                    onDeleteMemory = vm::deleteMemoryDoc,
+                                    onBack = vm::navigateBack,
+                                )
+                            }
 
-                        DalappDestination.SKILLS -> SkillsScreen(
-                            skills = state.skills,
-                            activeSkillIds = state.activeSkillIds,
-                            onSaveSkill = vm::saveSkill,
-                            onToggleSkill = vm::toggleSkillEnabled,
-                            onDeleteSkill = vm::deleteSkill,
-                            onBack = vm::navigateBack,
-                        )
+                            entry<Route.Skills> {
+                                SkillsScreen(
+                                    skills = state.skills,
+                                    activeSkillIds = state.activeSkillIds,
+                                    onSaveSkill = vm::saveSkill,
+                                    onToggleSkill = vm::toggleSkillEnabled,
+                                    onDeleteSkill = vm::deleteSkill,
+                                    onBack = vm::navigateBack,
+                                )
+                            }
 
-                        DalappDestination.MCP -> McpServersScreen(
-                            servers = state.mcpServers,
-                            discoveredTools = state.mcpDiscoveredTools,
-                            onSaveServer = vm::saveMcpServer,
-                            onDeleteServer = vm::deleteMcpServer,
-                            onRefreshServer = vm::refreshMcpServerTools,
-                            onBack = vm::navigateBack,
-                        )
+                            entry<Route.Mcp> {
+                                McpServersScreen(
+                                    servers = state.mcpServers,
+                                    discoveredTools = state.mcpDiscoveredTools,
+                                    onSaveServer = vm::saveMcpServer,
+                                    onDeleteServer = vm::deleteMcpServer,
+                                    onRefreshServer = vm::refreshMcpServerTools,
+                                    onBack = vm::navigateBack,
+                                )
+                            }
 
-                        DalappDestination.WORKSPACE -> WorkspaceScreen(
-                            status = state.workspaceStatus,
-                            memories = state.memories,
-                            listEntries = vm::listWorkspaceEntries,
-                            searchFiles = vm::searchWorkspaceFiles,
-                            readFile = vm::readWorkspaceFile,
-                            saveFile = vm::saveWorkspaceFile,
-                            createDirectory = vm::createWorkspaceDirectory,
-                            renameEntry = vm::renameWorkspaceEntry,
-                            deleteEntry = vm::deleteWorkspaceEntry,
-                            saveMemory = vm::saveMemoryDoc,
-                            deleteMemory = vm::deleteMemoryDoc,
-                            onQuoteToChat = vm::insertDraftSnippet,
-                            onBack = vm::navigateBack,
-                        )
+                            entry<Route.Workspace> {
+                                WorkspaceScreen(
+                                    status = state.workspaceStatus,
+                                    memories = state.memories,
+                                    listEntries = vm::listWorkspaceEntries,
+                                    searchFiles = vm::searchWorkspaceFiles,
+                                    readFile = vm::readWorkspaceFile,
+                                    saveFile = vm::saveWorkspaceFile,
+                                    createDirectory = vm::createWorkspaceDirectory,
+                                    renameEntry = vm::renameWorkspaceEntry,
+                                    deleteEntry = vm::deleteWorkspaceEntry,
+                                    saveMemory = vm::saveMemoryDoc,
+                                    deleteMemory = vm::deleteMemoryDoc,
+                                    onQuoteToChat = vm::insertDraftSnippet,
+                                    onBack = vm::navigateBack,
+                                )
+                            }
 
-                        DalappDestination.ENVIRONMENTS -> EnvironmentsScreen(
-                            activeEnvironmentId = state.settings.activeEnvironmentId,
-                            sshEnvironments = state.sshEnvironments,
-                            onSelectEnvironment = vm::selectActiveEnvironment,
-                            onSaveSsh = vm::saveSshEnvironment,
-                            onDeleteSsh = vm::deleteSshEnvironment,
-                            onTestSsh = vm::testSshConnection,
-                            onOpenTerminal = { vm.navigate(DalappDestination.TERMINAL) },
-                            onOpenFiles = { vm.navigate(DalappDestination.WORKSPACE) },
-                            onBack = vm::navigateBack,
-                        )
+                            entry<Route.Environments> {
+                                EnvironmentsScreen(
+                                    activeEnvironmentId = state.settings.activeEnvironmentId,
+                                    sshEnvironments = state.sshEnvironments,
+                                    onSelectEnvironment = vm::selectActiveEnvironment,
+                                    onSaveSsh = vm::saveSshEnvironment,
+                                    onDeleteSsh = vm::deleteSshEnvironment,
+                                    onTestSsh = vm::testSshConnection,
+                                    onOpenTerminal = { vm.navigate(Route.Terminal) },
+                                    onOpenFiles = { vm.navigate(Route.Workspace) },
+                                    onBack = vm::navigateBack,
+                                )
+                            }
 
-                        DalappDestination.TERMINAL -> TerminalScreen(
-                            state = state.terminal,
-                            onConnect = vm::openTerminalSession,
-                            onSendCommand = vm::sendTerminalCommand,
-                            onSendRaw = vm::sendTerminalRaw,
-                            onClear = vm::clearTerminalOutput,
-                            onCloseSession = vm::closeTerminalSession,
-                            onBack = vm::navigateBack,
-                        )
+                            entry<Route.Terminal> {
+                                TerminalScreen(
+                                    state = state.terminal,
+                                    onConnect = vm::openTerminalSession,
+                                    onSendCommand = vm::sendTerminalCommand,
+                                    onSendRaw = vm::sendTerminalRaw,
+                                    onClear = vm::clearTerminalOutput,
+                                    onCloseSession = vm::closeTerminalSession,
+                                    onBack = vm::navigateBack,
+                                )
+                            }
 
-                        DalappDestination.DIAGNOSTICS -> DiagnosticsScreen(
-                            usage = state.usageOverview,
-                            logs = state.requestLogs,
-                            onClearLogs = vm::clearRequestLogs,
-                            onBack = vm::navigateBack,
-                        )
+                            entry<Route.Diagnostics> {
+                                DiagnosticsScreen(
+                                    usage = state.usageOverview,
+                                    logs = state.requestLogs,
+                                    onClearLogs = vm::clearRequestLogs,
+                                    onBack = vm::navigateBack,
+                                )
+                            }
 
-                        DalappDestination.SETTINGS -> SettingsHubScreen(
-                            state = state,
-                            onNavigate = vm::navigate,
-                            onBack = vm::navigateBack,
-                        )
+                            entry<Route.Settings> {
+                                SettingsHubScreen(
+                                    state = state,
+                                    onNavigate = vm::navigate,
+                                    onBack = vm::navigateBack,
+                                )
+                            }
 
-                        DalappDestination.APPEARANCE -> SettingsScreen(
-                            settings = state.settings,
-                            onUpdate = vm::updateSettings,
-                            onBack = vm::navigateBack,
-                        )
-                    }
+                            entry<Route.Appearance> {
+                                SettingsScreen(
+                                    settings = state.settings,
+                                    onUpdate = vm::updateSettings,
+                                    onBack = vm::navigateBack,
+                                )
+                            }
+                        },
+                    )
                 }
             }
         }

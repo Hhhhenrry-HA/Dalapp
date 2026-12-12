@@ -1,0 +1,57 @@
+package com.henry.dalapp.ui.navigation
+
+import androidx.navigation3.runtime.NavKey
+import kotlinx.serialization.Serializable
+
+/**
+ * 类型化路由。以后需要带参数的页面（例如某个远程会话）直接写成 data class。
+ * 返回栈最后一项是当前页面，第一项永远是 [Chat]。
+ */
+@Serializable
+sealed interface Route : NavKey {
+    @Serializable data object Chat : Route
+    @Serializable data object Presets : Route
+    @Serializable data object MemoryPersona : Route
+    @Serializable data object Skills : Route
+    @Serializable data object Mcp : Route
+    @Serializable data object Workspace : Route
+    @Serializable data object Environments : Route
+    @Serializable data object Terminal : Route
+    @Serializable data object Diagnostics : Route
+    @Serializable data object Settings : Route
+    @Serializable data object Appearance : Route
+    @Serializable data object Search : Route
+    @Serializable data object Capabilities : Route
+    @Serializable data object Backup : Route
+}
+
+/**
+ * 页面返回栈。只活在本次运行内（与改版前一致）。
+ * 规则：去聊天页清空到只剩聊天；去当前页不动；其他页压栈；返回弹栈，栈底是聊天。
+ */
+class AppNavigator {
+    val backStack: MutableList<Route> = androidx.compose.runtime.mutableStateListOf<Route>(Route.Chat)
+
+    val current: Route get() = backStack.last()
+
+    fun navigate(route: Route) {
+        if (route == current) return
+        if (route == Route.Chat) {
+            returnToChat()
+        } else {
+            backStack.add(route)
+        }
+    }
+
+    fun back() {
+        if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
+    }
+
+    fun returnToChat() {
+        while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
+        if (backStack.first() != Route.Chat) {
+            backStack.clear()
+            backStack.add(Route.Chat)
+        }
+    }
+}

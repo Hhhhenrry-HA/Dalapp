@@ -41,7 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.ui.ChatUiState
-import com.henry.dalapp.ui.DalappDestination
+import com.henry.dalapp.ui.navigation.Route
 import com.henry.dalapp.update.DrawerUpdateFooter
 import com.henry.dalapp.update.UpdateCheckState
 import com.henry.dalapp.update.UpdateDownload
@@ -61,7 +61,7 @@ fun DalappDrawerContent(
     onNewChat: () -> Unit,
     onPinConversation: (String) -> Unit,
     onDeleteConversation: (String) -> Unit,
-    onNavigate: (DalappDestination) -> Unit,
+    onNavigate: (Route) -> Unit,
 ) {
     ModalDrawerSheet(
         modifier = Modifier.width(316.dp),
@@ -105,7 +105,7 @@ fun DalappDrawerContent(
 
             // 搜索入口：进全文搜索页。抽屉里不放输入框——抽屉打开时会把焦点移进来，输入框会抢到焦点弹出键盘。
             Surface(
-                onClick = { onNavigate(DalappDestination.SEARCH) },
+                onClick = { onNavigate(Route.Search) },
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier.fillMaxWidth(),
@@ -179,7 +179,7 @@ fun DalappDrawerContent(
 
             // 当前执行环境：一眼看到在哪儿跑，点进去切换
             Surface(
-                onClick = { onNavigate(DalappDestination.ENVIRONMENTS) },
+                onClick = { onNavigate(Route.Environments) },
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier
@@ -235,7 +235,7 @@ fun DalappDrawerContent(
                     onCancelDownload = onCancelUpdateDownload,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = { onNavigate(DalappDestination.SETTINGS) }) {
+                IconButton(onClick = { onNavigate(Route.Settings) }) {
                     Icon(Icons.Rounded.Settings, contentDescription = "设置")
                 }
             }

@@ -42,12 +42,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.ui.ChatUiState
-import com.henry.dalapp.ui.DalappDestination
+import com.henry.dalapp.ui.navigation.Route
 
 private data class SettingsEntry(
     val icon: ImageVector,
     val title: String,
-    val destination: DalappDestination,
+    val destination: Route,
     val summary: String? = null,
 )
 
@@ -58,7 +58,7 @@ private data class SettingsSection(val title: String, val entries: List<Settings
 @Composable
 fun SettingsHubScreen(
     state: ChatUiState,
-    onNavigate: (DalappDestination) -> Unit,
+    onNavigate: (Route) -> Unit,
     onBack: () -> Unit,
 ) {
     val enabledSkills = state.skills.count { it.enabled }
@@ -67,26 +67,26 @@ fun SettingsHubScreen(
         SettingsSection(
             "模型与服务",
             listOf(
-                SettingsEntry(Icons.Rounded.Tune, "模型预设", DalappDestination.PRESETS, state.activePreset?.name),
-                SettingsEntry(Icons.Rounded.Public, "联网搜索与生图", DalappDestination.CAPABILITIES),
-                SettingsEntry(Icons.Rounded.Extension, "MCP 工具", DalappDestination.MCP, countSummary(enabledMcp)),
+                SettingsEntry(Icons.Rounded.Tune, "模型预设", Route.Presets, state.activePreset?.name),
+                SettingsEntry(Icons.Rounded.Public, "联网搜索与生图", Route.Capabilities),
+                SettingsEntry(Icons.Rounded.Extension, "MCP 工具", Route.Mcp, countSummary(enabledMcp)),
             ),
         ),
         SettingsSection(
             "智能体",
             listOf(
-                SettingsEntry(Icons.Rounded.Memory, "记忆与人设", DalappDestination.MEMORY_PERSONA, state.settings.assistantName),
-                SettingsEntry(Icons.Rounded.AutoAwesome, "技能", DalappDestination.SKILLS, countSummary(enabledSkills)),
+                SettingsEntry(Icons.Rounded.Memory, "记忆与人设", Route.MemoryPersona, state.settings.assistantName),
+                SettingsEntry(Icons.Rounded.AutoAwesome, "技能", Route.Skills, countSummary(enabledSkills)),
                 // 文件与终端从执行环境页进入，属于当前环境的工具，不在这里并列
-                SettingsEntry(Icons.Rounded.Dns, "执行环境", DalappDestination.ENVIRONMENTS, state.workspaceStatus.name),
+                SettingsEntry(Icons.Rounded.Dns, "执行环境", Route.Environments, state.workspaceStatus.name),
             ),
         ),
         SettingsSection(
             "通用",
             listOf(
-                SettingsEntry(Icons.Rounded.Palette, "外观与交互", DalappDestination.APPEARANCE, state.settings.themeMode.labelZh),
-                SettingsEntry(Icons.Rounded.Backup, "备份与恢复", DalappDestination.BACKUP),
-                SettingsEntry(Icons.Rounded.Analytics, "用量与请求日志", DalappDestination.DIAGNOSTICS),
+                SettingsEntry(Icons.Rounded.Palette, "外观与交互", Route.Appearance, state.settings.themeMode.labelZh),
+                SettingsEntry(Icons.Rounded.Backup, "备份与恢复", Route.Backup),
+                SettingsEntry(Icons.Rounded.Analytics, "用量与请求日志", Route.Diagnostics),
             ),
         ),
     )
@@ -126,7 +126,7 @@ private fun countSummary(count: Int): String? = if (count > 0) "$count 个已启
 
 /** 分段卡片组：组内各行独立成块、首尾大圆角、中间小圆角，行间留缝不画分隔线。 */
 @Composable
-private fun SettingsGroup(section: SettingsSection, onNavigate: (DalappDestination) -> Unit) {
+private fun SettingsGroup(section: SettingsSection, onNavigate: (Route) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(
             text = section.title,

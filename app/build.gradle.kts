@@ -79,6 +79,12 @@ dependencies {
     implementation(project(":core:environment"))
     implementation(project(":core:data"))
     implementation(project(":core:designsystem"))
+    implementation(project(":feature:chat"))
+    implementation(project(":feature:providers"))
+    implementation(project(":feature:memory"))
+    implementation(project(":feature:extensions"))
+    implementation(project(":feature:environment"))
+    implementation(project(":feature:settings"))
     implementation(project(":dsh-client"))
 
     implementation(libs.androidx.core.ktx)

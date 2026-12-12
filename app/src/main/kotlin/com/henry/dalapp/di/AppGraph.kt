@@ -22,9 +22,9 @@ import com.henry.dalapp.storage.DalappRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import com.henry.dalapp.ui.AttachmentImporter
-import com.henry.dalapp.ui.GallerySaver
-import com.henry.dalapp.ui.SpeechOutput
+import com.henry.dalapp.media.AttachmentImporter
+import com.henry.dalapp.media.GallerySaver
+import com.henry.dalapp.media.SpeechOutput
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.DependencyGraph

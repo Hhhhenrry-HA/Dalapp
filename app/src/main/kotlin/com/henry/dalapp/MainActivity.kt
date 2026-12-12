@@ -26,27 +26,27 @@ import com.henry.dalapp.feature.environment.WorkspaceViewModel
 import com.henry.dalapp.feature.settings.AppSettingsViewModel
 import com.henry.dalapp.feature.settings.BackupViewModel
 import com.henry.dalapp.feature.settings.DiagnosticsViewModel
-import com.henry.dalapp.feature.settings.McpViewModel
-import com.henry.dalapp.feature.settings.MemoryViewModel
-import com.henry.dalapp.feature.settings.ProvidersViewModel
-import com.henry.dalapp.feature.settings.SkillsViewModel
+import com.henry.dalapp.feature.extensions.McpViewModel
+import com.henry.dalapp.feature.memory.MemoryViewModel
+import com.henry.dalapp.feature.providers.ProvidersViewModel
+import com.henry.dalapp.feature.extensions.SkillsViewModel
 import com.henry.dalapp.feature.shell.ShellViewModel
 import com.henry.dalapp.ui.navigation.Route
-import com.henry.dalapp.ui.screens.BackupScreen
-import com.henry.dalapp.ui.screens.CapabilitiesScreen
-import com.henry.dalapp.ui.screens.ChatScreen
+import com.henry.dalapp.feature.settings.BackupScreen
+import com.henry.dalapp.feature.settings.CapabilitiesScreen
+import com.henry.dalapp.feature.chat.ChatScreen
 import com.henry.dalapp.ui.screens.DalappDrawerContent
-import com.henry.dalapp.ui.screens.DiagnosticsScreen
-import com.henry.dalapp.ui.screens.EnvironmentsScreen
-import com.henry.dalapp.ui.screens.McpServersScreen
-import com.henry.dalapp.ui.screens.MemoryAndPersonaScreen
-import com.henry.dalapp.ui.screens.MessageSearchScreen
-import com.henry.dalapp.ui.screens.PresetsScreen
+import com.henry.dalapp.feature.settings.DiagnosticsScreen
+import com.henry.dalapp.feature.environment.EnvironmentsScreen
+import com.henry.dalapp.feature.extensions.McpServersScreen
+import com.henry.dalapp.feature.memory.MemoryAndPersonaScreen
+import com.henry.dalapp.feature.chat.MessageSearchScreen
+import com.henry.dalapp.feature.providers.PresetsScreen
 import com.henry.dalapp.ui.screens.SettingsHubScreen
-import com.henry.dalapp.ui.screens.SettingsScreen
-import com.henry.dalapp.ui.screens.SkillsScreen
-import com.henry.dalapp.ui.screens.TerminalScreen
-import com.henry.dalapp.ui.screens.WorkspaceScreen
+import com.henry.dalapp.feature.settings.SettingsScreen
+import com.henry.dalapp.feature.extensions.SkillsScreen
+import com.henry.dalapp.feature.environment.TerminalScreen
+import com.henry.dalapp.feature.environment.WorkspaceScreen
 import com.henry.dalapp.ui.theme.DalappTheme
 import kotlinx.coroutines.launch
 
@@ -147,7 +147,8 @@ class MainActivity : ComponentActivity() {
                                     onDeleteMessage = chat::deleteMessage,
                                     onDismissError = chat::clearError,
                                     onConsumeDraftInsertion = chat::consumeDraftInsertion,
-                                    onNavigate = shell::navigate,
+                                    onOpenWorkspace = { shell.navigate(Route.Workspace) },
+                                    onOpenPresets = { shell.navigate(Route.Presets) },
                                     onAddAttachment = chat::addComposerAttachment,
                                     onRemoveAttachment = chat::removeComposerAttachment,
                                     onToggleSpeak = chat::toggleSpeak,

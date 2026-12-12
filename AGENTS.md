@@ -20,6 +20,7 @@
 | [docs/dev/DECISIONS.md](docs/dev/DECISIONS.md) | 已定的技术决定及依据，按时间追加 | 每次做决定 |
 | [docs/dev/ARCHITECTURE.md](docs/dev/ARCHITECTURE.md) | 现状结构与目标结构 | 结构变化时 |
 | [docs/dev/FEATURE_GAPS.md](docs/dev/FEATURE_GAPS.md) | 与原项目的功能差距 | 补上或放弃某项时 |
+| [docs/dev/DSH_REMOTE.md](docs/dev/DSH_REMOTE.md) | 远程模式：接入 DSH 的设定、已验证、待验证、参考项目 | 验证出结果或设定变化时 |
 
 一个事实只写在一个文件里，其他地方链接过去。
 

@@ -56,3 +56,14 @@
 - 有外键子表的父表（`conversations`、`provider_profiles`，以及以后新增的）一律用 Room `@Upsert`。没有子表的表用 REPLACE 不受影响。
 - 由 `ParentUpdateKeepsChildrenTest` 守护；新增父表时在该测试里加一条。
 - 依据：[SQLite ON CONFLICT](https://www.sqlite.org/lang_conflict.html)。
+
+## 9. 远程模式接入现有 DSH，不自研远程 Harness（2026-12-12）
+
+- 本机模式用 Dalapp 自研的轻量 Agent；远程模式连接 VPS 或电脑上的 DSH（DeepSeek Harness），走 DSH Web 用的 Remote API，不用 DSH SDK、不用 WebView。
+- 优先连官方 DSH，不强制装主人的 Fork；官方缺的能力再写可选增强插件。
+- 依据、已验证项、待验证项、参考项目见 [DSH_REMOTE.md](DSH_REMOTE.md)。
+
+## 10. 本机不运行完整 DSH（2026-12-12）
+
+- 不走 DSH Go 那种「PRoot Ubuntu + Node + DSH」的本机路线：体积、启动、耗电和系统清理子进程的代价都压在日常聊天上，而长任务在手机上本来跑不稳。
+- 以后需要时作为第三种运行位置加入，复用 `DshClient`。详见 [DSH_REMOTE.md](DSH_REMOTE.md) 第 1 节。

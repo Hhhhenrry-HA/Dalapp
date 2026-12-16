@@ -8,7 +8,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import org.json.JSONObject
 
 /** Static touch styles and Compose color roles only. No WebView bridge or persisted Web settings. */
@@ -23,8 +22,8 @@ internal fun rememberWebStyle(): String {
         resources.openRawResource(R.raw.dsh_controls).bufferedReader().use { it.readText() }
     }
     val palette = MaterialTheme.colorScheme
-    val scale = LocalDensity.current.fontScale
-    return remember(touch, controls, palette, scale) {
+    // WebView already scales CSS text with the system font size, including the chat stylesheet.
+    return remember(touch, controls, palette) {
         fun Color.css() = "#" + (toArgb() and 0xffffff).toString(16).padStart(6, '0')
         val roles = with(palette) {
             """
@@ -34,7 +33,6 @@ internal fun rememberWebStyle(): String {
               --dalapp-subtle: ${onSurfaceVariant.css()}; --dalapp-outline: ${outlineVariant.css()};
               --dalapp-send: ${primary.css()}; --dalapp-on-send: ${onPrimary.css()};
               --dalapp-user: ${secondaryContainer.css()}; --dalapp-on-user: ${onSecondaryContainer.css()};
-              --dalapp-text: ${16 * scale}px;
               color-scheme: ${if (surface.luminance() < 0.5f) "dark" else "light"};
             }
             """.trimIndent()

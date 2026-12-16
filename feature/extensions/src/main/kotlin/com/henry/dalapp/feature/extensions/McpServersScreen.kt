@@ -1,24 +1,22 @@
 package com.henry.dalapp.feature.extensions
 
-import com.henry.dalapp.ui.components.*import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
@@ -27,17 +25,13 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,14 +39,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.McpToolDescriptor
+import com.henry.dalapp.ui.components.*
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun McpServersScreen(
     servers: List<McpServerConfig>,
@@ -65,28 +62,20 @@ fun McpServersScreen(
     var editingServer by remember { mutableStateOf<McpServerConfig?>(null) }
     var loadingServerId by remember { mutableStateOf<String?>(null) }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("MCP 工具服务") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = {
-                            editingServer = McpServerConfig(
-                                name = "新 MCP 服务",
-                                url = "https://",
-                                headers = emptyMap(),
-                                enabled = true,
-                            )
-                        },
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = "添加 MCP 服务")
-                    }
+    SubPageScaffold(
+        title = "MCP 工具服务",
+        onBack = onBack,
+        actions = {
+            DalappIconButton(
+                icon = Icons.Rounded.Add,
+                label = "添加 MCP 服务",
+                onClick = {
+                    editingServer = McpServerConfig(
+                        name = "新 MCP 服务",
+                        url = "https://",
+                        headers = emptyMap(),
+                        enabled = true,
+                    )
                 },
             )
         },
@@ -112,10 +101,11 @@ fun McpServersScreen(
         } else {
             LazyColumn(
                 modifier = Modifier
+                    .dalappPageWidth()
                     .fillMaxSize()
                     .padding(padding),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(DalappSpacing.Page),
+                verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
             ) {
                 items(servers, key = { it.id }) { server ->
                     val tools = discoveredTools[server.id].orEmpty()
@@ -135,7 +125,7 @@ fun McpServersScreen(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(server.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Text(server.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                     Text(
                                         text = server.url,
                                         style = MaterialTheme.typography.labelSmall,
@@ -147,6 +137,7 @@ fun McpServersScreen(
                                 }
                                 Switch(
                                     checked = server.enabled,
+                                    modifier = Modifier.semantics { contentDescription = server.name },
                                     onCheckedChange = { onSaveServer(server.copy(enabled = it)) },
                                 )
                             }
@@ -211,10 +202,7 @@ fun McpServersScreen(
             onDismissRequest = { editingServer = null },
             title = { Text("配置 MCP 服务") },
             text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                DalappDialogBody {
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it },

@@ -1,6 +1,15 @@
 /* Android WebView only. Keep official chat ownership, geometry and controls. */
 :root:root, :root body {
   --dsw-alias-bg-base: var(--dalapp-bg);
+  /* DSH may use a different theme from Android. Pair modal and approval surfaces with their text. */
+  --dsw-alias-bg-layer-1: var(--dalapp-bg);
+  --dsw-alias-bg-layer-2: var(--dalapp-panel);
+  --dsw-alias-bg-layer-3: var(--dalapp-raised);
+  --dsw-specific-input-major: var(--dalapp-panel);
+  --dsw-alias-button-primary-fill: var(--dalapp-send);
+  --dsw-alias-button-primary-hover: var(--dalapp-send);
+  --dsw-alias-label-primary-foreground: var(--dalapp-on-send);
+  --dsw-alias-label-tertiary: var(--dalapp-subtle);
   --dsw-alias-bg-module-platform: var(--dalapp-panel);
   --dsw-alias-label-primary: var(--dalapp-fg);
   --dsw-alias-label-secondary: var(--dalapp-subtle);
@@ -16,7 +25,6 @@
 :root [data-conversation-content] {
   --dalapp-surface: var(--dalapp-panel);
   --dalapp-tonal: var(--dalapp-user);
-  --dalapp-base: max(var(--dalapp-text), var(--dsh-content-font-size, 14px));
 }
 :root [data-chat-flow-kind] [data-message-bubble] {
   color: var(--dalapp-on-user);
@@ -34,9 +42,31 @@
   background: var(--dalapp-send);
 }
 :root [data-sidebar-list-area] [role='treeitem'],
+:root [role='dialog'][aria-modal=true] button,
 :root [data-approval-key] button { min-block-size: 48px; }
-:root [data-approval-key] { max-block-size: max(112px, 65dvh); overflow-y: auto; }
-:root [data-approval-key] button { min-inline-size: 48px; }
+/* Reserve the header and both actions. Only the request details shrink on a short screen. */
+:root [data-approval-key] {
+  max-block-size: max(112px, 65dvh);
+  overflow-y: auto;
+  --dsw-alias-state-warn-primary: var(--dalapp-on-user);
+  --dsw-alias-state-warn-tertiary: var(--dalapp-user);
+  --dsw-alias-border-l3: var(--dalapp-outline);
+  & > :has(> [data-approval-scroll]) {
+    display: flex;
+    flex-direction: column;
+    min-block-size: 0;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    & > :not([data-approval-scroll]) { flex: none; }
+    & > [data-approval-scroll] { min-block-size: 64px; }
+    & > [data-approval-scroll] + div { flex-wrap: wrap; padding: 10px 12px; }
+    & > [data-approval-scroll] + div > :has(> button + button) {
+      flex-wrap: wrap;
+      max-inline-size: 100%;
+      & > button { min-inline-size: 48px; height: auto; padding: 4px 8px; }
+    }
+  }
+}
 @media (max-height: 210px) {
   :root body header[data-window-drag]:has([data-conversation-header-leading]) { display: none; }
 }
@@ -79,12 +109,12 @@
     margin: 0;
     max-height: clamp(40px, 19dvh, 128px);
   }
-  & [data-input-scroll] [data-composer-input] { min-height: 40px; padding: 8px; }
-  & [data-input-scroll] [data-composer-placeholder] { inset: 8px 4px auto 8px; white-space: nowrap; }
+  & [data-input-scroll] [data-composer-input] { min-height: max(40px, 1.5em + 16px); padding: 8px; }
+  & [data-input-scroll] [data-composer-placeholder] { inset: 0 4px 0 8px; white-space: nowrap; }
   & [data-input-scroll]:has([data-composer-input][contenteditable=true]:not([aria-haspopup])) [data-composer-placeholder] {
     visibility: hidden;
-    line-height: 24px;
-    &::before { content: var(--dalapp-hint); visibility: visible; position: absolute; inset: 0; }
+    line-height: 1.5;
+    &::before { content: var(--dalapp-hint); visibility: visible; position: absolute; inset: 0; display: flex; align-items: center; }
     &:is([data-composer-input][data-composer-composing] + *)::before { visibility: hidden; }
   }
   & > :not([data-input-scroll], [data-input-scroll] + div, [data-dalapp-options], [data-composer-overlay]) {

@@ -74,11 +74,15 @@ internal class AddonRemote(private val view: WebView, private val root: String, 
             android.util.Log.d("DalappAddons", "Reply $verb ${text.length} bytes")
             when (text) {
                 "401" -> throw AddonFailure(R.string.addon_login)
-                "403", "404" -> throw AddonFailure(R.string.addon_denied)
+                "403" -> throw AddonFailure(R.string.addon_denied)
+                "404" -> throw AddonFailure(R.string.addon_missing_endpoint)
                 "0" -> throw AddonFailure(R.string.addon_timeout)
             }
             return try { DshHttp.parseRpcResult(text) ?: JsonNull }
-            catch (_: DshRemoteException) { throw AddonFailure(R.string.addon_denied) }
+            catch (e: DshRemoteException) {
+                android.util.Log.w("DalappAddons", "$verb failed: ${e.code}")
+                throw AddonFailure(R.string.addon_refused)
+            }
         } finally {
             if (!reply.isCompleted) android.util.Log.w("DalappAddons", "Interrupted $verb")
             reply.cancel()
@@ -87,9 +91,8 @@ internal class AddonRemote(private val view: WebView, private val root: String, 
     }
 
     suspend fun inventory(names: List<String>): Map<String, BundleState> {
-        val args = buildJsonObject { putJsonObject("options") {
-            putJsonArray("names") { names.forEach { add(it) } }
-        } }
+        // 0.2.2-rc.5 accepts no options. Filter the common response locally on both versions.
+        val args = buildJsonObject {}
         // Plugin activation can reset an idle connection. Only retry the read, never the change.
         val rows = try { call("listBundles", args) } catch (e: AddonFailure) {
             if (e.messageId != R.string.addon_timeout) throw e

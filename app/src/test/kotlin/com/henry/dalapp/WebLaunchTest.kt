@@ -17,6 +17,24 @@ class WebLaunchTest {
         assertEquals("https://example.org/", WebLaunch.parse("https://example.org")!!.takeUrl())
     }
 
+    @Test fun privateIpv4SupportsDirectAddressesAndOneTimeLogin() {
+        for (ip in listOf("10.0.2.2", "172.16.0.1", "172.31.255.254", "192.168.1.20")) {
+            val root = "http://$ip:54027/"
+            assertEquals(root, WebLaunch.parse("$ip:54027")!!.root)
+            val launch = WebLaunch.parse("${root}?token=test")!!
+            assertEquals("${root}?token=test", launch.takeUrl())
+            assertEquals(root, launch.takeUrl())
+            assertEquals("https://$ip/", WebLaunch.parse("https://$ip")!!.root)
+        }
+    }
+
+    @Test fun rejectPublicAndAmbiguousHttpHosts() {
+        for (host in listOf("172.15.1.1", "172.32.1.1", "192.169.1.1", "10.0.0.1.example.org",
+            "192.168.1.1@site.org", "10.1.2.256", "10.00.0.1", "8.8.8.8")) {
+            assertNull(host, WebLaunch.parse("http://$host/?token=test"))
+        }
+    }
+
     @Test fun rejectAmbiguousOrInsecureLinks() {
         listOf("http://example.org/?token=x", "https://user@example.org/?token=x",
             "https://example.org/sub/?token=x", "https://example.org/#token=x",

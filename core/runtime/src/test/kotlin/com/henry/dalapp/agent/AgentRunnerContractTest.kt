@@ -66,6 +66,27 @@ class AgentRunnerContractTest {
         assertEquals("Done", produced.last().content)
     }
 
+    @Test fun partialStreamsCannotCommitOrStartTools() = runTest {
+        for (state in listOf(CompletionState.INCOMPLETE, CompletionState.TRUNCATED)) {
+            val adapter = object : LlmAdapter {
+                override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit) = LlmChatResult(
+                    text = "partial", completionState = state, toolCalls = listOf(ToolCall("1", "tool", "{}")),
+                    requestLog = RequestLogEntry(provider = request.preset.provider, model = request.preset.model, url = "mock"),
+                )
+                override suspend fun fetchModels(preset: ModelPreset): List<String> = emptyList()
+            }
+            val events = mutableListOf<AgentRunEvent>()
+            val failure = runCatching {
+                AgentRunner(adapter).run(ModelPreset(name = "Test", model = "mock"), "", emptyList(),
+                    ToolRegistry(emptyList()), ApprovalMode.AUTO, object : ApprovalRequester {
+                        override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = error("Unexpected approval")
+                    }, onEvent = { events += it })
+            }.exceptionOrNull()
+            assertEquals(state, (failure as InterruptedReply).state)
+            assertEquals(true, events.single() is AgentRunEvent.RequestLogged)
+        }
+    }
+
     @Test(expected = CancellationException::class)
     fun runnerPropagatesCancellationInsteadOfFakingToolSuccess() = runTest {
         val cancellingTool = object : AgentTool {

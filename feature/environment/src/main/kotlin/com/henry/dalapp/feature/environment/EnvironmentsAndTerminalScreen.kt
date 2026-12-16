@@ -1,32 +1,34 @@
 package com.henry.dalapp.feature.environment
 
-import com.henry.dalapp.ui.components.*import androidx.compose.foundation.background
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Cloud
@@ -53,14 +55,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -70,12 +73,13 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.env.SshAuthType
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.feature.environment.TerminalUiState
+import com.henry.dalapp.ui.components.*
 
 // -----------------------------------------------------------------------------
 // 1. 执行环境管理页（本机工作区 + 远程 SSH/VPS 切换与测试）
 // -----------------------------------------------------------------------------
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun EnvironmentsScreen(
     activeEnvironmentId: String?,
@@ -95,11 +99,9 @@ fun EnvironmentsScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("执行环境") },
+                title = { Text("执行环境", style = MaterialTheme.typography.titleMedium) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
-                    }
+                    DalappIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", onBack)
                 },
                 actions = {
                     IconButton(
@@ -121,10 +123,11 @@ fun EnvironmentsScreen(
     ) { padding ->
         LazyColumn(
             modifier = Modifier
+                .dalappPageWidth()
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(DalappSpacing.Page),
+            verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
             // 本机工作区卡片
             item {
@@ -132,10 +135,10 @@ fun EnvironmentsScreen(
                 Surface(
                     onClick = { onSelectEnvironment(null) },
                     shape = RoundedCornerShape(20.dp),
-                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth(),
+                    color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth().semantics { this.selected = selected },
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(modifier = Modifier.padding(DalappSpacing.Page), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(10.dp))
@@ -152,7 +155,7 @@ fun EnvironmentsScreen(
                             }
                         }
                         if (selected) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
                                 FilledTonalButton(onClick = onOpenTerminal) {
                                     Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(6.dp))
@@ -399,7 +402,7 @@ fun EnvironmentsScreen(
 // 2. 交互式终端页（支持本机 Shell 与远程 SSH 实时 PTY）
 // -----------------------------------------------------------------------------
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TerminalScreen(
     state: TerminalUiState,
@@ -420,7 +423,7 @@ fun TerminalScreen(
     }
 
     LaunchedEffect(state.outputText.length) {
-        scrollState.animateScrollTo(scrollState.maxValue)
+        scrollState.scrollTo(scrollState.maxValue)
     }
 
     DisposableEffect(Unit) {
@@ -432,7 +435,7 @@ fun TerminalScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text("终端", maxLines = 1)
+                        Text("终端", style = MaterialTheme.typography.titleMedium)
                         Text(
                             text = state.sessionLabel.ifBlank { "未连接" } +
                                 when {
@@ -448,14 +451,10 @@ fun TerminalScreen(
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
-                    }
+                    DalappIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", onBack)
                 },
                 actions = {
-                    IconButton(onClick = onConnect) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "重新连接")
-                    }
+                    DalappIconButton(Icons.Rounded.Refresh, "重新连接", onConnect)
                 },
             )
         },
@@ -463,7 +462,7 @@ fun TerminalScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surface)
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
                     .navigationBarsPadding()
                     .imePadding()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -506,15 +505,15 @@ fun TerminalScreen(
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(
+                    DalappIconButton(
+                        icon = Icons.AutoMirrored.Rounded.Send,
+                        label = "执行",
                         enabled = state.isConnected && commandDraft.isNotBlank(),
                         onClick = {
                             onSendCommand(commandDraft)
                             commandDraft = ""
                         },
-                    ) {
-                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "执行")
-                    }
+                    )
                 }
             }
         },
@@ -523,7 +522,7 @@ fun TerminalScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .background(Color(0xFF0E1117))
+                .background(MaterialTheme.colorScheme.surface)
                 .verticalScroll(scrollState)
                 .padding(14.dp),
         ) {
@@ -532,7 +531,7 @@ fun TerminalScreen(
                     text = state.outputText.ifEmpty { "等待终端输出…" },
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
-                    color = Color(0xFFE6EDF3),
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
             }
         }
@@ -544,7 +543,8 @@ private fun TerminalShortcutChip(label: String, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.heightIn(min = DalappSpacing.TouchTarget),
     ) {
         Text(
             text = label,

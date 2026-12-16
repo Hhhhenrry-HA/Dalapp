@@ -1,48 +1,49 @@
 package com.henry.dalapp.feature.environment
 
-import com.henry.dalapp.ui.components.*import androidx.compose.foundation.clickable
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -59,13 +60,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.env.EnvironmentKind
 import com.henry.dalapp.env.EnvironmentStatus
+import com.henry.dalapp.env.SshRemoteWorkspace
 import com.henry.dalapp.storage.MemoryDocEntity
+import com.henry.dalapp.ui.components.*
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.launch
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.attribute.BasicFileAttributes
 import java.io.File
 
 private enum class WorkspaceTab(val label: String) {
@@ -73,23 +91,39 @@ private enum class WorkspaceTab(val label: String) {
     MEMORIES("记忆"),
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private sealed interface WorkspaceRemoval {
+    val path: String
+
+    data class Entry(override val path: String, val version: BasicFileAttributes) : WorkspaceRemoval
+    data class Memory(val doc: MemoryDocEntity) : WorkspaceRemoval {
+        override val path get() = doc.path
+    }
+}
+
+private enum class EditorExit { LIST, QUOTE }
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun WorkspaceScreen(
     status: EnvironmentStatus,
     memories: List<MemoryDocEntity>,
     listEntries: (String) -> List<File>,
+    listRemoteEntries: suspend (EnvironmentStatus, String) -> List<SshRemoteWorkspace.RemoteEntry>,
     searchFiles: (String) -> List<File>,
-    readFile: (String) -> String,
-    saveFile: (String, String) -> Boolean,
+    readFile: (String) -> String?,
+    saveFile: suspend (String, String, String?) -> Boolean,
     createDirectory: (String) -> Boolean,
     renameEntry: (String, String) -> Boolean,
-    deleteEntry: (String) -> Boolean,
-    saveMemory: (String, String) -> Unit,
-    deleteMemory: (String) -> Unit,
+    deleteEntry: suspend (String, BasicFileAttributes) -> Boolean,
+    saveMemory: suspend (String, String, String?) -> Boolean,
+    deleteMemory: suspend (MemoryDocEntity) -> Boolean,
     onQuoteToChat: (String) -> Unit,
     onBack: () -> Unit,
 ) {
+    if (status.kind == EnvironmentKind.SSH_REMOTE) {
+        androidx.compose.runtime.key(status) { SshWorkspaceScreen(status, listRemoteEntries, onBack) }
+        return
+    }
     var activeTab by remember { mutableStateOf(WorkspaceTab.FILES) }
     var currentDir by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
@@ -106,7 +140,53 @@ fun WorkspaceScreen(
     var showNewFileDialog by remember { mutableStateOf(false) }
     var showNewDirDialog by remember { mutableStateOf(false) }
     var renamingPath by remember { mutableStateOf<String?>(null) }
-    var deletingTarget by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // path to isMemory
+    var deletingTarget by remember { mutableStateOf<WorkspaceRemoval?>(null) }
+    var pendingDeletion by remember { mutableStateOf<WorkspaceRemoval?>(null) }
+    var isDeleting by remember { mutableStateOf(false) }
+    var requestedExit by remember { mutableStateOf<EditorExit?>(null) }
+    var isSaving by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val modalIsOpen = showNewFileDialog || showNewDirDialog || renamingPath != null ||
+        deletingTarget != null || requestedExit != null || errorMessage != null
+
+    LaunchedEffect(pendingDeletion, isDeleting, modalIsOpen, lifecycle) {
+        val target = pendingDeletion ?: return@LaunchedEffect
+        if (modalIsOpen || isDeleting) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val result = snackbar.showSnackbar(
+                message = "即将删除 ${target.path}",
+                actionLabel = "撤销",
+                duration = SnackbarDuration.Long,
+            )
+            if (pendingDeletion != target) return@repeatOnLifecycle
+            if (result == SnackbarResult.ActionPerformed) {
+                pendingDeletion = null
+            } else {
+                isDeleting = true
+                scope.launch {
+                    val deleted = when (target) {
+                        is WorkspaceRemoval.Entry -> deleteEntry(target.path, target.version)
+                        is WorkspaceRemoval.Memory -> deleteMemory(target.doc)
+                    }
+                    pendingDeletion = null
+                    isDeleting = false
+                    refreshTick++
+                    if (!deleted) errorMessage = "无法删除 ${target.path}。内容可能已更改，请刷新后重试。"
+                }
+            }
+        }
+    }
+
+    errorMessage?.let { message ->
+        AlertDialog(
+            onDismissRequest = { errorMessage = null },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = { errorMessage = null }) { Text("知道了") } },
+        )
+    }
 
     val clipboard = LocalClipboardManager.current
     val rootCanonical = remember(status.rootPath) { File(status.rootPath).canonicalFile }
@@ -115,11 +195,58 @@ fun WorkspaceScreen(
         runCatching { rootCanonical.toPath().relativize(file.canonicalFile.toPath()).toString().replace('\\', '/') }
             .getOrElse { file.name }
 
+    fun leaveWorkspace() {
+        if (!isDeleting) pendingDeletion = null
+        onBack()
+    }
+    fun quoteAndLeave(path: String) {
+        if (!isDeleting) pendingDeletion = null
+        onQuoteToChat("请查看工作区文件 `$path` ")
+    }
     // 若已点开某个文件，进入内置查看/编辑视图（带行号、可编辑保存、一键引用到聊天）
     val openedPath = openedFilePath
+    val hasUnsaved = isEditingFile && fileDraftContent != fileOriginalContent
+    fun finishFileExit(exit: EditorExit) {
+        requestedExit = null
+        if (exit == EditorExit.QUOTE && openedPath != null) {
+            quoteAndLeave(openedPath)
+        }
+        openedFilePath = null
+        isEditingFile = false
+        fileOriginalContent = ""
+        fileDraftContent = ""
+    }
+    fun requestFileExit(exit: EditorExit) {
+        if (isSaving) return
+        if (hasUnsaved) requestedExit = exit else finishFileExit(exit)
+    }
+    requestedExit?.let { exit ->
+        AlertDialog(
+            onDismissRequest = { requestedExit = null },
+            title = { Text("放弃未保存的修改？") },
+            text = {
+                Text(if (exit == EditorExit.QUOTE) "放弃后，对话只会引用已保存的文件。" else "离开后，这次编辑的内容将丢失。")
+            },
+            confirmButton = {
+                Button(onClick = { finishFileExit(exit) }) { Text("放弃修改") }
+            },
+            dismissButton = {
+                TextButton(onClick = { requestedExit = null }) { Text("继续编辑") }
+            },
+        )
+    }
+    val canGoUp = activeTab == WorkspaceTab.FILES && currentDir.isNotEmpty()
+    val goUp: () -> Unit = { currentDir = currentDir.substringBeforeLast('/', "") }
+    BackHandler(enabled = openedPath != null || canGoUp || pendingDeletion != null) {
+        when {
+            openedPath != null -> requestFileExit(EditorExit.LIST)
+            canGoUp -> goUp()
+            else -> leaveWorkspace()
+        }
+    }
     if (openedPath != null) {
-        val hasUnsaved = isEditingFile && fileDraftContent != fileOriginalContent
         Scaffold(
+            snackbarHost = { SnackbarHost(snackbar, Modifier.imePadding()) },
             topBar = {
                 TopAppBar(
                     title = {
@@ -139,51 +266,55 @@ fun WorkspaceScreen(
                         }
                     },
                     navigationIcon = {
-                        IconButton(
-                            onClick = {
-                                openedFilePath = null
-                                isEditingFile = false
-                            },
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回列表")
-                        }
+                        DalappIconButton(
+                            Icons.AutoMirrored.Rounded.ArrowBack, "返回列表",
+                            { requestFileExit(EditorExit.LIST) }, enabled = !isSaving,
+                        )
                     },
                     actions = {
                         if (!openedFileIsMemory) {
-                            IconButton(
-                                onClick = {
-                                    onQuoteToChat("请查看工作区文件 `$openedPath` ")
-                                },
-                            ) {
-                                Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = "引用到对话")
-                            }
+                            DalappIconButton(
+                                icon = Icons.AutoMirrored.Rounded.Chat,
+                                label = "引用到对话",
+                                onClick = { requestFileExit(EditorExit.QUOTE) },
+                                enabled = !isSaving,
+                            )
                         }
-                        IconButton(
-                            onClick = {
+                        DalappIconButton(
+                                icon = Icons.Rounded.ContentCopy,
+                                label = "复制内容",
+                                onClick = {
                                 clipboard.setText(AnnotatedString(if (isEditingFile) fileDraftContent else fileOriginalContent))
-                            },
-                        ) {
-                            Icon(Icons.Rounded.ContentCopy, contentDescription = "复制内容")
-                        }
-                        if (isEditingFile) {
-                            IconButton(
-                                onClick = {
-                                    if (openedFileIsMemory) {
-                                        saveMemory(openedPath, fileDraftContent)
-                                    } else {
-                                        saveFile(openedPath, fileDraftContent)
-                                    }
-                                    fileOriginalContent = fileDraftContent
-                                    isEditingFile = false
-                                    refreshTick++
                                 },
-                            ) {
-                                Icon(Icons.Rounded.Save, contentDescription = "保存")
-                            }
+                                )
+                        if (isEditingFile) {
+                            DalappIconButton(
+                                icon = Icons.Rounded.Save,
+                                label = "保存",
+                                enabled = !isSaving,
+                                onClick = {
+                                    if (!isSaving) {
+                                        isSaving = true
+                                        scope.launch {
+                                            val saved = if (openedFileIsMemory) {
+                                                saveMemory(openedPath, fileDraftContent, fileOriginalContent)
+                                            } else {
+                                                saveFile(openedPath, fileDraftContent, fileOriginalContent)
+                                            }
+                                            isSaving = false
+                                            if (saved) {
+                                                fileOriginalContent = fileDraftContent
+                                                isEditingFile = false
+                                                refreshTick++
+                                            } else {
+                                                errorMessage = "保存失败。原文件可能已更改，请复制你的修改后再核对原文。"
+                                            }
+                                        }
+                                    }
+                                },
+                            )
                         } else {
-                            IconButton(onClick = { isEditingFile = true }) {
-                                Icon(Icons.Rounded.Edit, contentDescription = "编辑")
-                            }
+                            DalappIconButton(Icons.Rounded.Edit, "编辑", { isEditingFile = true })
                         }
                     },
                 )
@@ -192,7 +323,8 @@ fun WorkspaceScreen(
             if (isEditingFile) {
                 OutlinedTextField(
                     value = fileDraftContent,
-                    onValueChange = { fileDraftContent = it },
+                    onValueChange = { if (!isSaving) fileDraftContent = it },
+                    readOnly = isSaving,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     modifier = Modifier
                         .fillMaxSize()
@@ -214,9 +346,9 @@ fun WorkspaceScreen(
                             Row(modifier = Modifier.padding(vertical = 1.dp)) {
                                 Text(
                                     text = (idx + 1).toString().padStart(4, ' '),
-                                    style = MaterialTheme.typography.bodySmall,
+                                    style = MaterialTheme.typography.bodyMedium,
                                     fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Spacer(Modifier.width(12.dp))
                                 Text(
@@ -234,224 +366,186 @@ fun WorkspaceScreen(
     }
 
     // 主工作区浏览页（文件 / 记忆双模式 + 目录层级 + 搜索 + 操作菜单）
-    val entries = remember(activeTab, currentDir, searchQuery, refreshTick) {
+    val entries = remember(activeTab, currentDir, searchQuery, refreshTick, pendingDeletion) {
         if (activeTab == WorkspaceTab.FILES) {
-            if (searchQuery.isNotBlank()) searchFiles(searchQuery) else listEntries(currentDir)
+            val pendingEntry = pendingDeletion as? WorkspaceRemoval.Entry
+            val files = if (searchQuery.isNotBlank()) searchFiles(searchQuery) else listEntries(currentDir)
+            files.filterNot { pendingEntry?.path == rootCanonical.toPath().relativize(it.toPath()).toString() }
         } else {
             emptyList()
         }
     }
-    val filteredMemories = remember(memories, searchQuery) {
+    val filteredMemories = remember(memories, searchQuery, pendingDeletion) {
         val q = searchQuery.trim()
-        if (q.isEmpty()) memories else memories.filter {
-            it.path.contains(q, ignoreCase = true) || it.title.contains(q, ignoreCase = true) || it.body.contains(q, ignoreCase = true)
+        val pendingMemory = pendingDeletion as? WorkspaceRemoval.Memory
+        memories.filter {
+            it.path != pendingMemory?.path && (q.isEmpty() || it.path.contains(q, ignoreCase = true) ||
+                it.title.contains(q, ignoreCase = true) || it.body.contains(q, ignoreCase = true))
         }
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar, Modifier.imePadding()) },
         topBar = {
             TopAppBar(
                 title = { Text("工作区") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
-                    }
+                    DalappIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", if (canGoUp) goUp else ::leaveWorkspace)
                 },
                 actions = {
                     if (activeTab == WorkspaceTab.FILES) {
-                        IconButton(onClick = { showNewDirDialog = true }) {
-                            Icon(Icons.Rounded.CreateNewFolder, contentDescription = "新建文件夹")
-                        }
+                        DalappIconButton(Icons.Rounded.CreateNewFolder, "新建文件夹", { showNewDirDialog = true })
                     }
-                    IconButton(onClick = { showNewFileDialog = true }) {
-                        Icon(Icons.Rounded.Add, contentDescription = "新建文件")
-                    }
+                    DalappIconButton(Icons.Rounded.Add, "新建文件", { showNewFileDialog = true })
                 },
             )
         },
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 16.dp),
+        LazyColumn(
+            modifier = Modifier.dalappPageWidth().fillMaxSize().padding(padding),
+            contentPadding = PaddingValues(start = DalappSpacing.Page, end = DalappSpacing.Page, bottom = DalappSpacing.Section),
+            verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
-            // 文件 / 记忆 双模式切换（对齐小白助手工作区体验）
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                WorkspaceTab.entries.forEach { tab ->
-                    FilterChip(
-                        selected = activeTab == tab,
-                        onClick = {
-                            activeTab = tab
-                            searchQuery = ""
-                        },
-                        label = { Text(tab.label) },
-                    )
+            item {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
+                    WorkspaceTab.entries.forEach { tab ->
+                        FilterChip(
+                            selected = activeTab == tab,
+                            onClick = { activeTab = tab; searchQuery = "" },
+                            label = { Text(tab.label) },
+                        )
+                    }
                 }
-                Spacer(Modifier.weight(1f))
-                Text(
-                    text = status.kind.labelZh,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            }
+            item {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    label = { Text(if (activeTab == WorkspaceTab.FILES) "搜索工作区文件" else "搜索记忆文件") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    singleLine = true,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
-
-            Spacer(Modifier.height(8.dp))
-
-            // 搜索框
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text(if (activeTab == WorkspaceTab.FILES) "搜索工作区文件…" else "搜索记忆文件…") },
-                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                singleLine = true,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            // 目录面包屑（仅文件模式且非搜索态展示）
             if (activeTab == WorkspaceTab.FILES && searchQuery.isBlank()) {
-                Spacer(Modifier.height(8.dp))
-                val segments = remember(currentDir) { currentDir.split('/').filter { it.isNotBlank() } }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Surface(
-                        onClick = { currentDir = "" },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (currentDir.isEmpty()) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                item {
+                    val dirs = currentDir.split('/').filter { it.isNotBlank() }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Small),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("根目录", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                    segments.forEachIndexed { idx, seg ->
-                        Icon(
-                            Icons.Rounded.ChevronRight,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        val targetPath = segments.subList(0, idx + 1).joinToString("/")
-                        val isCurrent = idx == segments.lastIndex
-                        Surface(
-                            onClick = { currentDir = targetPath },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                        ) {
-                            Text(
-                                text = seg,
-                                style = MaterialTheme.typography.labelMedium,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        FilterChip(selected = dirs.isEmpty(), onClick = { currentDir = "" }, label = { Text("根目录") })
+                        dirs.forEachIndexed { index, segment ->
+                            FilterChip(
+                                selected = index == dirs.lastIndex,
+                                onClick = { currentDir = dirs.take(index + 1).joinToString("/") },
+                                label = { Text(segment) },
                             )
                         }
                     }
                 }
             }
-
-            Spacer(Modifier.height(8.dp))
-
             if (activeTab == WorkspaceTab.FILES) {
                 if (entries.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = if (searchQuery.isNotBlank()) "没有匹配的文件" else "此目录为空",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = "点右上角 + 新建文件，或在聊天里让 Dalapp 自动创建并读写。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                    item {
+                        Box(Modifier.fillMaxWidth().padding(DalappSpacing.Page), contentAlignment = Alignment.Center) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = if (searchQuery.isNotBlank()) "没有匹配的文件" else "此目录为空",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "点右上角 + 新建文件，或在聊天里让 Dalapp 自动创建并读写。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 24.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(entries, key = { it.absolutePath }) { item ->
-                            val rel = relativeOf(item)
-                            val isDir = item.isDirectory
-                            Surface(
-                                onClick = {
-                                    if (isDir) {
-                                        currentDir = rel
+                    items(entries, key = { it.absolutePath }) { item ->
+                        val rel = relativeOf(item)
+                        val isDir = item.isDirectory
+                        Surface(
+                            onClick = {
+                                if (isDir) {
+                                    currentDir = rel
+                                } else {
+                                    val content = readFile(rel)
+                                    if (content == null) {
+                                        errorMessage = "无法打开 $rel。请检查文件是否仍可读取。"
                                     } else {
-                                        val content = readFile(rel)
                                         openedFilePath = rel
                                         openedFileIsMemory = false
                                         fileOriginalContent = content
                                         fileDraftContent = content
                                         isEditingFile = false
                                     }
-                                },
-                                shape = RoundedCornerShape(16.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.fillMaxWidth(),
+                                }
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Icon(
-                                        imageVector = if (isDir) Icons.Rounded.Folder else Icons.Rounded.Description,
-                                        contentDescription = null,
-                                        tint = if (isDir) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(20.dp),
+                                Icon(
+                                    imageVector = if (isDir) Icons.Rounded.Folder else Icons.Rounded.Description,
+                                    contentDescription = null,
+                                    tint = if (isDir) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (searchQuery.isNotBlank()) rel else item.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = if (isDir) FontWeight.Medium else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                    Spacer(Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = if (searchQuery.isNotBlank()) rel else item.name,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = if (isDir) FontWeight.Medium else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = if (isDir) "${item.listFiles()?.size ?: 0} 项" else formatBytes(item.length()),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    if (!isDir) {
-                                        IconButton(
-                                            onClick = { onQuoteToChat("请查看工作区文件 `$rel` ") },
-                                            modifier = Modifier.size(34.dp),
-                                        ) {
-                                            Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = "引用到对话", modifier = Modifier.size(16.dp))
+                                    Text(
+                                        text = if (isDir) "${item.listFiles()?.size ?: 0} 项" else formatBytes(item.length()),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                var showActions by remember { mutableStateOf(false) }
+                                Box {
+                                    DalappIconButton(Icons.Rounded.MoreVert, "${item.name} 的操作", { showActions = true })
+                                    DropdownMenu(expanded = showActions, onDismissRequest = { showActions = false }) {
+                                        if (!isDir) {
+                                            DropdownMenuItem(
+                                                text = { Text("引用到对话") },
+                                                onClick = { showActions = false; quoteAndLeave(rel) },
+                                            )
                                         }
-                                    }
-                                    IconButton(
-                                        onClick = { renamingPath = rel },
-                                        modifier = Modifier.size(34.dp),
-                                    ) {
-                                        Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "重命名", modifier = Modifier.size(16.dp))
-                                    }
-                                    IconButton(
-                                        onClick = { deletingTarget = rel to false },
-                                        modifier = Modifier.size(34.dp),
-                                    ) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", modifier = Modifier.size(16.dp))
+                                        DropdownMenuItem(
+                                            text = { Text("重命名") },
+                                            onClick = { showActions = false; renamingPath = rel },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(if (isDir && item.list()?.isEmpty() != true) "清空后可删除" else "删除") },
+                                            enabled = pendingDeletion == null && (!isDir || item.list()?.isEmpty() == true),
+                                            onClick = {
+                                                showActions = false
+                                                val path = rootCanonical.toPath().relativize(item.toPath()).toString()
+                                                val version = runCatching {
+                                                    Files.readAttributes(item.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                                                }.getOrNull()
+                                                if (version != null && (version.isRegularFile || version.isDirectory)) {
+                                                    deletingTarget = WorkspaceRemoval.Entry(path, version)
+                                                } else {
+                                                    errorMessage = "无法安全删除 $path。"
+                                                }
+                                            },
+                                        )
                                     }
                                 }
                             }
@@ -461,54 +555,48 @@ fun WorkspaceScreen(
             } else {
                 // 记忆 Tab：同套清爽浏览/点开直接阅读与编辑
                 if (filteredMemories.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = if (searchQuery.isNotBlank()) "没有匹配的记忆" else "还没有记忆文件",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    item {
+                        Box(Modifier.fillMaxWidth().padding(DalappSpacing.Page), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = if (searchQuery.isNotBlank()) "没有匹配的记忆" else "还没有记忆文件",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 24.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(filteredMemories, key = { it.path }) { doc ->
-                            Surface(
-                                onClick = {
-                                    openedFilePath = doc.path
-                                    openedFileIsMemory = true
-                                    fileOriginalContent = doc.body
-                                    fileDraftContent = doc.body
-                                    isEditingFile = false
-                                },
-                                shape = RoundedCornerShape(16.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.fillMaxWidth(),
+                    items(filteredMemories, key = { it.path }) { doc ->
+                        Surface(
+                            onClick = {
+                                openedFilePath = doc.path
+                                openedFileIsMemory = true
+                                fileOriginalContent = doc.body
+                                fileDraftContent = doc.body
+                                isEditingFile = false
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Icon(Icons.Rounded.Visibility, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                                    Spacer(Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(doc.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
-                                        Text(
-                                            doc.path,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = { deletingTarget = doc.path to true },
-                                        modifier = Modifier.size(34.dp),
-                                    ) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除记忆", modifier = Modifier.size(16.dp))
-                                    }
+                                Icon(Icons.Rounded.Visibility, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(doc.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        doc.path,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
+                                DalappIconButton(
+                                    Icons.Rounded.DeleteOutline, "删除记忆 ${doc.title}",
+                                    { deletingTarget = WorkspaceRemoval.Memory(doc) }, enabled = pendingDeletion == null,
+                                )
                             }
                         }
                     }
@@ -522,11 +610,13 @@ fun WorkspaceScreen(
         val prefix = if (activeTab == WorkspaceTab.FILES && currentDir.isNotBlank()) "$currentDir/" else ""
         var pathDraft by remember { mutableStateOf(if (activeTab == WorkspaceTab.FILES) "${prefix}note.md" else "notes/memo.md") }
         var bodyDraft by remember { mutableStateOf("# 笔记\n") }
+        var isCreating by remember { mutableStateOf(false) }
+        var creationFailed by remember { mutableStateOf(false) }
         AlertDialog(
-            onDismissRequest = { showNewFileDialog = false },
+            onDismissRequest = { if (!isCreating) showNewFileDialog = false },
             title = { Text(if (activeTab == WorkspaceTab.FILES) "新建工作区文件" else "新建记忆文件") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                DalappDialogBody {
                     OutlinedTextField(
                         value = pathDraft,
                         onValueChange = { pathDraft = it },
@@ -538,27 +628,41 @@ fun WorkspaceScreen(
                         value = bodyDraft,
                         onValueChange = { bodyDraft = it },
                         label = { Text("初始内容") },
-                        minLines = 5,
+                        minLines = 3,
+                        maxLines = 6,
+                        enabled = !isCreating,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (creationFailed) Text("创建失败。请检查路径，或换一个未使用的文件名。", color = MaterialTheme.colorScheme.error)
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = pathDraft.isNotBlank(),
+                    enabled = pathDraft.isNotBlank() && !isCreating,
                     onClick = {
-                        if (activeTab == WorkspaceTab.FILES) {
-                            saveFile(pathDraft, bodyDraft)
-                        } else {
-                            saveMemory(pathDraft, bodyDraft)
+                        if (!isCreating) {
+                            isCreating = true
+                            val path = pathDraft
+                            val body = bodyDraft
+                            scope.launch {
+                                val created = if (activeTab == WorkspaceTab.FILES) {
+                                    saveFile(path, body, null)
+                                } else {
+                                    saveMemory(path, body, null)
+                                }
+                                isCreating = false
+                                creationFailed = !created
+                                if (created) {
+                                    showNewFileDialog = false
+                                    refreshTick++
+                                }
+                            }
                         }
-                        showNewFileDialog = false
-                        refreshTick++
                     },
                 ) { Text("创建") }
             },
             dismissButton = {
-                TextButton(onClick = { showNewFileDialog = false }) { Text("取消") }
+                TextButton(onClick = { showNewFileDialog = false }, enabled = !isCreating) { Text("取消") }
             },
         )
     }
@@ -627,19 +731,20 @@ fun WorkspaceScreen(
     }
 
     // 删除确认弹窗
-    deletingTarget?.let { (targetPath, isMem) ->
+    deletingTarget?.let { target ->
+        val isDirectory = target is WorkspaceRemoval.Entry && target.version.isDirectory
         AlertDialog(
             onDismissRequest = { deletingTarget = null },
             title = { Text("确认删除") },
-            text = { Text("确定删除 $targetPath 吗？此操作不可撤销。") },
+            text = {
+                Text(if (isDirectory) "删除空文件夹 ${target.path}？稍后可点「撤销」。"
+                    else "删除 ${target.path}？稍后可点「撤销」。")
+            },
             confirmButton = {
-                Button(
-                    onClick = {
-                        if (isMem) deleteMemory(targetPath) else deleteEntry(targetPath)
-                        deletingTarget = null
-                        refreshTick++
-                    },
-                ) { Text("删除") }
+                Button(onClick = {
+                    if (pendingDeletion == null) pendingDeletion = target
+                    deletingTarget = null
+                }) { Text("删除") }
             },
             dismissButton = {
                 TextButton(onClick = { deletingTarget = null }) { Text("取消") }

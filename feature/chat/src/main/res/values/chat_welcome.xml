@@ -1,0 +1,12 @@
+<resources>
+    <string name="chat_welcome_start">你想怎么开始？</string>
+    <string name="chat_welcome_connect">连接我的电脑</string>
+    <string name="chat_welcome_connect_hint">继续电脑上的聊天</string>
+    <string name="chat_welcome_local">配置本机聊天</string>
+    <string name="chat_welcome_local_hint">连接模型服务，选好模型后就能发问。</string>
+    <string name="chat_welcome_ask">想聊点什么？</string>
+    <string name="chat_welcome_suggestions_hint">在下方输入问题，或点一句示例再发送。</string>
+    <string name="chat_welcome_suggestion_plan">帮我理清今天该先做什么。</string>
+    <string name="chat_welcome_suggestion_write">帮我把一段话写得更自然。</string>
+    <string name="chat_welcome_suggestion_learn">我想学个新东西，怎么开始比较轻松？</string>
+</resources>

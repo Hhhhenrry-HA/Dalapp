@@ -1,0 +1,13 @@
+<resources>
+    <string name="drawer_conversation_actions">「%1$s」的对话操作</string>
+    <string name="drawer_conversation_pinned">已置顶</string>
+    <string name="drawer_conversation_pin">置顶对话</string>
+    <string name="drawer_conversation_unpin">取消置顶</string>
+    <string name="drawer_conversation_rename">重命名对话</string>
+    <string name="drawer_conversation_name">对话名称</string>
+    <string name="drawer_conversation_delete_title">删除这段对话？</string>
+    <string name="drawer_conversation_delete_body">将删除「%1$s」的本机记录、草稿和附件。确认后可以短暂撤销，提示消失后无法恢复。</string>
+    <string name="drawer_conversation_delete">删除对话</string>
+    <string name="drawer_cancel">取消</string>
+    <string name="drawer_save">保存</string>
+</resources>

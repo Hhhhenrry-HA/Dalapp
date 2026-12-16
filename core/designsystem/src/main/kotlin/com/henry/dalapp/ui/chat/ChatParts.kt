@@ -1,6 +1,7 @@
 package com.henry.dalapp.ui.chat
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -54,7 +55,6 @@ enum class ToolChipStatus { AWAITING_APPROVAL, RUNNING, SUCCEEDED, FAILED, REJEC
 @Composable
 fun UserMessageBubble(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Surface(
-        onClick = onClick,
         shape = RoundedCornerShape(topStart = 20.dp, topEnd = 6.dp, bottomStart = 20.dp, bottomEnd = 20.dp),
         color = MaterialTheme.colorScheme.secondaryContainer,
         modifier = modifier.widthIn(max = 520.dp).sizeIn(minWidth = 48.dp, minHeight = 48.dp),
@@ -62,7 +62,8 @@ fun UserMessageBubble(text: String, onClick: () -> Unit, modifier: Modifier = Mo
         Text(
             text = text,
             style = MaterialTheme.typography.bodyLarge,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.combinedClickable(onClick = onClick, onLongClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
         )
     }
 }
@@ -275,7 +276,7 @@ fun ToolApprovalCard(
             Spacer(Modifier.padding(top = 10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(onClick = onDecline, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("拒绝") }
-                Button(onClick = onApprove, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("允许执行") }
+                Button(onClick = onApprove, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("允许一次") }
             }
         }
     }

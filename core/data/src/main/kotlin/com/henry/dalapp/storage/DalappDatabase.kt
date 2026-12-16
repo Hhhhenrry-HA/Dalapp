@@ -81,6 +81,23 @@ interface ConversationDao {
     @Query("UPDATE messages SET translation = :translation WHERE id = :messageId")
     suspend fun updateTranslation(messageId: String, translation: String?)
 
+    @Insert
+    suspend fun insertMessages(messages: List<MessageEntity>)
+
+    @Transaction
+    suspend fun startConversation(conversation: ConversationEntity, history: List<MessageEntity>) {
+        require(history.all { it.conversationId == conversation.id })
+        upsert(conversation)
+        insertMessages(history)
+    }
+
+    @Transaction
+    suspend fun appendToHistory(id: String, message: MessageEntity) {
+        require(message.conversationId == id)
+        insertMessages(listOf(message.copy(position = maxPosition(id) + 1)))
+        touchConversation(id, System.currentTimeMillis())
+    }
+
     @Transaction
     suspend fun replaceMessages(conversationId: String, messages: List<MessageEntity>, updatedAt: Long) {
         clearMessages(conversationId)
@@ -241,11 +258,13 @@ interface SshEnvironmentDao {
         MemoryDocFtsEntity::class,
         McpServerEntity::class,
         SshEnvironmentEntity::class,
+        DraftRow::class, ReadingMark::class, InflightRow::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class DalappDatabase : RoomDatabase() {
+    internal abstract fun localChatDao(): LocalChatDao
     abstract fun conversationDao(): ConversationDao
     abstract fun providerProfileDao(): ProviderProfileDao
     abstract fun requestLogDao(): RequestLogDao
@@ -376,6 +395,6 @@ abstract class DalappDatabase : RoomDatabase() {
             context.applicationContext,
             DalappDatabase::class.java,
             "dalapp.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, localChatMigration).build()
     }
 }

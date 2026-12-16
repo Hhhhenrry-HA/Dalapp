@@ -98,7 +98,11 @@ class BackupViewModel(
     }
 
     fun import(uri: Uri) {
-        if (_busy.value || generation.isGenerating.value) return
+        if (_busy.value) return
+        val release = generation.tryAcquireBackupRestore() ?: run {
+            messages.toast("请等当前聊天操作结束后再恢复备份")
+            return
+        }
         _busy.value = true
         viewModelScope.launch {
             try {
@@ -107,7 +111,7 @@ class BackupViewModel(
                     input.use { repo.backupManager.import(it) }
                 }
                 skills.refresh()
-                val secretNote = if (summary.includeSecrets) "" else "（备份不含密钥，已有密钥保持不变）"
+                val secretNote = if (summary.includeSecrets) "" else "（仅保留服务地址未变的凭据）"
                 messages.toast("已恢复 ${summary.conversations} 个对话$secretNote")
             } catch (e: CancellationException) {
                 throw e
@@ -115,9 +119,10 @@ class BackupViewModel(
                 messages.error("恢复中断且未能完全撤回，部分附件、记忆、技能或设置可能已被备份内容替换：${e.message ?: "未知错误"}")
             } catch (e: Exception) {
                 messages.error("恢复失败，现有数据未改动：${e.message ?: "未知错误"}")
-            } finally {
-                _busy.value = false
             }
+        }.invokeOnCompletion {
+            release()
+            _busy.value = false
         }
     }
 }

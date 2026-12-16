@@ -1,41 +1,36 @@
 package com.henry.dalapp.feature.extensions
 
-import com.henry.dalapp.ui.components.*import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,13 +38,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.SkillDocument
+import com.henry.dalapp.ui.components.*
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SkillsScreen(
     skills: List<SkillDocument>,
@@ -62,30 +60,22 @@ fun SkillsScreen(
     var editingSkill by remember { mutableStateOf<SkillDocument?>(null) }
     var isCreating by remember { mutableStateOf(false) }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("技能") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = {
-                            isCreating = true
-                            editingSkill = SkillDocument(
-                                id = "custom-skill",
-                                name = "新技能",
-                                description = "简短说明何时调用此技能",
-                                body = "# 使用步骤\n\n1. 先确认目标与上下文。\n2. 给出清晰直接的结果。",
-                                enabled = true,
-                            )
-                        },
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = "新建技能")
-                    }
+    SubPageScaffold(
+        title = "技能",
+        onBack = onBack,
+        actions = {
+            DalappIconButton(
+                icon = Icons.Rounded.Add,
+                label = "新建技能",
+                onClick = {
+                    isCreating = true
+                    editingSkill = SkillDocument(
+                        id = "custom-skill",
+                        name = "新技能",
+                        description = "简短说明何时调用此技能",
+                        body = "# 使用步骤\n\n1. 先确认目标与上下文。\n2. 给出清晰直接的结果。",
+                        enabled = true,
+                    )
                 },
             )
         },
@@ -106,10 +96,11 @@ fun SkillsScreen(
         } else {
             LazyColumn(
                 modifier = Modifier
+                    .dalappPageWidth()
                     .fillMaxSize()
                     .padding(padding),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(DalappSpacing.Page),
+                verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
             ) {
                 item {
                     Surface(
@@ -146,8 +137,8 @@ fun SkillsScreen(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(skill.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Column(verticalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
+                                        Text(skill.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                         if (activatedInChat) {
                                             Surface(
                                                 shape = RoundedCornerShape(8.dp),
@@ -171,6 +162,7 @@ fun SkillsScreen(
                                 }
                                 Switch(
                                     checked = skill.enabled,
+                                    modifier = Modifier.semantics { contentDescription = skill.name },
                                     onCheckedChange = { onToggleSkill(skill, it) },
                                 )
                             }
@@ -185,7 +177,7 @@ fun SkillsScreen(
                                 )
                             }
                             Spacer(Modifier.height(6.dp))
-                            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Small, Alignment.End), modifier = Modifier.fillMaxWidth()) {
                                 TextButton(
                                     onClick = {
                                         isCreating = false
@@ -219,10 +211,7 @@ fun SkillsScreen(
             onDismissRequest = { editingSkill = null },
             title = { Text(if (isCreating) "新建技能" else "编辑技能") },
             text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                DalappDialogBody {
                     OutlinedTextField(
                         value = idDraft,
                         onValueChange = { idDraft = it },
@@ -249,7 +238,8 @@ fun SkillsScreen(
                         value = bodyDraft,
                         onValueChange = { bodyDraft = it },
                         label = { Text("技能指南（Markdown）") },
-                        minLines = 7,
+                        minLines = 3,
+                        maxLines = 6,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }

@@ -162,7 +162,7 @@ fun MessageAttachmentsView(
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
                                 .padding(6.dp)
-                                .size(36.dp),
+                                .size(DalappSpacing.TouchTarget),
                         ) {
                             Icon(Icons.Rounded.Download, contentDescription = "保存到相册", modifier = Modifier.size(18.dp))
                         }

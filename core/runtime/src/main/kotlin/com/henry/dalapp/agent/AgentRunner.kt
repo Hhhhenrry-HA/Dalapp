@@ -39,6 +39,8 @@ sealed interface AgentRunEvent {
     data class RequestLogged(val log: RequestLogEntry) : AgentRunEvent
 }
 
+class InterruptedReply(val state: CompletionState) : java.io.IOException()
+
 /**
  * 唯一主执行循环：
  * - 流式输出期间仅回调草稿，不提前执行工具；
@@ -67,6 +69,7 @@ class AgentRunner(
 
         for (step in 0 until maxSteps) {
             val draftId = UUID.randomUUID().toString()
+            onStreamDraft(AgentMessage(id = draftId, role = MessageRole.ASSISTANT, isStreaming = true))
             val result = try {
                 adapter.streamChat(
                     request = LlmChatRequest(
@@ -97,6 +100,10 @@ class AgentRunner(
             }
 
             onEvent(AgentRunEvent.RequestLogged(result.requestLog))
+            if (result.completionState != CompletionState.COMPLETE) {
+                // A disconnected stream may still contain perfectly parseable tool arguments.
+                throw InterruptedReply(result.completionState)
+            }
 
             val assistantMsg = AgentMessage(
                 id = draftId,

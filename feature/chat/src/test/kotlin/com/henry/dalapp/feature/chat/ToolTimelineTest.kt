@@ -1,0 +1,86 @@
+package com.henry.dalapp.feature.chat
+
+import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ThoughtBlock
+import com.henry.dalapp.agent.ToolCall
+import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.env.ToolNames
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ToolTimelineTest {
+    private val call = ToolCall("id", ToolNames.MEMORY_READ, """{"path":"notes/persona.md"}""", "external")
+    private val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call), createdAt = 1000)
+    private val result = AgentMessage(role = MessageRole.TOOL, toolCallId = "external",
+        toolStatus = ToolOutcomeStatus.SUCCEEDED, createdAt = 1100)
+
+    @Test fun fiveCallsAcrossFourBatchesKeepTheirOwnResultsAndOneReadingAnchor() {
+        val file = MessageAttachment(name = "image", mimeType = "image/png", localPath = "x")
+        val first = batch.copy(toolCalls = listOf(call, ToolCall("second", ToolNames.LIST_DIR, "{}")))
+        val last = batch.copy(id = "last", thoughts = listOf(ThoughtBlock(text = "thought")), createdAt = 4000)
+        val answer = AgentMessage(role = MessageRole.ASSISTANT, content = "answer")
+        val history = listOf(first, result, result.copy(id = "r2", toolCallId = "second"),
+            batch.copy(id = "b2", createdAt = 2000), result.copy(id = "r3", createdAt = 2100, attachments = listOf(file)),
+            batch.copy(id = "b3", createdAt = 3000), result.copy(id = "r4", createdAt = 3150),
+            last, result.copy(id = "r5", createdAt = 4200), answer)
+        val timeline = ToolTimeline(history)
+        assertEquals(listOf(first, answer), timeline.rows)
+        assertEquals(first.id, timeline.anchor(last.id))
+        val group = timeline.activity(first, false, null, null)!!
+        assertTrue(group.succeeded)
+        assertEquals(3200L, group.elapsedMs)
+        assertEquals(history.filter { it.role == MessageRole.TOOL }, group.steps.map { it.receipt })
+        assertEquals(file, group.steps[2].receipt?.attachments?.single())
+        assertEquals(last.thoughts, group.steps.last().batch.thoughts)
+        assertEquals("persona.md", group.steps[0].target())
+    }
+
+    @Test fun visibleContentAndUnpairedReceiptsAreNeverAbsorbed() {
+        for (boundary in listOf(AgentMessage(role = MessageRole.USER), AgentMessage(role = MessageRole.NOTICE),
+            AgentMessage(role = MessageRole.CHECKPOINT), batch.copy(id = "text", content = "explanation"),
+            batch.copy(id = "translated", translation = "translation"), result.copy(id = "orphan", toolCallId = "other"))) {
+            val next = batch.copy(id = "next")
+            val timeline = ToolTimeline(listOf(batch, result, boundary, next))
+            assertEquals(listOf(batch, boundary, next), timeline.rows)
+            assertEquals(next.id, timeline.anchor(next.id))
+        }
+    }
+
+    @Test fun reusedIdCannotMoveAnApprovalOntoAPreviousStep() {
+        val next = batch.copy(id = "next", toolCalls = listOf(call, call.copy(id = "later", providerId = "later")))
+        val timeline = ToolTimeline(listOf(batch, result.copy(toolStatus = ToolOutcomeStatus.SKIPPED), next))
+        val approval = timeline.activity(batch, true, call.id, call.id)!!
+        assertEquals(listOf(ToolOutcomeStatus.SKIPPED, ToolOutcomeStatus.AWAITING_APPROVAL, ToolOutcomeStatus.PENDING),
+            approval.steps.map { it.status })
+        assertEquals(next, approval.current?.batch)
+        assertEquals(ToolOutcomeStatus.RUNNING, timeline.activity(batch, true, call.id, null)!!.current?.status)
+        val restored = timeline.activity(batch, false, null, null)!!
+        assertNull(restored.current)
+        assertNull(restored.elapsedMs)
+        assertFalse(restored.succeeded)
+        assertEquals(3, restored.issues.size)
+        assertEquals(ToolOutcomeStatus.UNCONFIRMED, restored.steps.last().status)
+    }
+
+    @Test fun failureFollowedBySuccessDoesNotBecomeSuccess() {
+        val timeline = ToolTimeline(listOf(batch, result.copy(toolStatus = ToolOutcomeStatus.FAILED),
+            batch.copy(id = "later"), result.copy(id = "ok")))
+        val group = timeline.activity(batch, false, null, null)!!
+        assertFalse(group.succeeded)
+        assertEquals(ToolOutcomeStatus.FAILED, group.issues.single().status)
+    }
+
+    @Test fun provisionalArgumentsAndSensitiveCommandTextStayOutOfTargets() {
+        for (arg in listOf(call.copy(argumentsJson = "{\"path\":"), call.copy(name = ToolNames.SHELL))) {
+            val draft = batch.copy(toolCalls = listOf(arg), isStreaming = true)
+            val step = ToolTimeline(listOf(draft)).activity(draft, true, null, null)!!.steps.single()
+            assertEquals(ToolOutcomeStatus.PENDING, step.status)
+            assertNull(step.target())
+        }
+    }
+}

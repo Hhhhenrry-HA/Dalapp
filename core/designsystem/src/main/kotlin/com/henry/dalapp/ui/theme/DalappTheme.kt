@@ -165,12 +165,11 @@ fun DalappTheme(
     }
 
     val currentDensity = LocalDensity.current
-    CompositionLocalProvider(
-        LocalDensity provides Density(
-            density = currentDensity.density,
-            fontScale = currentDensity.fontScale * fontScale,
-        ),
-    ) {
+    val themedDensity = if (fontScale == 1f) currentDensity else Density(
+        density = currentDensity.density,
+        fontScale = currentDensity.fontScale * fontScale,
+    )
+    CompositionLocalProvider(LocalDensity provides themedDensity) {
         MaterialExpressiveTheme(
             colorScheme = colorScheme,
             motionScheme = MotionScheme.expressive(),

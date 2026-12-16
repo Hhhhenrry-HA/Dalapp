@@ -23,6 +23,20 @@ internal fun DeviceEditor(
     action: DeviceDialog, devices: List<WebDevice>, busy: Boolean, dismiss: () -> Unit,
     onOpen: (WebDevice, WebLaunch) -> Unit, onRename: (WebDevice, String) -> Unit, onRemove: (WebDevice) -> Unit,
 ) {
+    if (action is DeviceDialog.Replace) {
+        AlertDialog(onDismissRequest = dismiss,
+            title = { Text(stringResource(R.string.web_replace_title, action.device.name)) },
+            text = { Text(stringResource(R.string.web_replace_note, action.evictedName)) },
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = { onOpen(action.device, action.launch) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.web_open))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = dismiss, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.web_cancel)) }
+            })
+        return
+    }
     if (action is DeviceDialog.Remove) {
         AlertDialog(onDismissRequest = dismiss,
             title = { Text(stringResource(R.string.web_confirm, action.device.name)) },
@@ -63,7 +77,7 @@ internal fun DeviceEditor(
     }
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         properties = ModalBottomSheetProperties(securePolicy = SecureFlagPolicy.SecureOn)) {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 22.dp).padding(bottom = 24.dp),
+        Column(Modifier.widthIn(max = 600.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(stringResource(when {
                 rename != null -> R.string.web_rename
@@ -71,6 +85,13 @@ internal fun DeviceEditor(
                 else -> R.string.web_add
             }), style = MaterialTheme.typography.headlineSmall)
             (login ?: rename)?.let { Text(it.root, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            if (login != null) {
+                Text(stringResource(R.string.web_login_reload_note), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (rename == null) {
+                Text(stringResource(R.string.web_first_setup), style = MaterialTheme.typography.bodyMedium)
+                Text(stringResource(R.string.web_hint), style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             if (rename == null) {
                 OutlinedTextField(value = address, onValueChange = { address = it; emptyClip = false },
                     modifier = Modifier.fillMaxWidth(), singleLine = true, shape = MaterialTheme.shapes.large,
@@ -80,7 +101,7 @@ internal fun DeviceEditor(
                         existing != null && login == null -> stringResource(R.string.web_existing, existing.name)
                         launch != null -> launch.root
                         login != null -> stringResource(R.string.web_token_required)
-                        else -> stringResource(R.string.web_hint)
+                        else -> ""
                     }) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password,
                         imeAction = if (login != null || existing != null) ImeAction.Done else ImeAction.Next),
@@ -97,6 +118,9 @@ internal fun DeviceEditor(
                             Icon(Icons.Rounded.Close, stringResource(R.string.web_clear))
                         }
                     })
+                if (launch?.root?.startsWith("http://") == true) {
+                    Text(stringResource(R.string.web_lan_http), style = MaterialTheme.typography.bodySmall)
+                }
             }
             if (login == null && existing == null) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, modifier = Modifier.fillMaxWidth(),

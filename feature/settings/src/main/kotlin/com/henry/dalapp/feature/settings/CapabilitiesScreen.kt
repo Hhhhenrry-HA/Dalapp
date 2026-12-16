@@ -1,23 +1,16 @@
 package com.henry.dalapp.feature.settings
 
-import com.henry.dalapp.ui.components.*import androidx.compose.foundation.selection.toggleable
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -32,16 +25,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.ImageGenProvider
 import com.henry.dalapp.agent.WebSearchProvider
 import com.henry.dalapp.storage.AppSettings
+import com.henry.dalapp.ui.components.*
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.jsonObject
-import kotlin.math.roundToInt
 
 
 // ---------- 联网 · 生图 · 语音 ----------
@@ -55,10 +48,11 @@ fun CapabilitiesScreen(
     SubPageScaffold("联网、生图与语音", onBack) { padding ->
         LazyColumn(
             modifier = Modifier
+                .dalappPageWidth()
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(DalappSpacing.Page),
+            verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
             item {
                 val web = settings.webSearch
@@ -66,8 +60,8 @@ fun CapabilitiesScreen(
                     title = "联网搜索",
                     subtitle = "启用后，助手可以搜索网页并读取网页正文；读取网页不需要额外配置。",
                 ) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(WebSearchProvider.entries) { p ->
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
+                        WebSearchProvider.entries.forEach { p ->
                             FilterChip(
                                 selected = web.provider == p,
                                 onClick = { onUpdate { it.copy(webSearch = it.webSearch.copy(provider = p)) } },
@@ -129,8 +123,8 @@ fun CapabilitiesScreen(
                     title = "图片生成",
                     subtitle = providerHint,
                 ) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(ImageGenProvider.entries) { p ->
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
+                        ImageGenProvider.entries.forEach { p ->
                             FilterChip(
                                 selected = img.provider == p,
                                 onClick = {
@@ -158,10 +152,8 @@ fun CapabilitiesScreen(
                             SecretField("API Key", img.apiKey) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(apiKey = v)) } }
                             PlainField("外层主模型", img.mainModel) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(mainModel = v)) } }
                             PlainField("图像模型", img.model) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(model = v)) } }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PlainField("默认尺寸", img.size, Modifier.weight(1f)) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(size = v)) } }
-                                PlainField("质量", img.quality, Modifier.weight(1f)) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(quality = v)) } }
-                            }
+                            PlainField("默认尺寸", img.size) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(size = v)) } }
+                            PlainField("质量", img.quality) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(quality = v)) } }
                         }
 
                         ImageGenProvider.GEMINI -> {
@@ -174,19 +166,15 @@ fun CapabilitiesScreen(
                             SecretField("NovelAI Token", img.apiKey) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(apiKey = v)) } }
                             PlainField("模型", img.model) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(model = v)) } }
                             PlainField("接口地址（默认官方流地址）", img.baseUrl) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(baseUrl = v)) } }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PlainField("默认尺寸", img.size, Modifier.weight(1f)) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(size = v)) } }
-                                PlainField("步数", img.novelAiSteps.toString(), Modifier.weight(0.6f)) { v ->
-                                    v.toIntOrNull()?.let { n -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiSteps = n)) } }
-                                }
-                                PlainField("CFG", img.novelAiScale.toString(), Modifier.weight(0.6f)) { v ->
-                                    v.toDoubleOrNull()?.let { d -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiScale = d)) } }
-                                }
+                            PlainField("默认尺寸", img.size) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(size = v)) } }
+                            PlainField("步数", img.novelAiSteps.toString()) { v ->
+                                v.toIntOrNull()?.let { n -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiSteps = n)) } }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PlainField("采样器", img.novelAiSampler, Modifier.weight(1f)) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiSampler = v)) } }
-                                PlainField("调度器", img.novelAiScheduler, Modifier.weight(1f)) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiScheduler = v)) } }
+                            PlainField("CFG", img.novelAiScale.toString()) { v ->
+                                v.toDoubleOrNull()?.let { d -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiScale = d)) } }
                             }
+                            PlainField("采样器", img.novelAiSampler) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiSampler = v)) } }
+                            PlainField("调度器", img.novelAiScheduler) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(novelAiScheduler = v)) } }
                         }
 
                         ImageGenProvider.COMFLY -> {

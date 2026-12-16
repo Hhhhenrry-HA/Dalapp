@@ -44,21 +44,24 @@ class AttachmentImporter(
         val target = File(store.root, "att_${UUID.randomUUID().toString().take(12)}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
         val input = resolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")
         var copied = 0L
-        input.use { ins ->
-            target.outputStream().use { out ->
-                val buf = ByteArray(16 * 1024)
-                while (true) {
-                    val n = ins.read(buf)
-                    if (n < 0) break
-                    copied += n
-                    if (copied > MessageAttachment.MAX_BYTES) {
-                        out.close()
-                        target.delete()
-                        throw IllegalArgumentException("文件超过 ${MessageAttachment.MAX_BYTES / 1024 / 1024} MB，无法作为附件发送")
+        try {
+            input.use { ins ->
+                target.outputStream().use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        copied += n
+                        require(copied <= MessageAttachment.MAX_BYTES) {
+                            "文件超过 ${MessageAttachment.MAX_BYTES / 1024 / 1024} MB，无法作为附件发送"
+                        }
+                        out.write(buf, 0, n)
                     }
-                    out.write(buf, 0, n)
                 }
             }
+        } catch (e: Exception) {
+            target.delete()
+            throw e
         }
         MessageAttachment(
             name = displayName,

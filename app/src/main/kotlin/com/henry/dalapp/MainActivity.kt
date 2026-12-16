@@ -1,6 +1,9 @@
 package com.henry.dalapp
 
 import android.os.Bundle
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Box
+import com.henry.dalapp.feature.chat.ChatRemovalHost
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -69,14 +72,19 @@ class MainActivity : ComponentActivity() {
                 staticPalette = state.settings.staticPalette,
                 fontScale = state.settings.fontScale,
             ) {
-                DeviceHost { chooseDevice -> AppContent(chooseDevice, shell, state) }
+                DeviceHost { chooseDevice ->
+                    val chat: ChatViewModel = metroViewModel()
+                    Box(androidx.compose.ui.Modifier.fillMaxSize()) {
+                        AppContent(chooseDevice, shell, state, chat)
+                        ChatRemovalHost(chat.removals)
+                    }
+                }
             }
         }
     }
 
     @Composable
-    private fun AppContent(chooseDevice: (() -> Unit)?, shell: ShellViewModel, shellState: ShellUiState) {
-        val chat: ChatViewModel = metroViewModel()
+    private fun AppContent(chooseDevice: (() -> Unit)?, shell: ShellViewModel, shellState: ShellUiState, chat: ChatViewModel) {
         val remote = if (chooseDevice == null) metroViewModel<RemoteViewModel>() else null
         val remoteState = remote?.state?.collectAsStateWithLifecycle()?.value
         val remoteConnections = remote?.connections?.collectAsStateWithLifecycle()?.value.orEmpty()
@@ -145,6 +153,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onPinConversation = chat::togglePinConversation,
                     onDeleteConversation = chat::deleteConversation,
+                    onRenameConversation = chat::renameConversation,
                     onOpenRemoteSession = { id ->
                         remote?.openSession(id)
                         shell.returnToChat()
@@ -185,7 +194,7 @@ class MainActivity : ComponentActivity() {
                                 onReLogin = { shell.navigate(Route.RemoteConnect) },
                             )
                         } else {
-                            LocalChatEntry(chat, shell, onOpenDrawer = { scope.launch { drawerState.open() } })
+                            LocalChatEntry(chat, shell, chooseDevice, onOpenDrawer = { scope.launch { drawerState.open() } })
                         }
                     }
 
@@ -290,6 +299,7 @@ class MainActivity : ComponentActivity() {
                             status = status,
                             memories = memories,
                             listEntries = vm::listEntries,
+                            listRemoteEntries = vm::listRemoteEntries,
                             searchFiles = vm::searchFiles,
                             readFile = vm::readFile,
                             saveFile = vm::saveFile,
@@ -392,15 +402,23 @@ class MainActivity : ComponentActivity() {
 
 /** 本机模式的聊天页。 */
 @Composable
-private fun LocalChatEntry(chat: ChatViewModel, shell: ShellViewModel, onOpenDrawer: () -> Unit) {
+private fun LocalChatEntry(chat: ChatViewModel, shell: ShellViewModel, onConnectComputer: (() -> Unit)?, onOpenDrawer: () -> Unit) {
     val state by chat.uiState.collectAsStateWithLifecycle()
+    val restored by chat.restored.collectAsStateWithLifecycle()
+    if (!state.ready) {
+        androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.fillMaxSize(),
+            contentAlignment = androidx.compose.ui.Alignment.Center) {
+            if (restored == false) {
+                androidx.compose.material3.Button(onClick = chat::restoreEditors) {
+                    androidx.compose.material3.Text("未能读取本机草稿，点此重试")
+                }
+            } else androidx.compose.material3.CircularProgressIndicator()
+        }
+        return
+    }
     ChatScreen(
         state = state,
         onOpenDrawer = onOpenDrawer,
-        onNewChat = {
-            chat.startNewConversation()
-            shell.returnToChat()
-        },
         onSend = chat::sendMessage,
         onStop = chat::stopGeneration,
         onSelectPreset = chat::selectPresetForCurrent,
@@ -408,15 +426,19 @@ private fun LocalChatEntry(chat: ChatViewModel, shell: ShellViewModel, onOpenDra
         onToggleApprovalMode = chat::toggleApprovalMode,
         onResolveApproval = chat::resolveApproval,
         onCompactContext = chat::compactCurrentConversation,
-        onEditMessage = chat::editAndResend,
-        onRegenerateMessage = chat::regenerateFrom,
+        readingPositions = chat.readingPositions,
+        onBranch = chat::branchFrom,
+        onConnectComputer = onConnectComputer,
+        onOpenConversation = chat::selectConversation,
         onTranslateMessage = chat::translateMessage,
         onDeleteMessage = chat::deleteMessage,
         onDismissError = chat::clearError,
         onConsumeDraftInsertion = chat::consumeDraftInsertion,
         onOpenWorkspace = { shell.navigate(Route.Workspace) },
         onOpenPresets = { shell.navigate(Route.Presets) },
-        onAddAttachment = chat::addComposerAttachment,
+        onBeginPicking = chat::beginPicking,
+        onFinishPicking = chat::finishPicking,
+        onFinishVoice = chat::finishVoice,
         onRemoveAttachment = chat::removeComposerAttachment,
         onToggleSpeak = chat::toggleSpeak,
         onConsumeJumpTarget = chat::consumeJumpTarget,

@@ -86,7 +86,10 @@ internal sealed interface DeviceDialog {
     data class Rename(val device: WebDevice) : DeviceDialog
     data class Login(val device: WebDevice) : DeviceDialog
     data class Remove(val device: WebDevice) : DeviceDialog
+    data class Replace(val device: WebDevice, val launch: WebLaunch, val evictedName: String) : DeviceDialog
 }
+
+private const val RETAINED_DEVICE_LIMIT = 2
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -98,8 +101,11 @@ private fun DeviceHome(
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val context = androidx.compose.ui.platform.LocalContext.current
-    var page by remember { mutableStateOf(book.devices.find { it.root == book.activeRoot }?.let { WebLaunch.parse(it.root) }) }
-    var atHome by remember { mutableStateOf(page == null) }
+    var pages by remember {
+        mutableStateOf(listOfNotNull(book.devices.find { it.root == book.activeRoot }?.let { WebLaunch.parse(it.root) }))
+    }
+    var activeRoot by remember { mutableStateOf(pages.firstOrNull()?.root) }
+    val atHome = activeRoot == null
     var showingList by remember { mutableStateOf(requested && atHome) }
     var dialog by remember { mutableStateOf<DeviceDialog?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -121,11 +127,22 @@ private fun DeviceHome(
             } finally { busy = false }
         }
     }
-    fun open(device: WebDevice, launch: WebLaunch) = save {
-        store.open(device)
-        if (page?.root != device.root || launch.hasToken) page = launch
-        atHome = false
-        showingList = false
+    fun open(device: WebDevice, launch: WebLaunch, confirmed: Boolean = false) {
+        if (busy) return
+        val existing = pages.find { it.root == device.root }
+        val evicted = pages.firstOrNull().takeIf { existing == null && pages.size >= RETAINED_DEVICE_LIMIT }
+        if (evicted != null && !confirmed) {
+            val name = book.devices.find { it.root == evicted.root }?.name ?: evicted.label
+            dialog = DeviceDialog.Replace(device, launch, name)
+            return
+        }
+        save {
+            store.open(device)
+            val next = if (existing == null || launch.hasToken) launch else existing
+            pages = pages.filter { it !== evicted && it !== existing } + next
+            activeRoot = device.root
+            showingList = false
+        }
     }
     fun switch() {
         keyboard?.hide()
@@ -134,40 +151,38 @@ private fun DeviceHome(
     }
     fun home() = save {
         store.leave()
-        atHome = true
+        activeRoot = null
         showingList = false
     }
-    val current = page
-    if (current != null) {
+    val networkAvailable = if (pages.isNotEmpty()) rememberDeviceNetwork() else null
+    for (current in pages) {
         val device = book.devices.find { it.root == current.root } ?: WebDevice(current.label, current.root)
         key(current) {
-            // Resizing WebView at every animated IME inset forces DSH to lay out
-            // the transcript repeatedly. Give it the final viewport in one step.
-            val insets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
-                .union(WindowInsets.imeAnimationTarget)
+            // Use the final IME viewport to avoid laying out the transcript on every animation frame.
+            val insets = WindowInsets.systemBars.union(WindowInsets.displayCutout).union(WindowInsets.imeAnimationTarget)
             Box(Modifier.fillMaxSize().windowInsetsPadding(insets)) {
-                DevicePage(store, device, current, !showingList && !atHome, ::switch, ::home) { dialog = DeviceDialog.Login(device) }
+                DevicePage(store, device, current, !showingList && activeRoot == current.root, networkAvailable, ::switch, ::home) {
+                    dialog = DeviceDialog.Login(device)
+                }
             }
         }
     }
     if (atHome && !showingList) local(::switch)
     if (showingList) {
         BackHandler { showingList = false }
-        Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
-            DeviceList(book.devices, imports, current?.root, pin, onLocal = ::home,
+        Box(Modifier.fillMaxSize()) {
+            DeviceList(book.devices, imports, activeRoot, pages.mapTo(mutableSetOf()) { it.root }, pin, onLocal = ::home,
                 onOpen = { device -> WebLaunch.parse(device.root)?.let { open(device, it) } },
                 onDialog = { dialog = it })
         }
     }
     val action = dialog ?: return
     DeviceEditor(action, book.devices, busy, dismiss = { if (!busy) dialog = null },
-        onOpen = ::open,
+        onOpen = { device, launch -> open(device, launch, action is DeviceDialog.Replace) },
         onRename = { device, name -> save { store.rename(device.root, name) } },
         onRemove = { device -> save {
             store.remove(device.root)
-            if (page?.root == device.root) {
-                page = null
-                atHome = true
-            }
+            pages = pages.filterNot { it.root == device.root }
+            if (activeRoot == device.root) activeRoot = null
         } })
 }

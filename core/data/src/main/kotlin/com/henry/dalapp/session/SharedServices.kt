@@ -27,8 +27,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicReference
 
 /*
  * 跨功能共享、活在整个进程里的状态。
@@ -45,9 +47,20 @@ class UiMessages {
     fun error(message: String) { error.value = message }
 }
 
-/** 当前是否有模型回复在生成。备份恢复等操作据此避让。 */
+/** Shared reservation for chat writes/runs and backup restore, including their setup phases. */
 class GenerationState {
     val isGenerating = MutableStateFlow(false)
+    private val operation = AtomicReference<Any?>(null)
+
+    fun tryAcquireChatOperation(): (() -> Unit)? = tryAcquire()
+
+    fun tryAcquireBackupRestore(): (() -> Unit)? = tryAcquire()
+
+    private fun tryAcquire(): (() -> Unit)? {
+        val token = Any()
+        if (!operation.compareAndSet(null, token)) return null
+        return { operation.compareAndSet(token, null) }
+    }
 }
 
 /** 应用设置的共享热流，避免每个 ViewModel 各自订阅 DataStore。 */
@@ -178,7 +191,8 @@ class ChatSession(
     private val settings = settingsState.settings
     val activeConversationId = MutableStateFlow<String?>(null)
     /** 从工作区等页面引用到聊天输入框的文字，聊天页取走后清空。 */
-    val draftInsertion = MutableStateFlow<String?>(null)
+    data class DraftInsertion(val owner: String?, val text: String)
+    val draftInsertion = MutableStateFlow<DraftInsertion?>(null)
     /** 全文搜索选中的消息，聊天页滚动到位后清空。 */
     val jumpToMessage = MutableStateFlow<String?>(null)
 
@@ -211,21 +225,25 @@ class ChatSession(
     )
 
     init {
-        // 启动时回到上次打开的对话
+        // Read once. A settings change must never reopen an old chat over a new draft.
         scope.launch {
-            settings.collect { s ->
-                val lastId = s.lastConversationId
-                if (activeConversationId.value == null && lastId != null) {
-                    repo.getConversation(lastId)?.let { activeConversationId.value = it.id }
-                }
-            }
+            val lastId = repo.preferences.settings.first().lastConversationId ?: return@launch
+            if (repo.getConversation(lastId) != null && !selectedByUser) activeConversationId.value = lastId
         }
+    }
+
+    private var selectedByUser = false
+
+    fun selectConversation(id: String?) {
+        selectedByUser = true
+        activeConversationId.value = id
     }
 
     /** 给当前对话（没有就只改默认）换模型。 */
     suspend fun selectPreset(preset: ModelPreset) {
+        val convId = activeConversationId.value
         repo.preferences.update { it.copy(defaultPresetId = preset.id) }
-        val convId = activeConversationId.value ?: return
+        if (convId == null) return
         repo.updateConversation(convId) { it.copy(presetId = preset.id, reasoningLevel = preset.reasoningLevel) }
     }
 }

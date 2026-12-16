@@ -1,8 +1,14 @@
 # 架构
 
+[正式版和 Debug](DECISIONS.md#33-远程设备进入正式版2026-12-16) 共用的远程外壳由 `DevicePage` 按当前 WebView 绑定增强功能。`AddonPanel` 展示选择与确认，`AddonManager` 串行处理用户请求，`AddonRemote` 负责官方插件管理 RPC，`AddonCatalog` 负责目录和归档校验。持久状态和信任边界见 [决策 #28](DECISIONS.md#28-首次连接的增强功能2026-12-15)。
+
+## 移动端状态归属（2026-12-16）
+
+本机聊天由 `ChatViewModel` 持有编辑器、阅读位置和运行归属，`DalappRepository` 通过 Room 管理持久状态。`GenerationState` 协调聊天与恢复备份。生命周期和事务边界见[决策 #37](DECISIONS.md#37-本机恢复与内容保护2026-12-16)。`DeviceHost` 管理设备选择与页面留存，`DevicePage` 管理各自的 WebView、连接提示和手动恢复。见[决策 #38](DECISIONS.md#38-设备页留存和断线2026-12-16)。
+
 ## 现状（2026-12-12，模块与功能迁移完成后）
 
-模块：`:core:model`、`:core:llm`、`:core:runtime`、`:core:environment`、`:core:data`、`:core:designsystem`、`:dsh-client`、`:feature:chat`、`:feature:providers`、`:feature:memory`、`:feature:extensions`、`:feature:environment`、`:feature:settings`、`:app`。切法与依据见 [DECISIONS.md](DECISIONS.md) #13、#14。
+模块：`:core:model`、`:core:llm`、`:core:runtime`、`:core:environment`、`:core:data`、`:core:designsystem`、`:dsh-client`、`:feature:chat`、`:feature:providers`、`:feature:memory`、`:feature:extensions`、`:feature:environment`、`:feature:settings`、`:feature:remote`、`:app`。切法与依据见 [DECISIONS.md](DECISIONS.md) #13、#14、#15。
 
 已解决：
 
@@ -10,7 +16,8 @@
 - enum + `when` 导航 → Navigation 3 类型化路由（`app/.../ui/navigation/Routes.kt`）。
 - `agent-core` 一个大模块 → `model` / `llm` / `runtime` 三个模块。
 - 主题、Markdown、附件及通用页面组件 → `:core:designsystem`。
-- 功能边界由 Gradle 编译器强制：6 个 `:feature:*` 模块只依赖 `:core:data` 和 `:core:designsystem`，互不依赖，也不依赖 `:app`；`:app` 只剩组装、外壳与版本更新。
+- 功能边界由 Gradle 编译器强制：`:feature:*` 只依赖 core 模块（远程模式另依赖 `:dsh-client`），互不依赖，也不依赖 `:app`；`:app` 只剩组装、外壳与版本更新。
+- 两种模式共用的聊天展示组件在 `:core:designsystem` 的 `ui/chat`，各模式把自己的领域数据适配进去。
 - 两个合并页面文件（`SearchCapabilitiesBackupScreens.kt`、`SecondaryScreens.kt`）已拆成每页一文件。
 
 还剩的问题：
@@ -34,8 +41,8 @@
 | `:core:runtime` | Agent 循环、历史投影、提示词、工具（联网、MCP、技能） |
 | `:core:designsystem` | MD3 Expressive 组件、主题 |
 | `:core:environment` | 本机 Shell、SSH、终端 |
-| `:dsh-client` | 远程模式：DSH 登录、RPC、WebSocket 多路复用、会话与审批（2026-12-12 已建，纯 Kotlin，见 [DSH_REMOTE.md](DSH_REMOTE.md)） |
-| `:feature:chat` `:feature:providers` `:feature:settings` `:feature:memory` `:feature:environment` … | 每个功能一个模块，自带页面、ViewModel、导航入口 |
+| `:dsh-client` | DSH 协议：`DshRpc`、`DshLink`（自动重连）、会话记录与审批/提问归并（纯 Kotlin，见 [DSH_REMOTE.md](DSH_REMOTE.md)） |
+| `:feature:chat` `:feature:providers` `:feature:settings` `:feature:memory` `:feature:environment` `:feature:remote` … | 每个功能一个模块，自带页面、ViewModel、导航入口 |
 | `:app` | 只做组装：依赖图、导航宿主、Application |
 
 ### 技术选型

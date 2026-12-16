@@ -1,5 +1,9 @@
 package com.henry.dalapp.agent
 
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -197,7 +201,9 @@ internal object ProviderContent {
 }
 
 /** 共享的 HTTP + SSE 执行：负责状态码、取消、请求日志，以及把协议失败转换为带日志的异常。 */
-internal class ProviderTransport(private val httpClient: OkHttpClient) {
+internal class ProviderTransport(httpClient: OkHttpClient) {
+    // A lost response does not prove that the provider did not accept this POST.
+    private val httpClient = httpClient.newBuilder().retryOnConnectionFailure(false).build()
 
     suspend fun stream(
         request: LlmChatRequest,
@@ -208,7 +214,15 @@ internal class ProviderTransport(private val httpClient: OkHttpClient) {
     ): LlmChatResult {
         val url = httpRequest.url.toString()
         val startMs = System.currentTimeMillis()
-        val call = httpClient.newCall(httpRequest)
+        // A 503 with Retry-After: 0 permits an OkHttp follow-up even with connection retries off.
+        val body = requireNotNull(httpRequest.body)
+        val singlePost = object : okhttp3.RequestBody() {
+            override fun contentType() = body.contentType()
+            override fun contentLength() = body.contentLength()
+            override fun writeTo(sink: okio.BufferedSink) = body.writeTo(sink)
+            override fun isOneShot() = true
+        }
+        val call = httpClient.newCall(httpRequest.newBuilder().post(singlePost).build())
         var status: Int? = null
 
         fun log(usage: TokenUsage?, responseText: String, error: String? = null) = RequestLogEntry(
@@ -224,6 +238,10 @@ internal class ProviderTransport(private val httpClient: OkHttpClient) {
             errorMessage = error,
         )
 
+        // This child has no work to drain. It completes on parent cancellation even if the
+        // IO thread is still blocked in execute() or waiting for a line in the SSE body.
+        val cancellation = Job(currentCoroutineContext().job)
+        cancellation.invokeOnCompletion { cause -> if (cause != null) call.cancel() }
         try {
             call.execute().use { response ->
                 status = response.code
@@ -256,9 +274,11 @@ internal class ProviderTransport(private val httpClient: OkHttpClient) {
             throw e
         } catch (e: ProviderProtocolException) {
             throw ProviderRequestException(e.message.orEmpty(), log(null, accumulator.draft().text, e.message))
-        } catch (e: Throwable) {
-            call.cancel()
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
             throw e
+        } finally {
+            cancellation.complete()
         }
     }
 }

@@ -1,34 +1,25 @@
 package com.henry.dalapp.feature.settings
 
-import com.henry.dalapp.ui.components.*import androidx.compose.foundation.selection.toggleable
-import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.storage.UsageOverview
+import com.henry.dalapp.ui.components.*
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -52,7 +44,7 @@ import kotlin.math.roundToInt
 // 2. 诊断与用量统计页（脱敏请求日志 + 缓存命中率）
 // -----------------------------------------------------------------------------
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DiagnosticsScreen(
     usage: UsageOverview,
@@ -63,29 +55,22 @@ fun DiagnosticsScreen(
     var selectedLog by remember { mutableStateOf<RequestLogEntry?>(null) }
     val fmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("诊断与用量") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    if (logs.isNotEmpty()) {
-                        TextButton(onClick = onClearLogs) { Text("清空日志") }
-                    }
-                },
-            )
+    SubPageScaffold(
+        title = "诊断与用量",
+        onBack = onBack,
+        actions = {
+            if (logs.isNotEmpty()) {
+                DalappIconButton(Icons.Rounded.DeleteSweep, "清空日志", onClearLogs)
+            }
         },
     ) { padding ->
         LazyColumn(
             modifier = Modifier
+                .dalappPageWidth()
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(DalappSpacing.Page),
+            verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
             item {
                 Surface(
@@ -95,7 +80,7 @@ fun DiagnosticsScreen(
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("用量总览（最近 200 次请求）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Page), verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
                             StatCell("请求数", usage.totalRequests.toString())
                             StatCell("输入 Tok", usage.totalPromptTokens.toString())
                             StatCell("输出 Tok", usage.totalCompletionTokens.toString())
@@ -130,7 +115,7 @@ fun DiagnosticsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(verticalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
                                 Text(
                                     text = "${log.provider.label} · ${log.model}",
                                     style = MaterialTheme.typography.titleSmall,
@@ -164,10 +149,11 @@ fun DiagnosticsScreen(
     selectedLog?.let { log ->
         AlertDialog(
             onDismissRequest = { selectedLog = null },
-            title = { Text("${log.model} 请求详情") },
+            title = { Text("请求详情") },
             text = {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     item {
+                        Text(log.model, style = MaterialTheme.typography.titleMedium)
                         Text("URL: ${log.url}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                         Text("状态: HTTP ${log.statusCode ?: "-"} | 耗时: ${log.durationMs} ms", style = MaterialTheme.typography.bodySmall)
                         log.usage?.let { u ->

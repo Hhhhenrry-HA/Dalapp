@@ -5,6 +5,8 @@ import androidx.lifecycle.viewModelScope
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AgentRunEvent
 import com.henry.dalapp.agent.AgentRunner
+import com.henry.dalapp.agent.InterruptedReply
+import com.henry.dalapp.agent.CompletionState
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.ApprovalRequester
 import com.henry.dalapp.agent.AttachmentKind
@@ -29,6 +31,7 @@ import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.env.createShellAgentTool
 import com.henry.dalapp.session.ChatSession
+import com.henry.dalapp.session.ActiveEnvironment
 import com.henry.dalapp.session.ExecutionEnvironments
 import com.henry.dalapp.session.GenerationState
 import com.henry.dalapp.session.McpToolbox
@@ -39,6 +42,11 @@ import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.storage.ConversationSummary
 import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.MessageSearchHit
+import com.henry.dalapp.storage.LocalDraft
+import com.henry.dalapp.agent.ProviderRequestException
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.delay
 import com.henry.dalapp.media.AttachmentImporter
 import com.henry.dalapp.media.GallerySaver
 import com.henry.dalapp.media.SpeechOutput
@@ -54,20 +62,24 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 data class PendingApproval(
     val call: ToolCall,
-    val tool: ToolDefinition,
+    val workspaceName: String,
     val deferred: CompletableDeferred<Boolean>,
 )
 
 data class MediaUiState(
-    val composerAttachments: List<MessageAttachment> = emptyList(),
-    val isImportingAttachment: Boolean = false,
+    val draft: ChatDraft = ChatDraft(),
     val speakingMessageId: String? = null,
     /** 全文搜索选中的消息，聊天页滚动到位后清除。 */
     val jumpToMessageId: String? = null,
@@ -87,13 +99,18 @@ data class ChatUiState(
     val activeApprovalMode: ApprovalMode = ApprovalMode.ASK,
     val estimatedContextTokens: Int = 0,
     val isGenerating: Boolean = false,
+    val busyElsewhere: String? = null,
+    val interruptedElsewhere: String? = null,
+    val waitingElsewhere: Boolean = false,
+    val saving: Boolean = false,
     val isCompacting: Boolean = false,
     val translatingMessageId: String? = null,
     val errorBanner: String? = null,
     val activeSkillIds: Set<String> = emptySet(),
     val workspaceStatus: EnvironmentStatus,
-    val draftInsertion: String? = null,
+    val draftInsertion: ChatSession.DraftInsertion? = null,
     val media: MediaUiState = MediaUiState(),
+    val ready: Boolean = false,
 )
 
 /** 聊天：发送、Agent 运行、审批、消息操作、附件、朗读、翻译、压缩、对话切换。 */
@@ -117,7 +134,7 @@ class ChatViewModel(
     private val skillCatalog: SkillCatalog,
     private val mcp: McpToolbox,
     private val messages: UiMessages,
-    generation: GenerationState,
+    private val generation: GenerationState,
     settingsState: SettingsState,
 ) : ViewModel() {
 
@@ -125,8 +142,57 @@ class ChatViewModel(
     private val activeConvId = session.activeConversationId
     private val isGenerating = generation.isGenerating
 
-    private val composerAttachments = MutableStateFlow<List<MessageAttachment>>(emptyList())
-    private val importingAttachment = MutableStateFlow(false)
+    val readingPositions = ChatReadingPositions { mark ->
+        viewModelScope.launch {
+            try {
+                repo.saveReadingMark(mark)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { messages.toast("阅读位置未保存，请检查可用空间") }
+        }
+    }
+    val restored = MutableStateFlow<Boolean?>(null)
+    private val interrupted = MutableStateFlow<String?>(null)
+    private val editors = mutableMapOf<String?, ChatDraft>()
+    private fun editor(id: String?) = editors.getOrPut(id) { ChatDraft(id, changed = ::persistDraft) }
+
+    // A pending write keeps only the newest text for its owner. A send joins it before transferring files.
+    private val pendingDrafts = mutableMapOf<String?, LocalDraft>()
+    private val writers = mutableMapOf<String?, Job>()
+    private fun persistDraft(snapshot: LocalDraft) {
+        val owner = snapshot.owner
+        pendingDrafts[owner] = snapshot
+        if (writers[owner]?.isActive == true) return
+        writers[owner] = viewModelScope.launch {
+            while (true) {
+                val next = pendingDrafts.remove(owner) ?: break
+                try {
+                    repo.saveDraft(next)
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    editors[owner]?.error = "草稿未能保存在本机。请检查可用空间，离开前先复制文字。"
+                }
+            }
+        }
+    }
+
+    fun restoreEditors() {
+        restored.value = null
+        viewModelScope.launch {
+            try {
+                val drafts = repo.loadDrafts()
+                readingPositions.restore(repo.loadReadingMarks())
+                for (draft in drafts) editors[draft.owner] = ChatDraft(draft.owner, draft, ::persistDraft)
+                interrupted.value = repo.recoverInterruptedRuns("上次回复中断，无法确认服务端结果。请先核对已执行的操作，应用没有自动重发或批准请求。").firstOrNull()
+                restored.value = true
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { restored.value = false }
+        }
+    }
+    private val deleting = mutableSetOf<String>()
+    val removals = ChatRemovalQueue()
+    private val runOwner = MutableStateFlow<String?>(null)
+    private val saving = MutableStateFlow(false)
+    private val newApprovalMode = MutableStateFlow(ApprovalMode.ASK)
     private val streamingMessage = MutableStateFlow<AgentMessage?>(null)
     private val runningTool = MutableStateFlow<ToolCall?>(null)
     private val pendingApproval = MutableStateFlow<PendingApproval?>(null)
@@ -135,27 +201,24 @@ class ChatViewModel(
 
     private var activeGenerationJob: Job? = null
 
-    private val messagesFlow = activeConvId.flatMapLatest { id ->
-        if (id == null) flowOf(emptyList()) else repo.observeMessages(id)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    init { restoreEditors() }
 
-    private val mediaFlow = combine(
-        composerAttachments,
-        importingAttachment,
-        speechOutput.speakingId,
-        session.jumpToMessage,
-    ) { atts, importing, speaking, jump ->
-        MediaUiState(atts, importing, speaking, jump)
+    private val messagesFlow = activeConvId.flatMapLatest { id ->
+        if (id == null) flowOf(null to emptyList<AgentMessage>()) else repo.observeMessages(id).map { id to it }
+    }
+
+    private val mediaFlow = combine(speechOutput.speakingId, session.jumpToMessage, newApprovalMode) { speaking, jump, mode ->
+        Triple(speaking, jump, mode)
     }
 
     private val runtimeFlow = combine(
         streamingMessage,
         runningTool,
         pendingApproval,
-        isGenerating,
-        isCompacting,
-    ) { stream, tool, approval, generating, compacting ->
-        RuntimeSlice(stream, tool, approval, generating, compacting)
+        runOwner,
+        combine(isCompacting, saving) { compacting, saving -> compacting to saving },
+    ) { stream, tool, approval, owner, flags ->
+        RuntimeSlice(stream, tool, approval, owner, flags.first, flags.second)
     }
 
     private val metaFlow = combine(
@@ -175,56 +238,102 @@ class ChatViewModel(
         messagesFlow,
         runtimeFlow,
     ) { s, sel, profiles, msgs, rt ->
-        DataSlice(s, sel, profiles, msgs, rt)
-    }.combine(metaFlow) { data, meta ->
+        if (sel.currentConversation?.id != msgs.first || activeConvId.value != msgs.first) null
+        else DataSlice(s, sel, profiles, msgs.second, rt)
+    }.filterNotNull().combine(restored.filter { it == true }) { data, _ -> data }
+        .combine(combine(metaFlow, interrupted, ::Pair)) { data, (meta, recovered) ->
         val rt = data.runtime
-        val displayMsgs = if (rt.streamingMessage != null) data.messages + rt.streamingMessage else data.messages
+        val id = data.selection.currentConversation?.id
+        val runningHere = rt.owner != null && rt.owner == id
+        val stream = rt.streamingMessage?.takeIf { draft -> runningHere && data.messages.none { it.id == draft.id } }
+        val displayMsgs = if (stream == null) data.messages else data.messages + stream
         ChatUiState(
+            ready = true,
             settings = data.settings,
             currentConversation = data.selection.currentConversation,
             messages = data.messages,
-            streamingMessage = rt.streamingMessage,
-            runningToolCall = rt.runningToolCall,
-            pendingApproval = rt.pendingApproval,
+            streamingMessage = stream,
+            runningToolCall = rt.runningToolCall.takeIf { runningHere },
+            pendingApproval = rt.pendingApproval.takeIf { runningHere },
             providerProfiles = data.profiles,
             activePreset = data.selection.activePreset,
             activeReasoningLevel = data.selection.reasoningLevel,
-            activeApprovalMode = data.selection.approvalMode,
+            activeApprovalMode = if (id == null) meta.media.third else data.selection.approvalMode,
             estimatedContextTokens = HistoryProjector.estimateContextTokens(displayMsgs, DalappPrompts.BASE_SYSTEM_PROMPT),
-            isGenerating = rt.isGenerating,
+            isGenerating = runningHere,
+            busyElsewhere = rt.owner.takeUnless { runningHere },
+            interruptedElsewhere = recovered?.takeIf { it != id },
+            waitingElsewhere = !runningHere && rt.pendingApproval != null,
+            saving = rt.saving,
             isCompacting = rt.isCompacting,
             translatingMessageId = meta.translatingId,
             errorBanner = meta.errorBanner,
             activeSkillIds = SkillActivationProjector.activeSkillIds(data.messages),
             workspaceStatus = meta.workspaceStatus,
-            draftInsertion = meta.draftInsertion,
-            media = meta.media,
+            draftInsertion = meta.draftInsertion?.takeIf { it.owner == id },
+            media = MediaUiState(editor(id), meta.media.first, meta.media.second),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, ChatUiState(workspaceStatus = workspace.status))
 
     // ---- 对话 ----
 
-    fun selectConversation(id: String) {
-        if (isGenerating.value) stopGeneration()
-        activeConvId.value = id
+    fun selectConversation(id: String) = switchTo(id)
+    fun startNewConversation() = switchTo(null)
+
+    private fun switchTo(id: String?) {
+        if (activeConvId.value != id) {
+            messages.error.value = null
+            session.jumpToMessage.value = null
+            speechOutput.stop()
+        }
+        if (id == interrupted.value) interrupted.value = null
+        session.selectConversation(id)
         viewModelScope.launch {
-            repo.preferences.update { it.copy(lastConversationId = id) }
+            try {
+                repo.preferences.update { it.copy(lastConversationId = id) }
+            } catch (e: java.io.IOException) {
+                messages.toast("未能保存这次切换，下次启动可能回到上一个对话")
+            }
         }
     }
 
-    fun startNewConversation() {
-        if (isGenerating.value) stopGeneration()
-        activeConvId.value = null
-        messages.error.value = null
+    fun deleteConversation(id: String) {
+        if (id == runOwner.value || saving.value || isCompacting.value) {
+            messages.toast("请等当前操作完成，或先回到对话停止生成")
+            return
+        }
+        val draft = editors[id]
+        val text = draft?.text
+        val files = draft?.attachments
+        val conversation = session.conversations.value.firstOrNull { it.id == id } ?: return
+        removals.stage("即将删除「${conversation.title.take(16)}」") {
+            val current = editors[id]
+            if (current?.text.orEmpty() != text.orEmpty() || current?.attachments.orEmpty() != files.orEmpty() ||
+                session.conversations.value.firstOrNull { it.id == id } != conversation ||
+                id == runOwner.value || saving.value || isCompacting.value || (current?.imports ?: 0) > 0) {
+                messages.toast("对话有新内容或操作，已保留")
+            } else commitConversationRemoval(id)
+        }
     }
 
-    fun deleteConversation(id: String) {
+    private fun commitConversationRemoval(id: String) {
+        if (!deleting.add(id)) return
         viewModelScope.launch {
-            if (activeConvId.value == id) {
-                stopGeneration()
-                activeConvId.value = null
+            try {
+                repo.deleteConversation(id)
+                if (activeConvId.value == id) startNewConversation()
+                readingPositions.forget(id)
+                editors.remove(id)
+                writers.remove(id)
+                pendingDrafts.remove(id)
+                if (interrupted.value == id) interrupted.value = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                messages.error("未能完成删除，请检查对话列表后重试。")
+            } finally {
+                deleting.remove(id)
             }
-            repo.deleteConversation(id)
         }
     }
 
@@ -246,13 +355,16 @@ class ChatViewModel(
         viewModelScope.launch { session.selectPreset(preset) }
     }
 
+    private fun currentState(): ChatUiState? = uiState.value.takeIf { it.currentConversation?.id == activeConvId.value }
+
     fun setReasoningLevel(level: ReasoningLevel) {
+        val state = currentState() ?: return
+        val convId = state.currentConversation?.id
         viewModelScope.launch {
-            val convId = activeConvId.value
             if (convId != null) {
                 repo.updateConversation(convId) { it.copy(reasoningLevel = level) }
             }
-            val activePreset = uiState.value.activePreset
+            val activePreset = state.activePreset
             if (activePreset != null) {
                 val owner = session.providerProfiles.value.firstOrNull { p -> p.models.any { it.id == activePreset.id } }
                 if (owner != null) {
@@ -265,28 +377,27 @@ class ChatViewModel(
         }
     }
 
+    private var changingApproval = false
+
     fun toggleApprovalMode() {
+        if (saving.value || changingApproval) return
+        val state = currentState() ?: return
+        val id = state.currentConversation?.id
+        val next = if (state.activeApprovalMode == ApprovalMode.ASK) ApprovalMode.AUTO else ApprovalMode.ASK
+        changingApproval = true
         viewModelScope.launch {
-            val next = if (uiState.value.activeApprovalMode == ApprovalMode.ASK) ApprovalMode.AUTO else ApprovalMode.ASK
-            val convId = activeConvId.value
-            if (convId != null) {
-                repo.updateConversation(convId) { it.copy(approvalMode = next) }
-            } else {
-                val preset = uiState.value.activePreset
-                val created = repo.createConversation(
-                    title = "新对话",
-                    presetId = preset?.id,
-                    reasoningLevel = preset?.reasoningLevel ?: ReasoningLevel.AUTO,
-                    approvalMode = next,
-                    workspacePath = workspace.status.rootPath,
-                )
-                activeConvId.value = created.id
-            }
-            messages.toast("已切换为${next.labelZh}")
+            try {
+                if (id == null) newApprovalMode.value = next
+                else repo.updateConversation(id) { it.copy(approvalMode = next) } ?: return@launch
+                messages.toast("已切换为${next.labelZh}")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { messages.error("未能更改审批设置。请先核对当前模式。") }
+            finally { changingApproval = false }
         }
     }
 
-    fun resolveApproval(approved: Boolean) {
+    fun resolveApproval(request: PendingApproval, approved: Boolean) {
+        if (runOwner.value != activeConvId.value || pendingApproval.value !== request) return
         val pending = pendingApproval.value ?: return
         pendingApproval.value = null
         pending.deferred.complete(approved)
@@ -300,111 +411,115 @@ class ChatViewModel(
 
     // ---- 发送与运行 ----
 
-    fun sendMessage(rawText: String) {
-        val text = rawText.trim()
-        val attachments = composerAttachments.value
-        if ((text.isEmpty() && attachments.isEmpty()) || isGenerating.value || importingAttachment.value) return
-        val preset = uiState.value.activePreset
-        if (preset == null || preset.model.isBlank()) {
-            messages.error("请先添加一个模型预设再发送消息。")
+    fun sendMessage(draft: ChatDraft) {
+        val text = draft.text.trim()
+        val attachments = draft.attachments
+        if ((text.isEmpty() && attachments.isEmpty()) || draft.imports > 0 || editor(activeConvId.value) !== draft) return
+        if (attachments.any { it.kind == AttachmentKind.IMAGE } && currentState()?.activePreset?.supportsVision == false) {
+            draft.error = "当前模型不能查看图片，请更换模型或移除图片。"
             return
         }
+        submit(draft, sendingDraft = true) { state, preset ->
+            val seed = text.ifEmpty { attachments.first().name }
+            val id = repo.saveQuestion(
+                draft.owner, AgentMessage(role = MessageRole.USER, content = text, attachments = attachments),
+                seed.take(24).replace('\n', ' '), preset.id, state.activeReasoningLevel,
+                state.activeApprovalMode, state.workspaceStatus.rootPath,
+            )
+            draft.saved()
+            if (draft.owner == null) newApprovalMode.value = ApprovalMode.ASK
+            id
+        }
+    }
 
+    fun branchFrom(questionId: String, newText: String?) {
+        val id = activeConvId.value ?: return
+        if (newText != null && newText.isBlank()) return
+        submit(editor(id)) { state, _ ->
+            val title = state.currentConversation?.title.orEmpty().removePrefix("分支 · ")
+            repo.branchConversation(id, questionId, newText?.trim(), "分支 · $title")
+        }
+    }
+
+    private fun submit(draft: ChatDraft, sendingDraft: Boolean = false, persist: suspend (ChatUiState, ModelPreset) -> String) {
+        if (saving.value || isGenerating.value || isCompacting.value) return
+        val state = currentState() ?: return
+        if (state.currentConversation?.id != draft.owner || draft.owner in deleting) return
+        val preset = state.activePreset
+        if (preset == null || preset.model.isBlank()) {
+            messages.error("请先选择可用的模型，再发送消息。")
+            return
+        }
+        if (changingApproval) {
+            draft.error = "正在保存审批设置，请稍后发送。"
+            return
+        }
+        val release = generation.tryAcquireChatOperation() ?: run {
+            draft.error = "正在恢复备份，请完成后再发送。"
+            return
+        }
+        if (sendingDraft) removals.commitAttachments(draft)
+        saving.value = true
+        draft.saving = true
+        draft.error = null
         messages.error.value = null
-        composerAttachments.value = emptyList()
-        viewModelScope.launch {
-            val titleSeed = text.ifEmpty { attachments.first().name }
-            val conv = ensureConversationForSend(titleSeed, preset)
-            // 先可靠落盘用户消息，落盘成功再启动模型请求
-            val userMsg = AgentMessage(role = MessageRole.USER, content = text, attachments = attachments)
-            repo.appendMessage(conv.id, userMsg)
-            launchRun(conv.id, preset, uiState.value.activeReasoningLevel, uiState.value.activeApprovalMode)
+        val submission = viewModelScope.launch {
+            try {
+                writers[draft.owner]?.join()
+                val env = environments.resolveActive()
+                if (env.workspace.status.id != state.workspaceStatus.id) {
+                    draft.error = "工作区已切换，请确认当前工作区后再发送。"
+                    return@launch
+                }
+                // A revocation may have finished writing before the projection reached Compose.
+                val mode = if (draft.owner == null) newApprovalMode.value
+                    else checkNotNull(repo.getConversation(draft.owner)).approvalMode
+                if (mode != state.activeApprovalMode) {
+                    draft.error = "审批设置已更改，请核对后再发送。"
+                    return@launch
+                }
+                val id = persist(state, preset)
+                if (activeConvId.value == draft.owner && id != draft.owner) switchTo(id)
+                launchRun(id, preset, state.activeReasoningLevel, mode, env)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                draft.error = "消息未保存，请检查存储空间后重试。"
+            } finally {
+                draft.saving = false
+                saving.value = false
+            }
         }
-    }
-
-    fun editAndResend(messageId: String, newText: String) {
-        val cleaned = newText.trim()
-        val convId = activeConvId.value ?: return
-        val preset = uiState.value.activePreset ?: return
-        if (cleaned.isEmpty() || isGenerating.value) return
-        viewModelScope.launch {
-            val current = repo.getMessages(convId)
-            val idx = current.indexOfFirst { it.id == messageId }
-            if (idx < 0) return@launch
-            val truncated = current.subList(0, idx) + current[idx].copy(content = cleaned, translation = null)
-            repo.replaceMessages(convId, truncated)
-            launchRun(convId, preset, uiState.value.activeReasoningLevel, uiState.value.activeApprovalMode)
-        }
-    }
-
-    fun regenerateFrom(messageId: String) {
-        val convId = activeConvId.value ?: return
-        val preset = uiState.value.activePreset ?: return
-        if (isGenerating.value) return
-        viewModelScope.launch {
-            val current = repo.getMessages(convId)
-            val idx = current.indexOfFirst { it.id == messageId }
-            if (idx < 0) return@launch
-            val cutIdx = if (current[idx].role == MessageRole.USER) idx + 1 else idx
-            val truncated = current.subList(0, cutIdx)
-            if (truncated.none { it.role == MessageRole.USER }) return@launch
-            repo.replaceMessages(convId, truncated)
-            launchRun(convId, preset, uiState.value.activeReasoningLevel, uiState.value.activeApprovalMode)
+        submission.invokeOnCompletion {
+            val running = activeGenerationJob
+            if (running == null) release() else running.invokeOnCompletion { release() }
         }
     }
 
     fun deleteMessage(messageId: String) {
-        val convId = activeConvId.value ?: return
-        if (isGenerating.value) return
+        val convId = currentState()?.currentConversation?.id ?: return
+        if (runOwner.value == convId || saving.value || isCompacting.value) return
+        removals.stage("即将删除这条消息") {
+            if (runOwner.value == convId || saving.value || isCompacting.value) {
+                messages.toast("对话正在处理请求，已保留消息")
+            } else commitMessageRemoval(convId, messageId)
+        }
+    }
+
+    private fun commitMessageRemoval(convId: String, messageId: String) {
         viewModelScope.launch {
-            val filtered = repo.getMessages(convId).filterNot { it.id == messageId }
-            repo.replaceMessages(convId, filtered)
+            try {
+                repo.deleteMessage(convId, messageId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                editors[convId]?.error = "删除消息失败，请稍后重试。"
+            }
         }
     }
 
     fun stopGeneration() {
-        pendingApproval.value?.deferred?.complete(false)
-        pendingApproval.value = null
-        activeGenerationJob?.cancel()
-        activeGenerationJob = null
-        val partial = streamingMessage.value
-        val convId = activeConvId.value
-        streamingMessage.value = null
-        runningTool.value = null
-        isGenerating.value = false
-        if (partial != null && convId != null && (partial.content.isNotBlank() || partial.thoughts.isNotEmpty())) {
-            viewModelScope.launch {
-                repo.appendMessage(
-                    convId,
-                    partial.copy(isStreaming = false, toolCalls = emptyList()),
-                )
-            }
-        }
-    }
-
-    private suspend fun ensureConversationForSend(firstText: String, preset: ModelPreset): ConversationSummary {
-        val currentId = activeConvId.value
-        if (currentId != null) {
-            val existing = repo.getConversation(currentId)
-            if (existing != null) {
-                if (existing.title == "新对话" && repo.getMessages(existing.id).isEmpty()) {
-                    return repo.updateConversation(existing.id) {
-                        it.copy(title = firstText.take(24).replace('\n', ' '))
-                    } ?: existing
-                }
-                return existing
-            }
-        }
-        val title = firstText.take(24).replace('\n', ' ').ifBlank { "新对话" }
-        val created = repo.createConversation(
-            title = title,
-            presetId = preset.id,
-            reasoningLevel = uiState.value.activeReasoningLevel,
-            approvalMode = uiState.value.activeApprovalMode,
-            workspacePath = workspace.status.rootPath,
-        )
-        activeConvId.value = created.id
-        return created
+        if (runOwner.value != null && runOwner.value == activeConvId.value) activeGenerationJob?.cancel()
     }
 
     private fun launchRun(
@@ -412,8 +527,9 @@ class ChatViewModel(
         preset: ModelPreset,
         reasoningLevel: ReasoningLevel,
         approvalMode: ApprovalMode,
+        env: ActiveEnvironment,
     ) {
-        activeGenerationJob?.cancel()
+        runOwner.value = conversationId
         isGenerating.value = true
         streamingMessage.value = null
         runningTool.value = null
@@ -424,7 +540,6 @@ class ChatViewModel(
                 val currentSettings = settings.value
                 val memorySummary = repo.memoryRepo.buildPromptSummary()
                 val skillCatalogPrompt = SkillActivationProjector.buildCatalogPrompt(skillCatalog.skills.value)
-                val env = environments.resolveActive()
                 val isFirstRun = session.conversations.value.size <= 1 && history.size <= 1
                 val systemPrompt = DalappPrompts.buildSystemPrompt(
                     personaPrompt = currentSettings.personaPrompt,
@@ -459,7 +574,7 @@ class ChatViewModel(
                 val approver = object : ApprovalRequester {
                     override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean {
                         val deferred = CompletableDeferred<Boolean>()
-                        pendingApproval.value = PendingApproval(call, tool, deferred)
+                        pendingApproval.value = PendingApproval(call, env.workspace.status.name, deferred)
                         return try {
                             deferred.await()
                         } finally {
@@ -470,7 +585,20 @@ class ChatViewModel(
                     }
                 }
 
-                runner.run(
+                val checkpoints = launch {
+                    var lastSave = 0L
+                    streamingMessage.collectLatest { part ->
+                        if (part == null || !part.isStreaming || part.content.isBlank()) return@collectLatest
+                        delay((lastSave + 350L - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                        try {
+                            withContext(NonCancellable) { repo.checkpointReply(conversationId, part) }
+                            lastSave = android.os.SystemClock.elapsedRealtime()
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { editor(conversationId).error = "无法暂存回复，请检查可用空间。" }
+                    }
+                }
+                try {
+                    runner.run(
                     preset = preset,
                     systemPrompt = systemPrompt,
                     initialHistory = history,
@@ -480,15 +608,22 @@ class ChatViewModel(
                     conversationId = conversationId,
                     reasoningLevel = reasoningLevel,
                     onStreamDraft = { draft ->
-                        if (activeConvId.value == conversationId) {
-                            streamingMessage.value = draft
-                        }
+                        streamingMessage.value = draft
                     },
                     onEvent = { event ->
                         when (event) {
                             is AgentRunEvent.AssistantCommitted -> {
+                                // Keep the same keyed row visible until Room delivers the committed reply.
+                                withContext(NonCancellable) {
+                                    repo.commitReply(conversationId, event.message)
+                                    streamingMessage.value = event.message
+                                }
+                                if (uiState.value.currentConversation?.id == conversationId) {
+                                    combine(activeConvId, uiState) { id, state ->
+                                        id != conversationId || state.messages.any { it.id == event.message.id }
+                                    }.first { it }
+                                }
                                 streamingMessage.value = null
-                                repo.appendMessage(conversationId, event.message)
                             }
 
                             is AgentRunEvent.ToolStarted -> {
@@ -506,31 +641,62 @@ class ChatViewModel(
                             }
                         }
                     },
-                )
-            } catch (_: CancellationException) {
-                // stopGeneration 负责收尾
-            } catch (e: Throwable) {
-                repo.appendMessage(
-                    conversationId,
-                    AgentMessage(
-                        role = MessageRole.NOTICE,
-                        content = e.message ?: "请求失败",
-                        isError = true,
-                    ),
-                )
+                    )
+                    repo.finishRun(conversationId)
+                } finally {
+                    checkpoints.cancel()
+                }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) {
+                    try {
+                        repo.finishRun(conversationId, streamingMessage.value,
+                            AgentMessage(role = MessageRole.NOTICE, content = "回复已停止，已执行的操作不会撤销。"))
+                    } catch (storageError: Exception) {
+                        editor(conversationId).error = "已停止生成，部分回复未能保存。"
+                    }
+                }
+                throw e
+            } catch (e: Exception) {
+                try {
+                    repo.finishRun(conversationId, streamingMessage.value, AgentMessage(
+                        role = MessageRole.NOTICE, content = replyFailure(e), isError = true,
+                    ))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (storageError: Exception) {
+                    editor(conversationId).error = "未能保存回复，请检查存储空间。提问已保留。"
+                }
             } finally {
                 streamingMessage.value = null
                 runningTool.value = null
                 pendingApproval.value = null
+                runOwner.value = null
                 isGenerating.value = false
             }
+        }
+    }
+
+    private fun replyFailure(error: Exception): String {
+        val code = (error as? ProviderRequestException)?.requestLog?.statusCode
+        return when {
+            error is InterruptedReply && error.state == CompletionState.TRUNCATED ->
+                "回复达到长度上限，已保留收到的部分。你可以请模型从这里继续。"
+            code == 401 || code == 403 -> "模型服务未授权访问，请检查密钥和模型权限（$code）。"
+            code == 429 -> "模型服务请求过多，请稍后再试或检查用量限制（429）。"
+            code != null && code >= 400 -> "模型服务返回错误（$code），请核对模型、服务地址或稍后再试。"
+            error is java.net.UnknownHostException || error is java.net.ConnectException ->
+                "无法连接模型服务，请检查网络和服务地址。"
+            else -> "无法确认服务端是否已完成请求。请先核对回复和已执行的操作，应用没有自动重发。"
         }
     }
 
     // ---- 消息工具 ----
 
     fun translateMessage(message: AgentMessage) {
-        val preset = uiState.value.activePreset ?: run {
+        val state = currentState() ?: return
+        val owner = state.currentConversation?.id ?: return
+        if (state.messages.none { it.id == message.id }) return
+        val preset = state.activePreset ?: run {
             messages.error("请先配置模型预设")
             return
         }
@@ -549,14 +715,16 @@ class ChatViewModel(
                                 content = "请将下面内容翻译成${targetLang}：\n\n${message.content}",
                             ),
                         ),
-                        conversationId = activeConvId.value,
+                        conversationId = owner,
                         reasoningLevel = ReasoningLevel.OFF,
                     ),
                 )
                 repo.recordRequestLog(result.requestLog)
                 repo.updateMessageTranslation(message.id, result.text.trim())
-            } catch (e: Throwable) {
-                messages.error("翻译失败：${e.message ?: "未知错误"}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                editors[owner]?.error = "翻译失败，请检查网络和模型设置后重试。"
             } finally {
                 translatingId.value = null
             }
@@ -564,15 +732,20 @@ class ChatViewModel(
     }
 
     fun compactCurrentConversation() {
-        val convId = activeConvId.value ?: return
-        val preset = uiState.value.activePreset ?: run {
+        val state = currentState() ?: return
+        val convId = state.currentConversation?.id ?: return
+        val preset = state.activePreset ?: run {
             messages.error("请先配置模型预设")
             return
         }
-        if (isGenerating.value || isCompacting.value) return
-        val currentMessages = uiState.value.messages
+        if (isGenerating.value || isCompacting.value || saving.value) return
+        val currentMessages = state.messages
         if (HistoryProjector.projectForModel(currentMessages).size < 2) {
             messages.toast("当前对话内容还很少，暂无需压缩")
+            return
+        }
+        val release = generation.tryAcquireChatOperation() ?: run {
+            messages.toast("正在恢复备份，请完成后再压缩。")
             return
         }
         isCompacting.value = true
@@ -598,31 +771,52 @@ class ChatViewModel(
             } finally {
                 isCompacting.value = false
             }
-        }
+        }.invokeOnCompletion { release() }
     }
 
     // ---- 附件、相册、朗读 ----
 
-    fun addComposerAttachment(uri: Uri) {
-        importingAttachment.value = true
+    private var pickingFor: ChatDraft? = null
+    fun beginPicking(draft: ChatDraft) { pickingFor = draft }
+
+    fun finishVoice(spoken: String?) {
+        val target = pickingFor ?: return
+        pickingFor = null
+        if (editors[target.owner] === target && !spoken.isNullOrBlank()) target.insert(spoken)
+    }
+
+    fun finishPicking(uris: List<Uri>) {
+        val target = pickingFor ?: return
+        pickingFor = null
+        if (editors[target.owner] === target) addComposerAttachments(target, uris)
+    }
+
+    private fun addComposerAttachments(draft: ChatDraft, uris: List<Uri>) {
+        if (draft.saving || uris.isEmpty()) return
+        draft.imports++
         viewModelScope.launch {
             try {
-                val att = attachmentImporter.import(uri)
-                composerAttachments.value = composerAttachments.value + att
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                messages.error("添加附件失败：${e.message ?: "未知错误"}")
+                for (uri in uris) {
+                    try {
+                        val att = attachmentImporter.import(uri)
+                        if (editors[draft.owner] === draft) draft.add(att)
+                        else attachmentImporter.discard(att)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        draft.error = "有附件未能添加，请检查选中的文件后再发送。"
+                    }
+                }
             } finally {
-                importingAttachment.value = false
+                draft.imports--
             }
         }
     }
 
-    fun removeComposerAttachment(id: String) {
-        val target = composerAttachments.value.firstOrNull { it.id == id } ?: return
-        composerAttachments.value = composerAttachments.value.filterNot { it.id == id }
-        viewModelScope.launch { attachmentImporter.discard(target) }
+    fun removeComposerAttachment(draft: ChatDraft, id: String) {
+        if (draft.saving) return
+        val target = draft.attachments.firstOrNull { it.id == id } ?: return
+        draft.remove(target, removals)
     }
 
     fun saveImageToGallery(attachment: MessageAttachment) {
@@ -661,10 +855,10 @@ class ChatViewModel(
         session.jumpToMessage.value = null
     }
 
-    fun consumeDraftInsertion(): String? {
-        val current = session.draftInsertion.value
-        session.draftInsertion.value = null
-        return current
+    fun consumeDraftInsertion(target: ChatDraft) {
+        val current = session.draftInsertion.value ?: return
+        if (current.owner != target.owner || editors[current.owner] !== target || target.saving) return
+        if (session.draftInsertion.compareAndSet(current, null)) target.insert(current.text)
     }
 
     override fun onCleared() {
@@ -676,8 +870,9 @@ class ChatViewModel(
         val streamingMessage: AgentMessage?,
         val runningToolCall: ToolCall?,
         val pendingApproval: PendingApproval?,
-        val isGenerating: Boolean,
+        val owner: String?,
         val isCompacting: Boolean,
+        val saving: Boolean,
     )
 
     private data class DataSlice(
@@ -691,8 +886,8 @@ class ChatViewModel(
     private data class MetaSlice(
         val translatingId: String?,
         val errorBanner: String?,
-        val draftInsertion: String?,
+        val draftInsertion: ChatSession.DraftInsertion?,
         val workspaceStatus: EnvironmentStatus,
-        val media: MediaUiState,
+        val media: Triple<String?, String?, ApprovalMode>,
     )
 }

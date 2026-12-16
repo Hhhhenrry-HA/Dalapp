@@ -30,16 +30,30 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Composable
-internal fun DevicePage(store: WebDeviceStore, device: WebDevice, launch: WebLaunch, visible: Boolean, switch: () -> Unit, backToLocal: () -> Unit, login: () -> Unit) {
-    var failure by remember { mutableIntStateOf(0) }
-    var loading by remember { mutableStateOf(true) }
+internal fun DevicePage(store: WebDeviceStore, device: WebDevice, launch: WebLaunch, visible: Boolean, online: Boolean?, switch: () -> Unit, backToLocal: () -> Unit, login: () -> Unit) {
+    var state by remember { mutableStateOf<DeviceDocumentState>(DeviceDocumentState.Loading) }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var menu by remember { mutableStateOf(false) }
+    var showRecovery by remember { mutableStateOf(false) }
+    var confirmReopen by remember { mutableStateOf(false) }
     var generation by remember { mutableIntStateOf(0) }
-    var browser by remember { mutableStateOf<WebView?>(null) }
+    var browser by remember { mutableStateOf<DeviceWebView?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current
     var release by remember { mutableStateOf<String?>(null) }
     var readyPage by remember { mutableIntStateOf(0) }
+    var hadPage by remember { mutableStateOf(false) }
+    var slow by remember { mutableStateOf(false) }
+    var interrupted by remember { mutableStateOf(false) }
+    LaunchedEffect(online, hadPage) {
+        if (online == false && hadPage) interrupted = true
+    }
+    LaunchedEffect(state, generation) {
+        slow = false
+        if (state == DeviceDocumentState.Loading) {
+            kotlinx.coroutines.delay(10_000)
+            slow = true
+        }
+    }
     val manager = key(browser, release) {
         val scope = rememberCoroutineScope()
         remember {
@@ -51,33 +65,85 @@ internal fun DevicePage(store: WebDeviceStore, device: WebDevice, launch: WebLau
             }
         }
     }
-    LaunchedEffect(manager, readyPage, visible) {
-        if (visible && failure == 0 && manager?.busy == false) manager.onVisible(readyPage)
+    val displayed = state == DeviceDocumentState.Displayed
+    LaunchedEffect(manager, readyPage, visible, displayed) {
+        if (visible && displayed && manager?.busy == false) manager.onVisible(readyPage)
     }
-    if (visible && failure == 0 && manager?.shown == true) AddonPanel(device, manager) { browser?.reload() }
+    fun reopen() {
+        keyboard?.hide()
+        release = null
+        state = DeviceDocumentState.Loading
+        generation++
+    }
+    fun requestReopen() {
+        if (hadPage && state != DeviceDocumentState.RendererGone) confirmReopen = true else reopen()
+    }
+    if (visible && displayed && manager?.shown == true) AddonPanel(device, manager, ::requestReopen)
     fun leaveComposer() {
-        browser?.evaluateJavascript("document.activeElement?.closest('[data-composer-input]')?.blur()", null)
+        browser?.takeIf { it.usable }?.evaluateJavascript("document.activeElement?.closest('[data-composer-input]')?.blur()", null)
         keyboard?.hide()
     }
-    fun retry() {
-        generation++
-        failure = 0
-        loading = true
+    val currentVisible by rememberUpdatedState(visible)
+    val currentSwitch by rememberUpdatedState(switch)
+    var handlingBack by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    BackHandler(enabled = visible && !menu && !showRecovery && !confirmReopen) {
+        val view = browser
+        val ime = WindowInsetsCompat.Type.ime()
+        if (view != null && view.usable && ViewCompat.getRootWindowInsets(view)?.isVisible(ime) == true) {
+            ViewCompat.getWindowInsetsController(view)?.hide(ime)
+        } else if (!handlingBack) {
+            if (!displayed || view == null || !view.usable) {
+                leaveComposer()
+                switch()
+            } else {
+                handlingBack = true
+                val fallback = scope.launch {
+                    kotlinx.coroutines.delay(750)
+                    handlingBack = false
+                }
+                view.evaluateJavascript(CLOSE_WEB_LAYER) { handled ->
+                    if (fallback.isActive) {
+                        fallback.cancel()
+                        handlingBack = false
+                        if (handled == "false" && currentVisible && !menu && browser === view && view.usable) {
+                            leaveComposer()
+                            currentSwitch()
+                        }
+                    }
+                }
+            }
+        }
     }
-    BackHandler(enabled = visible && !menu) {
-        // System Back stays within the active device. Device changes are explicit menu actions.
-        if (failure == 0 && !loading) browser?.evaluateJavascript(CLOSE_WEB_LAYER, null)
+    if (visible && showRecovery) {
+        AlertDialog(onDismissRequest = { showRecovery = false },
+            title = { Text(stringResource(R.string.web_recovery_title)) },
+            text = { Text(stringResource(R.string.web_recovery_note)) },
+            confirmButton = { TextButton(onClick = { showRecovery = false; interrupted = false }) {
+                Text(stringResource(R.string.web_back_to_page))
+            } },
+            dismissButton = { TextButton(enabled = online != false, onClick = { showRecovery = false; requestReopen() }) {
+                Text(stringResource(R.string.web_reopen))
+            } })
+    }
+    if (visible && confirmReopen) {
+        AlertDialog(onDismissRequest = { confirmReopen = false },
+            title = { Text(stringResource(R.string.web_reopen_title)) },
+            text = { Text(stringResource(R.string.web_reopen_note)) },
+            confirmButton = { TextButton(onClick = { confirmReopen = false; reopen() }) { Text(stringResource(R.string.web_reopen)) } },
+            dismissButton = { TextButton(onClick = { confirmReopen = false }) { Text(stringResource(R.string.web_cancel)) } })
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val showDeviceBar = maxHeight >= 230.dp || failure != 0
+        // Leave the chat's input reachable in landscape while the keyboard is open.
+        val showDeviceBar = maxHeight >= 230.dp
         Column(Modifier.fillMaxSize()) {
             if (visible && showDeviceBar) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = { leaveComposer(); switch() }, modifier = Modifier.weight(1f, fill = false)) {
+                    TextButton(onClick = { leaveComposer(); switch() }, modifier = Modifier.weight(1f, fill = false).heightIn(min = 48.dp)) {
                         Icon(Icons.Rounded.Devices, contentDescription = stringResource(R.string.web_switch))
                         Spacer(Modifier.width(8.dp))
-                        Text(device.name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(device.name, Modifier.weight(1f, fill = false), maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Icon(Icons.Rounded.KeyboardArrowDown, null)
                         if (manager?.needsAttention == true) {
                             Spacer(Modifier.width(6.dp))
@@ -89,27 +155,53 @@ internal fun DevicePage(store: WebDeviceStore, device: WebDevice, launch: WebLau
                         IconButton(onClick = {
                             leaveComposer()
                             menu = true
-                        }) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.web_more)) }
+                        }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.web_more)) }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text(stringResource(R.string.web_local)) }, onClick = { menu = false; backToLocal() })
-                            DropdownMenuItem(text = { Text(stringResource(R.string.addon_title)) }, enabled = manager != null,
+                            DropdownMenuItem(text = { Text(stringResource(R.string.web_recovery_title)) }, onClick = { menu = false; showRecovery = true })
+                            DropdownMenuItem(text = { Text(stringResource(R.string.addon_title)) }, enabled = displayed && manager != null,
                                 onClick = { menu = false; manager?.open(optional = false) })
-                            DropdownMenuItem(text = { Text(stringResource(R.string.addon_optional)) }, enabled = manager != null,
+                            DropdownMenuItem(text = { Text(stringResource(R.string.addon_optional)) }, enabled = displayed && manager != null,
                                 onClick = { menu = false; manager?.open(optional = true) })
                             DropdownMenuItem(text = { Text(stringResource(R.string.web_login)) }, onClick = { menu = false; login() })
                         }
                     }
                 }
-            }
-            if (failure != 0) {
-                if (visible) ConnectionProblem(device, failure, ::retry, login, switch)
-            } else key(generation) {
-                Box(Modifier.fillMaxSize()) {
-                    WebDocument(launch, visible, { release = null; browser = it }, { loading = it }, { failure = it }) { version ->
-                        release = version
-                        if (version != null) readyPage++
+                if (displayed && (online == false || interrupted)) {
+                    Surface(color = MaterialTheme.colorScheme.secondaryContainer) {
+                        TextButton(onClick = { leaveComposer(); showRecovery = true },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                            Text(stringResource(if (online == false) R.string.web_offline else R.string.web_network_restored))
+                        }
                     }
-                    if (visible && loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                val failure = state as? DeviceDocumentState.Failed
+                if (state != DeviceDocumentState.RendererGone) key(generation) {
+                    val attempt = generation
+                    WebDocument(launch, visible && failure == null, attach = { view ->
+                        if (generation == attempt) browser = view
+                    }, status = { update ->
+                        if (generation == attempt) {
+                            state = update
+                            if (update == DeviceDocumentState.Displayed) hadPage = true else release = null
+                        }
+                    }, ready = { version ->
+                        if (generation == attempt && state == DeviceDocumentState.Displayed) {
+                            release = version
+                            if (version != null) readyPage++
+                        }
+                    })
+                }
+                if (visible) when (val current = state) {
+                    is DeviceDocumentState.Failed, DeviceDocumentState.RendererGone ->
+                        ConnectionProblem(device, current, online != false, ::requestReopen, login, switch)
+                    DeviceDocumentState.Loading -> {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        if (slow || online == false) ConnectionProblem(device, current, online != false, ::requestReopen, login, switch)
+                    }
+                    DeviceDocumentState.Displayed -> Unit
                 }
             }
         }
@@ -119,7 +211,7 @@ internal fun DevicePage(store: WebDeviceStore, device: WebDevice, launch: WebLau
 // DSH views are in-page state, even when a workspace fills the screen. Use
 // their own dismiss actions to preserve the current session and its open tabs.
 private const val CLOSE_WEB_LAYER = """(() => {
-  if (!window.__DSH_BOOT__) return;
+  if (!window.__DSH_BOOT__) return false;
   const visible = el => el.getClientRects().length > 0 &&
     getComputedStyle(el).visibility === 'visible' && !el.closest('[inert], [hidden]');
   const click = (selector, root = document) => {
@@ -135,51 +227,80 @@ private const val CLOSE_WEB_LAYER = """(() => {
     (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', {
       key: 'Escape', code: 'Escape', bubbles: true, cancelable: true
     }));
-    return;
+    return true;
   }
   const mask = document.querySelector('[data-sidebar-drawer]:not([data-sidebar-collapsed]) [data-sidebar-mask]');
-  if (mask && visible(mask)) { mask.click(); return; }
-  if (click('[data-dockkit-float-active] [data-dockkit-float-close]')) return;
-  if (click('[data-dockkit-float] [data-dockkit-float-close]')) return;
-  if (click('[data-session-panel-toggle][aria-expanded="true"]')) return;
-  if (click('button[data-dalapp-options][aria-expanded="true"]')) return;
+  if (mask && visible(mask)) { mask.click(); return true; }
+  if (click('[data-dockkit-float-active] [data-dockkit-float-close]')) return true;
+  if (click('[data-dockkit-float] [data-dockkit-float-close]')) return true;
+  if (click('[data-session-panel-toggle][aria-expanded="true"]')) return true;
+  if (click('button[data-dalapp-options][aria-expanded="true"]')) return true;
   click('[data-sidebar-right-open] [data-sidebar-right-toggle]');
+  // At the DSH session root, Back leaves the device and its composer in place.
+  return true;
 })()"""
 
 @Composable
-private fun ConnectionProblem(device: WebDevice, status: Int, retry: () -> Unit, login: () -> Unit, leave: () -> Unit) {
-    val detail = when (status) {
-        401 -> stringResource(R.string.web_auth)
-        403 -> stringResource(R.string.web_denied)
-        WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> stringResource(R.string.web_tls)
-        WebViewClient.ERROR_REDIRECT_LOOP -> stringResource(R.string.web_redirect)
-        in 400..599 -> stringResource(R.string.web_http, status)
+private fun ConnectionProblem(device: WebDevice, state: DeviceDocumentState, canReconnect: Boolean, retry: () -> Unit, login: () -> Unit, leave: () -> Unit) {
+    val status = (state as? DeviceDocumentState.Failed)?.status
+    val detail = when {
+        state == DeviceDocumentState.RendererGone -> stringResource(R.string.web_renderer_note)
+        !canReconnect -> stringResource(R.string.web_offline_note)
+        state == DeviceDocumentState.Loading -> stringResource(R.string.web_slow_note)
+        status == 401 -> stringResource(R.string.web_auth)
+        status == 403 -> stringResource(R.string.web_denied)
+        status == WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> stringResource(R.string.web_tls)
+        status == WebViewClient.ERROR_REDIRECT_LOOP -> stringResource(R.string.web_redirect)
+        status != null && status in 400..599 -> stringResource(R.string.web_http, status)
         else -> stringResource(R.string.web_network)
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        Icon(Icons.Rounded.CloudOff, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
-        Spacer(Modifier.height(18.dp))
-        Text(stringResource(R.string.web_failed, device.name), style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
-        Text(detail, Modifier.padding(vertical = 12.dp), textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        val auth = status == 401 || status == 403
-        Button(onClick = if (auth) login else retry) { Text(stringResource(if (auth) R.string.web_login else R.string.web_retry)) }
-        TextButton(onClick = leave) { Text(stringResource(R.string.web_switch)) }
+    val title = when (state) {
+        DeviceDocumentState.RendererGone -> stringResource(R.string.web_renderer_title, device.name)
+        DeviceDocumentState.Loading -> stringResource(R.string.web_connecting_device, device.name)
+        else -> stringResource(R.string.web_failed, device.name)
     }
+    Surface(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+            Icon(Icons.Rounded.CloudOff, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(18.dp))
+            Text(title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+            Text(detail, Modifier.padding(vertical = 12.dp), textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (status == 401 && canReconnect) {
+                Button(onClick = login, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.web_login)) }
+                TextButton(onClick = retry, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.web_retry)) }
+            } else {
+                Button(onClick = retry, enabled = canReconnect, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(if (state == DeviceDocumentState.RendererGone) R.string.web_reopen else R.string.web_retry))
+                }
+                if (status == 403 && canReconnect) TextButton(onClick = login, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.web_login))
+                }
+            }
+            TextButton(onClick = leave, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.web_title)) }
+        }
+    }
+}
+
+private class DeviceWebView(context: android.content.Context) : WebView(context) {
+    var rendererGone = false
+    var released = false
+    val usable get() = !rendererGone && !released
 }
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (WebView?) -> Unit, loading: (Boolean) -> Unit, fail: (Int) -> Unit, ready: (String?) -> Unit) {
+private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (DeviceWebView?) -> Unit, status: (DeviceDocumentState) -> Unit, ready: (String?) -> Unit) {
     val chooser = rememberDocumentChooser()
     val scope = rememberCoroutineScope()
     val style = rememberWebStyle()
     val currentStyle by rememberUpdatedState(style)
-    var document by remember { mutableStateOf<WebView?>(null) }
-    LaunchedEffect(document, style) { document?.applyWebStyle(launch.root, style) }
+    var document by remember { mutableStateOf<DeviceWebView?>(null) }
+    LaunchedEffect(document, style) { document?.takeIf { it.usable }?.applyWebStyle(launch.root, style) }
     AndroidView(modifier = Modifier.fillMaxSize().clipToBounds(), factory = { context ->
         val root = launch.root.toHttpUrl()
-        WebView(context).apply {
+        DeviceWebView(context).apply {
+            val documentView = this
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
             settings.apply {
                 javaScriptEnabled = true
@@ -190,6 +311,24 @@ private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (WebView?) 
             observeToolTaps(launch.root)
             webChromeClient = chooser
             webViewClient = object : WebViewClient() {
+                private var navigation = 0
+                private var checkPairing = false
+                private var failed = false
+
+                private fun fail(code: Int) {
+                    if (!documentView.usable) return
+                    failed = true
+                    status(DeviceDocumentState.Failed(code))
+                }
+
+                override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                    // Chromium can report the HTTP response before the first page-start callback.
+                    // A failed view stays failed until the user creates a new one with Retry.
+                    if (!documentView.usable || failed) return
+                    navigation++
+                    status(DeviceDocumentState.Loading)
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     val url = request.url.toString().toHttpUrlOrNull()
                     val blocked = url == null || url.scheme != root.scheme || url.host != root.host || url.port != root.port ||
@@ -200,37 +339,43 @@ private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (WebView?) 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                     if (request.isForMainFrame) fail(error.errorCode)
                 }
-                // DSH serves its interactive pairing page at the unauthenticated root with HTTP 401.
-                private var checkPairing = false
-
                 override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-                    if (!request.isForMainFrame) return
+                    if (!request.isForMainFrame || !documentView.usable) return
+                    // DSH serves its interactive pairing page at the unauthenticated root with HTTP 401.
                     if (response.statusCode == 401 && request.url.toString() == launch.root) checkPairing = true
                     else fail(response.statusCode)
                 }
                 override fun onPageFinished(view: WebView, url: String) {
-                    loading(false)
+                    val documentUrl = url.substringBefore('#')
+                    if (!documentView.usable || failed || view.url?.substringBefore('#') != documentUrl) return
                     view.clearHistory()
-                    if (url.substringBefore('#') != launch.root) return
+                    val attempt = navigation
+                    fun isCurrent() = documentView.usable && !failed && navigation == attempt &&
+                        view.url?.substringBefore('#') == documentUrl
                     if (checkPairing) {
                         checkPairing = false
-                        view.evaluateJavascript("!!document.querySelector('dsh-device-pairing')") { pairedPage ->
-                            if (pairedPage != "true" && view.url == url && view.webViewClient === this) fail(401)
-                        }
-                    } else {
-                        view.evaluateJavascript("window.__DSH_BOOT__?.release?.version || null") { result ->
-                            if (view.url == url && view.webViewClient === this && result.startsWith('"')) {
-                                ready(result.trim('"').takeIf { it.length in 1..64 })
+                        view.evaluateJavascript("!!document.querySelector('dsh-device-pairing')") { pairingPage ->
+                            if (isCurrent()) {
+                                if (pairingPage == "true") status(DeviceDocumentState.Displayed) else fail(401)
                             }
                         }
-                        if (document === view) view.applyWebStyle(launch.root, currentStyle)
-                        else document = view
-                        // Persist the host's cookie before an immediate process stop after sign-in.
-                        scope.launch(Dispatchers.IO) { CookieManager.getInstance().flush() }
+                        return
                     }
+                    status(DeviceDocumentState.Displayed)
+                    if (url.substringBefore('#') != launch.root) return
+                    view.evaluateJavascript("window.__DSH_BOOT__?.release?.version || null") { result ->
+                        if (isCurrent() && result?.startsWith('"') == true) {
+                            ready(result.trim('"').takeIf { it.length in 1..64 })
+                        }
+                    }
+                    if (document === view) view.applyWebStyle(launch.root, currentStyle)
+                    else document = documentView
+                    // Persist the host's cookie before an immediate process stop after sign-in.
+                    scope.launch(Dispatchers.IO) { CookieManager.getInstance().flush() }
                 }
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                    fail(ERROR_UNKNOWN)
+                    documentView.rendererGone = true
+                    if (!documentView.released) status(DeviceDocumentState.RendererGone)
                     return true
                 }
             }
@@ -238,13 +383,18 @@ private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (WebView?) 
             loadUrl(launch.takeUrl())
         }
     }, update = { view ->
-        view.visibility = if (visible) View.VISIBLE else View.INVISIBLE
-        if (!visible) view.clearFocus()
+        if (view.usable) {
+            view.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+            if (!visible) view.clearFocus()
+        }
     }, onRelease = { view ->
         document = null
         attach(null)
-        view.stopLoading()
-        view.webViewClient = WebViewClient()
+        if (view.usable) {
+            view.stopLoading()
+            view.webViewClient = WebViewClient()
+        }
+        view.released = true
         view.destroy()
     })
 }
@@ -252,8 +402,21 @@ private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (WebView?) 
 // A composing IME may ignore inputmode changes until the next focus cycle.
 // Hide its window without blurring the draft: DSH uses focus for its listbox.
 @SuppressLint("ClickableViewAccessibility")
-private fun WebView.observeToolTaps(root: String) {
+private fun DeviceWebView.observeToolTaps(root: String) {
     var gesture = 0
+    fun hideAfterDisclosure(tap: Int, attempts: Int) {
+        if (!usable || tap != gesture || !hasWindowFocus() || url?.substringBefore('#') != root) return
+        val ime = WindowInsetsCompat.Type.ime()
+        if (ViewCompat.getRootWindowInsets(this)?.isVisible(ime) != true) return
+        // WebView may deliver the click after ACTION_UP. Never move the button before it opens.
+        evaluateJavascript("""!!document.querySelector(
+            '[data-composer-card] [data-composer-overlay] [role=listbox], [data-dalapp-options][aria-expanded=true]'
+        )?.getClientRects().length""") { open ->
+            if (!usable || tap != gesture || !hasWindowFocus() || url?.substringBefore('#') != root) return@evaluateJavascript
+            if (open == "true") ViewCompat.getWindowInsetsController(this)?.hide(ime)
+            else if (attempts > 1) postOnAnimation { hideAfterDisclosure(tap, attempts - 1) }
+        }
+    }
     val detector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean { gesture++; return true }
         override fun onSingleTapUp(e: MotionEvent): Boolean {
@@ -269,9 +432,7 @@ private fun WebView.observeToolTaps(root: String) {
               return !!el?.closest('[data-composer-card] button[aria-haspopup=listbox], [data-dalapp-options]');
             })()"""
             evaluateJavascript(hit) { selected ->
-                if (selected == "true" && tap == gesture && hasWindowFocus() && url?.substringBefore('#') == root) {
-                    ViewCompat.getWindowInsetsController(this@observeToolTaps)?.hide(ime)
-                }
+                if (selected == "true") hideAfterDisclosure(tap, attempts = 12)
             }
             return false
         }

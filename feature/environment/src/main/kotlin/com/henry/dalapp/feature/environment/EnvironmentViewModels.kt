@@ -16,15 +16,25 @@ import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.attribute.BasicFileAttributes
 
 data class TerminalUiState(
     val sessionLabel: String = "",
@@ -205,11 +215,17 @@ class WorkspaceViewModel(
     val memories: StateFlow<List<MemoryDocEntity>> =
         repo.observeMemories().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    suspend fun listRemoteEntries(expected: EnvironmentStatus, dir: String): List<SshRemoteWorkspace.RemoteEntry> {
+        val remote = environments.resolveActive().workspace
+        check(remote is SshRemoteWorkspace && remote.status.id == expected.id)
+        return remote.listDir(dir)
+    }
+
     private val root: File get() = File(workspace.status.rootPath).canonicalFile
 
     /** 把一段文字放进聊天输入框；调用方负责回到聊天页。 */
     fun quoteToChat(snippet: String) {
-        session.draftInsertion.value = snippet
+        session.draftInsertion.value = ChatSession.DraftInsertion(session.activeConversationId.value, snippet)
     }
 
     fun listEntries(relativeDir: String = ""): List<File> {
@@ -236,20 +252,35 @@ class WorkspaceViewModel(
             .toList()
     }
 
-    fun readFile(relativePath: String): String {
-        val file = resolve(relativePath) ?: return ""
-        return if (file.exists() && file.isFile) runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("") else ""
+    fun readFile(relativePath: String): String? = workspaceResult(null) {
+        val file = resolve(relativePath, exact = true) ?: return@workspaceResult null
+        if (file.isFile) file.readText(Charsets.UTF_8) else null
     }
 
-    fun saveFile(relativePath: String, content: String): Boolean {
-        val cleaned = relativePath.trim().removePrefix("/").removePrefix("\\")
-        if (cleaned.isEmpty()) return false
-        val file = resolve(cleaned) ?: return false
-        file.parentFile?.mkdirs()
-        file.writeText(content, Charsets.UTF_8)
-        messages.toast("已保存 $cleaned")
-        return true
-    }
+    suspend fun saveFile(relativePath: String, content: String, original: String?): Boolean =
+        withContext(Dispatchers.IO) {
+            workspaceResult(false) {
+                val file = resolve(relativePath, exact = original != null) ?: return@workspaceResult false
+                if (file == root) return@workspaceResult false
+                if (original != null && (!file.isFile || file.readText(Charsets.UTF_8) != original)) {
+                    return@workspaceResult false
+                }
+                val target = file.toPath()
+                val parent = Files.createDirectories(target.parent)
+                val staged = Files.createTempFile(parent, ".dalapp-", ".tmp")
+                try {
+                    if (file.isFile) Files.setPosixFilePermissions(staged, Files.getPosixFilePermissions(target))
+                    Files.write(staged, content.toByteArray(Charsets.UTF_8))
+                    // A new file may never replace a file created while the dialog was open.
+                    if (original == null) Files.move(staged, target)
+                    else Files.move(staged, target, ATOMIC_MOVE, REPLACE_EXISTING)
+                } finally {
+                    Files.deleteIfExists(staged)
+                }
+                messages.toast("已保存 $relativePath")
+                true
+            }
+        }
 
     fun createDirectory(relativePath: String): Boolean {
         val cleaned = relativePath.trim().removePrefix("/").removePrefix("\\")
@@ -270,32 +301,58 @@ class WorkspaceViewModel(
         return ok
     }
 
-    fun deleteEntry(relativePath: String): Boolean {
-        val target = resolve(relativePath) ?: return false
-        if (target == root || !target.exists()) return false
-        val ok = target.deleteRecursively()
-        if (ok) messages.toast("已删除 $relativePath")
-        return ok
-    }
-
-    fun saveMemory(path: String, content: String) {
-        if (path.isBlank()) return
-        viewModelScope.launch {
-            repo.memoryRepo.writeMemory(path, content)
-            messages.toast("已保存记忆文件")
+    suspend fun deleteEntry(relativePath: String, expected: BasicFileAttributes): Boolean =
+        withContext(Dispatchers.IO) {
+            workspaceResult(false) {
+                val r = root
+                val raw = File(r, relativePath)
+                val target = raw.canonicalFile
+                if (target == r || !target.path.startsWith(r.path + File.separator) || target != raw) {
+                    return@workspaceResult false
+                }
+                val current = Files.readAttributes(target.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                if ((!current.isRegularFile && !current.isDirectory) ||
+                    current.isDirectory != expected.isDirectory || current.fileKey() != expected.fileKey() ||
+                    current.size() != expected.size() || current.creationTime() != expected.creationTime() ||
+                    current.lastModifiedTime() != expected.lastModifiedTime()
+                ) return@workspaceResult false
+                // Files.delete refuses non-empty directories, including ones populated during the undo window.
+                Files.delete(target.toPath())
+                messages.toast("已删除 $relativePath")
+                true
+            }
         }
+
+    suspend fun saveMemory(path: String, content: String, original: String?): Boolean = workspaceResult(false) {
+        if (path.isBlank() || repo.memoryRepo.readMemory(path) != original) return@workspaceResult false
+        repo.memoryRepo.writeMemory(path, content)
+        messages.toast("已保存记忆文件")
+        true
     }
 
-    fun deleteMemory(path: String) {
-        viewModelScope.launch {
-            repo.memoryRepo.deleteMemory(path)
+    suspend fun deleteMemory(expected: MemoryDocEntity): Boolean = withContext(NonCancellable) {
+        workspaceResult(false) {
+            if (repo.observeMemories().first().none { it == expected } ||
+                repo.memoryRepo.readMemory(expected.path) != expected.body
+            ) return@workspaceResult false
+            repo.memoryRepo.deleteMemory(expected.path)
+            if (repo.memoryRepo.readMemory(expected.path) != null) return@workspaceResult false
             messages.toast("已删除记忆文件")
+            true
         }
     }
 
-    private fun resolve(relativePath: String): File? {
+    private inline fun <T> workspaceResult(fallback: T, operation: () -> T): T = try {
+        operation()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        fallback
+    }
+
+    private fun resolve(relativePath: String, exact: Boolean = false): File? {
         val r = root
-        val cleaned = relativePath.trim().removePrefix("/").removePrefix("\\")
+        val cleaned = if (exact) relativePath else relativePath.trim().removePrefix("/").removePrefix("\\")
         val target = if (cleaned.isEmpty() || cleaned == ".") r else File(r, cleaned)
         val canonical = target.canonicalFile
         val within = canonical.path == r.path || canonical.path.startsWith(r.path + File.separator)

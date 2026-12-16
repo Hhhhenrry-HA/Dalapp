@@ -4,8 +4,10 @@
 //   SLOW     -> 约 20 秒内分 40 段输出（断线恢复测试）
 //   RUN_TOOL -> 先调用一个 shell 类工具（审批测试）
 //   ASK_USER -> 先调用提问工具（提问测试）
+//   RICH_MARKDOWN_FIXTURE -> 固定 Markdown 样本（Android 排版测试）
 // 其他      -> 简短的流式回声。
 import http from 'node:http'
+import { richPrompt, richReply } from './rich-markdown-fixture.mjs'
 
 const port = Number(process.env.MOCK_PORT ?? 47900)
 let calls = 0
@@ -16,12 +18,19 @@ function textOf(content) {
   return ''
 }
 
+function isSyntheticUser(text) {
+  // DSH 会在用户消息后追加 <system-reminder>、时间上下文、运行时上下文等非人类消息，跳过它们。
+  const s = text.trimStart()
+  return s.startsWith('<system-reminder>') ||
+    s.startsWith('Time sampled ') ||
+    s.startsWith('Current runtime context.')
+}
+
 function lastUser(messages) {
-  // DSH 会在用户消息后追加 <system-reminder> 形式的 user 消息，跳过它们。
   for (let i = messages.length - 1; i >= 0; i--) {
     if (messages[i].role !== 'user') continue
     const text = textOf(messages[i].content)
-    if (!text.trimStart().startsWith('<system-reminder>')) return text
+    if (!isSyntheticUser(text)) return text
   }
   return ''
 }
@@ -29,12 +38,46 @@ function lastUser(messages) {
 function hasToolResultAfterLastUser(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
     if (messages[i].role === 'tool') return true
-    if (messages[i].role === 'user' && !textOf(messages[i].content).trimStart().startsWith('<system-reminder>')) return false
+    if (messages[i].role === 'user' && !isSyntheticUser(textOf(messages[i].content))) return false
   }
   return false
 }
 
+function toolResultsAfterLastUser(messages) {
+  let n = 0
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'tool') n++
+    if (messages[i].role === 'user' && !isSyntheticUser(textOf(messages[i].content))) break
+  }
+  return n
+}
+
 const sleep = ms => new Promise(r => setTimeout(r, ms))
+
+// Deterministic history for long-session performance runs.
+const longTurn = user => [
+  `Answer for ${user}. ` + 'This paragraph discusses the mobile layout, streaming and scrolling behaviour in some detail. '.repeat(4),
+  '',
+  '- First point with **bold** and `inline code`',
+  '- Second point with a [link](https://example.com)',
+  '',
+  '```python',
+  ...Array.from({ length: 30 }, (_, i) => `def handler_${i}(event, context):\n    return {"status": ${200 + i}, "body": str(event)}`),
+  '```',
+  '',
+  '| a | b | c |', '| - | - | - |', ...Array.from({ length: 6 }, (_, i) => `| ${i} | value ${i} | note ${i} |`),
+].join('\n')
+
+const workReply = user => [
+  `Checked the workspace for ${user}. ` + 'The layout keeps the composer reachable and the history readable. '.repeat(3),
+  '',
+  '- Read the notes and found the mobile section',
+  '- The change is limited to one function',
+  '',
+  '```ts',
+  ...Array.from({ length: 6 }, (_, i) => `const value${i} = compute(${i})`),
+  '```',
+].join('\n')
 
 http.createServer(async (req, res) => {
   let body = ''
@@ -78,7 +121,7 @@ http.createServer(async (req, res) => {
       // 带 sandbox_permissions 申请提权：DSH 必定先走审批（dsh-sandbox/src/escalation.ts）。
       const outside = process.env.MOCK_OUTSIDE_FILE ?? 'E:/dalapp-dshtest/outside-approval.txt'
       return toolCall(shell, {
-        command: `echo dalapp-approval-test > "${outside}"`,
+        command: `echo dalapp-approval-test >> "${outside}"`,
         description: 'Write a test file outside the workspace',
         sandbox_permissions: 'danger-full-access',
         justification: 'Dalapp remote approval verification',
@@ -92,9 +135,28 @@ http.createServer(async (req, res) => {
     }
   }
 
+  // Typical working turn: four read-only tool calls, then an ordinary answer.
+  if (user.startsWith('WORKTURN')) {
+    const used = toolResultsAfterLastUser(messages)
+    const pick = name => tools.find(t => t === name)
+    const steps = [[pick('read'), { file_path: 'README.md' }], [pick('grep'), { pattern: 'mobile' }],
+      [pick('glob'), { pattern: '*.md' }], [pick('read'), { file_path: 'README.md', offset: 2, limit: 4 }]]
+    if (used < steps.length && steps[used][0]) return toolCall(...steps[used])
+    send({ role: 'assistant', content: '' })
+    send({ content: workReply(user) })
+    send({}, 'stop'); return done()
+  }
   send({ role: 'assistant', content: '' })
   if (!afterTool && user.includes('SLOW')) {
     for (let i = 1; i <= 40; i++) { send({ content: `part${i} ` }); await sleep(500) }
+  } else if (!afterTool && user.startsWith('LONGTURN')) {
+    send({ content: longTurn(user) })
+  } else if (!afterTool && user.startsWith('STREAM_CODE')) {
+    send({ content: 'Streaming a long answer.\n\n```ts\n' })
+    for (let i = 0; i < 160; i++) { send({ content: `export function step${i}(input: number): number { return input * ${i} + ${i % 7} } // line ${i}\n` }); await sleep(25) }
+    send({ content: '```\n\nDone streaming.' })
+  } else if (!afterTool && user === richPrompt) {
+    send({ content: richReply })
   } else if (afterTool) {
     for (const w of ['Tool ', 'finished. ', 'Done.']) { send({ content: w }); await sleep(80) }
   } else {

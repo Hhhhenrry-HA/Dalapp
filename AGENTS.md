@@ -16,6 +16,7 @@
 
 | 文件 | 内容 | 什么时候更新 |
 |---|---|---|
+| [docs/dev/BLUEPRINT.md](docs/dev/BLUEPRINT.md) | 长期产品定位、唯一技术路线、验收目标与分阶段路线图 | 长期方向或阶段目标变更时 |
 | [docs/dev/STATUS.md](docs/dev/STATUS.md) | 当前进度、未提交改动、下一步、待主人决定的事 | 每次收工 |
 | [docs/dev/DECISIONS.md](docs/dev/DECISIONS.md) | 已定的技术决定及依据，按时间追加 | 每次做决定 |
 | [docs/dev/ARCHITECTURE.md](docs/dev/ARCHITECTURE.md) | 现状结构与目标结构 | 结构变化时 |

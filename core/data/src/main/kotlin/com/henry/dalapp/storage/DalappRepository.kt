@@ -10,6 +10,8 @@ import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.agent.SkillMarkdownCodec
+import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ToolReceipts
 import com.henry.dalapp.env.SshEnvironmentConfig
 import androidx.room.withTransaction
 import kotlinx.coroutines.NonCancellable
@@ -69,6 +71,7 @@ class DalappRepository(
 ) {
     private val writeMutex = Mutex()
     private val convDao = db.conversationDao()
+    private val local = db.localChatDao()
     private val providerDao = db.providerProfileDao()
     private val logDao = db.requestLogDao()
     private val mcpDao = db.mcpServerDao()
@@ -136,27 +139,101 @@ class DalappRepository(
     suspend fun getMessages(conversationId: String): List<AgentMessage> =
         convDao.getMessages(conversationId).map { it.toDomain() }
 
-    suspend fun createConversation(
-        title: String = "新对话",
-        presetId: String? = null,
-        reasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
-        approvalMode: ApprovalMode = ApprovalMode.ASK,
-        workspacePath: String = "",
-    ): ConversationSummary = writeMutex.withLock {
-        val now = System.currentTimeMillis()
-        val entity = ConversationEntity(
-            id = UUID.randomUUID().toString(),
-            title = title,
-            presetId = presetId,
-            reasoningLevel = reasoningLevel.name,
-            approvalMode = approvalMode.name,
-            workspacePath = workspacePath,
-            createdAt = now,
-            updatedAt = now,
-        )
-        convDao.upsert(entity)
-        preferences.update { it.copy(lastConversationId = entity.id) }
-        entity.toSummary()
+    suspend fun loadDrafts() = local.drafts().map { it.decode() }
+    suspend fun loadReadingMarks() = local.positions()
+
+    suspend fun saveReadingMark(mark: ReadingMark) = writeMutex.withLock {
+        if (convDao.findById(mark.owner) != null) local.save(mark)
+    }
+
+    suspend fun saveDraft(draft: LocalDraft) = writeMutex.withLock {
+        if (draft.owner != null && convDao.findById(draft.owner) == null) return@withLock
+        val old = local.draft(draft.owner.orEmpty())?.decode()
+        if (draft.text.isEmpty() && draft.attachments.isEmpty()) local.clearDraft(draft.owner.orEmpty())
+        else local.save(draft.row())
+        deleteUnreferencedAttachments(old?.attachments.orEmpty() - draft.attachments.toSet())
+    }
+
+    /** Saving a question transfers its files from the editor to history in the same transaction. */
+    suspend fun saveQuestion(
+        conversationId: String?,
+        question: AgentMessage,
+        title: String,
+        presetId: String,
+        reasoning: ReasoningLevel,
+        approval: ApprovalMode,
+        workspacePath: String,
+    ): String = writeMutex.withLock {
+        db.withTransaction {
+            val id = conversationId ?: UUID.randomUUID().toString()
+            if (conversationId != null) {
+                convDao.appendToHistory(id, question.toEntity(id, 0))
+            } else {
+                val parent = ConversationEntity(
+                    id = id, title = title, presetId = presetId, reasoningLevel = reasoning.name,
+                    approvalMode = approval.name, workspacePath = workspacePath,
+                )
+                convDao.startConversation(parent, listOf(question.toEntity(id, 0)))
+            }
+            local.clearDraft(conversationId.orEmpty())
+            local.start(InflightRow(id))
+            id
+        }
+    }
+
+    suspend fun branchConversation(
+        sourceId: String,
+        questionId: String,
+        editedText: String?,
+        title: String,
+    ): String = writeMutex.withLock {
+        db.withTransaction {
+            val source = checkNotNull(convDao.findById(sourceId))
+            val branch = source.branchThrough(convDao.getMessages(sourceId), questionId, editedText, title)
+            convDao.startConversation(branch.first, branch.second)
+            local.start(InflightRow(branch.first.id))
+            branch.first.id
+        }
+    }
+
+    suspend fun checkpointReply(id: String, reply: AgentMessage) = writeMutex.withLock {
+        local.checkpoint(id, reply.id, reply.content)
+    }
+
+    /** A committed answer and the corresponding journal update are indivisible on process exit. */
+    suspend fun commitReply(id: String, reply: AgentMessage) = writeMutex.withLock {
+        db.withTransaction {
+            convDao.appendToHistory(id, reply.toEntity(id, 0))
+            if (reply.toolCalls.isEmpty()) local.finish(id) else local.checkpoint(id, null, "")
+        }
+    }
+
+    suspend fun finishRun(id: String, partial: AgentMessage? = null, notice: AgentMessage? = null) = writeMutex.withLock {
+        db.withTransaction {
+            if (local.finish(id) == 0) return@withTransaction
+            if (partial != null && partial.isStreaming && (partial.content.isNotBlank() || partial.thoughts.isNotEmpty())) {
+                val reply = partial.copy(isStreaming = false, toolCalls = emptyList())
+                convDao.appendToHistory(id, reply.toEntity(id, 0))
+            }
+            if (notice != null) convDao.appendToHistory(id, notice.toEntity(id, 0))
+        }
+    }
+
+    /** Called on cold start only. No request, approval or external operation is replayed. */
+    suspend fun recoverInterruptedRuns(reason: String): List<String> = writeMutex.withLock {
+        db.withTransaction {
+            local.unfinished().map { row ->
+                val id = row.owner
+                if (row.replyId != null && row.body.isNotBlank()) {
+                    val reply = AgentMessage(id = row.replyId, role = MessageRole.ASSISTANT, content = row.body)
+                    convDao.appendToHistory(id, reply.toEntity(id, 0))
+                }
+                val notice = AgentMessage(role = MessageRole.NOTICE, content = reason, isError = true)
+                convDao.appendToHistory(id, notice.toEntity(id, 0))
+                local.finish(id)
+                id
+            }
+        }
     }
 
     suspend fun updateConversation(
@@ -183,8 +260,14 @@ class DalappRepository(
 
     suspend fun deleteConversation(id: String) = writeMutex.withLock {
         val dropped = convDao.getMessages(id).flatMap { it.toDomain().attachments }
-        convDao.deleteById(id)
-        deleteUnreferencedAttachments(dropped)
+        val unsent = local.draft(id)?.decode()?.attachments.orEmpty()
+        db.withTransaction {
+            local.clearDraft(id)
+            local.clearPosition(id)
+            local.finish(id)
+            convDao.deleteById(id)
+        }
+        deleteUnreferencedAttachments(dropped + unsent)
     }
 
     suspend fun appendMessage(conversationId: String, message: AgentMessage) = writeMutex.withLock {
@@ -195,20 +278,24 @@ class DalappRepository(
         convDao.touchConversation(conversationId, System.currentTimeMillis())
     }
 
-    suspend fun replaceMessages(conversationId: String, messages: List<AgentMessage>) = writeMutex.withLock {
-        if (convDao.findById(conversationId) == null) return@withLock
-        val before = convDao.getMessages(conversationId).flatMap { it.toDomain().attachments }
-        val entities = messages.mapIndexed { idx, msg -> msg.toEntity(conversationId, idx) }
-        convDao.replaceMessages(conversationId, entities, System.currentTimeMillis())
-        val kept = messages.flatMap { m -> m.attachments.map { it.localPath } }.toSet()
-        deleteUnreferencedAttachments(before.filterNot { it.localPath in kept })
+    suspend fun deleteMessage(conversationId: String, messageId: String) = writeMutex.withLock {
+        val history = convDao.getMessages(conversationId)
+        val target = history.firstOrNull { it.id == messageId } ?: return@withLock
+        val receiptIds = if (target.role == MessageRole.ASSISTANT.name) {
+            val receipts = ToolReceipts(history.map { it.toDomain() })
+            receipts[messageId].values.mapTo(mutableSetOf()) { it.id }
+        } else emptySet()
+        val (removed, kept) = history.partition { it.id == messageId || it.id in receiptIds }
+        convDao.replaceMessages(conversationId, kept.mapIndexed { index, row -> row.copy(position = index) },
+            System.currentTimeMillis())
+        deleteUnreferencedAttachments(removed.flatMap { it.toDomain().attachments })
     }
 
     /** 附件文件随最后一条引用它的消息一起删除。文件名为随机 id，按名称计数引用即可。 */
     private suspend fun deleteUnreferencedAttachments(candidates: List<com.henry.dalapp.agent.MessageAttachment>) {
         for (att in candidates) {
             val file = attachmentStore.resolveOwned(att.localPath) ?: continue
-            if (convDao.countAttachmentReferences(file.name) == 0) file.delete()
+            if (convDao.countAttachmentReferences(file.name) == 0 && local.countFileReferences(file.name) == 0) file.delete()
         }
     }
 
@@ -319,7 +406,7 @@ class DalappRepository(
 
     /**
      * 合并式恢复：同 id 覆盖，本机多出的数据保留。
-     * 备份不含密钥时，已有条目的密钥保持不变，不会被空值覆盖。
+     * 备份不含密钥时，仅为目的地址未变的条目保留本机凭据。
      *
      * 原子性：附件/记忆/技能文件先整体暂存再替换，随后写设置，最后在单个 Room 事务中写数据库。
      * 任一步失败时，已替换的文件与设置都回滚到恢复前；回滚本身失败抛 [RestoreIncompleteException]。
@@ -365,16 +452,21 @@ class DalappRepository(
         applied.finish()
     }
 
-    private fun mergeRestoredSettings(current: AppSettings, payload: DalappBackupPayload): AppSettings {
+    internal fun mergeRestoredSettings(current: AppSettings, payload: DalappBackupPayload): AppSettings {
         val restored = payload.settings.copy(lastConversationId = current.lastConversationId)
         if (payload.includeSecrets) return restored
+        val sameWebDestination = restored.webSearch.provider == current.webSearch.provider &&
+            restored.webSearch.endpointOverride == current.webSearch.endpointOverride
+        val sameImageDestination = restored.imageGen.provider == current.imageGen.provider &&
+            restored.imageGen.baseUrl == current.imageGen.baseUrl
         return restored.copy(
-            webSearch = restored.webSearch.copy(apiKey = current.webSearch.apiKey),
-            imageGen = restored.imageGen.copy(apiKey = current.imageGen.apiKey),
+            webSearch = restored.webSearch.copy(apiKey = if (sameWebDestination) current.webSearch.apiKey else ""),
+            imageGen = restored.imageGen.copy(apiKey = if (sameImageDestination) current.imageGen.apiKey else ""),
         )
     }
 
     private suspend fun restoreRows(payload: DalappBackupPayload, memoryRows: List<MemoryDocEntity>) {
+        val readingMarks = local.positions().associateBy { it.owner }
         for (item in payload.conversations) {
             convDao.upsert(
                 ConversationEntity(
@@ -397,14 +489,26 @@ class DalappRepository(
                 ).toEntity(item.id, idx)
             }
             convDao.replaceMessages(item.id, entities, item.updatedAt)
+            val mark = readingMarks[item.id]
+            if (mark != null) {
+                val index = entities.indexOfFirst { it.id == mark.messageId }
+                if (index < 0) {
+                    local.clearPosition(item.id)
+                } else {
+                    val seenId = mark.seenId?.takeIf { id -> entities.any { it.id == id } }
+                    local.save(mark.copy(itemIndex = index, seenId = seenId, seenLength = if (seenId == null) 0 else mark.seenLength))
+                }
+            }
+            local.finish(item.id)
         }
         val groupedProfiles = groupPresetsIntoProfiles(payload.presets)
         for (profile in groupedProfiles) {
             val existingProfile = providerDao.findProfileById(profile.id)
-            val resolvedKey = if (payload.includeSecrets || existingProfile == null) {
-                profile.apiKey
-            } else {
-                SecretCipher.decrypt(existingProfile.apiKey)
+            val resolvedKey = when {
+                payload.includeSecrets -> profile.apiKey
+                existingProfile?.provider == profile.provider.name && existingProfile.baseUrl == profile.baseUrl ->
+                    SecretCipher.decrypt(existingProfile.apiKey)
+                else -> ""
             }
             val mergedProfile = profile.copy(apiKey = resolvedKey)
             providerDao.upsertProfile(mergedProfile.toEntity())
@@ -417,15 +521,21 @@ class DalappRepository(
             }
         }
         for (mcp in payload.mcpServers) {
-            val keep = if (payload.includeSecrets) null else mcpDao.findById(mcp.id)?.toDomain()
-            mcpDao.upsert((keep?.let { mcp.copy(headers = it.headers) } ?: mcp).toEntity())
+            val restored = if (payload.includeSecrets) mcp else {
+                val keep = mcpDao.findById(mcp.id)?.toDomain()?.takeIf { it.url == mcp.url }
+                mcp.copy(headers = keep?.headers.orEmpty())
+            }
+            mcpDao.upsert(restored.toEntity())
         }
         for (ssh in payload.sshEnvironments) {
-            val keep = if (payload.includeSecrets) null else sshDao.findById(ssh.id)?.toDomain()
-            val merged = keep?.let {
-                ssh.copy(password = it.password, privateKeyPem = it.privateKeyPem, passphrase = it.passphrase)
-            } ?: ssh
-            sshDao.upsert(merged.toEntity())
+            val restored = if (payload.includeSecrets) ssh else {
+                val keep = sshDao.findById(ssh.id)?.toDomain()?.takeIf {
+                    it.host == ssh.host && it.port == ssh.port && it.username == ssh.username && it.authType == ssh.authType
+                }
+                ssh.copy(password = keep?.password.orEmpty(), privateKeyPem = keep?.privateKeyPem.orEmpty(),
+                    passphrase = keep?.passphrase.orEmpty())
+            }
+            sshDao.upsert(restored.toEntity())
         }
         val memoryDao = db.memoryDao()
         for (row in memoryRows) memoryDao.upsert(row)

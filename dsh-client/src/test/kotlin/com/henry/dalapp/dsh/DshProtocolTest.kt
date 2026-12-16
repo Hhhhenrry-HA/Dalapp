@@ -143,14 +143,57 @@ class DshProtocolTest {
         mux.close()
     }
 
+    /** 物理连接断开后，DshLink 自动重连并重新打开同一条逻辑流。 */
     @Test
-    fun followEventsReadsSnapshotRecordsAndLiveEvents() {
-        val snapshot = DshJson.parseToJsonElement(
-            """{"type":"snapshot","records":[{"type":"event","event":{"type":"turn/start","seq":5,"time":1,"data":{}}}]}""",
-        ).jsonObject
-        val live = DshJson.parseToJsonElement(
-            """{"type":"event","event":{"type":"turn/end","seq":6,"time":2,"data":{}}}""",
-        ).jsonObject
-        assertEquals(listOf(5L, 6L), (followEvents(snapshot) + followEvents(live)).map { it["seq"]!!.jsonPrimitive.content.toLong() })
+    fun linkReopensStreamAfterSocketDrops() = runBlocking {
+        fun upgrade(value: Int, thenEnd: Boolean) = MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val id = DshJson.parseToJsonElement(text).jsonObject["streamId"]!!.jsonPrimitive.content
+                webSocket.send("""{"type":"item","streamId":"$id","value":$value}""")
+                if (thenEnd) webSocket.send("""{"type":"end","streamId":"$id"}""") else webSocket.close(1001, "going away")
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+        }).build()
+        server.enqueue(upgrade(1, thenEnd = false))
+        server.enqueue(upgrade(2, thenEnd = true))
+        val link = DshLink(client, endpoint(), DshCredential("a", "b"))
+        val items = withTimeout(10_000) { link.stream("\$events").toList() }
+        assertEquals(listOf("1", "2"), items.map { it.jsonPrimitive.content })
+        assertEquals(DshLinkStatus.Connected, link.status.value)
+        link.close()
+    }
+
+    /** 凭据被拒时不无限重连，状态变成需要重新登录。 */
+    @Test
+    fun linkStopsOnUnauthorized() = runBlocking {
+        server.enqueue(MockResponse.Builder().code(401).body("unauthorized").build())
+        val link = DshLink(client, endpoint(), DshCredential("a", "b"))
+        try {
+            withTimeout(10_000) { link.stream("\$events").toList() }
+            fail()
+        } catch (e: DshHttpException) {
+            assertTrue(e.unauthorized)
+        }
+        assertEquals(DshLinkStatus.Unauthorized, link.status.value)
+        link.close()
+    }
+
+    /** 发送结果未知（网络错误）时重试必须复用同一个 requestId，DSH 才能去重。 */
+    @Test
+    fun promptRetryReusesRequestId() = runBlocking {
+        server.enqueue(MockResponse.Builder().onResponseStart(mockwebserver3.SocketEffect.ShutdownConnection).build())
+        server.enqueue(MockResponse.Builder().code(200).body("""{"type":"server-response","rpcId":"r","result":{"ok":true,"value":{"accepted":true}}}""").build())
+        val rpc = DshRpc(DshHttp(client.newBuilder().retryOnConnectionFailure(false).build(), endpoint()), DshCredential("a", "b"))
+        var retries = 0
+        rpc.promptUntilAccepted("s1", "hi", "REQ-1", retryDelayMs = { 0 }, onRetry = { retries++ })
+        assertEquals(1, retries)
+        val ids = (0 until 2).map {
+            val body = DshJson.parseToJsonElement(server.takeRequest().body!!.utf8()).jsonObject
+            body["payload"]!!.jsonObject["args"]!!.jsonObject["request"]!!.jsonObject["requestId"]!!.jsonPrimitive.content
+        }
+        assertEquals(listOf("REQ-1", "REQ-1"), ids)
     }
 }

@@ -1,0 +1,98 @@
+package com.henry.dalapp
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+
+@Serializable
+internal data class Addon(
+    val name: String, val version: String, val dsh: List<String>,
+    val title: Map<String, String>, val description: Map<String, String>,
+    val recommended: Boolean, val file: String, val sha256: String,
+) {
+    fun compatible(release: String) = release in dsh
+}
+
+@Serializable
+internal data class AddonCatalog(val format: Int, val plugins: List<Addon>) {
+    companion object {
+        private val packageName = Regex("@hhhhenrry/dsh-plugin-[a-z0-9-]{1,64}")
+        private val digest = Regex("[0-9a-f]{64}")
+        private val release = Regex("[0-9]+[.][0-9]+[.][0-9]+(?:-[a-zA-Z0-9.-]+)?")
+        fun parse(input: String): AddonCatalog {
+            val catalog = Json.decodeFromString<AddonCatalog>(input)
+            val plugins = catalog.plugins
+            require(catalog.format == 1 && plugins.size in 1..64 && plugins.distinctBy { it.name }.size == plugins.size)
+            for (p in plugins) {
+                require(packageName.matches(p.name) && release.matches(p.version) && digest.matches(p.sha256))
+                require(p.dsh.isNotEmpty() && p.dsh.all { release.matches(it) })
+                require(p.file == "${p.name.drop(1).replace('/', '-')}-${p.version}-${p.sha256}.tgz")
+                require(p.title.getValue("zh").length in 1..64 && p.description.getValue("zh").length in 1..300)
+            }
+            return catalog
+        }
+    }
+}
+
+// Catalog requests never share the browser's DSH authentication or accept redirects.
+internal object AddonSource {
+    private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        .callTimeout(18, TimeUnit.SECONDS).build()
+    fun default(root: String): String = fixtureCatalog(root) ?: BuildConfig.DALAPP_CATALOG
+
+    fun validate(text: String, root: String): HttpUrl? {
+        val url = text.toHttpUrlOrNull() ?: return null
+        if (!url.isHttps && text != fixtureCatalog(root)) return null
+        return url.takeIf { it.query == null && it.fragment == null && it.username.isEmpty() && it.password.isEmpty() &&
+            it.pathSegments.last() == "catalog.json" && text.none { c -> c.isWhitespace() || c == '\\' || c == '@' } }
+    }
+
+    private suspend fun get(url: HttpUrl, limit: Long) = withContext(Dispatchers.IO) {
+        client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+            if (!response.isSuccessful) throw IOException()
+            val source = response.body.source()
+            if (source.request(limit + 1)) throw IOException()
+            source.readByteArray()
+        }
+    }
+    suspend fun read(url: HttpUrl) = withContext(Dispatchers.Default) {
+        AddonCatalog.parse(get(url, 256 * 1024).decodeToString())
+    }
+    suspend fun verify(url: HttpUrl, addon: Addon): String {
+        val file = requireNotNull(url.resolve(addon.file))
+        val bytes = get(file, 8 * 1024 * 1024)
+        val sha = withContext(Dispatchers.Default) {
+            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        }
+        if (sha != addon.sha256) throw AddonFailure(R.string.addon_checksum)
+        return file.toString()
+    }
+}
+
+internal fun Addon.isNewerThan(current: String?): Boolean {
+    if (current == null) return false
+    fun parts(s: String) = s.substringBefore('-').split('.').mapNotNull { it.toIntOrNull() }
+    val next = parts(version)
+    val old = parts(current)
+    if (next.size != 3 || old.size != 3) return false
+    for (i in next.indices) if (next[i] != old[i]) return next[i] > old[i]
+    if ('-' !in current) return false
+    if ('-' !in version) return true
+    val a = version.substringAfter('-').split('.')
+    val b = current.substringAfter('-').split('.')
+    for (i in 0 until minOf(a.size, b.size)) {
+        if (a[i] == b[i]) continue
+        val x = a[i].toIntOrNull()
+        val y = b[i].toIntOrNull()
+        return when { x == null && y == null -> a[i] > b[i]; x == null -> true; y == null -> false; else -> x > y }
+    }
+    return a.size > b.size
+}

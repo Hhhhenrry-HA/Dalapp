@@ -16,6 +16,9 @@ android {
     }
 
     defaultConfig {
+        val catalog = providers.gradleProperty("dalappCatalog").getOrElse("https://raw.githubusercontent.com/Hhhhenrry-HA/dsh-plugins/main/catalog.json")
+        require(catalog.isEmpty() || catalog.matches(Regex("https://[a-zA-Z0-9.:-]+/[a-zA-Z0-9._/-]*catalog[.]json")))
+        buildConfigField("String", "DALAPP_CATALOG", "\"$catalog\"")
         applicationId = "com.henry.dalapp"
         minSdk = 26
         targetSdk = 37
@@ -85,6 +88,7 @@ dependencies {
     implementation(project(":feature:extensions"))
     implementation(project(":feature:environment"))
     implementation(project(":feature:settings"))
+    implementation(project(":feature:remote"))
     implementation(project(":dsh-client"))
 
     implementation(libs.androidx.core.ktx)

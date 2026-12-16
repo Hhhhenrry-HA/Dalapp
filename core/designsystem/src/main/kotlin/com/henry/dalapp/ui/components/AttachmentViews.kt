@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -180,26 +181,18 @@ fun ComposerAttachmentStrip(
 ) {
     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         items(attachments, key = { it.id }) { att ->
-            Box {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 if (att.kind == AttachmentKind.IMAGE) {
-                    AttachmentImage(att, maxSize = 72.dp, modifier = Modifier.padding(top = 6.dp, end = 6.dp))
+                    AttachmentImage(att, maxSize = 72.dp)
                 } else {
-                    AttachmentFileChip(att, modifier = Modifier.padding(top = 6.dp, end = 6.dp))
+                    AttachmentFileChip(att)
                 }
-                Surface(
-                    onClick = { onRemove(att.id) },
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.inverseSurface,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(20.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
+                IconButton(onClick = { onRemove(att.id) }, modifier = Modifier.size(48.dp)) {
+                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
                         Icon(
                             Icons.Rounded.Close,
-                            contentDescription = "移除附件",
-                            tint = MaterialTheme.colorScheme.inverseOnSurface,
-                            modifier = Modifier.size(12.dp),
+                            contentDescription = "移除附件：${att.name}",
+                            modifier = Modifier.padding(4.dp).size(16.dp),
                         )
                     }
                 }

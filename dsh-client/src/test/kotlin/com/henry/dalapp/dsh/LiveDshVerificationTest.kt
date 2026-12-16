@@ -62,7 +62,7 @@ class LiveDshVerificationTest {
         log.clear()
     }
 
-    private fun connect(): DshConnection = runBlocking {
+    private fun connect(): LiveConn = runBlocking {
         val parsed = DshEndpoint.parseLoginUrl(rawUrl!!)
         val endpoint = parsed?.first ?: DshEndpoint(rawUrl.trimEnd('/'))
         val http = DshHttp(client, endpoint)
@@ -71,17 +71,17 @@ class LiveDshVerificationTest {
         } ?: http.loginWithToken(parsed!!.second, DshDeviceInfo(model = "Dalapp Verify"))
         val mux = DshMux.connect(client, endpoint, credential)
         withTimeout(10_000) { mux.awaitOpen() }
-        DshConnection(http, credential, mux)
+        LiveConn(DshRpc(http, credential), mux)
     }
 
-    private suspend fun DshConnection.newSessionWithModel(): String {
+    private suspend fun LiveConn.newSessionWithModel(): String {
         val id = createSession()
-        System.getenv("DSH_VERIFY_MODEL")?.let { selectModel(id, it.substringBefore('/'), it.substringAfter('/')) }
+        System.getenv("DSH_VERIFY_MODEL")?.let { rpc.selectModel(id, DshModelRef(it.substringBefore('/'), it.substringAfter('/'))) }
         return id
     }
 
     /** 收集 follow 流，直到本次跟随期间实时收到 `turn/end`。 */
-    private suspend fun DshConnection.collectTurn(
+    private suspend fun LiveConn.collectTurn(
         sessionId: String,
         timeoutMs: Long = 60_000,
         onFrame: suspend (JsonObject) -> Unit = {},
@@ -103,9 +103,15 @@ class LiveDshVerificationTest {
         assumeTrue("未设置 DSH_VERIFY_URL，跳过真实实例验证", rawUrl != null)
         val conn = connect()
         note("登录：cookie=${conn.credential.cookieName.take(24)}…")
-        val devices = conn.call("deviceHub/list")!!.jsonObject
-        note("deviceHub/list: ${devices["devices"]!!.jsonArray.size} 台设备; 本机 kind=" +
-            devices["devices"]!!.jsonArray.joinToString { it.jsonObject["kind"]!!.jsonPrimitive.content })
+        val sessions = conn.listSessions()
+        note("鉴权验证：session/list 返回 ${sessions.size} 个会话")
+        runCatching { conn.call("deviceHub/list")!!.jsonObject }.onSuccess { devices ->
+            note("deviceHub/list: ${devices["devices"]!!.jsonArray.size} 台设备; 本机 kind=" +
+                devices["devices"]!!.jsonArray.joinToString { it.jsonObject["kind"]!!.jsonPrimitive.content })
+        }.onFailure { e ->
+            if (e !is DshHttpException || !e.endpointMissing) throw e
+            note("deviceHub/list: 不存在（0.2.x）")
+        }
         conn.close()
         flushLog("1 登录")
     }
@@ -190,7 +196,7 @@ class LiveDshVerificationTest {
                         val event = o["event"]!!.jsonPrimitive.content
                         val eventId = o["eventId"]!!.jsonPrimitive.content
                         note("A 收到 waterfall $event request=${o["request"].toString().take(300)}")
-                        val answer: JsonElement = if (event == "approval/request") DshConnection.APPROVE_ONCE else {
+                        val answer: JsonElement = if (event == "approval/request") approvalAnswer(true) else {
                             val q = o["request"]!!.jsonObject["questions"]!!.jsonArray.first().jsonObject
                             val label = q["options"]!!.jsonArray.first().jsonObject["label"]!!.jsonPrimitive.content
                             note("提问结构：${q.toString().take(300)}")
@@ -243,7 +249,7 @@ class LiveDshVerificationTest {
         note("B 收到的 cancel（因 A 已答）：${otherCancels.size}")
         // 迟到回答：B 再回答 A 已答过的请求
         waterfalls.firstOrNull()?.let { w ->
-            val late = runCatching { other.answerEvent(otherClientId, w["eventId"]!!.jsonPrimitive.content, DshConnection.REJECT) }
+            val late = runCatching { other.answerEvent(otherClientId, w["eventId"]!!.jsonPrimitive.content, approvalAnswer(false)) }
             note("B 迟到回答：${late.exceptionOrNull()?.message ?: "接受但不生效（无报错）"}")
         }
         ev.cancelAndJoin(); ev2.cancelAndJoin()
@@ -274,7 +280,7 @@ class LiveDshVerificationTest {
         val retry = runCatching { conn.prompt(sid, "SLOW please", requestId) }
         note("同 requestId 重试：${retry.exceptionOrNull()?.message ?: "accepted"}")
         delay(8_000)
-        val stillRunning = conn.sessionState(sid).isRunning()
+        val stillRunning = conn.listSessions().first { it.sessionId == sid }.running
         note("断开 8 秒后 DSH 仍在执行：$stillRunning")
 
         // 重新连接，重新 follow：应先收到完整快照
@@ -321,6 +327,59 @@ class LiveDshVerificationTest {
         conn.close()
         flushLog("7 能力探测")
     }
+
+    /** App 用到、且不同 DSH 版本接口名不同的两处：模型列表、向前翻历史。 */
+    @Test
+    fun t8_modelCatalogAndOlderHistory() = runBlocking {
+        assumeTrue(rawUrl != null)
+        val conn = connect()
+        val catalog = conn.rpc.modelCatalog()
+        note("模型列表：${catalog.groups.sumOf { it.models.size }} 个模型，默认 ${catalog.default}")
+        assertTrue("应至少有一个模型", catalog.groups.any { it.models.isNotEmpty() })
+
+        val sid = conn.newSessionWithModel()
+        repeat(2) { i ->
+            val scope = CoroutineScope(Dispatchers.IO)
+            val turn = scope.async { conn.collectTurn(sid) }
+            delay(500)
+            conn.prompt(sid, "history page $i")
+            turn.await()
+        }
+        val snapshot = withTimeout(10_000) { conn.follow(sid).first() }.jsonObject
+        val newest = recordEvents(snapshot["records"]).last()["seq"]!!.jsonPrimitive.long
+        val page = conn.rpc.historyPage(sid, beforeSeq = newest, maxMessages = 1)
+        val seqs = page.records.map { it["seq"]!!.jsonPrimitive.long }
+        note("从 seq=$newest 往前翻一页：${seqs.size} 个事件（${seqs.firstOrNull()}..${seqs.lastOrNull()}），hasMore=${page.hasMore}")
+        assertTrue("应翻到更早的事件", seqs.isNotEmpty() && seqs.all { it < newest })
+        assertTrue("只要一条消息时应还有更早的", page.hasMore)
+        conn.close()
+        flushLog("8 模型列表与翻页")
+    }
+}
+
+/** 验证用的原始连接：直接用一条 mux，方便模拟「关掉物理连接」。App 里用的是会自动重连的 [DshLink]。 */
+class LiveConn(val rpc: DshRpc, val mux: DshMux) {
+    val credential get() = rpc.credential
+    suspend fun call(endpoint: String, args: JsonObject = JsonObject(emptyMap())) = rpc.call(endpoint, args)
+    suspend fun listSessions() = rpc.listSessions()
+    suspend fun createSession() = rpc.createSession()
+    suspend fun prompt(sessionId: String, text: String, requestId: String = UUID.randomUUID().toString()) =
+        rpc.prompt(sessionId, text, requestId)
+    suspend fun answerEvent(clientId: String, eventId: String, value: JsonElement) = rpc.answerEvent(clientId, eventId, value)
+    fun follow(sessionId: String) = mux.open("session/follow", buildJsonObject {
+        put("request", buildJsonObject {
+            put("address", sessionAddress(sessionId)); put("assistantStream", true)
+        })
+    })
+    fun events() = mux.open("\$events")
+    fun close() = mux.close()
+}
+
+/** follow 帧里的持久事件（快照 records 与单独的 event 帧）。 */
+private fun followEvents(frame: JsonObject): List<JsonObject> = when (frame["type"]?.jsonPrimitive?.content) {
+    "snapshot" -> recordEvents(frame["records"])
+    "event" -> listOfNotNull(frame["event"] as? JsonObject)
+    else -> emptyList()
 }
 
 /** 从 follow 帧里累计出验证所需的信息。 */
@@ -377,6 +436,3 @@ class FollowResult {
         else -> ""
     }
 }
-
-internal fun JsonObject.isRunning(): Boolean = this["running"]?.jsonPrimitive?.content == "true" ||
-    this["active"]?.jsonPrimitive?.content == "true"

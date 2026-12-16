@@ -23,6 +23,7 @@ sealed interface Route : NavKey {
     @Serializable data object Search : Route
     @Serializable data object Capabilities : Route
     @Serializable data object Backup : Route
+    @Serializable data object RemoteConnect : Route
 }
 
 /**

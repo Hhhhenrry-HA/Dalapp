@@ -1,0 +1,173 @@
+package com.henry.dalapp
+
+import android.content.Intent
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.drawable.Icon
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
+import androidx.core.util.Consumer
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.henry.dalapp.feature.remote.RemoteConnectionStore
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.launch
+import java.io.IOException
+
+private const val OPEN_DEVICES = "com.henry.dalapp.OPEN_DEVICES"
+
+private fun Intent.opensDevices() = action == OPEN_DEVICES ||
+    (BuildConfig.DEBUG && component?.className == "com.henry.dalapp.RemoteWebCheckActivity")
+
+@Composable
+internal fun MainActivity.DeviceHost(content: @Composable ((() -> Unit)?) -> Unit) {
+    val store = remember { WebDeviceStore(applicationContext) }
+    val legacy = remember { RemoteConnectionStore(applicationContext).connections }
+    val shortcuts = remember { getSystemService(ShortcutManager::class.java) }
+    var attempt by remember { mutableIntStateOf(0) }
+    var failed by remember { mutableStateOf(false) }
+    val books = remember(attempt) {
+        store.book.catch { cause ->
+            if (cause !is IOException) throw cause
+            failed = true
+        }
+    }
+    val book by books.collectAsStateWithLifecycle(initialValue = null)
+    val loaded = book
+    var requested by remember { mutableStateOf(intent.opensDevices()) }
+    DisposableEffect(this) {
+        val listener = Consumer<Intent> { if (it.opensDevices()) requested = true }
+        addOnNewIntentListener(listener)
+        onDispose { removeOnNewIntentListener(listener) }
+    }
+    Surface(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize()) {
+            when {
+                failed -> Button(onClick = { failed = false; attempt++ }, Modifier.align(Alignment.Center)) {
+                    Text(stringResource(R.string.web_load_failed))
+                }
+                loaded == null -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                else -> {
+                    val previous by legacy.collectAsStateWithLifecycle(initialValue = emptyList())
+                    val imports = remember(previous, loaded.devices) {
+                        previous.mapNotNull { connection ->
+                            val link = WebLaunch.parse(connection.endpoint.root) ?: return@mapNotNull null
+                            if (loaded.devices.any { it.root == link.root }) null
+                            else WebDevice(connection.name.takeIf(::validDeviceName) ?: link.label, link.root)
+                        }.distinctBy { it.root }
+                    }
+                    DeviceHome(store, loaded, imports,
+                        pin = if (shortcuts?.isRequestPinShortcutSupported == true) ({ pinShortcut(shortcuts) }) else null,
+                        requested = requested, consume = { requested = false }, local = content)
+                }
+            }
+        }
+    }
+}
+
+private fun MainActivity.pinShortcut(manager: ShortcutManager) {
+    val shortcut = ShortcutInfo.Builder(this, "remote_sessions")
+        .setShortLabel(getString(R.string.web_pinned_label))
+        .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+        .setIntent(Intent(this, MainActivity::class.java).setAction(OPEN_DEVICES))
+        .build()
+    if (!manager.requestPinShortcut(shortcut, null)) Toast.makeText(this, R.string.web_pin_error, Toast.LENGTH_SHORT).show()
+}
+
+internal sealed interface DeviceDialog {
+    data object Add : DeviceDialog
+    data class Rename(val device: WebDevice) : DeviceDialog
+    data class Login(val device: WebDevice) : DeviceDialog
+    data class Remove(val device: WebDevice) : DeviceDialog
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DeviceHome(
+    store: WebDeviceStore, book: DeviceBook, imports: List<WebDevice>, pin: (() -> Unit)?,
+    requested: Boolean, consume: () -> Unit, local: @Composable ((() -> Unit)?) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var page by remember { mutableStateOf(book.devices.find { it.root == book.activeRoot }?.let { WebLaunch.parse(it.root) }) }
+    var atHome by remember { mutableStateOf(page == null) }
+    var showingList by remember { mutableStateOf(requested && atHome) }
+    var dialog by remember { mutableStateOf<DeviceDialog?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    LaunchedEffect(requested) {
+        if (requested) {
+            if (atHome) showingList = true
+            consume()
+        }
+    }
+    fun save(change: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                change()
+                dialog = null
+            } catch (_: IOException) {
+                Toast.makeText(context, R.string.web_store_failed, Toast.LENGTH_LONG).show()
+            } finally { busy = false }
+        }
+    }
+    fun open(device: WebDevice, launch: WebLaunch) = save {
+        store.open(device)
+        if (page?.root != device.root || launch.hasToken) page = launch
+        atHome = false
+        showingList = false
+    }
+    fun switch() {
+        keyboard?.hide()
+        focus.clearFocus(force = true)
+        showingList = true
+    }
+    fun home() = save {
+        store.leave()
+        atHome = true
+        showingList = false
+    }
+    val current = page
+    if (current != null) {
+        val device = book.devices.find { it.root == current.root } ?: WebDevice(current.label, current.root)
+        key(current) {
+            // Resizing WebView at every animated IME inset forces DSH to lay out
+            // the transcript repeatedly. Give it the final viewport in one step.
+            val insets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                .union(WindowInsets.imeAnimationTarget)
+            Box(Modifier.fillMaxSize().windowInsetsPadding(insets)) {
+                DevicePage(store, device, current, !showingList && !atHome, ::switch, ::home) { dialog = DeviceDialog.Login(device) }
+            }
+        }
+    }
+    if (atHome && !showingList) local(::switch)
+    if (showingList) {
+        BackHandler { showingList = false }
+        Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+            DeviceList(book.devices, imports, current?.root, pin, onLocal = ::home,
+                onOpen = { device -> WebLaunch.parse(device.root)?.let { open(device, it) } },
+                onDialog = { dialog = it })
+        }
+    }
+    val action = dialog ?: return
+    DeviceEditor(action, book.devices, busy, dismiss = { if (!busy) dialog = null },
+        onOpen = ::open,
+        onRename = { device, name -> save { store.rename(device.root, name) } },
+        onRemove = { device -> save {
+            store.remove(device.root)
+            if (page?.root == device.root) {
+                page = null
+                atHome = true
+            }
+        } })
+}

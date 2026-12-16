@@ -36,7 +36,11 @@ import dev.zacsweers.metrox.viewmodel.MetroViewModelFactory
 import dev.zacsweers.metrox.viewmodel.ViewModelAssistedFactory
 import dev.zacsweers.metrox.viewmodel.ViewModelGraph
 import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlin.reflect.KClass
+import com.henry.dalapp.feature.remote.RemoteConnectionStore
+import com.henry.dalapp.feature.remote.RemoteHub
+import okhttp3.OkHttpClient
 
 @DependencyGraph(AppScope::class)
 interface AppGraph : ViewModelGraph {
@@ -110,6 +114,15 @@ interface AppGraph : ViewModelGraph {
     @Provides @SingleIn(AppScope::class)
     fun localShell(app: Application, workspace: LocalDirectoryWorkspace): LocalShellPort =
         LocalShellPort(File(app.filesDir, "workspace"), displayName = workspace.status.name)
+
+    // 远程模式（:feature:remote）。删除该功能时删掉这两项与模块即可。
+    @Provides @SingleIn(AppScope::class)
+    fun remoteConnectionStore(app: Application): RemoteConnectionStore = RemoteConnectionStore(app)
+
+    // 客户端也发 ping：手机换网络时旧连接可能无声地断掉，没有 pong 就判定断线并重连。
+    @Provides @SingleIn(AppScope::class)
+    fun remoteHub(store: RemoteConnectionStore, messages: UiMessages, scope: CoroutineScope): RemoteHub =
+        RemoteHub(store, OkHttpClient.Builder().pingInterval(15, TimeUnit.SECONDS).build(), messages, scope)
 }
 
 @Inject

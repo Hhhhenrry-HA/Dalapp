@@ -1,5 +1,19 @@
 package com.henry.dalapp.update
 
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -39,6 +53,38 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val UPDATE_TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.CHINA)
+
+/** Notify without opening a modal over a conversation or starting a download. */
+@Composable
+internal fun ForegroundUpdates(checker: UpdateChecker, modifier: Modifier = Modifier) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val context = LocalContext.current
+    val host = remember { SnackbarHostState() }
+    var opened by rememberSaveable { mutableStateOf<String?>(null) }
+    val prefs = remember(context) { context.getSharedPreferences("update_notices", android.content.Context.MODE_PRIVATE) }
+    LaunchedEffect(checker, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            launch { checker.checkWhileForeground() }
+            checker.announcement.collectLatest { version ->
+                if (version == null || prefs.getString("shown", null) == version) return@collectLatest
+                val choice = host.showSnackbar(
+                    message = "发现新版本 v$version", actionLabel = "查看", withDismissAction = true,
+                    duration = SnackbarDuration.Long,
+                )
+                prefs.edit().putString("shown", version).apply()
+                if (choice == SnackbarResult.ActionPerformed) opened = version
+            }
+        }
+    }
+    SnackbarHost(host, modifier.statusBarsPadding())
+    val state by checker.checkState.collectAsStateWithLifecycle()
+    val info = (state as? UpdateCheckState.Available)?.info
+    if (info != null && info.version == opened) {
+        val install by checker.installState.collectAsStateWithLifecycle()
+        UpdateConfirmDialog(info, install, { checker.startInAppUpdate(context, it) },
+            { checker.installApk(context, it) }, checker::cancelDownload) { opened = null }
+    }
+}
 
 /** 设置页底部保留版本与手动检查，下载和安装进度由外壳持有。 */
 @Composable

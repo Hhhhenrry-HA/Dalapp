@@ -77,10 +77,6 @@ class ShellViewModel(
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, ShellUiState(workspaceStatus = workspace.status))
 
-    init {
-        updateChecker.checkForUpdate(silent = true)
-    }
-
     fun navigate(route: Route) = navigator.navigate(route)
 
     fun navigateBack() = navigator.back()

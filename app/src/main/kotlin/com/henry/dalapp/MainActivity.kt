@@ -59,6 +59,7 @@ import com.henry.dalapp.feature.chat.MessageSearchScreen
 import com.henry.dalapp.feature.providers.PresetsScreen
 import com.henry.dalapp.ui.screens.SettingsHubScreen
 import com.henry.dalapp.update.SettingsUpdateFooter
+import com.henry.dalapp.update.ForegroundUpdates
 import com.henry.dalapp.feature.settings.SettingsScreen
 import com.henry.dalapp.feature.extensions.SkillsScreen
 import com.henry.dalapp.feature.environment.TerminalScreen
@@ -98,6 +99,7 @@ class MainActivity : ComponentActivity() {
                     Box(androidx.compose.ui.Modifier.fillMaxSize()) {
                         AppContent(chooseDevice, shell, state, chat)
                         ChatRemovalHost(chat.removals)
+                        ForegroundUpdates(shell.updateChecker, androidx.compose.ui.Modifier.align(androidx.compose.ui.Alignment.TopCenter))
                     }
                 }
             }

@@ -7,6 +7,15 @@ import org.junit.Test
 /** 保护 GitHub Release 解析、语义化版本比较和本机架构 APK 选择契约。 */
 class UpdateCheckerTest {
 
+    @Test fun foregroundChecksRespectTimeSpentInBackground() {
+        val minute = 60_000L
+        assertEquals(0L, nextUpdateDelay(null, 10L))
+        assertEquals(30 * minute, nextUpdateDelay(10L, 10L))
+        assertEquals(5 * minute, nextUpdateDelay(10L, 10L + 25 * minute))
+        assertEquals(0L, nextUpdateDelay(10L, 10L + 30 * minute))
+        assertEquals(0L, nextUpdateDelay(10L, 10L + 90 * minute))
+    }
+
     @Test
     fun semVersionOrderingHandlesPatchMinorAndPrerelease() {
         assertTrue(SemVersion("0.0.2") > SemVersion("0.0.1"))

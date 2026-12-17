@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
+import kotlinx.coroutines.delay
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.henry.dalapp.BuildConfig
@@ -75,6 +77,13 @@ private data class GitHubAssetDto(
     val size: Long = 0L,
 )
 
+internal const val UPDATE_INTERVAL_MS = 30 * 60 * 1000L
+
+internal fun nextUpdateDelay(lastCheck: Long?, now: Long): Long {
+    if (lastCheck == null || now < lastCheck) return 0L
+    return (UPDATE_INTERVAL_MS - (now - lastCheck)).coerceAtLeast(0L)
+}
+
 class UpdateChecker(
     private val scope: CoroutineScope,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -93,20 +102,50 @@ class UpdateChecker(
     private var checkJob: Job? = null
     private var downloadJob: Job? = null
 
+    private var lastCheck: Long? = null
+    private val _announcement = MutableStateFlow<String?>(null)
+    internal val announcement = _announcement.asStateFlow()
+
+    // Scoped to the resumed activity. Recompute the remaining time on every return to the app.
+    internal suspend fun checkWhileForeground() {
+        while (true) {
+            val remaining = nextUpdateDelay(lastCheck, SystemClock.elapsedRealtime())
+            if (remaining > 0) delay(remaining) else {
+                checkForUpdate(silent = true)
+                delay(UPDATE_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun installBusy() = when (installState.value) {
+        is UpdateInstallState.Downloading, is UpdateInstallState.ReadyToInstall -> true
+        else -> false
+    }
+
     @Synchronized
     fun checkForUpdate(silent: Boolean = false) {
-        // A manual tap during the startup check should also receive its result.
+        // Do not replace release metadata while a particular APK is downloading or awaiting install.
+        if (silent && installBusy()) return
+        // A manual tap during an automatic check should also receive its result.
         if (checkJob?.isActive == true) {
-            if (!silent) _checkState.compareAndSet(UpdateCheckState.Idle, UpdateCheckState.Checking)
+            if (!silent) _checkState.value = UpdateCheckState.Checking
             return
         }
-        if (!silent) _checkState.value = UpdateCheckState.Checking
+        lastCheck = SystemClock.elapsedRealtime()
+        if (!silent) {
+            _announcement.value = null
+            _checkState.value = UpdateCheckState.Checking
+        }
         checkJob = scope.launch(Dispatchers.IO) {
             fun report(result: UpdateCheckState) = synchronized(this@UpdateChecker) {
                 checkJob = null
-                if (silent && result !is UpdateCheckState.Available) {
-                    _checkState.compareAndSet(UpdateCheckState.Checking, result)
-                } else _checkState.value = result
+                if (_checkState.value == UpdateCheckState.Checking) {
+                    _checkState.value = result
+                } else if (silent && result is UpdateCheckState.Available && !installBusy()) {
+                    val previous = (_checkState.value as? UpdateCheckState.Available)?.info?.version
+                    _checkState.value = result
+                    if (previous != result.info.version) _announcement.value = result.info.version
+                }
             }
             try {
                 val req = Request.Builder()

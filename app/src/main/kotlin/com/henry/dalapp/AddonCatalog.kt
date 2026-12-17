@@ -1,5 +1,6 @@
 package com.henry.dalapp
 
+import com.henry.dalapp.update.SemVersion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -12,13 +13,34 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
+// Format 2 supports inclusive lower / exclusive upper SemVer intervals.
+// As in npm, prereleases must share a core version with a prerelease bound.
+private const val NUM = "(?:0|[1-9][0-9]{0,8})"
+private const val CORE = "$NUM[.]$NUM[.]$NUM"
+private const val ID = "(?:$NUM|[a-zA-Z-][a-zA-Z0-9-]*)"
+private const val VERSION = "$CORE(?:-$ID(?:[.]$ID)*)?"
+private val rangePattern = Regex(">=($VERSION) <($VERSION)")
+private val hostPattern = Regex("$VERSION(?:[+][a-zA-Z0-9-]+(?:[.][a-zA-Z0-9-]+)*)?")
+
+private fun intervalMatches(rule: String, host: String): Boolean {
+    if (host.length > 128 || !hostPattern.matches(host)) return false
+    val (min, max) = rangePattern.matchEntire(rule)?.destructured ?: return false
+    val release = host.substringBefore('+')
+    if ('-' in release) {
+        val prefix = release.substringBefore('-') + "-"
+        if (!min.startsWith(prefix) && !max.startsWith(prefix)) return false
+    }
+    val version = SemVersion(release)
+    return version >= SemVersion(min) && version < SemVersion(max)
+}
+
 @Serializable
 internal data class Addon(
     val name: String, val version: String, val dsh: List<String>,
     val title: Map<String, String>, val description: Map<String, String>,
     val recommended: Boolean, val file: String, val sha256: String,
 ) {
-    fun compatible(release: String) = release in dsh
+    fun compatible(release: String) = dsh.any { if (it.startsWith(">=")) intervalMatches(it, release) else it == release }
 }
 
 @Serializable
@@ -30,10 +52,15 @@ internal data class AddonCatalog(val format: Int, val plugins: List<Addon>) {
         fun parse(input: String): AddonCatalog {
             val catalog = Json.decodeFromString<AddonCatalog>(input)
             val plugins = catalog.plugins
-            require(catalog.format == 1 && plugins.size in 1..64 && plugins.distinctBy { it.name }.size == plugins.size)
+            require(catalog.format in 1..2 && plugins.size in 1..64 && plugins.distinctBy { it.name }.size == plugins.size)
             for (p in plugins) {
                 require(packageName.matches(p.name) && release.matches(p.version) && digest.matches(p.sha256))
-                require(p.dsh.isNotEmpty() && p.dsh.all { release.matches(it) })
+                require(p.dsh.size in 1..64 && p.dsh.all { rule ->
+                    if (release.matches(rule)) true else {
+                        val bounds = if (catalog.format == 2 && rule.length <= 128) rangePattern.matchEntire(rule) else null
+                        bounds != null && SemVersion(bounds.groupValues[1]) < SemVersion(bounds.groupValues[2])
+                    }
+                })
                 require(p.file == "${p.name.drop(1).replace('/', '-')}-${p.version}-${p.sha256}.tgz")
                 require(p.title.getValue("zh").length in 1..64 && p.description.getValue("zh").length in 1..300)
             }
@@ -55,8 +82,10 @@ internal object AddonSource {
             it.pathSegments.last() == "catalog.json" && text.none { c -> c.isWhitespace() || c == '\\' || c == '@' } }
     }
 
+    private class MissingCatalog : IOException()
     private suspend fun get(url: HttpUrl, limit: Long) = withContext(Dispatchers.IO) {
         client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+            if (response.code == 404) throw MissingCatalog()
             if (!response.isSuccessful) throw IOException()
             val source = response.body.source()
             if (source.request(limit + 1)) throw IOException()
@@ -64,7 +93,14 @@ internal object AddonSource {
         }
     }
     suspend fun read(url: HttpUrl) = withContext(Dispatchers.Default) {
-        AddonCatalog.parse(get(url, 256 * 1024).decodeToString())
+        // Keep the authorized URL and archive base unchanged. A legacy mirror
+        // without the sibling feed may return 404. Never downgrade on bad data.
+        val bytes = try {
+            get(requireNotNull(url.resolve("catalog-v2.json")), 256 * 1024)
+        } catch (_: MissingCatalog) {
+            get(url, 256 * 1024)
+        }
+        AddonCatalog.parse(bytes.decodeToString())
     }
     suspend fun verify(url: HttpUrl, addon: Addon): String {
         val file = requireNotNull(url.resolve(addon.file))

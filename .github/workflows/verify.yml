@@ -1,0 +1,57 @@
+name: Verify Dalapp
+
+on:
+  push:
+    branches-ignore: [main]
+    paths-ignore: ['docs/**', 'README.md', 'LICENSE', 'AGENTS.md']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['docs/**', 'README.md', 'LICENSE', 'AGENTS.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    # Same-repository branches already run on push. Forks run in PR context.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Accept Android SDK licenses
+        run: |
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run unit tests and build both APK variants
+        run: |
+          ./gradlew test :app:assembleRelease :app:assembleDebug -PverifyUnsigned=true --console=plain --stacktrace
+          test -s app/build/outputs/apk/release/app-release-unsigned.apk
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ github.sha }}
+          path: |
+            **/build/test-results/**/TEST-*.xml
+            **/build/reports/tests/**
+          retention-days: 3
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: dalapp-debug-${{ github.sha }}
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 3

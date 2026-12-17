@@ -7,6 +7,17 @@ internal val Addon.coreComponent: Boolean get() = recommended || name in setOf(
     "@hhhhenrry/dsh-plugin-regenerate", "@hhhhenrry/dsh-plugin-compaction-model",
 )
 
+internal enum class ServicePrompt { NONE, CONSENT, COMPATIBILITY }
+
+internal fun servicePrompt(
+    core: List<Addon>, version: String, decision: Maintenance?, dismissed: Boolean, checked: Boolean,
+): ServicePrompt = when {
+    !checked || core.isEmpty() -> ServicePrompt.NONE
+    core.none { it.compatible(version) } -> if (dismissed) ServicePrompt.NONE else ServicePrompt.COMPATIBILITY
+    decision == null -> ServicePrompt.CONSENT
+    else -> ServicePrompt.NONE
+}
+
 internal data class ServiceChange(val addon: Addon, val action: AddonAction)
 
 // Only replace an archive from the authorized feed. Never take over local, Git or registry installs.

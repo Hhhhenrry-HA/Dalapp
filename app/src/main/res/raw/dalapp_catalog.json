@@ -1,11 +1,11 @@
 {
-  "format": 1,
+  "format": 2,
   "plugins": [
     {
       "name": "@hhhhenrry/dsh-plugin-dalapp-mobile",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.5",
       "dsh": [
-        "0.3.0-rc.1"
+        ">=0.3.0-rc.1 <0.4.0-0"
       ],
       "title": {
         "zh": "Dalapp 移动端体验",
@@ -16,14 +16,14 @@
         "en": "Improve chat layout, touch controls, and reading on narrow screens."
       },
       "recommended": true,
-      "file": "hhhhenrry-dsh-plugin-dalapp-mobile-0.1.0-alpha.3-c47bed65a55c14ea2c8d616ef180a49d114960ffd2566fe3988b88b1e8e63ed7.tgz",
-      "sha256": "c47bed65a55c14ea2c8d616ef180a49d114960ffd2566fe3988b88b1e8e63ed7"
+      "file": "hhhhenrry-dsh-plugin-dalapp-mobile-0.1.0-alpha.5-d54150df1f007f3175386a39886f92f29722540c4603ed7689f97f1cc11c2600.tgz",
+      "sha256": "d54150df1f007f3175386a39886f92f29722540c4603ed7689f97f1cc11c2600"
     },
     {
       "name": "@hhhhenrry/dsh-plugin-workspace",
-      "version": "0.1.0-alpha.1",
+      "version": "0.1.0-alpha.3",
       "dsh": [
-        "0.3.0-rc.1"
+        ">=0.3.0-rc.1 <0.4.0-0"
       ],
       "title": {
         "zh": "工作区",
@@ -34,14 +34,14 @@
         "en": "Create a workspace by name or open an existing project folder on the server."
       },
       "recommended": true,
-      "file": "hhhhenrry-dsh-plugin-workspace-0.1.0-alpha.1-30c0686f4a1c0fde5f86d4b8db6ad43a20d40d6c1c57a9ff81e552693d5097aa.tgz",
-      "sha256": "30c0686f4a1c0fde5f86d4b8db6ad43a20d40d6c1c57a9ff81e552693d5097aa"
+      "file": "hhhhenrry-dsh-plugin-workspace-0.1.0-alpha.3-1d8f31e6eb2d716914dbcc43ed69d3c9a6cbc020417ec697ea9890676f82bd93.tgz",
+      "sha256": "1d8f31e6eb2d716914dbcc43ed69d3c9a6cbc020417ec697ea9890676f82bd93"
     },
     {
       "name": "@hhhhenrry/dsh-plugin-regenerate",
-      "version": "0.2.0-rc.1",
+      "version": "0.2.0-rc.3",
       "dsh": [
-        "0.3.0-rc.1"
+        ">=0.3.0-rc.1 <0.4.0-0"
       ],
       "title": {
         "zh": "编辑重发与重新生成",
@@ -52,14 +52,14 @@
         "en": "Edit or retry the latest text prompt in place, with the previous exchange available to review."
       },
       "recommended": false,
-      "file": "hhhhenrry-dsh-plugin-regenerate-0.2.0-rc.1-a3af9b8c4d31d9bd79706f05888f01e8d537d988af28e3d233671a4d043950aa.tgz",
-      "sha256": "a3af9b8c4d31d9bd79706f05888f01e8d537d988af28e3d233671a4d043950aa"
+      "file": "hhhhenrry-dsh-plugin-regenerate-0.2.0-rc.3-4629c318f638cf3d25f42ec537f9586596a6843d61b4148dd8841df3b99c8749.tgz",
+      "sha256": "4629c318f638cf3d25f42ec537f9586596a6843d61b4148dd8841df3b99c8749"
     },
     {
       "name": "@hhhhenrry/dsh-plugin-compaction-model",
       "version": "0.1.0",
       "dsh": [
-        "0.3.0-rc.1"
+        ">=0.3.0-rc.1 <0.4.0-0"
       ],
       "title": {
         "zh": "上下文压缩模型",
@@ -77,7 +77,7 @@
       "name": "@hhhhenrry/dsh-plugin-exa-search",
       "version": "0.1.0",
       "dsh": [
-        "0.3.0-rc.1"
+        ">=0.3.0-rc.1 <0.4.0-0"
       ],
       "title": {
         "zh": "Exa 网页搜索",
@@ -95,7 +95,7 @@
       "name": "@hhhhenrry/dsh-plugin-deliver-response",
       "version": "0.1.0",
       "dsh": [
-        "0.3.0-rc.1"
+        ">=0.3.0-rc.1 <0.4.0-0"
       ],
       "title": {
         "zh": "回复交付",

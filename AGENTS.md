@@ -27,11 +27,9 @@
 
 ## 构建与验证
 
-```powershell
-.\gradlew.bat test :app:assembleRelease --console=plain
-```
+日常编译、测试默认交给 GitHub Actions 的 `Verify Dalapp`。本机默认只改代码、做轻量检查和查看云端结果。需要本机重编译、跑测试或开模拟器时先与主人确认。
 
-改完必须跑这条，测试全过、release 能打包才算完成。
+获准推送后使用非 `main` 开发分支，按提交 SHA 确认测试、未签名 Release 和 Debug 构建结果。未推送或未跑完时明确标记云端待验证。验证流程不使用正式签名密钥，不发版。调试包仅供测试，独立应用 ID，临时签名可能随运行变化。具体步骤见 [verify.yml](.github/workflows/verify.yml)。
 
 ## 发布
 

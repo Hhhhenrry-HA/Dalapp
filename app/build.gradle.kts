@@ -53,7 +53,11 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (providers.gradleProperty("verifyUnsigned").orNull == "true") {
+                null
+            } else {
+                signingConfigs.getByName("release")
+            }
         }
         debug {
             applicationIdSuffix = ".debug"

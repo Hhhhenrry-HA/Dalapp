@@ -17,6 +17,7 @@ internal data class WebDevice(
     val maintenance: Maintenance? = null,
     val catalog: String? = null,
     val pendingInstall: String? = null,
+    val dismissedCompatibility: String? = null,
 )
 
 // A decision applies to this device and this exact catalog, not to arbitrary replacement sources.

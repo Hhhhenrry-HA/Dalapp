@@ -110,6 +110,16 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk "dist/dalapp-${TAG_NAME}.apk"
           ls -lh dist
 
+      - name: Upload failed test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-test-reports
+          path: |
+            **/build/test-results/**/TEST-*.xml
+            **/build/reports/tests/**
+          retention-days: 7
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:

@@ -21,6 +21,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.rememberCoroutineScope
+import com.henry.dalapp.ui.components.TranscriptJumps
+import com.henry.dalapp.ui.components.jumpToTranscriptEnd
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -294,8 +298,10 @@ private fun Transcript(
     onRetrySend: (String) -> Unit,
     onDiscardSend: (String) -> Unit,
 ) {
-    val listState = rememberLazyListState()
     val itemCount = view.entries.size + outgoing.size
+    val lastIndex = itemCount - 1 + if (view.hasOlder || loadingOlder) 1 else 0
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = lastIndex.coerceAtLeast(0))
+    val scope = rememberCoroutineScope()
     val lastEntry = view.entries.lastOrNull()
     val tail = (lastEntry as? DshEntry.Assistant)?.let { it.text.length + it.reasoning.length + it.toolCalls.size } ?: 0
     // 是否跟随最新内容：只由用户自己的滑动改变（滑到底部重新跟随）。
@@ -305,8 +311,8 @@ private fun Transcript(
         snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
             .collect { (scrolling, canScrollForward) -> if (scrolling) follow = !canScrollForward }
     }
-    LaunchedEffect(itemCount, tail, viewportKey) {
-        if (follow && itemCount > 0) listState.scrollToItem(listState.layoutInfo.totalItemsCount - 1, Int.MAX_VALUE)
+    LaunchedEffect(itemCount, lastIndex, tail, viewportKey) {
+        if (follow && itemCount > 0) listState.jumpToTranscriptEnd(lastIndex)
     }
     // 用户往上翻到顶时加载更早的（内容不满一屏时用顶部按钮）
     val atTop by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
@@ -314,51 +320,68 @@ private fun Transcript(
         if (atTop && !follow && view.hasOlder) onLoadOlder()
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        if (view.hasOlder || loadingOlder) {
-            item(key = "older") {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    if (loadingOlder) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    else TextButton(onClick = onLoadOlder) { Text("加载更早的消息") }
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            if (view.hasOlder || loadingOlder) {
+                item(key = "older") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        if (loadingOlder) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        else TextButton(onClick = onLoadOlder) { Text("加载更早的消息") }
+                    }
                 }
             }
-        }
-        items(view.entries, key = { "e${it.seq}-${(it as? DshEntry.Assistant)?.live}" }) { entry ->
-            when (entry) {
-                is DshEntry.User -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-                    UserMessageBubble(text = entry.text, onClick = {})
+            items(view.entries, key = { "e${it.seq}-${(it as? DshEntry.Assistant)?.live}" }) { entry ->
+                when (entry) {
+                    is DshEntry.User -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                        UserMessageBubble(text = entry.text, onClick = {})
+                    }
+                    is DshEntry.Assistant -> RemoteAssistant(entry, view, running)
+                    is DshEntry.TurnEnded -> ChatNotice(
+                        text = when (entry.reason) {
+                            DshTurnEndReason.ABORTED -> "已停止"
+                            DshTurnEndReason.ERROR -> "出错了" + (entry.detail?.let { "：$it" } ?: "")
+                            DshTurnEndReason.MAX_TOKENS -> "回复达到长度上限"
+                            DshTurnEndReason.BLOCKED -> "这一轮被拦下，没有继续"
+                        },
+                        isError = entry.reason == DshTurnEndReason.ERROR,
+                    )
                 }
-                is DshEntry.Assistant -> RemoteAssistant(entry, view, running)
-                is DshEntry.TurnEnded -> ChatNotice(
-                    text = when (entry.reason) {
-                        DshTurnEndReason.ABORTED -> "已停止"
-                        DshTurnEndReason.ERROR -> "出错了" + (entry.detail?.let { "：$it" } ?: "")
-                        DshTurnEndReason.MAX_TOKENS -> "回复达到长度上限"
-                        DshTurnEndReason.BLOCKED -> "这一轮被拦下，没有继续"
-                    },
-                    isError = entry.reason == DshTurnEndReason.ERROR,
-                )
             }
-        }
-        items(outgoing, key = { "o${it.requestId}" }) { message ->
-            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
-                UserMessageBubble(text = message.text, onClick = {})
-                if (message.failed == null) {
-                    Text("发送中…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    Text(message.failed, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
-                    Row {
-                        TextButton(onClick = { onDiscardSend(message.requestId) }) { Text("放弃") }
-                        TextButton(onClick = { onRetrySend(message.requestId) }) { Text("重试") }
+            items(outgoing, key = { "o${it.requestId}" }) { message ->
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+                    UserMessageBubble(text = message.text, onClick = {})
+                    if (message.failed == null) {
+                        Text("发送中…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        Text(message.failed, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                        Row {
+                            TextButton(onClick = { onDiscardSend(message.requestId) }) { Text("放弃") }
+                            TextButton(onClick = { onRetrySend(message.requestId) }) { Text("重试") }
+                        }
                     }
                 }
             }
         }
+        TranscriptJumps(
+            list = listState,
+            modifier = Modifier.align(Alignment.BottomEnd),
+            topLabel = if (view.hasOlder) "跳到已加载消息顶部" else "回到顶部",
+            onTop = {
+                follow = false
+                listState.requestScrollToItem(0)
+            },
+            onBottom = {
+                scope.launch {
+                    listState.jumpToTranscriptEnd(lastIndex)
+                    follow = true
+                }
+            },
+        )
     }
 }
 

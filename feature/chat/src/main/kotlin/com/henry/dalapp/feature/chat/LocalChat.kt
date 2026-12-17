@@ -342,11 +342,15 @@ class LocalChat(
 
     suspend fun openNotification(id: String): Boolean {
         if (repo.getConversation(id) == null) return false
-        switchTo(id)
+        selectConversation(id)
         return true
     }
 
-    fun selectConversation(id: String) = switchTo(id)
+    fun selectConversation(id: String) {
+        session.jumpToMessage.value = null
+        readingPositions.openLatest = id
+        switchTo(id)
+    }
     fun startNewConversation() = switchTo(null)
 
     private fun switchTo(id: String?) {
@@ -1071,7 +1075,8 @@ class LocalChat(
     suspend fun searchMessages(query: String): List<MessageSearchHit> = repo.searchMessages(query)
 
     fun openSearchHit(hit: MessageSearchHit) {
-        selectConversation(hit.conversationId)
+        readingPositions.openLatest = null
+        switchTo(hit.conversationId)
         session.jumpToMessage.value = hit.messageId
     }
 

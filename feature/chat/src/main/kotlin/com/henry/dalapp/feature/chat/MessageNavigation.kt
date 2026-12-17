@@ -1,19 +1,8 @@
 package com.henry.dalapp.feature.chat
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.gestures.animateScrollBy
-import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import com.henry.dalapp.ui.components.TranscriptJumps
+import com.henry.dalapp.ui.components.jumpToTranscriptEnd
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -29,10 +18,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.unit.dp
 import com.henry.dalapp.storage.ReadingMark
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
@@ -43,6 +28,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class ChatReadingPositions(private val persist: (ReadingMark) -> Unit = {}) {
+    internal var openLatest by mutableStateOf<String?>(null)
     private val positions = mutableMapOf<String, ReadingPosition>()
 
     internal fun restore(marks: List<ReadingMark>) {
@@ -84,7 +70,6 @@ internal class LocalMessageNavigation(
     internal var followEnd by mutableStateOf(saved == null || saved.atEnd)
     internal var seenReply by mutableStateOf(saved?.seenReply)
     internal var unread by mutableStateOf(false)
-    internal var showReturn by mutableStateOf(false)
     internal var returning by mutableStateOf(false)
 
     val gestureModifier = Modifier.nestedScroll(object : NestedScrollConnection {
@@ -98,25 +83,14 @@ internal class LocalMessageNavigation(
     })
 }
 
-// A null overflow means the last message is still off screen. Unread state never changes the target or visibility.
-internal fun showReturnToBottom(canScrollForward: Boolean, overflow: Int?, margin: Int): Boolean =
-    canScrollForward && (overflow == null || overflow > margin)
+// A saved index can refer to a different message after a branch change or deletion.
+internal fun readingAnchor(saved: ReadingPosition?, explicitOpen: Boolean, anchorIndex: Int): Int? =
+    anchorIndex.takeIf { !explicitOpen && saved != null && !saved.atEnd && it >= 0 }
 
 private fun LazyListState.endOverflow(lastId: String): Int? {
     val layout = layoutInfo
     val last = layout.visibleItemsInfo.lastOrNull()?.takeIf { it.key == lastId } ?: return null
     return (last.offset + last.size + layout.afterContentPadding - layout.viewportEndOffset).coerceAtLeast(0)
-}
-
-private suspend fun LazyListState.goToEnd(index: Int, id: String, animate: Boolean = false) {
-    // When the last reply is already visible, move only forward from the current offset.
-    if (endOverflow(id) == null) scrollToItem(index)
-    val overflow = endOverflow(id) ?: return
-    if (overflow > 0) {
-        // Avoid animating through an entire multi-screen answer.
-        if (animate && overflow <= layoutInfo.viewportSize.height) animateScrollBy(overflow.toFloat())
-        else scrollBy(overflow.toFloat())
-    }
 }
 
 private fun List<AgentMessage>.latestReply() = lastOrNull { it.role == MessageRole.ASSISTANT }
@@ -134,32 +108,38 @@ internal fun rememberMessageNavigation(
     onSearchLanded: () -> Unit,
 ): LocalMessageNavigation = key(positions, conversationId) {
     val saved = remember(positions, conversationId) { positions[conversationId] }
-    val navigation = remember(positions, conversationId) { LocalMessageNavigation(LazyListState(), saved) }
+    val explicitOpen = conversationId != null && positions.openLatest == conversationId
+    val navigation = remember(positions, conversationId) {
+        val startAtEnd = searchMessageId == null && (explicitOpen || saved == null || saved.atEnd)
+        val first = if (startAtEnd) messages.lastIndex.coerceAtLeast(0) else 0
+        LocalMessageNavigation(LazyListState(first), saved)
+    }
     val list = navigation.listState
     val currentMessages by rememberUpdatedState(messages)
     val currentTimeline by rememberUpdatedState(timeline)
     val reply by rememberUpdatedState(remember(messages) { messages.latestReply() })
     val currentSearch by rememberUpdatedState(searchMessageId)
     val searchLanded by rememberUpdatedState(onSearchLanded)
-    val margin = with(LocalDensity.current) { 80.dp.roundToPx() }
-
-    LaunchedEffect(navigation) {
+    LaunchedEffect(navigation, explicitOpen) {
+        if (navigation.ready && !explicitOpen) return@LaunchedEffect
         val initial = snapshotFlow { currentMessages }.first { it.isNotEmpty() }
-        if (currentSearch == null) {
-            when {
-                saved == null || saved.atEnd && saved.seenReply == initial.latestReply() ->
-                    list.goToEnd(initial.lastIndex, initial.last().id)
-                else -> {
-                    val anchor = currentTimeline.anchor(saved.messageId)
-                    val anchorIndex = initial.indexOfFirst { it.id == anchor }
-                    val index = if (anchorIndex >= 0) anchorIndex else saved.index.coerceIn(initial.indices)
-                    list.scrollToItem(index, if (anchorIndex >= 0 && anchor == saved.messageId) saved.offset else 0)
-                    navigation.followEnd = false
+        try {
+            if (currentSearch == null) {
+                val anchor = saved?.takeUnless { explicitOpen || it.atEnd }?.let { currentTimeline.anchor(it.messageId) }
+                val index = readingAnchor(saved, explicitOpen,
+                    if (anchor == null) -1 else initial.indexOfFirst { it.id == anchor })
+                navigation.followEnd = index == null
+                if (index == null) {
+                    list.jumpToTranscriptEnd(initial.lastIndex)
+                } else {
+                    list.scrollToItem(index, if (saved != null && anchor == saved.messageId) saved.offset else 0)
                 }
             }
+        } finally {
+            // A drag may cancel an in-flight scroll. Never leave navigation waiting forever.
+            navigation.ready = true
+            if (explicitOpen && positions.openLatest == conversationId) positions.openLatest = null
         }
-        if (saved == null) navigation.seenReply = initial.latestReply()
-        navigation.ready = true
     }
 
     LaunchedEffect(navigation, searchMessageId) {
@@ -167,10 +147,11 @@ internal fun rememberMessageNavigation(
         navigation.returning = false
         navigation.followEnd = false
         val index = snapshotFlow {
-            if (navigation.ready && !list.isScrollInProgress) currentMessages.indexOfFirst { it.id == target } else -1
+            val anchor = currentTimeline.anchor(target)
+            if (navigation.ready && !list.isScrollInProgress) currentMessages.indexOfFirst { it.id == anchor } else -1
         }.first { it >= 0 }
         list.scrollToItem(index)
-        navigation.highlightedMessageId = target
+        navigation.highlightedMessageId = currentTimeline.anchor(target)
         searchLanded()
     }
     val highlighted = navigation.highlightedMessageId
@@ -184,8 +165,7 @@ internal fun rememberMessageNavigation(
     LaunchedEffect(navigation, navigation.returning) {
         if (!navigation.returning) return@LaunchedEffect
         try {
-            val last = currentMessages.lastOrNull() ?: return@LaunchedEffect
-            list.goToEnd(currentMessages.lastIndex, last.id, animate = true)
+            list.jumpToTranscriptEnd(currentMessages.lastIndex)
             navigation.followEnd = true
         } finally {
             navigation.returning = false
@@ -208,25 +188,23 @@ internal fun rememberMessageNavigation(
         }.collect { target ->
             if (target != null && navigation.followEnd && currentSearch == null) {
                 // A higher-priority user drag can cancel the scroll without ending the collector.
-                coroutineScope { launch { list.goToEnd(target.first, target.second) }.join() }
+                coroutineScope { launch { list.jumpToTranscriptEnd(target.first) }.join() }
             }
         }
     }
 
-    LaunchedEffect(navigation, margin) {
+    LaunchedEffect(navigation) {
         snapshotFlow {
             val messagesNow = currentMessages
             val viewport = list.layoutInfo
             val matchingLayout = messagesNow.isNotEmpty() && viewport.totalItemsCount == messagesNow.size &&
                 viewport.visibleItemsInfo.any { messagesNow.getOrNull(it.index)?.id == it.key }
             if (navigation.ready && matchingLayout) {
-                val overflow = list.endOverflow(messagesNow.last().id)
-                Viewport(!list.canScrollForward, showReturnToBottom(list.canScrollForward, overflow, margin),
+                Viewport(!list.canScrollForward,
                     list.isScrollInProgress || navigation.returning || currentSearch != null, reply)
             } else null
         }.collect { viewport ->
             if (viewport == null) return@collect
-            navigation.showReturn = viewport.showReturn
             if (viewport.atEnd && !viewport.moving) {
                 navigation.followEnd = true
                 navigation.seenReply = viewport.reply
@@ -253,23 +231,19 @@ internal fun rememberMessageNavigation(
     navigation
 }
 
-private data class Viewport(val atEnd: Boolean, val showReturn: Boolean, val moving: Boolean, val reply: ReplyMarker?)
+private data class Viewport(val atEnd: Boolean, val moving: Boolean, val reply: ReplyMarker?)
 
 @Composable
 internal fun MessageNavigation(navigation: LocalMessageNavigation, modifier: Modifier = Modifier) {
-    // The button is a sibling over the list. Its visibility cannot change the scroll range.
-    AnimatedVisibility(navigation.showReturn, modifier, enter = fadeIn(), exit = fadeOut()) {
-        val colors = MaterialTheme.colorScheme
-        val unread = navigation.unread
-        Surface(
-            onClick = { navigation.returning = true },
-            modifier = Modifier.padding(8.dp).size(48.dp).semantics { if (unread) stateDescription = "有新回复" },
-            shape = CircleShape,
-            color = if (unread) colors.primaryContainer else colors.surfaceContainerHigh,
-            contentColor = if (unread) colors.onPrimaryContainer else colors.onSurfaceVariant,
-            shadowElevation = 2.dp,
-        ) {
-            Icon(Icons.Rounded.ArrowDownward, "回到底部", Modifier.padding(12.dp))
-        }
-    }
+    TranscriptJumps(
+        list = navigation.listState,
+        modifier = modifier,
+        unread = navigation.unread,
+        onTop = {
+            navigation.returning = false
+            navigation.followEnd = false
+            navigation.listState.requestScrollToItem(0)
+        },
+        onBottom = { navigation.returning = true },
+    )
 }

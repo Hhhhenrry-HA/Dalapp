@@ -39,6 +39,7 @@ internal fun AddonPanel(device: WebDevice, state: AddonManager, reload: () -> Un
     val features = if (optional) state.extras else state.core
     val selected = if (optional) features.filter { it.name in state.selected && it.available(state.version, state.inventory[it.name]) } else emptyList()
     val failed = state.problem != 0 || state.sourceProblem || state.source == null
+    val unmatched = !failed && !state.busy && features.isNotEmpty() && features.none { it.compatible(state.version) }
     val title = when {
         optional -> R.string.addon_optional
         consent || (state.authorized && active != null) -> R.string.addon_prepare
@@ -85,7 +86,11 @@ internal fun AddonPanel(device: WebDevice, state: AddonManager, reload: () -> Un
                         state.needsAttention -> R.string.addon_service_attention
                         else -> R.string.addon_service_healthy
                     }
-                    Text(stringResource(summary), style = styles.bodyMedium, color = colors.onSurfaceVariant)
+                    val summaryText = if (unmatched) {
+                        stringResource(R.string.addon_unverified, state.version,
+                            features.flatMap { it.dsh }.distinct().joinToString("、"))
+                    } else stringResource(summary)
+                    Text(summaryText, style = styles.bodyMedium, color = colors.onSurfaceVariant)
                     if (consent) state.source?.let { source ->
                         Text(stringResource(R.string.addon_consent_source, source.toString()), Modifier.padding(top = 8.dp),
                             style = styles.bodySmall, color = colors.onSurfaceVariant)
@@ -121,7 +126,8 @@ internal fun AddonPanel(device: WebDevice, state: AddonManager, reload: () -> Un
                         }
                         state.busy -> Unit
                         failed -> Button(onClick = { state.refresh(true) }) { Text(stringResource(R.string.addon_refresh)) }
-                        !optional && !state.authorized -> Button(onClick = state::requestConsent) { Text(stringResource(R.string.addon_authorize)) }
+                        unmatched -> Button(onClick = { state.refresh(true) }) { Text(stringResource(R.string.addon_refresh)) }
+                        !optional && !state.authorized && state.canAuthorize -> Button(onClick = state::requestConsent) { Text(stringResource(R.string.addon_authorize)) }
                         !optional && state.repairable -> Button(onClick = state::repair) { Text(stringResource(R.string.addon_repair)) }
                         selected.isNotEmpty() && state.canInstall -> Button(onClick = { state.run(selected, AddonAction.INSTALL) }) {
                             Text(stringResource(R.string.addon_install, selected.size))
@@ -181,8 +187,7 @@ private fun AddonRow(state: AddonManager, p: Addon, optional: Boolean, showActio
             Text(title, style = styles.titleSmall)
             Text(p.description.getValue("zh"), style = styles.bodySmall, color = colors.onSurfaceVariant)
             val status = when {
-                !supported -> R.string.addon_incompatible
-                installed == null -> R.string.addon_not_installed
+                installed == null -> if (supported) R.string.addon_not_installed else R.string.addon_incompatible
                 installed.broken -> R.string.addon_broken
                 !installed.enabled -> R.string.addon_disabled
                 state.needsUpdate(p) -> R.string.addon_update_available
@@ -191,6 +196,9 @@ private fun AddonRow(state: AddonManager, p: Addon, optional: Boolean, showActio
             }
             Text(stringResource(status), style = styles.labelMedium,
                 color = if (supported && installed != null && installed.enabled && !installed.broken) colors.primary else colors.onSurfaceVariant)
+            if (installed != null && !supported && !state.sourceProblem && state.source != null) {
+                Text(stringResource(R.string.addon_incompatible), style = styles.bodySmall, color = colors.onSurfaceVariant)
+            }
             val note = state.outcomes[p.name]
             if (note != null && note != R.string.addon_done) Text(stringResource(note), style = styles.bodySmall, color = colors.error)
         }

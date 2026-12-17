@@ -27,6 +27,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -108,7 +109,7 @@ fun SkillsScreen(
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
             item {
-                Button(onClick = onGenerate) {
+                FilledTonalButton(onClick = onGenerate) {
                     Icon(Icons.Rounded.AutoAwesome, contentDescription = null)
                     Text(stringResource(R.string.skills_generate), modifier = Modifier.padding(start = 8.dp))
                 }
@@ -140,8 +141,8 @@ fun SkillsScreen(
             title = { Text(stringResource(R.string.skills_delete)) },
             text = { Text(stringResource(R.string.skills_delete_confirm, skill.name)) },
             confirmButton = {
-                Button(onClick = { deleting = null; onDeleteSkill(skill) }) {
-                    Text(stringResource(R.string.skills_delete))
+                TextButton(onClick = { deleting = null; onDeleteSkill(skill) }) {
+                    Text(stringResource(R.string.skills_delete), color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text(stringResource(R.string.skills_cancel)) } },
@@ -193,10 +194,6 @@ private fun SkillRow(
                     enabled = enabled,
                 )
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.skills_edit)) },
-                        onClick = { menuOpen = false; onOpen() },
-                    )
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.skills_delete)) },
                         onClick = { menuOpen = false; onDelete() },

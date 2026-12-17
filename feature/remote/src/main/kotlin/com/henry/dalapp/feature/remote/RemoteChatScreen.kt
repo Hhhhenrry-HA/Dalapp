@@ -61,6 +61,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -113,7 +115,8 @@ fun RemoteChatScreen(
     ) {
         RemoteTopBar(
             title = chat?.transcript?.title ?: if (chat != null) RemoteCopy.UNTITLED else state.connection.name,
-            subtitle = state.connection.name,
+            // 未打开会话时标题已是连接名，不再重复
+            subtitle = if (chat != null) state.connection.name else null,
             status = state.status,
             onOpenDrawer = onOpenDrawer,
             onNewSession = onNewSession,
@@ -182,11 +185,27 @@ fun RemoteChatScreen(
 @Composable
 private fun RemoteTopBar(
     title: String,
-    subtitle: String,
+    subtitle: String?,
     status: DshLinkStatus,
     onOpenDrawer: () -> Unit,
     onNewSession: () -> Unit,
 ) {
+    val statusColor = when (status) {
+        DshLinkStatus.Connected -> MaterialTheme.colorScheme.primary
+        DshLinkStatus.Connecting, is DshLinkStatus.Reconnecting -> MaterialTheme.colorScheme.tertiary
+        DshLinkStatus.Unauthorized -> MaterialTheme.colorScheme.error
+    }
+    val statusLabel = when (status) {
+        DshLinkStatus.Connected -> "已连接"
+        DshLinkStatus.Connecting -> "连接中"
+        is DshLinkStatus.Reconnecting -> "重连中"
+        DshLinkStatus.Unauthorized -> "登录已失效"
+    }
+    // 未连接好时把状态写成文字，不只靠颜色；已连接时只在状态点上提供无障碍描述
+    val connected = status == DshLinkStatus.Connected
+    val statusText = listOfNotNull(subtitle, statusLabel.takeIf { !connected })
+        .joinToString(" · ")
+        .ifEmpty { null }
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -199,18 +218,19 @@ private fun RemoteTopBar(
                     Modifier
                         .size(7.dp)
                         .clip(CircleShape)
-                        .background(
-                            if (status == DshLinkStatus.Connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                        ),
+                        .background(statusColor)
+                        .then(if (connected) Modifier.semantics { contentDescription = statusLabel } else Modifier),
                 )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    "远程 · $subtitle",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (statusText != null) {
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
         TextButton(onClick = onNewSession) { Text("新会话") }

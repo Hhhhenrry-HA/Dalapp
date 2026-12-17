@@ -1,13 +1,25 @@
 package com.henry.dalapp.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -20,19 +32,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -43,7 +55,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -71,6 +82,13 @@ import com.henry.dalapp.ui.components.DalappIconButton
 import com.henry.dalapp.ui.components.DalappSpacing
 import com.henry.dalapp.ui.navigation.Route
 
+/** Neutral fills keep the drawer calm under any wallpaper-derived palette. */
+@Composable
+private fun drawerSelected() = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+
+@Composable
+private fun drawerFill() = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f)
+
 @Composable
 internal fun DalappDrawerContent(
     state: ShellUiState,
@@ -88,9 +106,11 @@ internal fun DalappDrawerContent(
     onNewRemoteSession: () -> Unit,
     onNavigate: (Route) -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     ModalDrawerSheet(
         modifier = Modifier.width(316.dp),
-        drawerContainerColor = MaterialTheme.colorScheme.surface,
+        drawerContainerColor = colors.surfaceContainerLowest,
+        windowInsets = WindowInsets(0),
     ) {
         Column(
             modifier = Modifier
@@ -98,41 +118,46 @@ internal fun DalappDrawerContent(
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(horizontal = DalappSpacing.Page, vertical = DalappSpacing.Medium),
+                .padding(horizontal = 12.dp),
         ) {
-            if (remoteHint == null) {
-                ModeSwitcher(
-                    localName = state.settings.assistantName,
-                    connections = remoteConnections,
-                    activeId = remote?.connection?.id,
-                    onSelect = onSelectMode,
-                    onAddRemote = { onNavigate(Route.RemoteConnect) },
-                    onManageRemote = { onNavigate(Route.RemoteConnect) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            Surface(
-                onClick = if (remote != null) onNewRemoteSession else onNewChat,
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget),
+            // One compact header row: who you are talking to, and a new-chat button.
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                if (remoteHint == null) {
+                    ModeSwitcher(
+                        localName = state.settings.assistantName,
+                        connections = remoteConnections,
+                        activeId = remote?.connection?.id,
+                        onSelect = onSelectMode,
+                        onAddRemote = { onNavigate(Route.RemoteConnect) },
+                        onManageRemote = { onNavigate(Route.RemoteConnect) },
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Text(
+                        state.settings.assistantName,
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                    )
+                }
+                val newLabel = if (remote != null) "新建会话" else "新建对话"
+                FilledTonalIconButton(
+                    onClick = if (remote != null) onNewRemoteSession else onNewChat,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = drawerFill(), contentColor = colors.onSurface),
+                    modifier = Modifier.size(DalappSpacing.TouchTarget),
                 ) {
-                    Icon(Icons.Rounded.Add, null, Modifier.size(22.dp))
-                    Text(if (remote != null) "新建会话" else "新建对话", style = MaterialTheme.typography.titleMedium)
+                    Icon(Icons.Rounded.EditNote, contentDescription = newLabel, modifier = Modifier.size(24.dp))
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
-
             if (remote != null) {
+                SectionLabel("会话")
                 LazyColumn(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     remoteSessionItems(remote, onOpenRemoteSession)
                 }
@@ -148,18 +173,17 @@ internal fun DalappDrawerContent(
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (remote == null) {
-                    EnvironmentButton(state, remoteHint, { onNavigate(Route.Environments) }, Modifier.weight(1f))
+                    EnvironmentButton(state, { onNavigate(Route.Environments) }, Modifier.weight(1f))
                 } else {
                     Spacer(Modifier.weight(1f))
                 }
                 BadgedBox(badge = { if (updateAvailable) Badge() }) {
                     DalappIconButton(Icons.Rounded.Settings, if (updateAvailable) "设置，有新版本" else "设置",
-                        { onNavigate(Route.Settings) })
+                        { onNavigate(Route.Settings) }, tint = colors.onSurfaceVariant)
                 }
             }
         }
@@ -167,37 +191,50 @@ internal fun DalappDrawerContent(
 }
 
 @Composable
-private fun EnvironmentButton(state: ShellUiState, remoteHint: String?, onClick: () -> Unit, modifier: Modifier) {
+private fun SectionLabel(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 12.dp, top = 12.dp, bottom = 4.dp).semantics { heading() },
+    )
+}
+
+@Composable
+private fun EnvironmentButton(state: ShellUiState, onClick: () -> Unit, modifier: Modifier) {
     val environment = state.workspaceStatus
     val colors = MaterialTheme.colorScheme
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
-        color = colors.surfaceContainerLow,
-        modifier = modifier.heightIn(min = DalappSpacing.TouchTarget),
+    val icon = when (environment.kind) {
+        EnvironmentKind.LOCAL_WORKSPACE -> Icons.Rounded.PhoneAndroid
+        EnvironmentKind.LOCAL_LINUX -> Icons.Rounded.Terminal
+        EnvironmentKind.SSH_REMOTE -> Icons.Rounded.Dns
+    }
+    // Avoid "本机工作区 / 本机工作区" when the environment keeps its default name.
+    val kind = environment.kind.labelZh.takeIf { it != environment.name }
+    val status = if (environment.ready) kind else listOfNotNull(kind, "未就绪").joinToString(" · ")
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick, role = Role.Button)
+            .heightIn(min = DalappSpacing.TouchTarget)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = listOfNotNull("执行环境", environment.name, status).joinToString("，")
+            },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Icon(Icons.Rounded.Terminal, null, Modifier.size(20.dp), tint = colors.primary)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("执行环境", style = MaterialTheme.typography.titleMedium)
+        Icon(icon, null, Modifier.size(20.dp), tint = if (environment.ready) colors.onSurfaceVariant else colors.error)
+        Column(Modifier.weight(1f)) {
+            Text(environment.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (status != null) {
                 Text(
-                    listOfNotNull("手机", "SSH", remoteHint).joinToString(" · "),
-                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                    status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (environment.ready) colors.onSurfaceVariant else colors.error,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                if (!environment.ready || environment.kind == EnvironmentKind.SSH_REMOTE) {
-                    Text(
-                        if (environment.ready) "当前 SSH · ${environment.name}" else "${environment.name} · 未就绪",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (environment.ready) colors.primary else colors.error,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
-            Icon(Icons.Rounded.ChevronRight, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
         }
     }
 }
@@ -224,87 +261,51 @@ private fun ColumnScope.LocalConversations(
     val closeDialog = { dialog = null }
 
     // 搜索入口：进全文搜索页。抽屉里不放输入框——抽屉打开时会把焦点移进来，输入框会抢到焦点弹出键盘。
-    Surface(
-        onClick = { onNavigate(Route.Search) },
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget),
+    Row(
+        modifier = Modifier
+            .padding(top = 4.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(drawerFill())
+            .clickable(onClick = { onNavigate(Route.Search) }, role = Role.Button)
+            .heightIn(min = 44.dp)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = DalappSpacing.Page, vertical = DalappSpacing.Medium),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Icon(
-                Icons.Rounded.Search,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                text = "搜索本机对话",
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("搜索", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 
-    Spacer(Modifier.height(8.dp))
+    SectionLabel("对话")
 
     val motion = MaterialTheme.motionScheme
     LazyColumn(
         modifier = Modifier.weight(1f),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        items(state.conversations, key = { it.id }) { conv ->
-            val selected = conv.id == state.currentConversation?.id
-            Row(
-                modifier = Modifier
-                    .animateItem(
-                        fadeInSpec = motion.fastEffectsSpec(),
-                        fadeOutSpec = motion.fastEffectsSpec(),
-                        placementSpec = motion.defaultSpatialSpec(),
-                    )
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .selectable(selected = selected, role = Role.Tab, onClick = { onSelectConversation(conv.id) })
-                        .heightIn(min = DalappSpacing.TouchTarget)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (conv.pinned) {
-                        Icon(
-                            Icons.Rounded.PushPin,
-                            contentDescription = stringResource(R.string.drawer_conversation_pinned),
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    Text(
-                        text = conv.title,
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                ConversationActions(
-                    title = conv.title,
-                    pinned = conv.pinned,
-                    onPin = { onPinConversation(conv.id) },
-                    onRename = { dialog = ConversationDialog.Rename(conv.id) },
-                    onDelete = { dialog = ConversationDialog.Delete(conv.id) },
-                )
+        if (state.conversations.isEmpty()) {
+            item(key = "empty") {
+                Text("还没有对话", style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(12.dp))
             }
+        }
+        items(state.conversations, key = { it.id }) { conv ->
+            ConversationRow(
+                title = conv.title,
+                pinned = conv.pinned,
+                selected = conv.id == state.currentConversation?.id,
+                modifier = Modifier.animateItem(
+                    fadeInSpec = motion.fastEffectsSpec(),
+                    fadeOutSpec = motion.fastEffectsSpec(),
+                    placementSpec = motion.defaultSpatialSpec(),
+                ),
+                onOpen = { onSelectConversation(conv.id) },
+                onPin = { onPinConversation(conv.id) },
+                onRename = { dialog = ConversationDialog.Rename(conv.id) },
+                onDelete = { dialog = ConversationDialog.Delete(conv.id) },
+            )
         }
     }
 
@@ -351,30 +352,80 @@ private fun ColumnScope.LocalConversations(
     }
 }
 
+/** Tap opens; long-press (or the accessibility actions) shows pin, rename and delete. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ConversationActions(
+private fun ConversationRow(
     title: String,
     pinned: Boolean,
+    selected: Boolean,
+    modifier: Modifier,
+    onOpen: () -> Unit,
     onPin: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    Box {
-        DalappIconButton(Icons.Rounded.MoreVert, stringResource(R.string.drawer_conversation_actions, title), { expanded = true })
+    val haptics = LocalHapticFeedback.current
+    val pinLabel = stringResource(if (pinned) R.string.drawer_conversation_unpin else R.string.drawer_conversation_pin)
+    val renameLabel = stringResource(R.string.drawer_conversation_rename)
+    val deleteLabel = stringResource(R.string.drawer_conversation_delete)
+    Box(modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(if (selected) drawerSelected() else Color.Transparent)
+                .combinedClickable(
+                    role = Role.Tab,
+                    onClick = onOpen,
+                    onLongClickLabel = stringResource(R.string.drawer_conversation_actions, title),
+                    onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); expanded = true },
+                )
+                .semantics {
+                    this.selected = selected
+                    customActions = listOf(
+                        CustomAccessibilityAction(pinLabel) { onPin(); true },
+                        CustomAccessibilityAction(renameLabel) { onRename(); true },
+                        CustomAccessibilityAction(deleteLabel) { onDelete(); true },
+                    )
+                }
+                .heightIn(min = 44.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (pinned) {
+                Icon(
+                    Icons.Rounded.PushPin,
+                    contentDescription = stringResource(R.string.drawer_conversation_pinned),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(
-                text = { Text(stringResource(if (pinned) R.string.drawer_conversation_unpin else R.string.drawer_conversation_pin)) },
+                text = { Text(pinLabel) },
                 leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
                 onClick = { expanded = false; onPin() },
             )
             DropdownMenuItem(
-                text = { Text(stringResource(R.string.drawer_conversation_rename)) },
+                text = { Text(renameLabel) },
                 leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
                 onClick = { expanded = false; onRename() },
             )
             DropdownMenuItem(
-                text = { Text(stringResource(R.string.drawer_conversation_delete), color = MaterialTheme.colorScheme.error) },
+                text = { Text(deleteLabel, color = MaterialTheme.colorScheme.error) },
                 leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
                 onClick = { expanded = false; onDelete() },
             )

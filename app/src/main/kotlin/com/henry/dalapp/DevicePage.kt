@@ -179,25 +179,30 @@ internal fun DevicePage(
                     TextButton(onClick = { leaveComposer(); switch() }, modifier = Modifier.weight(1f, fill = false).heightIn(min = 48.dp)) {
                         Text(device.name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Icon(Icons.Rounded.KeyboardArrowDown, stringResource(R.string.web_switch))
-                        if (manager?.needsAttention == true) {
-                            Spacer(Modifier.width(6.dp))
-                            Icon(Icons.Rounded.Warning, stringResource(R.string.addon_attention_badge),
-                                Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
-                        }
                     }
-                    Box {
-                        IconButton(onClick = {
-                            leaveComposer()
-                            menu = true
-                        }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.web_more)) }
-                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            DropdownMenuItem(text = { Text(stringResource(R.string.web_local)) }, onClick = { menu = false; backToLocal() })
-                            DropdownMenuItem(text = { Text(stringResource(R.string.web_recovery_title)) }, onClick = { menu = false; showRecovery = true })
-                            DropdownMenuItem(text = { Text(stringResource(R.string.addon_title)) }, enabled = displayed && manager != null,
-                                onClick = { menu = false; manager?.open(optional = false) })
-                            DropdownMenuItem(text = { Text(stringResource(R.string.addon_optional)) }, enabled = displayed && manager != null,
-                                onClick = { menu = false; manager?.open(optional = true) })
-                            DropdownMenuItem(text = { Text(stringResource(R.string.web_login)) }, onClick = { menu = false; login() })
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (displayed && manager?.needsAttention == true) {
+                            TextButton(onClick = { leaveComposer(); manager.open(optional = false) },
+                                modifier = Modifier.heightIn(min = 48.dp)) {
+                                Icon(Icons.Rounded.Info, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.addon_title), style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                        Box {
+                            IconButton(onClick = {
+                                leaveComposer()
+                                menu = true
+                            }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.web_more)) }
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                DropdownMenuItem(text = { Text(stringResource(R.string.web_local)) }, onClick = { menu = false; backToLocal() })
+                                DropdownMenuItem(text = { Text(stringResource(R.string.web_recovery_title)) }, onClick = { menu = false; showRecovery = true })
+                                DropdownMenuItem(text = { Text(stringResource(R.string.addon_title)) }, enabled = displayed && manager != null,
+                                    onClick = { menu = false; manager?.open(optional = false) })
+                                DropdownMenuItem(text = { Text(stringResource(R.string.addon_optional)) }, enabled = displayed && manager != null,
+                                    onClick = { menu = false; manager?.open(optional = true) })
+                                DropdownMenuItem(text = { Text(stringResource(R.string.web_login)) }, onClick = { menu = false; login() })
+                            }
                         }
                     }
                 }

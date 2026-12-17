@@ -264,13 +264,28 @@ fun WorkspaceScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = (if (openedFileIsMemory) "记忆 · " else "工作区 · ") + openedPath + if (hasUnsaved) " · 未保存" else "",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (hasUnsaved) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            // “未保存”单独放最前，路径只显示所在目录，截断时不会被挤掉。
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (hasUnsaved) {
+                                    Text(
+                                        text = "未保存",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 1,
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                Text(
+                                    text = (if (openedFileIsMemory) "记忆 · " else "工作区 · ") +
+                                        openedPath.substringBeforeLast('/', "").ifEmpty { "根目录" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                            }
                         }
                     },
                     navigationIcon = {

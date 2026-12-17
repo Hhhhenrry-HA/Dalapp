@@ -65,11 +65,30 @@ import kotlinx.coroutines.launch
 internal class ProviderEditorState : ViewModel() {
     var draft by mutableStateOf<ProviderProfile?>(null)
     var showModels by mutableStateOf(false)
+    /** Set by the discard dialog; the detail screen validates and saves the connection. */
+    var requestSave by mutableStateOf(false)
+    /** Snapshot taken when the editor opened; null for a brand-new profile. */
+    var original by mutableStateOf<ProviderProfile?>(null)
 
-    fun open(profile: ProviderProfile, showModels: Boolean) {
+    fun open(profile: ProviderProfile, showModels: Boolean, saved: Boolean) {
         draft = profile
+        original = if (saved) profile else null
         this.showModels = showModels
     }
+
+    fun close() {
+        draft = null
+        original = null
+    }
+
+    /** A new profile counts as changed once the user typed anything or added a model. */
+    val dirty: Boolean
+        get() {
+            val current = draft ?: return false
+            val base = original ?: return current.baseUrl.isNotBlank() || current.apiKey.isNotBlank() ||
+                current.name.isNotBlank() || current.models.isNotEmpty()
+            return current != base
+        }
 }
 
 @Composable
@@ -86,6 +105,7 @@ fun PresetsScreen(
     val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     var deletingProfile by remember { mutableStateOf<ProviderProfile?>(null) }
+    var confirmDiscard by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var saveFailed by remember { mutableStateOf(false) }
     val draft = editor.draft
@@ -108,17 +128,28 @@ fun PresetsScreen(
         }
     }
 
+    fun leaveEditor() {
+        confirmDiscard = false
+        saveFailed = false
+        editor.close()
+    }
+
     fun back() {
         if (saving) return
         saveFailed = false
-        if (draft == null) {
-            onBack()
-        } else if (editor.showModels) {
-            focus.clearFocus()
-            editor.showModels = false
-        } else {
-            editor.draft = null
+        focus.clearFocus()
+        when {
+            draft == null -> onBack()
+            // Step back to the connection form of a profile that is still being set up.
+            editor.showModels && editor.original == null -> editor.showModels = false
+            editor.dirty -> confirmDiscard = true
+            else -> leaveEditor()
         }
+    }
+
+    fun saveDraft(profile: ProviderProfile) = save {
+        onSaveProfile(profile, null)
+        leaveEditor()
     }
 
     // The app's navigation callback runs only after the profile is saved and the model is selected.
@@ -132,24 +163,31 @@ fun PresetsScreen(
             activePresetId = activePresetId,
             saving = saving,
             saveFailed = saveFailed,
+            saveRequested = editor.requestSave,
+            onSaveRequestHandled = { editor.requestSave = false },
             onChange = { editor.draft = it; saveFailed = false },
             onBack = ::back,
             onNext = { focus.clearFocus(); editor.showModels = true },
-            onSaveOnly = { profile ->
-                save {
-                    onSaveProfile(profile, null)
-                    editor.draft = null
-                }
-            },
+            dirty = editor.dirty,
+            onEditConnection = { focus.clearFocus(); editor.showModels = false },
+            onSaveOnly = ::saveDraft,
             onSaveAndUse = { profile, model ->
                 save {
                     onSaveProfile(profile, model.id)
                     onSelectPreset(profile.toPreset(model))
-                    editor.draft = null
+                    leaveEditor()
                 }
             },
             onFetchModels = onFetchModels,
         )
+        if (confirmDiscard) {
+            DiscardChangesDialog(
+                canSave = draft.models.isNotEmpty() || saved,
+                onKeepEditing = { confirmDiscard = false },
+                onDiscard = ::leaveEditor,
+                onSave = { confirmDiscard = false; editor.requestSave = true },
+            )
+        }
         return
     }
 
@@ -160,7 +198,7 @@ fun PresetsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                AddProviderButton { editor.open(ProviderProfile(name = "", baseUrl = ""), showModels = false) }
+                AddProviderButton { editor.open(ProviderProfile(name = "", baseUrl = ""), showModels = false, saved = false) }
             }
             if (saving || saveFailed) item { SaveStatus(saving, saveFailed) }
             items(profiles, key = { it.id }) { profile ->
@@ -186,7 +224,7 @@ fun PresetsScreen(
                         }
                     }
                     FilledTonalButton(
-                        onClick = { editor.open(profile, showModels = profile.models.isNotEmpty()) },
+                        onClick = { editor.open(profile, showModels = profile.models.isNotEmpty(), saved = true) },
                         enabled = !saving,
                         modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp),
                     ) { Text(stringResource(R.string.providers_manage_service)) }
@@ -225,6 +263,31 @@ fun PresetsScreen(
 }
 
 @Composable
+private fun DiscardChangesDialog(canSave: Boolean, onKeepEditing: () -> Unit, onDiscard: () -> Unit, onSave: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onKeepEditing,
+        title = { Text(stringResource(R.string.providers_discard_title)) },
+        text = { Text(stringResource(R.string.providers_discard_body)) },
+        confirmButton = {
+            if (canSave) {
+                TextButton(onClick = onSave, modifier = Modifier.sizeIn(minHeight = 48.dp)) {
+                    Text(stringResource(R.string.providers_save_and_leave))
+                }
+            } else {
+                TextButton(onClick = onKeepEditing, modifier = Modifier.sizeIn(minHeight = 48.dp)) {
+                    Text(stringResource(R.string.providers_keep_editing))
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDiscard, modifier = Modifier.sizeIn(minHeight = 48.dp)) {
+                Text(stringResource(R.string.providers_discard), color = MaterialTheme.colorScheme.error)
+            }
+        },
+    )
+}
+
+@Composable
 private fun AddProviderButton(onClick: () -> Unit) {
     Button(onClick = onClick, modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp)) {
         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.padding(end = 8.dp))
@@ -239,15 +302,18 @@ internal fun ProvidersPage(
     onBack: () -> Unit,
     backEnabled: Boolean = true,
     saveFailed: Boolean = false,
+    bottomBar: (@Composable () -> Unit)? = null,
+    snackbarHostState: SnackbarHostState? = null,
     content: @Composable (PaddingValues) -> Unit,
 ) {
-    val snackbar = remember { SnackbarHostState() }
+    val snackbar = snackbarHostState ?: remember { SnackbarHostState() }
     val saveFailureMessage = stringResource(R.string.providers_save_failed)
     LaunchedEffect(saveFailed) {
         if (saveFailed) snackbar.showSnackbar(saveFailureMessage, duration = SnackbarDuration.Long)
     }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = { bottomBar?.invoke() },
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(title)) },

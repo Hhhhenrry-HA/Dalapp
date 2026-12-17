@@ -22,8 +22,8 @@ android {
         applicationId = "com.henry.dalapp"
         minSdk = 26
         targetSdk = 37
-        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 8
-        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.0.8"
+        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 9
+        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.0.9"
     }
 
     signingConfigs {
@@ -53,7 +53,11 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (providers.gradleProperty("verifyUnsigned").orNull == "true") {
+                null
+            } else {
+                signingConfigs.getByName("release")
+            }
         }
         debug {
             applicationIdSuffix = ".debug"

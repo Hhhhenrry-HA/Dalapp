@@ -1,6 +1,6 @@
 // A loopback catalog for the throwaway 47811 host. Both the emulator and DSH download real release files.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { once } from 'node:events'
@@ -9,7 +9,9 @@ export async function startCatalog(adb, folder) {
   const port = 'tcp:47812'
   assert.ok(!adb('reverse', '--list').includes(port))
   const files = new Map([['/catalog.json',readFileSync(join(folder,'catalog.json'))]])
-  const { plugins } = JSON.parse(files.get('/catalog.json'))
+  const ranges = join(folder, 'catalog-v2.json')
+  if (existsSync(ranges)) files.set('/catalog-v2.json', readFileSync(ranges))
+  const { plugins } = JSON.parse(files.get('/catalog-v2.json') ?? files.get('/catalog.json'))
   assert.equal(plugins.length, 6)
   for (const {file} of plugins) {
     assert.match(file, /^[a-zA-Z0-9._-]+\.tgz$/)
@@ -18,7 +20,7 @@ export async function startCatalog(adb, folder) {
   let reads = 0
   const server = createServer((req,res)=>{
     const file = files.get(req.url)
-    if (req.url === '/catalog.json') reads++
+    if (file && (req.url === '/catalog.json' || req.url === '/catalog-v2.json')) reads++
     if (file) console.log('catalog',req.headers['user-agent']?.split('/')[0],req.url.slice(0,34))
     if (!file) { res.writeHead(404); res.end(); return }
     res.writeHead(200,{'Content-Type':req.url.endsWith('.json')?'application/json':'application/octet-stream','Content-Length':file.length})

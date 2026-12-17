@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +46,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.McpToolDescriptor
 import com.henry.dalapp.ui.components.*
@@ -61,6 +63,15 @@ fun McpServersScreen(
 ) {
     var editingServer by remember { mutableStateOf<McpServerConfig?>(null) }
     var loadingServerId by remember { mutableStateOf<String?>(null) }
+    var deletingServer by remember { mutableStateOf<McpServerConfig?>(null) }
+    val addServer: () -> Unit = {
+        editingServer = McpServerConfig(
+            name = "新 MCP 服务",
+            url = "https://",
+            headers = emptyMap(),
+            enabled = true,
+        )
+    }
 
     SubPageScaffold(
         title = "MCP 工具",
@@ -69,14 +80,7 @@ fun McpServersScreen(
             DalappIconButton(
                 icon = Icons.Rounded.Add,
                 label = "添加 MCP 服务",
-                onClick = {
-                    editingServer = McpServerConfig(
-                        name = "新 MCP 服务",
-                        url = "https://",
-                        headers = emptyMap(),
-                        enabled = true,
-                    )
-                },
+                onClick = addServer,
             )
         },
     ) { padding ->
@@ -96,6 +100,12 @@ fun McpServersScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Spacer(Modifier.height(16.dp))
+                    Button(onClick = addServer) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("添加 MCP 服务")
+                    }
                 }
             }
         } else {
@@ -148,7 +158,7 @@ fun McpServersScreen(
                                     text = "${tools.size} 个工具：${tools.take(5).joinToString(" · ") { it.remoteName }}" +
                                         if (tools.size > 5) " 等" else "",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
 
@@ -178,7 +188,10 @@ fun McpServersScreen(
                                     Spacer(Modifier.width(4.dp))
                                     Text("编辑")
                                 }
-                                TextButton(onClick = { onDeleteServer(server.id) }) {
+                                TextButton(
+                                    onClick = { deletingServer = server },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                ) {
                                     Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("删除")
@@ -192,14 +205,19 @@ fun McpServersScreen(
     }
 
     editingServer?.let { initial ->
+        val initialHeadersText = remember(initial) {
+            initial.headers.entries.joinToString("\n") { "${it.key}: ${it.value}" }
+        }
         var name by remember(initial) { mutableStateOf(initial.name) }
         var url by remember(initial) { mutableStateOf(initial.url) }
-        var headersText by remember(initial) {
-            mutableStateOf(initial.headers.entries.joinToString("\n") { "${it.key}: ${it.value}" })
-        }
+        var headersText by remember(initial) { mutableStateOf(initialHeadersText) }
+        var confirmDiscard by remember(initial) { mutableStateOf(false) }
+        val dirty = name != initial.name || url != initial.url || headersText != initialHeadersText
 
         AlertDialog(
-            onDismissRequest = { editingServer = null },
+            // 有改动时点外部不关闭（见 properties）；返回键走这里，先确认再放弃。
+            onDismissRequest = { if (dirty) confirmDiscard = true else editingServer = null },
+            properties = DialogProperties(dismissOnClickOutside = !dirty),
             title = { Text("配置 MCP 服务") },
             text = {
                 DalappDialogBody {
@@ -251,6 +269,44 @@ fun McpServersScreen(
             },
             dismissButton = {
                 TextButton(onClick = { editingServer = null }) { Text("取消") }
+            },
+        )
+
+        if (confirmDiscard) {
+            AlertDialog(
+                onDismissRequest = { confirmDiscard = false },
+                title = { Text("放弃更改？") },
+                text = { Text("名称、URL 和请求头的修改不会保存。") },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            confirmDiscard = false
+                            editingServer = null
+                        },
+                    ) { Text("放弃", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmDiscard = false }) { Text("继续编辑") }
+                },
+            )
+        }
+    }
+
+    deletingServer?.let { server ->
+        AlertDialog(
+            onDismissRequest = { deletingServer = null },
+            title = { Text("删除 MCP 服务？") },
+            text = { Text("删除「${server.name}」后无法恢复。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deletingServer = null
+                        onDeleteServer(server.id)
+                    },
+                ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingServer = null }) { Text("取消") }
             },
         )
     }

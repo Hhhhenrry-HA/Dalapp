@@ -55,6 +55,10 @@ internal class AddonManager(
     var optional by mutableStateOf(false); private set
     val core get() = catalog.plugins.filter { it.coreComponent }
     val extras get() = catalog.plugins.filterNot { it.coreComponent }
+    private var dismissedCompatibility by mutableStateOf(device.dismissedCompatibility)
+    private val compatibilityKey get() = "$version|$source"
+    val unmatched get() = core.isNotEmpty() && core.none { it.compatible(version) }
+    val canAuthorize get() = canInstall && core.any { it.compatible(version) }
     val needsAttention get() = !busy && (problem != 0 || sourceProblem || source == null ||
         core.any { !healthy(it) } || outcomes.values.any { it != R.string.addon_done })
     fun needsUpdate(p: Addon) = p.compatible(version) && p.isNewerThan(inventory[p.name]?.version)
@@ -103,7 +107,7 @@ internal class AddonManager(
         if (!busy) refresh(true)
     }
     fun requestConsent() {
-        if (busy || sourceProblem || source == null || problem != 0) return
+        if (!canAuthorize) return
         optional = false
         consent = true
         shown = true
@@ -113,7 +117,7 @@ internal class AddonManager(
         decision = value
     }
     private fun decide(allow: Boolean) {
-        if (busy || (allow && (!consent || sourceProblem || problem != 0))) return
+        if (busy || (allow && (!consent || !canAuthorize))) return
         val url = source ?: return
         checking = true
         scope.launch {
@@ -173,16 +177,30 @@ internal class AddonManager(
                 checkedPage = page
                 checkedAt = android.os.SystemClock.elapsedRealtime()
                 selected = emptySet()
-                if (!manual && currentDecision == null && !sourceProblem && url != null && core.any { it.compatible(version) }) {
+                val prompt = servicePrompt(core, version, currentDecision, dismissedCompatibility == compatibilityKey,
+                    checked = !manual && !sourceProblem && url != null)
+                if (prompt != ServicePrompt.NONE) {
                     optional = false
-                    consent = true
+                    consent = prompt == ServicePrompt.CONSENT
                     shown = true
                 } else if (!optional || !manual) maintain(repair)
             } catch (e: Exception) { problem = failure(e) }
             finally { checking = false }
         }
     }
-    fun dismiss() { shown = false; consent = false }
+    fun dismiss() {
+        shown = false
+        consent = false
+        // Acknowledging a version notice must never grant or decline maintenance.
+        if (!optional && unmatched && canInstall && dismissedCompatibility != compatibilityKey) {
+            val key = compatibilityKey
+            dismissedCompatibility = key
+            scope.launch {
+                try { store.changeDevice(device.root) { it.copy(dismissedCompatibility = key) } }
+                catch (_: IOException) { dismissedCompatibility = null }
+            }
+        }
+    }
     fun toggle(p: Addon) {
         if (canInstall && !p.coreComponent && p.available(version, inventory[p.name]))
             selected = if (p.name in selected) selected - p.name else selected + p.name

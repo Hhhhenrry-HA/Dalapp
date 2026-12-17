@@ -53,6 +53,7 @@ fun DiagnosticsScreen(
     onBack: () -> Unit,
 ) {
     var selectedLog by remember { mutableStateOf<RequestLogEntry?>(null) }
+    var confirmClear by remember { mutableStateOf(false) }
     val fmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
     SubPageScaffold(
@@ -60,7 +61,7 @@ fun DiagnosticsScreen(
         onBack = onBack,
         actions = {
             if (logs.isNotEmpty()) {
-                DalappIconButton(Icons.Rounded.DeleteSweep, "清空日志", onClearLogs)
+                DalappIconButton(Icons.Rounded.DeleteSweep, "清空日志", { confirmClear = true })
             }
         },
     ) { padding ->
@@ -174,6 +175,20 @@ fun DiagnosticsScreen(
             confirmButton = {
                 TextButton(onClick = { selectedLog = null }) { Text("关闭") }
             },
+        )
+    }
+
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text("清空请求日志？") },
+            text = { Text("将删除全部 ${logs.size} 条请求日志，无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = { confirmClear = false; onClearLogs() }) {
+                    Text("清空", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
         )
     }
 }

@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.memory
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,7 +19,9 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -39,6 +42,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.storage.MemoryDocEntity
 import com.henry.dalapp.ui.components.*
@@ -59,11 +63,33 @@ fun MemoryAndPersonaScreen(
     onDeleteMemory: (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    var nameDraft by remember(settings.assistantName) { mutableStateOf(settings.assistantName) }
-    var personaDraft by remember(settings.personaPrompt) { mutableStateOf(settings.personaPrompt) }
+    var nameDraft by remember { mutableStateOf(settings.assistantName) }
+    var personaDraft by remember { mutableStateOf(settings.personaPrompt) }
+    // 草稿最近一次同步时的设置值，用来判断草稿是否被手动编辑过。
+    var baseName by remember { mutableStateOf(settings.assistantName) }
+    var basePersona by remember { mutableStateOf(settings.personaPrompt) }
     var searchQuery by remember { mutableStateOf("") }
     var displayedMemories by remember(memories) { mutableStateOf(memories) }
-    var editingDoc by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var editingDoc by remember { mutableStateOf<MemoryEdit?>(null) }
+    var pendingDelete by remember { mutableStateOf<MemoryDocEntity?>(null) }
+    var discardPersona by remember { mutableStateOf(false) }
+    // 与 MemoryViewModel.savePersona 的规范化保持一致，保存后不会因首尾空白仍显示“未保存”。
+    val personaDirty = nameDraft.trim().ifBlank { "Dalapp" } != settings.assistantName ||
+        personaDraft.trim() != settings.personaPrompt
+    val leave: () -> Unit = { if (personaDirty) discardPersona = true else onBack() }
+    val newMemory: () -> Unit = { editingDoc = MemoryEdit("notes/preference.md", "# 我的偏好\n", isNew = true) }
+    BackHandler(enabled = personaDirty, onBack = leave)
+
+    // 外部设置变化时只同步未编辑的草稿，正在编辑的内容不被覆盖。
+    LaunchedEffect(settings.assistantName, settings.personaPrompt) {
+        val untouched = nameDraft == baseName && personaDraft == basePersona
+        if (untouched || !personaDirty) {
+            nameDraft = settings.assistantName
+            personaDraft = settings.personaPrompt
+        }
+        baseName = settings.assistantName
+        basePersona = settings.personaPrompt
+    }
 
     LaunchedEffect(searchQuery, memories) {
         displayedMemories = onSearchMemories(searchQuery)
@@ -71,9 +97,9 @@ fun MemoryAndPersonaScreen(
 
     SubPageScaffold(
         title = "记忆与人设",
-        onBack = onBack,
+        onBack = leave,
         actions = {
-            DalappIconButton(Icons.Rounded.Add, "新建记忆", { editingDoc = "notes/preference.md" to "# 我的偏好\n" })
+            DalappIconButton(Icons.Rounded.Add, "新建记忆", newMemory)
         },
     ) { padding ->
         LazyColumn(
@@ -106,8 +132,20 @@ fun MemoryAndPersonaScreen(
                             maxLines = 6,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        Button(onClick = { onSavePersona(nameDraft, personaDraft) }) {
-                            Text("保存身份设置")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
+                        ) {
+                            Button(enabled = personaDirty, onClick = { onSavePersona(nameDraft, personaDraft) }) {
+                                Text("保存身份设置")
+                            }
+                            if (personaDirty) {
+                                Text(
+                                    "未保存",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }
@@ -129,16 +167,27 @@ fun MemoryAndPersonaScreen(
 
             if (displayedMemories.isEmpty()) {
                 item {
-                    Text(
-                        text = if (searchQuery.isBlank()) "暂无记忆文件。" else "没有匹配的记忆。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (searchQuery.isBlank()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
+                            Text(
+                                text = "还没有记忆文件。可以把偏好、常用信息记成 Markdown。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FilledTonalButton(onClick = newMemory) { Text("新建记忆") }
+                        }
+                    } else {
+                        Text(
+                            text = "没有匹配的记忆。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             } else {
                 items(displayedMemories, key = { it.path }) { doc ->
                     Surface(
-                        onClick = { editingDoc = doc.path to doc.body },
+                        onClick = { editingDoc = MemoryEdit(doc.path, doc.body, isNew = false) },
                         shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier.fillMaxWidth(),
@@ -153,7 +202,7 @@ fun MemoryAndPersonaScreen(
                                     doc.path,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Text(
                                     doc.body.take(120).replace('\n', ' '),
@@ -163,7 +212,7 @@ fun MemoryAndPersonaScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            DalappIconButton(Icons.Rounded.DeleteOutline, "删除记忆 ${doc.title}", { onDeleteMemory(doc.path) })
+                            DalappIconButton(Icons.Rounded.DeleteOutline, "删除记忆 ${doc.title}", { pendingDelete = doc })
                         }
                     }
                 }
@@ -171,18 +220,63 @@ fun MemoryAndPersonaScreen(
         }
     }
 
-    editingDoc?.let { (initPath, initBody) ->
-        var pathDraft by remember(initPath) { mutableStateOf(initPath) }
-        var bodyDraft by remember(initPath) { mutableStateOf(initBody) }
+    pendingDelete?.let { doc ->
         AlertDialog(
-            onDismissRequest = { editingDoc = null },
-            title = { Text("编辑 Markdown 记忆") },
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除记忆？") },
+            text = { Text("将删除 ${doc.path}，无法恢复。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteMemory(doc.path)
+                        pendingDelete = null
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            },
+        )
+    }
+
+    if (discardPersona) {
+        AlertDialog(
+            onDismissRequest = { discardPersona = false },
+            title = { Text("身份设置未保存") },
+            text = { Text("助手名称或人设的改动还没保存，离开后会丢失。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        discardPersona = false
+                        onBack()
+                    },
+                ) { Text("放弃更改") }
+            },
+            dismissButton = {
+                TextButton(onClick = { discardPersona = false }) { Text("继续编辑") }
+            },
+        )
+    }
+
+    editingDoc?.let { edit ->
+        var pathDraft by remember(edit) { mutableStateOf(edit.path) }
+        var bodyDraft by remember(edit) { mutableStateOf(edit.body) }
+        var discardEdit by remember(edit) { mutableStateOf(false) }
+        val editDirty = pathDraft != edit.path || bodyDraft != edit.body
+        val closeEdit: () -> Unit = { if (editDirty) discardEdit = true else editingDoc = null }
+        AlertDialog(
+            onDismissRequest = closeEdit,
+            properties = DialogProperties(dismissOnClickOutside = !editDirty),
+            title = { Text(if (edit.isNew) "新建 Markdown 记忆" else "编辑 Markdown 记忆") },
             text = {
                 DalappDialogBody {
                     OutlinedTextField(
                         value = pathDraft,
                         onValueChange = { pathDraft = it },
                         label = { Text("相对路径 (.md)") },
+                        supportingText = if (!edit.isNew) { { Text("已有记忆不能改路径") } } else null,
+                        readOnly = !edit.isNew,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -206,9 +300,30 @@ fun MemoryAndPersonaScreen(
                 ) { Text("保存") }
             },
             dismissButton = {
-                TextButton(onClick = { editingDoc = null }) { Text("取消") }
+                TextButton(onClick = closeEdit) { Text("取消") }
             },
         )
+        if (discardEdit) {
+            AlertDialog(
+                onDismissRequest = { discardEdit = false },
+                title = { Text("放弃对记忆的修改？") },
+                text = { Text("${pathDraft.ifBlank { edit.path }} 的改动尚未保存。") },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            discardEdit = false
+                            editingDoc = null
+                        },
+                    ) { Text("放弃更改") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { discardEdit = false }) { Text("继续编辑") }
+                },
+            )
+        }
     }
 }
+
+/** 记忆编辑对话框的初始内容；只有新建时允许填写路径。 */
+private data class MemoryEdit(val path: String, val body: String, val isNew: Boolean)
 

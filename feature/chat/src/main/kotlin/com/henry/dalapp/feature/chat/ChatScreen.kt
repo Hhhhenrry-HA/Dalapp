@@ -462,7 +462,7 @@ fun ChatScreen(
                                   }
                                 }
                             }
-                            MessageNavigation(navigation, Modifier.align(Alignment.BottomEnd))
+                            MessageNavigation(navigation, Modifier.align(Alignment.BottomCenter))
                         }
                     }
                 }

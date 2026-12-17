@@ -22,7 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.rememberCoroutineScope
-import com.henry.dalapp.ui.components.TranscriptJumps
+import com.henry.dalapp.ui.components.JumpToLatest
 import com.henry.dalapp.ui.components.jumpToTranscriptEnd
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.rememberScrollState
@@ -307,6 +307,19 @@ private fun Transcript(
     // 是否跟随最新内容：只由用户自己的滑动改变（滑到底部重新跟随）。
     // 审批卡片出现/收起会改变可视区高度，所以不能拿「当前是否接近底部」临时判断。
     var follow by remember { mutableStateOf(true) }
+    // Prepending older pages must not make an old reply look new.
+    val latestReply = (view.entries.lastOrNull { it is DshEntry.Assistant } as? DshEntry.Assistant)
+        ?.takeIf { it.text.isNotBlank() }?.let { it.seq to it.text.length }
+    var seenReply by remember { mutableStateOf(latestReply) }
+    var seenThrough by remember { mutableStateOf(lastEntry?.seq) }
+    LaunchedEffect(follow, latestReply, lastEntry?.seq) {
+        if (follow) {
+            seenReply = latestReply
+            seenThrough = lastEntry?.seq
+        }
+    }
+    val unread = !follow && latestReply != null && latestReply != seenReply &&
+        (seenThrough?.let { latestReply.first >= it } ?: true)
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
             .collect { (scrolling, canScrollForward) -> if (scrolling) follow = !canScrollForward }
@@ -367,14 +380,10 @@ private fun Transcript(
                 }
             }
         }
-        TranscriptJumps(
+        JumpToLatest(
             list = listState,
-            modifier = Modifier.align(Alignment.BottomEnd),
-            topLabel = if (view.hasOlder) "跳到已加载消息顶部" else "回到顶部",
-            onTop = {
-                follow = false
-                listState.requestScrollToItem(0)
-            },
+            modifier = Modifier.align(Alignment.BottomCenter),
+            unread = unread,
             onBottom = {
                 scope.launch {
                     listState.jumpToTranscriptEnd(lastIndex)

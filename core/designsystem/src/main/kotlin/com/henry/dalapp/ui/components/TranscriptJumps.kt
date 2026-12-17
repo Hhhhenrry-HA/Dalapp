@@ -1,22 +1,31 @@
 package com.henry.dalapp.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 
 /** Seek directly to the last item, then include the part of a long reply below the viewport. */
@@ -30,31 +39,43 @@ suspend fun LazyListState.jumpToTranscriptEnd(lastIndex: Int) {
 }
 
 @Composable
-fun TranscriptJumps(
+fun JumpToLatest(
     list: LazyListState,
-    onTop: () -> Unit,
     onBottom: () -> Unit,
     modifier: Modifier = Modifier,
     unread: Boolean = false,
-    topLabel: String = "回到顶部",
 ) {
-    Column(modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (list.canScrollBackward) JumpButton(true, topLabel, false, onTop)
-        if (list.canScrollForward) JumpButton(false, "回到底部", unread, onBottom)
+    val margin = with(LocalDensity.current) { 96.dp.roundToPx() }
+    val away by remember(list, margin) {
+        derivedStateOf {
+            val layout = list.layoutInfo
+            val last = layout.visibleItemsInfo.lastOrNull()
+            list.canScrollForward && last != null && (last.index < layout.totalItemsCount - 1 ||
+                last.offset + last.size + layout.afterContentPadding - layout.viewportEndOffset > margin)
+        }
     }
-}
-
-@Composable
-private fun JumpButton(up: Boolean, label: String, unread: Boolean, action: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        onClick = action,
-        modifier = Modifier.size(48.dp).semantics { if (unread) stateDescription = "有新回复" },
-        shape = CircleShape,
-        color = if (unread) colors.primaryContainer else colors.surfaceContainerHigh,
-        contentColor = if (unread) colors.onPrimaryContainer else colors.onSurface,
-        shadowElevation = 2.dp,
+    AnimatedVisibility(
+        visible = away || (unread && list.canScrollForward),
+        modifier = modifier.padding(bottom = 6.dp),
+        enter = fadeIn(tween(150, delayMillis = 100)) + slideInVertically(tween(180, delayMillis = 100)) { it / 4 },
+        exit = fadeOut(tween(100)),
     ) {
-        Icon(if (up) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward, label, Modifier.padding(12.dp))
+        val colors = MaterialTheme.colorScheme
+        Surface(
+            onClick = onBottom,
+            shape = CircleShape,
+            color = if (unread) colors.primaryContainer else colors.surfaceContainerLow,
+            contentColor = if (unread) colors.onPrimaryContainer else colors.onSurface,
+            border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.55f)),
+            shadowElevation = 3.dp,
+        ) {
+            Row(
+                Modifier.animateContentSize(tween(160)).padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.ArrowDownward, "回到最新消息", Modifier.size(20.dp))
+                if (unread) Text("新回复", Modifier.padding(start = 5.dp, end = 4.dp), style = MaterialTheme.typography.labelLarge)
+            }
+        }
     }
 }

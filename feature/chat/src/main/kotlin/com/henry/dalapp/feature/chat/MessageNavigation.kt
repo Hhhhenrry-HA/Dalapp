@@ -1,7 +1,7 @@
 package com.henry.dalapp.feature.chat
 
 import androidx.compose.foundation.lazy.LazyListState
-import com.henry.dalapp.ui.components.TranscriptJumps
+import com.henry.dalapp.ui.components.JumpToLatest
 import com.henry.dalapp.ui.components.jumpToTranscriptEnd
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -235,15 +235,10 @@ private data class Viewport(val atEnd: Boolean, val moving: Boolean, val reply: 
 
 @Composable
 internal fun MessageNavigation(navigation: LocalMessageNavigation, modifier: Modifier = Modifier) {
-    TranscriptJumps(
+    JumpToLatest(
         list = navigation.listState,
         modifier = modifier,
         unread = navigation.unread,
-        onTop = {
-            navigation.returning = false
-            navigation.followEnd = false
-            navigation.listState.requestScrollToItem(0)
-        },
         onBottom = { navigation.returning = true },
     )
 }

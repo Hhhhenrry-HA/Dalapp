@@ -36,6 +36,10 @@ sealed interface Route : NavKey {
 class AppNavigator {
     val backStack: MutableList<Route> = androidx.compose.runtime.mutableStateListOf<Route>(Route.Chat)
 
+    // Explicit chat destinations (search hits, model selection, notifications) dismiss the drawer.
+    private val reset = androidx.compose.runtime.mutableIntStateOf(0)
+    val chatReset: Int get() = reset.intValue
+
     val current: Route get() = backStack.last()
 
     fun navigate(route: Route) {
@@ -52,6 +56,7 @@ class AppNavigator {
     }
 
     fun returnToChat() {
+        if (backStack.size > 1) reset.intValue++
         while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
         if (backStack.first() != Route.Chat) {
             backStack.clear()

@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
@@ -44,10 +43,9 @@ import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -78,7 +76,6 @@ import com.henry.dalapp.feature.remote.RemoteConnectionState
 import com.henry.dalapp.feature.remote.remoteSessionItems
 import com.henry.dalapp.feature.shell.ShellUiState
 import com.henry.dalapp.R
-import com.henry.dalapp.ui.components.DalappIconButton
 import com.henry.dalapp.ui.components.DalappSpacing
 import com.henry.dalapp.ui.navigation.Route
 
@@ -94,7 +91,7 @@ internal fun DalappDrawerContent(
     state: ShellUiState,
     remote: RemoteConnectionState?,
     remoteConnections: List<RemoteConnection>,
-    updateAvailable: Boolean,
+    updateAction: @Composable () -> Unit,
     remoteHint: String?,
     onSelectMode: (String?) -> Unit,
     onSelectConversation: (String) -> Unit,
@@ -172,19 +169,19 @@ internal fun DalappDrawerContent(
                 )
             }
 
+            if (remote == null) {
+                EnvironmentButton(state, { onNavigate(Route.Environments) }, Modifier.fillMaxWidth())
+            }
             Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (remote == null) {
-                    EnvironmentButton(state, { onNavigate(Route.Environments) }, Modifier.weight(1f))
-                } else {
-                    Spacer(Modifier.weight(1f))
+                TextButton(onClick = { onNavigate(Route.Settings) }, modifier = Modifier.heightIn(min = DalappSpacing.TouchTarget)) {
+                    Icon(Icons.Rounded.Settings, null, Modifier.size(20.dp), tint = colors.onSurface)
+                    Text("设置", Modifier.padding(start = 8.dp), color = colors.onSurface)
                 }
-                BadgedBox(badge = { if (updateAvailable) Badge() }) {
-                    DalappIconButton(Icons.Rounded.Settings, if (updateAvailable) "设置，有新版本" else "设置",
-                        { onNavigate(Route.Settings) }, tint = colors.onSurfaceVariant)
-                }
+                updateAction()
             }
         }
     }
@@ -215,8 +212,8 @@ private fun EnvironmentButton(state: ShellUiState, onClick: () -> Unit, modifier
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick, role = Role.Button)
-            .heightIn(min = DalappSpacing.TouchTarget)
+            .clickable(onClickLabel = "打开执行环境", onClick = onClick, role = Role.Button)
+            .heightIn(min = 56.dp)
             .padding(horizontal = 12.dp, vertical = 6.dp)
             .semantics(mergeDescendants = true) {
                 contentDescription = listOfNotNull("执行环境", environment.name, status).joinToString("，")
@@ -236,6 +233,7 @@ private fun EnvironmentButton(state: ShellUiState, onClick: () -> Unit, modifier
                 )
             }
         }
+        Icon(Icons.Rounded.ChevronRight, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
     }
 }
 

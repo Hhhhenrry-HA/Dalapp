@@ -93,11 +93,20 @@ class UpdateChecker(
     private var checkJob: Job? = null
     private var downloadJob: Job? = null
 
+    @Synchronized
     fun checkForUpdate(silent: Boolean = false) {
-        if (checkJob?.isActive == true) return
+        // A manual tap during the startup check should also receive its result.
+        if (checkJob?.isActive == true) {
+            if (!silent) _checkState.compareAndSet(UpdateCheckState.Idle, UpdateCheckState.Checking)
+            return
+        }
+        if (!silent) _checkState.value = UpdateCheckState.Checking
         checkJob = scope.launch(Dispatchers.IO) {
-            if (!silent) {
-                _checkState.value = UpdateCheckState.Checking
+            fun report(result: UpdateCheckState) = synchronized(this@UpdateChecker) {
+                checkJob = null
+                if (silent && result !is UpdateCheckState.Available) {
+                    _checkState.compareAndSet(UpdateCheckState.Checking, result)
+                } else _checkState.value = result
             }
             try {
                 val req = Request.Builder()
@@ -111,40 +120,18 @@ class UpdateChecker(
                     when {
                         res.isSuccessful -> {
                             val info = parseGitHubRelease(res.body.string(), json)
-                            _checkState.value = if (SemVersion(info.version) > SemVersion(BuildConfig.VERSION_NAME)) {
+                            report(if (SemVersion(info.version) > SemVersion(BuildConfig.VERSION_NAME)) {
                                 UpdateCheckState.Available(info)
-                            } else if (silent) {
-                                UpdateCheckState.Idle
-                            } else {
-                                UpdateCheckState.UpToDate(BuildConfig.VERSION_NAME)
-                            }
+                            } else UpdateCheckState.UpToDate(BuildConfig.VERSION_NAME))
                         }
-
-                        res.code == 404 -> {
-                            _checkState.value = if (silent) {
-                                UpdateCheckState.Idle
-                            } else {
-                                UpdateCheckState.UpToDate(BuildConfig.VERSION_NAME)
-                            }
-                        }
-
-                        else -> {
-                            _checkState.value = if (silent) {
-                                UpdateCheckState.Idle
-                            } else {
-                                UpdateCheckState.Failed("检查更新失败（HTTP ${res.code}）")
-                            }
-                        }
+                        res.code == 404 -> report(UpdateCheckState.UpToDate(BuildConfig.VERSION_NAME))
+                        else -> report(UpdateCheckState.Failed("检查更新失败（HTTP ${res.code}）"))
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _checkState.value = if (silent) {
-                    UpdateCheckState.Idle
-                } else {
-                    UpdateCheckState.Failed(e.message ?: "无法连接更新服务")
-                }
+                report(UpdateCheckState.Failed(e.message ?: "无法连接更新服务"))
             }
         }
     }

@@ -10,6 +10,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Icon
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
@@ -44,6 +49,7 @@ fun SettingsUpdateFooter(
     onStartUpdate: (UpdateDownload) -> Unit,
     onInstallReady: (File) -> Unit,
     onCancelDownload: () -> Unit,
+    compact: Boolean = false,
 ) {
     val info = (checkState as? UpdateCheckState.Available)?.info
     var showDialog by remember { mutableStateOf(false) }
@@ -59,7 +65,39 @@ fun SettingsUpdateFooter(
             UpdateInstallState.Idle -> "查看新版本 v${checkState.info.version}"
         }
     }
-    TextButton(
+    if (compact) {
+        TextButton(
+            onClick = {
+                showDialog = true
+                if (info == null) onCheckUpdate()
+            },
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Icon(Icons.Rounded.Refresh, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurface)
+            BadgedBox(badge = { if (info != null) Badge() }) {
+                Text("更新", Modifier.padding(start = 8.dp, end = 4.dp), color = MaterialTheme.colorScheme.onSurface)
+            }
+        }
+        if (showDialog && info == null) {
+            AlertDialog(
+                onDismissRequest = { showDialog = false },
+                title = { Text("Dalapp v${BuildConfig.VERSION_NAME}") },
+                text = { Text(when (checkState) {
+                    is UpdateCheckState.Failed -> checkState.message
+                    is UpdateCheckState.UpToDate -> "已是最新版本"
+                    else -> "正在检查更新…"
+                }) },
+                confirmButton = {
+                    TextButton(onClick = { showDialog = false }) { Text("关闭") }
+                },
+                dismissButton = {
+                    if (checkState is UpdateCheckState.Failed) {
+                        TextButton(onClick = onCheckUpdate) { Text("重试") }
+                    }
+                },
+            )
+        }
+    } else TextButton(
         onClick = { if (info != null) showDialog = true else onCheckUpdate() },
         enabled = checkState !is UpdateCheckState.Checking,
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),

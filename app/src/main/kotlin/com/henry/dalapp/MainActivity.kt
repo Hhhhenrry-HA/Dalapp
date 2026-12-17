@@ -59,7 +59,6 @@ import com.henry.dalapp.feature.chat.MessageSearchScreen
 import com.henry.dalapp.feature.providers.PresetsScreen
 import com.henry.dalapp.ui.screens.SettingsHubScreen
 import com.henry.dalapp.update.SettingsUpdateFooter
-import com.henry.dalapp.update.UpdateCheckState
 import com.henry.dalapp.feature.settings.SettingsScreen
 import com.henry.dalapp.feature.extensions.SkillsScreen
 import com.henry.dalapp.feature.environment.TerminalScreen
@@ -113,7 +112,8 @@ class MainActivity : ComponentActivity() {
         val toast by shell.toast.collectAsStateWithLifecycle()
         val updateCheckState by shell.updateChecker.checkState.collectAsStateWithLifecycle()
         val context = LocalContext.current
-        val drawerState = rememberDrawerState(DrawerValue.Closed)
+        val nav = shell.navigator
+        val drawerState = androidx.compose.runtime.key(nav.chatReset) { rememberDrawerState(DrawerValue.Closed) }
         val focus = androidx.compose.ui.platform.LocalFocusManager.current
         val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
         LaunchedEffect(drawerState.targetValue) {
@@ -123,11 +123,10 @@ class MainActivity : ComponentActivity() {
             }
         }
         val scope = rememberCoroutineScope()
-        val nav = shell.navigator
         val localTarget = notificationTarget as? TaskNotificationTarget.Local
         LaunchedEffect(localTarget) {
             if (localTarget != null) {
-                drawerState.close()
+                if (drawerState.isOpen && nav.current == Route.Chat) drawerState.close()
                 if (chat.openNotification(localTarget.sessionId)) shell.returnToChat()
                 else chat.showToast("找不到这段对话，可能已经删除。")
                 if (notificationTarget == localTarget) notificationTarget = null
@@ -141,64 +140,79 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // 子页面的返回由 NavDisplay 处理（支持预测性返回）；这里只负责先关侧栏。
-        BackHandler(enabled = drawerState.isOpen) {
-            scope.launch { drawerState.close() }
-        }
-
         val openConversation: (String) -> Unit = { id ->
             chat.selectConversation(id)
             shell.returnToChat()
         }
 
-        ModalNavigationDrawer(
-            drawerState = drawerState,
-            gesturesEnabled = nav.current == Route.Chat,
-            drawerContent = {
-                DalappDrawerContent(
-                    state = shellState,
-                    remote = remoteState,
-                    remoteConnections = remoteConnections,
-                    updateAvailable = updateCheckState is UpdateCheckState.Available,
-                    remoteHint = chooseDevice?.let { stringResource(it.label) },
-                    onSelectMode = { id ->
-                        remote?.select(id)
-                        shell.returnToChat()
-                    },
-                    onSelectConversation = { id ->
-                        openConversation(id)
-                        scope.launch { drawerState.close() }
-                    },
-                    onNewChat = {
-                        chat.startNewConversation()
-                        shell.returnToChat()
-                        scope.launch { drawerState.close() }
-                    },
-                    onPinConversation = chat::togglePinConversation,
-                    onDeleteConversation = chat::deleteConversation,
-                    onRenameConversation = chat::renameConversation,
-                    onOpenRemoteSession = { id ->
-                        remote?.openSession(id)
-                        shell.returnToChat()
-                        scope.launch { drawerState.close() }
-                    },
-                    onNewRemoteSession = {
-                        remote?.newSession()
-                        shell.returnToChat()
-                        scope.launch { drawerState.close() }
-                    },
-                    onNavigate = { dest ->
-                        shell.navigate(dest)
-                        scope.launch { drawerState.close() }
-                    },
-                )
-            },
-        ) {
-            NavDisplay(
-                backStack = nav.backStack,
-                onBack = shell::navigateBack,
-                entryProvider = entryProvider {
-                    entry<Route.Chat> {
+        // 子页面覆盖聊天及其侧栏，普通返回保留抽屉位置。明确打开聊天时才重置。
+        val chatDrawer: @Composable (@Composable () -> Unit) -> Unit = { chatContent ->
+            ModalNavigationDrawer(
+                drawerState = drawerState,
+                gesturesEnabled = nav.current == Route.Chat,
+                drawerContent = {
+                    DalappDrawerContent(
+                        state = shellState,
+                        remote = remoteState,
+                        remoteConnections = remoteConnections,
+                        updateAction = {
+                            val checker = shell.updateChecker
+                            val install by checker.installState.collectAsStateWithLifecycle()
+                            SettingsUpdateFooter(
+                                checkState = updateCheckState,
+                                installState = install,
+                                onCheckUpdate = { checker.checkForUpdate() },
+                                onStartUpdate = { checker.startInAppUpdate(context, it) },
+                                onInstallReady = { checker.installApk(context, it) },
+                                onCancelDownload = checker::cancelDownload,
+                                compact = true,
+                            )
+                        },
+                        remoteHint = chooseDevice?.let { stringResource(it.label) },
+                        onSelectMode = { id ->
+                            remote?.select(id)
+                            shell.returnToChat()
+                        },
+                        onSelectConversation = { id ->
+                            openConversation(id)
+                            scope.launch { drawerState.close() }
+                        },
+                        onNewChat = {
+                            chat.startNewConversation()
+                            shell.returnToChat()
+                            scope.launch { drawerState.close() }
+                        },
+                        onPinConversation = chat::togglePinConversation,
+                        onDeleteConversation = chat::deleteConversation,
+                        onRenameConversation = chat::renameConversation,
+                        onOpenRemoteSession = { id ->
+                            remote?.openSession(id)
+                            shell.returnToChat()
+                            scope.launch { drawerState.close() }
+                        },
+                        onNewRemoteSession = {
+                            remote?.newSession()
+                            shell.returnToChat()
+                            scope.launch { drawerState.close() }
+                        },
+                        onNavigate = { dest ->
+                            if (nav.current == Route.Chat) shell.navigate(dest)
+                        },
+                    )
+                },
+            ) {
+                chatContent()
+            }
+            BackHandler(enabled = nav.current == Route.Chat && drawerState.isOpen) {
+                scope.launch { drawerState.close() }
+            }
+        }
+        NavDisplay(
+            backStack = nav.backStack,
+            onBack = shell::navigateBack,
+            entryProvider = entryProvider {
+                entry<Route.Chat> {
+                    chatDrawer {
                         // 远程模式：同一个主页面换成远程聊天；本机对话与它的数据互不相干
                         val rs = remoteState
                         if (rs != null) {
@@ -220,240 +234,240 @@ class MainActivity : ComponentActivity() {
                             LocalChatEntry(chat, shell, chooseDevice?.open, onOpenDrawer = { scope.launch { drawerState.open() } })
                         }
                     }
+                }
 
-                    entry<Route.Search> {
-                        MessageSearchScreen(
-                            conversations = shellState.conversations,
-                            onSearch = chat::searchMessages,
-                            onOpenConversation = openConversation,
-                            onOpenHit = { hit ->
-                                chat.openSearchHit(hit)
-                                shell.returnToChat()
-                            },
-                            onBack = shell::navigateBack,
-                        )
-                    }
+                entry<Route.Search> {
+                    MessageSearchScreen(
+                        conversations = shellState.conversations,
+                        onSearch = chat::searchMessages,
+                        onOpenConversation = openConversation,
+                        onOpenHit = { hit ->
+                            chat.openSearchHit(hit)
+                            shell.returnToChat()
+                        },
+                        onBack = shell::navigateBack,
+                    )
+                }
 
-                    entry<Route.Speech> {
-                        val vm: AppSettingsViewModel = metroViewModel()
-                        val prefs by vm.settings.collectAsStateWithLifecycle()
-                        val system = chat.speech.system
-                        val source by system.speakingId.collectAsStateWithLifecycle()
-                        com.henry.dalapp.feature.settings.SpeechSettingsScreen(
-                            chat.speech.store, chat.speech.engine, prefs.ttsSpeechRate,
-                            { rate -> vm.update { it.copy(ttsSpeechRate = rate) } }, shell::navigateBack,
-                            systemPreviewActive = source == SpeechSettingsPreviewSource,
-                            onSystemPreview = { system.speak(SpeechSettingsPreviewSource, it, prefs.ttsSpeechRate) },
-                            onStopSystemPreview = { if (system.speakingId.value == SpeechSettingsPreviewSource) system.stop() },
-                        )
-                    }
-                    entry<Route.TaskAlerts> {
-                        TaskNotificationSettings(taskNotifications, shell::navigateBack)
-                    }
-                    entry<Route.WebSearch> {
-                        val vm: AppSettingsViewModel = metroViewModel()
-                        val settings by vm.settings.collectAsStateWithLifecycle()
-                        WebSearchSettingsScreen(settings.webSearch, vm::updateWebSearch, shell::navigateBack)
-                    }
-                    entry<Route.ImageGeneration> {
-                        val vm: AppSettingsViewModel = metroViewModel()
-                        val settings by vm.settings.collectAsStateWithLifecycle()
-                        ImageGenerationScreen(settings.imageGen, vm::updateImageGeneration, shell::navigateBack)
-                    }
+                entry<Route.Speech> {
+                    val vm: AppSettingsViewModel = metroViewModel()
+                    val prefs by vm.settings.collectAsStateWithLifecycle()
+                    val system = chat.speech.system
+                    val source by system.speakingId.collectAsStateWithLifecycle()
+                    com.henry.dalapp.feature.settings.SpeechSettingsScreen(
+                        chat.speech.store, chat.speech.engine, prefs.ttsSpeechRate,
+                        { rate -> vm.update { it.copy(ttsSpeechRate = rate) } }, shell::navigateBack,
+                        systemPreviewActive = source == SpeechSettingsPreviewSource,
+                        onSystemPreview = { system.speak(SpeechSettingsPreviewSource, it, prefs.ttsSpeechRate) },
+                        onStopSystemPreview = { if (system.speakingId.value == SpeechSettingsPreviewSource) system.stop() },
+                    )
+                }
+                entry<Route.TaskAlerts> {
+                    TaskNotificationSettings(taskNotifications, shell::navigateBack)
+                }
+                entry<Route.WebSearch> {
+                    val vm: AppSettingsViewModel = metroViewModel()
+                    val settings by vm.settings.collectAsStateWithLifecycle()
+                    WebSearchSettingsScreen(settings.webSearch, vm::updateWebSearch, shell::navigateBack)
+                }
+                entry<Route.ImageGeneration> {
+                    val vm: AppSettingsViewModel = metroViewModel()
+                    val settings by vm.settings.collectAsStateWithLifecycle()
+                    ImageGenerationScreen(settings.imageGen, vm::updateImageGeneration, shell::navigateBack)
+                }
 
-                    entry<Route.Backup> {
-                        val vm: BackupViewModel = metroViewModel()
-                        val busy by vm.busy.collectAsStateWithLifecycle()
-                        BackupScreen(
-                            busy = busy,
-                            onExport = vm::export,
-                            onImport = vm::import,
-                            onBack = shell::navigateBack,
-                        )
-                    }
+                entry<Route.Backup> {
+                    val vm: BackupViewModel = metroViewModel()
+                    val busy by vm.busy.collectAsStateWithLifecycle()
+                    BackupScreen(
+                        busy = busy,
+                        onExport = vm::export,
+                        onImport = vm::import,
+                        onBack = shell::navigateBack,
+                    )
+                }
 
-                    entry<Route.Presets> {
-                        val vm: ProvidersViewModel = metroViewModel()
-                        val state by vm.uiState.collectAsStateWithLifecycle()
-                        PresetsScreen(
-                            profiles = state.profiles,
-                            activePresetId = state.activePresetId,
-                            onBack = shell::navigateBack,
-                            onSelectPreset = { preset ->
-                                vm.selectPreset(preset)
-                                shell.navigate(Route.Chat)
-                            },
-                            onSaveProfile = vm::saveProfile,
-                            onDeleteProfile = vm::deleteProfile,
-                            onFetchModels = vm::fetchModels,
-                        )
-                    }
+                entry<Route.Presets> {
+                    val vm: ProvidersViewModel = metroViewModel()
+                    val state by vm.uiState.collectAsStateWithLifecycle()
+                    PresetsScreen(
+                        profiles = state.profiles,
+                        activePresetId = state.activePresetId,
+                        onBack = shell::navigateBack,
+                        onSelectPreset = { preset ->
+                            vm.selectPreset(preset)
+                            shell.navigate(Route.Chat)
+                        },
+                        onSaveProfile = vm::saveProfile,
+                        onDeleteProfile = vm::deleteProfile,
+                        onFetchModels = vm::fetchModels,
+                    )
+                }
 
-                    entry<Route.MemoryPersona> {
-                        val vm: MemoryViewModel = metroViewModel()
-                        val settings by vm.settings.collectAsStateWithLifecycle()
-                        val memories by vm.memories.collectAsStateWithLifecycle()
-                        MemoryAndPersonaScreen(
-                            settings = settings,
-                            memories = memories,
-                            onSearchMemories = vm::search,
-                            onSavePersona = vm::savePersona,
-                            onSaveMemory = vm::save,
-                            onDeleteMemory = vm::delete,
-                            onBack = shell::navigateBack,
-                        )
-                    }
+                entry<Route.MemoryPersona> {
+                    val vm: MemoryViewModel = metroViewModel()
+                    val settings by vm.settings.collectAsStateWithLifecycle()
+                    val memories by vm.memories.collectAsStateWithLifecycle()
+                    MemoryAndPersonaScreen(
+                        settings = settings,
+                        memories = memories,
+                        onSearchMemories = vm::search,
+                        onSavePersona = vm::savePersona,
+                        onSaveMemory = vm::save,
+                        onDeleteMemory = vm::delete,
+                        onBack = shell::navigateBack,
+                    )
+                }
 
-                    entry<Route.Skills> {
-                        val vm: SkillsViewModel = metroViewModel()
-                        val state by vm.uiState.collectAsStateWithLifecycle()
-                        SkillsScreen(
-                            skills = state.skills,
-                            activeSkillIds = state.activeSkillIds,
-                            isMutating = state.isMutating,
-                            onSaveSkill = vm::save,
-                            onToggleSkill = vm::toggleEnabled,
-                            onDeleteSkill = vm::delete,
-                            onGenerate = { vm.prepareGeneration(); shell.returnToChat() },
-                            onBack = shell::navigateBack,
-                        )
-                    }
+                entry<Route.Skills> {
+                    val vm: SkillsViewModel = metroViewModel()
+                    val state by vm.uiState.collectAsStateWithLifecycle()
+                    SkillsScreen(
+                        skills = state.skills,
+                        activeSkillIds = state.activeSkillIds,
+                        isMutating = state.isMutating,
+                        onSaveSkill = vm::save,
+                        onToggleSkill = vm::toggleEnabled,
+                        onDeleteSkill = vm::delete,
+                        onGenerate = { vm.prepareGeneration(); shell.returnToChat() },
+                        onBack = shell::navigateBack,
+                    )
+                }
 
-                    entry<Route.Mcp> {
-                        val vm: McpViewModel = metroViewModel()
-                        val servers by vm.servers.collectAsStateWithLifecycle()
-                        val tools by vm.discoveredTools.collectAsStateWithLifecycle()
-                        McpServersScreen(
-                            servers = servers,
-                            discoveredTools = tools,
-                            onSaveServer = vm::save,
-                            onDeleteServer = vm::delete,
-                            onRefreshServer = vm::refreshTools,
-                            onBack = shell::navigateBack,
-                        )
-                    }
+                entry<Route.Mcp> {
+                    val vm: McpViewModel = metroViewModel()
+                    val servers by vm.servers.collectAsStateWithLifecycle()
+                    val tools by vm.discoveredTools.collectAsStateWithLifecycle()
+                    McpServersScreen(
+                        servers = servers,
+                        discoveredTools = tools,
+                        onSaveServer = vm::save,
+                        onDeleteServer = vm::delete,
+                        onRefreshServer = vm::refreshTools,
+                        onBack = shell::navigateBack,
+                    )
+                }
 
-                    entry<Route.Workspace> {
-                        val vm: WorkspaceViewModel = metroViewModel()
-                        val status by vm.status.collectAsStateWithLifecycle()
-                        val memories by vm.memories.collectAsStateWithLifecycle()
-                        WorkspaceScreen(
-                            status = status,
-                            memories = memories,
-                            listEntries = vm::listEntries,
-                            listRemoteEntries = vm::listRemoteEntries,
-                            searchFiles = vm::searchFiles,
-                            readFile = vm::readFile,
-                            saveFile = vm::saveFile,
-                            createDirectory = vm::createDirectory,
-                            renameEntry = vm::renameEntry,
-                            deleteEntry = vm::deleteEntry,
-                            saveMemory = vm::saveMemory,
-                            deleteMemory = vm::deleteMemory,
-                            onQuoteToChat = { snippet ->
-                                vm.quoteToChat(snippet)
-                                shell.returnToChat()
-                            },
-                            onBack = shell::navigateBack,
-                        )
-                    }
+                entry<Route.Workspace> {
+                    val vm: WorkspaceViewModel = metroViewModel()
+                    val status by vm.status.collectAsStateWithLifecycle()
+                    val memories by vm.memories.collectAsStateWithLifecycle()
+                    WorkspaceScreen(
+                        status = status,
+                        memories = memories,
+                        listEntries = vm::listEntries,
+                        listRemoteEntries = vm::listRemoteEntries,
+                        searchFiles = vm::searchFiles,
+                        readFile = vm::readFile,
+                        saveFile = vm::saveFile,
+                        createDirectory = vm::createDirectory,
+                        renameEntry = vm::renameEntry,
+                        deleteEntry = vm::deleteEntry,
+                        saveMemory = vm::saveMemory,
+                        deleteMemory = vm::deleteMemory,
+                        onQuoteToChat = { snippet ->
+                            vm.quoteToChat(snippet)
+                            shell.returnToChat()
+                        },
+                        onBack = shell::navigateBack,
+                    )
+                }
 
-                    entry<Route.Environments> {
-                        val vm: EnvironmentsViewModel = metroViewModel()
-                        val activeId by vm.activeEnvironmentId.collectAsStateWithLifecycle()
-                        val sshEnvs by vm.sshEnvironments.collectAsStateWithLifecycle()
-                        EnvironmentsScreen(
-                            activeEnvironmentId = activeId,
-                            sshEnvironments = sshEnvs,
-                            remoteAssistants = listOfNotNull(chooseDevice?.let { entry ->
-                                // Title names the thing, detail gives its state; no "DSH"/product jargon.
-                                RemoteAssistantEntry(
-                                    "电脑上的助手",
-                                    if (entry.label == R.string.web_sign_in_dsh) "尚未连接" else "选择要打开的电脑",
-                                    entry.open,
-                                )
-                            }),
-                            onSelectEnvironment = vm::select,
-                            onSaveSsh = vm::saveSsh,
-                            onDeleteSsh = vm::deleteSsh,
-                            onTestSsh = vm::testSsh,
-                            onOpenTerminal = { shell.navigate(Route.Terminal) },
-                            onOpenFiles = { shell.navigate(Route.Workspace) },
-                            onBack = shell::navigateBack,
-                        )
-                    }
-
-                    entry<Route.Terminal> {
-                        val vm: TerminalViewModel = metroViewModel()
-                        val state by vm.state.collectAsStateWithLifecycle()
-                        TerminalScreen(
-                            state = state,
-                            onConnect = vm::connect,
-                            onSendCommand = vm::sendCommand,
-                            onSendRaw = vm::sendRaw,
-                            onClear = vm::clearOutput,
-                            onCloseSession = vm::close,
-                            onBack = shell::navigateBack,
-                        )
-                    }
-
-                    entry<Route.Diagnostics> {
-                        val vm: DiagnosticsViewModel = metroViewModel()
-                        val usage by vm.usage.collectAsStateWithLifecycle()
-                        val logs by vm.logs.collectAsStateWithLifecycle()
-                        DiagnosticsScreen(
-                            usage = usage,
-                            logs = logs,
-                            onClearLogs = vm::clearLogs,
-                            onBack = shell::navigateBack,
-                        )
-                    }
-
-                    entry<Route.Settings> {
-                        val checker = shell.updateChecker
-                        val installState by checker.installState.collectAsStateWithLifecycle()
-                        SettingsHubScreen(shellState, shell::navigate, shell::navigateBack) {
-                            SettingsUpdateFooter(
-                                checkState = updateCheckState,
-                                installState = installState,
-                                onCheckUpdate = { checker.checkForUpdate() },
-                                onStartUpdate = { checker.startInAppUpdate(context, it) },
-                                onInstallReady = { checker.installApk(context, it) },
-                                onCancelDownload = checker::cancelDownload,
+                entry<Route.Environments> {
+                    val vm: EnvironmentsViewModel = metroViewModel()
+                    val activeId by vm.activeEnvironmentId.collectAsStateWithLifecycle()
+                    val sshEnvs by vm.sshEnvironments.collectAsStateWithLifecycle()
+                    EnvironmentsScreen(
+                        activeEnvironmentId = activeId,
+                        sshEnvironments = sshEnvs,
+                        remoteAssistants = listOfNotNull(chooseDevice?.let { entry ->
+                            // Title names the thing, detail gives its state; no "DSH"/product jargon.
+                            RemoteAssistantEntry(
+                                "电脑上的助手",
+                                if (entry.label == R.string.web_sign_in_dsh) "尚未连接" else "选择要打开的电脑",
+                                entry.open,
                             )
-                        }
-                    }
+                        }),
+                        onSelectEnvironment = vm::select,
+                        onSaveSsh = vm::saveSsh,
+                        onDeleteSsh = vm::deleteSsh,
+                        onTestSsh = vm::testSsh,
+                        onOpenTerminal = { shell.navigate(Route.Terminal) },
+                        onOpenFiles = { shell.navigate(Route.Workspace) },
+                        onBack = shell::navigateBack,
+                    )
+                }
 
-                    entry<Route.RemoteConnect> {
-                        if (remote == null) return@entry
-                        val connecting by remote.connecting.collectAsStateWithLifecycle()
-                        RemoteConnectScreen(
-                            connections = remoteConnections,
-                            connecting = connecting,
-                            onConnect = { name, url, onError, onDone ->
-                                remote.addConnection(name, url, onError) {
-                                    onDone()
-                                    shell.returnToChat()
-                                }
-                            },
-                            onRename = remote::rename,
-                            onDelete = remote::delete,
-                            onBack = shell::navigateBack,
+                entry<Route.Terminal> {
+                    val vm: TerminalViewModel = metroViewModel()
+                    val state by vm.state.collectAsStateWithLifecycle()
+                    TerminalScreen(
+                        state = state,
+                        onConnect = vm::connect,
+                        onSendCommand = vm::sendCommand,
+                        onSendRaw = vm::sendRaw,
+                        onClear = vm::clearOutput,
+                        onCloseSession = vm::close,
+                        onBack = shell::navigateBack,
+                    )
+                }
+
+                entry<Route.Diagnostics> {
+                    val vm: DiagnosticsViewModel = metroViewModel()
+                    val usage by vm.usage.collectAsStateWithLifecycle()
+                    val logs by vm.logs.collectAsStateWithLifecycle()
+                    DiagnosticsScreen(
+                        usage = usage,
+                        logs = logs,
+                        onClearLogs = vm::clearLogs,
+                        onBack = shell::navigateBack,
+                    )
+                }
+
+                entry<Route.Settings> {
+                    val checker = shell.updateChecker
+                    val installState by checker.installState.collectAsStateWithLifecycle()
+                    SettingsHubScreen(shellState, shell::navigate, shell::navigateBack) {
+                        SettingsUpdateFooter(
+                            checkState = updateCheckState,
+                            installState = installState,
+                            onCheckUpdate = { checker.checkForUpdate() },
+                            onStartUpdate = { checker.startInAppUpdate(context, it) },
+                            onInstallReady = { checker.installApk(context, it) },
+                            onCancelDownload = checker::cancelDownload,
                         )
                     }
+                }
 
-                    entry<Route.Appearance> {
-                        val vm: AppSettingsViewModel = metroViewModel()
-                        val settings by vm.settings.collectAsStateWithLifecycle()
-                        SettingsScreen(
-                            settings = settings,
-                            onUpdate = vm::update,
-                            onBack = shell::navigateBack,
-                        )
-                    }
-                },
-            )
-        }
+                entry<Route.RemoteConnect> {
+                    if (remote == null) return@entry
+                    val connecting by remote.connecting.collectAsStateWithLifecycle()
+                    RemoteConnectScreen(
+                        connections = remoteConnections,
+                        connecting = connecting,
+                        onConnect = { name, url, onError, onDone ->
+                            remote.addConnection(name, url, onError) {
+                                onDone()
+                                shell.returnToChat()
+                            }
+                        },
+                        onRename = remote::rename,
+                        onDelete = remote::delete,
+                        onBack = shell::navigateBack,
+                    )
+                }
+
+                entry<Route.Appearance> {
+                    val vm: AppSettingsViewModel = metroViewModel()
+                    val settings by vm.settings.collectAsStateWithLifecycle()
+                    SettingsScreen(
+                        settings = settings,
+                        onUpdate = vm::update,
+                        onBack = shell::navigateBack,
+                    )
+                }
+            },
+        )
     }
 }
 

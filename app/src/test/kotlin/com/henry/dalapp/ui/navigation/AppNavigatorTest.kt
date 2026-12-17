@@ -31,6 +31,21 @@ class AppNavigatorTest {
     }
 
     @Test
+    fun backingOutOfEnvironmentKeepsDrawerButOpeningSearchHitResetsIt() {
+        val nav = AppNavigator()
+        val original = nav.chatReset
+        nav.navigate(Route.Environments)
+        nav.navigate(Route.Terminal)
+        nav.back()
+        nav.back()
+        assertEquals(Route.Chat, nav.current)
+        assertEquals(original, nav.chatReset)
+        nav.navigate(Route.Search)
+        nav.returnToChat()
+        assertEquals(original + 1, nav.chatReset)
+    }
+
+    @Test
     fun returnToChatFromDeepStack() {
         val nav = AppNavigator()
         nav.navigate(Route.Search)

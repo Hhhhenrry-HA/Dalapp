@@ -8,6 +8,9 @@ on:
       - "LICENSE"
       - "README.md"
       - "docs/**"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/dsh-compat.yml"
+      - "tools/dsh-watch/**"
   workflow_dispatch:
 
 permissions:

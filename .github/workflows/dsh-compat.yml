@@ -1,0 +1,60 @@
+name: DSH compatibility
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dsh-compat.yml', 'tools/dsh-watch/**']
+permissions:
+  contents: read
+concurrency:
+  group: dsh-compat-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      versions: ${{ steps.tags.outputs.versions }}
+    steps:
+      - id: tags
+        name: Resolve DSH latest and next
+        run: |
+          versions=$(npm view @deepseek-ai/dsh dist-tags --json | jq -ce '[.latest,.next] | map(select(. != null)) | unique | select(length > 0 and all(.[]; test("^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?$")))')
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+  smoke:
+    needs: discover
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.discover.outputs.versions) }}
+    name: DSH ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ matrix.version }}
+      DSH_HOME: /tmp/dalapp-dsh-home
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install isolated DSH and pnpm
+        run: |
+          npm install --prefix "$RUNNER_TEMP/host" --ignore-scripts --no-audit --no-fund "@deepseek-ai/dsh@$VERSION" pnpm@11.5.2 semver@7
+          echo "$RUNNER_TEMP/host/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Verify feed and package checksums
+        run: python3 tools/dsh-watch/feed.py
+      - name: Check version range and install all plugins
+        run: |
+          cd "$RUNNER_TEMP"
+          node -e 'const semver=require("./host/node_modules/semver"); for(const p of require("./feed/catalog-v2.json").plugins) if(!p.dsh.some(r=>semver.satisfies(process.env.VERSION,r))) throw Error(`${p.name} outside range on ${process.env.VERSION}`)'
+          for package in "$RUNNER_TEMP"/feed/*.tgz; do
+            echo "Installing $(basename "$package")"
+            dsh plugin --profile web add "$package"
+          done
+      - name: Check Web startup, plugin inventory and client modules
+        run: node tools/dsh-watch/probe.mjs

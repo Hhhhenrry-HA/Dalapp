@@ -1,10 +1,14 @@
 package com.henry.dalapp.env
 
+import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ToolExecutionResult
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -27,6 +31,7 @@ class WorkspaceToolsTest {
             },
         )
         assertEquals(ToolOutcomeStatus.SUCCEEDED, writeRes.status)
+        assertEquals("notes/todo.md", localWorkspaceOutput(receipt(ToolNames.WRITE, writeRes)))
 
         val readRes = tools[ToolNames.READ]!!.execute(
             buildJsonObject {
@@ -46,6 +51,12 @@ class WorkspaceToolsTest {
             },
         )
         assertEquals(ToolOutcomeStatus.SUCCEEDED, editRes.status)
+        val editReceipt = receipt(ToolNames.EDIT, editRes)
+        assertEquals("notes/todo.md", localWorkspaceOutput(editReceipt))
+        assertNull(localWorkspaceOutput(editReceipt.copy(content = """{"ok":true,"path":"notes/todo.md"}""")))
+        assertNull(localWorkspaceOutput(editReceipt.copy(role = MessageRole.ASSISTANT)))
+        assertNull(localWorkspaceOutput(editReceipt.copy(toolName = ToolNames.SHELL)))
+        assertNull(localWorkspaceOutput(editReceipt.copy(toolStatus = ToolOutcomeStatus.FAILED)))
 
         val grepRes = tools[ToolNames.GREP]!!.execute(
             buildJsonObject { put("pattern", JsonPrimitive("native dalapp")) },
@@ -57,6 +68,13 @@ class WorkspaceToolsTest {
         )
         assertTrue(globRes.contentJson.contains("notes/todo.md"))
     }
+
+    private fun receipt(toolName: String, result: ToolExecutionResult) = AgentMessage(
+        role = MessageRole.TOOL,
+        toolName = toolName,
+        toolStatus = result.status,
+        content = result.contentJson,
+    )
 
     @Test(expected = SecurityException::class)
     fun pathTraversalOutsideWorkspaceIsBlocked() {

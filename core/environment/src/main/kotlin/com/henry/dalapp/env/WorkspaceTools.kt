@@ -175,6 +175,7 @@ class LocalDirectoryWorkspace(
                 payload = buildJsonObject {
                     put("ok", JsonPrimitive(true))
                     put("path", JsonPrimitive(rel))
+                    put(LOCAL_WORKSPACE_OUTPUT, JsonPrimitive(file.relativeTo(canonicalRoot).invariantSeparatorsPath))
                     put("bytes", JsonPrimitive(content.toByteArray(Charsets.UTF_8).size))
                 },
             )
@@ -226,6 +227,7 @@ class LocalDirectoryWorkspace(
                 payload = buildJsonObject {
                     put("ok", JsonPrimitive(true))
                     put("path", JsonPrimitive(rel))
+                    put(LOCAL_WORKSPACE_OUTPUT, JsonPrimitive(file.relativeTo(canonicalRoot).invariantSeparatorsPath))
                 },
             )
         }

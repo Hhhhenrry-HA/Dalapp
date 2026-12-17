@@ -69,6 +69,7 @@ data class MessageEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val isError: Boolean = false,
     val translation: String? = null,
+    val compactionJson: String? = null,
 )
 
 @Entity(tableName = "provider_profiles")
@@ -200,6 +201,7 @@ fun MessageEntity.toDomain(): AgentMessage = AgentMessage(
     isError = isError,
     isStreaming = false,
     translation = translation,
+    compaction = compactionJson?.let { AgentJson.decodeFromString<com.henry.dalapp.agent.CompactionRecord>(it) },
 )
 
 fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity = MessageEntity(
@@ -220,6 +222,7 @@ fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity 
     createdAt = createdAt,
     isError = isError,
     translation = translation,
+    compactionJson = compaction?.let { AgentJson.encodeToString(it) },
 )
 
 fun ProviderProfileEntity.toDomain(models: List<ProviderModel>): ProviderProfile = ProviderProfile(

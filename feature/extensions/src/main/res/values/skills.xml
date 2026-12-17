@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="skills_title">技能</string>
+    <string name="skills_create">新建技能</string>
+    <string name="skills_generate">在聊天中生成</string>
+    <string name="skills_generate_hint">将当前对话里的流程整理成可复用的技能。请求会先填到聊天草稿里。</string>
+    <string name="skills_empty">还没有技能。你也可以点右上角的加号手动新建。</string>
+    <string name="skills_enable_switch">启用 %1$s</string>
+    <string name="skills_actions">%1$s 的操作</string>
+    <string name="skills_active">本会话已载入</string>
+    <string name="skills_edit">编辑技能</string>
+    <string name="skills_delete">删除技能</string>
+    <string name="skills_delete_confirm">删除「%1$s」？</string>
+    <string name="skills_cancel">取消</string>
+    <string name="skills_preview">预览</string>
+    <string name="skills_back_to_edit">编辑</string>
+    <string name="skills_save">保存</string>
+    <string name="skills_name">技能名称</string>
+    <string name="skills_id">标识</string>
+    <string name="skills_id_help">以小写英文字母或数字开头，可用下划线和短横线，最多 64 个字符。</string>
+    <string name="skills_description">触发说明</string>
+    <string name="skills_description_help">说明技能做什么、什么时候使用。</string>
+    <string name="skills_body">技能正文（Markdown）</string>
+    <string name="skills_empty_preview">填写技能正文后可预览。</string>
+    <string name="skills_unsaved">有未保存的修改</string>
+    <string name="skills_discard_confirm">放弃修改并返回技能列表？</string>
+    <string name="skills_discard">放弃修改</string>
+    <string name="skills_continue_editing">继续编辑</string>
+</resources>

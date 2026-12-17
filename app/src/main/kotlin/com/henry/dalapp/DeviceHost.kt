@@ -29,6 +29,10 @@ private fun Intent.opensDevices() = action == OPEN_DEVICES ||
 @Composable
 internal fun MainActivity.DeviceHost(content: @Composable ((() -> Unit)?) -> Unit) {
     val store = remember { WebDeviceStore(applicationContext) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(taskNotifications) {
+        taskNotifications.refreshPermission()
+        onPauseOrDispose { }
+    }
     val legacy = remember { RemoteConnectionStore(applicationContext).connections }
     val shortcuts = remember { getSystemService(ShortcutManager::class.java) }
     var attempt by remember { mutableIntStateOf(0) }
@@ -65,7 +69,9 @@ internal fun MainActivity.DeviceHost(content: @Composable ((() -> Unit)?) -> Uni
                     }
                     DeviceHome(store, loaded, imports,
                         pin = if (shortcuts?.isRequestPinShortcutSupported == true) ({ pinShortcut(shortcuts) }) else null,
-                        requested = requested, consume = { requested = false }, local = content)
+                        requested = requested, consume = { requested = false }, notifications = taskNotifications,
+                        target = notificationTarget, consumedTarget = { if (notificationTarget == it) notificationTarget = null },
+                        local = content)
                 }
             }
         }
@@ -95,7 +101,9 @@ private const val RETAINED_DEVICE_LIMIT = 2
 @Composable
 private fun DeviceHome(
     store: WebDeviceStore, book: DeviceBook, imports: List<WebDevice>, pin: (() -> Unit)?,
-    requested: Boolean, consume: () -> Unit, local: @Composable ((() -> Unit)?) -> Unit,
+    requested: Boolean, consume: () -> Unit, notifications: TaskNotifications,
+    target: TaskNotificationTarget?, consumedTarget: (TaskNotificationTarget) -> Unit,
+    local: @Composable ((() -> Unit)?) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
@@ -154,6 +162,38 @@ private fun DeviceHome(
         activeRoot = null
         showingList = false
     }
+    var routedTarget by remember { mutableStateOf<TaskNotificationTarget.Remote?>(null) }
+    LaunchedEffect(target, busy, book.devices) {
+        if (busy) return@LaunchedEffect
+        when (target) {
+            is TaskNotificationTarget.Local -> {
+                routedTarget = null
+                dialog = null
+                showingList = false
+                if (activeRoot != null) home()
+            }
+            is TaskNotificationTarget.Remote -> {
+                val device = book.devices.firstOrNull { taskDeviceKey(it.root) == target.deviceKey }
+                val launch = device?.let { WebLaunch.parse(it.root) }
+                if (device == null || launch == null) {
+                    Toast.makeText(context, R.string.task_notice_device_missing, Toast.LENGTH_SHORT).show()
+                    consumedTarget(target)
+                } else {
+                    val old = pages.find { it.root == device.root }
+                    val evicted = pages.firstOrNull { it.root != activeRoot }.takeIf {
+                        old == null && pages.size >= RETAINED_DEVICE_LIMIT
+                    }
+                    routedTarget = target
+                    pages = pages.filter { it !== evicted && it !== old } + (old ?: launch)
+                    activeRoot = device.root
+                    dialog = null
+                    showingList = false
+                    consumedTarget(target)
+                }
+            }
+            null -> Unit
+        }
+    }
     val networkAvailable = if (pages.isNotEmpty()) rememberDeviceNetwork() else null
     for (current in pages) {
         val device = book.devices.find { it.root == current.root } ?: WebDevice(current.label, current.root)
@@ -161,7 +201,10 @@ private fun DeviceHome(
             // Use the final IME viewport to avoid laying out the transcript on every animation frame.
             val insets = WindowInsets.systemBars.union(WindowInsets.displayCutout).union(WindowInsets.imeAnimationTarget)
             Box(Modifier.fillMaxSize().windowInsetsPadding(insets)) {
-                DevicePage(store, device, current, !showingList && activeRoot == current.root, networkAvailable, ::switch, ::home) {
+                val pageTarget = routedTarget?.takeIf { it.deviceKey == taskDeviceKey(current.root) }
+                DevicePage(store, device, current, !showingList && activeRoot == current.root, networkAvailable, ::switch, ::home,
+                    notifications = notifications, targetSessionId = pageTarget?.sessionId,
+                    consumedTarget = { if (routedTarget == pageTarget) routedTarget = null }) {
                     dialog = DeviceDialog.Login(device)
                 }
             }

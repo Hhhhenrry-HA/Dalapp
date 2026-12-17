@@ -1,5 +1,7 @@
 package com.henry.dalapp.storage
 
+import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.CompactionRecord
 import com.henry.dalapp.agent.MessageRole
 import java.util.UUID
 
@@ -22,5 +24,14 @@ internal fun ConversationEntity.branchThrough(
             copy.copy(content = editedText, translation = null, providerPayloadJson = null, createdAt = now)
         } else copy
     }
-    return branch to copies
+    val boundary = history.asSequence().drop(index + 1).takeWhile { it.role != MessageRole.USER.name }
+        .filter { it.role == MessageRole.CHECKPOINT.name }.map { it.toDomain() }.asIterable().rewindMarker()
+    return branch to if (boundary == null) copies else copies + boundary.toEntity(branch.id, copies.size)
+}
+
+/** Keep only the archive that was folded before the original question and its answer. */
+internal fun Iterable<AgentMessage>.rewindMarker(): AgentMessage? {
+    val prefix = lastOrNull { it.compaction?.turnStart != null }?.compaction?.turnStart ?: return null
+    return AgentMessage(role = MessageRole.CHECKPOINT, content = prefix.content,
+        compaction = CompactionRecord(0, 0, prefix.archivedThrough, turnStart = prefix, restored = true))
 }

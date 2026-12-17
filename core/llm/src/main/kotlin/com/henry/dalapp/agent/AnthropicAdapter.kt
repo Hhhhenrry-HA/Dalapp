@@ -51,14 +51,13 @@ internal object AnthropicAdapter : ProviderAdapter {
         val caching = ProviderProtocolRules.family(preset.model) == ModelFamily.CLAUDE
         val tools = if (preset.supportsTools) request.tools else emptyList()
 
-        var maxTokens = preset.maxOutputTokens.coerceAtLeast(ProviderProtocolRules.ANTHROPIC_MIN_BUDGET)
+        val maxTokens = preset.outputReserve(request.reasoningLevel)
         var budget: Int? = null
         if (mode == ReasoningMode.ON && thinking == AnthropicThinking.MANUAL) {
             // budget_tokens ≥ 1024 且必须小于 max_tokens，思考额度计入 max_tokens。
             val wanted = ProviderProtocolRules.anthropicBudget(request.reasoningLevel)
             budget = wanted.coerceAtMost(maxTokens - ProviderProtocolRules.ANTHROPIC_MIN_BUDGET)
                 .coerceAtLeast(ProviderProtocolRules.ANTHROPIC_MIN_BUDGET)
-            if (budget >= maxTokens) maxTokens = budget + ProviderProtocolRules.ANTHROPIC_MIN_BUDGET
         }
 
         val messages = buildMessages(request).toMutableList()
@@ -132,7 +131,7 @@ internal object AnthropicAdapter : ProviderAdapter {
     }
 
     private fun buildMessages(request: LlmChatRequest): List<JsonObject> {
-        val projected = HistoryProjector.projectForModel(request.messages)
+        val projected = HistoryProjector.projectForModel(request.messages, request.preset)
         val supportsVision = request.preset.supportsVision
         val out = ArrayList<JsonObject>()
         var i = 0

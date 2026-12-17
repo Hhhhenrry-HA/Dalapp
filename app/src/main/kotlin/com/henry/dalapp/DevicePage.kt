@@ -30,7 +30,11 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Composable
-internal fun DevicePage(store: WebDeviceStore, device: WebDevice, launch: WebLaunch, visible: Boolean, online: Boolean?, switch: () -> Unit, backToLocal: () -> Unit, login: () -> Unit) {
+internal fun DevicePage(
+    store: WebDeviceStore, device: WebDevice, launch: WebLaunch, visible: Boolean, online: Boolean?,
+    switch: () -> Unit, backToLocal: () -> Unit, notifications: TaskNotifications,
+    targetSessionId: String?, consumedTarget: () -> Unit, login: () -> Unit,
+) {
     var state by remember { mutableStateOf<DeviceDocumentState>(DeviceDocumentState.Loading) }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var menu by remember { mutableStateOf(false) }
@@ -66,6 +70,20 @@ internal fun DevicePage(store: WebDeviceStore, device: WebDevice, launch: WebLau
         }
     }
     val displayed = state == DeviceDocumentState.Displayed
+    val alertsEnabled by notifications.enabled.collectAsState()
+    val alertsPermitted by notifications.permission.collectAsState()
+    val alertDocument = browser?.takeIf { displayed && release != null && it.usable }
+    if (alertDocument != null && alertsEnabled && alertsPermitted) {
+        DisposableEffect(alertDocument, readyPage, notifications) {
+            val port = RemoteTaskPort(alertDocument, launch.root, notifications)
+            onDispose { port.close() }
+        }
+    }
+    LaunchedEffect(targetSessionId, visible) {
+        if (targetSessionId == null || !visible) return@LaunchedEffect
+        android.widget.Toast.makeText(context, R.string.task_notice_session_missing, android.widget.Toast.LENGTH_LONG).show()
+        consumedTarget()
+    }
     LaunchedEffect(manager, readyPage, visible, displayed) {
         if (visible && displayed && manager?.busy == false) manager.onVisible(readyPage)
     }
@@ -288,6 +306,11 @@ private class DeviceWebView(context: android.content.Context) : WebView(context)
     val usable get() = !rendererGone && !released
 }
 
+private data class DeviceDownload(
+    val name: String,
+    val load: suspend () -> com.henry.dalapp.ui.components.DeliveredFile,
+)
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (DeviceWebView?) -> Unit, status: (DeviceDocumentState) -> Unit, ready: (String?) -> Unit) {
@@ -296,6 +319,12 @@ private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (DeviceWebV
     val style = rememberWebStyle()
     val currentStyle by rememberUpdatedState(style)
     var document by remember { mutableStateOf<DeviceWebView?>(null) }
+    val currentVisible by rememberUpdatedState(visible)
+    var download by remember { mutableStateOf<DeviceDownload?>(null) }
+    if (visible) download?.let { request ->
+        com.henry.dalapp.ui.components.FileDeliveryDialog(request.name, request.load) { download = null }
+    }
+    LaunchedEffect(visible) { if (!visible) download = null }
     LaunchedEffect(document, style) { document?.takeIf { it.usable }?.applyWebStyle(launch.root, style) }
     AndroidView(modifier = Modifier.fillMaxSize().clipToBounds(), factory = { context ->
         val root = launch.root.toHttpUrl()
@@ -310,6 +339,17 @@ private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (DeviceWebV
             }
             observeToolTaps(launch.root)
             webChromeClient = chooser
+            setDownloadListener { target, _, disposition, mime, length ->
+                if (!currentVisible || !documentView.usable || download != null) return@setDownloadListener
+                val accepted = DshFileDownload.accepts(root, documentView.url, target)
+                val name = if (accepted) DshFileDownload.suggestedName(disposition) else ""
+                download = DeviceDownload(name) {
+                    if (!accepted) throw java.io.IOException()
+                    DshFileDownload.receive(context, documentView, root, target, name, mime, length) {
+                        currentVisible && documentView.usable
+                    }
+                }
+            }
             webViewClient = object : WebViewClient() {
                 private var navigation = 0
                 private var checkPairing = false
@@ -363,6 +403,7 @@ private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (DeviceWebV
                     }
                     status(DeviceDocumentState.Displayed)
                     if (url.substringBefore('#') != launch.root) return
+                    DshFileDownload.observeAnchors(view, root)
                     view.evaluateJavascript("window.__DSH_BOOT__?.release?.version || null") { result ->
                         if (isCurrent() && result?.startsWith('"') == true) {
                             ready(result.trim('"').takeIf { it.length in 1..64 })

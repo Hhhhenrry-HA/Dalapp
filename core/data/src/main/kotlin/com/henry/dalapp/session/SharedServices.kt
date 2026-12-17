@@ -145,13 +145,19 @@ class SkillCatalog(private val repo: DalappRepository) {
         _skills.value = repo.skillRepo.listSkills()
     }
 
-    suspend fun save(skill: SkillDocument): SkillDocument =
-        repo.skillRepo.saveSkill(skill).also { refresh() }
+    suspend fun save(original: SkillDocument?, skill: SkillDocument): SkillDocument = repo.editSkills {
+        saveSkill(original, skill).also { refresh() }
+    }
 
-    suspend fun delete(id: String) {
-        repo.skillRepo.deleteSkill(id)
+    suspend fun delete(original: SkillDocument) = repo.editSkills {
+        deleteSkill(original)
         refresh()
     }
+
+    val tools: List<AgentTool> = listOf(
+        repo.skillRepo.createReadSkillTool(),
+        com.henry.dalapp.agent.SkillSaveTool(repo.skillRepo, ::save),
+    )
 }
 
 /** MCP 服务配置和已发现的工具；聊天运行时把启用服务的工具交给模型。 */

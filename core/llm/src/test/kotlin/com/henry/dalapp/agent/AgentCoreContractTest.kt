@@ -70,6 +70,38 @@ class AgentCoreContractTest {
     }
 
     @Test
+    fun geminiReplayUsesTheMatchingBatchEvenWhenLocalCallIdsRepeat() {
+        val preset = ModelPreset(name = "test", model = "gemini-3-pro", provider = ProviderType.GOOGLE)
+        fun batch(wire: String, receipt: String) = listOf(
+            AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(ToolCall("same", "read", "{}", wire))),
+            AgentMessage(role = MessageRole.TOOL, toolCallId = receipt, content = "{}", toolStatus = ToolOutcomeStatus.SUCCEEDED),
+        )
+        val history = batch("first", "same") + batch("second", "second")
+        val body = GoogleGeminiAdapter.buildBody(LlmChatRequest(preset, "", history))
+        val responses = body.getValue("contents").jsonArray.flatMap { it.jsonObject.getValue("parts").jsonArray }
+            .mapNotNull { it.jsonObject["functionResponse"]?.jsonObject }
+        assertEquals(listOf("first", "second"), responses.map { it.getValue("id").jsonPrimitive.content })
+        assertTrue(responses.all { it.getValue("name").jsonPrimitive.content == "read" })
+        assertTrue(HistoryProjector.projectForModel(history).filter { it.role == MessageRole.TOOL }
+            .all { it.toolStatus == ToolOutcomeStatus.SUCCEEDED })
+    }
+
+    @Test
+    fun prefixChangeRemovesOnlyInvalidatedClaudeThinkingAndKeepsDeepSeekTurn() {
+        val claude = ModelPreset(name = "test", model = "claude", provider = ProviderType.ANTHROPIC)
+        val payload = """{"anthropicContent":[{"type":"thinking","signature":"sig"},{"type":"redacted_thinking","data":"hidden"},{"type":"text","text":"ok"}]}"""
+        val before = AgentMessage(role = MessageRole.ASSISTANT, content = "ok", providerPayloadJson = payload)
+        val checkpoint = AgentMessage(role = MessageRole.CHECKPOINT, content = "context", compaction = CompactionRecord(100, 40, 1))
+        val history = listOf(AgentMessage(role = MessageRole.USER, content = "prior"), before, checkpoint, before.copy(id = "new"))
+        val replay = HistoryProjector.projectForModel(history, claude)
+        val content = AgentJson.parseToJsonElement(checkNotNull(replay[1].providerPayloadJson)).jsonObject.getValue("anthropicContent").jsonArray
+        assertEquals("text", content.single().jsonObject.getValue("type").jsonPrimitive.content)
+        assertEquals(payload, replay.last().providerPayloadJson)
+        assertEquals(payload, HistoryProjector.projectForModel(history, claude.copy(model = "DeepSeek-v4"))[1].providerPayloadJson)
+        assertEquals(payload, before.providerPayloadJson)
+    }
+
+    @Test
     fun sseParserHandlesMultilineDataAndComments() = runTest {
         val raw = """
             : keep-alive

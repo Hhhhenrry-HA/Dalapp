@@ -1,6 +1,13 @@
 # 远程模式：接入 DSH
 
-最后更新：2026-12-16。本文件记录远程模式第一版（原生协议直连）的实测事实、协议笔记与边界；2026-12-13 确定的长期产品与技术蓝图（远程改以复用官方 DSH Web + Dalapp Mobile UI 插件 + Android 原生外壳为主）见 [BLUEPRINT.md](BLUEPRINT.md) 与 [DECISIONS.md](DECISIONS.md) #16。旧决定的摘要在 [DECISIONS.md](DECISIONS.md) #9、#10、#15。
+最后更新：2026-12-17。本文件记录远程模式第一版（原生协议直连）的实测事实、协议笔记与边界；2026-12-13 确定的长期产品与技术蓝图（远程改以复用官方 DSH Web + Dalapp Mobile UI 插件 + Android 原生外壳为主）见 [BLUEPRINT.md](BLUEPRINT.md) 与 [DECISIONS.md](DECISIONS.md) #16。旧决定的摘要在 [DECISIONS.md](DECISIONS.md) #9、#10、#15。
+
+## 任务提醒与文件交付（2026-12-17）
+
+- 只在启用通知并授予 Android 权限后，跟随保留的官方 WebView 同源连接。`sessionStatus/follow` 用 `completedTurn` 推进识别新结束的轮次，初始及重连基线不提醒。结束不代表成功，`failed` 为真时显示错误。缺少接口时不会根据运行状态推断结束。
+- 每 8 秒通过 `session/list` 发现运行中的会话，用 `session/observeState` 读取 `pendingInput` 的审批或输入状态。相同会话中同时存在的同类请求合并提醒，短暂请求可能漏报。未订阅会登记审批答复方的 `$events`。模拟流验证了首次连接、结束、撤销观察及关闭页面。后台暂停或进程退出后无法保证提醒。
+- 点击通知只打开匹配的已保存设备。当前未核实到官方 Web 直接打开指定会话的接口，页面提示手动选择。文件菜单下载边界见[决策 #43](DECISIONS.md#43-本机对话与文件交付2026-12-17)。
+- API 35 模拟器的 Debug 版连接隔离 DSH Web 和本地模拟模型。发起任务、结束任务和触发已有待输入请求后，核对 Android 通知数量增加。在已配对的主文档通过同源 Blob 模拟下载，Android 原生预览保留了中文文件名及正文。未逐项手测官方文件菜单或真机后台送达。
 
 ## 局域网直连
 

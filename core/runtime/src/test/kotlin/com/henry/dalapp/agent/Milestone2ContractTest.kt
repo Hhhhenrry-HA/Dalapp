@@ -86,15 +86,14 @@ class Milestone2ContractTest {
         val dir = tempFolder.newFolder("skills")
         val repo = MarkdownSkillRepository(dir)
         val seeded = repo.listSkills()
-        assertTrue(seeded.any { it.id == "shell-ops" })
-
+        val original = seeded.single { it.id == "deploy-dsh" }
         val readTool = repo.createReadSkillTool()
-        val okRes = readTool.execute(buildJsonObject { put("id", JsonPrimitive("shell-ops")) })
+        val args = buildJsonObject { put("id", JsonPrimitive(original.id)) }
+        val okRes = readTool.execute(args)
         assertEquals(ToolOutcomeStatus.SUCCEEDED, okRes.status)
 
-        val disabled = repo.readSkill("shell-ops")!!.copy(enabled = false)
-        repo.saveSkill(disabled)
-        val failRes = readTool.execute(buildJsonObject { put("id", JsonPrimitive("shell-ops")) })
+        repo.saveSkill(original, original.copy(enabled = false))
+        val failRes = readTool.execute(args)
         assertEquals(ToolOutcomeStatus.FAILED, failRes.status)
     }
 

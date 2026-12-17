@@ -52,8 +52,10 @@ internal interface LocalChatDao {
     @Upsert suspend fun start(row: InflightRow)
     // A delayed stream update must never revive an answer already committed with tool calls.
     @Query("""UPDATE chat_inflight SET replyId=:replyId, body=:text WHERE owner=:id
-        AND NOT EXISTS(SELECT 1 FROM messages WHERE id=:replyId)""")
+        AND NOT EXISTS(SELECT 1 FROM messages WHERE id=:replyId)
+        AND NOT EXISTS(SELECT 1 FROM reply_version_messages WHERE id=:replyId)""")
     suspend fun checkpoint(id: String, replyId: String?, text: String)
+    @Query("SELECT EXISTS(SELECT 1 FROM chat_inflight WHERE owner=:id)") suspend fun isRunning(id: String): Boolean
     @Query("SELECT * FROM chat_inflight") suspend fun unfinished(): List<InflightRow>
     @Query("DELETE FROM chat_inflight WHERE owner=:id") suspend fun finish(id: String): Int
 }

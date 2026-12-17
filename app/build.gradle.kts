@@ -22,8 +22,8 @@ android {
         applicationId = "com.henry.dalapp"
         minSdk = 26
         targetSdk = 37
-        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 1
-        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.0.1"
+        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 7
+        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.0.7"
     }
 
     signingConfigs {

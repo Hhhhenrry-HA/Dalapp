@@ -6,6 +6,8 @@
 
 本机聊天由 `ChatViewModel` 持有编辑器、阅读位置和运行归属，`DalappRepository` 通过 Room 管理持久状态。`GenerationState` 协调聊天与恢复备份。生命周期和事务边界见[决策 #37](DECISIONS.md#37-本机恢复与内容保护2026-12-16)。`DeviceHost` 管理设备选择与页面留存，`DevicePage` 管理各自的 WebView、连接提示和手动恢复。见[决策 #38](DECISIONS.md#38-设备页留存和断线2026-12-16)。
 
+`ChatSpeech` 随聊天 ViewModel 管理录音、草稿归属和朗读，设置页与聊天页共享 `SpeechEngine`。`SpeechStore` 单独保管加密配置。`ContextTokens` 估算请求，`ContextBudget` 计算阈值，`CompactionRun` 在发送和工具续跑前确定归档范围。`SummaryWriter` 按压缩模型预算生成摘要，`HistoryProjector` 负责后续回放。详见[决策 #44](DECISIONS.md#44-本机上下文压缩2026-12-17)。`ReplyVersionDao` 保存候选步骤和历史版本，活动历史仍由 `ConversationDao` 管理。`FileDeliveryDialog` 统一处理已校验的工作区文件或远程下载副本。具体边界见[决策 #43](DECISIONS.md#43-本机对话与文件交付2026-12-17)。
+
 ## 现状（2026-12-12，模块与功能迁移完成后）
 
 模块：`:core:model`、`:core:llm`、`:core:runtime`、`:core:environment`、`:core:data`、`:core:designsystem`、`:dsh-client`、`:feature:chat`、`:feature:providers`、`:feature:memory`、`:feature:extensions`、`:feature:environment`、`:feature:settings`、`:feature:remote`、`:app`。切法与依据见 [DECISIONS.md](DECISIONS.md) #13、#14、#15。

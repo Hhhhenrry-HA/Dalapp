@@ -20,6 +20,8 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -63,6 +65,8 @@ fun SettingsHubScreen(
             listOf(
                 SettingsEntry(Icons.Rounded.Tune, "模型预设", Route.Presets, state.activePreset?.name),
                 SettingsEntry(Icons.Rounded.Public, "联网搜索与生图", Route.Capabilities),
+                SettingsEntry(Icons.Rounded.Mic, "语音输入与朗读", Route.Speech),
+                SettingsEntry(Icons.Rounded.Notifications, "任务通知", Route.TaskAlerts),
                 SettingsEntry(Icons.Rounded.Extension, "MCP 工具", Route.Mcp, countSummary(enabledMcp)),
             ),
         ),

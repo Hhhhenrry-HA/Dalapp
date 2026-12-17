@@ -77,10 +77,18 @@ interface AppGraph : ViewModelGraph {
     fun gallerySaver(resolver: ContentResolver, repo: DalappRepository): GallerySaver =
         GallerySaver(resolver, repo.attachmentStore)
 
+    @Provides @SingleIn(AppScope::class)
+    fun speechStore(app: Application): com.henry.dalapp.speech.SpeechStore = com.henry.dalapp.speech.SpeechStore(app)
+    @Provides fun speechEngine(app: Application, store: com.henry.dalapp.speech.SpeechStore): com.henry.dalapp.speech.SpeechEngine =
+        com.henry.dalapp.speech.SpeechEngine(app, store)
+    val taskAlerts: com.henry.dalapp.session.TaskAlerts
+    @Provides @SingleIn(AppScope::class) fun notifications(app: Application): com.henry.dalapp.session.TaskAlerts =
+        com.henry.dalapp.TaskNotifications(app)
+
     @Provides @SingleIn(AppScope::class) fun speechOutput(app: Application): SpeechOutput = SpeechOutput(app)
 
     @Provides @SingleIn(AppScope::class)
-    fun workspace(app: Application): LocalDirectoryWorkspace = LocalDirectoryWorkspace(File(app.filesDir, "workspace"))
+    fun workspace(app: Application): LocalDirectoryWorkspace = LocalDirectoryWorkspace(com.henry.dalapp.env.localWorkspaceRoot(app.filesDir))
 
     /** 进程级协程作用域：共享状态的热流挂在这里，不随页面销毁。 */
     @Provides @SingleIn(AppScope::class)
@@ -113,7 +121,7 @@ interface AppGraph : ViewModelGraph {
 
     @Provides @SingleIn(AppScope::class)
     fun localShell(app: Application, workspace: LocalDirectoryWorkspace): LocalShellPort =
-        LocalShellPort(File(app.filesDir, "workspace"), displayName = workspace.status.name)
+        LocalShellPort(com.henry.dalapp.env.localWorkspaceRoot(app.filesDir), displayName = workspace.status.name)
 
     // 远程模式（:feature:remote）。删除该功能时删掉这两项与模块即可。
     @Provides @SingleIn(AppScope::class)

@@ -135,8 +135,6 @@ internal fun AgentMessage.nativePayload(key: String): JsonElement? =
 
 internal fun JsonObject.with(key: String, value: JsonElement): JsonObject = JsonObject(this + (key to value))
 
-internal fun ToolCall.wireId(): String = providerId?.ifBlank { id } ?: id
-
 /** 用户消息与工具结果中附件的协议无关投影。 */
 internal object ProviderContent {
     private const val MAX_TEXT_ATTACHMENT_CHARS = 60_000

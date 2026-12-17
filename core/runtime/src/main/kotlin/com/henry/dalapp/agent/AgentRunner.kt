@@ -9,6 +9,7 @@ import java.util.UUID
 
 interface AgentTool {
     val definition: ToolDefinition
+    fun requiresApproval(mode: ApprovalMode): Boolean = !definition.readOnly && mode == ApprovalMode.ASK
     suspend fun execute(arguments: JsonObject): ToolExecutionResult
 }
 
@@ -61,6 +62,7 @@ class AgentRunner(
         approvalRequester: ApprovalRequester,
         conversationId: String? = null,
         reasoningLevel: ReasoningLevel = preset.reasoningLevel,
+        beforeRequest: suspend (LlmChatRequest) -> AgentMessage? = { null },
         onStreamDraft: (AgentMessage) -> Unit = {},
         onEvent: suspend (AgentRunEvent) -> Unit = {},
     ): List<AgentMessage> {
@@ -68,18 +70,17 @@ class AgentRunner(
         val produced = ArrayList<AgentMessage>()
 
         for (step in 0 until maxSteps) {
+            val request = LlmChatRequest(preset, systemPrompt, working.toList(), toolRegistry.definitions(), conversationId, reasoningLevel)
+            val marker = beforeRequest(request)
+            if (marker != null) {
+                require(marker.role == MessageRole.CHECKPOINT)
+                working.add(marker)
+            }
             val draftId = UUID.randomUUID().toString()
             onStreamDraft(AgentMessage(id = draftId, role = MessageRole.ASSISTANT, isStreaming = true))
             val result = try {
                 adapter.streamChat(
-                    request = LlmChatRequest(
-                        preset = preset,
-                        systemPrompt = systemPrompt,
-                        messages = working.toList(),
-                        tools = toolRegistry.definitions(),
-                        conversationId = conversationId,
-                        reasoningLevel = reasoningLevel,
-                    ),
+                    request = if (marker == null) request else request.copy(messages = working.toList()),
                     onDraft = { draft ->
                         onStreamDraft(
                             AgentMessage(
@@ -164,7 +165,7 @@ class AgentRunner(
             )
         }
 
-        if (!tool.definition.readOnly && approvalMode == ApprovalMode.ASK) {
+        if (tool.requiresApproval(approvalMode)) {
             val approved = approvalRequester.requestApproval(call, tool.definition)
             if (!approved) {
                 return toolResultMessage(

@@ -1,0 +1,11 @@
+<resources>
+    <string name="plan_count">计划 %1$d/%2$d</string>
+    <string name="plan_next">接下来 · %1$s</string>
+    <string name="plan_all_steps">计划步骤已完成</string>
+    <string name="plan_collapse">收起任务计划</string>
+    <string name="plan_expand">展开任务计划</string>
+    <string name="plan_done">已完成</string>
+    <string name="plan_waiting">待处理</string>
+    <string name="plan_active">进行中</string>
+    <string name="plan_update">更新任务计划</string>
+</resources>

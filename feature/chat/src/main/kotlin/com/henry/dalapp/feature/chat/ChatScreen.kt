@@ -9,11 +9,6 @@ import com.henry.dalapp.ui.chat.UserMessageBubble
 
 import com.henry.dalapp.ui.components.ModelCapabilityBadgesRow
 import com.henry.dalapp.ui.components.MessageAttachmentsView
-import com.henry.dalapp.ui.components.ComposerAttachmentStrip
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.flow.drop
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
@@ -47,57 +42,41 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Timelapse
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -112,14 +91,12 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -127,8 +104,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
 import com.henry.dalapp.agent.AgentMessage
-import com.henry.dalapp.agent.DEFAULT_MODEL_CONTEXT_LENGTH
+import com.henry.dalapp.agent.ContextBudget
+import com.henry.dalapp.agent.ContextTokens
+import com.henry.dalapp.agent.HistoryProjector
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.ui.markdown.MarkdownText
@@ -138,11 +118,10 @@ import android.content.Intent
 import android.net.Uri
 import android.speech.RecognizerIntent
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.material.icons.rounded.AttachFile
-import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.VolumeUp
 import com.henry.dalapp.agent.ApprovalMode
@@ -150,9 +129,9 @@ import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.media.GallerySaver
+import com.henry.dalapp.speech.AsrProvider
 import com.henry.dalapp.ui.components.DalappSpacing
 import java.util.Calendar
-import kotlin.math.roundToInt
 
 private val ChatContentMaxWidth = DalappSpacing.ContentMaxWidth
 private val ChatPageGutter = DalappSpacing.Page
@@ -170,6 +149,12 @@ fun ChatScreen(
     onToggleApprovalMode: () -> Unit,
     onResolveApproval: (PendingApproval, Boolean) -> Unit,
     onCompactContext: () -> Unit,
+    onChooseThreshold: (Int) -> Unit,
+    onChooseCompactionPreset: (String?) -> Unit,
+    onRegenerateHere: (String, String) -> Unit,
+    speech: ChatSpeech,
+    onOpenSpeech: () -> Unit,
+    onOpenSkills: () -> Unit,
     onBranch: (String, String?) -> Unit,
     onOpenConversation: (String) -> Unit,
     onConnectComputer: (() -> Unit)?,
@@ -190,6 +175,36 @@ fun ChatScreen(
     onSaveImage: (MessageAttachment) -> Unit,
 ) {
     val draft = state.media.draft
+    val speechConfig by speech.store.config.collectAsStateWithLifecycle()
+    val activePreset = state.activePreset?.copy(reasoningLevel = state.activeReasoningLevel)
+    val draftCost = remember(activePreset, draft.text, draft.attachments) {
+        if (activePreset == null || (draft.text.isBlank() && draft.attachments.isEmpty())) 0
+        else ContextTokens.messageCost(
+            AgentMessage(role = MessageRole.USER, content = draft.text.trim(), attachments = draft.attachments),
+            activePreset,
+        )
+    }
+    val estimatedWithDraft = (state.estimatedContextTokens.toLong() + draftCost).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    val contextLimit = activePreset?.let(ContextBudget::inputLimit) ?: 0
+    val autoPercent = state.settings.autoCompactPercent
+    val contextTrigger = if (autoPercent == ContextBudget.OFF) null else activePreset?.let { ContextBudget.trigger(it, autoPercent) }
+    val compactionProfiles = remember(state.providerProfiles) {
+        state.providerProfiles.mapNotNull { profile ->
+            val configured = profile.models.filter { it.modelId.isNotBlank() }
+            if (configured.isEmpty()) null else profile.copy(models = configured)
+        }
+    }
+    val compactionPresetId = state.settings.compactionPresetId
+    val separatePreset = remember(compactionProfiles, compactionPresetId) {
+        compactionProfiles.firstNotNullOfOrNull { profile ->
+            profile.models.firstOrNull { it.id == compactionPresetId }?.let(profile::toPreset)
+        }
+    }
+    val summaryActive = remember(state.messages) { HistoryProjector.currentCheckpoint(state.messages) != null }
+    val hasEarlierTurns = remember(state.messages) {
+        val history = HistoryProjector.activeSlice(state.messages).filter(HistoryProjector::isRecord)
+        history.indexOfLast { it.role == MessageRole.USER } > 0
+    }
     val canDelete = !state.isGenerating && !state.saving && !state.isCompacting
     val canBranch = canDelete && state.busyElsewhere == null && state.activePreset != null
     val canTranslate = state.activePreset != null && state.translatingMessageId == null
@@ -205,6 +220,7 @@ fun ChatScreen(
     var expandedActionMessageId by remember(draft) { mutableStateOf<String?>(null) }
     var showModelPicker by remember { mutableStateOf(false) }
     var showContextSheet by remember { mutableStateOf(false) }
+    var showCompactionModelPicker by remember { mutableStateOf(false) }
     var editingMessage by remember(draft) { mutableStateOf<AgentMessage?>(null) }
     var editDraft by remember(draft) { mutableStateOf("") }
     var confirmAutomatic by remember(draft) { mutableStateOf(false) }
@@ -229,7 +245,7 @@ fun ChatScreen(
             onShowMessage("无法打开文件选择器，请检查系统文件管理器是否已启用。")
         }
     }
-    val startVoiceInput = {
+    val startVoiceInput = rememberVoiceAction(speech, draft) {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "请说话")
@@ -371,32 +387,35 @@ fun ChatScreen(
                                             timeline.activity(msg, state.isGenerating, state.runningToolCall?.id, state.pendingApproval?.call?.id)
                                         }
                                         when (msg.role) {
-                                            MessageRole.USER -> UserBubble(
-                                                message = msg,
-                                                canBranch = canBranch,
-                                                canDelete = canDelete,
-                                                canTranslate = canTranslate,
-                                                actionsExpanded = expandedActionMessageId == msg.id,
-                                                isTranslating = state.translatingMessageId == msg.id,
-                                                onToggleActions = {
-                                                    leaveEditing()
-                                                    expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
-                                                },
-                                                onEdit = {
-                                                    leaveEditing()
-                                                    expandedActionMessageId = null
-                                                    editingMessage = msg
-                                                    editDraft = msg.content
-                                                },
-                                                onTranslate = {
-                                                    expandedActionMessageId = null
-                                                    onTranslateMessage(msg)
-                                                },
-                                                onDelete = {
-                                                    expandedActionMessageId = null
-                                                    deleting = msg
-                                                },
-                                            )
+                                            MessageRole.USER -> Column {
+                                                UserBubble(
+                                                    message = msg,
+                                                    canBranch = canBranch,
+                                                    canDelete = canDelete,
+                                                    canTranslate = canTranslate,
+                                                    actionsExpanded = expandedActionMessageId == msg.id,
+                                                    isTranslating = state.translatingMessageId == msg.id,
+                                                    onToggleActions = {
+                                                        leaveEditing()
+                                                        expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
+                                                    },
+                                                    onEdit = {
+                                                        leaveEditing()
+                                                        expandedActionMessageId = null
+                                                        editingMessage = msg
+                                                        editDraft = msg.content
+                                                    },
+                                                    onTranslate = {
+                                                        expandedActionMessageId = null
+                                                        onTranslateMessage(msg)
+                                                    },
+                                                    onDelete = {
+                                                        expandedActionMessageId = null
+                                                        deleting = msg
+                                                    },
+                                                )
+                                                state.versions[msg.id]?.let { ReplyVersionsButton(it) }
+                                            }
 
                                             MessageRole.ASSISTANT -> AssistantBlock(
                                                 message = msg,
@@ -485,7 +504,9 @@ fun ChatScreen(
                         IconButton(onClick = { draft.error = null }) { Icon(Icons.Rounded.Close, "关闭") }
                     }
                 }
-                ComposerDock(
+                if (state.pendingApproval == null) state.taskPlan?.let { TaskPlanBar(plan = it) }
+                ChatAudioBar(speech)
+                ChatComposer(
                     text = draft.text,
                     saving = state.saving,
                     blocked = state.busyElsewhere != null,
@@ -494,24 +515,28 @@ fun ChatScreen(
                     onTextChange = { draft.text = it },
                     attachments = draft.attachments,
                     isImportingAttachment = draft.imports > 0,
-                    onOpenTools = leaveEditing,
                     onPickAttachment = ::pickFiles,
                     onRemoveAttachment = { leaveEditing(); onRemoveAttachment(draft, it) },
                     onVoiceInput = { leaveEditing(); startVoiceInput() },
+                    hasVoiceConfiguration = speechConfig.asr.provider != AsrProvider.DISABLED,
+                    onOpenSpeech = { leaveEditing(); onOpenSpeech() },
+                    onOpenSkills = { leaveEditing(); onOpenSkills() },
                     activePreset = state.activePreset,
                     reasoningLevel = state.activeReasoningLevel,
                     approvalMode = state.activeApprovalMode,
-                    estimatedTokens = state.estimatedContextTokens,
-                    contextLimit = state.activePreset?.contextLength ?: DEFAULT_MODEL_CONTEXT_LENGTH,
+                    estimatedTokens = estimatedWithDraft,
+                    contextLimit = contextLimit,
+                    contextTrigger = contextTrigger,
                     isGenerating = state.isGenerating,
                     isCompacting = state.isCompacting,
                     onOpenModelPicker = { leaveEditing(); showModelPicker = true },
                     onSetReasoning = onSetReasoningLevel,
                     onToggleApproval = {
+                        leaveEditing()
                         if (state.activeApprovalMode == ApprovalMode.ASK) confirmAutomatic = true
                         else onToggleApprovalMode()
                     },
-                    onOpenContextRing = { leaveEditing(); showContextSheet = true },
+                    onOpenContext = { leaveEditing(); showContextSheet = true },
                     onSend = {
                         leaveEditing()
                         onSend(draft)
@@ -540,34 +565,72 @@ fun ChatScreen(
         }
     }
 
-    // 上下文占用详情与一键压缩
     if (showContextSheet) {
-        ModalBottomSheet(onDismissRequest = { showContextSheet = false }) {
-            ContextUsageSheet(
-                estimatedTokens = state.estimatedContextTokens,
-                contextLimit = state.activePreset?.contextLength ?: DEFAULT_MODEL_CONTEXT_LENGTH,
-                messageCount = state.messages.size,
-                isCompacting = state.isCompacting,
-                onCompact = {
-                    showContextSheet = false
-                    onCompactContext()
-                },
-            )
+        val openModelManagement = {
+            showCompactionModelPicker = false
+            showContextSheet = false
+            onOpenPresets()
+        }
+        val contextSheet = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        )
+        ModalBottomSheet(sheetState = contextSheet, onDismissRequest = {
+            showCompactionModelPicker = false
+            showContextSheet = false
+        }) {
+            if (showCompactionModelPicker) {
+                ModelPickerSheet(
+                    profiles = compactionProfiles,
+                    activePreset = separatePreset,
+                    onSelectPreset = {
+                        onChooseCompactionPreset(it.id)
+                        showCompactionModelPicker = false
+                    },
+                    onManagePresets = openModelManagement,
+                    onFollowChat = {
+                        onChooseCompactionPreset(null)
+                        showCompactionModelPicker = false
+                    },
+                    followsChatModel = compactionPresetId == null,
+                    onBack = { showCompactionModelPicker = false },
+                )
+            } else {
+                ContextUsageSheet(
+                    estimatedTokens = estimatedWithDraft,
+                    inputLimit = contextLimit,
+                    trigger = contextTrigger,
+                    activePreset = activePreset,
+                    separatePreset = separatePreset,
+                    followsChatModel = compactionPresetId == null,
+                    summaryActive = summaryActive,
+                    canCompact = canBranch && hasEarlierTurns,
+                    autoPercent = autoPercent,
+                    onChooseThreshold = onChooseThreshold,
+                    isCompacting = state.isCompacting,
+                    isGenerating = state.isGenerating,
+                    onChooseModel = { showCompactionModelPicker = true },
+                    onManageModels = openModelManagement,
+                    onCompact = onCompactContext,
+                    onStop = onStop,
+                )
+            }
         }
     }
 
     if (confirmAutomatic && state.activeApprovalMode == ApprovalMode.ASK) {
         AlertDialog(
             onDismissRequest = { confirmAutomatic = false },
-            title = { Text("在这段对话中开启${ApprovalMode.AUTO.labelZh}？") },
-            text = { Text("从下一次发送起，模型可以直接修改文件、写入数据或执行命令。你可以随时在聊天工具中改回逐次确认。") },
-            confirmButton = { TextButton(onClick = { confirmAutomatic = false; onToggleApprovalMode() }) { Text("开启") } },
-            dismissButton = { TextButton(onClick = { confirmAutomatic = false }) { Text("取消") } },
+            title = { Text(stringResource(R.string.composer_permission_confirm_title, ApprovalMode.AUTO.labelZh)) },
+            text = { Text(stringResource(R.string.composer_permission_confirm_text)) },
+            confirmButton = { TextButton(onClick = { confirmAutomatic = false; onToggleApprovalMode() }) { Text(stringResource(R.string.composer_permission_confirm)) } },
+            dismissButton = { TextButton(onClick = { confirmAutomatic = false }) { Text(stringResource(R.string.context_cancel)) } },
         )
     }
     val branchTarget = editingMessage ?: regenerate
     if (branchTarget != null) {
         val editing = editingMessage != null
+        val replaceHere = !editing && com.henry.dalapp.storage.latestReplaceableQuestion(state.messages)?.id == branchTarget.id
         var discard by remember(branchTarget.id) { mutableStateOf(false) }
         val close = { editingMessage = null; regenerate = null; editDraft = "" }
         val requestClose = {
@@ -583,7 +646,7 @@ fun ChatScreen(
             confirmButton = { TextButton(onClick = close) { Text("放弃修改") } },
         ) else AlertDialog(
             onDismissRequest = requestClose,
-            title = { Text(if (editing) "编辑后在新对话发送" else "在新对话中重答？") },
+            title = { Text(if (editing) "编辑后在新对话发送" else if (replaceHere) "在这里重新回答？" else "在新对话中重答？") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (editing) OutlinedTextField(value = editDraft, onValueChange = { editDraft = it },
@@ -593,14 +656,18 @@ fun ChatScreen(
                     if (branchTarget.attachments.isNotEmpty()) {
                         Text("将一并发送：" + branchTarget.attachments.joinToString("、") { it.name })
                     }
-                    Text("原对话会完整保留。再次发送可能重复计费或执行操作，请先核对上次结果。")
+                    if (replaceHere) Text("新回答完成后会替换当前回答。可在提问下方查看旧版本。之前对文件等内容的修改不会撤销，重答可能再次执行操作或计费。")
+                    else Text("原对话会完整保留。再次发送可能重复计费或执行操作，请先核对上次结果。")
                     draft.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             },
             confirmButton = {
                 Button(enabled = canBranch && (!editing || editDraft.isNotBlank()), onClick = {
                     // Successful branching changes the keyed draft and dismisses the dialog. Keep edits on failure.
-                    onBranch(branchTarget.id, if (editing) editDraft else null)
+                    if (replaceHere) {
+                        onRegenerateHere(branchTarget.id, state.messages.last().id)
+                        regenerate = null
+                    } else onBranch(branchTarget.id, if (editing) editDraft else null)
                 }) { Text(if (editing) "发送" else "重答") }
             },
             dismissButton = { TextButton(onClick = requestClose, enabled = !draft.saving) { Text("取消") } },
@@ -898,41 +965,6 @@ private fun TranslationCard(text: String) {
 }
 
 @Composable
-private fun CheckpointDividerCard(message: AgentMessage) {
-    var expanded by remember(message.id) { mutableStateOf(false) }
-    Surface(
-        onClick = { expanded = !expanded },
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f),
-        modifier = Modifier.fillMaxWidth().heightIn(min = ChatTouchTarget),
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Compress, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "上下文已压缩 · 之后对话从此摘要衔接",
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.weight(1f),
-                )
-                Icon(
-                    if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-            AnimatedVisibility(visible = expanded) {
-                Text(
-                    text = message.content,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(top = 8.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun NoticeBanner(
     message: AgentMessage,
     question: AgentMessage?,
@@ -987,14 +1019,21 @@ private fun ToolApprovalInlineCard(
     onDecline: () -> Unit,
 ) {
     val action = toolAction(approval.call.name)
-    val title = "${approval.workspaceName} · $action"
-    var showDetails by remember(approval.call.id) { mutableStateOf(false) }
-    if (compact) {
+    val proposal = remember(approval.call) { skillProposal(approval.call) }
+    val title = if (proposal != null) stringResource(
+        if (proposal.update) R.string.skill_confirm_update else R.string.skill_confirm_new, proposal.name,
+    ) else "${approval.workspaceName} · $action"
+    val detail = if (proposal == null) approval.call.argumentsJson else {
+        val effect = stringResource(if (proposal.update) R.string.skill_confirm_keep else R.string.skill_confirm_off)
+        "$effect\n${proposal.id} · ${proposal.description}\n\n${proposal.body}"
+    }
+    var showDetails by remember(approval) { mutableStateOf(proposal != null) }
+    if (compact || proposal != null) {
         FilledTonalButton(onClick = { onOpenDetails(); showDetails = true }, modifier = Modifier.heightIn(min = ChatTouchTarget)) {
             Text("待确认 · $action", maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     } else {
-        ToolApprovalCard(title, approval.call.argumentsJson, onApprove, onDecline, modifier = Modifier)
+        ToolApprovalCard(title, detail, onApprove, onDecline, modifier = Modifier)
     }
     if (showDetails) {
         AlertDialog(
@@ -1002,7 +1041,7 @@ private fun ToolApprovalInlineCard(
             title = { Text(title) },
             text = {
                 Text(
-                    approval.call.argumentsJson,
+                    detail,
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                 )
             },
@@ -1013,306 +1052,14 @@ private fun ToolApprovalInlineCard(
 }
 
 @Composable
-private fun ComposerDock(
-    text: String,
-    compact: Boolean,
-    maxEditorLines: Int,
-    onTextChange: (String) -> Unit,
-    attachments: List<MessageAttachment>,
-    isImportingAttachment: Boolean,
-    saving: Boolean,
-    blocked: Boolean,
-    onOpenTools: () -> Unit,
-    onPickAttachment: () -> Unit,
-    onRemoveAttachment: (String) -> Unit,
-    onVoiceInput: () -> Unit,
-    activePreset: ModelPreset?,
-    reasoningLevel: ReasoningLevel,
-    approvalMode: ApprovalMode,
-    estimatedTokens: Int,
-    contextLimit: Int,
-    isGenerating: Boolean,
-    isCompacting: Boolean,
-    onOpenModelPicker: () -> Unit,
-    onSetReasoning: (ReasoningLevel) -> Unit,
-    onToggleApproval: () -> Unit,
-    onOpenContextRing: () -> Unit,
-    onSend: () -> Unit,
-    onStop: () -> Unit,
-) {
-    val hasAttachments = attachments.isNotEmpty() || isImportingAttachment
-    val canSend = !blocked && !saving && !isCompacting && (text.isNotBlank() || attachments.isNotEmpty()) && !isImportingAttachment && activePreset != null
-    Column(Modifier.fillMaxWidth().padding(bottom = if (compact) 0.dp else 4.dp)) {
-        if (activePreset == null && (text.isNotBlank() || hasAttachments)) {
-            TextButton(onClick = onOpenModelPicker) { Text("选择模型后发送") }
-        } else if (activePreset != null && !compact) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onOpenModelPicker, modifier = Modifier.weight(1f, fill = false)) {
-                    Text(activePreset.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Icon(Icons.Rounded.ExpandMore, null, Modifier.size(18.dp))
-                }
-                if (activePreset.supportsReasoning) Text("思考 · ${reasoningLevel.labelZh}",
-                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (approvalMode == ApprovalMode.AUTO) Text(approvalMode.labelZh, Modifier.padding(start = 8.dp),
-                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.tertiary)
-            }
-        }
-        if (hasAttachments) {
-            ComposerAttachments(attachments, isImportingAttachment, onRemoveAttachment)
-        }
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainer,
-        ) {
-            Row(
-                modifier = Modifier.padding(4.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                ComposerActions(
-                    activePreset = activePreset,
-                    reasoningLevel = reasoningLevel,
-                    approvalMode = approvalMode,
-                    estimatedTokens = estimatedTokens,
-                    contextLimit = contextLimit,
-                    isCompacting = isCompacting,
-                    onOpenTools = onOpenTools,
-                    onVoiceInput = onVoiceInput,
-                    onOpenModelPicker = onOpenModelPicker,
-                    onSetReasoning = onSetReasoning,
-                    onToggleApproval = onToggleApproval,
-                    onOpenContextRing = onOpenContextRing,
-                )
-                IconButton(onClick = onPickAttachment, enabled = !saving) { Icon(Icons.Rounded.AttachFile, "添加附件") }
-                val hint = "消息"
-                BasicTextField(
-                    value = text,
-                    readOnly = saving,
-                    onValueChange = onTextChange,
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    maxLines = maxEditorLines,
-                    modifier = Modifier.weight(1f).semantics { contentDescription = "输入消息" },
-                    decorationBox = { innerTextField ->
-                        Box(
-                            Modifier.fillMaxWidth().heightIn(min = ChatTouchTarget).padding(vertical = 4.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            if (text.isEmpty()) {
-                                Text(
-                                    text = hint,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            innerTextField()
-                        }
-                    },
-                )
-                if (text.isBlank() && !isGenerating && !hasAttachments) {
-                    IconButton(onClick = onVoiceInput, enabled = !saving) { Icon(Icons.Rounded.Mic, "语音输入") }
-                }
-                val colors = MaterialTheme.colorScheme
-                Surface(
-                    onClick = if (isGenerating) onStop else onSend,
-                    enabled = isGenerating || canSend,
-                    shape = CircleShape,
-                    color = when {
-                        isGenerating -> colors.error
-                        canSend -> colors.primary
-                        else -> colors.surfaceContainerHigh
-                    },
-                    contentColor = when {
-                        isGenerating -> colors.onError
-                        canSend -> colors.onPrimary
-                        else -> colors.onSurfaceVariant
-                    },
-                    modifier = Modifier.size(ChatTouchTarget),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            if (isGenerating) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
-                            contentDescription = if (isGenerating) "停止生成" else "发送",
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ComposerAttachments(
-    attachments: List<MessageAttachment>,
-    isImporting: Boolean,
-    onRemove: (String) -> Unit,
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        if (isImporting) {
-            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-            Spacer(Modifier.width(8.dp))
-        }
-        ComposerAttachmentStrip(attachments, onRemove)
-    }
-}
-
-private enum class ComposerMenuPage { Actions, Reasoning, Permission }
-
-@Composable
-private fun ComposerActions(
-    activePreset: ModelPreset?,
-    reasoningLevel: ReasoningLevel,
-    approvalMode: ApprovalMode,
-    estimatedTokens: Int,
-    contextLimit: Int,
-    isCompacting: Boolean,
-    onOpenTools: () -> Unit,
-    onVoiceInput: () -> Unit,
-    onOpenModelPicker: () -> Unit,
-    onSetReasoning: (ReasoningLevel) -> Unit,
-    onToggleApproval: () -> Unit,
-    onOpenContextRing: () -> Unit,
-) {
-    var open by remember { mutableStateOf(false) }
-    var page by remember { mutableStateOf(ComposerMenuPage.Actions) }
-    val supportsReasoning = activePreset?.supportsReasoning == true
-    val contextPercent = if (contextLimit > 0) {
-        (100.0 * estimatedTokens / contextLimit).roundToInt().coerceIn(0, 100)
-    } else 0
-    Box {
-        IconButton(
-            onClick = { onOpenTools(); page = ComposerMenuPage.Actions; open = true },
-            modifier = Modifier.size(ChatTouchTarget).semantics { stateDescription = approvalMode.labelZh },
-        ) {
-            Icon(
-                Icons.Rounded.Tune,
-                contentDescription = "聊天工具",
-                tint = if (approvalMode == ApprovalMode.AUTO) MaterialTheme.colorScheme.tertiary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        DropdownMenu(
-            expanded = open,
-            onDismissRequest = { open = false },
-            modifier = Modifier.widthIn(max = 300.dp),
-            shape = RoundedCornerShape(20.dp),
-        ) {
-            if (page != ComposerMenuPage.Actions) {
-                DropdownMenuItem(
-                    text = { Text("返回聊天工具") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null) },
-                    onClick = { page = ComposerMenuPage.Actions },
-                )
-                HorizontalDivider()
-            }
-            when (page) {
-                ComposerMenuPage.Actions -> {
-                    DropdownMenuItem(
-                        text = { Text("语音输入") },
-                        leadingIcon = { Icon(Icons.Rounded.Mic, contentDescription = null) },
-                        onClick = { open = false; onVoiceInput() },
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text("选择模型")
-                                activePreset?.let {
-                                    Text(it.name, style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        },
-                        leadingIcon = { Icon(Icons.Rounded.Psychology, contentDescription = null) },
-                        onClick = { open = false; onOpenModelPicker() },
-                    )
-                    if (supportsReasoning) {
-                        DropdownMenuItem(
-                            text = { Text("思考强度 · ${reasoningLevel.labelZh}") },
-                            leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
-                            onClick = { page = ComposerMenuPage.Reasoning },
-                        )
-                    }
-                    DropdownMenuItem(
-                        text = { Text("权限 · ${approvalMode.labelZh}") },
-                        leadingIcon = { Icon(Icons.Rounded.Shield, contentDescription = null) },
-                        onClick = { page = ComposerMenuPage.Permission },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (isCompacting) "正在压缩上下文" else "上下文占用 $contextPercent%") },
-                        leadingIcon = { Icon(Icons.Rounded.Timelapse, contentDescription = null) },
-                        onClick = { open = false; onOpenContextRing() },
-                    )
-                }
-                ComposerMenuPage.Reasoning -> ComposerReasoningSlider(reasoningLevel, onSetReasoning)
-                ComposerMenuPage.Permission -> ApprovalMode.entries.forEach { option ->
-                    DropdownMenuItem(
-                        modifier = Modifier.semantics { selected = option == approvalMode },
-                        text = {
-                            Column {
-                                Text(option.labelZh, style = MaterialTheme.typography.titleSmall)
-                                Text(option.descZh, style = MaterialTheme.typography.bodySmall)
-                            }
-                        },
-                        leadingIcon = {
-                            Icon(if (option == ApprovalMode.ASK) Icons.Rounded.Shield else Icons.Rounded.Bolt,
-                                contentDescription = null)
-                        },
-                        trailingIcon = if (option == approvalMode) {
-                            { Icon(Icons.Rounded.Check, contentDescription = null) }
-                        } else null,
-                        onClick = {
-                            open = false
-                            if (option != approvalMode) onToggleApproval()
-                        },
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ComposerReasoningSlider(level: ReasoningLevel, onSetLevel: (ReasoningLevel) -> Unit) {
-    val levels = ReasoningLevel.entries
-    val sliderState = remember(level) {
-        SliderState(
-            value = level.ordinal.toFloat(),
-            steps = (levels.size - 2).coerceAtLeast(0),
-            trackRange = 0f..levels.lastIndex.toFloat(),
-        )
-    }
-    val preview = levels[sliderState.value.roundToInt().coerceIn(0, levels.lastIndex)]
-    val haptic = LocalHapticFeedback.current
-    LaunchedEffect(sliderState) {
-        snapshotFlow { sliderState.value.roundToInt() }
-            .drop(1)
-            .collect { haptic.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick) }
-    }
-    Column(Modifier.width(272.dp).padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Text("思考强度 · ${preview.labelZh}", style = MaterialTheme.typography.titleSmall)
-        Slider(
-            state = sliderState,
-            onValueChange = { sliderState.value = it },
-            onValueChangeFinished = {
-                val selectedLevel = levels[sliderState.value.roundToInt().coerceIn(0, levels.lastIndex)]
-                sliderState.value = selectedLevel.ordinal.toFloat()
-                if (selectedLevel != level) onSetLevel(selectedLevel)
-            },
-        )
-        Text("${levels.first().labelZh} – ${levels.last().labelZh}", style = MaterialTheme.typography.labelSmall)
-    }
-}
-
-@Composable
 private fun ModelPickerSheet(
     profiles: List<ProviderProfile>,
     activePreset: ModelPreset?,
     onSelectPreset: (ModelPreset) -> Unit,
     onManagePresets: () -> Unit,
+    onFollowChat: (() -> Unit)? = null,
+    followsChatModel: Boolean = false,
+    onBack: (() -> Unit)? = null,
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
@@ -1354,8 +1101,13 @@ private fun ModelPickerSheet(
             .padding(bottom = 28.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (onBack != null) {
+                IconButton(onClick = { finishSearch(); onBack() }) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.context_title))
+                }
+            }
             Text(
-                text = "选择模型",
+                text = if (onFollowChat == null) stringResource(R.string.composer_choose_model) else stringResource(R.string.context_model_picker_title),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
@@ -1377,8 +1129,10 @@ private fun ModelPickerSheet(
                     )
                 }
             }
-            TextButton(onClick = { finishSearch(); onManagePresets() },
-                modifier = Modifier.heightIn(min = ChatTouchTarget)) { Text("管理供应商") }
+            if (onFollowChat == null) {
+                TextButton(onClick = { finishSearch(); onManagePresets() },
+                    modifier = Modifier.heightIn(min = ChatTouchTarget)) { Text("管理供应商") }
+            }
         }
 
         if (searching) {
@@ -1396,12 +1150,26 @@ private fun ModelPickerSheet(
             )
         }
 
+        if (onFollowChat != null) {
+            TextButton(onClick = { finishSearch(); onManagePresets() }) {
+                Text(stringResource(R.string.context_manage_models))
+            }
+            Surface(
+                onClick = { finishSearch(); onFollowChat() },
+                shape = RoundedCornerShape(16.dp),
+                color = if (followsChatModel) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth().heightIn(min = ChatTouchTarget).semantics { selected = followsChatModel },
+            ) {
+                Text(stringResource(R.string.context_follow_chat), modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp))
+            }
+        }
         Spacer(Modifier.height(10.dp))
 
         if (filteredGroups.isEmpty()) {
             Text(
                 text = if (profiles.none { it.models.isNotEmpty() }) {
-                    "还没有配置模型，点击右上角「管理供应商」添加。"
+                    if (onFollowChat == null) "还没有配置模型，点击右上角「管理供应商」添加。"
+                    else stringResource(R.string.context_no_separate_models)
                 } else {
                     "没有匹配的模型。"
                 },
@@ -1481,52 +1249,6 @@ private fun ModelPickerSheet(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun ContextUsageSheet(
-    estimatedTokens: Int,
-    contextLimit: Int,
-    messageCount: Int,
-    isCompacting: Boolean,
-    onCompact: () -> Unit,
-) {
-    val pct = if (contextLimit > 0) ((estimatedTokens.toFloat() / contextLimit.toFloat()) * 100f).roundToInt().coerceIn(0, 100) else 0
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp)
-            .padding(bottom = 28.dp),
-    ) {
-        Text(
-            text = "上下文状态",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Spacer(Modifier.height(12.dp))
-        Text(
-            text = "当前估算占用：$estimatedTokens / $contextLimit tokens（约 $pct%）",
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        Text(
-            text = "当前会话共 $messageCount 条消息记录。压缩后会生成检查点摘要，不删除历史显示。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 4.dp),
-        )
-        Spacer(Modifier.height(18.dp))
-        FilledTonalButton(
-            onClick = onCompact,
-            enabled = !isCompacting && messageCount >= 2,
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.filledTonalButtonColors(),
-        ) {
-            Icon(Icons.Rounded.Compress, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(if (isCompacting) "正在压缩…" else "立即压缩上下文")
         }
     }
 }

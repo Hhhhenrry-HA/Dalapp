@@ -1,0 +1,9 @@
+<resources>
+    <string name="tool_skill_save">保存技能</string>
+    <string name="skill_confirm_new">新建技能「%1$s」</string>
+    <string name="skill_confirm_update">更新技能「%1$s」</string>
+    <string name="skill_confirm_off">保存后默认关闭。点「+」进入「技能」可检查并启用。</string>
+    <string name="skill_confirm_keep">将替换同一标识下的内容，保持启用。</string>
+    <string name="skill_saved_new">已保存「%1$s」，可在「+」→「技能」中启用</string>
+    <string name="skill_saved_updated">已更新技能「%1$s」</string>
+</resources>

@@ -125,6 +125,6 @@ jobs:
           draft: false
           prerelease: false
           make_latest: true
-          generate_release_notes: true
+          body_path: docs/releases/${{ steps.version.outputs.tag_name }}.md
           fail_on_unmatched_files: true
           files: dist/dalapp-*.apk

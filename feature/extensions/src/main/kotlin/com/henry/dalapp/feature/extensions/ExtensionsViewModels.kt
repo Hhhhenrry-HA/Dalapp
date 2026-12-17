@@ -5,6 +5,7 @@ import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.McpToolDescriptor
 import com.henry.dalapp.agent.SkillActivationProjector
 import com.henry.dalapp.agent.SkillDocument
+import com.henry.dalapp.agent.SkillEditException
 import com.henry.dalapp.session.ChatSession
 import com.henry.dalapp.session.McpToolbox
 import com.henry.dalapp.session.SkillCatalog
@@ -14,6 +15,8 @@ import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -27,6 +30,7 @@ import kotlinx.coroutines.launch
 data class SkillsUiState(
     val skills: List<SkillDocument> = emptyList(),
     val activeSkillIds: Set<String> = emptySet(),
+    val isMutating: Boolean = false,
 )
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -36,34 +40,60 @@ data class SkillsUiState(
 class SkillsViewModel(
     private val catalog: SkillCatalog,
     repo: DalappRepository,
-    session: ChatSession,
+    private val session: ChatSession,
     private val messages: UiMessages,
 ) : ViewModel() {
+    private val isMutating = MutableStateFlow(false)
     private val activeSkillIds = session.activeConversationId.flatMapLatest { id ->
         if (id == null) kotlinx.coroutines.flow.flowOf(emptyList()) else repo.observeMessages(id)
     }.map { SkillActivationProjector.activeSkillIds(it) }
 
-    val uiState: StateFlow<SkillsUiState> = combine(catalog.skills, activeSkillIds, ::SkillsUiState)
+    val uiState: StateFlow<SkillsUiState> = combine(catalog.skills, activeSkillIds, isMutating, ::SkillsUiState)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SkillsUiState(catalog.skills.value))
 
     init {
         catalog.refresh()
     }
 
-    fun save(skill: SkillDocument) {
-        viewModelScope.launch {
-            runCatching { catalog.save(skill) }
-                .onSuccess { messages.toast("已保存技能「${it.name}」") }
-                .onFailure { messages.error("保存技能失败：${it.message}") }
+    fun save(original: SkillDocument?, skill: SkillDocument, onSuccess: () -> Unit) {
+        mutate("未能保存技能，请重试。") {
+            val saved = catalog.save(original, skill)
+            messages.toast("已保存技能「${saved.name}」")
+            onSuccess()
         }
     }
 
-    fun toggleEnabled(skill: SkillDocument, enabled: Boolean) = save(skill.copy(enabled = enabled))
+    fun toggleEnabled(skill: SkillDocument, enabled: Boolean) =
+        save(skill, skill.copy(enabled = enabled)) {}
 
-    fun delete(id: String) {
+    fun delete(skill: SkillDocument) {
+        mutate("未能删除技能，请重试。") {
+            catalog.delete(skill)
+            messages.toast("已删除技能「${skill.name}」")
+        }
+    }
+
+    fun prepareGeneration() {
+        session.draftInsertion.value = ChatSession.DraftInsertion(
+            owner = session.activeConversationId.value,
+            text = "把这段对话中可复用的流程整理并保存为技能。",
+        )
+    }
+
+    private fun mutate(failureMessage: String, action: suspend () -> Unit) {
+        if (!isMutating.compareAndSet(false, true)) return
         viewModelScope.launch {
-            catalog.delete(id)
-            messages.toast("已删除技能 $id")
+            try {
+                action()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: SkillEditException) {
+                messages.toast(error.message ?: failureMessage)
+            } catch (_: java.io.IOException) {
+                messages.toast(failureMessage)
+            } finally {
+                isMutating.value = false
+            }
         }
     }
 }

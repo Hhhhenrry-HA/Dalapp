@@ -21,6 +21,8 @@ sealed interface Route : NavKey {
     @Serializable data object Settings : Route
     @Serializable data object Appearance : Route
     @Serializable data object Search : Route
+    @Serializable data object Speech : Route
+    @Serializable data object TaskAlerts : Route
     @Serializable data object Capabilities : Route
     @Serializable data object Backup : Route
     @Serializable data object RemoteConnect : Route

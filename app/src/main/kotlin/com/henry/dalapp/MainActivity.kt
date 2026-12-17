@@ -1,6 +1,10 @@
 package com.henry.dalapp
 
+import android.content.Intent
 import android.os.Bundle
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.henry.dalapp.feature.settings.SpeechSettingsPreviewSource
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Box
 import com.henry.dalapp.feature.chat.ChatRemovalHost
@@ -58,8 +62,17 @@ import com.henry.dalapp.ui.theme.DalappTheme
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    internal val taskNotifications get() = (application as DalappApplication).graph.taskAlerts as TaskNotifications
+    internal var notificationTarget by mutableStateOf<TaskNotificationTarget?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        notificationTarget = taskNotifications.target(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) notificationTarget = taskNotifications.target(intent)
         enableEdgeToEdge()
 
         setContent {
@@ -103,6 +116,15 @@ class MainActivity : ComponentActivity() {
         }
         val scope = rememberCoroutineScope()
         val nav = shell.navigator
+        val localTarget = notificationTarget as? TaskNotificationTarget.Local
+        LaunchedEffect(localTarget) {
+            if (localTarget != null) {
+                drawerState.close()
+                if (chat.openNotification(localTarget.sessionId)) shell.returnToChat()
+                else chat.showToast("找不到这段对话，可能已经删除。")
+                if (notificationTarget == localTarget) notificationTarget = null
+            }
+        }
 
         LaunchedEffect(toast) {
             toast?.let { msg ->
@@ -211,6 +233,22 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    entry<Route.Speech> {
+                        val vm: AppSettingsViewModel = metroViewModel()
+                        val prefs by vm.settings.collectAsStateWithLifecycle()
+                        val system = chat.speech.system
+                        val source by system.speakingId.collectAsStateWithLifecycle()
+                        com.henry.dalapp.feature.settings.SpeechSettingsScreen(
+                            chat.speech.store, chat.speech.engine, prefs.ttsSpeechRate,
+                            { rate -> vm.update { it.copy(ttsSpeechRate = rate) } }, shell::navigateBack,
+                            systemPreviewActive = source == SpeechSettingsPreviewSource,
+                            onSystemPreview = { system.speak(SpeechSettingsPreviewSource, it, prefs.ttsSpeechRate) },
+                            onStopSystemPreview = { if (system.speakingId.value == SpeechSettingsPreviewSource) system.stop() },
+                        )
+                    }
+                    entry<Route.TaskAlerts> {
+                        TaskNotificationSettings(taskNotifications, shell::navigateBack)
+                    }
                     entry<Route.Capabilities> {
                         val vm: AppSettingsViewModel = metroViewModel()
                         val settings by vm.settings.collectAsStateWithLifecycle()
@@ -270,9 +308,11 @@ class MainActivity : ComponentActivity() {
                         SkillsScreen(
                             skills = state.skills,
                             activeSkillIds = state.activeSkillIds,
+                            isMutating = state.isMutating,
                             onSaveSkill = vm::save,
                             onToggleSkill = vm::toggleEnabled,
                             onDeleteSkill = vm::delete,
+                            onGenerate = { vm.prepareGeneration(); shell.returnToChat() },
                             onBack = shell::navigateBack,
                         )
                     }
@@ -426,6 +466,12 @@ private fun LocalChatEntry(chat: ChatViewModel, shell: ShellViewModel, onConnect
         onToggleApprovalMode = chat::toggleApprovalMode,
         onResolveApproval = chat::resolveApproval,
         onCompactContext = chat::compactCurrentConversation,
+        onChooseThreshold = chat::setCompactPercent,
+        onChooseCompactionPreset = chat::setCompactionPreset,
+        onRegenerateHere = chat::regenerateHere,
+        speech = chat.speech,
+        onOpenSpeech = { shell.navigate(Route.Speech) },
+        onOpenSkills = { shell.navigate(Route.Skills) },
         readingPositions = chat.readingPositions,
         onBranch = chat::branchFrom,
         onConnectComputer = onConnectComputer,

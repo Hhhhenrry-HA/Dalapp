@@ -45,7 +45,7 @@ fun CapabilitiesScreen(
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
     onBack: () -> Unit,
 ) {
-    SubPageScaffold("联网、生图与语音", onBack) { padding ->
+    SubPageScaffold("联网搜索与生图", onBack) { padding ->
         LazyColumn(
             modifier = Modifier
                 .dalappPageWidth()
@@ -205,24 +205,6 @@ fun CapabilitiesScreen(
                             PlainField("默认尺寸", img.size) { v -> onUpdate { it.copy(imageGen = it.imageGen.copy(size = v)) } }
                         }
                     }
-                }
-            }
-
-            item {
-                SectionCard(
-                    title = "语音",
-                    subtitle = "输入框的麦克风使用系统语音识别；回复的「朗读」使用系统文字转语音。",
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("朗读语速", modifier = Modifier.weight(1f))
-                        Text("${(settings.ttsSpeechRate * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge)
-                    }
-                    Slider(
-                        value = settings.ttsSpeechRate,
-                        onValueChange = { v -> onUpdate { it.copy(ttsSpeechRate = (v * 10).roundToInt() / 10f) } },
-                        valueRange = 0.5f..2.0f,
-                        steps = 14,
-                    )
                 }
             }
         }

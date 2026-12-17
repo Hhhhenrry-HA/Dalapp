@@ -31,18 +31,13 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
     override fun buildBody(request: LlmChatRequest): JsonObject {
         val preset = request.preset
         val projected = HistoryProjector.projectForModel(request.messages)
-        // 原响应带了 functionCall.id 才在 functionResponse 中回传，绝不伪造。
-        val providerCallIds = projected.filter { it.role == MessageRole.ASSISTANT }
-            .flatMap { it.toolCalls }
-            .mapNotNull { call -> call.providerId?.trim()?.takeIf { it.isNotEmpty() }?.let { call.id to it } }
-            .toMap()
         return buildJsonObject {
             if (request.systemPrompt.isNotBlank()) {
                 put("systemInstruction", buildJsonObject { put("parts", buildJsonArray { add(textPart(request.systemPrompt)) }) })
             }
             put("safetySettings", GoogleGeminiProtocol.buildSafetySettingsOff())
             put("generationConfig", generationConfig(preset, request.reasoningLevel))
-            put("contents", buildContents(projected, providerCallIds, preset.supportsVision))
+            put("contents", buildContents(projected, preset.supportsVision))
             if (preset.supportsTools && request.tools.isNotEmpty()) {
                 put(
                     "tools",
@@ -101,7 +96,7 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
         }
     }
 
-    private fun buildContents(projected: List<AgentMessage>, providerCallIds: Map<String, String>, supportsVision: Boolean) = buildJsonArray {
+    private fun buildContents(projected: List<AgentMessage>, supportsVision: Boolean) = buildJsonArray {
         var i = 0
         while (i < projected.size) {
             val msg = projected[i]
@@ -137,7 +132,9 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
                     val parts = ArrayList<JsonElement>()
                     while (i < projected.size && projected[i].role == MessageRole.TOOL) {
                         val t = projected[i]
-                        val providerCallId = t.toolCallId?.let { providerCallIds[it] }
+                        val providerCallId = projected[start - 1].toolCalls.firstOrNull {
+                            it.wireId() == t.toolCallId
+                        }?.providerId?.trim()
                         parts += buildJsonObject {
                             put(
                                 "functionResponse",

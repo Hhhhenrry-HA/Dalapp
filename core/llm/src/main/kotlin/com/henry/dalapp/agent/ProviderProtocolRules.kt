@@ -6,6 +6,20 @@ package com.henry.dalapp.agent
  */
 internal enum class ModelFamily { DEEPSEEK, KIMI, GEMINI, CLAUDE, OPENAI, OTHER }
 
+/** Effective wire limit, including any minimum enforced by the adapter. */
+fun ModelPreset.outputReserve(level: ReasoningLevel = reasoningLevel): Int {
+    if (provider != ProviderType.ANTHROPIC) return maxOutputTokens.coerceAtLeast(0)
+    val min = ProviderProtocolRules.ANTHROPIC_MIN_BUDGET
+    val manual = ProviderProtocolRules.mode(this, level) == ProviderProtocolRules.ReasoningMode.ON &&
+        ProviderProtocolRules.anthropicThinking(model) == ProviderProtocolRules.AnthropicThinking.MANUAL
+    return if (manual && maxOutputTokens <= min) 2 * min else maxOutputTokens.coerceAtLeast(min)
+}
+
+/** Avoid inflating a short summary's output allowance to accommodate manual thinking. */
+fun ModelPreset.summaryReasoning(): ReasoningLevel =
+    if (provider == ProviderType.ANTHROPIC && outputReserve() > outputReserve(ReasoningLevel.AUTO)) ReasoningLevel.OFF
+    else reasoningLevel
+
 internal object ProviderProtocolRules {
 
     /** 只按模型名判断；供应商 URL 是路由细节，不参与能力判断。具体家族名优先于 `openai/...` 这类中转前缀。 */

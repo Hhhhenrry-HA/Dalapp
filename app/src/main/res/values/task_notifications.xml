@@ -1,0 +1,19 @@
+<resources>
+    <string name="task_notifications_title">任务通知</string>
+    <string name="task_notifications_switch">接收任务通知</string>
+    <string name="task_notifications_note">提醒本机任务完成、远程任务结束，以及需要审批或输入的请求。</string>
+    <string name="task_notifications_limit">应用退出或被系统暂停后可能收不到通知。远程通知仅跟随当前保留的设备连接。</string>
+    <string name="task_notifications_blocked">Android 通知权限未开启。</string>
+    <string name="task_notifications_system">打开系统通知设置</string>
+    <string name="task_notifications_finished">任务结束</string>
+    <string name="task_notifications_attention">需要处理</string>
+    <string name="task_notice_completed">本机任务已完成</string>
+    <string name="task_notice_remote_ended">远程任务已结束</string>
+    <string name="task_notice_remote_error">远程任务因错误结束</string>
+    <string name="task_notice_approval">有请求等待审批</string>
+    <string name="task_notice_input">有请求等待输入</string>
+    <string name="task_notice_local_body">点击查看本机会话</string>
+    <string name="task_notice_remote_body">点击打开设备</string>
+    <string name="task_notice_device_missing">此通知对应的设备已不在设备列表中</string>
+    <string name="task_notice_session_missing">暂时无法定位此会话，请在设备上打开对应会话</string>
+</resources>

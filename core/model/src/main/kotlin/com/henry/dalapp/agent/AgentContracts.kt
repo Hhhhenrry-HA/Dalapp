@@ -151,7 +151,9 @@ data class ToolCall(
     val name: String,
     val argumentsJson: String,
     val providerId: String? = null,
-)
+) {
+    fun wireId(): String = providerId?.ifBlank { id } ?: id
+}
 
 @Serializable
 enum class ToolOutcomeStatus {
@@ -215,9 +217,30 @@ data class AgentMessage(
     val isError: Boolean = false,
     val isStreaming: Boolean = false,
     val translation: String? = null,
+    val compaction: CompactionRecord? = null,
 ) {
     fun hasVisibleText(): Boolean = content.isNotBlank()
 }
+
+/** Counts user, assistant and tool records only. Stable across branches and backup ID remapping. */
+@Serializable
+data class CompactionRecord(
+    val before: Int,
+    val after: Int,
+    val archivedThrough: Int,
+    val pinnedUser: Boolean = false,
+    val skipped: Boolean = false,
+    val error: String? = null,
+    val turnStart: PrefixSummary? = null,
+    val plan: String? = null,
+    val restored: Boolean = false,
+) {
+    val applied: Boolean get() = !skipped && error == null
+}
+
+/** Only evidence predating the latest question is reusable when editing or regenerating it. */
+@Serializable
+data class PrefixSummary(val content: String, val archivedThrough: Int)
 
 @Serializable
 data class ToolDefinition(

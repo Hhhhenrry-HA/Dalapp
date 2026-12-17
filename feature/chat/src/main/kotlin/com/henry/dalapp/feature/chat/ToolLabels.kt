@@ -10,8 +10,19 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
+internal data class SkillProposal(val id: String, val name: String, val description: String, val body: String, val update: Boolean)
+
+internal fun skillProposal(call: com.henry.dalapp.agent.ToolCall): SkillProposal? {
+    if (call.name != com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME) return null
+    val args = runCatching { Json.parseToJsonElement(call.argumentsJson) as? JsonObject }.getOrNull() ?: return null
+    fun field(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    return SkillProposal(field("id") ?: return null, field("name") ?: return null, field("description") ?: return null,
+        field("body") ?: return null, "revision" in args)
+}
+
 @Composable
 internal fun toolAction(name: String): String = when (name) {
+    com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME -> stringResource(R.string.plan_update)
     ToolNames.READ -> stringResource(R.string.tool_read)
     ToolNames.WRITE -> stringResource(R.string.tool_write)
     ToolNames.EDIT -> stringResource(R.string.tool_edit)
@@ -24,6 +35,7 @@ internal fun toolAction(name: String): String = when (name) {
     ToolNames.MEMORY_WRITE -> stringResource(R.string.tool_memory_write)
     ToolNames.MEMORY_SEARCH -> stringResource(R.string.tool_memory_search)
     SKILL_READ_TOOL_NAME -> stringResource(R.string.tool_skill_read)
+    com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME -> stringResource(R.string.tool_skill_save)
     "web_search" -> stringResource(R.string.tool_web_search)
     "web_fetch" -> stringResource(R.string.tool_web_fetch)
     "image_generate" -> stringResource(R.string.tool_image_generate)
@@ -56,6 +68,13 @@ internal fun ToolActivity.headline(): String {
 
 @Composable
 internal fun ToolActivity.supportingText(): String? {
+    if (current == null && issues.isEmpty()) {
+        val saved = steps.lastOrNull { it.name == com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME && it.status == ToolOutcomeStatus.SUCCEEDED }
+        val proposal = saved?.call?.let(::skillProposal)
+        if (proposal != null) return stringResource(
+            if (proposal.update) R.string.skill_saved_updated else R.string.skill_saved_new, proposal.name,
+        )
+    }
     val counts = issues.groupingBy { it.status }.eachCount()
     val notices = mutableListOf<String>()
     if (issues.size > 1 || current != null) {
@@ -76,7 +95,7 @@ internal fun ToolStep.target(): String? {
     val field = when (name) {
         ToolNames.READ, ToolNames.WRITE, ToolNames.EDIT, ToolNames.LIST_DIR,
         ToolNames.MEMORY_READ, ToolNames.MEMORY_WRITE -> "path"
-        SKILL_READ_TOOL_NAME -> "id"
+        SKILL_READ_TOOL_NAME, com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME -> "id"
         else -> return null
     }
     val args = call?.argumentsJson ?: return null

@@ -60,6 +60,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.res.stringResource
+import com.henry.dalapp.designsystem.R as DesignR
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -131,6 +133,13 @@ fun WorkspaceScreen(
 
     // 打开的文件查看/编辑状态
     var openedFilePath by remember { mutableStateOf<String?>(null) }
+    var deliveryPath by remember(status) { mutableStateOf<String?>(null) }
+    val deliveryContext = androidx.compose.ui.platform.LocalContext.current
+    deliveryPath?.let { path ->
+        FileDeliveryDialog(path, { stageWorkspaceFile(deliveryContext, File(status.rootPath), path) }) {
+            deliveryPath = null
+        }
+    }
     var openedFileIsMemory by remember { mutableStateOf(false) }
     var fileOriginalContent by remember { mutableStateOf("") }
     var fileDraftContent by remember { mutableStateOf("") }
@@ -521,6 +530,17 @@ fun WorkspaceScreen(
                                     DalappIconButton(Icons.Rounded.MoreVert, "${item.name} 的操作", { showActions = true })
                                     DropdownMenu(expanded = showActions, onDismissRequest = { showActions = false }) {
                                         if (!isDir) {
+                                            DropdownMenuItem(
+                                                text = { Text(stringResource(DesignR.string.delivery_workspace_action)) },
+                                                onClick = {
+                                                    showActions = false
+                                                    val path = item.absoluteFile.toPath()
+                                                    val root = rootCanonical.toPath()
+                                                    if (path.startsWith(root)) {
+                                                        deliveryPath = root.relativize(path).toString().replace('\\', '/')
+                                                    }
+                                                },
+                                            )
                                             DropdownMenuItem(
                                                 text = { Text("引用到对话") },
                                                 onClick = { showActions = false; quoteAndLeave(rel) },

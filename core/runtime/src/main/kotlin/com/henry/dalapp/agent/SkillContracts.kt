@@ -11,6 +11,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 const val SKILL_READ_TOOL_NAME: String = "skill_read"
 
@@ -49,7 +51,10 @@ object SkillMarkdownCodec {
             val colon = line.indexOf(':')
             if (colon <= 0) continue
             val key = line.substring(0, colon).trim().lowercase()
-            val value = line.substring(colon + 1).trim().trim('"', '\'')
+            val rawValue = line.substring(colon + 1).trim()
+            val value = if (rawValue.startsWith('"') && rawValue.endsWith('"')) {
+                runCatching { AgentJson.parseToJsonElement(rawValue).jsonPrimitive.content }.getOrDefault(rawValue)
+            } else rawValue.removeSurrounding("'")
             when (key) {
                 "name" -> if (value.isNotBlank()) name = value
                 "description" -> description = value
@@ -59,10 +64,17 @@ object SkillMarkdownCodec {
         return SkillDocument(id = id, name = name, description = description, body = body, enabled = enabled, updatedAt = updatedAt)
     }
 
+    private fun headerValue(text: String): String {
+        val value = text.replace("\r\n", "\n").replace('\r', ' ').replace('\n', ' ').trim()
+        return if (value.startsWith('"') || value.endsWith('"') || value.startsWith('\'') || value.endsWith('\'')) {
+            JsonPrimitive(value).toString()
+        } else value
+    }
+
     fun format(skill: SkillDocument): String = buildString {
         append("---\n")
-        append("name: ").append(skill.name.replace("\n", " ").trim()).append('\n')
-        append("description: ").append(skill.description.replace("\n", " ").trim()).append('\n')
+        append("name: ").append(headerValue(skill.name)).append('\n')
+        append("description: ").append(headerValue(skill.description)).append('\n')
         append("enabled: ").append(skill.enabled).append('\n')
         append("---\n\n")
         append(skill.body.trim())
@@ -78,7 +90,10 @@ object SkillMarkdownCodec {
 object SkillActivationProjector {
 
     fun activeSkillIds(messages: List<AgentMessage>): Set<String> {
-        val slice = HistoryProjector.activeSlice(messages)
+        // Full receipts are still available locally. A new range checkpoint keeps their activation;
+        // a legacy checkpoint had no record of archived skills and remains a reset boundary.
+        val reset = messages.indexOfLast { it.role == MessageRole.CHECKPOINT && it.compaction == null }
+        val slice = messages.subList(reset + 1, messages.size)
         val pendingReadCallIds = LinkedHashMap<String, String>()
         val unlocked = LinkedHashSet<String>()
 
@@ -140,25 +155,20 @@ class MarkdownSkillRepository(private val rootDir: File) {
 
     init {
         if (!rootDir.exists()) rootDir.mkdirs()
-        seedBuiltInSkillsIfEmpty()
-    }
-
-    private fun safeId(rawId: String): String {
-        val cleaned = rawId.trim().lowercase().replace(Regex("""[^a-z0-9_\-]"""), "-")
-            .trim('-')
-        require(cleaned.isNotEmpty()) { "Skill id must not be empty" }
-        return cleaned
+        StarterSkills.install(rootDir, this)
     }
 
     private fun fileFor(id: String): File {
+        require(id.matches(Regex("[a-z0-9_-]+"))) { "Invalid skill id" }
         val canonicalRoot = rootDir.canonicalFile
-        val target = File(canonicalRoot, "${safeId(id)}.md").canonicalFile
-        if (target.parentFile != canonicalRoot) {
+        val target = File(canonicalRoot, "$id.md").canonicalFile
+        if (target.parentFile != canonicalRoot || target.name != "$id.md") {
             throw SecurityException("Invalid skill path: $id")
         }
         return target
     }
 
+    @Synchronized
     fun listSkills(): List<SkillDocument> {
         if (!rootDir.exists()) return emptyList()
         return rootDir.listFiles()
@@ -172,36 +182,61 @@ class MarkdownSkillRepository(private val rootDir: File) {
             .sortedBy { it.name.lowercase() }
     }
 
+    @Synchronized
     fun readSkill(id: String): SkillDocument? {
         val file = runCatching { fileFor(id) }.getOrNull() ?: return null
-        if (!file.exists() || !file.isFile) return null
+        if (file.nameWithoutExtension != id || !file.isFile) return null
         return SkillMarkdownCodec.parse(file.nameWithoutExtension, file.readText(Charsets.UTF_8), file.lastModified())
     }
 
-    fun saveSkill(skill: SkillDocument): SkillDocument {
-        val normalized = normalize(skill)
-        fileFor(normalized.id).writeText(SkillMarkdownCodec.format(normalized), Charsets.UTF_8)
-        return normalized
+    /** Both editors write against the version they read. An absent original means create only. */
+    @Synchronized
+    fun saveSkill(original: SkillDocument?, skill: SkillDocument): SkillDocument {
+        if (original != null) verifyOriginal(original)
+        if (original?.id != skill.id && !isValidSkillId(skill.id)) throw SkillEditException("请用小写字母或数字开头，标识可含短横线和下划线，最长 64 个字符。")
+        val target = fileFor(skill.id)
+        val creating = original?.id != skill.id
+        if (creating && target.exists()) throw SkillEditException("这个标识已被使用，请换一个。")
+        if (skill.name.isBlank() || skill.body.isBlank()) throw SkillEditException("请填写名称和技能正文。")
+        if (skill.name.any { it == '\n' || it == '\r' }) throw SkillEditException("名称只能写一行。")
+        val text = SkillMarkdownCodec.format(skill)
+        val temp = File.createTempFile(".skill-", ".tmp", rootDir)
+        try {
+            temp.writeText(text, Charsets.UTF_8)
+            if (creating) Files.move(temp.toPath(), target.toPath())
+            else Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            if (creating && original != null) {
+                try {
+                    Files.delete(fileFor(original.id).toPath())
+                } catch (error: Exception) {
+                    Files.delete(target.toPath())
+                    throw error
+                }
+            }
+        } finally {
+            Files.deleteIfExists(temp.toPath())
+        }
+        return SkillMarkdownCodec.parse(skill.id, text, target.lastModified())
+    }
+
+    private fun verifyOriginal(original: SkillDocument) {
+        if (readSkill(original.id) != original) throw SkillEditException("技能已变更，请重新打开后再试。")
+    }
+
+    @Synchronized
+    fun deleteSkill(original: SkillDocument) {
+        verifyOriginal(original)
+        Files.delete(fileFor(original.id).toPath())
     }
 
     /** 备份恢复用：返回目标文件与规范化后的文件内容，由调用方统一落盘。 */
-    fun prepareSave(skill: SkillDocument): Pair<File, String> {
-        val normalized = normalize(skill)
-        return fileFor(normalized.id) to SkillMarkdownCodec.format(normalized)
-    }
-
-    private fun normalize(skill: SkillDocument): SkillDocument =
-        skill.copy(id = safeId(skill.id), updatedAt = System.currentTimeMillis())
-
-    fun deleteSkill(id: String): Boolean {
-        val file = runCatching { fileFor(id) }.getOrNull() ?: return false
-        return if (file.exists()) file.delete() else false
-    }
+    fun prepareSave(skill: SkillDocument): Pair<File, String> =
+        fileFor(skill.id) to SkillMarkdownCodec.format(skill)
 
     fun createReadSkillTool(): AgentTool = object : AgentTool {
         override val definition = ToolDefinition(
             name = SKILL_READ_TOOL_NAME,
-            description = "Load the full instructions of an enabled skill by its id before applying it.",
+            description = "Read an enabled skill before applying or revising it. Returns ok, id, name, description, instructions and revision for updates. Unavailable skills return ok=false and an error.",
             parametersSchema = buildJsonObject {
                 put("type", JsonPrimitive("object"))
                 put(
@@ -234,45 +269,12 @@ class MarkdownSkillRepository(private val rootDir: File) {
                     put("ok", JsonPrimitive(true))
                     put("id", JsonPrimitive(skill.id))
                     put("name", JsonPrimitive(skill.name))
+                    put("description", JsonPrimitive(skill.description))
                     put("instructions", JsonPrimitive(skill.body))
+                    put("revision", JsonPrimitive(skill.revision()))
                 }.toString(),
                 summary = "已载入技能「${skill.name}」",
             )
         }
-    }
-
-    private fun seedBuiltInSkillsIfEmpty() {
-        val existing = rootDir.listFiles().orEmpty().filter { it.isFile && it.extension.equals("md", ignoreCase = true) }
-        if (existing.isNotEmpty()) return
-        saveSkill(
-            SkillDocument(
-                id = "shell-ops",
-                name = "安全运维排错",
-                description = "在执行本机或远程 SSH 命令排查服务器问题时使用的安全规范与诊断步骤。",
-                body = """
-                # 安全运维排错规范
-
-                1. 先执行只读探测命令（`pwd`、`ls`、`uname -a`、`df -h`、`free -h`、`ps`、`tail`），确认环境再做修改。
-                2. 任何破坏性操作（`rm`、`kill`、覆盖配置文件、重启服务）必须先说明影响面并确认绝对路径。
-                3. 输出诊断结果时按「现状 → 根因 → 建议命令」三段呈现，保持克制清晰。
-                """.trimIndent(),
-                enabled = true,
-            ),
-        )
-        saveSkill(
-            SkillDocument(
-                id = "writing-polish",
-                name = "精简润色",
-                description = "将草稿改写得直接有力、去废话、结构清晰。",
-                body = """
-                # 精简润色指南
-
-                - 第一句先给核心结论，不铺垫套话。
-                - 删去空洞修饰词和重复同义句。
-                - 保留原意与关键数据，必要时用短列表呈现。
-                """.trimIndent(),
-                enabled = true,
-            ),
-        )
     }
 }

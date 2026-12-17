@@ -1,0 +1,62 @@
+package com.henry.dalapp.speech
+
+import java.io.File
+import java.util.Base64
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class SpeechStoreTest {
+    @get:Rule val temporary = TemporaryFolder()
+
+    @Test fun rejectsCipherPassThroughOnReadAndWrite() = runBlocking {
+        val file = File(temporary.root, "config")
+        val identity = SpeechStore.forTest(file, { it }, { it })
+        val config = SpeechConfig(asr = AsrConfig(AsrProvider.DEEPSEEK, apiKey = "synthetic-asr-key"))
+        val saveFailure = runCatching { identity.save(config) }.exceptionOrNull() as SpeechException
+        assertEquals(SpeechError.STORAGE, saveFailure.error)
+        assertFalse(file.exists())
+        file.writeText(""" {"asr":{"provider":"DEEPSEEK","apiKey":"synthetic-asr-key"}} """)
+        val readFailure = runCatching { identity.load() }.exceptionOrNull() as SpeechException
+        assertEquals(SpeechError.STORAGE, readFailure.error)
+        assertEquals(SpeechConfig(), identity.config.value)
+    }
+
+    @Test fun writesOnlyCiphertextAndCanReloadAndClear() = runBlocking {
+        val file = File(temporary.root, "config")
+        // Fake envelope for the boundary test. Android Keystore is exercised on device.
+        fun store() = SpeechStore.forTest(file,
+            { "test:" + Base64.getEncoder().encodeToString(it.encodeToByteArray()) },
+            { Base64.getDecoder().decode(it.removePrefix("test:")).decodeToString() },
+        )
+        val config = SpeechConfig(
+            asr = AsrConfig(AsrProvider.DEEPSEEK, apiKey = "synthetic-asr-key"),
+            tts = TtsConfig(TtsProvider.FISH_AUDIO, apiKey = "synthetic-tts-key", voiceId = "voice-id"),
+            autoSpeak = true,
+        )
+        val writer = store()
+        writer.save(config)
+        assertEquals(config, writer.config.value)
+        val stored = file.readText()
+        assertTrue(stored.startsWith("test:"))
+        assertFalse(stored.contains("synthetic"))
+        assertFalse(config.toString().contains("synthetic"))
+        assertFalse(config.asr.toString().contains("synthetic"))
+        assertFalse(config.tts.toString().contains("synthetic"))
+        val reader = store()
+        assertEquals(config, reader.load())
+        reader.clear()
+        assertEquals(SpeechConfig(), reader.config.value)
+        assertFalse(file.exists())
+        assertEquals(SpeechConfig(), store().load())
+    }
+}

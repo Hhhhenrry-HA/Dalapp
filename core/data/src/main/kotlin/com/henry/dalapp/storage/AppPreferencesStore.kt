@@ -39,7 +39,9 @@ data class AppSettings(
     val assistantName: String = "Dalapp",
     val webSearch: WebSearchConfig = WebSearchConfig(),
     val imageGen: ImageGenConfig = ImageGenConfig(),
+    val autoCompactPercent: Int = com.henry.dalapp.agent.ContextBudget.DEFAULT_THRESHOLD,
     val ttsSpeechRate: Float = 1.0f,
+    val compactionPresetId: String? = null,
 )
 
 class AppPreferencesStore(private val context: Context) {
@@ -75,6 +77,8 @@ class AppPreferencesStore(private val context: Context) {
         val IMAGE_GEN_NAI_SCHEDULER = stringPreferencesKey("image_gen_nai_scheduler")
         val IMAGE_GEN_COMFLY_WORKFLOW = stringPreferencesKey("image_gen_comfly_workflow")
         val IMAGE_GEN_COMFLY_NODE_MAP = stringPreferencesKey("image_gen_comfly_node_map")
+        val COMPACT_PERCENT = intPreferencesKey("auto_compact_percent")
+        val COMPACTION_PRESET_ID = stringPreferencesKey("compaction_preset_id")
         val TTS_SPEECH_RATE = floatPreferencesKey("tts_speech_rate")
     }
 
@@ -113,7 +117,9 @@ class AppPreferencesStore(private val context: Context) {
             comflyWorkflowJson = p[Keys.IMAGE_GEN_COMFLY_WORKFLOW].orEmpty(),
             comflyNodeMapJson = p[Keys.IMAGE_GEN_COMFLY_NODE_MAP]?.takeIf { it.isNotBlank() } ?: DEFAULT_COMFLY_NODE_MAP,
         ),
+        autoCompactPercent = com.henry.dalapp.agent.ContextBudget.run { validThreshold(p[Keys.COMPACT_PERCENT] ?: DEFAULT_THRESHOLD) },
         ttsSpeechRate = (p[Keys.TTS_SPEECH_RATE] ?: 1.0f).coerceIn(0.6f, 2.0f),
+        compactionPresetId = p[Keys.COMPACTION_PRESET_ID],
     )
 
     val settings: Flow<AppSettings> = context.dalappPrefs.data.map(::decode)
@@ -154,6 +160,9 @@ class AppPreferencesStore(private val context: Context) {
             p[Keys.IMAGE_GEN_NAI_SCHEDULER] = next.imageGen.novelAiScheduler
             p[Keys.IMAGE_GEN_COMFLY_WORKFLOW] = next.imageGen.comflyWorkflowJson
             p[Keys.IMAGE_GEN_COMFLY_NODE_MAP] = next.imageGen.comflyNodeMapJson
+            p[Keys.COMPACT_PERCENT] = com.henry.dalapp.agent.ContextBudget.validThreshold(next.autoCompactPercent)
+            if (next.compactionPresetId == null) p.remove(Keys.COMPACTION_PRESET_ID)
+            else p[Keys.COMPACTION_PRESET_ID] = next.compactionPresetId
             p[Keys.TTS_SPEECH_RATE] = next.ttsSpeechRate.coerceIn(0.6f, 2.0f)
         }
     }

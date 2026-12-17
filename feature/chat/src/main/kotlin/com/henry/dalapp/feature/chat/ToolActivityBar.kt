@@ -115,6 +115,7 @@ internal fun ToolActivityBar(
             }
         }
     }
+    WorkspaceFileDeliveries(steps)
     for (step in steps) {
         val files = step.receipt?.attachments.orEmpty()
         if (files.isNotEmpty()) MessageAttachmentsView(files, alignEnd = false, onSaveImage = onSaveImage)

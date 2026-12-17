@@ -54,7 +54,7 @@ fun BackupScreen(
             item {
                 SectionCard(
                     title = "导出备份",
-                    subtitle = "把对话、附件、模型预设、记忆、技能、MCP 与 SSH 配置，以及外观、联网、生图与语音设置打包成一个 ZIP 文件。",
+                    subtitle = "把对话、附件、模型预设、记忆、技能、MCP 与 SSH 配置，以及外观、联网、生图和系统朗读语速打包成 ZIP 文件。语音服务配置和音频缓存仅保留在本机。",
                 ) {
                     DalappSwitchRow(
                         title = "包含 API Key 与登录凭据",

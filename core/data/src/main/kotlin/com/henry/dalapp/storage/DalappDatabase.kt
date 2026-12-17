@@ -66,11 +66,11 @@ interface ConversationDao {
     @Query("SELECT COALESCE(MAX(position), -1) FROM messages WHERE conversationId = :conversationId")
     suspend fun maxPosition(conversationId: String): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertMessage(entity: MessageEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertMessages(entities: List<MessageEntity>)
+    @Query("DELETE FROM messages WHERE conversationId = :conversationId AND id IN (:ids)")
+    suspend fun deleteMessages(conversationId: String, ids: List<String>)
 
     @Query("DELETE FROM messages WHERE conversationId = :conversationId AND position >= :fromPosition")
     suspend fun deleteFromPosition(conversationId: String, fromPosition: Int)
@@ -101,7 +101,7 @@ interface ConversationDao {
     @Transaction
     suspend fun replaceMessages(conversationId: String, messages: List<MessageEntity>, updatedAt: Long) {
         clearMessages(conversationId)
-        if (messages.isNotEmpty()) upsertMessages(messages)
+        if (messages.isNotEmpty()) insertMessages(messages)
         touchConversation(conversationId, updatedAt)
     }
 
@@ -259,12 +259,14 @@ interface SshEnvironmentDao {
         McpServerEntity::class,
         SshEnvironmentEntity::class,
         DraftRow::class, ReadingMark::class, InflightRow::class,
+        ReplyVersionRow::class, ReplyVersionMessageRow::class,
     ],
-    version = 5,
+    version = 7,
     exportSchema = false,
 )
 abstract class DalappDatabase : RoomDatabase() {
     internal abstract fun localChatDao(): LocalChatDao
+    internal abstract fun replyVersionDao(): ReplyVersionDao
     abstract fun conversationDao(): ConversationDao
     abstract fun providerProfileDao(): ProviderProfileDao
     abstract fun requestLogDao(): RequestLogDao
@@ -391,10 +393,16 @@ abstract class DalappDatabase : RoomDatabase() {
             }
         }
 
+        private val compactionMigration = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN compactionJson TEXT")
+            }
+        }
+
         fun build(context: Context): DalappDatabase = Room.databaseBuilder(
             context.applicationContext,
             DalappDatabase::class.java,
             "dalapp.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, localChatMigration).build()
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, localChatMigration, replyVersionMigration, compactionMigration).build()
     }
 }

@@ -1,0 +1,129 @@
+package com.henry.dalapp.agent
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class ContextBudgetTest {
+    private val main = ModelPreset(name = "main", model = "chat", contextLength = 4000, maxOutputTokens = 400)
+    private val auxiliary = ModelPreset(name = "summary", model = "aux", supportsTools = false)
+    private val previous = listOf(user("prior"), answer("文".repeat(12000)))
+    private fun user(text: String) = AgentMessage(role = MessageRole.USER, content = text)
+    private fun answer(text: String) = AgentMessage(role = MessageRole.ASSISTANT, content = text)
+    private fun request(history: List<AgentMessage>) = LlmChatRequest(main, "system", history)
+    private class Model(val respond: suspend (LlmChatRequest) -> String) : LlmAdapter {
+        val requests = mutableListOf<LlmChatRequest>()
+        override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+            requests += request
+            return LlmChatResult(respond(request), usage = TokenUsage(20, 4), requestLog =
+                RequestLogEntry(provider = request.preset.provider, model = request.preset.model, url = ""))
+        }
+        override suspend fun fetchModels(preset: ModelPreset) = emptyList<String>()
+    }
+
+    @Test fun replyReserveAlwaysWinsAndAutoCanBeDisabled() {
+        val full = main.copy(contextLength = 256_000)
+        assertEquals(228_000, ContextBudget.trigger(full, ContextBudget.DEFAULT_THRESHOLD))
+        assertEquals(114_000, ContextBudget.trigger(full.copy(contextLength = 128_000), -1))
+        assertEquals(3200, ContextBudget.trigger(main, 80))
+        assertEquals(3000, ContextBudget.trigger(main.copy(maxOutputTokens = 1000), 90))
+        assertEquals(0, ContextBudget.inputLimit(main.copy(maxOutputTokens = 6000)))
+        assertEquals(Int.MAX_VALUE, ContextBudget.trigger(main, ContextBudget.OFF))
+        val manual = main.copy(provider = ProviderType.ANTHROPIC, model = "claude-sonnet-4-5",
+            maxOutputTokens = 1024, reasoningLevel = ReasoningLevel.HIGH)
+        assertEquals(4000 - 2048, ContextBudget.inputLimit(manual))
+        assertEquals(ReasoningLevel.OFF, manual.summaryReasoning())
+        assertEquals(4000 - 1024, ContextBudget.inputLimit(manual.copy(reasoningLevel = manual.summaryReasoning())))
+        assertEquals(ReasoningLevel.HIGH, manual.copy(model = "claude-opus-4-7").summaryReasoning())
+    }
+
+    @Test fun pendingQuestionIsPricedButNeverIncludedInAuxiliaryTraffic() = runTest {
+        val adapter = Model { "small" }
+        val run = ContextCompactor(adapter).newRun(80, auxiliary, {}, {})
+        val question = user("not-yet-sent")
+        val history = previous + listOf(user("recent"), answer("reply"))
+        val marker = checkNotNull(run.prepare(request(history), pending = question))
+        val saved = history + marker + question
+        assertTrue(adapter.requests.isNotEmpty())
+        assertTrue(adapter.requests.all { it.preset == auxiliary && !it.toString().contains(question.content) })
+        assertEquals(listOf(marker) + history.takeLast(2) + question, HistoryProjector.activeSlice(saved))
+        assertEquals(ContextTokens.estimate(request(saved)), marker.compaction?.after)
+        assertEquals(adapter.requests.size * 24, marker.usage?.totalTokens)
+        assertNull(run.prepare(request(saved)))
+        val attempt = runCatching { run.prepare(request(emptyList()), pending = user("文".repeat(40000))) }
+        assertTrue(attempt.exceptionOrNull() is CompactionFailure)
+    }
+
+    @Test fun manualCutKeepsTheLastTurnAndRewindNeverContainsItsAnswer() = runTest {
+        val model = Model { if (it.messages.single().content.contains("new-answer")) "with-new-answer" else "prior-only" }
+        val run = ContextCompactor(model).newRun(ContextBudget.OFF, auxiliary, {}, {})
+        val lastTurn = listOf(user("new-question"), answer("new-answer"))
+        val history = previous + lastTurn
+        assertTrue(runCatching { run.prepare(request(history)) }.exceptionOrNull() is CompactionFailure)
+        assertTrue(model.requests.isEmpty())
+        val marker = checkNotNull(run.prepare(request(history), manual = true))
+        assertEquals("prior-only", marker.compaction?.turnStart?.content)
+        assertEquals("with-new-answer", marker.content)
+        assertEquals(listOf(marker) + lastTurn, HistoryProjector.activeSlice(history + marker))
+        assertNull(run.prepare(request(history + marker), manual = true))
+    }
+
+    @Test fun toolContinuationChecksTheWholeBatchBeforeRequestAndPinsTheQuestion() = runTest {
+        val question = user("keep-question")
+        val model = Model { "archived work" }
+        val run = ContextCompactor(model).newRun(80, auxiliary, {}, {})
+        val tool = object : AgentTool {
+            override val definition = ToolDefinition("lookup", "lookup", JsonObject(emptyMap()))
+            override suspend fun execute(arguments: JsonObject) = ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "文".repeat(10000))
+        }
+        val outgoing = mutableListOf<List<AgentMessage>>()
+        val chat = object : LlmAdapter {
+            override suspend fun fetchModels(preset: ModelPreset) = emptyList<String>()
+            override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+                outgoing += HistoryProjector.projectForModel(request.messages)
+                val calls = if (outgoing.size == 1) listOf(ToolCall("a", "lookup", "{}"), ToolCall("b", "lookup", "{}")) else emptyList()
+                return LlmChatResult("ok", toolCalls = calls, requestLog = RequestLogEntry(provider = main.provider, model = main.model, url = ""))
+            }
+        }
+        AgentRunner(chat).run(main, "", listOf(question), ToolRegistry(listOf(tool)), ApprovalMode.AUTO,
+            object : ApprovalRequester { override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = true },
+            beforeRequest = { run.prepare(it) })
+        assertEquals(2, outgoing.size)
+        assertEquals(listOf(question), outgoing.first())
+        assertEquals(2, outgoing.last().size)
+        assertEquals(question, outgoing.last().last())
+        assertTrue(outgoing.last().first().content.contains("archived work"))
+        assertTrue(model.requests.any { it.messages.single().content.contains("文") })
+    }
+
+    @Test fun unhelpfulSummaryHasNoEffectAndSameRunDoesNotBuyItTwice() = runTest {
+        val model = Model { "文".repeat(15000) }
+        val run = ContextCompactor(model).newRun(70, auxiliary, {}, {})
+        val question = user("current")
+        val input = request(previous + question)
+        val measured = ContextTokens.estimate(input)
+        val sized = input.copy(preset = main.copy(contextLength = measured + 800))
+        val skipped = checkNotNull(run.prepare(sized))
+        assertTrue(skipped.compaction?.skipped == true)
+        assertEquals(input.messages, HistoryProjector.activeSlice(input.messages + skipped))
+        val attempts = model.requests.size
+        assertNull(run.prepare(sized.copy(messages = sized.messages + skipped)))
+        assertEquals(attempts, model.requests.size)
+    }
+
+    @Test fun missingModelAndCancellationNeverCommitAnArchive() = runTest {
+        val adapter = Model { throw CancellationException() }
+        val compactor = ContextCompactor(adapter)
+        val history = previous + user("last")
+        val missing = compactor.newRun(80, null, {}, {})
+        val error = runCatching { missing.prepare(request(history)) }.exceptionOrNull() as CompactionFailure
+        assertTrue(adapter.requests.isEmpty())
+        assertEquals(history, HistoryProjector.activeSlice(history + checkNotNull(error.marker)))
+        val phases = mutableListOf<Boolean>()
+        val cancelled = compactor.newRun(80, auxiliary, {}, { phases += it })
+        assertTrue(runCatching { cancelled.prepare(request(history)) }.exceptionOrNull() is CancellationException)
+        assertEquals(listOf(true, false), phases)
+    }
+}

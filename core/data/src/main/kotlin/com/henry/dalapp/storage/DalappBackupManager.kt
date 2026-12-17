@@ -3,6 +3,7 @@ package com.henry.dalapp.storage
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.McpServerConfig
+import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.env.SshEnvironmentConfig
 import kotlinx.coroutines.Dispatchers
@@ -17,7 +18,8 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-const val DALAPP_BACKUP_FORMAT = "dalapp-backup-v2"
+const val DALAPP_BACKUP_FORMAT = "dalapp-backup-v3"
+private const val BACKUP_FORMAT_WITHOUT_VERSIONS = "dalapp-backup-v2"
 
 private const val MAX_ENTRY_BYTES = 64L * 1024 * 1024
 private const val MAX_TOTAL_BYTES = 512L * 1024 * 1024
@@ -42,6 +44,7 @@ data class ConversationBackupItem(
     val createdAt: Long,
     val updatedAt: Long,
     val messages: List<AgentMessage> = emptyList(),
+    val replyVersions: Map<String, List<ReplyVersion>> = emptyMap(),
 )
 
 /** 备份内容的内存表示。附件以文件名 → 字节保存，消息中的 localPath 在恢复时重写到本机附件目录。 */
@@ -88,8 +91,8 @@ internal fun AppSettings.withoutSecrets(): AppSettings =
     copy(webSearch = webSearch.copy(apiKey = ""), imageGen = imageGen.copy(apiKey = ""))
 
 /**
- * `dalapp-backup-v2` 编解码（v1 仅存在于未发布的开发构建，不予支持）：纯函数，不触碰数据库或磁盘。
- * 读取时先完整解析并逐条校验 SHA-256，任何缺失、多余、篡改条目都在写入前拒绝。
+ * V3 adds read-only reply versions. V2 remains readable with no archived versions.
+ * The codec is pure and verifies every entry before restore.
  */
 object DalappBackupCodec {
 
@@ -146,7 +149,7 @@ object DalappBackupCodec {
             ?: throw BackupFormatException("不是 Dalapp 备份文件（缺少清单）")
         val manifest = runCatching { AgentJson.decodeFromString<BackupManifest>(String(manifestBytes, Charsets.UTF_8)) }
             .getOrElse { throw BackupFormatException("备份清单无法解析") }
-        if (manifest.format != DALAPP_BACKUP_FORMAT) {
+        if (manifest.format != DALAPP_BACKUP_FORMAT && manifest.format != BACKUP_FORMAT_WITHOUT_VERSIONS) {
             throw BackupFormatException("不支持的备份格式：${manifest.format}")
         }
         if (files.keys != manifest.checksums.keys) {
@@ -178,7 +181,9 @@ object DalappBackupCodec {
 
         return try {
             DalappBackupPayload(
-                conversations = AgentJson.decodeFromString(text(ENTRY_CONVERSATIONS)),
+                conversations = AgentJson.decodeFromString<List<ConversationBackupItem>>(text(ENTRY_CONVERSATIONS))
+                    .map { if (manifest.format == BACKUP_FORMAT_WITHOUT_VERSIONS) it.copy(replyVersions = emptyMap()) else it }
+                    .also(::validateReplyVersions),
                 presets = AgentJson.decodeFromString(text(ENTRY_PRESETS)),
                 mcpServers = AgentJson.decodeFromString(text(ENTRY_MCP)),
                 sshEnvironments = AgentJson.decodeFromString(text(ENTRY_SSH)),
@@ -190,6 +195,24 @@ object DalappBackupCodec {
             )
         } catch (e: kotlinx.serialization.SerializationException) {
             throw BackupFormatException("备份数据无法解析：${e.message}")
+        }
+    }
+
+    private fun validateReplyVersions(conversations: List<ConversationBackupItem>) {
+        val messageIds = HashSet<String>()
+        val versionIds = HashSet<String>()
+        for (conversation in conversations) {
+            val questions = conversation.messages.filter { it.role == MessageRole.USER }.mapTo(HashSet()) { it.id }
+            if (conversation.messages.any { !messageIds.add(it.id) }) throw BackupFormatException("备份包含重复的消息编号")
+            for ((questionId, versions) in conversation.replyVersions) {
+                if (questionId !in questions || versions.isEmpty()) throw BackupFormatException("备份中的回复版本缺少原提问")
+                for (version in versions) {
+                    if (!versionIds.add(version.id) || version.messages.isEmpty() ||
+                        version.messages.any { it.role == MessageRole.USER || !messageIds.add(it.id) }) {
+                        throw BackupFormatException("备份中的回复版本无效")
+                    }
+                }
+            }
         }
     }
 

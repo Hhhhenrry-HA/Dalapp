@@ -77,7 +77,7 @@ class SkillEditingTest {
         val adapter = object : LlmAdapter {
             override suspend fun fetchModels(preset: ModelPreset): List<String> = emptyList()
             override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit) = LlmChatResult(
-                text = "", toolCalls = calls,
+                text = "done", toolCalls = if (request.messages.isEmpty()) calls else emptyList(),
                 requestLog = RequestLogEntry(provider = request.preset.provider, model = request.preset.model, url = "mock"),
             )
         }
@@ -88,7 +88,7 @@ class SkillEditingTest {
                 return call == calls.first()
             }
         }
-        val messages = AgentRunner(adapter, maxSteps = 1).run(
+        val messages = AgentRunner(adapter).run(
             ModelPreset(name = "Test", model = "mock"), "", emptyList(), ToolRegistry(listOf(tool)), ApprovalMode.AUTO, approver,
         )
         assertEquals(calls, requests)

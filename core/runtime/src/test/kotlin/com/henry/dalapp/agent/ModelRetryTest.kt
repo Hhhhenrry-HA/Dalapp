@@ -31,7 +31,7 @@ class ModelRetryTest {
     private var approvals = 0
     private var prepared = 0
     private suspend fun run(agent: LlmAdapter, model: ModelPreset = preset, tools: ToolRegistry = ToolRegistry()) =
-        AgentRunner(agent, maxSteps = 2).run(model, "", listOf(question), tools, ApprovalMode.ASK,
+        AgentRunner(agent).run(model, "", listOf(question), tools, ApprovalMode.ASK,
             object : ApprovalRequester {
                 override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean { approvals++; return true }
             }, beforeRequest = { prepared++; null }, onStreamDraft = { drafts += it }, onEvent = { events += it })

@@ -843,16 +843,10 @@ class LocalChat(
                             }
                         },
                     )
-                    val answer = produced.lastOrNull()
-                    if (answer?.role == MessageRole.ASSISTANT && answer.toolCalls.isEmpty()) {
-                        repo.finishRun(conversationId)
-                        alerts.localCompleted(conversationId, runId)
-                        if (activeConvId.value == conversationId) speech.autoRead(conversationId, answer)
-                    } else {
-                        repo.finishRun(conversationId, notice = AgentMessage(role = MessageRole.NOTICE,
-                            content = "已达到单次任务的步骤上限。请核对进度，再决定是否继续。", isError = true))
-                        if (regenerationHistory != null) messages.toast("重答未完成，已保留原回答。")
-                    }
+                    val answer = produced.last()
+                    repo.finishRun(conversationId)
+                    alerts.localCompleted(conversationId, runId)
+                    if (activeConvId.value == conversationId) speech.autoRead(conversationId, answer)
                 } finally {
                     checkpoints.cancel()
                 }

@@ -1,6 +1,8 @@
 package com.henry.dalapp.agent
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -52,7 +54,6 @@ class InterruptedReply(val state: CompletionState) : java.io.IOException()
  */
 class AgentRunner(
     private val adapter: LlmAdapter,
-    private val maxSteps: Int = 12,
 ) {
     suspend fun run(
         preset: ModelPreset,
@@ -70,7 +71,9 @@ class AgentRunner(
         val working = initialHistory.toMutableList()
         val produced = ArrayList<AgentMessage>()
 
-        for (step in 0 until maxSteps) {
+        val feedback = ToolLoopFeedback()
+        while (true) {
+            currentCoroutineContext().ensureActive()
             val request = LlmChatRequest(preset, systemPrompt, working.toList(), toolRegistry.definitions(), conversationId, reasoningLevel)
             val marker = beforeRequest(request)
             if (marker != null) {
@@ -122,14 +125,14 @@ class AgentRunner(
             }
 
             for (call in result.toolCalls) {
+                currentCoroutineContext().ensureActive()
                 onEvent(AgentRunEvent.ToolStarted(call))
                 val toolMsg = executeSingleTool(call, toolRegistry, approvalMode, approvalRequester)
-                working.add(toolMsg)
+                working.add(feedback.forModel(call, toolMsg))
                 produced.add(toolMsg)
                 onEvent(AgentRunEvent.ToolFinished(toolMsg))
             }
         }
-        return produced
     }
 
     private suspend fun executeSingleTool(

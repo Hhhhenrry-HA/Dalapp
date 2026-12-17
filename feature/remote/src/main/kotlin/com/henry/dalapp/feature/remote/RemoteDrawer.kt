@@ -1,6 +1,7 @@
 package com.henry.dalapp.feature.remote
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,32 +65,28 @@ fun ModeSwitcher(
     var open by remember { mutableStateOf(false) }
     val active = connections.firstOrNull { it.id == activeId }
     Box(modifier) {
-        Surface(
-            onClick = { open = true },
-            shape = RoundedCornerShape(14.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
+        // Reads as the drawer title; tapping it switches between this phone and remote AIs.
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClickLabel = "切换", role = Role.Button) { open = true }
+                .heightIn(min = DalappSpacing.TouchTarget)
+                .padding(start = 8.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier
-                    .heightIn(min = DalappSpacing.TouchTarget)
-                    .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    if (active == null) Icons.Rounded.PhoneAndroid else Icons.Rounded.Computer,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = active?.name ?: "本机",
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Icon(Icons.Rounded.ExpandMore, contentDescription = "切换", modifier = Modifier.size(18.dp))
-            }
+            Text(
+                text = active?.name ?: localName,
+                style = MaterialTheme.typography.titleLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Icon(
+                Icons.Rounded.ExpandMore,
+                contentDescription = null,
+                modifier = Modifier.padding(start = 2.dp).size(20.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             ModeItem(
@@ -182,8 +179,8 @@ fun LazyListScope.remoteSessionItems(
             modifier = Modifier
                 .animateItem()
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                .clip(RoundedCornerShape(12.dp))
+                .background(if (selected) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f) else Color.Transparent)
                 .selectable(selected = selected, role = Role.Tab, onClick = { onOpen(session.id) })
                 .heightIn(min = DalappSpacing.TouchTarget)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -192,8 +189,8 @@ fun LazyListScope.remoteSessionItems(
         ) {
             Text(
                 text = session.title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),

@@ -3,35 +3,103 @@ package com.henry.dalapp.agent
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.json.JsonObject
 
 private const val MAX_RETRIES = 3
 const val MODEL_RETRY_MAX_WAIT_MS = 30_000L
 
-/** One budget per model step. Tool execution, approval, compaction and writes stay outside this loop. */
+private fun LlmChatResult.issue(): ReplyIssue? = when {
+    completionState != CompletionState.COMPLETE && (toolCalls.isNotEmpty() ||
+        finishReason == "MALFORMED_FUNCTION_CALL" || finishReason == "UNEXPECTED_TOOL_CALL") -> ReplyIssue.TOOL_ARGUMENTS
+    completionState == CompletionState.TRUNCATED -> ReplyIssue.TRUNCATED
+    completionState != CompletionState.COMPLETE -> ReplyIssue.INCOMPLETE
+    toolCalls.any { call ->
+        call.name.isBlank() || try {
+            AgentJson.parseToJsonElement(call.argumentsJson.ifBlank { "{}" }) !is JsonObject
+        } catch (_: IllegalArgumentException) { true }
+    } -> ReplyIssue.TOOL_ARGUMENTS
+    toolCalls.isNotEmpty() || text.isNotBlank() -> null
+    thoughts.isNotEmpty() -> ReplyIssue.THOUGHT_ONLY
+    else -> ReplyIssue.EMPTY
+}
+
+private fun LlmChatRequest.recover(prefix: String, issue: ReplyIssue): LlmChatRequest {
+    val instruction = when {
+        issue == ReplyIssue.TOOL_ARGUMENTS -> "上一批工具调用格式不完整，整批均未执行。请重新生成完整的工具调用，参数必须是 JSON 对象。"
+        prefix.isNotEmpty() -> "上条回复中断。请从断点接着写，不重复已显示的内容。"
+        else -> "上条回复没有完整结果。请继续未完成的工作，完成后给出正文。"
+    }
+    val context = if (prefix.isEmpty()) messages else messages + AgentMessage(role = MessageRole.ASSISTANT, content = prefix)
+    return copy(messages = context + AgentMessage(role = MessageRole.USER,
+        content = "$instruction 已有工具回执的操作不要重复执行。"))
+}
+
+private fun joinReply(prefix: String, text: String): String = when {
+    prefix.isEmpty() || text.startsWith(prefix) -> text
+    else -> prefix + text
+}
+
+/** One retry budget per model step. No tools, approval, persistence or compaction inside this loop. */
 internal suspend fun LlmAdapter.requestWithRetry(
     request: LlmChatRequest,
     onEvent: suspend (AgentRunEvent) -> Unit,
     onDraft: (StreamDraft) -> Unit,
 ): LlmChatResult {
     var retries = 0
-    var receivedOutput = false
+    var current = request
+    var prefix = ""
+    var continued = false
+    var corrected = false
     while (true) {
         currentCoroutineContext().ensureActive()
-        try {
-            return streamChat(request) { draft ->
-                if (draft.text.isNotEmpty() || draft.thoughts.isNotEmpty() || draft.provisionalToolCalls.isNotEmpty()) {
-                    receivedOutput = true
-                }
-                onDraft(draft)
+        var partial = StreamDraft()
+        var failure: ProviderRequestException? = null
+        val result = try {
+            streamChat(current) { draft ->
+                partial = draft
+                onDraft(if (prefix.isEmpty()) draft else draft.copy(text = joinReply(prefix, draft.text)))
             }
-        } catch (failure: ProviderRequestException) {
-            currentCoroutineContext().ensureActive()
-            onEvent(AgentRunEvent.RequestLogged(failure.requestLog))
-            if (!failure.retryable || receivedOutput || retries >= MAX_RETRIES) throw failure
-            val waitMs = maxOf(1000L shl retries, failure.retryAfterMillis ?: 0L)
-            if (waitMs > MODEL_RETRY_MAX_WAIT_MS) throw failure
-            onEvent(AgentRunEvent.ModelRetry(failure.failureStatus, ++retries, MAX_RETRIES, waitMs))
-            delay(waitMs)
+        } catch (e: ProviderRequestException) {
+            failure = e
+            null
         }
+        currentCoroutineContext().ensureActive()
+        val issue = result?.issue() ?: failure?.issue
+        if (result != null && issue == null) {
+            if (prefix.isEmpty()) return result
+            // A native text-only payload contains just the suffix. Rebuild it from the joined text.
+            return result.copy(text = joinReply(prefix, result.text),
+                providerPayloadJson = result.providerPayloadJson.takeIf { result.toolCalls.isNotEmpty() })
+        }
+        if (result != null) {
+            partial = StreamDraft(result.text, result.thoughts, result.toolCalls)
+            val reason = result.finishReason?.takeIf { it.matches(Regex("[a-zA-Z_]{1,48}")) }
+            val detail = requireNotNull(issue).label + (reason?.let { " ($it)" } ?: "")
+            onEvent(AgentRunEvent.RequestLogged(result.requestLog.copy(errorMessage = detail)))
+        } else {
+            val error = requireNotNull(failure)
+            onEvent(AgentRunEvent.RequestLogged(error.requestLog))
+            if (!error.retryable) throw error
+        }
+        val waitMs = maxOf(1000L shl retries, failure?.retryAfterMillis ?: 0L)
+        val fixCalls = issue == ReplyIssue.TOOL_ARGUMENTS || partial.provisionalToolCalls.isNotEmpty()
+        val resume = !fixCalls && (partial.text.isNotBlank() || issue == ReplyIssue.TRUNCATED ||
+            issue == ReplyIssue.EMPTY || issue == ReplyIssue.THOUGHT_ONLY)
+        if (retries >= MAX_RETRIES || waitMs > MODEL_RETRY_MAX_WAIT_MS || (fixCalls && corrected) || (resume && continued)) {
+            if (failure != null) throw failure
+            throw InterruptedReply(requireNotNull(result).completionState, requireNotNull(issue))
+        }
+        if (fixCalls) {
+            corrected = true
+            current = request.recover(prefix, ReplyIssue.TOOL_ARGUMENTS)
+        } else if (resume) {
+            continued = true
+            prefix = partial.text.takeIf { it.isNotBlank() }.orEmpty()
+            current = request.recover(prefix, issue ?: ReplyIssue.DISCONNECTED)
+        }
+        onDraft(StreamDraft(text = prefix))
+        onEvent(AgentRunEvent.ModelRetry(failure?.failureStatus, ++retries, MAX_RETRIES, waitMs,
+            issue = issue, continuing = prefix.isNotEmpty()))
+        delay(waitMs)
     }
 }

@@ -54,6 +54,7 @@ import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.MessageSearchHit
 import com.henry.dalapp.storage.LocalDraft
 import com.henry.dalapp.agent.ProviderRequestException
+import com.henry.dalapp.agent.ReplyIssue
 import com.henry.dalapp.agent.MODEL_RETRY_MAX_WAIT_MS
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
@@ -894,8 +895,7 @@ class LocalChat(
         val detail = when {
             error is CompactionFailure -> error.reason
             error is DalappRepository.HistoryChanged -> "压缩期间对话有变化，已停止生成。请核对后重试。"
-            error is InterruptedReply && error.state == CompletionState.TRUNCATED ->
-                "回复达到长度上限，已保留收到的部分。你可以请模型从这里继续。"
+            error is InterruptedReply -> "${error.issue.label}。请从当前进度继续。"
             code == 401 || code == 403 -> "模型服务未授权访问，请检查密钥和模型权限（$code）。"
             failure?.retryable == true && waitMs != null && waitMs > MODEL_RETRY_MAX_WAIT_MS ->
                 "模型服务要求等待 ${1 + (waitMs - 1) / 1000} 秒，请稍后重试。"
@@ -903,9 +903,13 @@ class LocalChat(
             code == 429 -> "模型服务请求过多，请稍后再试或检查用量限制（429）。"
             code != null && code >= 500 -> "模型服务暂时不可用（$code），请稍后再试。"
             code != null && code >= 400 -> "模型服务返回错误（$code），请核对模型、服务地址或稍后再试。"
+            failure?.issue == ReplyIssue.UNCONFIRMED -> "${ReplyIssue.UNCONFIRMED.label}。未自动重发，请先核对进度。"
+            failure?.issue != null -> "${failure.issue?.label}。请查看「用量与请求日志」了解详情。"
+            error is java.net.SocketTimeoutException -> "${ReplyIssue.TIMEOUT.label}。请稍后继续。"
             failure?.retryable == true || error is java.net.UnknownHostException || error is java.net.ConnectException ->
                 "无法连接模型服务，请检查网络和服务地址。"
-            else -> "无法确认服务端是否已完成请求，已停止发送。请先核对回复和已执行的操作。"
+            error is java.io.IOException -> "读写数据时发生异常（${error.javaClass.simpleName}）。请核对已执行的操作。"
+            else -> "处理回复时发生异常（${error.javaClass.simpleName}）。请核对已执行的操作。"
         }
         val count = retry.value?.event?.attempt ?: return detail
         return "回复中断，已自动重试 $count 次\n$detail"

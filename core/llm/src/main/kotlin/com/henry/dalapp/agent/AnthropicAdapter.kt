@@ -359,7 +359,7 @@ internal object AnthropicAdapter : ProviderAdapter {
                 val input = if (raw.isBlank()) {
                     JsonObject(emptyMap())
                 } else {
-                    parseJsonObject(raw) ?: throw ProviderProtocolException(ProviderMessages.toolArgumentsInvalid(state.start["name"].str()!!))
+                    parseJsonObject(raw) ?: throw ProviderProtocolException(ProviderMessages.toolArgumentsInvalid(state.start["name"].str()!!), issue = ReplyIssue.TOOL_ARGUMENTS)
                 }
                 index to input
             }

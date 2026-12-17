@@ -39,6 +39,9 @@ class AgentRunnerContractTest {
                         ),
                         requestLog = log,
                     )
+                } else if (round == 2) {
+                    assertEquals(true, request.messages.last().content.contains("整批均未执行"))
+                    LlmChatResult("", toolCalls = listOf(ToolCall("corrected", "write", "{}")), requestLog = log)
                 } else {
                     LlmChatResult(text = "Done", requestLog = log)
                 }
@@ -55,14 +58,16 @@ class AgentRunnerContractTest {
             toolRegistry = ToolRegistry(listOf(writeTool)),
             approvalMode = ApprovalMode.ASK,
             approvalRequester = object : ApprovalRequester {
-                override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean = false
+                override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean {
+                    assertEquals("corrected", call.id)
+                    return false
+                }
             },
         )
         assertEquals(0, executedCount)
         val toolMsgs = produced.filter { it.role == MessageRole.TOOL }
-        assertEquals(2, toolMsgs.size)
+        assertEquals(1, toolMsgs.size)
         assertEquals(ToolOutcomeStatus.SKIPPED, toolMsgs[0].toolStatus)
-        assertEquals(ToolOutcomeStatus.FAILED, toolMsgs[1].toolStatus)
         assertEquals("Done", produced.last().content)
     }
 
@@ -83,7 +88,9 @@ class AgentRunnerContractTest {
                     }, onEvent = { events += it })
             }.exceptionOrNull()
             assertEquals(state, (failure as InterruptedReply).state)
-            assertEquals(true, events.single() is AgentRunEvent.RequestLogged)
+            assertEquals(2, events.count { it is AgentRunEvent.RequestLogged })
+            assertEquals(1, events.count { it is AgentRunEvent.ModelRetry })
+            assertEquals(false, events.any { it is AgentRunEvent.AssistantCommitted || it is AgentRunEvent.ToolStarted })
         }
     }
 

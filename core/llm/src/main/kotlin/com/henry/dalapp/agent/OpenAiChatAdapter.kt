@@ -343,7 +343,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
                 signatures(call).any { it.str().isNullOrEmpty() } -> SignedCallDefect.INVALID_SIGNATURE
                 else -> null
             }
-            if (defect != null) throw ProviderProtocolException(ProviderMessages.signedToolCallCorrupted(name, defect))
+            if (defect != null) throw ProviderProtocolException(ProviderMessages.signedToolCallCorrupted(name, defect), issue = ReplyIssue.TOOL_ARGUMENTS)
         }
     }
 
@@ -444,7 +444,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
             val rawIndex = delta["index"]
             val wireIndex = rawIndex.int()
             if (rawIndex != null && rawIndex !is JsonNull && (wireIndex == null || wireIndex < 0)) {
-                throw ProviderProtocolException(ProviderMessages.TOOL_CALL_IDENTITY_INVALID)
+                throw ProviderProtocolException(ProviderMessages.TOOL_CALL_IDENTITY_INVALID, issue = ReplyIssue.TOOL_ARGUMENTS)
             }
             val candidates: List<Int> = if (wireIndex == null) {
                 calls.indices.filter { calls[it] != null }
@@ -470,7 +470,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
             if (index == null && batchSize == 1 && calls.count { it != null } <= 1) {
                 index = calls.indexOfFirst { it != null }.coerceAtLeast(0)
             }
-            return index ?: throw ProviderProtocolException(ProviderMessages.TOOL_CALL_IDENTITY_INVALID)
+            return index ?: throw ProviderProtocolException(ProviderMessages.TOOL_CALL_IDENTITY_INVALID, issue = ReplyIssue.TOOL_ARGUMENTS)
         }
 
         private fun namedCalls(): List<JsonObject> = calls.filterNotNull()

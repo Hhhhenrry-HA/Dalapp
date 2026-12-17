@@ -862,7 +862,10 @@ private fun AssistantBlock(
                 )
             }
         } else if (message.isStreaming && message.thoughts.isEmpty() && message.toolCalls.isEmpty()) {
-            if (retry == null) GeneratingIndicator() else RetryIndicator(retry)
+            if (retry == null) GeneratingIndicator()
+        }
+        if (message.isStreaming && retry != null && message.toolCalls.isEmpty() && message.thoughts.isEmpty()) {
+            RetryIndicator(retry, hasText = message.content.isNotBlank())
         }
 
         if (isTranslating) {
@@ -918,7 +921,7 @@ private fun TranslationCard(text: String) {
 }
 
 @Composable
-private fun RetryIndicator(retry: ChatRetry) {
+private fun RetryIndicator(retry: ChatRetry, hasText: Boolean) {
     fun remaining() = (retry.retryAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)
     var ms by remember(retry) { mutableStateOf(remaining()) }
     LaunchedEffect(retry) {
@@ -927,13 +930,15 @@ private fun RetryIndicator(retry: ChatRetry) {
             ms = remaining()
         }
     }
+    if (hasText && ms == 0L) return
     val event = retry.event
     val reason = when (event.status) {
-        null -> "连接失败"
+        null -> event.issue?.label ?: "连接失败"
         429 -> "请求过多"
         else -> "服务异常（${event.status}）"
     }
-    val action = if (ms > 0) "${(ms + 999) / 1000} 秒后重试" else "正在重试"
+    val operation = if (event.continuing) "续写" else "重试"
+    val action = if (ms > 0) "${(ms + 999) / 1000} 秒后$operation" else "正在$operation"
     GeneratingIndicator("$reason · $action ${event.attempt}/${event.limit}")
 }
 

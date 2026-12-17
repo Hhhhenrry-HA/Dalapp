@@ -40,10 +40,14 @@ sealed interface AgentRunEvent {
     data class ToolStarted(val call: ToolCall) : AgentRunEvent
     data class ToolFinished(val message: AgentMessage) : AgentRunEvent
     data class RequestLogged(val log: RequestLogEntry) : AgentRunEvent
-    data class ModelRetry(val status: Int?, val attempt: Int, val limit: Int, val waitMs: Long) : AgentRunEvent
+    data class ModelRetry(
+        val status: Int?, val attempt: Int, val limit: Int, val waitMs: Long,
+        val issue: ReplyIssue? = null, val continuing: Boolean = false,
+    ) : AgentRunEvent
 }
 
-class InterruptedReply(val state: CompletionState) : java.io.IOException()
+class InterruptedReply(val state: CompletionState, val issue: ReplyIssue = ReplyIssue.INCOMPLETE) :
+    java.io.IOException(issue.label)
 
 /**
  * 唯一主执行循环：
@@ -99,6 +103,7 @@ class AgentRunner(
                 )
             }
 
+            currentCoroutineContext().ensureActive()
             onEvent(AgentRunEvent.RequestLogged(result.requestLog))
             if (result.completionState != CompletionState.COMPLETE) {
                 // A disconnected stream may still contain perfectly parseable tool arguments.

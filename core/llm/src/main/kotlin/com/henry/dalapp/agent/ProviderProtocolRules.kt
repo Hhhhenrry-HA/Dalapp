@@ -214,7 +214,7 @@ internal object ProviderProtocolRules {
             }
         }
         if (refused || (reason != null && reason in REFUSED.getValue(protocol))) {
-            throw ProviderProtocolException(ProviderMessages.REFUSED)
+            throw ProviderProtocolException(ProviderMessages.REFUSED, issue = ReplyIssue.REFUSED)
         }
         return when {
             reason == null -> CompletionState.INCOMPLETE

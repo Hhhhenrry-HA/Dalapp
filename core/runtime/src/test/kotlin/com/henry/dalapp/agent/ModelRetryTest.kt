@@ -67,6 +67,32 @@ class ModelRetryTest {
         } finally { server.stop(0) }
     }
 
+    @Test fun httpStreamEndingWithoutFinishMarkerContinuesFromItsLastText() = runTest {
+        val posts = CopyOnWriteArrayList<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.use {
+                posts.add(it.requestBody.bufferedReader().readText())
+                val body = (if (posts.size == 1) {
+                    """data: {"choices":[{"delta":{"content":"part-one"}}]}"""
+                } else {
+                    """data: {"choices":[{"finish_reason":"stop","delta":{"content":" part-two"}}]}"""
+                }).plus("\n\n").toByteArray()
+                it.sendResponseHeaders(200, body.size.toLong())
+                it.responseBody.write(body)
+            }
+        }
+        server.start()
+        try {
+            val result = run(DirectLlmClient(), preset.copy(baseUrl = "http://127.0.0.1:${server.address.port}"))
+            assertEquals("part-one part-two", result.single().content)
+            assertEquals(2, posts.size)
+            assertTrue(posts.last().contains("part-one"))
+            assertEquals(ReplyIssue.INCOMPLETE, retries.single().issue)
+            assertEquals(listOf(200, 200), statuses)
+        } finally { server.stop(0) }
+    }
+
     @Test fun retriesResetAfterToolWithoutReplayingApprovalExecutionOrCheckpoint() = runTest {
         var executed = 0
         val tool = object : AgentTool {
@@ -106,19 +132,87 @@ class ModelRetryTest {
         assertTrue(events.none { it is AgentRunEvent.AssistantCommitted })
     }
 
-    @Test fun partialTextThoughtsAndToolsBlockReplayEvenIfLaterDraftIsEmpty() = runTest {
-        for (part in listOf(StreamDraft("start"), StreamDraft(thoughts = listOf(ThoughtBlock(text = "thinking"))),
-                StreamDraft(provisionalToolCalls = listOf(ToolCall("i", "write", "{}"))))) {
-            var calls = 0
-            val error = failure(503)
-            val caught = runCatching { run(adapter { _, emit ->
-                calls++; emit(part); emit(StreamDraft()); throw error
-            }) }.exceptionOrNull()
-            assertSame(error, caught)
-            assertEquals(1, calls)
+    @Test fun partialThoughtsAfterWriteRetryOnlyTheModelWithItsReceipt() = runTest {
+        var writes = 0
+        val tool = object : AgentTool {
+            override val definition = ToolDefinition("write", "write", JsonObject(emptyMap()), readOnly = false)
+            override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+                writes++
+                return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+            }
         }
-        assertTrue(retries.isEmpty())
+        var calls = 0
+        val result = run(adapter({ request, emit ->
+            when (++calls) {
+                1 -> LlmChatResult("", toolCalls = listOf(ToolCall("id", "write", "{}")), requestLog = log(200))
+                2 -> {
+                    emit(StreamDraft(thoughts = listOf(ThoughtBlock(text = "thinking"))))
+                    throw ProviderRequestException("reset", log(200), failureStatus = null,
+                        retryable = true, issue = ReplyIssue.DISCONNECTED)
+                }
+                else -> {
+                    assertEquals(MessageRole.TOOL, request.messages.last().role)
+                    LlmChatResult("done", requestLog = log(200))
+                }
+            }
+        }), tools = ToolRegistry(listOf(tool)))
+        assertEquals("done", result.last().content)
+        assertEquals(1, writes)
+        assertEquals(1, approvals)
+        assertEquals(2, prepared)
+        assertEquals(ReplyIssue.DISCONNECTED, retries.single().issue)
+    }
+
+    @Test fun truncationJoinsOnlyVisibleTextAndDoesNotPersistRecoveryPrompt() = runTest {
+        var calls = 0
+        val result = run(adapter { req, emit ->
+            if (++calls == 1) {
+                emit(StreamDraft("first"))
+                LlmChatResult("first", completionState = CompletionState.TRUNCATED, requestLog = log(200))
+            } else {
+                assertEquals(listOf(question.content, "first"), req.messages.dropLast(1).map { it.content })
+                emit(StreamDraft(" second"))
+                LlmChatResult(" second", providerPayloadJson = "suffix-only", requestLog = log(200))
+            }
+        })
+        assertEquals("first second", result.single().content)
+        assertEquals(null, result.single().providerPayloadJson)
+        assertEquals("first second", drafts.last().content)
+        assertTrue(retries.single().continuing)
+        assertEquals(1, prepared)
+    }
+
+    @Test fun missingFinishMarkerWithProvisionalCallNeverDispatchesIt() = runTest {
+        var calls = 0
+        val result = run(adapter { _, emit ->
+            if (++calls == 1) {
+                val pending = listOf(ToolCall("x", "write", "{}"))
+                emit(StreamDraft(provisionalToolCalls = pending))
+                LlmChatResult("", toolCalls = pending, completionState = CompletionState.INCOMPLETE, requestLog = log(200))
+            } else LlmChatResult("done", requestLog = log(200))
+        })
+        assertEquals("done", result.single().content)
         assertEquals(0, approvals)
+        assertTrue(events.none { it is AgentRunEvent.ToolStarted })
+        assertEquals(ReplyIssue.TOOL_ARGUMENTS, retries.single().issue)
+    }
+
+    @Test fun emptyAnswersGetOneCorrectionAndLogTheActualFailure() = runTest {
+        var calls = 0
+        val failure = runCatching { run(adapter { _, _ ->
+            calls++
+            LlmChatResult("", thoughts = listOf(ThoughtBlock(text = "thinking")), requestLog = log(200))
+        }) }.exceptionOrNull()
+        assertEquals(ReplyIssue.THOUGHT_ONLY, (failure as InterruptedReply).issue)
+        assertEquals(2, calls)
+        assertTrue(events.filterIsInstance<AgentRunEvent.RequestLogged>().all { it.log.errorMessage == ReplyIssue.THOUGHT_ONLY.label })
+        assertTrue(events.none { it is AgentRunEvent.AssistantCommitted })
+    }
+
+    @Test fun permanentFailureAfterPartialOutputIsNeverReplayed() = runTest {
+        val error = failure(403)
+        assertSame(error, runCatching { run(adapter { _, emit -> emit(StreamDraft("partial")); throw error }) }.exceptionOrNull())
+        assertTrue(retries.isEmpty())
     }
 
     @Test fun noReplayOnAuthPermanentErrorsLongWaitOrAmbiguousDisconnect() = runTest {

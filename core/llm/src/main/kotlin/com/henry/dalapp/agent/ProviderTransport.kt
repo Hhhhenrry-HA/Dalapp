@@ -50,7 +50,27 @@ internal enum class SignedCallDefect(val labelZh: String) {
 }
 
 /** 供应商在 HTTP 200 流内报告的失败（错误事件、拒答、损坏的工具调用）。传输层负责附上请求日志。 */
-internal class ProviderProtocolException(message: String, val failureStatus: Int? = null) : IOException(message)
+internal class ProviderProtocolException(
+    message: String,
+    val failureStatus: Int? = null,
+    val issue: ReplyIssue = ReplyIssue.PROTOCOL,
+) : IOException(message)
+
+/** Only fixed diagnostic text crosses into the chat UI, never provider bodies or URLs. */
+enum class ReplyIssue(val label: String) {
+    DISCONNECTED("接收模型回复时连接中断"),
+    TIMEOUT("等待模型回复超时"),
+    UNCONFIRMED("请求发出后未收到响应，无法确认服务端状态"),
+    CONNECTION("无法连接模型服务"),
+    TLS("与模型服务的安全连接失败"),
+    PROTOCOL("模型服务返回错误或响应格式异常"),
+    REFUSED("模型服务拒绝了本次请求"),
+    INCOMPLETE("回复流缺少正常结束标记"),
+    EMPTY("模型未返回正文或工具调用"),
+    THOUGHT_ONLY("只收到思考内容，未收到正文或工具调用"),
+    TRUNCATED("回复达到输出长度上限"),
+    TOOL_ARGUMENTS("工具调用不完整，本批工具均未执行"),
+}
 
 class ProviderRequestException(
     message: String,
@@ -58,6 +78,7 @@ class ProviderRequestException(
     val retryAfterMillis: Long? = null,
     val failureStatus: Int? = requestLog.statusCode,
     val retryable: Boolean = transientStatus(failureStatus),
+    val issue: ReplyIssue? = null,
 ) : IOException(message)
 
 /** 供应商层所有用户可见文案的唯一定义处。 */
@@ -294,16 +315,25 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
             throw e
         } catch (e: ProviderProtocolException) {
             throw ProviderRequestException(e.message.orEmpty(), log(null, accumulator.draft().text, e.message),
-                retryAfterMillis = retryAfter, failureStatus = e.failureStatus)
+                retryAfterMillis = retryAfter, failureStatus = e.failureStatus, issue = e.issue,
+                retryable = transientStatus(e.failureStatus) || e.issue == ReplyIssue.TOOL_ARGUMENTS)
         } catch (e: IOException) {
             currentCoroutineContext().ensureActive()
-            // Only connection failures before the first byte of the POST body can be replayed safely.
-            if (!writingBody && status == null && (e is java.net.ConnectException || e is java.net.UnknownHostException ||
-                    e is java.net.NoRouteToHostException || e is java.net.SocketTimeoutException)) {
-                val reason = "无法连接模型服务"
-                throw ProviderRequestException(reason, log(null, "", reason), retryable = true).also { it.initCause(e) }
+            val receiving = status?.let { it in 200..299 } == true
+            val issue = when {
+                e is javax.net.ssl.SSLException -> ReplyIssue.TLS
+                !writingBody && status == null -> ReplyIssue.CONNECTION
+                !receiving -> ReplyIssue.UNCONFIRMED
+                e is java.net.SocketTimeoutException -> ReplyIssue.TIMEOUT
+                else -> ReplyIssue.DISCONNECTED
             }
-            throw e
+            val retry = issue == ReplyIssue.TIMEOUT || issue == ReplyIssue.DISCONNECTED ||
+                (issue == ReplyIssue.CONNECTION && (e is java.net.SocketException ||
+                    e is java.net.UnknownHostException || e is java.net.SocketTimeoutException))
+            throw ProviderRequestException(issue.label,
+                log(null, accumulator.draft().text, "${issue.label} (${e.javaClass.simpleName})"),
+                retryAfterMillis = retryAfter, failureStatus = null, retryable = retry, issue = issue,
+            ).also { it.initCause(e) }
         } finally {
             cancellation.complete()
         }

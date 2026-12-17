@@ -159,27 +159,16 @@ fun PresetsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (profiles.isEmpty()) {
-                item {
-                    ProviderPanel {
-                        ProviderHeading(R.string.providers_empty_title)
-                        ProviderHint(R.string.providers_empty_hint)
-                        AddProviderButton { editor.open(ProviderProfile(name = "", baseUrl = ""), showModels = false) }
-                    }
-                }
-            } else {
-                item {
-                    ProviderHint(R.string.providers_list_hint)
-                }
-                item {
-                    AddProviderButton { editor.open(ProviderProfile(name = "", baseUrl = ""), showModels = false) }
-                }
+            item {
+                AddProviderButton { editor.open(ProviderProfile(name = "", baseUrl = ""), showModels = false) }
             }
             if (saving || saveFailed) item { SaveStatus(saving, saveFailed) }
             items(profiles, key = { it.id }) { profile ->
                 ProviderPanel {
                     Text(profile.effectiveName(), style = MaterialTheme.typography.titleLarge)
-                    Text(profile.provider.label, style = MaterialTheme.typography.bodyMedium)
+                    if (profile.effectiveName() != profile.provider.label) {
+                        Text(profile.provider.label, style = MaterialTheme.typography.bodyMedium)
+                    }
                     if (profile.models.isEmpty()) ProviderHint(R.string.providers_no_saved_model)
                     profile.models.forEach { model ->
                         Surface(
@@ -193,7 +182,6 @@ fun PresetsScreen(
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 ModelTitle(model, active = model.id == activePresetId)
                                 ModelCapabilityBadgesRow(model)
-                                ProviderHint(R.string.providers_use_and_chat)
                             }
                         }
                     }

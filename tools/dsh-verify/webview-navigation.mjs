@@ -55,7 +55,25 @@ export async function runNavigation({ adb, until, link, regression, addons, oldA
   const remote = () => wait('original session', nodes => find('MyVPS')(nodes) && find('MobileFixture')(nodes) && find('Send message')(nodes))
   const local = () => wait('local chat', nodes => find('打开菜单')(nodes) && find('本机工作区')(nodes))
   const switchToLocal = async () => { await tap('更多操作'); await tap('本机'); await local() }
-  const choose = async () => { await tap('打开菜单'); await tap('我的设备') }
+  const choose = async () => {
+    await tap('打开菜单')
+    // The upgrade fixture also drives older APKs with the previous device selector.
+    const dsh = nodes => find('登录 DSH')(nodes) || find('切换 DSH 设备')(nodes)
+    const entry = await wait('environment or device entry', nodes => dsh(nodes) || find('我的设备')(nodes) || find('执行环境')(nodes))
+    click(entry)
+    if (entry.text === '执行环境') {
+      click(await wait('DSH in remote assistants', nodes => {
+        const target = dsh(nodes)
+        if (target && target.bottom > target.top) return target
+        const page = nodes.find(n => n.scrollable === 'true' && n.bottom > n.top)
+        if (page && find('本机助手')(nodes)) {
+          const dy = Math.floor((page.bottom - page.top) * 0.3)
+          shell('input','swipe',String(page.x),String(page.y + dy),String(page.x),String(page.y - dy),'350')
+        }
+        return false
+      }))
+    }
+  }
   assert.match(link, /^http:\/\/127\.0\.0\.1:47811\/\?token=[\w.-]+$/)
   assert.ok(!adb('reverse','--list').includes(target), 'Dedicated reverse already occupied')
   adb('reverse','--no-rebind',target,`tcp:${mobilePort}`)
@@ -98,8 +116,11 @@ export async function runNavigation({ adb, until, link, regression, addons, oldA
       }
       await choose()
     }
-    await tap('添加设备')
-    await tap('设备名称')
+    // First login can open the secure sheet directly. A shortcut still opens the device list.
+    const entry = await wait('device list or login sheet', nodes =>
+      find('设备地址或登录链接')(nodes) || find('添加 DSH 设备')(nodes) || find('添加设备')(nodes))
+    if (entry.text !== '设备地址或登录链接') click(entry)
+    click(await wait('device name', nodes => find('设备名称（可选）')(nodes) || find('设备名称')(nodes)))
     await input('MyVPS')
     await wait('MyVPS')
     key(4)

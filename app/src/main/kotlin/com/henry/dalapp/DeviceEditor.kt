@@ -82,31 +82,32 @@ internal fun DeviceEditor(
             Text(stringResource(when {
                 rename != null -> R.string.web_rename
                 login != null -> R.string.web_login
-                else -> R.string.web_add
+                else -> R.string.web_sign_in_dsh
             }), style = MaterialTheme.typography.headlineSmall)
             (login ?: rename)?.let { Text(it.root, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             if (login != null) {
                 Text(stringResource(R.string.web_login_reload_note), color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else if (rename == null) {
-                Text(stringResource(R.string.web_first_setup), style = MaterialTheme.typography.bodyMedium)
-                Text(stringResource(R.string.web_hint), style = MaterialTheme.typography.bodyMedium,
+                Text(stringResource(R.string.web_first_setup), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (rename == null) {
+                val hideAddress = '?' in address || '@' in address || '#' in address
+                val addressHint = error ?: when {
+                    existing != null && login == null -> stringResource(R.string.web_existing, existing.name)
+                    launch != null && hideAddress -> launch.root
+                    login != null && address.isBlank() -> stringResource(R.string.web_token_required)
+                    else -> null
+                }
                 OutlinedTextField(value = address, onValueChange = { address = it; emptyClip = false },
                     modifier = Modifier.fillMaxWidth(), singleLine = true, shape = MaterialTheme.shapes.large,
                     label = { Text(stringResource(if (login == null) R.string.web_address else R.string.web_login_link)) },
                     isError = error != null,
-                    supportingText = { Text(error ?: when {
-                        existing != null && login == null -> stringResource(R.string.web_existing, existing.name)
-                        launch != null -> launch.root
-                        login != null -> stringResource(R.string.web_token_required)
-                        else -> ""
-                    }) },
+                    supportingText = if (addressHint != null) { { Text(addressHint) } } else null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password,
                         imeAction = if (login != null || existing != null) ImeAction.Done else ImeAction.Next),
                     keyboardActions = KeyboardActions(onDone = { submit() }),
-                    visualTransformation = if ('?' in address || '@' in address || '#' in address) PasswordVisualTransformation() else VisualTransformation.None,
+                    visualTransformation = if (hideAddress) PasswordVisualTransformation() else VisualTransformation.None,
                     trailingIcon = {
                         if (address.isEmpty()) TextButton(onClick = {
                             val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
@@ -125,9 +126,9 @@ internal fun DeviceEditor(
             if (login == null && existing == null) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, modifier = Modifier.fillMaxWidth(),
                     singleLine = true, shape = MaterialTheme.shapes.large, isError = invalidName,
-                    label = { Text(stringResource(R.string.web_name)) },
+                    label = { Text(stringResource(if (rename == null) R.string.web_name_optional else R.string.web_name)) },
                     placeholder = { Text(launch?.label ?: stringResource(R.string.web_example)) },
-                    supportingText = { if (invalidName || rename == null) Text(stringResource(if (invalidName) R.string.web_name_error else R.string.web_default)) },
+                    supportingText = if (invalidName) { { Text(stringResource(R.string.web_name_error)) } } else null,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), keyboardActions = KeyboardActions(onDone = { submit() }))
             }
             Button(onClick = ::submit, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {

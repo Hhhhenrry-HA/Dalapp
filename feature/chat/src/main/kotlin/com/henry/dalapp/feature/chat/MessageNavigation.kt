@@ -5,17 +5,15 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -26,13 +24,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.storage.ReadingMark
 import com.henry.dalapp.agent.AgentMessage
@@ -75,8 +74,6 @@ internal data class ReadingPosition(
 
 internal data class ReplyMarker(val id: String, val contentLength: Int)
 
-internal enum class MessageJump { Start, End }
-
 internal class LocalMessageNavigation(
     val listState: LazyListState,
     saved: ReadingPosition?,
@@ -87,14 +84,13 @@ internal class LocalMessageNavigation(
     internal var followEnd by mutableStateOf(saved == null || saved.atEnd)
     internal var seenReply by mutableStateOf(saved?.seenReply)
     internal var unread by mutableStateOf(false)
-    internal var tail: TailDistance? by mutableStateOf(null)
-    internal var awayFromStart by mutableStateOf(false)
-    internal var jump by mutableStateOf<MessageJump?>(null)
+    internal var showReturn by mutableStateOf(false)
+    internal var returning by mutableStateOf(false)
 
     val gestureModifier = Modifier.nestedScroll(object : NestedScrollConnection {
-        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-            if (source == NestedScrollSource.UserInput && available.y != 0f) {
-                jump = null
+        override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+            if (source == NestedScrollSource.UserInput && consumed.y != 0f) {
+                returning = false
                 followEnd = false
             }
             return Offset.Zero
@@ -102,7 +98,9 @@ internal class LocalMessageNavigation(
     })
 }
 
-internal enum class TailDistance { AtEnd, Near, Away }
+// A null overflow means the last message is still off screen. Unread state never changes the target or visibility.
+internal fun showReturnToBottom(canScrollForward: Boolean, overflow: Int?, margin: Int): Boolean =
+    canScrollForward && (overflow == null || overflow > margin)
 
 private fun LazyListState.endOverflow(lastId: String): Int? {
     val layout = layoutInfo
@@ -115,7 +113,9 @@ private suspend fun LazyListState.goToEnd(index: Int, id: String, animate: Boole
     if (endOverflow(id) == null) scrollToItem(index)
     val overflow = endOverflow(id) ?: return
     if (overflow > 0) {
-        if (animate) animateScrollBy(overflow.toFloat()) else scrollBy(overflow.toFloat())
+        // Avoid animating through an entire multi-screen answer.
+        if (animate && overflow <= layoutInfo.viewportSize.height) animateScrollBy(overflow.toFloat())
+        else scrollBy(overflow.toFloat())
     }
 }
 
@@ -164,7 +164,7 @@ internal fun rememberMessageNavigation(
 
     LaunchedEffect(navigation, searchMessageId) {
         val target = searchMessageId ?: return@LaunchedEffect
-        navigation.jump = null
+        navigation.returning = false
         navigation.followEnd = false
         val index = snapshotFlow {
             if (navigation.ready && !list.isScrollInProgress) currentMessages.indexOfFirst { it.id == target } else -1
@@ -181,16 +181,15 @@ internal fun rememberMessageNavigation(
         }
     }
 
-    val jump = navigation.jump
-    LaunchedEffect(navigation, jump) {
-        if (jump == null || currentSearch != null) return@LaunchedEffect
-        val last = currentMessages.lastOrNull() ?: return@LaunchedEffect
-        when (jump) {
-            MessageJump.Start -> list.animateScrollToItem(0)
-            MessageJump.End -> list.goToEnd(currentMessages.lastIndex, last.id, animate = true)
+    LaunchedEffect(navigation, navigation.returning) {
+        if (!navigation.returning) return@LaunchedEffect
+        try {
+            val last = currentMessages.lastOrNull() ?: return@LaunchedEffect
+            list.goToEnd(currentMessages.lastIndex, last.id, animate = true)
+            navigation.followEnd = true
+        } finally {
+            navigation.returning = false
         }
-        if (jump == MessageJump.End) navigation.followEnd = true
-        navigation.jump = null
     }
 
     LaunchedEffect(navigation, autoScroll) {
@@ -198,7 +197,7 @@ internal fun rememberMessageNavigation(
             val messagesNow = currentMessages
             messagesNow.lastOrNull()?.takeIf {
                 navigation.ready && autoScroll && navigation.followEnd && currentSearch == null &&
-                    navigation.jump == null && list.layoutInfo.totalItemsCount > 0 && !list.isScrollInProgress
+                    !navigation.returning && list.layoutInfo.totalItemsCount > 0 && !list.isScrollInProgress
             }?.let { last ->
                 val index = messagesNow.lastIndex
                 val overflow = list.endOverflow(last.id)
@@ -222,24 +221,17 @@ internal fun rememberMessageNavigation(
                 viewport.visibleItemsInfo.any { messagesNow.getOrNull(it.index)?.id == it.key }
             if (navigation.ready && matchingLayout) {
                 val overflow = list.endOverflow(messagesNow.last().id)
-                val tail = when {
-                    !list.canScrollForward -> TailDistance.AtEnd
-                    overflow != null && overflow <= margin -> TailDistance.Near
-                    else -> TailDistance.Away
-                }
-                Viewport(tail, list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > margin,
-                    list.isScrollInProgress || navigation.jump != null || currentSearch != null, reply)
+                Viewport(!list.canScrollForward, showReturnToBottom(list.canScrollForward, overflow, margin),
+                    list.isScrollInProgress || navigation.returning || currentSearch != null, reply)
             } else null
         }.collect { viewport ->
             if (viewport == null) return@collect
-            navigation.tail = viewport.tail
-            navigation.awayFromStart = viewport.awayFromStart
-            if (viewport.tail == TailDistance.AtEnd && !viewport.moving) {
+            navigation.showReturn = viewport.showReturn
+            if (viewport.atEnd && !viewport.moving) {
                 navigation.followEnd = true
                 navigation.seenReply = viewport.reply
             }
-            navigation.unread = viewport.tail != TailDistance.AtEnd && viewport.reply != null &&
-                viewport.reply != navigation.seenReply
+            navigation.unread = !viewport.atEnd && viewport.reply != null && viewport.reply != navigation.seenReply
         }
     }
 
@@ -251,7 +243,7 @@ internal fun rememberMessageNavigation(
     }
     LaunchedEffect(navigation) {
         snapshotFlow {
-            if (list.isScrollInProgress || navigation.jump != null || currentMessages.lastOrNull()?.isStreaming == true &&
+            if (list.isScrollInProgress || navigation.returning || currentMessages.lastOrNull()?.isStreaming == true &&
                 navigation.followEnd) null else currentPosition()
         }.collect { position -> position?.let { positions.save(conversationId, it) } }
     }
@@ -261,30 +253,23 @@ internal fun rememberMessageNavigation(
     navigation
 }
 
-private data class Viewport(val tail: TailDistance, val awayFromStart: Boolean, val moving: Boolean, val reply: ReplyMarker?)
+private data class Viewport(val atEnd: Boolean, val showReturn: Boolean, val moving: Boolean, val reply: ReplyMarker?)
 
 @Composable
-internal fun MessageNavigation(navigation: LocalMessageNavigation) {
-    val browsing = navigation.ready && navigation.tail == TailDistance.Away
-    val unread = navigation.ready && navigation.unread
-    AnimatedVisibility(browsing || unread, enter = fadeIn(), exit = fadeOut()) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-            if (browsing && navigation.awayFromStart) {
-                IconButton(onClick = {
-                    navigation.followEnd = false
-                    navigation.jump = MessageJump.Start
-                }) { Icon(Icons.Rounded.ArrowUpward, "回到顶部") }
-            }
-            if (unread) {
-                TextButton(onClick = { navigation.jump = MessageJump.End }) {
-                    Icon(Icons.Rounded.ArrowDownward, contentDescription = null)
-                    Text("有新回复 · 回到底部")
-                }
-            } else {
-                IconButton(onClick = { navigation.jump = MessageJump.End }) {
-                    Icon(Icons.Rounded.ArrowDownward, "回到底部")
-                }
-            }
+internal fun MessageNavigation(navigation: LocalMessageNavigation, modifier: Modifier = Modifier) {
+    // The button is a sibling over the list. Its visibility cannot change the scroll range.
+    AnimatedVisibility(navigation.showReturn, modifier, enter = fadeIn(), exit = fadeOut()) {
+        val colors = MaterialTheme.colorScheme
+        val unread = navigation.unread
+        Surface(
+            onClick = { navigation.returning = true },
+            modifier = Modifier.padding(8.dp).size(48.dp).semantics { if (unread) stateDescription = "有新回复" },
+            shape = CircleShape,
+            color = if (unread) colors.primaryContainer else colors.surfaceContainerHigh,
+            contentColor = if (unread) colors.onPrimaryContainer else colors.onSurfaceVariant,
+            shadowElevation = 2.dp,
+        ) {
+            Icon(Icons.Rounded.ArrowDownward, "回到底部", Modifier.padding(12.dp))
         }
     }
 }

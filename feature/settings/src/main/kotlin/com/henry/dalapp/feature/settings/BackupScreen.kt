@@ -54,7 +54,7 @@ fun BackupScreen(
             item {
                 SectionCard(
                     title = "导出备份",
-                    subtitle = "把对话、附件、模型预设、记忆、技能、MCP 与 SSH 配置，以及外观、联网、生图和系统朗读语速打包成 ZIP 文件。语音服务配置和音频缓存仅保留在本机。",
+                    subtitle = "ZIP 包含对话、附件、模型预设、记忆、技能、MCP、SSH 及外观、联网、生图和系统语速；不含语音服务配置和音频缓存。",
                 ) {
                     DalappSwitchRow(
                         title = "包含 API Key 与登录凭据",
@@ -73,8 +73,7 @@ fun BackupScreen(
             item {
                 SectionCard(
                     title = "从备份恢复",
-                    subtitle = "恢复前会先完整校验文件，损坏或被改动的备份会被拒绝；恢复中途出错会整体撤回，现有数据不受影响。" +
-                        "校验通过后，备份中的条目会覆盖同一条目、设置整体替换，本机其他数据保留。",
+                    subtitle = "备份条目覆盖相同条目，设置整体替换，其他本机数据保留。文件校验失败或恢复出错时，现有数据不变。",
                 ) {
                     FilledTonalButton(
                         onClick = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream")) },

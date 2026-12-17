@@ -184,11 +184,6 @@ fun SpeechRecordingPanel(
             RecordingPhase.RECORDING -> {
                 Text(speechClock(state.elapsedMs), style = MaterialTheme.typography.titleMedium)
                 SpeechLevelMeter(state.level)
-                Text(
-                    stringResource(R.string.chat_speech_recording_help),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
             RecordingPhase.STARTING, RecordingPhase.TRANSCRIBING -> {
                 CircularProgressIndicator(modifier = Modifier.padding(4.dp).size(24.dp), strokeWidth = 3.dp)

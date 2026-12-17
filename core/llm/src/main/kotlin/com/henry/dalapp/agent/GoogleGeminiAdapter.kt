@@ -213,7 +213,7 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
         override fun accept(event: SseParser.SseEvent) {
             val obj = parseJsonObject(event.data) ?: return
             obj["error"].obj()?.let { err ->
-                throw ProviderProtocolException(ProviderMessages.streamError(err["message"].str() ?: err.toString()))
+                throw streamFailure(err["message"].str() ?: err.toString(), err)
             }
             obj["promptFeedback"].obj()?.get("blockReason").str()?.let { blockReason = it }
             obj["usageMetadata"].obj()?.let { u ->

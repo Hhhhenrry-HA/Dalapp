@@ -2,11 +2,13 @@
 
 [正式版和 Debug](DECISIONS.md#33-远程设备进入正式版2026-12-16) 共用的远程外壳由 `DevicePage` 按当前 WebView 绑定增强功能。`AddonPanel` 展示选择与确认，`AddonManager` 串行处理用户请求，`AddonRemote` 负责官方插件管理 RPC，`AddonCatalog` 负责目录和归档校验。持久状态和信任边界见 [决策 #28](DECISIONS.md#28-首次连接的增强功能2026-12-15)。
 
-## 移动端状态归属（2026-12-16）
+## 移动端状态归属（2026-12-17）
 
-本机聊天由 `ChatViewModel` 持有编辑器、阅读位置和运行归属，`DalappRepository` 通过 Room 管理持久状态。`GenerationState` 协调聊天与恢复备份。生命周期和事务边界见[决策 #37](DECISIONS.md#37-本机恢复与内容保护2026-12-16)。`DeviceHost` 管理设备选择与页面留存，`DevicePage` 管理各自的 WebView、连接提示和手动恢复。见[决策 #38](DECISIONS.md#38-设备页留存和断线2026-12-16)。
+本机入口分工见[功能入口与返回](MOBILE_UX.md#功能入口与返回)。`SettingsHubScreen` 中的 `settingsSections` 描述设置分组、目的路由和摘要。`MainActivity` 绑定页面与状态，聊天快捷入口和设置使用同一条目的路由。`AppNavigator` 以实际进入路径维护返回栈。`ShellViewModel` 继续持有版本检查与下载状态。
 
-`ChatSpeech` 随聊天 ViewModel 管理录音、草稿归属和朗读，设置页与聊天页共享 `SpeechEngine`。`SpeechStore` 单独保管加密配置。`ContextTokens` 估算请求，`ContextBudget` 计算阈值，`CompactionRun` 在发送和工具续跑前确定归档范围。`SummaryWriter` 按压缩模型预算生成摘要，`HistoryProjector` 负责后续回放。详见[决策 #44](DECISIONS.md#44-本机上下文压缩2026-12-17)。`ReplyVersionDao` 保存候选步骤和历史版本，活动历史仍由 `ConversationDao` 管理。`FileDeliveryDialog` 统一处理已校验的工作区文件或远程下载副本。具体边界见[决策 #43](DECISIONS.md#43-本机对话与文件交付2026-12-17)。
+本机聊天由进程单例 `LocalChat` 持有编辑器、阅读位置和运行归属，`ChatViewModel` 只提供页面入口，`DalappRepository` 通过 Room 管理持久状态。`GenerationState` 协调聊天与恢复备份。后台任务通过 `GenerationHost` 接入 `:app` 的 `GenerationService`，生命周期见[决策 #47](DECISIONS.md#47-本机任务的前台服务与状态归属2026-12-17)，事务边界见[决策 #37](DECISIONS.md#37-本机恢复与内容保护2026-12-16)。`DeviceHost` 管理设备选择与页面留存，`DevicePage` 管理各自的 WebView、连接提示和手动恢复。见[决策 #38](DECISIONS.md#38-设备页留存和断线2026-12-16)。
+
+`ChatSpeech` 由 `LocalChat` 管理录音、草稿归属和朗读，离开页面时停止录音与播放；设置页与聊天页共享语音配置。`SpeechStore` 单独保管加密配置。`ContextTokens` 估算请求，`ContextBudget` 计算阈值，`CompactionRun` 在发送和工具续跑前确定归档范围。`SummaryWriter` 按压缩模型预算生成摘要，`HistoryProjector` 负责后续回放。详见[决策 #44](DECISIONS.md#44-本机上下文压缩2026-12-17)。`ReplyVersionDao` 保存候选步骤和历史版本，活动历史仍由 `ConversationDao` 管理。`FileDeliveryDialog` 统一处理已校验的工作区文件或远程下载副本。具体边界见[决策 #43](DECISIONS.md#43-本机对话与文件交付2026-12-17)。
 
 ## 现状（2026-12-12，模块与功能迁移完成后）
 
@@ -24,9 +26,9 @@
 
 还剩的问题：
 
-- **两个巨型页面文件**：`ChatScreen.kt` 约 1850 行、`PresetsScreen.kt` 约 1200 行，尚未在各自模块内拆成子组件文件。
+- 聊天与供应商页面已拆出输入区、工具摘要、模型详情和编辑组件；后续仍可按职责进一步拆分 `LocalChat`。
 - `:core:llm` 里没按厂商分子包（见 DECISIONS #13）。
-- **生成跑在 `viewModelScope`**：Activity 销毁或进程被杀，回复中断。
+- 本机生成已由前台服务维持，进程中断后的恢复沿用[决策 #37](DECISIONS.md#37-本机恢复与内容保护2026-12-16)。
 - **消息搜索是 `LIKE` 全表扫描**；对话和消息一次全量读入内存；图片自己解码。
 - 没有 Baseline Profile；release 未开 R8（`isMinifyEnabled = false`）。
 原项目（`D:\rikkahub`）用了 Navigation 3、Paging 3、WorkManager、Coil 3、Baseline Profile、Koin，Dalapp 都没有。底层版本两边相同：AGP 9.4.0、Kotlin 2.4.21、Compose BOM 2026.09.00、Room 2.8.5。
@@ -52,7 +54,7 @@
 - 依赖注入：Metro（见 DECISIONS #5，已上线）。
 - 导航：Navigation 3，类型化路由带参数，预测性返回；平板/折叠屏自适应双栏。
 - 每页单向数据流：一个 ViewModel、一个不可变 `UiState`、一组操作；SavedState 恢复。
-- 生成放进前台服务：离开页面继续生成，结果写库，完成发通知。
+- 生成已接入前台服务，详见[决策 #47](DECISIONS.md#47-本机任务的前台服务与状态归属2026-12-17)。
 - 数据：消息搜索改 Room FTS；对话与消息用 Paging 3；图片用 Coil 3。
 - 性能：Baseline Profile、R8 full mode、Compose 稳定性配置。
 - 侧栏只留：新对话、搜索、对话列表、环境状态条、设置入口；其余进分组设置页。
@@ -62,5 +64,5 @@
 1. ~~Metro 验证~~（已完成）。
 2. ~~搭模块骨架、依赖图、Navigation 3、设计系统~~（2026-12-12 完成）。
 3. ~~按功能把现有代码迁入，行为不变；每步跑测试和 release 打包~~（2026-12-12 完成，6 个 `:feature:*` 模块已迁完）。
-4. 前台生成服务、FTS、Paging。
+4. 前台生成服务已实现；继续 FTS、Paging。
 5. 补功能（FEATURE_GAPS）。

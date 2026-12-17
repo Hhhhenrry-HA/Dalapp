@@ -18,7 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
@@ -44,7 +44,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.MessageAttachment
@@ -59,18 +58,26 @@ internal fun ToolActivityBar(
     onInspect: () -> Unit,
     onSaveImage: (MessageAttachment) -> Unit,
 ) {
+    ToolHistory(activity, onInspect)
+    WorkspaceFileDeliveries(activity.steps)
+    for (step in activity.steps) {
+        val files = step.receipt?.attachments.orEmpty()
+        if (files.isNotEmpty()) MessageAttachmentsView(files, alignEnd = false, onSaveImage = onSaveImage)
+    }
+}
+
+@Composable
+internal fun ToolHistory(activity: ToolActivity, onInspect: () -> Unit = {}) {
     val steps = activity.steps
     val anchor = steps.first().batch.id
-    var expanded by rememberSaveable(anchor, activity.succeeded) { mutableStateOf(false) }
+    var expanded by rememberSaveable(anchor) { mutableStateOf(false) }
     var selected by remember(anchor) { mutableStateOf<ToolStep?>(null) }
-    val status = activity.current?.status ?: activity.issues.firstOrNull()?.status ?: ToolOutcomeStatus.SUCCEEDED
     val colors = MaterialTheme.colorScheme
-    val accent = status.tint()
     val angle by animateFloatAsState(if (expanded) 180f else 0f, label = "toolDisclosure")
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        color = if (activity.issues.isNotEmpty()) colors.errorContainer.copy(alpha = 0.42f) else colors.surfaceContainer,
+        color = colors.surfaceContainerLow,
     ) {
         Column {
             Row(
@@ -83,27 +90,25 @@ internal fun ToolActivityBar(
                 }.heightIn(min = DalappSpacing.TouchTarget).padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                StepIcon(status, summary = true)
-                Spacer(Modifier.width(10.dp))
-                FlowRow(
-                    Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(activity.headline(), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium,
-                        color = if (activity.succeeded) colors.onSurface else accent)
-                    activity.supportingText()?.let {
-                        Text(it, style = MaterialTheme.typography.bodySmall,
-                            color = if (activity.issues.isEmpty()) colors.onSurfaceVariant else colors.error)
-                    }
-                }
+                Icon(Icons.Rounded.History, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (activity.rounds > 0) stringResource(R.string.tool_rounds, activity.rounds)
+                    else stringResource(R.string.tool_receipt),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.onSurfaceVariant,
+                )
                 Spacer(Modifier.width(6.dp))
                 Icon(Icons.Rounded.ExpandMore, null, Modifier.size(20.dp).rotate(angle), tint = colors.onSurfaceVariant)
             }
             AnimatedVisibility(expanded) {
                 Column {
                     HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = colors.outlineVariant)
+                    activity.durationLabel()?.let {
+                        Text(it, Modifier.padding(start = 14.dp, top = 8.dp), style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant)
+                    }
                     for ((index, step) in steps.withIndex()) {
                         if (step.batch.isToolOnly && step.batch.thoughts.isNotEmpty() &&
                             step.batch.id != steps.getOrNull(index - 1)?.batch?.id) {
@@ -114,11 +119,6 @@ internal fun ToolActivityBar(
                 }
             }
         }
-    }
-    WorkspaceFileDeliveries(steps)
-    for (step in steps) {
-        val files = step.receipt?.attachments.orEmpty()
-        if (files.isNotEmpty()) MessageAttachmentsView(files, alignEnd = false, onSaveImage = onSaveImage)
     }
     selected?.let { original ->
         val step = steps.find { it.batch.id == original.batch.id && it.call?.id == original.call?.id }
@@ -141,7 +141,7 @@ private fun StepRow(step: ToolStep, above: Boolean, below: Boolean, onClick: () 
             }.padding(horizontal = 14.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        StepIcon(step.status, summary = false)
+        StepIcon(step.status)
         Spacer(Modifier.width(10.dp))
         FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
             Text(toolAction(step.name), style = MaterialTheme.typography.bodyMedium)
@@ -164,11 +164,11 @@ private fun ToolOutcomeStatus.tint(): Color = when (this) {
 }
 
 @Composable
-private fun StepIcon(status: ToolOutcomeStatus, summary: Boolean) {
+private fun StepIcon(status: ToolOutcomeStatus) {
     val icon = when (status) {
         ToolOutcomeStatus.PENDING, ToolOutcomeStatus.RUNNING -> null
         ToolOutcomeStatus.AWAITING_APPROVAL -> Icons.Rounded.Shield
-        ToolOutcomeStatus.SUCCEEDED -> if (summary) Icons.Rounded.CheckCircle else Icons.Rounded.Check
+        ToolOutcomeStatus.SUCCEEDED -> Icons.Rounded.Check
         ToolOutcomeStatus.FAILED -> Icons.Rounded.ErrorOutline
         ToolOutcomeStatus.SKIPPED -> Icons.Rounded.Block
         ToolOutcomeStatus.STOPPED -> Icons.Rounded.StopCircle
@@ -177,7 +177,7 @@ private fun StepIcon(status: ToolOutcomeStatus, summary: Boolean) {
     if (icon == null) {
         CircularProgressIndicator(Modifier.size(20.dp).padding(2.dp), strokeWidth = 2.dp)
     } else {
-        val description = if (!summary && status == ToolOutcomeStatus.SUCCEEDED) status.label() else null
+        val description = if (status == ToolOutcomeStatus.SUCCEEDED) status.label() else null
         Icon(icon, description, Modifier.size(20.dp), tint = status.tint())
     }
 }

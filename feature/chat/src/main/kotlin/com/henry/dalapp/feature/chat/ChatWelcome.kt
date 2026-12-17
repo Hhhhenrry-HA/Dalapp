@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Smartphone
@@ -55,11 +54,6 @@ internal fun ChatWelcome(
                     style = MaterialTheme.typography.headlineSmall,
                     modifier = Modifier.semantics { heading() },
                 )
-                Text(
-                    stringResource(R.string.chat_welcome_suggestions_hint),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 for (suggestionId in listOf(
                     R.string.chat_welcome_suggestion_plan,
                     R.string.chat_welcome_suggestion_write,
@@ -82,7 +76,6 @@ internal fun ChatWelcome(
                 }
                 WelcomeAction(
                     title = stringResource(R.string.chat_welcome_local),
-                    description = stringResource(R.string.chat_welcome_local_hint),
                     icon = Icons.Rounded.Smartphone,
                     onClick = onConfigureModel,
                     prominent = true,
@@ -90,7 +83,6 @@ internal fun ChatWelcome(
                 if (onConnectComputer != null) {
                     WelcomeAction(
                         title = stringResource(R.string.chat_welcome_connect),
-                        description = stringResource(R.string.chat_welcome_connect_hint),
                         icon = Icons.Rounded.Computer,
                         onClick = onConnectComputer,
                     )
@@ -105,7 +97,6 @@ private fun WelcomeAction(
     title: String,
     icon: ImageVector,
     onClick: () -> Unit,
-    description: String? = null,
     prominent: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -122,15 +113,7 @@ private fun WelcomeAction(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = if (description == null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleSmall)
-                if (description != null) {
-                    Text(description, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            if (description != null) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
-            }
+            Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         }
     }
 }

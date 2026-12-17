@@ -38,6 +38,7 @@ sealed interface AgentRunEvent {
     data class ToolStarted(val call: ToolCall) : AgentRunEvent
     data class ToolFinished(val message: AgentMessage) : AgentRunEvent
     data class RequestLogged(val log: RequestLogEntry) : AgentRunEvent
+    data class ModelRetry(val status: Int?, val attempt: Int, val limit: Int, val waitMs: Long) : AgentRunEvent
 }
 
 class InterruptedReply(val state: CompletionState) : java.io.IOException()
@@ -78,26 +79,21 @@ class AgentRunner(
             }
             val draftId = UUID.randomUUID().toString()
             onStreamDraft(AgentMessage(id = draftId, role = MessageRole.ASSISTANT, isStreaming = true))
-            val result = try {
-                adapter.streamChat(
-                    request = if (marker == null) request else request.copy(messages = working.toList()),
-                    onDraft = { draft ->
-                        onStreamDraft(
-                            AgentMessage(
-                                id = draftId,
-                                role = MessageRole.ASSISTANT,
-                                content = draft.text,
-                                thoughts = draft.thoughts,
-                                toolCalls = draft.provisionalToolCalls,
-                                modelName = preset.model,
-                                isStreaming = true,
-                            ),
-                        )
-                    },
+            val result = adapter.requestWithRetry(
+                request = if (marker == null) request else request.copy(messages = working.toList()),
+                onEvent = onEvent,
+            ) { draft ->
+                onStreamDraft(
+                    AgentMessage(
+                        id = draftId,
+                        role = MessageRole.ASSISTANT,
+                        content = draft.text,
+                        thoughts = draft.thoughts,
+                        toolCalls = draft.provisionalToolCalls,
+                        modelName = preset.model,
+                        isStreaming = true,
+                    ),
                 )
-            } catch (e: ProviderRequestException) {
-                onEvent(AgentRunEvent.RequestLogged(e.requestLog))
-                throw e
             }
 
             onEvent(AgentRunEvent.RequestLogged(result.requestLog))

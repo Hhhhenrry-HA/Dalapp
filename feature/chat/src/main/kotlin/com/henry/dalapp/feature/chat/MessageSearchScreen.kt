@@ -61,10 +61,10 @@ fun MessageSearchScreen(
     onBack: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
-    var hits by remember { mutableStateOf<List<MessageSearchHit>>(emptyList()) }
+    val trimmed = query.trim()
+    var hits by remember(trimmed) { mutableStateOf<List<MessageSearchHit>?>(null) }
     var searching by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
-    val trimmed = query.trim()
     val titleMatches = remember(conversations, trimmed) {
         if (trimmed.isEmpty()) emptyList() else conversations.filter { it.title.contains(trimmed, ignoreCase = true) }
     }
@@ -73,14 +73,15 @@ fun MessageSearchScreen(
     LaunchedEffect(Unit) { focusRequester.requestFocus() }
 
     LaunchedEffect(trimmed) {
-        if (trimmed.isEmpty()) {
-            hits = emptyList()
-            return@LaunchedEffect
-        }
+        searching = false
+        if (trimmed.isEmpty()) return@LaunchedEffect
         delay(250)
         searching = true
-        hits = onSearch(trimmed)
-        searching = false
+        try {
+            hits = onSearch(trimmed)
+        } finally {
+            searching = false
+        }
     }
 
     SubPageScaffold("搜索聊天记录", onBack) { padding ->
@@ -103,9 +104,10 @@ fun MessageSearchScreen(
                     .focusRequester(focusRequester),
             )
             Spacer(Modifier.height(10.dp))
+            val results = hits
             when {
-                trimmed.isEmpty() -> EmptyHint("能找到任何一段聊过的话，点结果直接跳到原消息。")
-                !searching && hits.isEmpty() && titleMatches.isEmpty() -> EmptyHint("没有找到包含「$trimmed」的对话或消息。")
+                trimmed.isEmpty() -> Unit
+                results != null && results.isEmpty() && titleMatches.isEmpty() -> EmptyHint("没有匹配的记录")
                 else -> LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 16.dp),
@@ -130,9 +132,9 @@ fun MessageSearchScreen(
                             }
                         }
                     }
-                    if (hits.isNotEmpty()) {
+                    if (!results.isNullOrEmpty()) {
                         item(key = "h:messages") { SearchSectionHeader("消息") }
-                        items(hits, key = { "m:" + it.messageId }) { hit ->
+                        items(results, key = { "m:" + it.messageId }) { hit ->
                             SearchHitCard(hit, trimmed) { onOpenHit(hit) }
                         }
                     }

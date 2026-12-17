@@ -205,11 +205,13 @@ internal object ProviderProtocolRules {
     private val TRUNCATED = setOf("length", "max_tokens", "max_output_tokens", "MAX_TOKENS")
 
     /** 部分中转在 HTTP 200 的 finish_reason 里报告上游失败；只匹配其协议标记，不匹配正文里的词。 */
-    private val PROXY_FAILURE = Regex("""^Proxy error \(HTTP [45]\d{2}\b[^)]*\)$""", RegexOption.IGNORE_CASE)
+    private val PROXY_FAILURE = Regex("""^Proxy error \(HTTP ([45]\d{2})\b[^)]*\)$""", RegexOption.IGNORE_CASE)
 
     fun completion(protocol: Protocol, reason: String?, refused: Boolean = false): CompletionState {
-        if (protocol == Protocol.OPENAI && reason != null && PROXY_FAILURE.matches(reason)) {
-            throw ProviderProtocolException(ProviderMessages.proxyFailure(reason))
+        if (protocol == Protocol.OPENAI && reason != null && !refused) {
+            PROXY_FAILURE.matchEntire(reason)?.let { match ->
+                throw ProviderProtocolException(ProviderMessages.proxyFailure(reason), match.groupValues[1].toInt())
+            }
         }
         if (refused || (reason != null && reason in REFUSED.getValue(protocol))) {
             throw ProviderProtocolException(ProviderMessages.REFUSED)

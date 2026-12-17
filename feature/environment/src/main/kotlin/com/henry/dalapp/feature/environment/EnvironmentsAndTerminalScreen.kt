@@ -34,7 +34,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
@@ -42,11 +41,13 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -59,6 +60,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,7 +78,7 @@ import com.henry.dalapp.feature.environment.TerminalUiState
 import com.henry.dalapp.ui.components.*
 
 // -----------------------------------------------------------------------------
-// 1. 执行环境管理页（本机工作区 + 远程 SSH/VPS 切换与测试）
+// 1. 执行环境选择与 SSH 服务器管理
 // -----------------------------------------------------------------------------
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -84,6 +86,7 @@ import com.henry.dalapp.ui.components.*
 fun EnvironmentsScreen(
     activeEnvironmentId: String?,
     sshEnvironments: List<SshEnvironmentConfig>,
+    remoteAssistants: List<RemoteAssistantEntry>,
     onSelectEnvironment: (String?) -> Unit,
     onSaveSsh: (SshEnvironmentConfig) -> Unit,
     onDeleteSsh: (String) -> Unit,
@@ -93,6 +96,10 @@ fun EnvironmentsScreen(
     onBack: () -> Unit,
 ) {
     var editingSsh by remember { mutableStateOf<SshEnvironmentConfig?>(null) }
+    var showServers by rememberSaveable { mutableStateOf(false) }
+    fun addServer() {
+        editingSsh = SshEnvironmentConfig(name = "我的 VPS", host = "", port = 22, username = "root")
+    }
     var testingId by remember { mutableStateOf<String?>(null) }
     var testFeedback by remember { mutableStateOf<Pair<String, String>?>(null) }
 
@@ -103,127 +110,56 @@ fun EnvironmentsScreen(
                 navigationIcon = {
                     DalappIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", onBack)
                 },
-                actions = {
-                    IconButton(
-                        onClick = {
-                            editingSsh = SshEnvironmentConfig(
-                                name = "我的 VPS",
-                                host = "",
-                                port = 22,
-                                username = "root",
-                                authType = SshAuthType.PASSWORD,
-                            )
-                        },
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = "添加 SSH 服务器")
-                    }
-                },
             )
         },
     ) { padding ->
-        LazyColumn(
-            modifier = Modifier
-                .dalappPageWidth()
-                .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(DalappSpacing.Page),
-            verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
+        EnvironmentChoices(
+            phoneSelected = activeEnvironmentId == null,
+            selectedServer = sshEnvironments.firstOrNull { it.id == activeEnvironmentId }?.name,
+            serverCount = sshEnvironments.size,
+            remoteAssistants = remoteAssistants,
+            onPhone = { if (activeEnvironmentId != null) onSelectEnvironment(null) },
+            onSsh = { if (sshEnvironments.isEmpty()) addServer() else showServers = true },
+            onOpenTerminal = onOpenTerminal,
+            onOpenFiles = onOpenFiles,
+            modifier = Modifier.dalappPageWidth().fillMaxSize().padding(padding),
+        )
+    }
+
+    // 服务器单独列出，多台 SSH 主机也不会把远程助手挤到首屏外。
+    if (showServers) {
+        ModalBottomSheet(
+            onDismissRequest = { showServers = false },
+            sheetState = rememberBottomSheetState(
+                initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            ),
         ) {
-            // 本机工作区卡片
-            item {
-                val selected = activeEnvironmentId == null
-                Surface(
-                    onClick = { onSelectEnvironment(null) },
-                    shape = RoundedCornerShape(20.dp),
-                    color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth().semantics { this.selected = selected },
-                ) {
-                    Column(modifier = Modifier.padding(DalappSpacing.Page), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("本机工作区", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    "应用私有目录 · 支持本机 Shell 命令与全部文件工具",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (selected) {
-                                Icon(Icons.Rounded.CheckCircle, contentDescription = "当前环境", tint = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                        if (selected) {
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
-                                FilledTonalButton(onClick = onOpenTerminal) {
-                                    Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("打开终端")
-                                }
-                                FilledTonalButton(onClick = onOpenFiles) {
-                                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("浏览文件")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        "远程 SSH / VPS (${sshEnvironments.size})",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    TextButton(
-                        onClick = {
-                            editingSsh = SshEnvironmentConfig(
-                                name = "我的 VPS",
-                                host = "",
-                                port = 22,
-                                username = "root",
-                            )
-                        },
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("添加服务器")
-                    }
-                }
-            }
-
-            if (sshEnvironments.isEmpty()) {
+            LazyColumn(
+                modifier = Modifier.dalappPageWidth().fillMaxWidth(),
+                contentPadding = PaddingValues(DalappSpacing.Page),
+                verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
+            ) {
                 item {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = "尚未添加远程 SSH 服务器。添加后，Dalapp 可直接在该服务器上执行命令、读写文件并打开实时交互终端。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(16.dp),
-                        )
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                        itemVerticalAlignment = Alignment.CenterVertically) {
+                        Text("选择 SSH 服务器", style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = ::addServer) {
+                            Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
+                            Text("添加服务器")
+                        }
                     }
                 }
-            } else {
                 items(sshEnvironments, key = { it.id }) { ssh ->
                     val selected = activeEnvironmentId == ssh.id
                     val isTesting = testingId == ssh.id
                     Surface(
-                        onClick = { onSelectEnvironment(ssh.id) },
+                        onClick = {
+                            if (!selected) onSelectEnvironment(ssh.id)
+                            showServers = false
+                        },
                         shape = RoundedCornerShape(20.dp),
                         color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { this.selected = selected },
                     ) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -256,18 +192,11 @@ fun EnvironmentsScreen(
                                 )
                             }
 
-                            Row(
+                            FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                itemVerticalAlignment = Alignment.CenterVertically,
                             ) {
-                                if (selected) {
-                                    FilledTonalButton(onClick = onOpenTerminal) {
-                                        Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("终端")
-                                    }
-                                }
                                 TextButton(
                                     enabled = !isTesting,
                                     onClick = {
@@ -287,7 +216,7 @@ fun EnvironmentsScreen(
                                         Icon(Icons.Rounded.NetworkCheck, contentDescription = null, modifier = Modifier.size(15.dp))
                                     }
                                     Spacer(Modifier.width(4.dp))
-                                    Text("测速")
+                                    Text("测试连接")
                                 }
                                 Spacer(Modifier.weight(1f))
                                 IconButton(onClick = { editingSsh = ssh }) {
@@ -388,6 +317,7 @@ fun EnvironmentsScreen(
                             ),
                         )
                         editingSsh = null
+                        showServers = true
                     },
                 ) { Text("保存") }
             },

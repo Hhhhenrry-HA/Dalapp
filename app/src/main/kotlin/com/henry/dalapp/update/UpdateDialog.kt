@@ -1,9 +1,5 @@
 package com.henry.dalapp.update
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,15 +8,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -33,9 +24,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.BuildConfig
 import com.henry.dalapp.ui.markdown.MarkdownText
@@ -47,120 +35,47 @@ import java.util.Locale
 
 private val UPDATE_TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.CHINA)
 
-/**
- * 侧边栏底部栏：左侧显示当前版本并支持轻点手动检查更新；
- * 右侧在发现新版本时浮现更新微胶囊，点击弹窗查看更新说明并一键下载安装。
- */
+/** 设置页底部保留版本与手动检查，下载和安装进度由外壳持有。 */
 @Composable
-fun DrawerUpdateFooter(
+fun SettingsUpdateFooter(
     checkState: UpdateCheckState,
     installState: UpdateInstallState,
     onCheckUpdate: () -> Unit,
     onStartUpdate: (UpdateDownload) -> Unit,
     onInstallReady: (File) -> Unit,
     onCancelDownload: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-    val updateInfo = (checkState as? UpdateCheckState.Available)?.info
+    val info = (checkState as? UpdateCheckState.Available)?.info
     var showDialog by remember { mutableStateOf(false) }
-
-    val statusText = when (checkState) {
-        UpdateCheckState.Idle -> "v${BuildConfig.VERSION_NAME} · 检查更新"
+    val status = when (checkState) {
+        UpdateCheckState.Idle -> "检查更新"
         UpdateCheckState.Checking -> "正在检查更新…"
-        is UpdateCheckState.UpToDate -> "v${checkState.currentVersion} · 已是最新"
-        is UpdateCheckState.Available -> "v${BuildConfig.VERSION_NAME} → v${checkState.info.version}"
-        is UpdateCheckState.Failed -> "v${BuildConfig.VERSION_NAME} · ${checkState.message}"
+        is UpdateCheckState.UpToDate -> "已是最新版本"
+        is UpdateCheckState.Failed -> "检查失败，点此重试"
+        is UpdateCheckState.Available -> when (installState) {
+            is UpdateInstallState.Downloading -> installState.progress?.let { "下载中 ${(it * 100).toInt()}%" } ?: "下载中"
+            is UpdateInstallState.ReadyToInstall -> "安装更新"
+            is UpdateInstallState.Failed -> "下载失败，点此重试"
+            UpdateInstallState.Idle -> "查看新版本 v${checkState.info.version}"
+        }
     }
-
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(top = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+    TextButton(
+        onClick = { if (info != null) showDialog = true else onCheckUpdate() },
+        enabled = checkState !is UpdateCheckState.Checking,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
     ) {
-        Text(
-            text = statusText,
-            style = MaterialTheme.typography.labelSmall,
-            color = if (checkState is UpdateCheckState.Failed) {
-                MaterialTheme.colorScheme.error
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-            modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(enabled = checkState !is UpdateCheckState.Checking) {
-                    if (updateInfo != null) showDialog = true else onCheckUpdate()
-                }
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-        )
-
-        AnimatedVisibility(
-            visible = updateInfo != null,
-            enter = fadeIn(),
-            exit = fadeOut(),
-        ) {
-            val info = updateInfo ?: return@AnimatedVisibility
-            val label = when (val st = installState) {
-                is UpdateInstallState.Downloading -> st.progress?.let { "${(it * 100).toInt()}%" } ?: "下载中"
-                is UpdateInstallState.ReadyToInstall -> "安装"
-                is UpdateInstallState.Failed -> "重试"
-                UpdateInstallState.Idle -> "更新"
-            }
-            Surface(
-                onClick = {
-                    val ready = installState as? UpdateInstallState.ReadyToInstall
-                    if (ready != null) {
-                        onInstallReady(ready.file)
-                    } else {
-                        showDialog = true
-                    }
-                },
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    if (installState is UpdateInstallState.Downloading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(13.dp),
-                            strokeWidth = 1.8.dp,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                    )
-                }
-            }
-
-            if (showDialog) {
-                UpdateConfirmDialog(
-                    info = info,
-                    installState = installState,
-                    onStartUpdate = onStartUpdate,
-                    onInstallReady = onInstallReady,
-                    onCancelDownload = onCancelDownload,
-                    onDismiss = { showDialog = false },
-                )
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(status)
+            Text("Dalapp v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (checkState is UpdateCheckState.Failed) {
+                Text(checkState.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }
     }
-    // 保留 context 引用，确保调起系统安装器时使用最新 Activity Context
-    @Suppress("UNUSED_EXPRESSION")
-    context
+    if (info != null && showDialog) {
+        UpdateConfirmDialog(info, installState, onStartUpdate, onInstallReady, onCancelDownload) { showDialog = false }
+    }
 }
 
 @Composable

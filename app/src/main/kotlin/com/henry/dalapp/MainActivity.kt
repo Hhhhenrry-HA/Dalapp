@@ -21,12 +21,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.ui.NavDisplay
 import com.henry.dalapp.feature.chat.ChatViewModel
+import com.henry.dalapp.feature.chat.LocalChat
 import com.henry.dalapp.feature.remote.RemoteChatScreen
 import com.henry.dalapp.feature.remote.RemoteConnectScreen
 import com.henry.dalapp.feature.remote.RemoteViewModel
@@ -44,16 +46,20 @@ import com.henry.dalapp.feature.shell.ShellUiState
 import com.henry.dalapp.feature.shell.ShellViewModel
 import com.henry.dalapp.ui.navigation.Route
 import com.henry.dalapp.feature.settings.BackupScreen
-import com.henry.dalapp.feature.settings.CapabilitiesScreen
+import com.henry.dalapp.feature.settings.ImageGenerationScreen
+import com.henry.dalapp.feature.settings.WebSearchSettingsScreen
 import com.henry.dalapp.feature.chat.ChatScreen
 import com.henry.dalapp.ui.screens.DalappDrawerContent
 import com.henry.dalapp.feature.settings.DiagnosticsScreen
 import com.henry.dalapp.feature.environment.EnvironmentsScreen
+import com.henry.dalapp.feature.environment.RemoteAssistantEntry
 import com.henry.dalapp.feature.extensions.McpServersScreen
 import com.henry.dalapp.feature.memory.MemoryAndPersonaScreen
 import com.henry.dalapp.feature.chat.MessageSearchScreen
 import com.henry.dalapp.feature.providers.PresetsScreen
 import com.henry.dalapp.ui.screens.SettingsHubScreen
+import com.henry.dalapp.update.SettingsUpdateFooter
+import com.henry.dalapp.update.UpdateCheckState
 import com.henry.dalapp.feature.settings.SettingsScreen
 import com.henry.dalapp.feature.extensions.SkillsScreen
 import com.henry.dalapp.feature.environment.TerminalScreen
@@ -85,8 +91,11 @@ class MainActivity : ComponentActivity() {
                 staticPalette = state.settings.staticPalette,
                 fontScale = state.settings.fontScale,
             ) {
-                DeviceHost { chooseDevice ->
-                    val chat: ChatViewModel = metroViewModel()
+                DeviceHost(onRemoteOpened = {
+                    // 只在真正切到远程后退出环境页，取消登录或设备选择时仍回到原处。
+                    if (shell.navigator.current == Route.Environments) shell.returnToChat()
+                }) { chooseDevice ->
+                    val chat = metroViewModel<ChatViewModel>().chat
                     Box(androidx.compose.ui.Modifier.fillMaxSize()) {
                         AppContent(chooseDevice, shell, state, chat)
                         ChatRemovalHost(chat.removals)
@@ -97,13 +106,12 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun AppContent(chooseDevice: (() -> Unit)?, shell: ShellViewModel, shellState: ShellUiState, chat: ChatViewModel) {
+    private fun AppContent(chooseDevice: DshEntry?, shell: ShellViewModel, shellState: ShellUiState, chat: LocalChat) {
         val remote = if (chooseDevice == null) metroViewModel<RemoteViewModel>() else null
         val remoteState = remote?.state?.collectAsStateWithLifecycle()?.value
         val remoteConnections = remote?.connections?.collectAsStateWithLifecycle()?.value.orEmpty()
         val toast by shell.toast.collectAsStateWithLifecycle()
         val updateCheckState by shell.updateChecker.checkState.collectAsStateWithLifecycle()
-        val updateInstallState by shell.updateChecker.installState.collectAsStateWithLifecycle()
         val context = LocalContext.current
         val drawerState = rememberDrawerState(DrawerValue.Closed)
         val focus = androidx.compose.ui.platform.LocalFocusManager.current
@@ -151,15 +159,8 @@ class MainActivity : ComponentActivity() {
                     state = shellState,
                     remote = remoteState,
                     remoteConnections = remoteConnections,
-                    updateCheckState = updateCheckState,
-                    updateInstallState = updateInstallState,
-                    onCheckUpdate = { shell.updateChecker.checkForUpdate(silent = false) },
-                    onStartUpdate = { dl -> shell.updateChecker.startInAppUpdate(context, dl) },
-                    onInstallUpdate = { file -> shell.updateChecker.installApk(context, file) },
-                    onCancelUpdateDownload = shell.updateChecker::cancelDownload,
-                    onOpenDevices = chooseDevice?.let { show ->
-                        { scope.launch { drawerState.close(); show() }; Unit }
-                    },
+                    updateAvailable = updateCheckState is UpdateCheckState.Available,
+                    remoteHint = chooseDevice?.let { stringResource(it.label) },
                     onSelectMode = { id ->
                         remote?.select(id)
                         shell.returnToChat()
@@ -200,7 +201,7 @@ class MainActivity : ComponentActivity() {
                     entry<Route.Chat> {
                         // 远程模式：同一个主页面换成远程聊天；本机对话与它的数据互不相干
                         val rs = remoteState
-                        if (rs != null && remote != null) {
+                        if (rs != null) {
                             RemoteChatScreen(
                                 state = rs,
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
@@ -216,7 +217,7 @@ class MainActivity : ComponentActivity() {
                                 onReLogin = { shell.navigate(Route.RemoteConnect) },
                             )
                         } else {
-                            LocalChatEntry(chat, shell, chooseDevice, onOpenDrawer = { scope.launch { drawerState.open() } })
+                            LocalChatEntry(chat, shell, chooseDevice?.open, onOpenDrawer = { scope.launch { drawerState.open() } })
                         }
                     }
 
@@ -249,14 +250,15 @@ class MainActivity : ComponentActivity() {
                     entry<Route.TaskAlerts> {
                         TaskNotificationSettings(taskNotifications, shell::navigateBack)
                     }
-                    entry<Route.Capabilities> {
+                    entry<Route.WebSearch> {
                         val vm: AppSettingsViewModel = metroViewModel()
                         val settings by vm.settings.collectAsStateWithLifecycle()
-                        CapabilitiesScreen(
-                            settings = settings,
-                            onUpdate = vm::update,
-                            onBack = shell::navigateBack,
-                        )
+                        WebSearchSettingsScreen(settings.webSearch, vm::updateWebSearch, shell::navigateBack)
+                    }
+                    entry<Route.ImageGeneration> {
+                        val vm: AppSettingsViewModel = metroViewModel()
+                        val settings by vm.settings.collectAsStateWithLifecycle()
+                        ImageGenerationScreen(settings.imageGen, vm::updateImageGeneration, shell::navigateBack)
                     }
 
                     entry<Route.Backup> {
@@ -363,6 +365,9 @@ class MainActivity : ComponentActivity() {
                         EnvironmentsScreen(
                             activeEnvironmentId = activeId,
                             sshEnvironments = sshEnvs,
+                            remoteAssistants = listOfNotNull(chooseDevice?.let { entry ->
+                                RemoteAssistantEntry(stringResource(entry.label), "DeepSeek Harness", entry.open)
+                            }),
                             onSelectEnvironment = vm::select,
                             onSaveSsh = vm::saveSsh,
                             onDeleteSsh = vm::deleteSsh,
@@ -400,11 +405,18 @@ class MainActivity : ComponentActivity() {
                     }
 
                     entry<Route.Settings> {
-                        SettingsHubScreen(
-                            state = shellState,
-                            onNavigate = shell::navigate,
-                            onBack = shell::navigateBack,
-                        )
+                        val checker = shell.updateChecker
+                        val installState by checker.installState.collectAsStateWithLifecycle()
+                        SettingsHubScreen(shellState, shell::navigate, shell::navigateBack) {
+                            SettingsUpdateFooter(
+                                checkState = updateCheckState,
+                                installState = installState,
+                                onCheckUpdate = { checker.checkForUpdate() },
+                                onStartUpdate = { checker.startInAppUpdate(context, it) },
+                                onInstallReady = { checker.installApk(context, it) },
+                                onCancelDownload = checker::cancelDownload,
+                            )
+                        }
                     }
 
                     entry<Route.RemoteConnect> {
@@ -442,7 +454,7 @@ class MainActivity : ComponentActivity() {
 
 /** 本机模式的聊天页。 */
 @Composable
-private fun LocalChatEntry(chat: ChatViewModel, shell: ShellViewModel, onConnectComputer: (() -> Unit)?, onOpenDrawer: () -> Unit) {
+private fun LocalChatEntry(chat: LocalChat, shell: ShellViewModel, onConnectComputer: (() -> Unit)?, onOpenDrawer: () -> Unit) {
     val state by chat.uiState.collectAsStateWithLifecycle()
     val restored by chat.restored.collectAsStateWithLifecycle()
     if (!state.ready) {

@@ -13,8 +13,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import com.henry.dalapp.model.StaticPalette
@@ -58,15 +56,13 @@ fun SettingsScreen(
                     }
 
                     DalappSwitchRow(
-                        title = "壁纸动态取色",
-                        subtitle = "Android 12+ 自动跟随系统壁纸柔和配色",
+                        title = "壁纸取色（Android 12+）",
                         checked = settings.dynamicColor,
                         onCheckedChange = { v -> onUpdate { it.copy(dynamicColor = v) } },
                     )
 
                     DalappSwitchRow(
-                        title = "AMOLED 纯黑背景",
-                        subtitle = "深色模式下采用纯黑底色",
+                        title = "深色模式使用纯黑背景",
                         checked = settings.amoledDark,
                         onCheckedChange = { v -> onUpdate { it.copy(amoledDark = v) } },
                     )
@@ -99,14 +95,12 @@ fun SettingsScreen(
             item {
                 SectionCard("对话交互") {
                     DalappSwitchRow(
-                        title = "流式生成时自动跟随底部",
-                        subtitle = "新内容输出时自动滚动可见",
+                        title = "生成时自动跟随底部",
                         checked = settings.autoScroll,
                         onCheckedChange = { v -> onUpdate { it.copy(autoScroll = v) } },
                     )
                     DalappSwitchRow(
                         title = "触感反馈",
-                        subtitle = "关键操作提供轻触反馈",
                         checked = settings.hapticFeedback,
                         onCheckedChange = { v -> onUpdate { it.copy(hapticFeedback = v) } },
                     )

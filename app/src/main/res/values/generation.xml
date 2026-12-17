@@ -1,0 +1,9 @@
+<resources>
+    <string name="generation_channel">本机后台任务</string>
+    <string name="generation_title">Dalapp 本机任务</string>
+    <string name="generation_preparing">正在准备，可离开应用等待</string>
+    <string name="generation_running">正在生成回复</string>
+    <string name="generation_compacting">正在压缩上下文</string>
+    <string name="generation_approval">等待审批，点击返回会话</string>
+    <string name="generation_stop">停止</string>
+</resources>

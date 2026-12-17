@@ -1,5 +1,6 @@
 package com.henry.dalapp.ui.navigation
 
+import com.henry.dalapp.ui.screens.settingsSections
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -37,5 +38,42 @@ class AppNavigatorTest {
         nav.returnToChat()
         assertEquals(Route.Chat, nav.current)
         assertEquals(1, nav.backStack.size)
+    }
+
+    @Test
+    fun settingsHaveOneHomeAndDoNotMixConversationsWithWebSearch() {
+        val pages = settingsSections.flatMap { section -> section.entries.map { it.destination } }
+        assertEquals(pages.distinct(), pages)
+        val expected = setOf(Route.Presets, Route.MemoryPersona, Route.ImageGeneration, Route.Speech,
+            Route.WebSearch, Route.Skills, Route.Mcp, Route.Diagnostics, Route.Backup, Route.Appearance, Route.TaskAlerts)
+        assertEquals(expected, pages.toSet())
+        fun group(route: Route) = settingsSections.single { it.entries.any { entry -> entry.destination == route } }.title
+        assertEquals("多媒体", group(Route.ImageGeneration))
+        assertEquals(group(Route.ImageGeneration), group(Route.Speech))
+        assertEquals("工具与扩展", group(Route.WebSearch))
+        assertEquals("应用", group(Route.TaskAlerts))
+    }
+
+    @Test
+    fun settingsAndChatShortcutsReturnToTheirOwnParent() {
+        val nav = AppNavigator()
+        nav.navigate(Route.Settings)
+        settingsSections.flatMap { it.entries }.forEach { entry ->
+            nav.navigate(entry.destination)
+            nav.back()
+            assertEquals(Route.Settings, nav.current)
+        }
+        nav.back()
+        listOf(Route.Speech, Route.Skills, Route.Presets, Route.Workspace).forEach { route ->
+            nav.navigate(route)
+            nav.back()
+            assertEquals(Route.Chat, nav.current)
+        }
+        nav.navigate(Route.Environments)
+        nav.navigate(Route.Workspace)
+        nav.back()
+        assertEquals(Route.Environments, nav.current)
+        nav.back()
+        assertEquals(Route.Chat, nav.current)
     }
 }

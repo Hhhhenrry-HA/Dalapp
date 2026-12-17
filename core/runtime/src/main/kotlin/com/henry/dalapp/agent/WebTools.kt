@@ -58,7 +58,7 @@ class WebToolsClient(
             if (cleaned.isEmpty()) return@withContext emptyList()
             val count = maxResults.coerceIn(1, 10)
             when (config.provider) {
-                WebSearchProvider.NONE -> throw IllegalStateException("未配置联网搜索服务，请先在「联网、生图与语音」中选择 Tavily 或 Exa")
+                WebSearchProvider.NONE -> throw IllegalStateException("请先在「设置 → 联网搜索」中选择 Tavily 或 Exa。")
                 WebSearchProvider.TAVILY -> searchTavily(config, cleaned, count)
                 WebSearchProvider.EXA -> searchExa(config, cleaned, count)
             }

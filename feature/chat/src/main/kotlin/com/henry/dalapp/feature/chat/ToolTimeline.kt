@@ -30,10 +30,11 @@ internal class ToolTimeline(history: List<AgentMessage>) {
     fun activity(row: AgentMessage, generating: Boolean, runningId: String?, waitingId: String?): ToolActivity? {
         if (row.role == MessageRole.TOOL) {
             // Unpaired historical result. Don't invent parameters or attach it to a nearby call.
-            return ToolActivity(listOf(ToolStep(row, null, row, row.outcome())))
+            return ToolActivity(listOf(ToolStep(row, null, row, row.outcome())), rounds = 0)
         }
         val group = batches[row.id] ?: return null
-        return ToolActivity(group.flatMap { batch ->
+        // One model turn can request multiple tools, and IDs may repeat in later turns.
+        return ToolActivity(rounds = group.size, steps = group.flatMap { batch ->
             val live = generating && batch.id == receipts.latestBatchId
             batch.toolCalls.map { call ->
                 val receipt = receipts[batch.id][call.id]
@@ -70,15 +71,9 @@ internal data class ToolStep(
     val name get() = call?.name ?: receipt?.toolName.orEmpty()
 }
 
-internal class ToolActivity(val steps: List<ToolStep>) {
-    val current = steps.firstOrNull { it.status == ToolOutcomeStatus.AWAITING_APPROVAL || it.status == ToolOutcomeStatus.RUNNING }
-        ?: steps.firstOrNull { it.status == ToolOutcomeStatus.PENDING }
-    val issues = steps.filter { it.status == ToolOutcomeStatus.FAILED || it.status == ToolOutcomeStatus.SKIPPED ||
-        it.status == ToolOutcomeStatus.STOPPED || it.status == ToolOutcomeStatus.UNCONFIRMED }
-    val succeeded = steps.all { it.status == ToolOutcomeStatus.SUCCEEDED }
-
+internal class ToolActivity(val steps: List<ToolStep>, val rounds: Int) {
     // Wall time includes model turns between batches and time spent waiting for approval.
-    val elapsedMs: Long? = if (current != null) null else duration()
+    val elapsedMs: Long? by lazy { duration() }
 
     private fun duration(): Long? {
         val start = steps.first().batch.createdAt

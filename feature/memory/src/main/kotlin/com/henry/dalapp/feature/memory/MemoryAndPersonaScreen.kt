@@ -91,7 +91,6 @@ fun MemoryAndPersonaScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
-                        Text("身份与交流风格", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         OutlinedTextField(
                             value = nameDraft,
                             onValueChange = { nameDraft = it },
@@ -131,7 +130,7 @@ fun MemoryAndPersonaScreen(
             if (displayedMemories.isEmpty()) {
                 item {
                     Text(
-                        text = "暂无记忆文件。你可以点右上角 + 手动新建，或在对话中直接让 Dalapp 帮你记住。",
+                        text = if (searchQuery.isBlank()) "暂无记忆文件。" else "没有匹配的记忆。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

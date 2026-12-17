@@ -149,7 +149,7 @@ class ImageGenClient(
             }
 
             when (config.provider) {
-                ImageGenProvider.NONE -> throw IllegalStateException("未配置画图服务（请先在「联网、生图与语音」中启用绘图后端）")
+                ImageGenProvider.NONE -> throw IllegalStateException("请先在「设置 → 图片生成」中选择绘图服务。")
                 ImageGenProvider.OPENAI -> generateOpenAiImages(config, normalized)
                 ImageGenProvider.GPT_RESPONSES -> generateGptResponses(config, normalized)
                 ImageGenProvider.GEMINI -> generateGemini(config, normalized)
@@ -302,7 +302,7 @@ class ImageGenClient(
         require(parsedUrl != null && parsedUrl.scheme in setOf("http", "https") && parsedUrl.username.isEmpty() && parsedUrl.password.isEmpty()) {
             "Comfly 服务地址格式无效，请填写 http(s)://... 根地址"
         }
-        require(config.comflyWorkflowJson.isNotBlank()) { "请先在「联网、生图与语音」中导入或填写 Comfly API 格式工作流 JSON" }
+        require(config.comflyWorkflowJson.isNotBlank()) { "请在「设置 → 图片生成」中导入或填写 Comfly 工作流 JSON（API 格式）。" }
 
         val authHeader = buildBasicAuthHeader(config.apiKey)
         val seed = request.seed ?: randomUint32()

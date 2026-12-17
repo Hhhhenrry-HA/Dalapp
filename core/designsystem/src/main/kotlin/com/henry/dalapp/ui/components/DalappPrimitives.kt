@@ -75,7 +75,7 @@ fun DalappIconButton(
 @Composable
 fun DalappSwitchRow(
     title: String,
-    subtitle: String,
+    subtitle: String? = null,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     subtitleColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -92,7 +92,7 @@ fun DalappSwitchRow(
     ) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = subtitleColor)
+            if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = subtitleColor)
         }
         Switch(checked = checked, onCheckedChange = null)
     }

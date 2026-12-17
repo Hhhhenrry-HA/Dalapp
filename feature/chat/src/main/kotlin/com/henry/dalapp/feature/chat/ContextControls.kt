@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -112,7 +113,6 @@ internal fun ContextUsageSheet(
     isCompacting: Boolean,
     isGenerating: Boolean,
     onChooseModel: () -> Unit,
-    onManageModels: () -> Unit,
     onCompact: () -> Unit,
     onStop: () -> Unit,
 ) {
@@ -133,7 +133,6 @@ internal fun ContextUsageSheet(
             LinearProgressIndicator(progress = { used }, modifier = Modifier.fillMaxWidth())
             ContextHint(stringResource(R.string.context_remaining, number((inputLimit - estimatedTokens).coerceAtLeast(0)),
                 number((activePreset.contextLength - inputLimit).coerceAtLeast(0))))
-            if (trigger != null) ContextHint(stringResource(R.string.context_trigger, number(trigger)))
         }
         if (summaryActive) ContextHint(stringResource(R.string.context_summary_active))
         if (isCompacting || isGenerating) {
@@ -150,22 +149,29 @@ internal fun ContextUsageSheet(
             }
             if (!canCompact && model != null) ContextHint(stringResource(R.string.context_compact_unavailable))
         }
-        HorizontalDivider()
-        Text(stringResource(R.string.context_model_title), style = MaterialTheme.typography.titleSmall)
-        val modeLabel = stringResource(if (followsChatModel) R.string.context_follow_chat else R.string.context_separate_model)
-        Text(modeLabel, style = MaterialTheme.typography.bodyMedium)
-        if (modelLabel != null) Text(modelLabel, style = MaterialTheme.typography.bodyMedium)
-        else ContextHint(stringResource(if (followsChatModel) R.string.context_no_chat_model else R.string.context_model_missing))
-        ContextHint(stringResource(R.string.context_model_privacy))
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = onChooseModel, enabled = !isCompacting && !isGenerating) {
-                Text(stringResource(R.string.context_choose_model))
+        Surface(
+            onClick = onChooseModel,
+            enabled = !isCompacting && !isGenerating,
+            modifier = Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget),
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.context_model_title), style = MaterialTheme.typography.titleSmall)
+                    ContextHint(when {
+                        modelLabel == null -> stringResource(if (followsChatModel) R.string.context_no_chat_model else R.string.context_model_missing)
+                        followsChatModel -> stringResource(R.string.context_follow_chat)
+                        else -> modelLabel
+                    })
+                }
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, stringResource(R.string.context_choose_model))
             }
-            TextButton(onClick = onManageModels) { Text(stringResource(R.string.context_manage_models)) }
         }
+        if (!followsChatModel && modelLabel != null) ContextHint(stringResource(R.string.context_model_privacy))
         HorizontalDivider()
         Text(stringResource(R.string.context_auto_title), style = MaterialTheme.typography.titleSmall)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             (ContextBudget.thresholds + ContextBudget.OFF).forEach { threshold ->
                 val label = when (threshold) {
                     ContextBudget.DEFAULT_THRESHOLD -> stringResource(R.string.context_auto_default)
@@ -176,7 +182,7 @@ internal fun ContextUsageSheet(
                     enabled = !isCompacting && !isGenerating, label = { Text(label) })
             }
         }
-        ContextHint(stringResource(R.string.context_auto_help))
+        if (trigger != null) ContextHint(stringResource(R.string.context_trigger, number(trigger)))
     }
     if (confirm && modelLabel != null) {
         AlertDialog(

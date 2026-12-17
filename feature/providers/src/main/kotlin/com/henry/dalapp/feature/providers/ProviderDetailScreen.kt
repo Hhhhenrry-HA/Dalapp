@@ -169,7 +169,6 @@ internal fun ProviderDetailScreen(
                     ) {
                         SaveStatus(saving, saveFailed)
                         if (showModels) {
-                            ProviderHint(R.string.providers_models_hint)
                             fetchNotice?.let { notice -> ProviderStatus(notice, error = notice != R.string.providers_fetch_all_added) }
                             if (invalidAddress) ProviderStatus(R.string.providers_address_invalid, error = true)
                             if (fetching) ProviderStatus(R.string.providers_fetching)
@@ -184,7 +183,7 @@ internal fun ProviderDetailScreen(
                                 enabled = !saving,
                                 modifier = providerActionModifier,
                             ) { Text(stringResource(R.string.providers_edit_connection)) }
-                            ProviderHint(if (draft.models.isEmpty()) R.string.providers_models_needed else R.string.providers_models_ready)
+                            if (draft.models.isEmpty()) ProviderHint(R.string.providers_models_needed)
                         } else {
                             ConnectionForm(draft, invalidAddress, enabled = !saving, onChange = ::changeConnection)
                             Button(onClick = { withValidConnection { onNext() } }, enabled = !saving, modifier = providerActionModifier) {
@@ -241,7 +240,6 @@ private fun ConnectionForm(
     var showTypes by remember { mutableStateOf(false) }
     var advanced by remember { mutableStateOf(false) }
 
-    ProviderHint(R.string.providers_connection_hint)
     Box(Modifier.fillMaxWidth()) {
         OutlinedButton(
             onClick = { focus.clearFocus(); showTypes = true },
@@ -274,7 +272,6 @@ private fun ConnectionForm(
             }
         }
     }
-    ProviderHint(R.string.providers_type_hint)
     OutlinedTextField(
         value = draft.baseUrl,
         onValueChange = { address ->

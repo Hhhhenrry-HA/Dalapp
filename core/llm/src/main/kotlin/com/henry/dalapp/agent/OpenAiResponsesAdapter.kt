@@ -222,10 +222,11 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
                 "response.completed", "response.incomplete" -> terminal = obj["response"].obj()
                 "response.failed" -> {
                     val err = obj["response"].obj()?.get("error").obj()
-                    throw ProviderProtocolException(ProviderMessages.streamError(err?.get("message").str() ?: ProviderMessages.RESPONSES_FAILED))
+                    throw streamFailure(err?.get("message").str() ?: ProviderMessages.RESPONSES_FAILED, err)
                 }
-                "error" -> throw ProviderProtocolException(
-                    ProviderMessages.streamError(obj["message"].str() ?: obj["error"].obj()?.get("message").str() ?: obj.toString()),
+                "error" -> throw streamFailure(
+                    obj["message"].str() ?: obj["error"].obj()?.get("message").str() ?: obj.toString(),
+                    obj["error"].obj() ?: obj,
                 )
             }
         }

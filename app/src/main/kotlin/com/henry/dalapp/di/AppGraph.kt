@@ -85,6 +85,10 @@ interface AppGraph : ViewModelGraph {
     @Provides @SingleIn(AppScope::class) fun notifications(app: Application): com.henry.dalapp.session.TaskAlerts =
         com.henry.dalapp.TaskNotifications(app)
 
+    val generationHost: com.henry.dalapp.session.GenerationHost
+    @Provides @SingleIn(AppScope::class)
+    fun generationHost(app: Application): com.henry.dalapp.session.GenerationHost = com.henry.dalapp.GenerationServiceHost(app)
+
     @Provides @SingleIn(AppScope::class) fun speechOutput(app: Application): SpeechOutput = SpeechOutput(app)
 
     @Provides @SingleIn(AppScope::class)

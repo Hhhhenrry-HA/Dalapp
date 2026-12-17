@@ -1,10 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="speech_settings_title">语音</string>
+    <string name="speech_settings_title">语音输入与朗读</string>
     <string name="speech_settings_input">语音输入</string>
-    <string name="speech_settings_input_description">在聊天中把语音转成可编辑的文字。</string>
     <string name="speech_settings_output">朗读</string>
-    <string name="speech_settings_output_description">选择朗读回复时使用的声音。</string>
     <string name="speech_settings_input_system">系统识别</string>
     <string name="speech_settings_input_system_help">使用设备提供的语音识别服务。</string>
     <string name="speech_settings_output_system">系统朗读</string>
@@ -13,7 +11,6 @@
     <string name="speech_settings_deepseek">DeepSeek</string>
     <string name="speech_settings_fish">Fish Audio</string>
     <string name="speech_settings_disabled">关闭朗读</string>
-    <string name="speech_settings_disabled_help">启用朗读服务后，可以手动或自动朗读回复。</string>
     <string name="speech_settings_asr_cloud_help">停止录音后，音频会发送给所选服务进行转写。</string>
     <string name="speech_settings_tts_cloud_help">朗读时，文字会发送给所选服务生成语音。</string>
     <string name="speech_settings_endpoint">接口地址</string>
@@ -44,7 +41,6 @@
     <string name="speech_settings_preview">试听当前音色</string>
     <string name="speech_settings_preview_stop">停止试听</string>
     <string name="speech_settings_preview_loading">正在准备试听…</string>
-    <string name="speech_settings_preview_ready">试听结束</string>
     <string name="speech_settings_preview_sample">你好，这是语音试听。你可以在设置里选择喜欢的声音。</string>
     <string name="speech_settings_reset">清除语音服务配置</string>
     <string name="speech_settings_reset_body">将删除本机保存的语音服务密钥、音色和朗读缓存，关闭自动朗读，并切回系统识别和朗读。聊天记录和模型预设会保留。</string>
@@ -52,7 +48,7 @@
     <string name="speech_settings_save">保存语音设置</string>
     <string name="speech_settings_saving">正在保存…</string>
     <string name="speech_settings_saved">语音设置已保存</string>
-    <string name="speech_settings_saved_hint">保存后在聊天中使用。API 密钥加密存储在此设备上。</string>
+    <string name="speech_settings_saved_hint">API 密钥加密存储在此设备上。</string>
     <string name="speech_settings_save_failure">未能保存语音设置，请重试。</string>
     <string name="speech_settings_load_failure">未能读取语音设置，请重试。</string>
     <string name="speech_settings_loading">正在读取语音设置…</string>

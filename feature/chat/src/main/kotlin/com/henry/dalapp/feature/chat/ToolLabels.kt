@@ -56,32 +56,7 @@ internal fun ToolOutcomeStatus.label() = stringResource(when (this) {
 })
 
 @Composable
-internal fun ToolActivity.headline(): String {
-    val step = current ?: issues.singleOrNull() ?: steps.singleOrNull()
-    return when {
-        step?.status == ToolOutcomeStatus.RUNNING -> stringResource(R.string.tool_in_progress, toolAction(step.name))
-        step != null -> stringResource(R.string.tool_action_status, toolAction(step.name), step.status.label())
-        succeeded -> stringResource(R.string.tool_success_count, steps.size)
-        else -> stringResource(R.string.tool_count, steps.size)
-    }
-}
-
-@Composable
-internal fun ToolActivity.supportingText(): String? {
-    if (current == null && issues.isEmpty()) {
-        val saved = steps.lastOrNull { it.name == com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME && it.status == ToolOutcomeStatus.SUCCEEDED }
-        val proposal = saved?.call?.let(::skillProposal)
-        if (proposal != null) return stringResource(
-            if (proposal.update) R.string.skill_saved_updated else R.string.skill_saved_new, proposal.name,
-        )
-    }
-    val counts = issues.groupingBy { it.status }.eachCount()
-    val notices = mutableListOf<String>()
-    if (issues.size > 1 || current != null) {
-        for ((status, count) in counts) notices += stringResource(R.string.tool_status_count, count, status.label())
-    }
-    if (steps.size > 1 && (issues.size == 1 || current != null)) notices += stringResource(R.string.tool_count, steps.size)
-    if (notices.isNotEmpty()) return notices.joinToString(" · ")
+internal fun ToolActivity.durationLabel(): String? {
     val ms = elapsedMs ?: return null
     return when {
         ms < 1000 -> stringResource(R.string.tool_duration_ms, ms)

@@ -23,11 +23,9 @@
     <string name="tool_rejected">已拒绝</string>
     <string name="tool_stopped">已停止</string>
     <string name="tool_unconfirmed">未确认</string>
-    <string name="tool_count">共 %1$d 项操作</string>
-    <string name="tool_success_count">已完成 %1$d 项操作</string>
-    <string name="tool_status_count">%1$d 项%2$s</string>
+    <string name="tool_rounds">%1$d 轮工具调用</string>
+    <string name="tool_receipt">工具回执</string>
     <string name="tool_action_status">%1$s · %2$s</string>
-    <string name="tool_in_progress">正在%1$s</string>
     <string name="tool_duration_ms">用时 %1$d 毫秒</string>
     <string name="tool_duration_seconds">用时 %1$.1f 秒</string>
     <string name="tool_duration_minutes">用时 %1$d 分 %2$d 秒</string>

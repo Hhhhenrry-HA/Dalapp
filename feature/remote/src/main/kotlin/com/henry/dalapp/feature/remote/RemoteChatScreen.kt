@@ -76,7 +76,7 @@ import com.henry.dalapp.dsh.DshTranscriptView
 import com.henry.dalapp.dsh.DshTurnEndReason
 import com.henry.dalapp.ui.chat.ChatNotice
 import com.henry.dalapp.ui.chat.GeneratingIndicator
-import com.henry.dalapp.ui.chat.MessageActionPill
+import com.henry.dalapp.ui.components.DalappIconButton
 import com.henry.dalapp.ui.chat.ThoughtCard
 import com.henry.dalapp.ui.chat.ToolApprovalCard
 import com.henry.dalapp.ui.chat.ToolCallChip
@@ -363,7 +363,7 @@ private fun RemoteAssistant(entry: DshEntry.Assistant, view: DshTranscriptView, 
         }
         if (entry.live && entry.text.isEmpty() && entry.reasoning.isEmpty() && entry.toolCalls.isEmpty()) GeneratingIndicator()
         if (!entry.live && entry.text.isNotBlank()) {
-            MessageActionPill(Icons.Rounded.ContentCopy, "复制") { clipboard.setText(AnnotatedString(entry.text)) }
+            DalappIconButton(Icons.Rounded.ContentCopy, "复制", { clipboard.setText(AnnotatedString(entry.text)) })
         }
     }
 }

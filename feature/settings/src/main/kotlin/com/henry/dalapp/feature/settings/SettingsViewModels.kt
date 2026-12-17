@@ -3,7 +3,9 @@ import android.content.ContentResolver
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.RequestLogEntry
+import com.henry.dalapp.agent.WebSearchConfig
 import com.henry.dalapp.session.GenerationState
 import com.henry.dalapp.session.SettingsState
 import com.henry.dalapp.session.SkillCatalog
@@ -27,7 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 
-/** 外观与交互、联网搜索与生图：都是改 AppSettings。 */
+/** 各页面只提交自己的字段，在写入时合并到最新偏好。 */
 @Inject
 @ViewModelKey
 @ContributesIntoMap(AppScope::class)
@@ -36,6 +38,12 @@ class AppSettingsViewModel(
     settingsState: SettingsState,
 ) : ViewModel() {
     val settings: StateFlow<AppSettings> = settingsState.settings
+
+    fun updateWebSearch(change: (WebSearchConfig) -> WebSearchConfig) =
+        update { it.copy(webSearch = change(it.webSearch)) }
+
+    fun updateImageGeneration(change: (ImageGenConfig) -> ImageGenConfig) =
+        update { it.copy(imageGen = change(it.imageGen)) }
 
     fun update(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch { repo.preferences.update(transform) }
@@ -126,4 +134,3 @@ class BackupViewModel(
         }
     }
 }
-

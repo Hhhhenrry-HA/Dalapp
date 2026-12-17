@@ -64,7 +64,6 @@ private fun ReplyVersionsSheet(versions: List<ReplyVersion>, onDismiss: () -> Un
                 Text(stringResource(R.string.reply_versions_title), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                 IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, stringResource(R.string.tool_close)) }
             }
-            Text(stringResource(R.string.reply_versions_description), style = MaterialTheme.typography.bodySmall)
             if (versions.size > 1) {
                 androidx.compose.foundation.layout.Box {
                     TextButton(onClick = { menuOpen = true }) {
@@ -98,7 +97,6 @@ private fun archiveVersionLabel(version: ReplyVersion, number: Int): String = st
 @Composable
 private fun ArchivedReply(messages: List<AgentMessage>) {
     val timeline = remember(messages) { ToolTimeline(messages) }
-    var selectedStep by remember { mutableStateOf<ToolStep?>(null) }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(vertical = 12.dp)) {
         items(timeline.rows, key = { it.id }) { message ->
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -113,16 +111,11 @@ private fun ArchivedReply(messages: List<AgentMessage>) {
                     MessageAttachmentsView(message.attachments, alignEnd = false)
                 }
                 val activity = timeline.activity(message, generating = false, runningId = null, waitingId = null)
+                if (activity != null) ToolHistory(activity)
                 for (step in activity?.steps.orEmpty()) {
-                    val label = stringResource(R.string.tool_action_status, toolAction(step.name), step.status.label())
-                    TextButton(onClick = { selectedStep = step }) { Text(label) }
-                    if (step.batch.isToolOnly && step.call == step.batch.toolCalls.firstOrNull() && step.batch.thoughts.isNotEmpty()) {
-                        ThoughtCard(step.batch.thoughts.joinToString("\n\n") { it.text }, false, step.batch.id)
-                    }
                     MessageAttachmentsView(step.receipt?.attachments.orEmpty(), alignEnd = false)
                 }
             }
         }
     }
-    selectedStep?.let { ToolStepDetails(it, onDismiss = { selectedStep = null }) }
 }

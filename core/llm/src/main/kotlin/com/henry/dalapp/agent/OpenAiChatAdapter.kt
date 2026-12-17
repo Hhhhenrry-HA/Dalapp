@@ -361,7 +361,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
         override fun accept(event: SseParser.SseEvent) {
             val chunk = parseJsonObject(event.data) ?: return
             chunk["error"].obj()?.let { err ->
-                throw ProviderProtocolException(ProviderMessages.streamError(err["message"].str() ?: err.toString()))
+                throw streamFailure(err["message"].str() ?: err.toString(), err)
             }
             chunk["usage"].obj()?.let { u ->
                 usage = TokenUsage(

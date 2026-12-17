@@ -108,13 +108,15 @@ fun SkillsScreen(
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
-                    Button(onClick = onGenerate) {
-                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null)
-                        Text(stringResource(R.string.skills_generate), modifier = Modifier.padding(start = 8.dp))
-                    }
+                Button(onClick = onGenerate) {
+                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null)
+                    Text(stringResource(R.string.skills_generate), modifier = Modifier.padding(start = 8.dp))
+                }
+            }
+            if (skills.isEmpty()) {
+                item {
                     Text(
-                        stringResource(if (skills.isEmpty()) R.string.skills_empty else R.string.skills_generate_hint),
+                        stringResource(R.string.skills_empty),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -26,8 +26,14 @@ private const val OPEN_DEVICES = "com.henry.dalapp.OPEN_DEVICES"
 private fun Intent.opensDevices() = action == OPEN_DEVICES ||
     (BuildConfig.DEBUG && component?.className == "com.henry.dalapp.RemoteWebCheckActivity")
 
+internal data class DshEntry(val label: Int, val open: () -> Unit)
+
+internal fun DeviceBook.dshEntry(imports: List<WebDevice>, login: () -> Unit, switch: () -> Unit): DshEntry =
+    if (devices.isEmpty() && imports.isEmpty()) DshEntry(R.string.web_sign_in_dsh, login)
+    else DshEntry(R.string.web_switch_dsh, switch)
+
 @Composable
-internal fun MainActivity.DeviceHost(content: @Composable ((() -> Unit)?) -> Unit) {
+internal fun MainActivity.DeviceHost(onRemoteOpened: () -> Unit, content: @Composable (DshEntry?) -> Unit) {
     val store = remember { WebDeviceStore(applicationContext) }
     androidx.lifecycle.compose.LifecycleResumeEffect(taskNotifications) {
         taskNotifications.refreshPermission()
@@ -71,7 +77,7 @@ internal fun MainActivity.DeviceHost(content: @Composable ((() -> Unit)?) -> Uni
                         pin = if (shortcuts?.isRequestPinShortcutSupported == true) ({ pinShortcut(shortcuts) }) else null,
                         requested = requested, consume = { requested = false }, notifications = taskNotifications,
                         target = notificationTarget, consumedTarget = { if (notificationTarget == it) notificationTarget = null },
-                        local = content)
+                        onRemoteOpened = onRemoteOpened, local = content)
                 }
             }
         }
@@ -103,7 +109,8 @@ private fun DeviceHome(
     store: WebDeviceStore, book: DeviceBook, imports: List<WebDevice>, pin: (() -> Unit)?,
     requested: Boolean, consume: () -> Unit, notifications: TaskNotifications,
     target: TaskNotificationTarget?, consumedTarget: (TaskNotificationTarget) -> Unit,
-    local: @Composable ((() -> Unit)?) -> Unit,
+    onRemoteOpened: () -> Unit,
+    local: @Composable (DshEntry?) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
@@ -146,6 +153,7 @@ private fun DeviceHome(
         }
         save {
             store.open(device)
+            if (atHome) onRemoteOpened()
             val next = if (existing == null || launch.hasToken) launch else existing
             pages = pages.filter { it !== evicted && it !== existing } + next
             activeRoot = device.root
@@ -210,7 +218,13 @@ private fun DeviceHome(
             }
         }
     }
-    if (atHome && !showingList) local(::switch)
+    if (atHome && !showingList) {
+        local(book.dshEntry(imports, login = {
+            keyboard?.hide()
+            focus.clearFocus(force = true)
+            dialog = DeviceDialog.Add
+        }, switch = ::switch))
+    }
     if (showingList) {
         BackHandler { showingList = false }
         Box(Modifier.fillMaxSize()) {

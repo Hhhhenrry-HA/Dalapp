@@ -22,8 +22,8 @@ android {
         applicationId = "com.henry.dalapp"
         minSdk = 26
         targetSdk = 37
-        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 7
-        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.0.7"
+        versionCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt() ?: 8
+        versionName = providers.gradleProperty("releaseVersionName").orNull ?: "0.0.8"
     }
 
     signingConfigs {
@@ -68,6 +68,10 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
     }
 }
 
@@ -114,4 +118,6 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core)
 }

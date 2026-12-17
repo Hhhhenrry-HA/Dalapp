@@ -50,11 +50,14 @@ internal enum class SignedCallDefect(val labelZh: String) {
 }
 
 /** 供应商在 HTTP 200 流内报告的失败（错误事件、拒答、损坏的工具调用）。传输层负责附上请求日志。 */
-internal class ProviderProtocolException(message: String) : IOException(message)
+internal class ProviderProtocolException(message: String, val failureStatus: Int? = null) : IOException(message)
 
 class ProviderRequestException(
     message: String,
     val requestLog: RequestLogEntry,
+    val retryAfterMillis: Long? = null,
+    val failureStatus: Int? = requestLog.statusCode,
+    val retryable: Boolean = transientStatus(failureStatus),
 ) : IOException(message)
 
 /** 供应商层所有用户可见文案的唯一定义处。 */
@@ -201,7 +204,12 @@ internal object ProviderContent {
 /** 共享的 HTTP + SSE 执行：负责状态码、取消、请求日志，以及把协议失败转换为带日志的异常。 */
 internal class ProviderTransport(httpClient: OkHttpClient) {
     // A lost response does not prove that the provider did not accept this POST.
-    private val httpClient = httpClient.newBuilder().retryOnConnectionFailure(false).build()
+    // Keep connections between adjacent tool steps, but retire idle sockets before typical
+    // gateway keep-alive timeouts. An unacknowledged POST on a stale socket cannot be replayed.
+    private val httpClient = httpClient.newBuilder()
+        .retryOnConnectionFailure(false)
+        .connectionPool(okhttp3.ConnectionPool(2, 2, java.util.concurrent.TimeUnit.SECONDS))
+        .build()
 
     suspend fun stream(
         request: LlmChatRequest,
@@ -214,14 +222,19 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
         val startMs = System.currentTimeMillis()
         // A 503 with Retry-After: 0 permits an OkHttp follow-up even with connection retries off.
         val body = requireNotNull(httpRequest.body)
+        var writingBody = false
         val singlePost = object : okhttp3.RequestBody() {
             override fun contentType() = body.contentType()
             override fun contentLength() = body.contentLength()
-            override fun writeTo(sink: okio.BufferedSink) = body.writeTo(sink)
+            override fun writeTo(sink: okio.BufferedSink) {
+                writingBody = true
+                body.writeTo(sink)
+            }
             override fun isOneShot() = true
         }
         val call = httpClient.newCall(httpRequest.newBuilder().post(singlePost).build())
         var status: Int? = null
+        var retryAfter: Long? = null
 
         fun log(usage: TokenUsage?, responseText: String, error: String? = null) = RequestLogEntry(
             conversationId = request.conversationId,
@@ -233,7 +246,7 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
             usage = usage,
             requestBodyPreview = RequestRedactor.redact(requestBody),
             responsePreview = RequestRedactor.redact(responseText),
-            errorMessage = error,
+            errorMessage = error?.let { RequestRedactor.redact(it) },
         )
 
         // This child has no work to drain. It completes on parent cancellation even if the
@@ -243,11 +256,20 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
         try {
             call.execute().use { response ->
                 status = response.code
+                retryAfter = retryAfterMillis(response.headers)
                 if (!response.isSuccessful) {
-                    val errText = response.body.string()
+                    val errText = try {
+                        response.peekBody(32_768).string()
+                    } catch (e: IOException) {
+                        currentCoroutineContext().ensureActive()
+                        // Preserve the HTTP status when a gateway closes partway through its error page.
+                        ""
+                    }
                     throw ProviderRequestException(
                         ProviderMessages.httpFailure(response.code, errText),
                         log(null, errText, ProviderMessages.httpFailureLog(response.code, errText)),
+                        retryAfterMillis = retryAfter,
+                        retryable = transientStatus(status) && !permanentHttpError(errText),
                     )
                 }
                 response.body.charStream().buffered().use { reader ->
@@ -271,9 +293,16 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
         } catch (e: ProviderRequestException) {
             throw e
         } catch (e: ProviderProtocolException) {
-            throw ProviderRequestException(e.message.orEmpty(), log(null, accumulator.draft().text, e.message))
+            throw ProviderRequestException(e.message.orEmpty(), log(null, accumulator.draft().text, e.message),
+                retryAfterMillis = retryAfter, failureStatus = e.failureStatus)
         } catch (e: IOException) {
             currentCoroutineContext().ensureActive()
+            // Only connection failures before the first byte of the POST body can be replayed safely.
+            if (!writingBody && status == null && (e is java.net.ConnectException || e is java.net.UnknownHostException ||
+                    e is java.net.NoRouteToHostException || e is java.net.SocketTimeoutException)) {
+                val reason = "无法连接模型服务"
+                throw ProviderRequestException(reason, log(null, "", reason), retryable = true).also { it.initCause(e) }
+            }
             throw e
         } finally {
             cancellation.complete()

@@ -34,21 +34,10 @@ internal fun DeviceList(
                     }
                 }
                 item {
-                    DeviceCard(Icons.Rounded.Smartphone, stringResource(R.string.web_local), stringResource(R.string.web_local_summary),
+                    DeviceCard(Icons.Rounded.Smartphone, stringResource(R.string.web_local), null,
                         active == null, false, onLocal)
                 }
-                if (devices.isEmpty() && imports.isEmpty()) {
-                    item {
-                        Surface(shape = MaterialTheme.shapes.extraLarge, color = colors.secondaryContainer) {
-                            Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Icon(Icons.Rounded.Devices, null, Modifier.size(32.dp))
-                                Text(stringResource(R.string.web_first), style = MaterialTheme.typography.titleLarge)
-                                Text(stringResource(R.string.web_intro), style = MaterialTheme.typography.bodyMedium)
-                                AddDeviceButton { onDialog(DeviceDialog.Add) }
-                            }
-                        }
-                    }
-                } else {
+                if (devices.isNotEmpty()) {
                     item {
                         Text(stringResource(R.string.web_remote_section), Modifier.padding(top = 12.dp, bottom = 4.dp),
                             color = colors.onSurfaceVariant, style = MaterialTheme.typography.titleSmall)
@@ -59,16 +48,16 @@ internal fun DeviceList(
                             DeviceActions(device, onDialog)
                         }
                     }
-                    item { AddDeviceButton { onDialog(DeviceDialog.Add) } }
-                    if (imports.isNotEmpty()) {
-                        item {
-                            Text(stringResource(R.string.web_import), Modifier.padding(top = 12.dp, bottom = 4.dp),
-                                color = colors.onSurfaceVariant, style = MaterialTheme.typography.titleSmall)
-                        }
-                        items(imports, key = { it.root }) { device ->
-                            DeviceCard(Icons.Rounded.Computer, device.name, device.root.substringAfter("://").removeSuffix("/"),
-                                false, false, { onOpen(device) })
-                        }
+                }
+                item { AddDeviceButton { onDialog(DeviceDialog.Add) } }
+                if (imports.isNotEmpty()) {
+                    item {
+                        Text(stringResource(R.string.web_import), Modifier.padding(top = 12.dp, bottom = 4.dp),
+                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.titleSmall)
+                    }
+                    items(imports, key = { it.root }) { device ->
+                        DeviceCard(Icons.Rounded.Computer, device.name, device.root.substringAfter("://").removeSuffix("/"),
+                            false, false, { onOpen(device) })
                     }
                 }
             }
@@ -86,7 +75,7 @@ private fun AddDeviceButton(onClick: () -> Unit) {
 }
 
 @Composable
-private fun DeviceCard(icon: ImageVector, name: String, detail: String, active: Boolean, retained: Boolean,
+private fun DeviceCard(icon: ImageVector, name: String, detail: String?, active: Boolean, retained: Boolean,
     open: () -> Unit, actions: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -98,14 +87,14 @@ private fun DeviceCard(icon: ImageVector, name: String, detail: String, active: 
                     Icon(icon, null, Modifier.size(24.dp))
                     Column(Modifier.weight(1f)) {
                         Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        if (name != detail) Text(detail, style = MaterialTheme.typography.bodyMedium,
+                        if (!detail.isNullOrBlank() && name != detail) Text(detail, style = MaterialTheme.typography.bodyMedium,
                             color = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        if (active || retained) Text(stringResource(if (retained) R.string.web_continue else R.string.web_current),
+                        if (active || retained) Text(stringResource(if (active) R.string.web_current else R.string.web_continue),
                             color = if (active) colors.onSecondaryContainer else colors.primary,
                             style = MaterialTheme.typography.labelLarge)
                     }
-                    if (active || actions == null) Icon(if (active) Icons.Rounded.Check else Icons.Rounded.ChevronRight, null)
+                    if (!active && actions == null) Icon(Icons.Rounded.ChevronRight, null)
                 }
             }
             if (actions != null) Box(Modifier.padding(end = 4.dp)) { actions() }

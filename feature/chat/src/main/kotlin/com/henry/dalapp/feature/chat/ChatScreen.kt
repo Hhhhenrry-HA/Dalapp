@@ -2,7 +2,7 @@ package com.henry.dalapp.feature.chat
 
 import com.henry.dalapp.ui.chat.ChatNotice
 import com.henry.dalapp.ui.chat.GeneratingIndicator
-import com.henry.dalapp.ui.chat.MessageActionPill
+import com.henry.dalapp.ui.components.DalappIconButton
 import com.henry.dalapp.ui.chat.ThoughtCard
 import com.henry.dalapp.ui.chat.ToolApprovalCard
 import com.henry.dalapp.ui.chat.UserMessageBubble
@@ -10,10 +10,7 @@ import com.henry.dalapp.ui.chat.UserMessageBubble
 import com.henry.dalapp.ui.components.ModelCapabilityBadgesRow
 import com.henry.dalapp.ui.components.MessageAttachmentsView
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -45,12 +42,12 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -60,6 +57,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.AlertDialog
@@ -88,7 +86,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.Alignment
@@ -131,7 +128,7 @@ import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.media.GallerySaver
 import com.henry.dalapp.speech.AsrProvider
 import com.henry.dalapp.ui.components.DalappSpacing
-import java.util.Calendar
+import kotlinx.coroutines.delay
 
 private val ChatContentMaxWidth = DalappSpacing.ContentMaxWidth
 private val ChatPageGutter = DalappSpacing.Page
@@ -366,78 +363,39 @@ fun ChatScreen(
                                 onInsertSuggestion = draft::insert,
                             )
                         } else {
-                            Column(Modifier.fillMaxSize()) {
-                                LazyColumn(
-                                    state = navigation.listState,
-                                    modifier = Modifier.weight(1f).fillMaxWidth().then(navigation.gestureModifier),
-                                    contentPadding = PaddingValues(vertical = 12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                                ) {
-                                    itemsIndexed(displayMessages, key = { _, m -> m.id }) { index, msg ->
-                                      val highlightColor by animateColorAsState(
-                                          if (navigation.highlightedMessageId == msg.id) MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f) else Color.Transparent,
-                                          label = "jumpHighlight",
-                                      )
-                                      Box(
-                                          modifier = Modifier
-                                              .clip(RoundedCornerShape(16.dp))
-                                              .background(highlightColor),
-                                      ) {
-                                        val activity = remember(timeline, msg.id, state.isGenerating, state.runningToolCall, state.pendingApproval) {
-                                            timeline.activity(msg, state.isGenerating, state.runningToolCall?.id, state.pendingApproval?.call?.id)
-                                        }
-                                        when (msg.role) {
-                                            MessageRole.USER -> Column {
-                                                UserBubble(
-                                                    message = msg,
-                                                    canBranch = canBranch,
-                                                    canDelete = canDelete,
-                                                    canTranslate = canTranslate,
-                                                    actionsExpanded = expandedActionMessageId == msg.id,
-                                                    isTranslating = state.translatingMessageId == msg.id,
-                                                    onToggleActions = {
-                                                        leaveEditing()
-                                                        expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
-                                                    },
-                                                    onEdit = {
-                                                        leaveEditing()
-                                                        expandedActionMessageId = null
-                                                        editingMessage = msg
-                                                        editDraft = msg.content
-                                                    },
-                                                    onTranslate = {
-                                                        expandedActionMessageId = null
-                                                        onTranslateMessage(msg)
-                                                    },
-                                                    onDelete = {
-                                                        expandedActionMessageId = null
-                                                        deleting = msg
-                                                    },
-                                                )
-                                                state.versions[msg.id]?.let { ReplyVersionsButton(it) }
-                                            }
-
-                                            MessageRole.ASSISTANT -> AssistantBlock(
+                            LazyColumn(
+                                state = navigation.listState,
+                                modifier = Modifier.fillMaxSize().then(navigation.gestureModifier),
+                                contentPadding = PaddingValues(vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                itemsIndexed(displayMessages, key = { _, m -> m.id }) { index, msg ->
+                                  val highlightColor by animateColorAsState(
+                                      if (navigation.highlightedMessageId == msg.id) MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f) else Color.Transparent,
+                                      label = "jumpHighlight",
+                                  )
+                                  Box(Modifier.background(highlightColor, RoundedCornerShape(16.dp))) {
+                                    val activity = remember(timeline, msg.id, state.isGenerating, state.runningToolCall, state.pendingApproval) {
+                                        timeline.activity(msg, state.isGenerating, state.runningToolCall?.id, state.pendingApproval?.call?.id)
+                                    }
+                                    when (msg.role) {
+                                        MessageRole.USER -> Column {
+                                            UserBubble(
                                                 message = msg,
-                                                tools = activity,
-                                                onInspectTools = { navigation.followEnd = false },
                                                 canBranch = canBranch,
                                                 canDelete = canDelete,
                                                 canTranslate = canTranslate,
-                                                actionsExpanded = expandedActionMessageId == msg.id && !msg.isStreaming,
+                                                actionsExpanded = expandedActionMessageId == msg.id,
                                                 isTranslating = state.translatingMessageId == msg.id,
-                                                isSpeaking = state.media.speakingMessageId == msg.id,
                                                 onToggleActions = {
-                                                    if (!msg.isStreaming) {
-                                                        leaveEditing()
-                                                        expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
-                                                    }
+                                                    leaveEditing()
+                                                    expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
                                                 },
-                                                onSpeak = { onToggleSpeak(msg) },
-                                                onSaveImage = saveImage,
-                                                onRegenerate = {
+                                                onEdit = {
+                                                    leaveEditing()
                                                     expandedActionMessageId = null
-                                                    regenerate = displayMessages.take(index).lastOrNull { it.role == MessageRole.USER }
+                                                    editingMessage = msg
+                                                    editDraft = msg.content
                                                 },
                                                 onTranslate = {
                                                     expandedActionMessageId = null
@@ -448,29 +406,63 @@ fun ChatScreen(
                                                     deleting = msg
                                                 },
                                             )
-
-                                            MessageRole.CHECKPOINT -> CheckpointDividerCard(message = msg)
-
-                                            MessageRole.NOTICE -> {
-                                                val question = if (msg.isError && index == displayMessages.lastIndex) {
-                                                    displayMessages.take(index).lastOrNull { it.role == MessageRole.USER }
-                                                } else null
-                                                NoticeBanner(msg, if (canBranch) question else null,
-                                                    onRetry = { regenerate = it },
-                                                    onEdit = { editingMessage = it; editDraft = it.content })
-                                            }
-
-                                            MessageRole.TOOL -> ToolActivityBar(
-                                                activity = requireNotNull(activity),
-                                                onInspect = { navigation.followEnd = false },
-                                                onSaveImage = saveImage,
-                                            )
+                                            state.versions[msg.id]?.let { ReplyVersionsButton(it) }
                                         }
-                                      }
+
+                                        MessageRole.ASSISTANT -> AssistantBlock(
+                                            message = msg,
+                                            retry = state.retry.takeIf { msg.isStreaming },
+                                            tools = activity,
+                                            onInspectTools = { navigation.followEnd = false },
+                                            canBranch = canBranch,
+                                            canDelete = canDelete,
+                                            canTranslate = canTranslate,
+                                            actionsExpanded = expandedActionMessageId == msg.id && !msg.isStreaming,
+                                            isTranslating = state.translatingMessageId == msg.id,
+                                            isSpeaking = state.media.speakingMessageId == msg.id,
+                                            onToggleActions = {
+                                                if (!msg.isStreaming) {
+                                                    leaveEditing()
+                                                    expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
+                                                }
+                                            },
+                                            onSpeak = { onToggleSpeak(msg) },
+                                            onSaveImage = saveImage,
+                                            onRegenerate = {
+                                                expandedActionMessageId = null
+                                                regenerate = displayMessages.take(index).lastOrNull { it.role == MessageRole.USER }
+                                            },
+                                            onTranslate = {
+                                                expandedActionMessageId = null
+                                                onTranslateMessage(msg)
+                                            },
+                                            onDelete = {
+                                                expandedActionMessageId = null
+                                                deleting = msg
+                                            },
+                                        )
+
+                                        MessageRole.CHECKPOINT -> CheckpointDividerCard(message = msg)
+
+                                        MessageRole.NOTICE -> {
+                                            val question = if (msg.isError && index == displayMessages.lastIndex) {
+                                                displayMessages.take(index).lastOrNull { it.role == MessageRole.USER }
+                                            } else null
+                                            NoticeBanner(msg, if (canBranch) question else null,
+                                                onRetry = { regenerate = it },
+                                                onEdit = { editingMessage = it; editDraft = it.content })
+                                        }
+
+                                        MessageRole.TOOL -> ToolActivityBar(
+                                            activity = requireNotNull(activity),
+                                            onInspect = { navigation.followEnd = false },
+                                            onSaveImage = saveImage,
+                                        )
                                     }
+                                  }
                                 }
-                                MessageNavigation(navigation)
                             }
+                            MessageNavigation(navigation, Modifier.align(Alignment.BottomEnd))
                         }
                     }
                 }
@@ -490,12 +482,12 @@ fun ChatScreen(
 
                 state.busyElsewhere?.let { id ->
                     TextButton(onClick = { leaveEditing(); onOpenConversation(id) }, modifier = Modifier.fillMaxWidth()) {
-                        Text(if (state.waitingElsewhere) "另一段对话等待你的确认 · 前往处理" else "另一段对话正在回复 · 返回查看")
+                        Text(if (state.waitingElsewhere) "查看待确认的对话" else "查看正在生成的回复")
                     }
                 }
                 if (state.busyElsewhere == null) state.interruptedElsewhere?.let { id ->
                     TextButton(onClick = { leaveEditing(); onOpenConversation(id) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("上次有一段回复中断了 · 查看记录")
+                        Text("查看中断的回复")
                     }
                 }
                 draft.error?.let { error ->
@@ -610,7 +602,6 @@ fun ChatScreen(
                     isCompacting = state.isCompacting,
                     isGenerating = state.isGenerating,
                     onChooseModel = { showCompactionModelPicker = true },
-                    onManageModels = openModelManagement,
                     onCompact = onCompactContext,
                     onStop = onStop,
                 )
@@ -631,6 +622,10 @@ fun ChatScreen(
     if (branchTarget != null) {
         val editing = editingMessage != null
         val replaceHere = !editing && com.henry.dalapp.storage.latestReplaceableQuestion(state.messages)?.id == branchTarget.id
+        val usesTools = remember(state.messages, branchTarget.id) {
+            state.messages.asSequence().dropWhile { it.id != branchTarget.id }.drop(1)
+                .takeWhile { it.role != MessageRole.USER }.any { it.toolCalls.isNotEmpty() }
+        }
         var discard by remember(branchTarget.id) { mutableStateOf(false) }
         val close = { editingMessage = null; regenerate = null; editDraft = "" }
         val requestClose = {
@@ -641,12 +636,11 @@ fun ChatScreen(
         if (discard) AlertDialog(
             onDismissRequest = { discard = false },
             title = { Text("放弃这次修改？") },
-            text = { Text("修改还没有发送。放弃后会保留原提问。") },
             dismissButton = { TextButton(onClick = { discard = false }) { Text("继续编辑") } },
             confirmButton = { TextButton(onClick = close) { Text("放弃修改") } },
         ) else AlertDialog(
             onDismissRequest = requestClose,
-            title = { Text(if (editing) "编辑后在新对话发送" else if (replaceHere) "在这里重新回答？" else "在新对话中重答？") },
+            title = { Text(if (editing) "在新对话中编辑" else if (replaceHere) "重新回答？" else "在新对话中重答？") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (editing) OutlinedTextField(value = editDraft, onValueChange = { editDraft = it },
@@ -654,10 +648,10 @@ fun ChatScreen(
                         modifier = Modifier.fillMaxWidth(), minLines = 3, maxLines = 8)
                     else Text(branchTarget.content.ifBlank { "附件消息" }, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     if (branchTarget.attachments.isNotEmpty()) {
-                        Text("将一并发送：" + branchTarget.attachments.joinToString("、") { it.name })
+                        Text("附件：" + branchTarget.attachments.joinToString("、") { it.name })
                     }
-                    if (replaceHere) Text("新回答完成后会替换当前回答。可在提问下方查看旧版本。之前对文件等内容的修改不会撤销，重答可能再次执行操作或计费。")
-                    else Text("原对话会完整保留。再次发送可能重复计费或执行操作，请先核对上次结果。")
+                    Text(if (replaceHere) "原回答将保存在「旧回复」中。" else "原对话保留。")
+                    if (usesTools) Text("已执行的操作不会撤销，可能再次执行。")
                     draft.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             },
@@ -680,7 +674,7 @@ fun ChatScreen(
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text(target.content.ifBlank { target.attachments.joinToString("、") { it.name } }, maxLines = 4, overflow = TextOverflow.Ellipsis)
-                    Text("确认后可以短暂撤销，提示消失后无法恢复。" + if (target.toolCalls.isNotEmpty()) "关联的工具记录会一并删除，已经执行的操作不会撤销。" else "")
+                    if (target.toolCalls.isNotEmpty()) Text("关联记录一并删除，已执行的操作不会撤销。")
                 }
             },
             confirmButton = { TextButton(onClick = { deleting = null; onDeleteMessage(target.id) }) {
@@ -741,18 +735,28 @@ private fun FloatingTopBar(
 @Composable
 private fun MessageActions(expanded: Boolean, content: @Composable () -> Unit) {
     val requester = remember { BringIntoViewRequester() }
-    val visibility = remember { MutableTransitionState(expanded) }
-    visibility.targetState = expanded
-    AnimatedVisibility(
-        visibleState = visibility,
-        enter = expandVertically(tween(190), expandFrom = Alignment.Top) + fadeIn(tween(160)),
-        exit = shrinkVertically(tween(150), shrinkTowards = Alignment.Top) + fadeOut(tween(110)),
-    ) {
-        Box(Modifier.bringIntoViewRequester(requester)) { content() }
-        if (expanded && visibility.isIdle) {
-            LaunchedEffect(requester) { requester.bringIntoView() }
-        }
+    AnimatedVisibility(expanded, enter = fadeIn(tween(120)), exit = fadeOut(tween(90))) {
+        FlowRow(Modifier.bringIntoViewRequester(requester)) { content() }
+        if (expanded) LaunchedEffect(requester) { requester.bringIntoView() }
     }
+}
+
+@Composable
+private fun CopyMessageAction(text: String) {
+    val clipboard = LocalClipboardManager.current
+    var copied by remember(text) { mutableStateOf(false) }
+    if (copied) LaunchedEffect(Unit) {
+        delay(1400)
+        copied = false
+    }
+    DalappIconButton(
+        if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+        if (copied) "已复制" else "复制",
+        onClick = {
+            clipboard.setText(AnnotatedString(text))
+            copied = true
+        },
+    )
 }
 
 @Composable
@@ -768,9 +772,6 @@ private fun UserBubble(
     onTranslate: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val clipboard = LocalClipboardManager.current
-    var copied by remember(message.id, actionsExpanded) { mutableStateOf(false) }
-
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End,
@@ -802,24 +803,11 @@ private fun UserBubble(
         }
 
         MessageActions(actionsExpanded) {
-            FlowRow(
-                modifier = Modifier.padding(top = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (message.content.isNotBlank()) MessageActionPill(
-                    icon = Icons.Rounded.ContentCopy,
-                    label = if (copied) "已复制" else "复制",
-                    onClick = {
-                        clipboard.setText(AnnotatedString(message.content))
-                        copied = true
-                    },
-                )
-                if (canBranch) MessageActionPill(Icons.Rounded.Edit, "编辑", onEdit)
-                if (canTranslate && message.content.isNotBlank()) MessageActionPill(Icons.Rounded.Translate, "翻译", onTranslate)
-                if (message.content.isNotBlank()) MoreMessageActions(message, canDelete, onDelete)
-                else if (canDelete) MessageActionPill(Icons.Rounded.DeleteOutline, "删除", onDelete)
-            }
+            if (message.content.isNotBlank()) CopyMessageAction(message.content)
+            if (canBranch) DalappIconButton(Icons.Rounded.Edit, "编辑", onEdit)
+            if (canTranslate && message.content.isNotBlank()) DalappIconButton(Icons.Rounded.Translate, "翻译", onTranslate)
+            if (message.content.isNotBlank()) MoreMessageActions(message, canDelete, onDelete)
+            else if (canDelete) DalappIconButton(Icons.Rounded.DeleteOutline, "删除", onDelete)
         }
     }
 }
@@ -827,6 +815,7 @@ private fun UserBubble(
 @Composable
 private fun AssistantBlock(
     message: AgentMessage,
+    retry: ChatRetry?,
     tools: ToolActivity?,
     onInspectTools: () -> Unit,
     canBranch: Boolean,
@@ -842,9 +831,6 @@ private fun AssistantBlock(
     onTranslate: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val clipboard = LocalClipboardManager.current
-    var copied by remember(message.id, actionsExpanded) { mutableStateOf(false) }
-
     Column(modifier = Modifier.fillMaxWidth()) {
         // 思考折叠卡
         if (message.thoughts.isNotEmpty() && !message.isToolOnly) {
@@ -876,7 +862,7 @@ private fun AssistantBlock(
                 )
             }
         } else if (message.isStreaming && message.thoughts.isEmpty() && message.toolCalls.isEmpty()) {
-            GeneratingIndicator()
+            if (retry == null) GeneratingIndicator() else RetryIndicator(retry)
         }
 
         if (isTranslating) {
@@ -896,48 +882,15 @@ private fun AssistantBlock(
         }
 
         MessageActions(actionsExpanded) {
-            Column(modifier = Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (message.content.isNotBlank()) {
-                        MessageActionPill(
-                            icon = Icons.Rounded.ContentCopy,
-                            label = if (copied) "已复制" else "复制",
-                            onClick = {
-                                clipboard.setText(AnnotatedString(message.content))
-                                copied = true
-                            },
-                        )
-                        if (canTranslate) MessageActionPill(Icons.Rounded.Translate, "翻译", onTranslate)
-                        MessageActionPill(
-                            if (isSpeaking) Icons.Rounded.StopCircle else Icons.Rounded.VolumeUp,
-                            if (isSpeaking) "停止" else "朗读",
-                            onSpeak,
-                        )
-                    }
-                    if (canBranch) MessageActionPill(Icons.Rounded.Refresh, "重答", onRegenerate)
-                    MoreMessageActions(message, canDelete, onDelete)
-                }
-                val usageMeta = buildString {
-                    message.modelName?.takeIf { it.isNotBlank() }?.let { append(it) }
-                    message.usage?.let { u ->
-                        if (isNotEmpty()) append(" · ")
-                        append("${u.totalTokens} tok")
-                        if (u.cachedPromptTokens > 0) append(" (缓存 ${u.cachedPromptTokens})")
-                    }
-                }
-                if (usageMeta.isNotEmpty()) {
-                    Text(
-                        text = usageMeta,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+            CopyMessageAction(message.content)
+            if (canTranslate) DalappIconButton(Icons.Rounded.Translate, "翻译", onTranslate)
+            DalappIconButton(
+                if (isSpeaking) Icons.Rounded.StopCircle else Icons.Rounded.VolumeUp,
+                if (isSpeaking) "停止朗读" else "朗读",
+                onSpeak,
+            )
+            if (canBranch) DalappIconButton(Icons.Rounded.Refresh, "重答", onRegenerate)
+            MoreMessageActions(message, canDelete, onDelete)
         }
     }
 }
@@ -965,6 +918,26 @@ private fun TranslationCard(text: String) {
 }
 
 @Composable
+private fun RetryIndicator(retry: ChatRetry) {
+    fun remaining() = (retry.retryAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)
+    var ms by remember(retry) { mutableStateOf(remaining()) }
+    LaunchedEffect(retry) {
+        while (ms > 0) {
+            delay(minOf(ms, 1000))
+            ms = remaining()
+        }
+    }
+    val event = retry.event
+    val reason = when (event.status) {
+        null -> "连接失败"
+        429 -> "请求过多"
+        else -> "服务异常（${event.status}）"
+    }
+    val action = if (ms > 0) "${(ms + 999) / 1000} 秒后重试" else "正在重试"
+    GeneratingIndicator("$reason · $action ${event.attempt}/${event.limit}")
+}
+
+@Composable
 private fun NoticeBanner(
     message: AgentMessage,
     question: AgentMessage?,
@@ -977,7 +950,8 @@ private fun NoticeBanner(
     }
     var details by remember { mutableStateOf(false) }
     Column {
-        ChatNotice(text = "回复中断，提问已保留。重试前请先核对上次结果。", isError = true)
+        val headline = message.content.substringBefore('\n').takeIf { it.startsWith("回复中断，已自动重试 ") }
+        ChatNotice(text = headline ?: "回复中断", isError = true)
         FlowRow {
             if (question != null) {
                 TextButton(onClick = { onRetry(question) }) { Text("重试") }
@@ -985,7 +959,9 @@ private fun NoticeBanner(
             }
             TextButton(onClick = { details = !details }) { Text(if (details) "收起详情" else "查看详情") }
         }
-        if (details) SelectionContainer { Text(message.content, style = MaterialTheme.typography.bodySmall) }
+        if (details) SelectionContainer {
+            Text(if (headline == null) message.content else message.content.substringAfter('\n'), style = MaterialTheme.typography.bodySmall)
+        }
     }
 }
 
@@ -994,8 +970,18 @@ private fun MoreMessageActions(message: AgentMessage, canDelete: Boolean, onDele
     var open by remember { mutableStateOf(false) }
     var selecting by remember { mutableStateOf(false) }
     Box {
-        IconButton(onClick = { open = true }) { Icon(Icons.Rounded.MoreHoriz, "更多消息操作") }
+        DalappIconButton(Icons.Rounded.MoreHoriz, "更多消息操作", { open = true })
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            if (message.role == MessageRole.ASSISTANT) {
+                val meta = listOfNotNull(
+                    message.modelName?.takeIf { it.isNotBlank() },
+                    message.usage?.let { usage ->
+                        "${usage.totalTokens} tok" + if (usage.cachedPromptTokens > 0) " · 缓存 ${usage.cachedPromptTokens}" else ""
+                    },
+                )
+                if (meta.isNotEmpty()) Text(meta.joinToString("\n"), Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             if (message.content.isNotBlank()) DropdownMenuItem(text = { Text("选择文字") },
                 onClick = { open = false; selecting = true })
             if (canDelete) DropdownMenuItem(text = { Text("删除", color = MaterialTheme.colorScheme.error) },
@@ -1129,10 +1115,8 @@ private fun ModelPickerSheet(
                     )
                 }
             }
-            if (onFollowChat == null) {
-                TextButton(onClick = { finishSearch(); onManagePresets() },
-                    modifier = Modifier.heightIn(min = ChatTouchTarget)) { Text("管理供应商") }
-            }
+            DalappIconButton(Icons.Rounded.Settings, stringResource(R.string.context_manage_models),
+                onClick = { finishSearch(); onManagePresets() })
         }
 
         if (searching) {
@@ -1151,9 +1135,6 @@ private fun ModelPickerSheet(
         }
 
         if (onFollowChat != null) {
-            TextButton(onClick = { finishSearch(); onManagePresets() }) {
-                Text(stringResource(R.string.context_manage_models))
-            }
             Surface(
                 onClick = { finishSearch(); onFollowChat() },
                 shape = RoundedCornerShape(16.dp),
@@ -1168,10 +1149,10 @@ private fun ModelPickerSheet(
         if (filteredGroups.isEmpty()) {
             Text(
                 text = if (profiles.none { it.models.isNotEmpty() }) {
-                    if (onFollowChat == null) "还没有配置模型，点击右上角「管理供应商」添加。"
+                    if (onFollowChat == null) "尚未添加模型"
                     else stringResource(R.string.context_no_separate_models)
                 } else {
-                    "没有匹配的模型。"
+                    "没有匹配的模型"
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1191,7 +1172,7 @@ private fun ModelPickerSheet(
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.primary,
                             )
-                            Text(
+                            if (profile.provider.label != profile.effectiveName()) Text(
                                 text = profile.provider.label,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,

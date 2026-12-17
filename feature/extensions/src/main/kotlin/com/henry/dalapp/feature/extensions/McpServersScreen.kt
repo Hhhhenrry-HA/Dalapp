@@ -63,7 +63,7 @@ fun McpServersScreen(
     var loadingServerId by remember { mutableStateOf<String?>(null) }
 
     SubPageScaffold(
-        title = "MCP 工具服务",
+        title = "MCP 工具",
         onBack = onBack,
         actions = {
             DalappIconButton(
@@ -92,7 +92,7 @@ fun McpServersScreen(
                     Text("还没有配置 MCP 服务", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "支持标准 Streamable HTTP / SSE MCP 端点，连接后工具会自动加入对话并受审批模式保护。",
+                        "支持 Streamable HTTP / SSE；工具调用受审批模式控制。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -145,7 +145,7 @@ fun McpServersScreen(
                             if (tools.isNotEmpty()) {
                                 Spacer(Modifier.height(8.dp))
                                 Text(
-                                    text = "已同步 ${tools.size} 个工具：${tools.take(5).joinToString(" · ") { it.remoteName }}" +
+                                    text = "${tools.size} 个工具：${tools.take(5).joinToString(" · ") { it.remoteName }}" +
                                         if (tools.size > 5) " 等" else "",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.primary,

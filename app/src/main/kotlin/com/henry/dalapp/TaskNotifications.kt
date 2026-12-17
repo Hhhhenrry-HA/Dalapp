@@ -76,13 +76,7 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
         }
         val channelName = if (channel == ATTENTION) R.string.task_notifications_attention else R.string.task_notifications_finished
         manager.createNotificationChannel(NotificationChannel(channel, app.getString(channelName), NotificationManager.IMPORTANCE_DEFAULT))
-        val intent = Intent(app, MainActivity::class.java).setAction(OPEN_TASK)
-            .setData(Uri.fromParts(URI_SCHEME, tag, null))
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            .putExtra(SESSION, target.sessionId)
-        if (target is TaskNotificationTarget.Remote) intent.putExtra(DEVICE, target.deviceKey)
-        intent.putExtra(SIGNATURE, taskClickSignature(clickKey, tag, target))
-        val launch = PendingIntent.getActivity(app, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val launch = launchIntent(target, tag)
         val title = when (kind) {
             TaskNoticeKind.COMPLETION -> R.string.task_notice_completed
             TaskNoticeKind.REMOTE_ENDED -> R.string.task_notice_remote_ended
@@ -118,6 +112,20 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
     }
 
     private fun pendingTags() = prefs.getString(REMOTE_PENDING_SEEN, "").orEmpty().split(',').filter { it.isNotEmpty() }
+
+    internal fun localGenerationIntent(sessionId: String?): PendingIntent = if (sessionId == null) {
+        PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    } else launchIntent(TaskNotificationTarget.Local(sessionId), "${TAG_PREFIX}generation:$sessionId")
+
+    private fun launchIntent(target: TaskNotificationTarget, tag: String): PendingIntent {
+        val intent = Intent(app, MainActivity::class.java).setAction(OPEN_TASK)
+            .setData(Uri.fromParts(URI_SCHEME, tag, null))
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(SESSION, target.sessionId)
+        if (target is TaskNotificationTarget.Remote) intent.putExtra(DEVICE, target.deviceKey)
+        intent.putExtra(SIGNATURE, taskClickSignature(clickKey, tag, target))
+        return PendingIntent.getActivity(app, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    }
 
     private val clickKey by lazy {
         readClickKey() ?: ByteArray(32).also { key ->

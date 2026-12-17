@@ -22,7 +22,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -43,6 +42,7 @@ import com.henry.dalapp.agent.DEFAULT_MODEL_MAX_OUTPUT_TOKENS
 import com.henry.dalapp.agent.ModelCapabilitiesInference
 import com.henry.dalapp.agent.ProviderModel
 import com.henry.dalapp.agent.ReasoningLevel
+import com.henry.dalapp.ui.components.DalappSwitchRow
 
 internal fun Modifier.providersContentPadding() = padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 4.dp)
 
@@ -170,13 +170,13 @@ internal fun ModelMetadataEditor(initial: ProviderModel, existingIds: Set<String
         ModelNumberField(R.string.providers_output, outputText, { outputText = it.filter(Char::isDigit) })
         ModelNumberField(R.string.providers_temperature, temperatureText, { temperatureText = it }, KeyboardType.Decimal)
         ProviderPanel {
-            CapabilityRow(R.string.providers_vision, R.string.providers_vision_hint, model.supportsVision) {
+            CapabilityRow(R.string.providers_vision, model.supportsVision) {
                 model = model.copy(supportsVision = it)
             }
-            CapabilityRow(R.string.providers_reasoning, R.string.providers_reasoning_hint, model.supportsReasoning) {
+            CapabilityRow(R.string.providers_reasoning, model.supportsReasoning) {
                 model = model.copy(supportsReasoning = it)
             }
-            CapabilityRow(R.string.providers_tools, R.string.providers_tools_hint, model.supportsTools) {
+            CapabilityRow(R.string.providers_tools, model.supportsTools) {
                 model = model.copy(supportsTools = it)
             }
         }
@@ -261,23 +261,8 @@ private fun ModelNumberField(label: Int, value: String, onChange: (String) -> Un
 }
 
 @Composable
-private fun CapabilityRow(title: Int, hint: Int, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .sizeIn(minHeight = 48.dp)
-            .clip(MaterialTheme.shapes.medium)
-            .toggleable(checked, role = Role.Switch, onValueChange = onChange)
-            .padding(vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(stringResource(title), style = MaterialTheme.typography.titleSmall)
-            ProviderHint(hint)
-        }
-        Switch(checked, onCheckedChange = null)
-    }
+private fun CapabilityRow(title: Int, checked: Boolean, onChange: (Boolean) -> Unit) {
+    DalappSwitchRow(title = stringResource(title), checked = checked, onCheckedChange = onChange)
 }
 
 private fun ProviderModel.withAlias(alias: String) = copy(displayName = alias.trim().ifEmpty { modelId })

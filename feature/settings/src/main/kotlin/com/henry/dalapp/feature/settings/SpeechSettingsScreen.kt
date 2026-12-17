@@ -138,7 +138,6 @@ fun SpeechSettingsScreen(
         systemSelected && previewRejected -> R.string.speech_settings_error_system
         systemSelected -> null
         preview?.phase == PlaybackPhase.LOADING -> R.string.speech_settings_preview_loading
-        preview?.phase == PlaybackPhase.COMPLETED -> R.string.speech_settings_preview_ready
         preview?.phase == PlaybackPhase.ERROR -> preview.error.settingsMessage()
         previewRejected -> R.string.speech_settings_error_generic
         else -> null
@@ -167,7 +166,7 @@ fun SpeechSettingsScreen(
         ) {
             if (saved == null) {
                 item {
-                    SectionCard(stringResource(R.string.speech_settings_title)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
                         if (loadFailed) {
                             SpeechSettingsFeedback(R.string.speech_settings_load_failure, isError = true)
                             FilledTonalButton(onClick = { loadAttempt++ }) { Text(stringResource(R.string.speech_settings_retry)) }
@@ -179,10 +178,7 @@ fun SpeechSettingsScreen(
                 }
             } else {
                 item {
-                    SectionCard(
-                        stringResource(R.string.speech_settings_input),
-                        stringResource(R.string.speech_settings_input_description),
-                    ) {
+                    SectionCard(stringResource(R.string.speech_settings_input)) {
                         ProviderChips(AsrProvider.entries, draft.asr.provider, AsrProvider::label, enabled = !saving) { provider ->
                             if (provider != draft.asr.provider) {
                                 asrDrafts[draft.asr.provider] = draft.asr
@@ -215,10 +211,7 @@ fun SpeechSettingsScreen(
                     }
                 }
                 item {
-                    SectionCard(
-                        stringResource(R.string.speech_settings_output),
-                        stringResource(R.string.speech_settings_output_description),
-                    ) {
+                    SectionCard(stringResource(R.string.speech_settings_output)) {
                         ProviderChips(TtsProvider.entries, draft.tts.provider, TtsProvider::label, enabled = !saving) { provider ->
                             if (provider != draft.tts.provider) {
                                 ttsDrafts[draft.tts.provider] = draft.tts
@@ -226,7 +219,7 @@ fun SpeechSettingsScreen(
                             }
                         }
                         when (draft.tts.provider) {
-                            TtsProvider.DISABLED -> SpeechSettingsFeedback(R.string.speech_settings_disabled_help, announce = false)
+                            TtsProvider.DISABLED -> Unit
                             TtsProvider.SYSTEM -> {
                                 SpeechSettingsFeedback(R.string.speech_settings_output_system_help, announce = false)
                                 SystemRateSlider(systemRate, onSystemRate)
@@ -342,9 +335,16 @@ fun SpeechSettingsScreen(
                             enabled = !saving && draft != saved,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(stringResource(if (saving) R.string.speech_settings_saving else R.string.speech_settings_save))
+                            val label = when {
+                                saving -> R.string.speech_settings_saving
+                                saveFeedback == R.string.speech_settings_saved -> R.string.speech_settings_saved
+                                else -> R.string.speech_settings_save
+                            }
+                            Text(stringResource(label), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                         }
-                        saveFeedback?.let { SpeechSettingsFeedback(it, isError = it != R.string.speech_settings_saved) }
+                        saveFeedback?.takeUnless { it == R.string.speech_settings_saved }?.let {
+                            SpeechSettingsFeedback(it, isError = true)
+                        }
                         SpeechSettingsFeedback(R.string.speech_settings_saved_hint, announce = false)
                     }
                 }
@@ -368,9 +368,16 @@ fun SpeechSettingsScreen(
                                 }
                             },
                         ) {
-                            Text(stringResource(if (clearingCache) R.string.speech_settings_cache_clearing else R.string.speech_settings_cache_clear))
+                            val label = when {
+                                clearingCache -> R.string.speech_settings_cache_clearing
+                                cacheFeedback == R.string.speech_settings_cache_cleared -> R.string.speech_settings_cache_cleared
+                                else -> R.string.speech_settings_cache_clear
+                            }
+                            Text(stringResource(label), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                         }
-                        cacheFeedback?.let { SpeechSettingsFeedback(it, isError = it == R.string.speech_settings_cache_failure) }
+                        cacheFeedback?.takeIf { it == R.string.speech_settings_cache_failure }?.let {
+                            SpeechSettingsFeedback(it, isError = true)
+                        }
                     }
                 }
             }

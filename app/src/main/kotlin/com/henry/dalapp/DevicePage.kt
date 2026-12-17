@@ -46,6 +46,24 @@ internal fun DevicePage(
     var release by remember { mutableStateOf<String?>(null) }
     var readyPage by remember { mutableIntStateOf(0) }
     var hadPage by remember { mutableStateOf(false) }
+    // Capture before takeUrl consumes a single-use login link; it must never gain retry eligibility.
+    val plainLaunch = remember { !launch.hasToken }
+    var automaticRetries by remember { mutableIntStateOf(0) }
+    var resumed by remember { mutableStateOf(false) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(visible) {
+        resumed = visible
+        onPauseOrDispose { resumed = false }
+    }
+    LaunchedEffect(state, generation, visible, resumed, online, hadPage) {
+        val failure = state as? DeviceDocumentState.Failed ?: return@LaunchedEffect
+        val wait = failure.reconnectDelayMillis ?: return@LaunchedEffect
+        if (!canReconnectInitialRoot(plainLaunch, hadPage, visible, resumed, online, automaticRetries)) return@LaunchedEffect
+        kotlinx.coroutines.delay(wait)
+        automaticRetries++
+        release = null
+        state = DeviceDocumentState.Loading
+        generation++
+    }
     var slow by remember { mutableStateOf(false) }
     var interrupted by remember { mutableStateOf(false) }
     LaunchedEffect(online, hadPage) {
@@ -159,10 +177,8 @@ internal fun DevicePage(
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween) {
                     TextButton(onClick = { leaveComposer(); switch() }, modifier = Modifier.weight(1f, fill = false).heightIn(min = 48.dp)) {
-                        Icon(Icons.Rounded.Devices, contentDescription = stringResource(R.string.web_switch))
-                        Spacer(Modifier.width(8.dp))
-                        Text(device.name, Modifier.weight(1f, fill = false), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Icon(Icons.Rounded.KeyboardArrowDown, null)
+                        Text(device.name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.Rounded.KeyboardArrowDown, stringResource(R.string.web_switch))
                         if (manager?.needsAttention == true) {
                             Spacer(Modifier.width(6.dp))
                             Icon(Icons.Rounded.Warning, stringResource(R.string.addon_attention_badge),
@@ -198,7 +214,9 @@ internal fun DevicePage(
                 val failure = state as? DeviceDocumentState.Failed
                 if (state != DeviceDocumentState.RendererGone) key(generation) {
                     val attempt = generation
-                    WebDocument(launch, visible && failure == null, attach = { view ->
+                    WebDocument(launch, visible && failure == null,
+                        allowReconnect = plainLaunch && !hadPage, retries = automaticRetries,
+                        committed = { if (generation == attempt) hadPage = true }, attach = { view ->
                         if (generation == attempt) browser = view
                     }, status = { update ->
                         if (generation == attempt) {
@@ -261,7 +279,9 @@ private const val CLOSE_WEB_LAYER = """(() => {
 @Composable
 private fun ConnectionProblem(device: WebDevice, state: DeviceDocumentState, canReconnect: Boolean, retry: () -> Unit, login: () -> Unit, leave: () -> Unit) {
     val status = (state as? DeviceDocumentState.Failed)?.status
+    val reconnectWait = (state as? DeviceDocumentState.Failed)?.reconnectDelayMillis
     val detail = when {
+        reconnectWait != null && canReconnect -> stringResource(R.string.web_reconnecting_note)
         state == DeviceDocumentState.RendererGone -> stringResource(R.string.web_renderer_note)
         !canReconnect -> stringResource(R.string.web_offline_note)
         state == DeviceDocumentState.Loading -> stringResource(R.string.web_slow_note)
@@ -275,6 +295,9 @@ private fun ConnectionProblem(device: WebDevice, state: DeviceDocumentState, can
     val title = when (state) {
         DeviceDocumentState.RendererGone -> stringResource(R.string.web_renderer_title, device.name)
         DeviceDocumentState.Loading -> stringResource(R.string.web_connecting_device, device.name)
+        is DeviceDocumentState.Failed -> if (reconnectWait != null && canReconnect) {
+            stringResource(R.string.web_reconnecting_device, device.name)
+        } else stringResource(R.string.web_failed, device.name)
         else -> stringResource(R.string.web_failed, device.name)
     }
     Surface(Modifier.fillMaxSize()) {
@@ -313,7 +336,10 @@ private data class DeviceDownload(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (DeviceWebView?) -> Unit, status: (DeviceDocumentState) -> Unit, ready: (String?) -> Unit) {
+private fun WebDocument(
+    launch: WebLaunch, visible: Boolean, allowReconnect: Boolean, retries: Int, committed: () -> Unit,
+    attach: (DeviceWebView?) -> Unit, status: (DeviceDocumentState) -> Unit, ready: (String?) -> Unit,
+) {
     val chooser = rememberDocumentChooser()
     val scope = rememberCoroutineScope()
     val style = rememberWebStyle()
@@ -328,6 +354,9 @@ private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (DeviceWebV
     LaunchedEffect(document, style) { document?.takeIf { it.usable }?.applyWebStyle(launch.root, style) }
     AndroidView(modifier = Modifier.fillMaxSize().clipToBounds(), factory = { context ->
         val root = launch.root.toHttpUrl()
+        val initialUrl = launch.takeUrl()
+        val reconnect = InitialRootReconnect(launch.root, initialUrl,
+            hasCredentials = !allowReconnect)
         DeviceWebView(context).apply {
             val documentView = this
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
@@ -355,21 +384,28 @@ private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (DeviceWebV
                 private var checkPairing = false
                 private var failed = false
 
-                private fun fail(code: Int) {
-                    if (!documentView.usable) return
+                private fun fail(code: Int, request: WebResourceRequest? = null, headers: Map<String, String> = emptyMap()) {
+                    if (!documentView.usable || failed) return
+                    val wait = request?.let {
+                        reconnect.delayMillis(code, it.url.toString(), it.method, it.isRedirect,
+                            it.requestHeaders.orEmpty(), headers, retries, System.currentTimeMillis())
+                    }
+                    reconnect.disable()
                     failed = true
-                    status(DeviceDocumentState.Failed(code))
+                    status(DeviceDocumentState.Failed(code, wait))
                 }
 
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                     // Chromium can report the HTTP response before the first page-start callback.
-                    // A failed view stays failed until the user creates a new one with Retry.
+                    // A failed view stays failed until Retry (manual or bounded initial-root recovery).
                     if (!documentView.usable || failed) return
+                    reconnect.pageStarted(url)
                     navigation++
                     status(DeviceDocumentState.Loading)
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    if (request.isForMainFrame) reconnect.disable()
                     val url = request.url.toString().toHttpUrlOrNull()
                     val blocked = url == null || url.scheme != root.scheme || url.host != root.host || url.port != root.port ||
                         url.username.isNotEmpty() || url.password.isNotEmpty()
@@ -377,17 +413,25 @@ private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (DeviceWebV
                     return blocked
                 }
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                    if (request.isForMainFrame) fail(error.errorCode)
+                    if (request.isForMainFrame) fail(error.errorCode, request)
                 }
                 override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
                     if (!request.isForMainFrame || !documentView.usable) return
                     // DSH serves its interactive pairing page at the unauthenticated root with HTTP 401.
-                    if (response.statusCode == 401 && request.url.toString() == launch.root) checkPairing = true
-                    else fail(response.statusCode)
+                    if (response.statusCode == 401 && request.url.toString() == launch.root) {
+                        reconnect.disable()
+                        checkPairing = true
+                    } else fail(response.statusCode, request, response.responseHeaders.orEmpty())
+                }
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    if (!documentView.usable || failed) return
+                    reconnect.disable()
+                    committed()
                 }
                 override fun onPageFinished(view: WebView, url: String) {
                     val documentUrl = url.substringBefore('#')
                     if (!documentView.usable || failed || view.url?.substringBefore('#') != documentUrl) return
+                    reconnect.disable()
                     view.clearHistory()
                     val attempt = navigation
                     fun isCurrent() = documentView.usable && !failed && navigation == attempt &&
@@ -421,7 +465,7 @@ private fun WebDocument(launch: WebLaunch, visible: Boolean, attach: (DeviceWebV
                 }
             }
             attach(this)
-            loadUrl(launch.takeUrl())
+            loadUrl(initialUrl)
         }
     }, update = { view ->
         if (view.usable) {

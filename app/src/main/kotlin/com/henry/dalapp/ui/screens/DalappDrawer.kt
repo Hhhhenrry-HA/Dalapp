@@ -27,13 +27,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -68,24 +70,14 @@ import com.henry.dalapp.R
 import com.henry.dalapp.ui.components.DalappIconButton
 import com.henry.dalapp.ui.components.DalappSpacing
 import com.henry.dalapp.ui.navigation.Route
-import com.henry.dalapp.update.DrawerUpdateFooter
-import com.henry.dalapp.update.UpdateCheckState
-import com.henry.dalapp.update.UpdateDownload
-import com.henry.dalapp.update.UpdateInstallState
-import java.io.File
 
 @Composable
-fun DalappDrawerContent(
+internal fun DalappDrawerContent(
     state: ShellUiState,
     remote: RemoteConnectionState?,
     remoteConnections: List<RemoteConnection>,
-    updateCheckState: UpdateCheckState,
-    updateInstallState: UpdateInstallState,
-    onCheckUpdate: () -> Unit,
-    onStartUpdate: (UpdateDownload) -> Unit,
-    onInstallUpdate: (File) -> Unit,
-    onCancelUpdateDownload: () -> Unit,
-    onOpenDevices: (() -> Unit)?,
+    updateAvailable: Boolean,
+    remoteHint: String?,
     onSelectMode: (String?) -> Unit,
     onSelectConversation: (String) -> Unit,
     onNewChat: () -> Unit,
@@ -108,39 +100,30 @@ fun DalappDrawerContent(
                 .imePadding()
                 .padding(horizontal = DalappSpacing.Page, vertical = DalappSpacing.Medium),
         ) {
-            // 顶部：模式切换（本机 / 远程）与新建按钮
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (onOpenDevices != null) {
-                    TextButton(onClick = onOpenDevices, modifier = Modifier.weight(1f).heightIn(min = DalappSpacing.TouchTarget)) {
-                        Text(stringResource(R.string.web_title), modifier = Modifier.weight(1f, fill = false))
-                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null)
-                    }
-                } else ModeSwitcher(
+            if (remoteHint == null) {
+                ModeSwitcher(
                     localName = state.settings.assistantName,
                     connections = remoteConnections,
                     activeId = remote?.connection?.id,
                     onSelect = onSelectMode,
                     onAddRemote = { onNavigate(Route.RemoteConnect) },
                     onManageRemote = { onNavigate(Route.RemoteConnect) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                Surface(
-                    onClick = if (remote != null) onNewRemoteSession else onNewChat,
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.heightIn(min = DalappSpacing.TouchTarget),
+            }
+            Surface(
+                onClick = if (remote != null) onNewRemoteSession else onNewChat,
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (remote != null) "新会话" else "新对话", style = MaterialTheme.typography.labelMedium)
-                    }
+                    Icon(Icons.Rounded.Add, null, Modifier.size(22.dp))
+                    Text(if (remote != null) "新建会话" else "新建对话", style = MaterialTheme.typography.titleMedium)
                 }
             }
 
@@ -165,20 +148,56 @@ fun DalappDrawerContent(
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                DrawerUpdateFooter(
-                    checkState = updateCheckState,
-                    installState = updateInstallState,
-                    onCheckUpdate = onCheckUpdate,
-                    onStartUpdate = onStartUpdate,
-                    onInstallReady = onInstallUpdate,
-                    onCancelDownload = onCancelUpdateDownload,
-                    modifier = Modifier.weight(1f),
-                )
-                DalappIconButton(Icons.Rounded.Settings, "设置", { onNavigate(Route.Settings) })
+                if (remote == null) {
+                    EnvironmentButton(state, remoteHint, { onNavigate(Route.Environments) }, Modifier.weight(1f))
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                BadgedBox(badge = { if (updateAvailable) Badge() }) {
+                    DalappIconButton(Icons.Rounded.Settings, if (updateAvailable) "设置，有新版本" else "设置",
+                        { onNavigate(Route.Settings) })
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun EnvironmentButton(state: ShellUiState, remoteHint: String?, onClick: () -> Unit, modifier: Modifier) {
+    val environment = state.workspaceStatus
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = colors.surfaceContainerLow,
+        modifier = modifier.heightIn(min = DalappSpacing.TouchTarget),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(Icons.Rounded.Terminal, null, Modifier.size(20.dp), tint = colors.primary)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("执行环境", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    listOfNotNull("手机", "SSH", remoteHint).joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                )
+                if (!environment.ready || environment.kind == EnvironmentKind.SSH_REMOTE) {
+                    Text(
+                        if (environment.ready) "当前 SSH · ${environment.name}" else "${environment.name} · 未就绪",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (environment.ready) colors.primary else colors.error,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Icon(Icons.Rounded.ChevronRight, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
         }
     }
 }
@@ -190,7 +209,7 @@ private sealed interface ConversationDialog {
     data class Delete(override val id: String) : ConversationDialog
 }
 
-/** 本机模式：搜索、本机对话列表、执行环境卡片。 */
+/** 本机对话搜索与列表。 */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ColumnScope.LocalConversations(
@@ -223,7 +242,7 @@ private fun ColumnScope.LocalConversations(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                text = "搜索聊天记录",
+                text = "搜索本机对话",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -286,49 +305,6 @@ private fun ColumnScope.LocalConversations(
                     onDelete = { dialog = ConversationDialog.Delete(conv.id) },
                 )
             }
-        }
-    }
-
-    // 当前执行环境：一眼看到在哪儿跑，点进去切换
-    Surface(
-        onClick = { onNavigate(Route.Environments) },
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp)
-            .heightIn(min = DalappSpacing.TouchTarget),
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Icon(
-                Icons.Rounded.Terminal,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.primary,
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "执行环境",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = if (state.workspaceStatus.kind == EnvironmentKind.SSH_REMOTE) "SSH 服务器 · ${state.workspaceStatus.name}" else "本机",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Text(
-                text = if (state.workspaceStatus.ready) "就绪" else "未就绪",
-                color = if (state.workspaceStatus.ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.labelMedium,
-            )
         }
     }
 

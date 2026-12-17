@@ -8,7 +8,6 @@ import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.env.ToolNames
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -32,7 +31,8 @@ class ToolTimelineTest {
         assertEquals(listOf(first, answer), timeline.rows)
         assertEquals(first.id, timeline.anchor(last.id))
         val group = timeline.activity(first, false, null, null)!!
-        assertTrue(group.succeeded)
+        assertEquals(4, group.rounds)
+        assertTrue(group.steps.all { it.status == ToolOutcomeStatus.SUCCEEDED })
         assertEquals(3200L, group.elapsedMs)
         assertEquals(history.filter { it.role == MessageRole.TOOL }, group.steps.map { it.receipt })
         assertEquals(file, group.steps[2].receipt?.attachments?.single())
@@ -57,22 +57,39 @@ class ToolTimelineTest {
         val approval = timeline.activity(batch, true, call.id, call.id)!!
         assertEquals(listOf(ToolOutcomeStatus.SKIPPED, ToolOutcomeStatus.AWAITING_APPROVAL, ToolOutcomeStatus.PENDING),
             approval.steps.map { it.status })
-        assertEquals(next, approval.current?.batch)
-        assertEquals(ToolOutcomeStatus.RUNNING, timeline.activity(batch, true, call.id, null)!!.current?.status)
+        assertEquals(2, approval.rounds)
+        assertEquals(next, approval.steps[1].batch)
+        assertEquals(ToolOutcomeStatus.RUNNING, timeline.activity(batch, true, call.id, null)!!.steps[1].status)
         val restored = timeline.activity(batch, false, null, null)!!
-        assertNull(restored.current)
+        assertEquals(approval.rounds, restored.rounds)
         assertNull(restored.elapsedMs)
-        assertFalse(restored.succeeded)
-        assertEquals(3, restored.issues.size)
+        assertEquals(3, restored.steps.size)
         assertEquals(ToolOutcomeStatus.UNCONFIRMED, restored.steps.last().status)
     }
 
-    @Test fun failureFollowedBySuccessDoesNotBecomeSuccess() {
+    @Test fun retryCountsBothRoundsAndPreservesEachResult() {
         val timeline = ToolTimeline(listOf(batch, result.copy(toolStatus = ToolOutcomeStatus.FAILED),
             batch.copy(id = "later"), result.copy(id = "ok")))
         val group = timeline.activity(batch, false, null, null)!!
-        assertFalse(group.succeeded)
-        assertEquals(ToolOutcomeStatus.FAILED, group.issues.single().status)
+        assertEquals(2, group.rounds)
+        assertEquals(listOf(ToolOutcomeStatus.FAILED, ToolOutcomeStatus.SUCCEEDED), group.steps.map { it.status })
+    }
+
+    @Test fun aReceiptWithoutACallDoesNotInventARound() {
+        val receipt = ToolTimeline(listOf(result)).activity(result, false, null, null)!!
+        assertEquals(0, receipt.rounds)
+        assertEquals(result, receipt.steps.single().receipt)
+    }
+
+    @Test fun parallelCallsCountAsOneRoundRegardlessOfOutcome() {
+        val parallel = batch.copy(toolCalls = listOf(call, ToolCall("second", ToolNames.LIST_DIR, "{}")))
+        for (status in ToolOutcomeStatus.entries) {
+            val timeline = ToolTimeline(listOf(parallel, result.copy(toolStatus = status),
+                result.copy(id = "second-receipt", toolCallId = "second")))
+            val group = timeline.activity(parallel, false, null, null)!!
+            assertEquals(1, group.rounds)
+            assertEquals(2, group.steps.size)
+        }
     }
 
     @Test fun provisionalArgumentsAndSensitiveCommandTextStayOutOfTargets() {

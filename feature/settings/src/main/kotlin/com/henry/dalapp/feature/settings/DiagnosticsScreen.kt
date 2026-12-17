@@ -56,7 +56,7 @@ fun DiagnosticsScreen(
     val fmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
     SubPageScaffold(
-        title = "诊断与用量",
+        title = "用量与请求日志",
         onBack = onBack,
         actions = {
             if (logs.isNotEmpty()) {
@@ -101,7 +101,7 @@ fun DiagnosticsScreen(
             if (logs.isEmpty()) {
                 item {
                     Text(
-                        "尚无请求记录。发送消息后会在这里记录每次接口状态、耗时、Token 与脱敏快照。",
+                        "暂无请求记录。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -185,4 +185,3 @@ private fun StatCell(label: String, value: String) {
         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
-

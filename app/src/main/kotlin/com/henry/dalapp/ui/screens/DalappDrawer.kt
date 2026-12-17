@@ -16,6 +16,11 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material3.IconButton
+import com.henry.dalapp.storage.ConversationSummary
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -276,20 +281,10 @@ private fun ColumnScope.LocalConversations(
         Text("搜索", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 
-    SectionLabel("对话")
-
+    val (pinned, regular) = remember(state.conversations) { state.conversations.partition { it.pinned } }
     val motion = MaterialTheme.motionScheme
-    LazyColumn(
-        modifier = Modifier.weight(1f),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        if (state.conversations.isEmpty()) {
-            item(key = "empty") {
-                Text("还没有对话", style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(12.dp))
-            }
-        }
-        items(state.conversations, key = { it.id }) { conv ->
+    fun LazyListScope.conversationItems(rows: List<ConversationSummary>) {
+        items(rows, key = { it.id }) { conv ->
             ConversationRow(
                 title = conv.title,
                 pinned = conv.pinned,
@@ -304,6 +299,37 @@ private fun ColumnScope.LocalConversations(
                 onRename = { dialog = ConversationDialog.Rename(conv.id) },
                 onDelete = { dialog = ConversationDialog.Delete(conv.id) },
             )
+        }
+    }
+
+    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+        // Keep the ordinary list reachable even when many conversations are pinned.
+        val split = pinned.isNotEmpty() && regular.isNotEmpty() && maxHeight >= 200.dp
+        val pinnedHeight = maxHeight * 0.45f
+        Column(Modifier.fillMaxWidth()) {
+            if (split) {
+                Column(Modifier.fillMaxWidth().heightIn(max = pinnedHeight)) {
+                    SectionLabel("置顶")
+                    LazyColumn(Modifier.fillMaxWidth()) { conversationItems(pinned) }
+                }
+                SectionLabel("对话")
+            }
+            LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
+                if (!split && pinned.isNotEmpty()) {
+                    item { SectionLabel("置顶") }
+                    conversationItems(pinned)
+                }
+                if (!split && (regular.isNotEmpty() || pinned.isEmpty())) {
+                    item { SectionLabel("对话") }
+                }
+                conversationItems(regular)
+                if (state.conversations.isEmpty()) {
+                    item {
+                        Text("还没有对话", style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(12.dp))
+                    }
+                }
+            }
         }
     }
 
@@ -350,7 +376,7 @@ private fun ColumnScope.LocalConversations(
     }
 }
 
-/** Tap opens; long-press (or the accessibility actions) shows pin, rename and delete. */
+/** Keep the menu independent of the title so a menu tap cannot open the chat. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ConversationRow(
@@ -368,12 +394,13 @@ private fun ConversationRow(
     val pinLabel = stringResource(if (pinned) R.string.drawer_conversation_unpin else R.string.drawer_conversation_pin)
     val renameLabel = stringResource(R.string.drawer_conversation_rename)
     val deleteLabel = stringResource(R.string.drawer_conversation_delete)
-    Box(modifier.fillMaxWidth()) {
+    Row(
+        modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(if (selected) drawerSelected() else Color.Transparent),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(if (selected) drawerSelected() else Color.Transparent)
+            modifier = Modifier.weight(1f)
                 .combinedClickable(
                     role = Role.Tab,
                     onClick = onOpen,
@@ -388,8 +415,8 @@ private fun ConversationRow(
                         CustomAccessibilityAction(deleteLabel) { onDelete(); true },
                     )
                 }
-                .heightIn(min = 44.dp)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .heightIn(min = DalappSpacing.TouchTarget)
+                .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -402,31 +429,29 @@ private fun ConversationRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (pinned) {
-                Icon(
-                    Icons.Rounded.PushPin,
-                    contentDescription = stringResource(R.string.drawer_conversation_pinned),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(14.dp),
+        }
+        Box {
+            IconButton(onClick = { expanded = true }, modifier = Modifier.size(DalappSpacing.TouchTarget)) {
+                Icon(Icons.Rounded.MoreHoriz, stringResource(R.string.drawer_conversation_actions, title),
+                    Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                DropdownMenuItem(
+                    text = { Text(pinLabel) },
+                    leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
+                    onClick = { expanded = false; onPin() },
+                )
+                DropdownMenuItem(
+                    text = { Text(renameLabel) },
+                    leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                    onClick = { expanded = false; onRename() },
+                )
+                DropdownMenuItem(
+                    text = { Text(deleteLabel, color = MaterialTheme.colorScheme.error) },
+                    leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                    onClick = { expanded = false; onDelete() },
                 )
             }
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            DropdownMenuItem(
-                text = { Text(pinLabel) },
-                leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
-                onClick = { expanded = false; onPin() },
-            )
-            DropdownMenuItem(
-                text = { Text(renameLabel) },
-                leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
-                onClick = { expanded = false; onRename() },
-            )
-            DropdownMenuItem(
-                text = { Text(deleteLabel, color = MaterialTheme.colorScheme.error) },
-                leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
-                onClick = { expanded = false; onDelete() },
-            )
         }
     }
 }

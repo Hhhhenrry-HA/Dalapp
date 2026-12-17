@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.environment
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
@@ -72,6 +74,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.henry.dalapp.env.SshAuthType
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.feature.environment.TerminalUiState
@@ -80,6 +83,8 @@ import com.henry.dalapp.ui.components.*
 // -----------------------------------------------------------------------------
 // 1. 执行环境选择与 SSH 服务器管理
 // -----------------------------------------------------------------------------
+
+private data class SshTestFeedback(val id: String, val success: Boolean, val message: String)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -101,7 +106,8 @@ fun EnvironmentsScreen(
         editingSsh = SshEnvironmentConfig(name = "我的 VPS", host = "", port = 22, username = "root")
     }
     var testingId by remember { mutableStateOf<String?>(null) }
-    var testFeedback by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var testFeedback by remember { mutableStateOf<SshTestFeedback?>(null) }
+    var deletingSsh by remember { mutableStateOf<SshEnvironmentConfig?>(null) }
 
     Scaffold(
         topBar = {
@@ -182,14 +188,24 @@ fun EnvironmentsScreen(
                                 }
                             }
 
-                            val feedback = testFeedback?.takeIf { it.first == ssh.id }?.second
-                            if (!feedback.isNullOrBlank()) {
-                                Text(
-                                    text = feedback,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
+                            val feedback = testFeedback?.takeIf { it.id == ssh.id }
+                            if (feedback != null && feedback.message.isNotBlank()) {
+                                val feedbackColor = if (feedback.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                Row(verticalAlignment = Alignment.Top) {
+                                    Icon(
+                                        imageVector = if (feedback.success) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = feedbackColor,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = feedback.message,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = feedbackColor,
+                                    )
+                                }
                             }
 
                             FlowRow(
@@ -203,9 +219,9 @@ fun EnvironmentsScreen(
                                         testingId = ssh.id
                                         onTestSsh(ssh) { res ->
                                             testingId = null
-                                            testFeedback = ssh.id to res.fold(
-                                                onSuccess = { "连接成功：$it" },
-                                                onFailure = { "连接失败：${it.message ?: "未知错误"}" },
+                                            testFeedback = res.fold(
+                                                onSuccess = { SshTestFeedback(ssh.id, true, "连接成功：$it") },
+                                                onFailure = { SshTestFeedback(ssh.id, false, "连接失败：${it.message ?: "未知错误"}") },
                                             )
                                         }
                                     },
@@ -222,7 +238,7 @@ fun EnvironmentsScreen(
                                 IconButton(onClick = { editingSsh = ssh }) {
                                     Icon(Icons.Rounded.Edit, contentDescription = "编辑", modifier = Modifier.size(18.dp))
                                 }
-                                IconButton(onClick = { onDeleteSsh(ssh.id) }) {
+                                IconButton(onClick = { deletingSsh = ssh }) {
                                     Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", modifier = Modifier.size(18.dp))
                                 }
                             }
@@ -231,6 +247,24 @@ fun EnvironmentsScreen(
                 }
             }
         }
+    }
+
+    deletingSsh?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingSsh = null },
+            title = { Text("删除 SSH 服务器？") },
+            text = { Text("将删除「${target.name}」保存的主机、密码和私钥，无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteSsh(target.id)
+                    if (testFeedback?.id == target.id) testFeedback = null
+                    deletingSsh = null
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingSsh = null }) { Text("取消") }
+            },
+        )
     }
 
     editingSsh?.let { initial ->
@@ -243,9 +277,15 @@ fun EnvironmentsScreen(
         var privateKey by remember(initial) { mutableStateOf(initial.privateKeyPem) }
         var passphrase by remember(initial) { mutableStateOf(initial.passphrase) }
         var rootDir by remember(initial) { mutableStateOf(initial.remoteRootDir) }
+        var confirmDiscard by remember(initial) { mutableStateOf(false) }
+        val isDirty = name != initial.name || host != initial.host || portText != initial.port.toString() ||
+            username != initial.username || authType != initial.authType || password != initial.password ||
+            privateKey != initial.privateKeyPem || passphrase != initial.passphrase || rootDir != initial.remoteRootDir
 
         AlertDialog(
-            onDismissRequest = { editingSsh = null },
+            // 有改动时点外部不关闭；按返回先确认，避免误丢私钥和口令。
+            onDismissRequest = { if (isDirty) confirmDiscard = true else editingSsh = null },
+            properties = DialogProperties(dismissOnClickOutside = !isDirty),
             title = { Text("配置 SSH 服务器") },
             text = {
                 Column(
@@ -325,6 +365,24 @@ fun EnvironmentsScreen(
                 TextButton(onClick = { editingSsh = null }) { Text("取消") }
             },
         )
+
+        // 放在表单之后，确保确认框叠在表单上方。
+        if (confirmDiscard) {
+            AlertDialog(
+                onDismissRequest = { confirmDiscard = false },
+                title = { Text("放弃更改？") },
+                text = { Text("填写的服务器信息（含密码和私钥）不会保存。") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmDiscard = false
+                        editingSsh = null
+                    }) { Text("放弃", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmDiscard = false }) { Text("继续编辑") }
+                },
+            )
+        }
     }
 }
 
@@ -360,6 +418,28 @@ fun TerminalScreen(
         onDispose { onCloseSession() }
     }
 
+    // 离开页面会关闭会话，已连接或连接中时先确认。
+    var confirmClose by remember { mutableStateOf(false) }
+    val sessionActive = state.isConnected || state.isConnecting
+    val requestBack: () -> Unit = { if (sessionActive) confirmClose = true else onBack() }
+    BackHandler(enabled = sessionActive) { confirmClose = true }
+    if (confirmClose) {
+        AlertDialog(
+            onDismissRequest = { confirmClose = false },
+            title = { Text("关闭终端会话？") },
+            text = { Text("离开后会断开连接，正在运行的命令会被终止。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClose = false
+                    onBack()
+                }) { Text("关闭并离开", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClose = false }) { Text("留在终端") }
+            },
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -381,7 +461,7 @@ fun TerminalScreen(
                     }
                 },
                 navigationIcon = {
-                    DalappIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", onBack)
+                    DalappIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", requestBack)
                 },
                 actions = {
                     DalappIconButton(Icons.Rounded.Refresh, "重新连接", onConnect)

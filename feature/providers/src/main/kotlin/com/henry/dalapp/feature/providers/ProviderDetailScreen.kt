@@ -6,13 +6,24 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.IconButton
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Button
@@ -23,18 +34,22 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.ModelCapabilitiesInference
@@ -63,8 +78,12 @@ internal fun ProviderDetailScreen(
     activePresetId: String?,
     saving: Boolean,
     saveFailed: Boolean,
+    dirty: Boolean,
+    saveRequested: Boolean,
+    onSaveRequestHandled: () -> Unit,
     onChange: (ProviderProfile) -> Unit,
     onBack: () -> Unit,
+    onEditConnection: () -> Unit,
     onNext: () -> Unit,
     onSaveOnly: (ProviderProfile) -> Unit,
     onSaveAndUse: (ProviderProfile, ProviderModel) -> Unit,
@@ -86,6 +105,13 @@ internal fun ProviderDetailScreen(
     }
 
     fun saveOnly() = withValidConnection(onSaveOnly)
+
+    LaunchedEffect(saveRequested) {
+        if (saveRequested) {
+            onSaveRequestHandled()
+            saveOnly()
+        }
+    }
 
     fun fetch() = withValidConnection { profile ->
         fetchNotice = null
@@ -150,12 +176,20 @@ internal fun ProviderDetailScreen(
     }
 
     val fetching = fetchJob != null
+    val snackbar = remember { SnackbarHostState() }
+    val removedMessage = stringResource(R.string.providers_model_removed)
+    val undoLabel = stringResource(R.string.providers_undo)
+    val canSave = !saving && !fetching && if (isSaved) dirty else draft.models.isNotEmpty()
     BackHandler(enabled = showModels && !saving, onBack = ::goBack)
     ProvidersPage(
         title = if (showModels) R.string.providers_step_models else R.string.providers_step_connection,
         onBack = ::goBack,
         backEnabled = !saving,
         saveFailed = saveFailed,
+        snackbarHostState = snackbar,
+        bottomBar = if (showModels) {
+            { SaveBar(dirty = dirty && !saving, enabled = canSave, onSave = ::saveOnly) }
+        } else null,
     ) { padding ->
         key(showModels) {
             LazyColumn(
@@ -179,11 +213,11 @@ internal fun ProviderDetailScreen(
                                 Text(stringResource(R.string.providers_add_manual))
                             }
                             TextButton(
-                                onClick = { fetchJob?.cancel(); onBack() },
+                                onClick = { fetchJob?.cancel(); onEditConnection() },
                                 enabled = !saving,
                                 modifier = providerActionModifier,
                             ) { Text(stringResource(R.string.providers_edit_connection)) }
-                            if (draft.models.isEmpty()) ProviderHint(R.string.providers_models_needed)
+                            ProviderHint(if (draft.models.isEmpty()) R.string.providers_models_needed else R.string.providers_tap_to_use)
                         } else {
                             ConnectionForm(draft, invalidAddress, enabled = !saving, onChange = ::changeConnection)
                             Button(onClick = { withValidConnection { onNext() } }, enabled = !saving, modifier = providerActionModifier) {
@@ -194,32 +228,23 @@ internal fun ProviderDetailScreen(
                 }
                 if (showModels) {
                     items(draft.models, key = { it.id }) { model ->
-                        Column(Modifier.providersContentPadding()) {
-                            ProviderPanel {
-                                ModelTitle(model, active = model.id == activePresetId)
-                                ModelCapabilityBadgesRow(model)
-                                Button(
-                                    onClick = { withValidConnection { onSaveAndUse(it, model) } },
-                                    enabled = !saving && !fetching,
-                                    modifier = providerActionModifier,
-                                ) { Text(stringResource(R.string.providers_save_and_chat)) }
-                                ModelEditActions(
-                                    model = model,
-                                    enabled = !saving && !fetching,
-                                    onEdit = { editingModel = model },
-                                    onRemove = { onChange(draft.copy(models = draft.models.filterNot { it.id == model.id })) },
-                                )
-                            }
-                        }
-                    }
-                }
-                if (isSaved) {
-                    item {
-                        Column(Modifier.providersContentPadding()) {
-                            TextButton(onClick = ::saveOnly, enabled = !saving && !fetching, modifier = providerActionModifier) {
-                                Text(stringResource(R.string.providers_save_only))
-                            }
-                        }
+                        ModelChoiceCard(
+                            model = model,
+                            active = model.id == activePresetId,
+                            enabled = !saving && !fetching,
+                            onUse = { withValidConnection { onSaveAndUse(it, model) } },
+                            onEdit = { editingModel = model },
+                            onRemove = {
+                                val before = draft
+                                onChange(draft.copy(models = draft.models.filterNot { it.id == model.id }))
+                                scope.launch {
+                                    val result = snackbar.showSnackbar(
+                                        removedMessage.format(model.effectiveDisplayName()), undoLabel, duration = SnackbarDuration.Short,
+                                    )
+                                    if (result == SnackbarResult.ActionPerformed) onChange(before)
+                                }
+                            },
+                        )
                     }
                 }
             }
@@ -228,6 +253,79 @@ internal fun ProviderDetailScreen(
 }
 
 internal val providerActionModifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp)
+
+/** "Use" is an explicit button so editing or removing can never save and leave by accident. */
+@Composable
+private fun ModelChoiceCard(
+    model: ProviderModel,
+    active: Boolean,
+    enabled: Boolean,
+    onUse: () -> Unit,
+    onEdit: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    val name = model.effectiveDisplayName()
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.providersContentPadding().fillMaxWidth(),
+    ) {
+        Row(Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ModelTitle(model, active)
+                ModelCapabilityBadgesRow(model)
+            }
+            if (!active) {
+                FilledTonalButton(
+                    onClick = onUse,
+                    enabled = enabled,
+                    modifier = Modifier.sizeIn(minHeight = 48.dp).semantics {
+                        contentDescription = "保存并使用「$name」"
+                    },
+                ) { Text(stringResource(R.string.providers_use_model)) }
+            }
+            Box {
+                IconButton(onClick = { menu = true }, enabled = enabled, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
+                    Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.providers_model_actions, name))
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.providers_edit_model)) },
+                        leadingIcon = { Icon(Icons.Rounded.Edit, null) },
+                        onClick = { menu = false; onEdit() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.providers_remove), color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
+                        onClick = { menu = false; onRemove() },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SaveBar(dirty: Boolean, enabled: Boolean, onSave: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 3.dp) {
+        Row(
+            Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                if (dirty) stringResource(R.string.providers_unsaved) else "",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            Button(onClick = onSave, enabled = enabled, modifier = Modifier.sizeIn(minWidth = 112.dp, minHeight = 48.dp)) {
+                Text(stringResource(R.string.providers_save))
+            }
+        }
+    }
+}
 
 @Composable
 private fun ConnectionForm(

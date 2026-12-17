@@ -16,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -126,7 +127,7 @@ internal fun ManualModelEditor(existingIds: Set<String>, onBack: () -> Unit, onA
     val cleanId = id.trim()
     val duplicate = cleanId in existingIds
 
-    ModelEditorPage(R.string.providers_add_manual, onBack) {
+    ModelEditorPage(R.string.providers_add_manual, onBack, dirty = id.isNotBlank() || alias.isNotBlank()) {
         ModelIdentityFields(id, { id = it }, alias, { alias = it }, duplicate)
         Button(
             onClick = { onAdd(ModelCapabilitiesInference.inferProviderModel(cleanId).withAlias(alias)) },
@@ -148,7 +149,9 @@ internal fun ModelMetadataEditor(initial: ProviderModel, existingIds: Set<String
     val cleanId = model.modelId.trim()
     val duplicate = cleanId in existingIds
 
-    ModelEditorPage(R.string.providers_edit_model, onBack) {
+    val dirty = model != initial || contextText != initial.contextLength.toString() ||
+        outputText != initial.maxOutputTokens.toString() || temperatureText != initial.temperature?.toString().orEmpty()
+    ModelEditorPage(R.string.providers_edit_model, onBack, dirty) {
         ModelIdentityFields(
             id = model.modelId,
             onIdChange = { model = model.copy(modelId = it) },
@@ -210,10 +213,32 @@ internal fun ModelMetadataEditor(initial: ProviderModel, existingIds: Set<String
 }
 
 @Composable
-private fun ModelEditorPage(title: Int, onBack: () -> Unit, content: @Composable () -> Unit) {
+private fun ModelEditorPage(title: Int, onBack: () -> Unit, dirty: Boolean, content: @Composable () -> Unit) {
     val focus = LocalFocusManager.current
-    BackHandler(onBack = onBack)
-    ProvidersPage(title, onBack = { focus.clearFocus(); onBack() }) { padding ->
+    var confirm by remember { mutableStateOf(false) }
+    fun leave() {
+        focus.clearFocus()
+        if (dirty) confirm = true else onBack()
+    }
+    BackHandler(onBack = ::leave)
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text(stringResource(R.string.providers_discard_title)) },
+            text = { Text(stringResource(R.string.providers_discard_model_body)) },
+            confirmButton = {
+                TextButton(onClick = { confirm = false }, modifier = Modifier.sizeIn(minHeight = 48.dp)) {
+                    Text(stringResource(R.string.providers_keep_editing))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirm = false; onBack() }, modifier = Modifier.sizeIn(minHeight = 48.dp)) {
+                    Text(stringResource(R.string.providers_discard), color = MaterialTheme.colorScheme.error)
+                }
+            },
+        )
+    }
+    ProvidersPage(title, onBack = ::leave) { padding ->
         Column(
             modifier = Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),

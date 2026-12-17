@@ -1,18 +1,19 @@
 package com.henry.dalapp.feature.remote
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -39,10 +40,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.dsh.DshLinkStatus
+import com.henry.dalapp.ui.components.DalappSpacing
 
 /**
  * 侧栏顶部的模式切换：本机，或某台保存过的远程 AI（显示用户起的名字）。
@@ -67,7 +70,9 @@ fun ModeSwitcher(
             color = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
             Row(
-                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                modifier = Modifier
+                    .heightIn(min = DalappSpacing.TouchTarget)
+                    .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
@@ -98,7 +103,7 @@ fun ModeSwitcher(
                 ModeItem(
                     icon = Icons.Rounded.Computer,
                     title = c.name,
-                    subtitle = "远程 · ${c.endpoint.root.substringAfter("://")}",
+                    subtitle = null,
                     selected = c.id == activeId,
                     onClick = { open = false; onSelect(c.id) },
                 )
@@ -124,7 +129,7 @@ fun ModeSwitcher(
 private fun ModeItem(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
-    subtitle: String,
+    subtitle: String?,
     selected: Boolean,
     onClick: () -> Unit,
 ) {
@@ -134,7 +139,9 @@ private fun ModeItem(
         text = {
             Column {
                 Text(title, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (subtitle != null) {
+                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         },
         onClick = onClick,
@@ -177,8 +184,9 @@ fun LazyListScope.remoteSessionItems(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
                 .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
-                .clickable { onOpen(session.id) }
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .selectable(selected = selected, role = Role.Tab, onClick = { onOpen(session.id) })
+                .heightIn(min = DalappSpacing.TouchTarget)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {

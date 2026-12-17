@@ -63,7 +63,7 @@ internal fun EnvironmentChoices(
         item { SectionTitle("本机助手", "切换工作区，继续当前对话。") }
         item {
             WorkspaceChoice(
-                title = "手机工作区", icon = Icons.Rounded.Smartphone, active = phoneSelected,
+                title = "本机工作区", icon = Icons.Rounded.Smartphone, active = phoneSelected,
                 onClick = onPhone, onOpenTerminal = onOpenTerminal, onOpenFiles = onOpenFiles,
             )
         }

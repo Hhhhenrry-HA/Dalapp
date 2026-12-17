@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.settings
 
+import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,6 +34,7 @@ fun SettingsScreen(
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
     onBack: () -> Unit,
 ) {
+    val dynamicColorSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     SubPageScaffold("外观与交互", onBack) { padding ->
         LazyColumn(
             modifier = Modifier
@@ -55,11 +57,14 @@ fun SettingsScreen(
                         }
                     }
 
-                    DalappSwitchRow(
-                        title = "壁纸取色（Android 12+）",
-                        checked = settings.dynamicColor,
-                        onCheckedChange = { v -> onUpdate { it.copy(dynamicColor = v) } },
-                    )
+                    // DalappSwitchRow 不支持 enabled，低于 Android 12 时直接隐藏该开关。
+                    if (dynamicColorSupported) {
+                        DalappSwitchRow(
+                            title = "壁纸取色",
+                            checked = settings.dynamicColor,
+                            onCheckedChange = { v -> onUpdate { it.copy(dynamicColor = v) } },
+                        )
+                    }
 
                     DalappSwitchRow(
                         title = "深色模式使用纯黑背景",
@@ -67,7 +72,7 @@ fun SettingsScreen(
                         onCheckedChange = { v -> onUpdate { it.copy(amoledDark = v) } },
                     )
 
-                    if (!settings.dynamicColor) {
+                    if (!settings.dynamicColor || !dynamicColorSupported) {
                         Text("静态色板", style = MaterialTheme.typography.labelMedium)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
                             StaticPalette.entries.forEach { pal ->

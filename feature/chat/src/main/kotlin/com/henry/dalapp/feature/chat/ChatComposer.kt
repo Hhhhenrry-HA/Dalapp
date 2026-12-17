@@ -291,7 +291,7 @@ private fun ComposerPermission(mode: ApprovalMode, target: Dp, onClick: () -> Un
     ) {
         Surface(
             shape = CircleShape,
-            color = if (automatic) colors.tertiaryContainer else colors.surfaceContainer,
+            color = if (automatic) colors.tertiaryContainer else colors.surfaceContainerHigh,
             contentColor = if (automatic) colors.onTertiaryContainer else colors.onSurfaceVariant,
         ) {
             Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {

@@ -366,7 +366,12 @@ class MainActivity : ComponentActivity() {
                             activeEnvironmentId = activeId,
                             sshEnvironments = sshEnvs,
                             remoteAssistants = listOfNotNull(chooseDevice?.let { entry ->
-                                RemoteAssistantEntry(stringResource(entry.label), "DeepSeek Harness", entry.open)
+                                // Title names the thing, detail gives its state; no "DSH"/product jargon.
+                                RemoteAssistantEntry(
+                                    "电脑上的助手",
+                                    if (entry.label == R.string.web_sign_in_dsh) "尚未连接" else "选择要打开的电脑",
+                                    entry.open,
+                                )
                             }),
                             onSelectEnvironment = vm::select,
                             onSaveSsh = vm::saveSsh,

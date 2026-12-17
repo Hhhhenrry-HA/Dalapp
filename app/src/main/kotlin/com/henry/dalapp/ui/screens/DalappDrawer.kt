@@ -33,6 +33,10 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -153,7 +157,7 @@ internal fun DalappDrawerContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (remote == null) {
-                    EnvironmentButton(state, remoteHint, { onNavigate(Route.Environments) }, Modifier.weight(1f))
+                    EnvironmentButton(state, { onNavigate(Route.Environments) }, Modifier.weight(1f))
                 } else {
                     Spacer(Modifier.weight(1f))
                 }
@@ -167,37 +171,44 @@ internal fun DalappDrawerContent(
 }
 
 @Composable
-private fun EnvironmentButton(state: ShellUiState, remoteHint: String?, onClick: () -> Unit, modifier: Modifier) {
+private fun EnvironmentButton(state: ShellUiState, onClick: () -> Unit, modifier: Modifier) {
     val environment = state.workspaceStatus
     val colors = MaterialTheme.colorScheme
+    val icon = when (environment.kind) {
+        EnvironmentKind.LOCAL_WORKSPACE -> Icons.Rounded.PhoneAndroid
+        EnvironmentKind.LOCAL_LINUX -> Icons.Rounded.Terminal
+        EnvironmentKind.SSH_REMOTE -> Icons.Rounded.Dns
+    }
+    // Avoid "本机工作区 / 本机工作区" when the environment keeps its default name.
+    val kind = environment.kind.labelZh.takeIf { it != environment.name }
+    val status = if (environment.ready) kind ?: "已就绪" else listOfNotNull(kind, "未就绪").joinToString(" · ")
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(16.dp),
         color = colors.surfaceContainerLow,
-        modifier = modifier.heightIn(min = DalappSpacing.TouchTarget),
+        modifier = modifier.heightIn(min = DalappSpacing.TouchTarget)
+            .semantics(mergeDescendants = true) { contentDescription = "执行环境：${environment.name}，$status" },
     ) {
         Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            Modifier.padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Icon(Icons.Rounded.Terminal, null, Modifier.size(20.dp), tint = colors.primary)
+            Icon(icon, null, Modifier.size(22.dp), tint = if (environment.ready) colors.primary else colors.error)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("执行环境", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    listOfNotNull("手机", "SSH", remoteHint).joinToString(" · "),
-                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                    environment.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                if (!environment.ready || environment.kind == EnvironmentKind.SSH_REMOTE) {
-                    Text(
-                        if (environment.ready) "当前 SSH · ${environment.name}" else "${environment.name} · 未就绪",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (environment.ready) colors.primary else colors.error,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (environment.ready) colors.onSurfaceVariant else colors.error,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
             }
-            Icon(Icons.Rounded.ChevronRight, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+            Icon(Icons.Rounded.ChevronRight, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
         }
     }
 }

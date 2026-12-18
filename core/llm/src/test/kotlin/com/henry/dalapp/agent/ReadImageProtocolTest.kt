@@ -97,7 +97,7 @@ class ReadImageProtocolTest {
     }
 
     private fun wireParts(provider: ProviderType, messages: List<AgentMessage>, vision: Boolean = true): List<Wire> {
-        val preset = ModelPreset(provider = provider, model = "test-model", supportsVision = vision)
+        val preset = ModelPreset(name = "Test", provider = provider, model = "test-model", supportsVision = vision)
         val body = DirectLlmClient.adapterFor(provider).buildBody(LlmChatRequest(preset, "", messages))
         return buildList {
             fun dataUrl(url: String) = Wire.Image(url.substringAfter("data:").substringBefore(";base64,"), url.substringAfter(";base64,"))

@@ -4,7 +4,8 @@
 
 ## 2026-12-19 · #81 / #82 开发分支验证
 
-- 在 `feat/deliver-response` 验证以下两项。`Verify Dalapp` 结果待记录；不推送 `main`、不打标签或正式发布。
+- `feat/deliver-response` 提交 `82db8c381b5ed6d3079efeaa81a739b80cba1b04` 的 [Verify Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50334317308) 已通过单测、未签名 Release 与 Debug 构建；[Debug APK](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50334317308/artifacts/17243158628) 已上传（临时产物）。未推送 `main`、未打标签、未正式发布。
+- 下一步用 Debug 包真机验收下列两项。云端通过不等于真实 SSH、锁屏通知或同设备升级路径已验证；升级验收需要同应用 ID 且同签名的新旧安装包。
 
 ## 2026-12-18 · 本机助手与默认工作区（待验收）
 

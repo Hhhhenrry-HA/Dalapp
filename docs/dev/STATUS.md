@@ -1,6 +1,11 @@
 # 当前状态
 
-最后更新于 2026-12-18（通用文件工具与本机记忆、本机联网与上下文用量、聊天附件与楼层操作、答复交付与按渠道独立保存配置，开发分支云端待验证，见[蓝图进度清单](BLUEPRINT.md#6-分阶段路线图)）
+最后更新于 2026-12-18（Dalapp v0.0.12 已发布，见下方发行记录和[蓝图进度清单](BLUEPRINT.md#6-分阶段路线图)）
+
+## 2026-12-18 · [v0.0.12 正式发布](https://github.com/Hhhhenrry-HA/Dalapp/releases/tag/v0.0.12)
+
+- 发行范围见[更新说明](../releases/v0.0.12.md)。发布提交 `93f792ce06daa74e5af1617a72c8e906371ab243` 的[开发分支验证](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50284507586)通过单测、未签名 Release 与 Debug 构建；同一提交的[正式发布流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50286041455)通过，已核实正式签名 APK 上架。下面同日条目记录发布前的开发过程。
+- 尚未做真机或真实 SSH 验证。OpenSSH 目录重命名仍有[并发抢占目标的已知限制](DECISIONS.md#79-文件批次与读图回放2026-12-18)。
 
 ## 2026-12-18 · 通用文件工具与本机记忆（`feat/deliver-response`，未提交）
 

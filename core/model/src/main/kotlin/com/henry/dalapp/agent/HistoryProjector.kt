@@ -17,7 +17,9 @@ object HistoryProjector {
             (it.content.isNotBlank() || it.compaction != null)
     }
 
-    fun isRecord(message: AgentMessage) = message.role != MessageRole.NOTICE && message.role != MessageRole.CHECKPOINT
+    fun isRecord(message: AgentMessage) =
+        (message.role != MessageRole.NOTICE && message.role != MessageRole.CHECKPOINT) ||
+            DeliverResponseProtocol.isChecklistNotice(message)
 
     /** A user retained across an in-turn cut is replayed before the intact tool batches that follow the cut. */
     fun activeSlice(messages: List<AgentMessage>, preset: ModelPreset? = null): List<AgentMessage> {
@@ -67,7 +69,12 @@ object HistoryProjector {
             pendingCalls.clear()
         }
         for (message in slice) when (message.role) {
-            MessageRole.NOTICE -> Unit
+            MessageRole.NOTICE -> {
+                if (DeliverResponseProtocol.isChecklistNotice(message)) {
+                    closeOpenBatch()
+                    result.add(AgentMessage(id = message.id, role = MessageRole.USER, content = message.content))
+                }
+            }
             MessageRole.CHECKPOINT -> {
                 val context = buildList {
                     if (message.content.isNotBlank()) add("[历史上下文摘要]\n${message.content}")

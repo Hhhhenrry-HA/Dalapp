@@ -87,9 +87,9 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.attribute.BasicFileAttributes
 import java.io.File
 
-private enum class WorkspaceTab(val label: String) {
+internal enum class WorkspaceTab(val label: String) {
     FILES("文件"),
-    MEMORIES("记忆"),
+    MEMORIES("本机记忆"),
 }
 
 private sealed interface WorkspaceRemoval {
@@ -111,22 +111,26 @@ fun WorkspaceScreen(
     listEntries: (String) -> List<File>,
     listRemoteEntries: suspend (EnvironmentStatus, String) -> List<SshRemoteWorkspace.RemoteEntry>,
     searchFiles: (String) -> List<File>,
-    readFile: (String) -> String?,
+    readFile: suspend (String) -> String?,
     saveFile: suspend (String, String, String?) -> Boolean,
-    createDirectory: (String) -> Boolean,
-    renameEntry: (String, String) -> Boolean,
+    createDirectory: suspend (String) -> Boolean,
+    renameEntry: suspend (String, String) -> Boolean,
     deleteEntry: suspend (String, BasicFileAttributes) -> Boolean,
     saveMemory: suspend (String, String, String?) -> Boolean,
     deleteMemory: suspend (MemoryDocEntity) -> Boolean,
     onQuoteToChat: (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    if (status.kind == EnvironmentKind.SSH_REMOTE) {
-        androidx.compose.runtime.key(status) { SshWorkspaceScreen(status, listRemoteEntries, onBack) }
+    var activeTab by remember(status.id) { mutableStateOf(WorkspaceTab.FILES) }
+    var currentDir by remember(status.id) { mutableStateOf("") }
+    if (status.kind == EnvironmentKind.SSH_REMOTE && activeTab == WorkspaceTab.FILES) {
+        androidx.compose.runtime.key(status) {
+            SshWorkspaceScreen(status, listRemoteEntries, currentDir, { currentDir = it }, onBack) {
+                activeTab = WorkspaceTab.MEMORIES
+            }
+        }
         return
     }
-    var activeTab by remember { mutableStateOf(WorkspaceTab.FILES) }
-    var currentDir by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
     var refreshTick by remember { mutableIntStateOf(0) }
 
@@ -197,7 +201,7 @@ fun WorkspaceScreen(
     }
 
     val clipboard = LocalClipboardManager.current
-    val rootCanonical = remember(status.rootPath) { File(status.rootPath).canonicalFile }
+    val rootCanonical by remember(status.rootPath) { lazy { File(status.rootPath).canonicalFile } }
 
     fun relativeOf(file: File): String =
         runCatching { rootCanonical.toPath().relativize(file.canonicalFile.toPath()).toString().replace('\\', '/') }
@@ -389,6 +393,23 @@ fun WorkspaceScreen(
     }
 
     // 主工作区浏览页（文件 / 记忆双模式 + 目录层级 + 搜索 + 操作菜单）
+    var requestedRead by remember(status, activeTab, currentDir, searchQuery) { mutableStateOf<String?>(null) }
+    val deliveryAction = stringResource(DesignR.string.delivery_workspace_action)
+    LaunchedEffect(requestedRead) {
+        val path = requestedRead ?: return@LaunchedEffect
+        val content = readFile(path)
+        if (requestedRead != path) return@LaunchedEffect
+        requestedRead = null
+        if (content == null) {
+            errorMessage = "无法以文本打开 $path。可在文件菜单中选择“$deliveryAction”。"
+        } else {
+            openedFilePath = path
+            openedFileIsMemory = false
+            fileOriginalContent = content
+            fileDraftContent = content
+            isEditingFile = false
+        }
+    }
     val entries = remember(activeTab, currentDir, searchQuery, refreshTick, pendingDeletion) {
         if (activeTab == WorkspaceTab.FILES) {
             val pendingEntry = pendingDeletion as? WorkspaceRemoval.Entry
@@ -489,16 +510,7 @@ fun WorkspaceScreen(
                                 if (isDir) {
                                     currentDir = rel
                                 } else {
-                                    val content = readFile(rel)
-                                    if (content == null) {
-                                        errorMessage = "无法打开 $rel。请检查文件是否仍可读取。"
-                                    } else {
-                                        openedFilePath = rel
-                                        openedFileIsMemory = false
-                                        fileOriginalContent = content
-                                        fileDraftContent = content
-                                        isEditingFile = false
-                                    }
+                                    requestedRead = rel
                                 }
                             },
                             shape = RoundedCornerShape(16.dp),
@@ -713,9 +725,13 @@ fun WorkspaceScreen(
                 Button(
                     enabled = dirDraft.isNotBlank(),
                     onClick = {
-                        createDirectory(dirDraft)
-                        showNewDirDialog = false
-                        refreshTick++
+                        val path = dirDraft
+                        scope.launch {
+                            if (createDirectory(path)) {
+                                showNewDirDialog = false
+                                refreshTick++
+                            }
+                        }
                     },
                 ) { Text("创建") }
             },
@@ -744,9 +760,13 @@ fun WorkspaceScreen(
                 Button(
                     enabled = newPath.isNotBlank() && newPath != oldPath,
                     onClick = {
-                        renameEntry(oldPath, newPath)
-                        renamingPath = null
-                        refreshTick++
+                        val target = newPath
+                        scope.launch {
+                            if (renameEntry(oldPath, target)) {
+                                renamingPath = null
+                                refreshTick++
+                            }
+                        }
                     },
                 ) { Text("确定") }
             },

@@ -6,6 +6,9 @@ import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ThoughtBlock
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.agent.WEB_FETCH_TOOL
+import com.henry.dalapp.agent.WEB_READ_MORE_TOOL
+import com.henry.dalapp.agent.WEB_SEARCH_TOOL
 import com.henry.dalapp.env.ToolNames
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -89,6 +92,49 @@ class ToolTimelineTest {
             val group = timeline.activity(parallel, false, null, null)!!
             assertEquals(1, group.rounds)
             assertEquals(2, group.steps.size)
+        }
+    }
+
+    @Test fun mixedWebFetchCountsActualResultsWithoutChangingTheStoredOutcome() {
+        val webCall = call.copy(name = WEB_FETCH_TOOL,
+            argumentsJson = """{"urls":["https://a.invalid","https://b.invalid","https://a.invalid","https://c.invalid"]}""")
+        val webBatch = batch.copy(toolCalls = listOf(webCall))
+        val mixed = result.copy(toolName = WEB_FETCH_TOOL, content = """
+            {"ok":true,"results":[{"url":"https://a.invalid","content":"page with \"failures\" in its text"}],
+            "failures":[{"url":"https://b.invalid","error":"HTTP 404"},{"url":"https://c.invalid","error":"HTTP 503"}]}
+        """.trimIndent())
+        val step = ToolTimeline(listOf(webBatch, mixed)).activity(webBatch, false, null, null)!!.steps.single()
+        assertEquals(PartialWebFetch(succeeded = 1, failed = 2), step.partialWebFetch())
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, step.status)
+        assertEquals(mixed, step.receipt)
+    }
+
+    @Test fun onlySuccessfulWebFetchWithBothResultAndFailureRecordsIsPartial() {
+        val mixed = """{"ok":true,"results":[{}],"failures":[{}]}"""
+        val ordinaryReceipts = listOf(
+            """{"ok":true,"results":[{"content":"mentions \"failures\""}]}""",
+            """{"ok":true,"results":[{}],"failures":[]}""",
+            """{"ok":true,"url":"https://a.invalid","content":"old receipt"}""",
+            """{"ok":true,"results":[{}],"failures":[null]}""",
+            """{"ok":true,"results":[],"failures":[{}]}""",
+            """{"ok":true,"results":[{}],"failures":"broken"}""",
+            """{"ok":true,"failures":[""",
+        )
+        fun projected(name: String, content: String, status: ToolOutcomeStatus): ToolStep {
+            val parent = batch.copy(toolCalls = listOf(call.copy(name = name)))
+            val receipt = result.copy(toolName = name, content = content, toolStatus = status)
+            return ToolTimeline(listOf(parent, receipt)).activity(parent, false, null, null)!!.steps.single()
+        }
+        for (content in ordinaryReceipts) {
+            val step = projected(WEB_FETCH_TOOL, content, ToolOutcomeStatus.SUCCEEDED)
+            assertNull(step.partialWebFetch())
+            assertEquals(ToolOutcomeStatus.SUCCEEDED, step.status)
+        }
+        val failed = projected(WEB_FETCH_TOOL, """{"ok":false,"results":[],"failures":[{}]}""", ToolOutcomeStatus.FAILED)
+        assertNull(failed.partialWebFetch())
+        assertEquals(ToolOutcomeStatus.FAILED, failed.status)
+        for (name in listOf(WEB_READ_MORE_TOOL, WEB_SEARCH_TOOL, ToolNames.MEMORY_READ)) {
+            assertNull(projected(name, mixed, ToolOutcomeStatus.SUCCEEDED).partialWebFetch())
         }
     }
 

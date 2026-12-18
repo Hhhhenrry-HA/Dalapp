@@ -33,7 +33,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.heading
@@ -59,8 +61,8 @@ fun MemoryAndPersonaScreen(
     memories: List<MemoryDocEntity>,
     onSearchMemories: suspend (String) -> List<MemoryDocEntity>,
     onSavePersona: (String, String) -> Unit,
-    onSaveMemory: (String, String) -> Unit,
-    onDeleteMemory: (String) -> Unit,
+    onSaveMemory: suspend (String, String, String?) -> Boolean,
+    onDeleteMemory: (MemoryDocEntity) -> Unit,
     onBack: () -> Unit,
 ) {
     var nameDraft by remember { mutableStateOf(settings.assistantName) }
@@ -228,7 +230,7 @@ fun MemoryAndPersonaScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        onDeleteMemory(doc.path)
+                        onDeleteMemory(doc)
                         pendingDelete = null
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
@@ -263,8 +265,15 @@ fun MemoryAndPersonaScreen(
         var pathDraft by remember(edit) { mutableStateOf(edit.path) }
         var bodyDraft by remember(edit) { mutableStateOf(edit.body) }
         var discardEdit by remember(edit) { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
+        var saving by remember(edit) { mutableStateOf(false) }
+        var failed by remember(edit) { mutableStateOf(false) }
         val editDirty = pathDraft != edit.path || bodyDraft != edit.body
-        val closeEdit: () -> Unit = { if (editDirty) discardEdit = true else editingDoc = null }
+        val closeEdit: () -> Unit = {
+            if (!saving) {
+                if (editDirty) discardEdit = true else editingDoc = null
+            }
+        }
         AlertDialog(
             onDismissRequest = closeEdit,
             properties = DialogProperties(dismissOnClickOutside = !editDirty),
@@ -273,34 +282,47 @@ fun MemoryAndPersonaScreen(
                 DalappDialogBody {
                     OutlinedTextField(
                         value = pathDraft,
-                        onValueChange = { pathDraft = it },
+                        onValueChange = { pathDraft = it; failed = false },
                         label = { Text("相对路径 (.md)") },
                         supportingText = if (!edit.isNew) { { Text("已有记忆不能改路径") } } else null,
-                        readOnly = !edit.isNew,
+                        readOnly = !edit.isNew || saving,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = bodyDraft,
                         onValueChange = { bodyDraft = it },
+                        readOnly = saving,
                         label = { Text("Markdown 内容") },
                         minLines = 3,
                         maxLines = 6,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (failed) {
+                        Text(if (edit.isNew) "未保存，请检查路径或换一个未使用的文件名。"
+                            else "未保存，原文可能已更新。请先复制草稿，再重新打开核对。",
+                            color = MaterialTheme.colorScheme.error)
+                    }
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = pathDraft.isNotBlank(),
+                    enabled = !saving && pathDraft.isNotBlank(),
                     onClick = {
-                        onSaveMemory(pathDraft, bodyDraft)
-                        editingDoc = null
+                        saving = true
+                        scope.launch {
+                            try {
+                                failed = !onSaveMemory(pathDraft, bodyDraft, if (edit.isNew) null else edit.body)
+                                if (!failed) editingDoc = null
+                            } finally {
+                                saving = false
+                            }
+                        }
                     },
                 ) { Text("保存") }
             },
             dismissButton = {
-                TextButton(onClick = closeEdit) { Text("取消") }
+                TextButton(onClick = closeEdit, enabled = !saving) { Text("取消") }
             },
         )
         if (discardEdit) {

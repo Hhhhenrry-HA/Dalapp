@@ -2,8 +2,10 @@
 <resources>
     <string name="context_title">上下文用量</string>
     <string name="context_percent">%1$d%%</string>
-    <string name="context_usage_percent">上下文占用 %1$d%%</string>
-    <string name="context_usage_unavailable">上下文占用</string>
+    <string name="context_usage_percent">估算上下文占用 %1$d%%</string>
+    <string name="context_last_input_percent">上次请求输入占用 %1$d%%（实测）</string>
+    <string name="context_usage_unavailable">暂时无法获取上下文用量</string>
+    <string name="context_usage_pending">正在计算上下文用量…</string>
     <string name="context_usage_processing">上下文占用，正在压缩</string>
     <string name="composer_editor">输入消息</string>
     <string name="composer_placeholder">消息</string>
@@ -18,12 +20,16 @@
     <string name="composer_permission_confirm_text">模型可直接修改文件、写入数据和执行命令。保存技能仍需确认。</string>
     <string name="composer_permission_confirm">开启</string>
     <string name="composer_more">更多操作</string>
-    <string name="composer_attachment">添加附件</string>
+    <string name="composer_pick_images">选择图片</string>
+    <string name="composer_pick_files">选择文件</string>
+    <string name="composer_image_picker_unavailable">无法打开相册，请用「选择文件」添加图片。</string>
+    <string name="composer_file_picker_unavailable">无法打开文件选择器，请检查系统文件管理器是否已启用。</string>
     <string name="composer_skills">技能</string>
     <string name="composer_voice_input">语音输入</string>
     <string name="composer_voice_settings">语音设置</string>
     <string name="context_usage">估算已用 %1$s / %2$s（%3$d%%）</string>
-    <string name="context_remaining">输入剩余 %1$s · 回复预留 %2$s</string>
+    <string name="context_last_input_usage">上次请求输入 %1$s / %2$s（%3$d%%，实测）</string>
+    <string name="context_remaining">下次请求预计还可输入 %1$s · 回复预留 %2$s</string>
     <string name="context_trigger">压缩阈值约 %1$s tokens</string>
     <string name="context_summary_active">已启用对话摘要</string>
     <string name="context_generating">正在生成回复…</string>

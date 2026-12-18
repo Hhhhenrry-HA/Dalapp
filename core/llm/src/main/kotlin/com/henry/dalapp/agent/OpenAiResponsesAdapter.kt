@@ -83,6 +83,7 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
     private fun buildInput(request: LlmChatRequest): JsonArray {
         val projected = HistoryProjector.projectForModel(request.messages)
         val supportsVision = request.preset.supportsVision
+        val replay = RequestImages(projected, supportsVision)
         return buildJsonArray {
             projected.forEachIndexed { index, msg ->
                 when (msg.role) {
@@ -90,7 +91,7 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
                         buildJsonObject {
                             put("role", JsonPrimitive("user"))
                             val text = ProviderContent.userText(msg, supportsVision)
-                            val images = ProviderContent.images(msg, supportsVision)
+                            val images = replay.userImages(index)
                             if (images.isEmpty()) {
                                 put("content", JsonPrimitive(text))
                             } else {
@@ -98,7 +99,7 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
                                     "content",
                                     buildJsonArray {
                                         if (text.isNotEmpty()) add(inputText(text))
-                                        images.forEach { add(inputImage(it)) }
+                                        images.forEach { add(inputImage(it.encode())) }
                                     },
                                 )
                             }
@@ -143,7 +144,7 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
                         if (projected.getOrNull(index + 1)?.role != MessageRole.TOOL) {
                             var start = index
                             while (start > 0 && projected[start - 1].role == MessageRole.TOOL) start--
-                            val images = ProviderContent.toolImages(projected.subList(start, index + 1), supportsVision)
+                            val images = replay.toolImages(start, index + 1)
                             if (images.isNotEmpty()) {
                                 add(
                                     buildJsonObject {
@@ -153,8 +154,8 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
                                             buildJsonArray {
                                                 add(inputText(ProviderContent.TOOL_IMAGES_HEADER))
                                                 for (image in images) {
-                                                    add(inputText(image.label))
-                                                    add(inputImage(image.attachment))
+                                                    add(inputText(image.text))
+                                                    image.encoded?.let { add(inputImage(it)) }
                                                 }
                                             },
                                         )
@@ -175,8 +176,8 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
         put("text", JsonPrimitive(text))
     }
 
-    private fun inputImage(attachment: MessageAttachment) = buildJsonObject {
-        val (mime, b64) = ProviderContent.encodeImage(attachment)
+    private fun inputImage(image: ProviderContent.EncodedImage) = buildJsonObject {
+        val (mime, b64) = image
         put("type", JsonPrimitive("input_image"))
         put("image_url", JsonPrimitive("data:$mime;base64,$b64"))
     }

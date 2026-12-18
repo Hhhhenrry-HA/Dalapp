@@ -71,6 +71,44 @@ class AgentRunnerContractTest {
         assertEquals("Done", produced.last().content)
     }
 
+    @Test fun failedPreparationSkipsApprovalAndConfirmedPlanIsNotRebuilt() = runTest {
+        val effects = mutableListOf<String>()
+        val tool = object : AgentTool {
+            override val definition = ToolDefinition("mutation", "", JsonObject(emptyMap()), readOnly = false)
+            override suspend fun execute(arguments: JsonObject): ToolExecutionResult = error("Must execute the prepared operation")
+            override suspend fun prepare(arguments: JsonObject): PreparedTool {
+                val id = (arguments.getValue("id") as JsonPrimitive).content
+                effects += "prepare:$id"
+                if (id == "invalid") return PreparedTool(ToolExecutionResult(ToolOutcomeStatus.FAILED, """{"ok":false}"""))
+                return PreparedTool(arguments) {
+                    effects += "execute:$id"
+                    ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+                }
+            }
+        }
+        val adapter = object : LlmAdapter {
+            override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+                val log = RequestLogEntry(provider = request.preset.provider, model = request.preset.model, url = "mock")
+                val calls = listOf("invalid", "deny", "allow").map { ToolCall(it, "mutation", """{"id":"$it"}""") }
+                return if (effects.isEmpty()) LlmChatResult("", toolCalls = calls, requestLog = log)
+                    else LlmChatResult("Done", requestLog = log)
+            }
+            override suspend fun fetchModels(preset: ModelPreset): List<String> = emptyList()
+        }
+        val results = AgentRunner(adapter).run(ModelPreset(name = "Test", model = "mock"), "", emptyList(),
+            ToolRegistry(listOf(tool)), ApprovalMode.ASK, object : ApprovalRequester {
+                override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = error("Missing preview")
+                override suspend fun requestPreparedApproval(call: ToolCall, tool: ToolDefinition, preview: JsonObject): Boolean {
+                    assertEquals(JsonPrimitive(call.id), preview["id"])
+                    effects += "approve:${call.id}"
+                    return call.id == "allow"
+                }
+            })
+        assertEquals(listOf("prepare:invalid", "prepare:deny", "approve:deny", "prepare:allow", "approve:allow", "execute:allow"), effects)
+        assertEquals(listOf(ToolOutcomeStatus.FAILED, ToolOutcomeStatus.SKIPPED, ToolOutcomeStatus.SUCCEEDED),
+            results.mapNotNull { it.toolStatus })
+    }
+
     @Test fun partialStreamsCannotCommitOrStartTools() = runTest {
         for (state in listOf(CompletionState.INCOMPLETE, CompletionState.TRUNCATED)) {
             val adapter = object : LlmAdapter {
@@ -92,6 +130,39 @@ class AgentRunnerContractTest {
             assertEquals(1, events.count { it is AgentRunEvent.ModelRetry })
             assertEquals(false, events.any { it is AgentRunEvent.AssistantCommitted || it is AgentRunEvent.ToolStarted })
         }
+    }
+
+    @Test fun workspaceImageAttachmentSurvivesTheWholeToolBatch() = runTest {
+        val image = MessageAttachment(name = "shot.png", mimeType = "image/png", localPath = "/attachment/shot.png", kind = AttachmentKind.IMAGE)
+        val calls = listOf(ToolCall("read-image", READ_IMAGE_TOOL_NAME, "{}"), ToolCall("sibling", "list_dir", "{}"))
+        val requests = mutableListOf<LlmChatRequest>()
+        val model = ModelPreset(name = "Test", model = "test")
+        val adapter = object : LlmAdapter {
+            override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+                requests += request.copy(messages = request.messages.toList())
+                val log = RequestLogEntry(provider = model.provider, model = model.model, url = "mock")
+                return if (requests.size == 1) LlmChatResult(text = "", toolCalls = calls, requestLog = log)
+                else LlmChatResult(text = "Done", requestLog = log)
+            }
+
+            override suspend fun fetchModels(preset: ModelPreset): List<String> = emptyList()
+        }
+        val tools = calls.map { call ->
+            object : AgentTool {
+                override val definition = ToolDefinition(call.name, "", JsonObject(emptyMap()))
+                override suspend fun execute(arguments: JsonObject) = ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}",
+                    attachments = if (call.name == READ_IMAGE_TOOL_NAME) listOf(image) else emptyList())
+            }
+        }
+        val produced = AgentRunner(adapter).run(model, "", listOf(AgentMessage(role = MessageRole.USER, content = "Inspect")),
+            ToolRegistry(tools), ApprovalMode.AUTO, object : ApprovalRequester {
+                override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = error("Unexpected approval")
+            })
+        assertEquals(2, requests.size)
+        val receipts = requests.last().messages.takeLast(2)
+        assertEquals(calls.map { it.id }, receipts.map { it.toolCallId })
+        assertEquals(listOf(listOf(image), emptyList<MessageAttachment>()), receipts.map { it.attachments })
+        assertEquals(receipts, produced.filter { it.role == MessageRole.TOOL })
     }
 
     @Test(expected = CancellationException::class)

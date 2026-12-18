@@ -65,6 +65,23 @@ enum class ImageGenProvider(
 }
 
 @Serializable
+data class ImageGenProviderProfile(
+    val baseUrl: String = "",
+    val apiKey: String = "",
+    val model: String = "",
+    val size: String = "1024x1024",
+) {
+    companion object {
+        fun defaultsFor(provider: ImageGenProvider): ImageGenProviderProfile = ImageGenProviderProfile(
+            baseUrl = provider.defaultBaseUrl,
+            apiKey = "",
+            model = provider.defaultModel,
+            size = provider.defaultSize.ifEmpty { "1024x1024" },
+        )
+    }
+}
+
+@Serializable
 data class ImageGenConfig(
     val provider: ImageGenProvider = ImageGenProvider.NONE,
     val baseUrl: String = "",
@@ -79,7 +96,56 @@ data class ImageGenConfig(
     val novelAiScheduler: String = "karras",
     val comflyWorkflowJson: String = "",
     val comflyNodeMapJson: String = DEFAULT_COMFLY_NODE_MAP,
-)
+    val profiles: Map<ImageGenProvider, ImageGenProviderProfile> = emptyMap(),
+) {
+    fun selectProvider(target: ImageGenProvider): ImageGenConfig =
+        if (provider == target) this else applyProfiles(target, syncedProfiles())
+
+    fun updateProfile(target: ImageGenProvider, edit: (ImageGenProviderProfile) -> ImageGenProviderProfile): ImageGenConfig {
+        require(target != ImageGenProvider.NONE)
+        val saved = syncedProfiles()
+        val updated = edit(saved[target] ?: ImageGenProviderProfile.defaultsFor(target))
+        return applyProfiles(provider, saved + (target to updated))
+    }
+
+    private fun applyProfiles(target: ImageGenProvider, saved: Map<ImageGenProvider, ImageGenProviderProfile>): ImageGenConfig {
+        val next = saved[target].takeUnless { target == ImageGenProvider.NONE } ?: ImageGenProviderProfile.defaultsFor(target)
+        return copy(
+            provider = target,
+            baseUrl = next.baseUrl,
+            apiKey = next.apiKey,
+            model = next.model,
+            size = next.size,
+            profiles = saved,
+        )
+    }
+
+    fun syncedProfiles(): Map<ImageGenProvider, ImageGenProviderProfile> =
+        if (provider != ImageGenProvider.NONE) {
+            profiles + (provider to ImageGenProviderProfile(baseUrl = baseUrl, apiKey = apiKey, model = model, size = size))
+        } else {
+            profiles
+        }
+
+    fun withoutSecrets(): ImageGenConfig = copy(
+        apiKey = "",
+        profiles = syncedProfiles().mapValues { (_, profile) -> profile.copy(apiKey = "") },
+    )
+
+    fun preserveSecretsFrom(current: ImageGenConfig): ImageGenConfig {
+        val currentMap = current.syncedProfiles()
+        val restoredMap = syncedProfiles().mapValues { (key, profile) ->
+            val existing = currentMap[key]
+            if (existing != null && existing.baseUrl == profile.baseUrl) {
+                profile.copy(apiKey = existing.apiKey)
+            } else {
+                profile.copy(apiKey = "")
+            }
+        }
+        val activeKey = if (provider != ImageGenProvider.NONE) restoredMap[provider]?.apiKey.orEmpty() else ""
+        return copy(apiKey = activeKey, profiles = restoredMap)
+    }
+}
 
 data class ImageGenRequest(
     val prompt: String,

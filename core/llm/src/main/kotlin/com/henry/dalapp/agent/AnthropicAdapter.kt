@@ -133,6 +133,7 @@ internal object AnthropicAdapter : ProviderAdapter {
     private fun buildMessages(request: LlmChatRequest): List<JsonObject> {
         val projected = HistoryProjector.projectForModel(request.messages, request.preset)
         val supportsVision = request.preset.supportsVision
+        val replay = RequestImages(projected, supportsVision)
         val out = ArrayList<JsonObject>()
         var i = 0
         while (i < projected.size) {
@@ -141,7 +142,7 @@ internal object AnthropicAdapter : ProviderAdapter {
                 MessageRole.USER -> {
                     val text = ProviderContent.userText(msg, supportsVision)
                     val blocks = buildJsonArray {
-                        ProviderContent.images(msg, supportsVision).forEach { add(imageBlock(it)) }
+                        replay.userImages(i).forEach { add(imageBlock(it.encode())) }
                         if (text.isNotBlank()) add(textBlock(text))
                     }
                     // 空用户消息不合法；只有附件被投影为空时补一个占位文本。
@@ -169,12 +170,12 @@ internal object AnthropicAdapter : ProviderAdapter {
                         i++
                     }
                     // 工具返回的图片直接追加在同一条 tool_result 用户消息末尾，不破坏 tool_use / tool_result 配对。
-                    val images = ProviderContent.toolImages(projected.subList(start, i), supportsVision)
+                    val images = replay.toolImages(start, i)
                     if (images.isNotEmpty()) {
                         blocks += textBlock(ProviderContent.TOOL_IMAGES_HEADER)
                         for (image in images) {
-                            blocks += textBlock(image.label)
-                            blocks += imageBlock(image.attachment)
+                            blocks += textBlock(image.text)
+                            image.encoded?.let { blocks += imageBlock(it) }
                         }
                     }
                     out += message("user", JsonArray(blocks))
@@ -259,8 +260,8 @@ internal object AnthropicAdapter : ProviderAdapter {
         put("text", JsonPrimitive(text))
     }
 
-    private fun imageBlock(attachment: MessageAttachment) = buildJsonObject {
-        val (mime, b64) = ProviderContent.encodeImage(attachment)
+    private fun imageBlock(image: ProviderContent.EncodedImage) = buildJsonObject {
+        val (mime, b64) = image
         put("type", JsonPrimitive("image"))
         put(
             "source",

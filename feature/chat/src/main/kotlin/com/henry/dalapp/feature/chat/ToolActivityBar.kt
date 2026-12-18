@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -46,6 +47,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.agent.DeliveryPrelude
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.ui.chat.ThoughtCard
@@ -127,10 +129,76 @@ internal fun ToolHistory(activity: ToolActivity, onInspect: () -> Unit = {}) {
 }
 
 @Composable
+internal fun DeliveryPreludeBar(prelude: DeliveryPrelude, onInspect: () -> Unit = {}) {
+    val anchor = prelude.checklist.id
+    var expanded by rememberSaveable(anchor) { mutableStateOf(false) }
+    var selected by remember(anchor) { mutableStateOf<ToolStep?>(null) }
+    val steps = remember(prelude) {
+        listOf(
+            ToolStep(
+                batch = prelude.readAssistant,
+                call = prelude.readAssistant.toolCalls.firstOrNull(),
+                receipt = prelude.readReceipt,
+                status = prelude.readReceipt.toolStatus ?: ToolOutcomeStatus.SUCCEEDED,
+            ),
+            ToolStep(
+                batch = prelude.approvalAssistant,
+                call = prelude.approvalAssistant.toolCalls.firstOrNull(),
+                receipt = prelude.approvalReceipt,
+                status = prelude.approvalReceipt.toolStatus ?: ToolOutcomeStatus.SUCCEEDED,
+            ),
+        )
+    }
+    val colors = MaterialTheme.colorScheme
+    val angle by animateFloatAsState(if (expanded) 180f else 0f, label = "preludeDisclosure")
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = colors.surfaceContainerLow,
+    ) {
+        Column {
+            Row(
+                Modifier.fillMaxWidth().clickable(
+                    role = Role.Button,
+                    onClickLabel = stringResource(if (expanded) R.string.deliver_prelude_collapse else R.string.deliver_prelude_expand),
+                ) {
+                    if (!expanded) onInspect()
+                    expanded = !expanded
+                }.heightIn(min = DalappSpacing.TouchTarget).padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = colors.primary)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.deliver_prelude_summary),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.onSurfaceVariant,
+                )
+                Spacer(Modifier.width(6.dp))
+                Icon(Icons.Rounded.ExpandMore, null, Modifier.size(20.dp).rotate(angle), tint = colors.onSurfaceVariant)
+            }
+            AnimatedVisibility(expanded) {
+                Column {
+                    HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = colors.outlineVariant)
+                    for ((index, step) in steps.withIndex()) {
+                        StepRow(step, index > 0, index < steps.lastIndex) { selected = step }
+                    }
+                }
+            }
+        }
+    }
+    selected?.let { step ->
+        ToolStepDetails(step, onDismiss = { selected = null })
+    }
+}
+
+@Composable
 private fun StepRow(step: ToolStep, above: Boolean, below: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val line = colors.outlineVariant
     val target = remember(step.call) { step.target() }
+    val partial = rememberPartialWebFetch(step)
     Row(
         Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = stringResource(R.string.tool_details), onClick = onClick)
             .heightIn(min = DalappSpacing.TouchTarget).drawBehind {
@@ -141,13 +209,20 @@ private fun StepRow(step: ToolStep, above: Boolean, below: Boolean, onClick: () 
             }.padding(horizontal = 14.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        StepIcon(step.status)
+        if (partial == null) {
+            StepIcon(step.status)
+        } else {
+            // The visible status text supplies the accessible outcome and counts, not the icon.
+            Icon(Icons.Rounded.Warning, null, Modifier.size(20.dp), tint = colors.tertiary)
+        }
         Spacer(Modifier.width(10.dp))
         FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-            Text(toolAction(step.name), style = MaterialTheme.typography.bodyMedium)
+            Text(toolAction(step.name, rememberLocalMemoryTool(step)), style = MaterialTheme.typography.bodyMedium)
             if (target != null) Text(target, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (step.status != ToolOutcomeStatus.SUCCEEDED) {
+            if (partial != null) {
+                Text(partial.label(), style = MaterialTheme.typography.labelMedium, color = colors.tertiary)
+            } else if (step.status != ToolOutcomeStatus.SUCCEEDED) {
                 Text(step.status.label(), style = MaterialTheme.typography.labelMedium, color = step.status.tint())
             }
         }

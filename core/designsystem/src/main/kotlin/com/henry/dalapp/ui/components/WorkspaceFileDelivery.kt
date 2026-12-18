@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
+import com.henry.dalapp.model.WorkspacePath
 import java.io.File
 import java.io.IOException
 
@@ -42,10 +43,9 @@ suspend fun stageWorkspaceFile(
     }
 }
 
-internal fun deliveryPathSegments(path: String): List<String>? = path.split('/').takeIf { segments ->
-    path.length in 1..4096 && segments.size <= 64 && segments.all {
-        it.isNotEmpty() && it != "." && it != ".." && '\\' !in it && ':' !in it && it.none(Char::isISOControl)
-    }
+internal fun deliveryPathSegments(path: String): List<String>? {
+    if (path.length !in 1..4096 || path.any(Char::isISOControl)) return null
+    return WorkspacePath.segments(path)?.takeIf { it.size <= 64 }
 }
 
 private fun openDirectory(path: String): ParcelFileDescriptor {

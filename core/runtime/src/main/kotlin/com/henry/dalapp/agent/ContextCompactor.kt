@@ -29,14 +29,23 @@ class CompactionRun internal constructor(
     private var skippedThrough: String? = null
 
     /** Pending input is priced in full, but never sent to an auxiliary model or incorporated in the checkpoint. */
-    suspend fun prepare(request: LlmChatRequest, pending: AgentMessage? = null, manual: Boolean = false): AgentMessage? =
+    suspend fun prepare(
+        request: LlmChatRequest,
+        pending: AgentMessage? = null,
+        manual: Boolean = false,
+        pendingTail: List<AgentMessage> = emptyList(),
+    ): AgentMessage? =
         withContext(Dispatchers.Default) {
             require(pending == null || (!manual && pending.role == MessageRole.USER))
+            require(pending != null || pendingTail.isEmpty())
             val history = request.messages
             val main = request.preset.copy(reasoningLevel = request.reasoningLevel)
             val limit = ContextBudget.inputLimit(main)
             if (limit == 0) throw CompactionFailure("回复预留已占满上下文。请调低最大输出或增大上下文窗口。")
-            fun count(messages: List<AgentMessage>) = ContextTokens.estimate(request.copy(messages = messages))
+            // The unsent tail is fixed input, not a candidate for archiving or summary background.
+            fun count(messages: List<AgentMessage>) = ContextTokens.estimate(
+                request.copy(messages = if (pendingTail.isEmpty()) messages else messages + pendingTail),
+            )
             val all = if (pending == null) history else history + pending
             val before = count(all)
             val trigger = ContextBudget.trigger(main, percent)
@@ -50,9 +59,9 @@ class CompactionRun internal constructor(
             if (!manual && before <= trigger) return@withContext unchanged()
             val current = HistoryProjector.currentCheckpoint(history)
             val records = HistoryProjector.activeSlice(all, main).filter(HistoryProjector::isRecord)
-            val range = CompactionRange(records, main)
+            val range = CompactionRange(records, main, retainLatestWorkspaceImageBatch = !manual && pending == null)
             val fixed = count(range.pinned)
-            checkFits(fixed)
+            checkFits(range.imageBatchStart?.let { count(range.pinned + records.drop(it)) } ?: fixed)
             val memoryRoom = if (before > limit && current != null) (before - count(records)).coerceAtLeast(0) else 0
             val claude = main.provider == ProviderType.ANTHROPIC && !main.model.contains("deepseek", true)
             var cut = if (manual) CompactionRange.Cut(range.priorEnd, 0)

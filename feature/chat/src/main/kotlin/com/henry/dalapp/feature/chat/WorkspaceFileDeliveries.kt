@@ -9,7 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
-import com.henry.dalapp.env.localWorkspaceOutput
+import com.henry.dalapp.env.localWorkspaceOutputs
 import com.henry.dalapp.env.localWorkspaceRoot
 import com.henry.dalapp.ui.components.FileDelivery
 import com.henry.dalapp.ui.components.FileDeliveryDialog
@@ -17,7 +17,7 @@ import com.henry.dalapp.ui.components.stageWorkspaceFile
 
 @Composable
 internal fun WorkspaceFileDeliveries(steps: List<ToolStep>) {
-    val paths = remember(steps) { steps.mapNotNull { it.receipt?.let(::localWorkspaceOutput) }.distinct() }
+    val paths = remember(steps) { steps.flatMap { it.receipt?.let(::localWorkspaceOutputs).orEmpty() }.distinct() }
     if (paths.isEmpty()) return
     val context = LocalContext.current
     var selected by remember { mutableStateOf<String?>(null) }

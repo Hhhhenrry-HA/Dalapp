@@ -1,6 +1,7 @@
 package com.henry.dalapp.storage
 
 import android.content.Context
+import android.database.sqlite.SQLiteException
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Insert
@@ -14,6 +15,7 @@ import androidx.room.migration.Migration
 import com.henry.dalapp.agent.ModelListAuth
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 @Dao
 interface ConversationDao {
@@ -26,24 +28,62 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations ORDER BY pinned DESC, updatedAt DESC")
     suspend fun getAll(): List<ConversationEntity>
 
+    // The serialized tool name only widens the candidate set; search text is never matched against JSON.
     @Query(
         """
-        SELECT m.id AS messageId,
-               m.conversationId AS conversationId,
-               c.title AS conversationTitle,
-               m.position AS position,
-               m.role AS role,
-               m.content AS content,
-               m.createdAt AS createdAt
+        SELECT m.id AS messageId, m.conversationId, c.title AS conversationTitle,
+               m.position, m.role, m.content, m.createdAt, m.toolCallsJson
         FROM messages m
         JOIN conversations c ON c.id = m.conversationId
         WHERE m.role IN ('USER', 'ASSISTANT')
-          AND m.content LIKE '%' || :query || '%' ESCAPE '\'
-        ORDER BY m.createdAt DESC
-        LIMIT 40
+          AND (:beforeTime IS NULL OR m.createdAt < :beforeTime OR
+               (m.createdAt = :beforeTime AND m.id < :beforeId))
+          AND (
+              m.content LIKE '%' || :query || '%' ESCAPE '\'
+              OR (m.role = 'ASSISTANT' AND instr(m.toolCallsJson, :deliveryTool) > 0)
+          )
+        ORDER BY m.createdAt DESC, m.id DESC
+        LIMIT :pageSize
         """,
     )
-    suspend fun searchMessagesByContent(query: String): List<MessageSearchHit>
+    suspend fun searchMessagePage(
+        query: String, deliveryTool: String, beforeTime: Long?, beforeId: String?, pageSize: Int,
+    ): List<MessageSearchCandidate>
+
+    @Query(
+        """
+        SELECT a.id AS assistantId, n.id, n.position, n.role,
+               CASE WHEN n.role = 'NOTICE' THEN n.content ELSE '' END AS content,
+               n.toolCallsJson, n.toolCallId, n.toolName, n.toolStatus
+        FROM messages a JOIN messages n ON (
+            n.id IN (SELECT p.id FROM messages p
+                     WHERE p.conversationId = a.conversationId AND p.position < a.position
+                     ORDER BY p.position DESC LIMIT 3)
+            OR n.id IN (SELECT p.id FROM messages p
+                        WHERE p.conversationId = a.conversationId AND p.position > a.position
+                        ORDER BY p.position ASC LIMIT 3)
+        )
+        WHERE a.id IN (:assistantIds)
+        """,
+    )
+    suspend fun searchPreludeNeighbors(assistantIds: List<String>): List<MessageSearchNeighbor>
+
+    // Bound each batch by its next non-notice message other than a receipt. Never load tool output here.
+    @Query(
+        """
+        SELECT a.id AS assistantId, r.id, r.position, r.role, '' AS content,
+               r.toolCallsJson, r.toolCallId, r.toolName, r.toolStatus
+        FROM messages a JOIN messages r ON r.conversationId = a.conversationId
+        WHERE a.id IN (:assistantIds) AND r.role = 'TOOL' AND r.position > a.position
+          AND r.position < COALESCE((
+              SELECT MIN(b.position) FROM messages b
+              WHERE b.conversationId = a.conversationId AND b.position > a.position
+                AND b.role IN ('USER', 'ASSISTANT', 'CHECKPOINT')
+          ), 9223372036854775807)
+        ORDER BY a.id, r.position
+        """,
+    )
+    suspend fun searchDeliveryReceipts(assistantIds: List<String>): List<MessageSearchNeighbor>
 
     @Query("SELECT COUNT(*) FROM messages WHERE attachmentsJson LIKE '%' || :fileName || '%'")
     suspend fun countAttachmentReferences(fileName: String): Int
@@ -175,13 +215,71 @@ interface RequestLogDao {
     suspend fun clearAll()
 }
 
+// Bound each result row by bytes, not characters: body and title can both be larger than CursorWindow.
+private const val MEMORY_CHUNK_BYTES = 256 * 1024
+private const val MEMORY_TITLE_BYTES = "CAST(d.title AS BLOB)"
+private const val MEMORY_BODY_BYTES = "CAST(d.body AS BLOB)"
+private const val MEMORY_READ_COLUMNS = "d.rowid, d.path, d.updatedAt, " +
+    "length($MEMORY_TITLE_BYTES) AS titleSize, length($MEMORY_BODY_BYTES) AS bodySize, " +
+    "ifnull(substr($MEMORY_TITLE_BYTES, 1, $MEMORY_CHUNK_BYTES), x'') AS title, " +
+    "ifnull(substr($MEMORY_BODY_BYTES, 1, $MEMORY_CHUNK_BYTES), x'') AS body"
+
+// Room projections only; these are not entities and do not change either memory table.
+data class MemoryReadRow(
+    val rowid: Long,
+    val path: String,
+    val updatedAt: Long,
+    val titleSize: Int,
+    val bodySize: Int,
+    val title: ByteArray,
+    val body: ByteArray,
+)
+
+data class MemoryReadChunks(val title: ByteArray, val body: ByteArray)
+
 @Dao
 interface MemoryDao {
-    @Query("SELECT * FROM memory_docs ORDER BY updatedAt DESC")
-    fun observeAll(): Flow<List<MemoryDocEntity>>
+    @Query("SELECT EXISTS(SELECT 1 FROM memory_docs)")
+    fun observeInvalidations(): Flow<Boolean>
 
-    @Query("SELECT * FROM memory_docs WHERE path = :path LIMIT 1")
-    suspend fun findByPath(path: String): MemoryDocEntity?
+    // Room's query Flow emits on table invalidation even when the flag's value is unchanged.
+    fun observeAll(): Flow<List<MemoryDocEntity>> = observeInvalidations().map { getAll() }
+
+    @Query("SELECT $MEMORY_READ_COLUMNS FROM memory_docs d ORDER BY d.updatedAt DESC")
+    suspend fun getReadRows(): List<MemoryReadRow>
+
+    @Transaction
+    suspend fun getAll(): List<MemoryDocEntity> = getReadRows().map { readDocument(it) }
+
+    @Query("SELECT $MEMORY_READ_COLUMNS FROM memory_docs d WHERE d.path = :path LIMIT 1")
+    suspend fun findReadRow(path: String): MemoryReadRow?
+
+    @Transaction
+    suspend fun findByPath(path: String): MemoryDocEntity? = findReadRow(path)?.let { readDocument(it) }
+
+    @Query("SELECT rowid FROM memory_docs WHERE path = :path LIMIT 1")
+    suspend fun findRowIdByPath(path: String): Long?
+
+    @Query(
+        """
+        SELECT ifnull(substr($MEMORY_TITLE_BYTES, :start, $MEMORY_CHUNK_BYTES), x'') AS title,
+               ifnull(substr($MEMORY_BODY_BYTES, :start, $MEMORY_CHUNK_BYTES), x'') AS body
+        FROM memory_docs d WHERE d.rowid = :rowid
+        """,
+    )
+    suspend fun readChunks(rowid: Long, start: Int): MemoryReadChunks
+
+    // Called inside the read transaction so all chunks describe the same row version.
+    private suspend fun readDocument(row: MemoryReadRow): MemoryDocEntity {
+        val title = if (row.title.size == row.titleSize) row.title else row.title.copyOf(row.titleSize)
+        val body = if (row.body.size == row.bodySize) row.body else row.body.copyOf(row.bodySize)
+        for (offset in MEMORY_CHUNK_BYTES until maxOf(title.size, body.size) step MEMORY_CHUNK_BYTES) {
+            val chunks = readChunks(row.rowid, offset + 1) // SQLite substr uses a one-based byte offset for blobs.
+            if (offset < title.size) chunks.title.copyInto(title, offset)
+            if (offset < body.size) chunks.body.copyInto(body, offset)
+        }
+        return MemoryDocEntity(row.rowid, row.path, title.decodeToString(), body.decodeToString(), row.updatedAt)
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(doc: MemoryDocEntity)
@@ -189,26 +287,48 @@ interface MemoryDao {
     @Query("DELETE FROM memory_docs WHERE path = :path")
     suspend fun deleteByPath(path: String)
 
+    @Transaction
+    suspend fun applyDocumentChanges(removed: List<String>, documents: List<MemoryDocEntity>) {
+        for (path in removed) deleteByPath(path)
+        for (document in documents) upsert(document)
+    }
+
     @Query(
         """
-        SELECT d.* FROM memory_docs d
+        SELECT $MEMORY_READ_COLUMNS FROM memory_docs d
         JOIN memory_docs_fts f ON d.rowid = f.docid
         WHERE memory_docs_fts MATCH :ftsQuery
         ORDER BY d.updatedAt DESC
         LIMIT 20
         """,
     )
-    suspend fun searchFts(ftsQuery: String): List<MemoryDocEntity>
+    suspend fun searchFtsRows(ftsQuery: String): List<MemoryReadRow>
+
+    @Transaction
+    suspend fun searchFts(ftsQuery: String): List<MemoryDocEntity> = searchFtsRows(ftsQuery).map { readDocument(it) }
 
     @Query(
         """
-        SELECT * FROM memory_docs
-        WHERE title LIKE '%' || :query || '%' OR body LIKE '%' || :query || '%' OR path LIKE '%' || :query || '%'
-        ORDER BY updatedAt DESC
+        SELECT $MEMORY_READ_COLUMNS FROM memory_docs d
+        WHERE d.title LIKE '%' || :query || '%' OR d.body LIKE '%' || :query || '%' OR d.path LIKE '%' || :query || '%'
+        ORDER BY d.updatedAt DESC
         LIMIT 20
         """,
     )
-    suspend fun searchLike(query: String): List<MemoryDocEntity>
+    suspend fun searchLikeRows(query: String): List<MemoryReadRow>
+
+    @Transaction
+    suspend fun searchLike(query: String): List<MemoryDocEntity> = searchLikeRows(query).map { readDocument(it) }
+
+    @Transaction
+    suspend fun search(ftsQuery: String?, query: String): List<MemoryDocEntity> {
+        val ftsHits = try {
+            if (ftsQuery == null) emptyList() else searchFtsRows(ftsQuery)
+        } catch (_: SQLiteException) {
+            emptyList() // LIKE still supports punctuation and fragments outside the FTS tokenizer.
+        }
+        return (ftsHits + searchLikeRows(query)).distinctBy { it.path }.map { readDocument(it) }
+    }
 }
 
 @Dao

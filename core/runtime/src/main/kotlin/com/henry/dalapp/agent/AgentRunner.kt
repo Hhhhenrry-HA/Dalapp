@@ -11,8 +11,24 @@ import java.util.UUID
 
 interface AgentTool {
     val definition: ToolDefinition
+    val concludesTurn: Boolean get() = false
     fun requiresApproval(mode: ApprovalMode): Boolean = !definition.readOnly && mode == ApprovalMode.ASK
+    /** Read-only preparation, e.g. capture file versions before the approval dialog opens. */
+    suspend fun prepare(arguments: JsonObject): PreparedTool = PreparedTool { execute(arguments) }
     suspend fun execute(arguments: JsonObject): ToolExecutionResult
+}
+
+/** The preview belongs to the pending approval only; it is not a model argument or a history receipt. */
+class PreparedTool private constructor(
+    val preview: JsonObject?,
+    val failure: ToolExecutionResult?,
+    private val action: suspend () -> ToolExecutionResult,
+) {
+    constructor(preview: JsonObject? = null, action: suspend () -> ToolExecutionResult) : this(preview, null, action)
+    constructor(failure: ToolExecutionResult) : this(null, failure, { failure }) {
+        require(failure.status == ToolOutcomeStatus.FAILED)
+    }
+    suspend operator fun invoke(): ToolExecutionResult = action()
 }
 
 class ToolRegistry(tools: List<AgentTool> = emptyList()) {
@@ -33,6 +49,8 @@ class ToolRegistry(tools: List<AgentTool> = emptyList()) {
 
 interface ApprovalRequester {
     suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean
+    suspend fun requestPreparedApproval(call: ToolCall, tool: ToolDefinition, preview: JsonObject): Boolean =
+        requestApproval(call, tool)
 }
 
 sealed interface AgentRunEvent {
@@ -129,6 +147,7 @@ class AgentRunner(
                 return produced
             }
 
+            var turnConcluded = false
             for (call in result.toolCalls) {
                 currentCoroutineContext().ensureActive()
                 onEvent(AgentRunEvent.ToolStarted(call))
@@ -136,6 +155,14 @@ class AgentRunner(
                 working.add(feedback.forModel(call, toolMsg))
                 produced.add(toolMsg)
                 onEvent(AgentRunEvent.ToolFinished(toolMsg))
+                if (toolMsg.toolStatus == ToolOutcomeStatus.SUCCEEDED &&
+                    toolRegistry.find(call.name)?.concludesTurn == true
+                ) {
+                    turnConcluded = true
+                }
+            }
+            if (turnConcluded) {
+                return produced
             }
         }
     }
@@ -169,8 +196,20 @@ class AgentRunner(
             )
         }
 
+        val execute = try {
+            tool.prepare(parsedArgs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return toolResultMessage(call, ToolOutcomeStatus.FAILED, buildJsonObject {
+                put("ok", JsonPrimitive(false))
+                put("error", JsonPrimitive(e.message ?: "Tool preparation failed"))
+            }.toString())
+        }
+        execute.failure?.let { return toolResultMessage(call, it.status, it.contentJson) }
         if (tool.requiresApproval(approvalMode)) {
-            val approved = approvalRequester.requestApproval(call, tool.definition)
+            val approved = execute.preview?.let { approvalRequester.requestPreparedApproval(call, tool.definition, it) }
+                ?: approvalRequester.requestApproval(call, tool.definition)
             if (!approved) {
                 return toolResultMessage(
                     call = call,
@@ -185,7 +224,7 @@ class AgentRunner(
         }
 
         return try {
-            val res = tool.execute(parsedArgs)
+            val res = execute()
             toolResultMessage(call = call, status = res.status, contentJson = res.contentJson, attachments = res.attachments)
         } catch (e: CancellationException) {
             throw e

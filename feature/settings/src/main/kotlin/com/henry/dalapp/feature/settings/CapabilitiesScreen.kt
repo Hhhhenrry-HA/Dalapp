@@ -11,9 +11,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -22,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -34,8 +33,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.ImageGenProvider
+import com.henry.dalapp.agent.ImageGenProviderProfile
 import com.henry.dalapp.agent.WebSearchConfig
 import com.henry.dalapp.agent.WebSearchProvider
+import com.henry.dalapp.agent.WebSearchProviderProfile
 import com.henry.dalapp.ui.components.*
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -44,34 +45,47 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.jsonObject
 
 @Composable
+private fun ProviderReadError(retry: () -> Unit) {
+    SectionCard("暂时无法读取渠道设置", "原有密钥和参数未被覆盖。请重新读取后再编辑。") {
+        FilledTonalButton(onClick = retry) { Text("重新读取") }
+    }
+}
+
+@Composable
 fun WebSearchSettingsScreen(
     web: WebSearchConfig,
     onUpdate: ((WebSearchConfig) -> WebSearchConfig) -> Unit,
     onBack: () -> Unit,
+    retryRead: (() -> Unit)? = null,
 ) {
+    fun editProfile(change: (WebSearchProviderProfile) -> WebSearchProviderProfile) =
+        onUpdate { it.updateProfile(web.provider, change) }
+
     SubPageScaffold("联网搜索", onBack) { padding ->
         LazyColumn(Modifier.dalappPageWidth().fillMaxSize().padding(padding), contentPadding = PaddingValues(DalappSpacing.Page)) {
             item {
-                SectionCard("搜索服务", "搜索词会发送给所选服务。直接读取网页无需配置。") {
-                    ProviderChoices(WebSearchProvider.entries, web.provider, WebSearchProvider.NONE, { it.labelZh },
-                        if (web.apiKey.isNotBlank() || web.endpointOverride.isNotBlank()) "当前服务的密钥和自定义地址会被清除。" else null,
-                    ) { target ->
-                        onUpdate { it.withProvider(target) }
+                if (retryRead != null) {
+                    ProviderReadError(retryRead)
+                    return@item
+                }
+                SectionCard("搜索服务", "搜索词会发送给所选服务。各渠道密钥与参数独立保存，直接读取网页无需配置。") {
+                    ProviderChoices(WebSearchProvider.entries, web.provider, { it.labelZh }) { target ->
+                        onUpdate { it.selectProvider(target) }
                     }
                     if (web.provider != WebSearchProvider.NONE) {
-                        SecretField("API Key", web.apiKey) { v ->
-                            onUpdate { it.copy(apiKey = v) }
+                        key(web.provider) {
+                            SecretField("API Key", web.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("每次返回结果数", modifier = Modifier.weight(1f))
+                                Text("${web.maxResults}", style = MaterialTheme.typography.labelLarge)
+                            }
+                            Slider(
+                                value = web.maxResults.toFloat(),
+                                onValueChange = { v -> editProfile { it.copy(maxResults = v.roundToInt()) } },
+                                valueRange = 1f..10f,
+                                steps = 8,
+                            )
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("每次返回结果数", modifier = Modifier.weight(1f))
-                            Text("${web.maxResults}", style = MaterialTheme.typography.labelLarge)
-                        }
-                        Slider(
-                            value = web.maxResults.toFloat(),
-                            onValueChange = { v -> onUpdate { it.copy(maxResults = v.roundToInt()) } },
-                            valueRange = 1f..10f,
-                            steps = 8,
-                        )
                     }
                 }
             }
@@ -84,7 +98,11 @@ fun ImageGenerationScreen(
     img: ImageGenConfig,
     onUpdate: ((ImageGenConfig) -> ImageGenConfig) -> Unit,
     onBack: () -> Unit,
+    retryRead: (() -> Unit)? = null,
 ) {
+    fun editProfile(change: (ImageGenProviderProfile) -> ImageGenProviderProfile) =
+        onUpdate { it.updateProfile(img.provider, change) }
+
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var workflowStatus by remember { mutableStateOf<String?>(null) }
@@ -110,107 +128,91 @@ fun ImageGenerationScreen(
     SubPageScaffold("图片生成", onBack) { padding ->
         LazyColumn(Modifier.dalappPageWidth().fillMaxSize().padding(padding), contentPadding = PaddingValues(DalappSpacing.Page)) {
             item {
-                SectionCard("绘图服务", "提示词和使用的参考图会发送给所选服务。") {
-                    ProviderChoices(ImageGenProvider.entries, img.provider, ImageGenProvider.NONE, { it.labelZh }, img.switchWarning()) { target ->
+                if (retryRead != null) {
+                    ProviderReadError(retryRead)
+                    return@item
+                }
+                SectionCard("绘图服务", "提示词和使用的参考图会发送给所选服务。各渠道密钥与参数独立保存。") {
+                    ProviderChoices(ImageGenProvider.entries, img.provider, { it.labelZh }) { target ->
                         workflowStatus = null
-                        onUpdate { it.withProvider(target) }
+                        onUpdate { it.selectProvider(target) }
                     }
-                    when (img.provider) {
-                        ImageGenProvider.NONE -> Unit
+                    key(img.provider) {
+                        when (img.provider) {
+                            ImageGenProvider.NONE -> Unit
 
-                        ImageGenProvider.GPT_RESPONSES -> {
-                            PlainField("接口地址", img.baseUrl) { v -> onUpdate { it.copy(baseUrl = v) } }
-                            SecretField("API Key", img.apiKey) { v -> onUpdate { it.copy(apiKey = v) } }
-                            PlainField("外层主模型", img.mainModel) { v -> onUpdate { it.copy(mainModel = v) } }
-                            PlainField("图像模型", img.model) { v -> onUpdate { it.copy(model = v) } }
-                            PlainField("默认尺寸", img.size) { v -> onUpdate { it.copy(size = v) } }
-                            PlainField("质量", img.quality) { v -> onUpdate { it.copy(quality = v) } }
-                        }
-
-                        ImageGenProvider.GEMINI -> {
-                            PlainField("接口地址", img.baseUrl) { v -> onUpdate { it.copy(baseUrl = v) } }
-                            SecretField("API Key", img.apiKey) { v -> onUpdate { it.copy(apiKey = v) } }
-                            PlainField("模型", img.model) { v -> onUpdate { it.copy(model = v) } }
-                        }
-
-                        ImageGenProvider.NOVELAI -> {
-                            SecretField("NovelAI Token", img.apiKey) { v -> onUpdate { it.copy(apiKey = v) } }
-                            PlainField("模型", img.model) { v -> onUpdate { it.copy(model = v) } }
-                            PlainField("接口地址", img.baseUrl) { v -> onUpdate { it.copy(baseUrl = v) } }
-                            PlainField("默认尺寸", img.size) { v -> onUpdate { it.copy(size = v) } }
-                            NumberField(
-                                label = "步数",
-                                value = img.novelAiSteps,
-                                rangeHint = "请输入 1–50 的整数",
-                                keyboardType = KeyboardType.Number,
-                                parse = { s -> s.trim().toIntOrNull()?.takeIf { n -> n in 1..50 } },
-                            ) { n -> onUpdate { it.copy(novelAiSteps = n) } }
-                            NumberField(
-                                label = "CFG",
-                                value = img.novelAiScale,
-                                rangeHint = "请输入 0–20 的数值",
-                                keyboardType = KeyboardType.Decimal,
-                                parse = { s -> s.trim().toDoubleOrNull()?.takeIf { d -> d.isFinite() && d in 0.0..20.0 } },
-                            ) { d -> onUpdate { it.copy(novelAiScale = d) } }
-                            PlainField("采样器", img.novelAiSampler) { v -> onUpdate { it.copy(novelAiSampler = v) } }
-                            PlainField("调度器", img.novelAiScheduler) { v -> onUpdate { it.copy(novelAiScheduler = v) } }
-                        }
-
-                        ImageGenProvider.COMFLY -> {
-                            PlainField("服务地址", img.baseUrl) { v -> onUpdate { it.copy(baseUrl = v) } }
-                            SecretField("登录凭据（可选）", img.apiKey) { v -> onUpdate { it.copy(apiKey = v) } }
-                            Text("格式为 用户名:密码", style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            PlainField("默认尺寸", img.size) { v -> onUpdate { it.copy(size = v) } }
-                            FilledTonalButton(
-                                onClick = { pickWorkflow.launch(arrayOf("application/json", "text/plain", "*/*")) },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(if (img.comflyWorkflowJson.isBlank()) "从文件导入工作流 JSON" else "重新导入工作流 JSON")
+                            ImageGenProvider.GPT_RESPONSES -> {
+                                PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
+                                SecretField("API Key", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
+                                PlainField("外层主模型", img.mainModel) { v -> onUpdate { it.copy(mainModel = v) } }
+                                PlainField("图像模型", img.model) { v -> editProfile { it.copy(model = v) } }
+                                PlainField("默认尺寸", img.size) { v -> editProfile { it.copy(size = v) } }
+                                PlainField("质量", img.quality) { v -> onUpdate { it.copy(quality = v) } }
                             }
-                            workflowStatus?.let { status ->
-                                Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            MultilineField("API 工作流 JSON", img.comflyWorkflowJson, maxLines = 5) { v ->
-                                onUpdate { it.copy(comflyWorkflowJson = v) }
-                            }
-                            MultilineField("节点映射 JSON", img.comflyNodeMapJson, maxLines = 4) { v ->
-                                onUpdate { it.copy(comflyNodeMapJson = v) }
-                            }
-                        }
 
-                        ImageGenProvider.OPENAI -> {
-                            PlainField("接口地址", img.baseUrl) { v -> onUpdate { it.copy(baseUrl = v) } }
-                            SecretField("API Key", img.apiKey) { v -> onUpdate { it.copy(apiKey = v) } }
-                            PlainField("模型", img.model) { v -> onUpdate { it.copy(model = v) } }
-                            PlainField("默认尺寸", img.size) { v -> onUpdate { it.copy(size = v) } }
+                            ImageGenProvider.GEMINI -> {
+                                PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
+                                SecretField("API Key", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
+                                PlainField("模型", img.model) { v -> editProfile { it.copy(model = v) } }
+                            }
+
+                            ImageGenProvider.NOVELAI -> {
+                                SecretField("NovelAI Token", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
+                                PlainField("模型", img.model) { v -> editProfile { it.copy(model = v) } }
+                                PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
+                                PlainField("默认尺寸", img.size) { v -> editProfile { it.copy(size = v) } }
+                                NumberField(
+                                    label = "步数",
+                                    value = img.novelAiSteps,
+                                    rangeHint = "请输入 1–50 的整数",
+                                    keyboardType = KeyboardType.Number,
+                                    parse = { s -> s.trim().toIntOrNull()?.takeIf { n -> n in 1..50 } },
+                                ) { n -> onUpdate { it.copy(novelAiSteps = n) } }
+                                NumberField(
+                                    label = "CFG",
+                                    value = img.novelAiScale,
+                                    rangeHint = "请输入 0–20 的数值",
+                                    keyboardType = KeyboardType.Decimal,
+                                    parse = { s -> s.trim().toDoubleOrNull()?.takeIf { d -> d.isFinite() && d in 0.0..20.0 } },
+                                ) { d -> onUpdate { it.copy(novelAiScale = d) } }
+                                PlainField("采样器", img.novelAiSampler) { v -> onUpdate { it.copy(novelAiSampler = v) } }
+                                PlainField("调度器", img.novelAiScheduler) { v -> onUpdate { it.copy(novelAiScheduler = v) } }
+                            }
+
+                            ImageGenProvider.COMFLY -> {
+                                PlainField("服务地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
+                                SecretField("登录凭据（可选）", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
+                                Text("格式为 用户名:密码", style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                PlainField("默认尺寸", img.size) { v -> editProfile { it.copy(size = v) } }
+                                FilledTonalButton(
+                                    onClick = { pickWorkflow.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(if (img.comflyWorkflowJson.isBlank()) "从文件导入工作流 JSON" else "重新导入工作流 JSON")
+                                }
+                                workflowStatus?.let { status ->
+                                    Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                MultilineField("API 工作流 JSON", img.comflyWorkflowJson, maxLines = 5) { v ->
+                                    onUpdate { it.copy(comflyWorkflowJson = v) }
+                                }
+                                MultilineField("节点映射 JSON", img.comflyNodeMapJson, maxLines = 4) { v ->
+                                    onUpdate { it.copy(comflyNodeMapJson = v) }
+                                }
+                            }
+
+                            ImageGenProvider.OPENAI -> {
+                                PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
+                                SecretField("API Key", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
+                                PlainField("模型", img.model) { v -> editProfile { it.copy(model = v) } }
+                                PlainField("默认尺寸", img.size) { v -> editProfile { it.copy(size = v) } }
+                            }
                         }
                     }
                 }
             }
         }
-    }
-}
-
-internal fun WebSearchConfig.withProvider(target: WebSearchProvider): WebSearchConfig =
-    if (provider == target) this else copy(provider = target, apiKey = "", endpointOverride = "")
-
-internal fun ImageGenConfig.withProvider(target: ImageGenProvider): ImageGenConfig =
-    if (provider == target) this else copy(
-        provider = target,
-        apiKey = "",
-        baseUrl = target.defaultBaseUrl,
-        model = target.defaultModel,
-        size = target.defaultSize.ifEmpty { ImageGenConfig().size },
-    )
-
-private fun ImageGenConfig.switchWarning(): String? {
-    val custom = baseUrl != provider.defaultBaseUrl || model != provider.defaultModel ||
-        size != provider.defaultSize.ifEmpty { ImageGenConfig().size }
-    return when {
-        apiKey.isNotBlank() -> "当前服务的凭据会被清除，地址、模型和尺寸会重置。"
-        custom -> "当前服务的地址、模型和尺寸会重置。"
-        else -> null
     }
 }
 
@@ -251,29 +253,15 @@ private fun <T : Any> NumberField(
 
 @Composable
 private fun <T : Any> ProviderChoices(
-    providers: List<T>, selected: T, disabled: T, label: (T) -> String, warning: String?, onSelect: (T) -> Unit,
+    providers: List<T>, selected: T, label: (T) -> String, onSelect: (T) -> Unit,
 ) {
-    var requested by remember(selected) { mutableStateOf<T?>(null) }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
         providers.forEach { provider ->
             FilterChip(
                 selected = selected == provider,
-                onClick = {
-                    if (selected != provider) {
-                        if (warning == null) onSelect(provider) else requested = provider
-                    }
-                },
+                onClick = { if (selected != provider) onSelect(provider) },
                 label = { Text(label(provider)) },
             )
         }
     }
-    val target = requested ?: return
-    val disabling = target == disabled
-    AlertDialog(
-        onDismissRequest = { requested = null },
-        title = { Text(if (disabling) "停用当前服务？" else "切换到 ${label(target)}？") },
-        text = { Text(warning.orEmpty()) },
-        confirmButton = { TextButton(onClick = { requested = null; onSelect(target) }) { Text(if (disabling) "停用" else "切换") } },
-        dismissButton = { TextButton(onClick = { requested = null }) { Text("取消") } },
-    )
 }

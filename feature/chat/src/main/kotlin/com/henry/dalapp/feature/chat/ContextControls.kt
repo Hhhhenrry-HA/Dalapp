@@ -83,36 +83,45 @@ private fun contextColor(used: Int, limit: Int, trigger: Int?): Color = when {
 private fun contextTrackColor(): Color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.16f)
 
 @Composable
-private fun contextUsageLabel(used: Int, limit: Int, processing: Boolean): String = when {
+private fun contextUsageLabel(usage: ContextUsage, limit: Int, processing: Boolean): String = when {
     processing -> stringResource(R.string.context_usage_processing)
-    limit <= 0 -> stringResource(R.string.context_usage_unavailable)
-    else -> stringResource(R.string.context_usage_percent, (contextFraction(used, limit) * 100).roundToInt())
+    limit <= 0 || usage == ContextUsage.Unavailable -> stringResource(R.string.context_usage_unavailable)
+    usage !is ContextUsage.Ready -> stringResource(R.string.context_usage_pending)
+    usage.lastInput != null -> stringResource(
+        R.string.context_last_input_percent, (contextFraction(usage.lastInput, limit) * 100).roundToInt(),
+    )
+    else -> stringResource(R.string.context_usage_percent, (contextFraction(usage.estimate, limit) * 100).roundToInt())
 }
 
 @Composable
 internal fun ContextUsageButton(
-    used: Int,
+    contextUsage: ContextUsage,
     limit: Int,
     trigger: Int?,
     processing: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier.size(DalappSpacing.TouchTarget),
 ) {
-    val fraction = contextFraction(used, limit)
-    val label = contextUsageLabel(used, limit, processing)
-    val color = contextColor(used, limit, trigger)
+    val label = contextUsageLabel(contextUsage, limit, processing)
     IconButton(onClick = onClick, modifier = modifier.semantics { contentDescription = label }) {
         val ring = Modifier.size(22.dp).clearAndSetSemantics {}
-        if (processing) CircularProgressIndicator(ring, strokeWidth = 3.dp, trackColor = contextTrackColor())
-        // Show at least a sliver once anything is used, so a new chat still reads as "has context".
-        else CircularProgressIndicator(progress = { if (used > 0) fraction.coerceAtLeast(0.04f) else 0f }, modifier = ring,
-            color = color, strokeWidth = 3.dp, trackColor = contextTrackColor(), gapSize = 0.dp, strokeCap = StrokeCap.Round)
+        if (processing || (contextUsage == ContextUsage.Pending && limit > 0)) {
+            CircularProgressIndicator(ring, strokeWidth = 3.dp, trackColor = contextTrackColor())
+        } else {
+            val ready = contextUsage as? ContextUsage.Ready
+            val used = ready?.lastInput ?: ready?.estimate ?: 0
+            val fraction = contextFraction(used, limit)
+            // Show at least a sliver once anything is used, so a new chat still reads as "has context".
+            CircularProgressIndicator(progress = { if (used > 0) fraction.coerceAtLeast(0.04f) else 0f }, modifier = ring,
+                color = contextColor(ready?.estimate ?: 0, limit, trigger), strokeWidth = 3.dp,
+                trackColor = contextTrackColor(), gapSize = 0.dp, strokeCap = StrokeCap.Round)
+        }
     }
 }
 
 @Composable
 internal fun ContextUsageSheet(
-    estimatedTokens: Int,
+    contextUsage: ContextUsage,
     inputLimit: Int,
     trigger: Int?,
     activePreset: ModelPreset?,
@@ -138,15 +147,20 @@ internal fun ContextUsageSheet(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(stringResource(R.string.context_title), style = MaterialTheme.typography.titleLarge)
-        if (activePreset != null) {
-            val used = contextFraction(estimatedTokens, inputLimit)
-            Text(stringResource(R.string.context_usage, number(estimatedTokens), number(inputLimit), (used * 100).roundToInt()),
+        if (activePreset != null && contextUsage is ContextUsage.Ready) {
+            val estimatedTokens = contextUsage.estimate
+            val tokens = contextUsage.lastInput ?: estimatedTokens
+            val used = contextFraction(tokens, inputLimit)
+            val label = if (contextUsage.lastInput != null) R.string.context_last_input_usage else R.string.context_usage
+            Text(stringResource(label, number(tokens), number(inputLimit), (used * 100).roundToInt()),
                 style = MaterialTheme.typography.bodyMedium)
             LinearProgressIndicator(progress = { used }, modifier = Modifier.fillMaxWidth().height(6.dp),
                 color = contextColor(estimatedTokens, inputLimit, trigger), trackColor = contextTrackColor(), gapSize = 0.dp,
                 drawStopIndicator = {})
             ContextHint(stringResource(R.string.context_remaining, number((inputLimit - estimatedTokens).coerceAtLeast(0)),
                 number((activePreset.contextLength - inputLimit).coerceAtLeast(0))))
+        } else if (activePreset != null) {
+            ContextHint(contextUsageLabel(contextUsage, inputLimit, processing = false))
         }
         if (summaryActive) ContextHint(stringResource(R.string.context_summary_active))
         if (isCompacting || isGenerating) {

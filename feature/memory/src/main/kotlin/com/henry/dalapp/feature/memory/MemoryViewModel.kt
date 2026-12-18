@@ -44,18 +44,24 @@ class MemoryViewModel(
     suspend fun search(query: String): List<MemoryDocEntity> =
         if (query.isBlank()) memories.value else repo.memoryRepo.search(query)
 
-    fun save(path: String, content: String) {
-        if (path.isBlank()) return
-        viewModelScope.launch {
-            repo.memoryRepo.writeMemory(path, content)
-            messages.toast("已保存记忆文件")
-        }
+    suspend fun save(path: String, content: String, original: String?): Boolean = try {
+        repo.memoryRepo.saveIfCurrent(path, content, original).also { if (it) messages.toast("已保存记忆文件") }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        false // The dialog stays open with the draft and shows the failure.
     }
 
-    fun delete(path: String) {
+    fun delete(expected: MemoryDocEntity) {
         viewModelScope.launch {
-            repo.memoryRepo.deleteMemory(path)
-            messages.toast("已删除记忆文件")
+            val deleted = try {
+                repo.memoryRepo.deleteIfCurrent(expected)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            messages.toast(if (deleted) "已删除记忆文件" else "未能删除，请核对最新内容后重试。")
         }
     }
 }

@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,8 +86,6 @@ fun SpeechSettingsScreen(
     val playback by engine.playback.collectAsStateWithLifecycle()
     var saved by remember(store) { mutableStateOf<SpeechConfig?>(null) }
     var draft by remember(store) { mutableStateOf(SpeechConfig()) }
-    val asrDrafts = remember(store) { mutableMapOf<AsrProvider, AsrConfig>() }
-    val ttsDrafts = remember(store) { mutableMapOf<TtsProvider, TtsConfig>() }
     var loadAttempt by remember(store) { mutableIntStateOf(0) }
     var loadFailed by remember(store) { mutableStateOf(false) }
     var saving by remember(store) { mutableStateOf(false) }
@@ -108,7 +107,11 @@ fun SpeechSettingsScreen(
     LaunchedEffect(store, loadAttempt) {
         loadFailed = false
         try {
-            val config = store.load()
+            val loaded = store.load()
+            val config = loaded.copy(
+                asrProfiles = loaded.syncedAsrProfiles(),
+                ttsProfiles = loaded.syncedTtsProfiles(),
+            )
             draft = config
             saved = config
         } catch (error: SpeechException) {
@@ -148,13 +151,23 @@ fun SpeechSettingsScreen(
         saveFeedback = null
     }
 
-    fun updateTts(config: TtsConfig) {
-        if (config != draft.tts) {
-            stopSystemPreview()
-            if (engine.playback.value.sourceId == SpeechSettingsPreviewSource) engine.stopPlayback()
-            previewRejected = false
-            previewAttempted = false
-            updateSettings(draft.copy(tts = config))
+    fun resetTtsPreview() {
+        stopSystemPreview()
+        if (engine.playback.value.sourceId == SpeechSettingsPreviewSource) engine.stopPlayback()
+        previewRejected = false
+        previewAttempted = false
+    }
+
+    fun updateTts(provider: TtsProvider, edit: (TtsConfig) -> TtsConfig) {
+        val next = draft.updateTts(provider, edit)
+        if (next.tts != draft.tts) resetTtsPreview()
+        updateSettings(next)
+    }
+
+    fun selectTtsProvider(provider: TtsProvider) {
+        if (provider != draft.tts.provider) {
+            resetTtsPreview()
+            updateSettings(draft.selectTtsProvider(provider))
         }
     }
 
@@ -180,32 +193,30 @@ fun SpeechSettingsScreen(
                 item {
                     SectionCard(stringResource(R.string.speech_settings_input)) {
                         ProviderChips(AsrProvider.entries, draft.asr.provider, AsrProvider::label, enabled = !saving) { provider ->
-                            if (provider != draft.asr.provider) {
-                                asrDrafts[draft.asr.provider] = draft.asr
-                                updateSettings(draft.copy(asr = asrDrafts[provider] ?: AsrConfig(provider)))
-                            }
+                            updateSettings(draft.selectAsrProvider(provider))
                         }
                         if (draft.asr.provider == AsrProvider.DISABLED) {
                             SpeechSettingsFeedback(R.string.speech_settings_input_system_help, announce = false)
-                        } else {
+                        } else key(draft.asr.provider) {
                             SpeechSettingsFeedback(R.string.speech_settings_asr_cloud_help, announce = false)
                             val config = draft.asr
+                            fun editAsr(edit: (AsrConfig) -> AsrConfig) = updateSettings(draft.updateAsr(config.provider, edit))
                             SpeechConnectionFields(
                                 value = config.baseUrl,
                                 model = config.model,
                                 apiKey = config.apiKey,
                                 enabled = !saving,
                                 keyError = connectionRequired.takeIf { validationRequested && asrInvalid },
-                                onUrl = { updateSettings(draft.copy(asr = draft.asr.copy(baseUrl = it))) },
-                                onModel = { updateSettings(draft.copy(asr = draft.asr.copy(model = it))) },
-                                onKey = { updateSettings(draft.copy(asr = draft.asr.copy(apiKey = it))) },
+                                onUrl = { v -> editAsr { it.copy(baseUrl = v) } },
+                                onModel = { v -> editAsr { it.copy(model = v) } },
+                                onKey = { v -> editAsr { it.copy(apiKey = v) } },
                             )
                             SpeechField(
                                 config.language,
                                 R.string.speech_settings_language,
                                 R.string.speech_settings_language_hint,
                                 enabled = !saving,
-                                onChange = { updateSettings(draft.copy(asr = draft.asr.copy(language = it))) },
+                                onChange = { v -> editAsr { it.copy(language = v) } },
                             )
                         }
                     }
@@ -213,10 +224,7 @@ fun SpeechSettingsScreen(
                 item {
                     SectionCard(stringResource(R.string.speech_settings_output)) {
                         ProviderChips(TtsProvider.entries, draft.tts.provider, TtsProvider::label, enabled = !saving) { provider ->
-                            if (provider != draft.tts.provider) {
-                                ttsDrafts[draft.tts.provider] = draft.tts
-                                updateTts(ttsDrafts[provider] ?: TtsConfig(provider))
-                            }
+                            selectTtsProvider(provider)
                         }
                         when (draft.tts.provider) {
                             TtsProvider.DISABLED -> Unit
@@ -224,50 +232,52 @@ fun SpeechSettingsScreen(
                                 SpeechSettingsFeedback(R.string.speech_settings_output_system_help, announce = false)
                                 SystemRateSlider(systemRate, onSystemRate)
                             }
-                            TtsProvider.OPENAI, TtsProvider.FISH_AUDIO -> {
+                            TtsProvider.OPENAI, TtsProvider.FISH_AUDIO -> key(draft.tts.provider) {
+                                val config = draft.tts
+                                fun editTts(edit: (TtsConfig) -> TtsConfig) = updateTts(config.provider, edit)
                                 SpeechSettingsFeedback(R.string.speech_settings_tts_cloud_help, announce = false)
                                 SpeechConnectionFields(
-                                    value = draft.tts.baseUrl,
-                                    model = draft.tts.model,
-                                    apiKey = draft.tts.apiKey,
+                                    value = config.baseUrl,
+                                    model = config.model,
+                                    apiKey = config.apiKey,
                                     enabled = !saving,
-                                    keyError = connectionRequired.takeIf { validationRequested && draft.tts.apiKey.isBlank() },
-                                    onUrl = { updateTts(draft.tts.copy(baseUrl = it)) },
-                                    onModel = { updateTts(draft.tts.copy(model = it)) },
-                                    onKey = { updateTts(draft.tts.copy(apiKey = it)) },
+                                    keyError = connectionRequired.takeIf { validationRequested && config.apiKey.isBlank() },
+                                    onUrl = { v -> editTts { it.copy(baseUrl = v) } },
+                                    onModel = { v -> editTts { it.copy(model = v) } },
+                                    onKey = { v -> editTts { it.copy(apiKey = v) } },
                                 )
-                                val fish = draft.tts.provider == TtsProvider.FISH_AUDIO
+                                val fish = config.provider == TtsProvider.FISH_AUDIO
                                 if (fish) {
                                     FilledTonalButton(
                                         onClick = { voicePicker = true },
-                                        enabled = !saving && draft.tts.apiKey.isNotBlank(),
+                                        enabled = !saving && config.apiKey.isNotBlank(),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) { Text(stringResource(R.string.speech_settings_lookup)) }
-                                    if (draft.tts.apiKey.isBlank()) {
+                                    if (config.apiKey.isBlank()) {
                                         SpeechSettingsFeedback(R.string.speech_settings_fish_key_required, announce = false)
                                     }
-                                    chosenFishVoice?.takeIf { it.id == draft.tts.voiceId }?.let { voice ->
+                                    chosenFishVoice?.takeIf { it.id == config.voiceId }?.let { voice ->
                                         Text(stringResource(R.string.speech_settings_voice_selected, voice.title), style = MaterialTheme.typography.bodyMedium)
                                     }
                                 } else {
                                     FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
                                         openAiVoicePresets.forEach { voice ->
                                             FilterChip(
-                                                selected = draft.tts.voiceId.trim().ifEmpty { openAiVoicePresets.first() } == voice,
+                                                selected = config.voiceId.trim().ifEmpty { openAiVoicePresets.first() } == voice,
                                                 enabled = !saving,
-                                                onClick = { updateTts(draft.tts.copy(voiceId = voice)) },
+                                                onClick = { editTts { it.copy(voiceId = voice) } },
                                                 label = { Text(voice) },
                                             )
                                         }
                                     }
                                 }
                                 SpeechField(
-                                    draft.tts.voiceId,
+                                    config.voiceId,
                                     R.string.speech_settings_voice,
                                     if (fish) R.string.speech_settings_fish_voice_hint else R.string.speech_settings_openai_voice_hint,
                                     enabled = !saving,
                                     error = connectionRequired.takeIf { validationRequested && voiceRequired },
-                                    onChange = { updateTts(draft.tts.copy(voiceId = it)) },
+                                    onChange = { v -> editTts { it.copy(voiceId = v) } },
                                 )
                             }
                         }
@@ -320,8 +330,6 @@ fun SpeechSettingsScreen(
                                             store.save(config)
                                             draft = config
                                             saved = config
-                                            asrDrafts.clear()
-                                            ttsDrafts.clear()
                                             validationRequested = false
                                             saveFeedback = R.string.speech_settings_saved
                                         } catch (error: SpeechException) {
@@ -406,8 +414,6 @@ fun SpeechSettingsScreen(
                             draft = SpeechConfig()
                             saved = draft
                             chosenFishVoice = null
-                            asrDrafts.clear()
-                            ttsDrafts.clear()
                             validationRequested = false
                             saveFeedback = R.string.speech_settings_saved
                         } catch (error: SpeechException) {
@@ -432,14 +438,14 @@ fun SpeechSettingsScreen(
             },
         )
     }
-    if (voicePicker) {
+    if (voicePicker && draft.tts.provider == TtsProvider.FISH_AUDIO) {
         FishVoiceDialog(
             engine,
             draft.tts,
             onDismiss = { voicePicker = false },
             onSelect = { voice ->
                 chosenFishVoice = voice
-                updateTts(draft.tts.copy(voiceId = voice.id))
+                updateTts(TtsProvider.FISH_AUDIO) { it.copy(voiceId = voice.id) }
                 voicePicker = false
             },
         )
@@ -619,9 +625,25 @@ private fun SpeechSettingsFeedback(message: Int, isError: Boolean = false, annou
     )
 }
 
+private fun AsrConfig.cleaned() = copy(
+    baseUrl = baseUrl.trim(),
+    apiKey = apiKey.trim(),
+    model = model.trim(),
+    language = language.trim(),
+)
+
+private fun TtsConfig.cleaned() = copy(
+    baseUrl = baseUrl.trim(),
+    apiKey = apiKey.trim(),
+    model = model.trim(),
+    voiceId = voiceId.trim(),
+)
+
 private fun SpeechConfig.cleaned() = copy(
-    asr = asr.copy(baseUrl = asr.baseUrl.trim(), apiKey = asr.apiKey.trim(), model = asr.model.trim(), language = asr.language.trim()),
-    tts = tts.copy(baseUrl = tts.baseUrl.trim(), apiKey = tts.apiKey.trim(), model = tts.model.trim(), voiceId = tts.voiceId.trim()),
+    asr = asr.cleaned(),
+    tts = tts.cleaned(),
+    asrProfiles = syncedAsrProfiles().mapValues { (_, profile) -> profile.cleaned() },
+    ttsProfiles = syncedTtsProfiles().mapValues { (_, profile) -> profile.cleaned() },
 )
 
 private fun AsrProvider.label() = when (this) {

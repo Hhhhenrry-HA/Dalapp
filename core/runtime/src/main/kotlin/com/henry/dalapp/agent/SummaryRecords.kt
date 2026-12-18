@@ -8,7 +8,20 @@ internal class SummaryRecords private constructor(val previous: String, val arch
             val tailIds = pinnedIds + retained.map { it.id }
             val archivedIds = archived.mapTo(HashSet()) { it.id }
             val captured = archived + retained.filterNot { it.id in archivedIds }
-            val privacy = SummarySourcePrivacy(captured)
+            val receipts = ToolReceipts(captured)
+            val preludeIds = buildSet {
+                var i = 0
+                while (i < captured.size) {
+                    val prelude = DeliverResponseProtocol.matchPreludeAt(captured, i)
+                    if (prelude != null) {
+                        addAll(prelude.ids)
+                        i += 5
+                    } else {
+                        i++
+                    }
+                }
+            }
+            val privacy = SummarySourcePrivacy(captured, receipts, preludeIds)
             val archiveText = RecordLines()
             val backgroundText = RecordLines()
             var toolBatch = archiveText
@@ -44,7 +57,11 @@ private class RecordLines {
     override fun toString(): String = text.toString()
 }
 
-private class SummarySourcePrivacy(messages: List<AgentMessage>) {
+private class SummarySourcePrivacy(
+    messages: List<AgentMessage>,
+    private val receipts: ToolReceipts,
+    private val preludeIds: Set<String>,
+) {
     private val privatePaths = messages.asSequence().flatMap { it.attachments.asSequence() }
         .map { it.localPath }.filter { it.isNotBlank() }.flatMap {
             sequenceOf(it, it.replace('\\', '/'), it.replace('/', '\\'))
@@ -62,27 +79,42 @@ private class SummarySourcePrivacy(messages: List<AgentMessage>) {
         return safe
     }
 
-    fun format(message: AgentMessage): String? = when (message.role) {
-        MessageRole.USER -> "用户: ${withAttachments(message).ifBlank { "[空]" }}"
-        MessageRole.ASSISTANT -> {
-            val parts = buildList {
-                withAttachments(message).takeIf { it.isNotEmpty() }?.let(::add)
-                message.toolCalls.filterNot { it.name == TASK_PLAN_TOOL_NAME }.forEach { call ->
-                    add("工具调用: ${clean(call.name)} ${clean(call.argumentsJson).ifBlank { "{}" }}")
+    fun format(message: AgentMessage): String? {
+        if (message.id in preludeIds) return null
+        return when (message.role) {
+            MessageRole.USER -> "用户: ${withAttachments(message).ifBlank { "[空]" }}"
+            MessageRole.ASSISTANT -> {
+                val byCall = receipts[message.id]
+                val parts = buildList {
+                    withAttachments(message).takeIf { it.isNotEmpty() }?.let(::add)
+                    message.toolCalls.filterNot { it.name == TASK_PLAN_TOOL_NAME }.forEach { call ->
+                        val delivered = DeliverResponseProtocol.deliveredBodyOrNull(call, byCall[call.id])
+                        if (delivered != null) {
+                            clean(delivered).takeIf { it.isNotEmpty() }?.let(::add)
+                        } else {
+                            add("工具调用: ${clean(call.name)} ${clean(call.argumentsJson).ifBlank { "{}" }}")
+                        }
+                    }
                 }
+                parts.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "助手: ")
             }
-            parts.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "助手: ")
-        }
-        MessageRole.TOOL -> if (message.toolName == TASK_PLAN_TOOL_NAME) null else {
-            val status = message.toolStatus?.name?.lowercase() ?: "unknown"
-            // Pending or interrupted operations do not become evidence of successful execution.
-            val body = when (message.toolStatus) {
-                ToolOutcomeStatus.PENDING, ToolOutcomeStatus.RUNNING, ToolOutcomeStatus.AWAITING_APPROVAL -> ""
-                else -> withAttachments(message)
+            MessageRole.TOOL -> {
+                if (message.toolName == TASK_PLAN_TOOL_NAME) return null
+                if (message.toolName == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL &&
+                    message.toolStatus == ToolOutcomeStatus.SUCCEEDED
+                ) {
+                    return null
+                }
+                val status = message.toolStatus?.name?.lowercase() ?: "unknown"
+                // Pending or interrupted operations do not become evidence of successful execution.
+                val body = when (message.toolStatus) {
+                    ToolOutcomeStatus.PENDING, ToolOutcomeStatus.RUNNING, ToolOutcomeStatus.AWAITING_APPROVAL -> ""
+                    else -> withAttachments(message)
+                }
+                "工具(${clean(message.toolName.orEmpty())}) [$status]: ${body.ifBlank { "[无结果]" }}"
             }
-            "工具(${clean(message.toolName.orEmpty())}) [$status]: ${body.ifBlank { "[无结果]" }}"
+            MessageRole.NOTICE, MessageRole.CHECKPOINT -> null
         }
-        MessageRole.NOTICE, MessageRole.CHECKPOINT -> null
     }
 
     private fun withAttachments(message: AgentMessage) = buildString {

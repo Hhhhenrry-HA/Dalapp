@@ -47,6 +47,7 @@ import com.henry.dalapp.feature.shell.ShellViewModel
 import com.henry.dalapp.ui.navigation.Route
 import com.henry.dalapp.feature.settings.BackupScreen
 import com.henry.dalapp.feature.settings.ImageGenerationScreen
+import com.henry.dalapp.feature.settings.DeliverResponseSettingsScreen
 import com.henry.dalapp.feature.settings.WebSearchSettingsScreen
 import com.henry.dalapp.feature.chat.ChatScreen
 import com.henry.dalapp.ui.screens.DalappDrawerContent
@@ -270,12 +271,23 @@ class MainActivity : ComponentActivity() {
                 entry<Route.WebSearch> {
                     val vm: AppSettingsViewModel = metroViewModel()
                     val settings by vm.settings.collectAsStateWithLifecycle()
-                    WebSearchSettingsScreen(settings.webSearch, vm::updateWebSearch, shell::navigateBack)
+                    WebSearchSettingsScreen(
+                        settings.webSearch, vm::updateWebSearch, shell::navigateBack,
+                        retryRead = if (settings.webSearchUnavailable) vm::retryProviderSettings else null,
+                    )
                 }
                 entry<Route.ImageGeneration> {
                     val vm: AppSettingsViewModel = metroViewModel()
                     val settings by vm.settings.collectAsStateWithLifecycle()
-                    ImageGenerationScreen(settings.imageGen, vm::updateImageGeneration, shell::navigateBack)
+                    ImageGenerationScreen(
+                        settings.imageGen, vm::updateImageGeneration, shell::navigateBack,
+                        retryRead = if (settings.imageGenUnavailable) vm::retryProviderSettings else null,
+                    )
+                }
+                entry<Route.DeliverResponse> {
+                    val vm: AppSettingsViewModel = metroViewModel()
+                    val settings by vm.settings.collectAsStateWithLifecycle()
+                    DeliverResponseSettingsScreen(settings.deliverResponse, vm::updateDeliverResponse, shell::navigateBack)
                 }
 
                 entry<Route.Backup> {

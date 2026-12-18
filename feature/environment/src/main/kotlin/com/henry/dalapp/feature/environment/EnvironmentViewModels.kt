@@ -17,7 +17,6 @@ import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,14 +25,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.first
+import com.henry.dalapp.env.isFileStagingPath
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.attribute.BasicFileAttributes
 
 data class TerminalUiState(
@@ -231,9 +228,9 @@ class WorkspaceViewModel(
     fun listEntries(relativeDir: String = ""): List<File> {
         val r = root
         if (!r.exists()) r.mkdirs()
-        val target = resolve(relativeDir) ?: r
+        val target = resolve(relativeDir, exact = true) ?: return emptyList()
         if (!target.exists() || !target.isDirectory) return emptyList()
-        return target.listFiles().orEmpty()
+        return target.listFiles().orEmpty().filterNot { isFileStagingPath(it.name) || Files.isSymbolicLink(it.toPath()) }
             .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
     }
 
@@ -243,7 +240,8 @@ class WorkspaceViewModel(
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
         return r.walkTopDown()
-            .filter { it.isFile }
+            .onEnter { !isFileStagingPath(it.name) && !Files.isSymbolicLink(it.toPath()) }
+            .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) && !isFileStagingPath(it.name) }
             .filter { f ->
                 val rel = r.toPath().relativize(f.canonicalFile.toPath()).toString().replace('\\', '/')
                 rel.contains(q, ignoreCase = true)
@@ -252,57 +250,36 @@ class WorkspaceViewModel(
             .toList()
     }
 
-    fun readFile(relativePath: String): String? = workspaceResult(null) {
-        val file = resolve(relativePath, exact = true) ?: return@workspaceResult null
-        if (file.isFile) file.readText(Charsets.UTF_8) else null
+    suspend fun readFile(relativePath: String): String? = workspaceResult(null) {
+        workspace.files.readDocument(relativePath)
     }
 
-    suspend fun saveFile(relativePath: String, content: String, original: String?): Boolean =
-        withContext(Dispatchers.IO) {
-            workspaceResult(false) {
-                val file = resolve(relativePath, exact = original != null) ?: return@workspaceResult false
-                if (file == root) return@workspaceResult false
-                if (original != null && (!file.isFile || file.readText(Charsets.UTF_8) != original)) {
-                    return@workspaceResult false
-                }
-                val target = file.toPath()
-                val parent = Files.createDirectories(target.parent)
-                val staged = Files.createTempFile(parent, ".dalapp-", ".tmp")
-                try {
-                    if (file.isFile) Files.setPosixFilePermissions(staged, Files.getPosixFilePermissions(target))
-                    Files.write(staged, content.toByteArray(Charsets.UTF_8))
-                    // A new file may never replace a file created while the dialog was open.
-                    if (original == null) Files.move(staged, target)
-                    else Files.move(staged, target, ATOMIC_MOVE, REPLACE_EXISTING)
-                } finally {
-                    Files.deleteIfExists(staged)
-                }
-                messages.toast("已保存 $relativePath")
-                true
-            }
-        }
-
-    fun createDirectory(relativePath: String): Boolean {
-        val cleaned = relativePath.trim().removePrefix("/").removePrefix("\\")
-        if (cleaned.isEmpty()) return false
-        val dir = resolve(cleaned) ?: return false
-        val ok = dir.mkdirs() || dir.isDirectory
-        if (ok) messages.toast("已创建目录 $cleaned")
-        return ok
+    suspend fun saveFile(relativePath: String, content: String, original: String?): Boolean = workspaceResult(false) {
+        if (!workspace.files.editDocument(relativePath, content) { it == original }) return@workspaceResult false
+        messages.toast("已保存 $relativePath")
+        true
     }
 
-    fun renameEntry(oldRelativePath: String, newRelativePath: String): Boolean {
-        val src = resolve(oldRelativePath) ?: return false
-        val dst = resolve(newRelativePath) ?: return false
-        if (!src.exists() || dst.exists()) return false
-        dst.parentFile?.mkdirs()
-        val ok = src.renameTo(dst)
-        if (ok) messages.toast("已重命名为 ${newRelativePath.trim()}")
-        return ok
+    suspend fun createDirectory(relativePath: String): Boolean = workspace.files.exclusive {
+        workspaceResult(false) {
+            val dir = resolve(relativePath) ?: return@workspaceResult false
+            if (dir == root) return@workspaceResult false
+            (dir.mkdirs() || dir.isDirectory).also { if (it) messages.toast("已创建目录 ${relativePath.trim()}") }
+        }.also { if (!it) messages.toast("无法创建文件夹，请检查路径") }
+    }
+
+    suspend fun renameEntry(oldRelativePath: String, newRelativePath: String): Boolean = workspace.files.exclusive {
+        workspaceResult(false) {
+            val src = resolve(oldRelativePath, exact = true) ?: return@workspaceResult false
+            val dst = resolve(newRelativePath) ?: return@workspaceResult false
+            if (src == root || !src.exists() || dst.exists()) return@workspaceResult false
+            dst.parentFile?.mkdirs()
+            src.renameTo(dst).also { if (it) messages.toast("已重命名为 ${newRelativePath.trim()}") }
+        }.also { if (!it) messages.toast("无法重命名，请核对路径和目标名称") }
     }
 
     suspend fun deleteEntry(relativePath: String, expected: BasicFileAttributes): Boolean =
-        withContext(Dispatchers.IO) {
+        workspace.files.exclusive {
             workspaceResult(false) {
                 val r = root
                 val raw = File(r, relativePath)
@@ -324,19 +301,14 @@ class WorkspaceViewModel(
         }
 
     suspend fun saveMemory(path: String, content: String, original: String?): Boolean = workspaceResult(false) {
-        if (path.isBlank() || repo.memoryRepo.readMemory(path) != original) return@workspaceResult false
-        repo.memoryRepo.writeMemory(path, content)
+        if (path.isBlank() || !repo.memoryRepo.saveIfCurrent(path, content, original)) return@workspaceResult false
         messages.toast("已保存记忆文件")
         true
     }
 
     suspend fun deleteMemory(expected: MemoryDocEntity): Boolean = withContext(NonCancellable) {
         workspaceResult(false) {
-            if (repo.observeMemories().first().none { it == expected } ||
-                repo.memoryRepo.readMemory(expected.path) != expected.body
-            ) return@workspaceResult false
-            repo.memoryRepo.deleteMemory(expected.path)
-            if (repo.memoryRepo.readMemory(expected.path) != null) return@workspaceResult false
+            if (!repo.memoryRepo.deleteIfCurrent(expected)) return@workspaceResult false
             messages.toast("已删除记忆文件")
             true
         }
@@ -353,9 +325,10 @@ class WorkspaceViewModel(
     private fun resolve(relativePath: String, exact: Boolean = false): File? {
         val r = root
         val cleaned = if (exact) relativePath else relativePath.trim().removePrefix("/").removePrefix("\\")
+        if (isFileStagingPath(cleaned)) return null
         val target = if (cleaned.isEmpty() || cleaned == ".") r else File(r, cleaned)
         val canonical = target.canonicalFile
         val within = canonical.path == r.path || canonical.path.startsWith(r.path + File.separator)
-        return if (within) canonical else null
+        return if (within && target == canonical && !isFileStagingPath(canonical.relativeTo(r).invariantSeparatorsPath)) canonical else null
     }
 }

@@ -1,7 +1,6 @@
 package com.henry.dalapp.ui.chat
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -54,16 +53,18 @@ enum class ToolChipStatus { AWAITING_APPROVAL, RUNNING, SUCCEEDED, FAILED, REJEC
 @Composable
 fun UserMessageBubble(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Surface(
+        onClick = onClick,
         shape = RoundedCornerShape(topStart = 20.dp, topEnd = 6.dp, bottomStart = 20.dp, bottomEnd = 20.dp),
         color = MaterialTheme.colorScheme.secondaryContainer,
         modifier = modifier.widthIn(max = 520.dp).sizeIn(minWidth = 48.dp, minHeight = 48.dp),
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodyLarge,
-            modifier = Modifier.combinedClickable(onClick = onClick, onLongClick = onClick)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-        )
+        SelectionContainer {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            )
+        }
     }
 }
 

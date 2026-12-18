@@ -1,0 +1,209 @@
+package com.henry.dalapp.env
+
+import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.model.WorkspacePath
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFileAttributeView
+
+internal const val TXN_PREFIX = WorkspacePath.STAGING_PREFIX
+fun isFileStagingPath(path: String): Boolean = path.split('/', '\\').any { it.startsWith(TXN_PREFIX) }
+internal data class FileEntry(
+    val path: String, val directory: Boolean, val size: Long,
+    val revision: String = "", val blocked: Boolean = false, val identity: String = "",
+)
+
+/** Paths are relative to a single root. Only lookups can address the root itself. */
+internal fun relativePath(raw: String, allowRoot: Boolean = false): String {
+    val path = raw.trimEnd('/')
+    if (allowRoot && (raw.isEmpty() || path == ".")) return ""
+    if (WorkspacePath.segments(path) == null) throw SecurityException("Invalid path: $raw")
+    return path
+}
+
+internal interface FileAccess {
+    suspend fun stat(path: String): FileEntry?
+    suspend fun list(path: String): List<FileEntry>
+    suspend fun read(path: String): ByteArray
+    fun path(raw: String, allowRoot: Boolean = false): String = relativePath(raw, allowRoot)
+}
+
+/** Only the coordinator may mutate files. Backends reject occupied destinations under the space lock.
+ * As with lstat checks, this is not an inter-process lock on a remote host. */
+internal interface FileBackend : FileAccess {
+    suspend fun digest(path: String): String = read(path).fingerprint()
+    suspend fun mkdir(path: String)
+    suspend fun put(path: String, bytes: ByteArray)
+    suspend fun rename(from: String, to: String)
+    suspend fun remove(path: String, directory: Boolean)
+    suspend fun copyMode(from: String, to: String) {}
+}
+
+internal fun InputStream.readFileBytes(): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(16 * 1024)
+    while (true) {
+        val count = read(buffer)
+        if (count == -1) return out.toByteArray()
+        if (out.size() + count > MessageAttachment.MAX_BYTES) throw IOException("File exceeds ${MessageAttachment.MAX_BYTES} bytes")
+        out.write(buffer, 0, count)
+    }
+}
+
+internal fun ByteArray.fileText(): String {
+    require(0.toByte() !in this) { "Binary file" }
+    return try {
+        decodeToString(throwOnInvalidSequence = true)
+    } catch (e: java.nio.charset.CharacterCodingException) {
+        throw IllegalArgumentException("Expected UTF-8 text", e)
+    }
+}
+
+internal class LocalFiles(rootDir: File) : FileBackend {
+    private val root = rootDir.also {
+        require(!Files.isSymbolicLink(it.toPath())) { "Workspace root cannot be a link" }
+    }.canonicalFile.toPath()
+    private val rootKey: Any?
+    init {
+        Files.createDirectories(root)
+        rootKey = Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
+    }
+
+    private fun resolve(path: String): java.nio.file.Path {
+        val attrs = Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        if (!attrs.isDirectory || attrs.fileKey() != rootKey) throw SecurityException("Workspace root changed")
+        var target = root
+        for (part in path.split('/')) {
+            if (part.isEmpty() && path.isEmpty()) break
+            if (part == ".." || part == "." || part.isEmpty() || '\\' in part) throw SecurityException("Invalid path: $path")
+            target = target.resolve(part)
+            if (!target.startsWith(root) || Files.isSymbolicLink(target)) throw SecurityException("Unsafe path: $path")
+        }
+        return target
+    }
+
+    private fun entry(path: String, target: java.nio.file.Path): FileEntry {
+        val attr = Files.readAttributes(target, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        val mode = if (Files.getFileAttributeView(target, PosixFileAttributeView::class.java, NOFOLLOW_LINKS) != null)
+            Files.getPosixFilePermissions(target, NOFOLLOW_LINKS).fold(0) { bits, permission -> bits or (1 shl permission.ordinal) } else 0
+        return FileEntry(path, attr.isDirectory, attr.size(), attr.lastModifiedTime().toString(),
+            !attr.isDirectory && !attr.isRegularFile || '\\' in path, "${attr.fileKey()}:$mode")
+    }
+
+    override suspend fun stat(path: String): FileEntry? = try {
+        entry(path, resolve(path)).also { require(!it.blocked) { "Unsupported file: $path" } }
+    } catch (_: NoSuchFileException) { null }
+
+    override suspend fun list(path: String): List<FileEntry> = Files.newDirectoryStream(resolve(path)).use { children ->
+        children.map { child -> entry(root.relativize(child).joinToString("/"), child) }
+    }
+
+    override suspend fun read(path: String): ByteArray {
+        val file = resolve(path)
+        val attr = entry(path, file)
+        require(!attr.directory && !attr.blocked) { "Not a regular file: $path" }
+        if (attr.size > MessageAttachment.MAX_BYTES) throw IOException("File exceeds ${MessageAttachment.MAX_BYTES} bytes")
+        return Files.newInputStream(file, NOFOLLOW_LINKS).use { it.readFileBytes() }
+    }
+
+    override suspend fun digest(path: String): String = kotlinx.coroutines.runInterruptible {
+        val file = resolve(path)
+        val attr = entry(path, file)
+        require(!attr.directory && !attr.blocked) { "Not a regular file: $path" }
+        Files.newInputStream(file, NOFOLLOW_LINKS).use { it.fingerprint() }
+    }
+
+    override suspend fun mkdir(path: String) { Files.createDirectory(resolve(path)) }
+    override suspend fun put(path: String, bytes: ByteArray) { Files.write(resolve(path), bytes, CREATE_NEW) }
+    override suspend fun rename(from: String, to: String) {
+        val source = resolve(from)
+        val destination = resolve(to)
+        if (entry(from, source).directory) {
+            if (Files.exists(destination, NOFOLLOW_LINKS)) throw java.nio.file.FileAlreadyExistsException(to)
+            // Never fall back to copying and recursively deleting a tree across mount points.
+            Files.move(source, destination, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        } else {
+            // Both roots are private app storage. link(2) fails if a destination appeared, or devices differ.
+            Files.createLink(destination, source)
+            Files.delete(source)
+        }
+    }
+    override suspend fun remove(path: String, directory: Boolean) {
+        val file = resolve(path)
+        check(entry(path, file).directory == directory)
+        Files.delete(file)
+    }
+    override suspend fun copyMode(from: String, to: String) {
+        val source = resolve(from)
+        if (Files.getFileAttributeView(source, PosixFileAttributeView::class.java, NOFOLLOW_LINKS) != null) {
+            Files.setPosixFilePermissions(resolve(to), Files.getPosixFilePermissions(source, NOFOLLOW_LINKS))
+        }
+    }
+}
+
+/** Shared by the editor and model runs. Each run owns its own version observations, never this lock. */
+class FileSpace internal constructor(
+    internal val backend: FileBackend,
+    internal val updateIndex: (suspend (Map<String, String?>) -> Unit)? = null,
+) {
+    private val mutex = Mutex()
+    suspend fun <T> exclusive(block: suspend () -> T): T = withContext(Dispatchers.IO) { mutex.withLock { block() } }
+
+    internal val markdownOnly get() = updateIndex != null
+    internal fun checkFile(path: String) {
+        require(!markdownOnly || path.endsWith(".md", ignoreCase = true)) { "Memory files require a .md extension: $path" }
+    }
+
+    // Never expose staging directories or non-document files from the memory root to a lookup.
+    internal val view = object : FileAccess by backend {
+        override suspend fun list(path: String): List<FileEntry> = backend.list(path).filter {
+            !it.path.substringAfterLast('/').startsWith(TXN_PREFIX) &&
+                (!markdownOnly || it.directory || it.path.endsWith(".md", true))
+        }
+        override suspend fun stat(path: String) = backend.stat(path)?.also { if (!it.directory) checkFile(path) }
+        override suspend fun read(path: String): ByteArray {
+            checkFile(path)
+            return backend.read(path)
+        }
+    }
+
+    /** Text editors must never turn an undecodable file into a draft with replacement characters. */
+    suspend fun readDocument(path: String): String? = exclusive {
+        val document = textPath(path)
+        if (view.stat(document) == null) null else view.read(document).fileText()
+    }
+
+    /** Check the editor's original and publish the replacement under the same lock used by model tools. */
+    suspend fun editDocument(path: String, content: String?, accept: suspend (String?) -> Boolean): Boolean = exclusive {
+        val document = textPath(path)
+        val batch = FileBatch(RunFiles(this))
+        val before = batch.capture(document, text = true)?.fileText()
+        if (!accept(before)) return@exclusive false
+        if (content == null) {
+            if (before == null) {
+                updateIndex?.invoke(mapOf(document to null))
+                return@exclusive true
+            }
+            batch.remove(document)
+        } else {
+            batch.save(document, content.textBytes(), if (before != null) document else null)
+        }
+        batch.commit()?.let { java.util.logging.Logger.getLogger(FileSpace::class.java.name).warning(it) }
+        true
+    }
+
+    companion object {
+        fun markdown(root: File, updateIndex: suspend (Map<String, String?>) -> Unit): FileSpace =
+            FileSpace(LocalFiles(root), updateIndex)
+    }
+}

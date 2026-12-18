@@ -1,5 +1,6 @@
 package com.henry.dalapp.agent
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -8,11 +9,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,6 +21,17 @@ import java.util.concurrent.TimeUnit
 
 private val WEB_JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
+private fun safeHeaderValue(value: String): Boolean = value.all { it == '\t' || it in '\u0020'..'\u007e' }
+
+private class OneShotRequestBody(private val delegate: okhttp3.RequestBody) : okhttp3.RequestBody() {
+    override fun contentType() = delegate.contentType()
+    override fun contentLength() = delegate.contentLength()
+    override fun writeTo(sink: okio.BufferedSink) = delegate.writeTo(sink)
+    override fun isOneShot() = true
+}
+
+private class SearchFailure(val reason: String) : IOException(reason)
+
 @Serializable
 enum class WebSearchProvider(val labelZh: String, val defaultEndpoint: String) {
     NONE("未启用", ""),
@@ -29,13 +39,71 @@ enum class WebSearchProvider(val labelZh: String, val defaultEndpoint: String) {
     EXA("Exa Search", "https://api.exa.ai/search"),
 }
 
+private const val DEFAULT_SEARCH_RESULTS = 5
+
+@Serializable
+data class WebSearchProviderProfile(
+    val apiKey: String = "",
+    val endpointOverride: String = "",
+    val maxResults: Int = DEFAULT_SEARCH_RESULTS,
+)
+
 @Serializable
 data class WebSearchConfig(
     val provider: WebSearchProvider = WebSearchProvider.NONE,
     val apiKey: String = "",
     val endpointOverride: String = "",
-    val maxResults: Int = 5,
-)
+    val maxResults: Int = DEFAULT_SEARCH_RESULTS,
+    val profiles: Map<WebSearchProvider, WebSearchProviderProfile> = emptyMap(),
+) {
+    fun selectProvider(target: WebSearchProvider): WebSearchConfig =
+        if (provider == target) this else applyProfiles(target, syncedProfiles())
+
+    /** An input event belongs to the provider whose form emitted it, even after a switch. */
+    fun updateProfile(target: WebSearchProvider, edit: (WebSearchProviderProfile) -> WebSearchProviderProfile): WebSearchConfig {
+        require(target != WebSearchProvider.NONE)
+        val saved = syncedProfiles()
+        val updated = edit(saved[target] ?: WebSearchProviderProfile())
+        return applyProfiles(provider, saved + (target to updated))
+    }
+
+    private fun applyProfiles(target: WebSearchProvider, saved: Map<WebSearchProvider, WebSearchProviderProfile>): WebSearchConfig {
+        val next = saved[target].takeUnless { target == WebSearchProvider.NONE } ?: WebSearchProviderProfile()
+        return copy(
+            provider = target,
+            apiKey = next.apiKey,
+            endpointOverride = next.endpointOverride,
+            maxResults = next.maxResults.coerceIn(1, WEB_SEARCH_LIMIT),
+            profiles = saved,
+        )
+    }
+
+    fun syncedProfiles(): Map<WebSearchProvider, WebSearchProviderProfile> =
+        if (provider != WebSearchProvider.NONE) {
+            profiles + (provider to WebSearchProviderProfile(apiKey, endpointOverride, maxResults.coerceIn(1, WEB_SEARCH_LIMIT)))
+        } else {
+            profiles
+        }
+
+    fun withoutSecrets(): WebSearchConfig = copy(
+        apiKey = "",
+        profiles = syncedProfiles().mapValues { (_, profile) -> profile.copy(apiKey = "") },
+    )
+
+    fun preserveSecretsFrom(current: WebSearchConfig): WebSearchConfig {
+        val currentMap = current.syncedProfiles()
+        val restoredMap = syncedProfiles().mapValues { (key, profile) ->
+            val existing = currentMap[key]
+            if (existing != null && existing.endpointOverride == profile.endpointOverride) {
+                profile.copy(apiKey = existing.apiKey)
+            } else {
+                profile.copy(apiKey = "")
+            }
+        }
+        val activeKey = if (provider != WebSearchProvider.NONE) restoredMap[provider]?.apiKey.orEmpty() else ""
+        return copy(apiKey = activeKey, profiles = restoredMap)
+    }
+}
 
 @Serializable
 data class WebSearchHit(
@@ -48,219 +116,113 @@ class WebToolsClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(45, TimeUnit.SECONDS)
         .followRedirects(true)
         .build(),
 ) {
+    private val searchHttpClient = httpClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .build()
 
+    /** LocalChat creates a fresh registry per run. Only the HTTP connection pool is shared. */
+    fun createTools(configProvider: () -> WebSearchConfig): List<AgentTool> = buildList {
+        if (configProvider().provider != WebSearchProvider.NONE) add(searchTool(configProvider))
+        val pages = WebPageTools(httpClient)
+        add(pages.fetch)
+        add(pages.readMore)
+    }
+
+    private fun searchTool(configProvider: () -> WebSearchConfig) = object : AgentTool {
+        override val definition = webSearchDefinition
+
+        override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+            val query = arguments.webString("query")?.takeIf { it.isNotEmpty() } ?: return webFailure("Missing query")
+            val config = configProvider()
+            val limit = (arguments["max_results"] as? JsonPrimitive)?.intOrNull ?: config.maxResults
+            return try {
+                val hits = search(config, query, limit)
+                ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, buildJsonObject {
+                    put("ok", true)
+                    put("query", query)
+                    put("results", buildJsonArray {
+                        for (hit in hits) add(buildJsonObject {
+                            put("title", hit.title)
+                            put("url", hit.url)
+                            put("snippet", hit.snippet)
+                        })
+                    })
+                }.toString())
+            } catch (failure: SearchFailure) {
+                webFailure(failure.reason)
+            }
+        }
+    }
+
+    // A malformed header, URL or JSON body can end up verbatim in an exception, including its cause.
     suspend fun search(config: WebSearchConfig, query: String, maxResults: Int = config.maxResults): List<WebSearchHit> =
-        withContext(Dispatchers.IO) {
+        try {
+            requestHits(config, query, maxResults)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: SearchFailure) {
+            throw failure
+        } catch (failure: WebHttpFailure) {
+            throw SearchFailure("HTTP ${failure.statusCode}")
+        } catch (_: IOException) {
+            throw SearchFailure("Search request failed.")
+        } catch (_: Exception) {
+            throw SearchFailure("Search response was invalid.")
+        }
+
+    private suspend fun requestHits(config: WebSearchConfig, query: String, maxResults: Int): List<WebSearchHit> =
+        withContext(Dispatchers.Default) {
             val cleaned = query.trim()
             if (cleaned.isEmpty()) return@withContext emptyList()
-            val count = maxResults.coerceIn(1, 10)
-            when (config.provider) {
-                WebSearchProvider.NONE -> throw IllegalStateException("请先在「设置 → 联网搜索」中选择 Tavily 或 Exa。")
-                WebSearchProvider.TAVILY -> searchTavily(config, cleaned, count)
-                WebSearchProvider.EXA -> searchExa(config, cleaned, count)
-            }
-        }
-
-    private fun searchTavily(config: WebSearchConfig, query: String, maxResults: Int): List<WebSearchHit> {
-        val url = config.endpointOverride.trim().ifEmpty { WebSearchProvider.TAVILY.defaultEndpoint }
-        val payload = buildJsonObject {
-            put("query", JsonPrimitive(query))
-            put("max_results", JsonPrimitive(maxResults))
-            put("search_depth", JsonPrimitive("basic"))
-        }.toString()
-
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer ${config.apiKey.trim()}")
-            .post(payload.toRequestBody(WEB_JSON_MEDIA))
-            .build()
-
-        httpClient.newCall(req).execute().use { resp ->
-            val raw = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("Tavily HTTP ${resp.code}: ${raw.take(260)}")
-            val obj = AgentJson.parseToJsonElement(raw).jsonObject
-            val results = obj["results"]?.jsonArray ?: JsonArray(emptyList())
-            return results.mapNotNull { elem ->
-                val item = elem.jsonObject
-                val itemUrl = item["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                WebSearchHit(
-                    title = item["title"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { itemUrl },
-                    url = itemUrl,
-                    snippet = item["content"]?.jsonPrimitive?.contentOrNull.orEmpty().take(800),
-                )
-            }
-        }
-    }
-
-    private fun searchExa(config: WebSearchConfig, query: String, maxResults: Int): List<WebSearchHit> {
-        val url = config.endpointOverride.trim().ifEmpty { WebSearchProvider.EXA.defaultEndpoint }
-        val payload = buildJsonObject {
-            put("query", JsonPrimitive(query))
-            put("numResults", JsonPrimitive(maxResults))
-            put("contents", buildJsonObject { put("text", buildJsonObject { put("maxCharacters", JsonPrimitive(800)) }) })
-        }.toString()
-
-        val req = Request.Builder()
-            .url(url)
-            .header("x-api-key", config.apiKey.trim())
-            .post(payload.toRequestBody(WEB_JSON_MEDIA))
-            .build()
-
-        httpClient.newCall(req).execute().use { resp ->
-            val raw = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("Exa HTTP ${resp.code}: ${raw.take(260)}")
-            val obj = AgentJson.parseToJsonElement(raw).jsonObject
-            val results = obj["results"]?.jsonArray ?: JsonArray(emptyList())
-            return results.mapNotNull { elem ->
-                val item = elem.jsonObject
-                val itemUrl = item["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                WebSearchHit(
-                    title = item["title"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { itemUrl },
-                    url = itemUrl,
-                    snippet = item["text"]?.jsonPrimitive?.contentOrNull.orEmpty().take(800),
-                )
-            }
-        }
-    }
-
-    suspend fun fetchReadableText(url: String, maxChars: Int = 16_000): String = withContext(Dispatchers.IO) {
-        val cleaned = url.trim()
-        require(cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
-            "Only http:// or https:// URLs are supported"
-        }
-        val req = Request.Builder()
-            .url(cleaned)
-            .header("User-Agent", "Dalapp/0.3 (Android)")
-            .get()
-            .build()
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code} fetching $cleaned")
-            val contentType = resp.header("Content-Type").orEmpty().lowercase()
-            val bodyBytes = resp.body.bytes()
-            val raw = String(bodyBytes.copyOf(bodyBytes.size.coerceAtMost(512_000)), Charsets.UTF_8)
-            val text = if (contentType.contains("html") || raw.trimStart().startsWith("<")) {
-                extractReadableTextFromHtml(raw)
-            } else {
-                raw
-            }
-            if (text.length <= maxChars) text else text.take(maxChars) + "\n... [truncated]"
-        }
-    }
-
-    fun createTools(configProvider: () -> WebSearchConfig): List<AgentTool> {
-        val tools = mutableListOf<AgentTool>()
-        if (configProvider().provider != WebSearchProvider.NONE) {
-            tools.add(
-                object : AgentTool {
-                    override val definition = ToolDefinition(
-                        name = "web_search",
-                        description = "Search the live web for up-to-date facts, docs, and news.",
-                        parametersSchema = buildJsonObject {
-                            put("type", JsonPrimitive("object"))
-                            put(
-                                "properties",
-                                buildJsonObject {
-                                    put("query", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Search query")) })
-                                    put("max_results", buildJsonObject { put("type", JsonPrimitive("integer")); put("description", JsonPrimitive("1-10")) })
-                                },
-                            )
-                            put("required", buildJsonArray { add(JsonPrimitive("query")) })
-                        },
-                        readOnly = true,
-                    )
-
-                    override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-                        val query = arguments["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                        val cfg = configProvider()
-                        val limit = arguments["max_results"]?.jsonPrimitive?.intOrNull ?: cfg.maxResults
-                        val hits = search(cfg, query, limit)
-                        return ToolExecutionResult(
-                            status = ToolOutcomeStatus.SUCCEEDED,
-                            contentJson = buildJsonObject {
-                                put("ok", JsonPrimitive(true))
-                                put("query", JsonPrimitive(query))
-                                put(
-                                    "results",
-                                    buildJsonArray {
-                                        hits.forEach { h ->
-                                            add(
-                                                buildJsonObject {
-                                                    put("title", JsonPrimitive(h.title))
-                                                    put("url", JsonPrimitive(h.url))
-                                                    put("snippet", JsonPrimitive(h.snippet))
-                                                },
-                                            )
-                                        }
-                                    },
-                                )
-                            }.toString(),
-                            summary = "搜索到 ${hits.size} 条结果",
-                        )
+            val count = maxResults.coerceIn(1, WEB_SEARCH_LIMIT)
+            val provider = config.provider
+            val endpoint = config.endpointOverride.trim().ifEmpty { provider.defaultEndpoint }
+            val apiKey = config.apiKey.trim()
+            if (!safeHeaderValue(apiKey)) throw SearchFailure("Invalid search API key. Check the search settings.")
+            val builder = Request.Builder()
+            val payload = buildJsonObject {
+                put("query", cleaned)
+                when (provider) {
+                    WebSearchProvider.NONE -> throw SearchFailure("请先在「设置 → 联网搜索」中选择 Tavily 或 Exa。")
+                    WebSearchProvider.TAVILY -> {
+                        builder.header("Authorization", "Bearer $apiKey")
+                        put("max_results", count)
+                        put("search_depth", "basic")
+                        put("chunks_per_source", 1)
                     }
-                },
-            )
-        }
-
-        tools.add(
-            object : AgentTool {
-                override val definition = ToolDefinition(
-                    name = "web_fetch",
-                    description = "Fetch a web page by HTTP(S) URL and return its readable text content.",
-                    parametersSchema = buildJsonObject {
-                        put("type", JsonPrimitive("object"))
-                        put(
-                            "properties",
-                            buildJsonObject {
-                                put("url", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("HTTP(S) URL")) })
-                            },
-                        )
-                        put("required", buildJsonArray { add(JsonPrimitive("url")) })
-                    },
-                    readOnly = true,
-                )
-
-                override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-                    val url = arguments["url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                    val text = fetchReadableText(url)
-                    return ToolExecutionResult(
-                        status = ToolOutcomeStatus.SUCCEEDED,
-                        contentJson = buildJsonObject {
-                            put("ok", JsonPrimitive(true))
-                            put("url", JsonPrimitive(url))
-                            put("content", JsonPrimitive(text))
-                        }.toString(),
-                        summary = "已读取网页 (${text.length} 字符)",
-                    )
+                    WebSearchProvider.EXA -> {
+                        builder.header("x-api-key", apiKey)
+                        put("numResults", count)
+                        put("contents", buildJsonObject {
+                            put("highlights", buildJsonObject { put("maxCharacters", WEB_SNIPPET_CHARS) })
+                        })
+                    }
                 }
-            },
-        )
-
-        return tools
-    }
-
-    companion object {
-        private val SCRIPT_STYLE_REGEX = Regex("""(?is)<(script|style|noscript|svg)[^>]*>.*?</\1>""")
-        private val BLOCK_BREAK_REGEX = Regex("""(?i)</?(p|div|br|li|h[1-6]|tr|article|section)[^>]*>""")
-        private val TAG_REGEX = Regex("""<[^>]+>""")
-        private val MULTI_SPACE_REGEX = Regex("""[ \t]+""")
-        private val MULTI_NEWLINE_REGEX = Regex("""\n{3,}""")
-
-        fun extractReadableTextFromHtml(html: String): String {
-            var s = SCRIPT_STYLE_REGEX.replace(html, " ")
-            s = BLOCK_BREAK_REGEX.replace(s, "\n")
-            s = TAG_REGEX.replace(s, " ")
-            s = s.replace("&nbsp;", " ")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&#39;", "'")
-                .replace("&amp;", "&")
-            s = MULTI_SPACE_REGEX.replace(s, " ")
-            s = s.lines().joinToString("\n") { it.trim() }
-            return MULTI_NEWLINE_REGEX.replace(s, "\n\n").trim()
+            }
+            val requestBody = OneShotRequestBody(payload.toString().toRequestBody(WEB_JSON_MEDIA))
+            val request = builder.url(endpoint).post(requestBody).build()
+            val response = searchHttpClient.webText(request)
+            if (response.truncated) throw SearchFailure("Search response exceeded $WEB_SOURCE_BYTES bytes")
+            val results = AgentJson.parseToJsonElement(response.decode()).jsonObject["results"] as? JsonArray
+                ?: throw SearchFailure("Missing search results")
+            results.asSequence().mapNotNull { value ->
+                val item = value as? JsonObject ?: return@mapNotNull null
+                val url = item.webString("url")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val excerpt = if (provider == WebSearchProvider.EXA) {
+                    (item["highlights"] as? JsonArray).orEmpty().mapNotNull { part ->
+                        (part as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+                    }.joinToString("\n")
+                } else item.webString("content").orEmpty()
+                WebSearchHit(item.webString("title").orEmpty().ifBlank { url }, url, excerpt.takeWebChars(WEB_SNIPPET_CHARS))
+            }.take(count).toList()
         }
-    }
 }
+
+internal fun String.takeWebChars(limit: Int): String =
+    if (length <= limit || codePointCount(0, length) <= limit) this else substring(0, offsetByCodePoints(0, limit))

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Shield
@@ -78,7 +79,8 @@ internal fun ChatComposer(
     isImportingAttachment: Boolean,
     saving: Boolean,
     blocked: Boolean,
-    onPickAttachment: () -> Unit,
+    onPickImages: () -> Unit,
+    onPickFiles: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onVoiceInput: () -> Unit,
     hasVoiceConfiguration: Boolean,
@@ -87,7 +89,7 @@ internal fun ChatComposer(
     activePreset: ModelPreset?,
     reasoningLevel: ReasoningLevel,
     approvalMode: ApprovalMode,
-    estimatedTokens: Int,
+    contextUsage: ContextUsage,
     contextLimit: Int,
     contextTrigger: Int?,
     isGenerating: Boolean,
@@ -168,13 +170,14 @@ internal fun ChatComposer(
                         }
                         ComposerPermission(approvalMode, target, onToggleApproval)
                     }
-                    ContextUsageButton(estimatedTokens, contextLimit, contextTrigger, isCompacting, onOpenContext,
+                    ContextUsageButton(contextUsage, contextLimit, contextTrigger, isCompacting, onOpenContext,
                         modifier = Modifier.size(target, DalappSpacing.TouchTarget))
                     ComposerMoreMenu(
                         target = target,
                         enabled = !saving,
                         showVoice = !showVoice,
-                        onPickAttachment = onPickAttachment,
+                        onPickImages = onPickImages,
+                        onPickFiles = onPickFiles,
                         onOpenSkills = onOpenSkills,
                         onVoiceInput = onVoiceInput,
                         onOpenSpeech = onOpenSpeech,
@@ -306,7 +309,8 @@ private fun ComposerMoreMenu(
     target: Dp,
     enabled: Boolean,
     showVoice: Boolean,
-    onPickAttachment: () -> Unit,
+    onPickImages: () -> Unit,
+    onPickFiles: () -> Unit,
     onOpenSkills: () -> Unit,
     onVoiceInput: () -> Unit,
     onOpenSpeech: () -> Unit,
@@ -318,10 +322,16 @@ private fun ComposerMoreMenu(
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, shape = RoundedCornerShape(20.dp)) {
             DropdownMenuItem(
-                text = { Text(stringResource(R.string.composer_attachment)) },
+                text = { Text(stringResource(R.string.composer_pick_images)) },
+                leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null) },
+                enabled = enabled,
+                onClick = { expanded = false; onPickImages() },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.composer_pick_files)) },
                 leadingIcon = { Icon(Icons.Rounded.AttachFile, contentDescription = null) },
                 enabled = enabled,
-                onClick = { expanded = false; onPickAttachment() },
+                onClick = { expanded = false; onPickFiles() },
             )
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.composer_skills)) },

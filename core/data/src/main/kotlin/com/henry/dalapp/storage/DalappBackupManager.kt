@@ -88,7 +88,7 @@ class BackupFormatException(message: String) : IllegalArgumentException(message)
 internal fun AppSettings.forBackup(): AppSettings = copy(lastConversationId = null)
 
 internal fun AppSettings.withoutSecrets(): AppSettings =
-    copy(webSearch = webSearch.copy(apiKey = ""), imageGen = imageGen.copy(apiKey = ""))
+    copy(webSearch = webSearch.withoutSecrets(), imageGen = imageGen.withoutSecrets())
 
 /**
  * V3 adds read-only reply versions. V2 remains readable with no archived versions.

@@ -209,11 +209,10 @@ object ContextTokens {
                 )
             }
             cost.add(result)
-            if (preset.supportsVision) for (attachment in entry.attachments) {
-                if (attachment.kind == AttachmentKind.IMAGE) {
-                    cost.add(str("${entry.toolName.orEmpty()}: ${attachment.name}"))
-                    cost.images++
-                }
+            for (attachment in entry.toolImageAttachmentsForReplay(preset.supportsVision)) {
+                cost.add(str("${entry.toolName.orEmpty()}: ${attachment.name}"))
+                // A successful read is priced from its receipt, without opening local files in the meter.
+                cost.images++
             }
         }
     }

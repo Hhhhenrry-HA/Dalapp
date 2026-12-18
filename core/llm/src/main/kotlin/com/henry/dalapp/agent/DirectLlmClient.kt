@@ -9,6 +9,7 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okio.utf8Size
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -41,6 +42,7 @@ class DirectLlmClient(
         assertVisionForRequest(request)
         val adapter = adapterFor(request.preset.provider)
         val body = adapter.buildBody(request).toString()
+        checkRequestSize(body.utf8Size())
         transport.stream(request, adapter.httpRequest(request, body), body, adapter.newAccumulator(request), onDraft)
     }
 

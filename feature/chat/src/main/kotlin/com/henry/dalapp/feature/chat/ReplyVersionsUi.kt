@@ -100,20 +100,31 @@ private fun ArchivedReply(messages: List<AgentMessage>) {
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(vertical = 12.dp)) {
         items(timeline.rows, key = { it.id }) { message ->
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (message.role == MessageRole.CHECKPOINT) {
+                val prelude = timeline.prelude(message)
+                val delivered = timeline.deliveredBody(message)
+                if (prelude != null) {
+                    DeliveryPreludeBar(prelude)
+                } else if (message.role == MessageRole.CHECKPOINT) {
                     CheckpointDividerCard(message)
                 } else if (message.role != MessageRole.TOOL) {
-                    if (!message.isToolOnly && message.thoughts.isNotEmpty()) {
+                    if ((!message.isToolOnly || delivered != null) && message.thoughts.isNotEmpty()) {
                         ThoughtCard(message.thoughts.joinToString("\n\n") { it.text }, false, message.id)
                     }
+                    val activity = timeline.activity(message, generating = false, runningId = null, waitingId = null)
+                    if (activity != null) ToolHistory(activity)
+                    for (step in activity?.steps.orEmpty()) {
+                        MessageAttachmentsView(step.receipt?.attachments.orEmpty(), alignEnd = false)
+                    }
                     if (message.content.isNotBlank()) MarkdownText(message.content)
+                    if (!delivered.isNullOrBlank()) MarkdownText(delivered)
                     message.translation?.takeIf { it.isNotBlank() }?.let { MarkdownText(it) }
                     MessageAttachmentsView(message.attachments, alignEnd = false)
-                }
-                val activity = timeline.activity(message, generating = false, runningId = null, waitingId = null)
-                if (activity != null) ToolHistory(activity)
-                for (step in activity?.steps.orEmpty()) {
-                    MessageAttachmentsView(step.receipt?.attachments.orEmpty(), alignEnd = false)
+                } else {
+                    val activity = timeline.activity(message, generating = false, runningId = null, waitingId = null)
+                    if (activity != null) ToolHistory(activity)
+                    for (step in activity?.steps.orEmpty()) {
+                        MessageAttachmentsView(step.receipt?.attachments.orEmpty(), alignEnd = false)
+                    }
                 }
             }
         }

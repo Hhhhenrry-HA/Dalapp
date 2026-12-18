@@ -3,7 +3,12 @@ package com.henry.dalapp.storage
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.BasicFileAttributes
 
 /** 回滚本身失败：部分文件可能已被替换，调用方必须如实告知用户。 */
 class RestoreIncompleteException(cause: Throwable) : IOException(cause.message, cause)
@@ -18,18 +23,60 @@ internal class StagedFileWrites {
     private val planned = LinkedHashMap<File, ByteArray>()
 
     fun put(target: File, bytes: ByteArray) {
-        planned[target.canonicalFile] = bytes
+        if (Files.isSymbolicLink(target.toPath())) throw IOException("Invalid restore target: $target")
+        val file = target.canonicalFile
+        if (planned.putIfAbsent(file, bytes) != null) throw IOException("Duplicate restore target: $file")
     }
 
+    // Check the entire plan before creating even a directory or temporary file.
+    private fun preflight() {
+        val directories = HashSet<File>()
+        for (target in planned.keys) {
+            var parent = target.parentFile ?: throw IOException("Invalid restore target: $target")
+            while (directories.add(parent)) {
+                if (parent in planned) throw IOException("Restore target is also a parent directory: $parent")
+                val attributes = attributesOf(parent)
+                if (attributes != null && !attributes.isDirectory) throw IOException("Not a directory: $parent")
+                parent = parent.parentFile ?: break
+            }
+            existingRegularFile(target)
+        }
+        for (target in planned.keys) {
+            for (artifact in listOf(tempFor(target), backupFor(target))) {
+                if (artifact in planned || artifact in directories || attributesOf(artifact) != null) {
+                    throw IOException("Restore staging path is already in use: $artifact")
+                }
+            }
+        }
+    }
+
+    private fun attributesOf(file: File): BasicFileAttributes? = try {
+        Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    } catch (_: NoSuchFileException) {
+        null
+    }
+
+    private fun existingRegularFile(file: File): Boolean {
+        val attributes = attributesOf(file) ?: return false
+        if (!attributes.isRegularFile) throw IOException("Not a regular file: $file")
+        return true
+    }
+
+    private fun tempFor(target: File) = File(target.parentFile, ".${target.name}.restore-tmp")
+    private fun backupFor(target: File) = File(target.parentFile, ".${target.name}.restore-bak")
+
     fun apply(): Applied {
+        preflight()
         val staged = ArrayList<Pair<File, File>>(planned.size)
         try {
             for ((target, bytes) in planned) {
                 val parent = target.parentFile ?: throw IOException("Invalid target: $target")
                 if (!parent.isDirectory && !parent.mkdirs()) throw IOException("Cannot create directory: $parent")
-                val temp = File(parent, ".${target.name}.restore-tmp")
-                temp.writeBytes(bytes)
-                staged += target to temp
+                val temp = tempFor(target)
+                Files.newOutputStream(temp.toPath(), CREATE_NEW, WRITE).use { output ->
+                    staged += target to temp
+                    output.write(bytes)
+                }
             }
         } catch (e: Exception) {
             staged.forEach { (_, temp) -> temp.delete() }
@@ -39,8 +86,8 @@ internal class StagedFileWrites {
         val applied = Applied()
         try {
             for ((target, temp) in staged) {
-                val backup = if (target.exists()) {
-                    File(target.parentFile, ".${target.name}.restore-bak").also { move(target, it) }
+                val backup = if (existingRegularFile(target)) {
+                    backupFor(target).also { move(target, it) }
                 } else {
                     null
                 }

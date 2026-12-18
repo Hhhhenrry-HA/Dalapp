@@ -21,10 +21,29 @@ object ContextBudget {
 }
 
 /** Only whole batches fit. The latest question is paid for in the fixed part of the request. */
-internal class CompactionRange(private val records: List<AgentMessage>, private val preset: ModelPreset) {
+internal class CompactionRange(
+    private val records: List<AgentMessage>,
+    private val preset: ModelPreset,
+    retainLatestWorkspaceImageBatch: Boolean = false,
+) {
     val user = records.indexOfLast { it.role == MessageRole.USER }
     val priorEnd = if (user < 0) records.size else user
     val pinned = listOfNotNull(records.getOrNull(user))
+    // The latest successful read_image batch has not been seen by the model yet. A text summary cannot carry it forward.
+    val imageBatchStart = if (retainLatestWorkspaceImageBatch && preset.supportsVision) latestWorkspaceImageBatch() else null
+
+    private fun latestWorkspaceImageBatch(): Int? {
+        val receipts = ToolReceipts(records)
+        val batch = records.indexOfLast { it.id == receipts.latestBatchId }
+        if (batch <= user) return null
+        val assistant = records.getOrNull(batch) ?: return null
+        return batch.takeIf {
+            assistant.toolCalls.any { call ->
+                call.name == READ_IMAGE_TOOL_NAME && receipts[assistant.id][call.id]
+                    ?.copy(toolName = call.name)?.toolImageAttachmentsForReplay(supportsVision = true)?.isNotEmpty() == true
+            }
+        }
+    }
     private val costs by lazy {
         val replay = records.map { HistoryProjector.afterPrefixChange(it, preset) }
         val batches = HistoryProjector.projectForModel(replay, preset)
@@ -44,8 +63,8 @@ internal class CompactionRange(private val records: List<AgentMessage>, private 
     fun select(available: Int, requireArchive: Boolean): Cut {
         val cap = minOf(available.coerceAtLeast(0), (ContextBudget.inputLimit(preset) * 15L / 100).toInt())
         val required = if (requireArchive) costs.indices.firstOrNull { it != user && costs[it] > 0 } ?: -1 else -1
-        var retained = 0
-        var end = records.size
+        var end = imageBatchStart ?: records.size
+        var retained = (end until records.size).sumOf { costs[it].toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         while (end > 0) {
             var start = end - 1
             while (start > 0 && records[start].role == MessageRole.TOOL && records[start - 1].role != MessageRole.USER) start--

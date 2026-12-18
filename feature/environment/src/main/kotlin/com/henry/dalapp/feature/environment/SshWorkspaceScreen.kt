@@ -25,11 +25,13 @@ import kotlinx.coroutines.CancellationException
 internal fun SshWorkspaceScreen(
     status: EnvironmentStatus,
     listEntries: suspend (EnvironmentStatus, String) -> List<RemoteEntry>,
+    dir: String,
+    changeDir: (String) -> Unit,
     onBack: () -> Unit,
+    openMemory: () -> Unit,
 ) {
-    var dir by remember { mutableStateOf("") }
     var refresh by remember { mutableIntStateOf(0) }
-    val up = { if (dir.isEmpty()) onBack() else dir = dir.substringBeforeLast('/', "") }
+    val up = { if (dir.isEmpty()) onBack() else changeDir(dir.substringBeforeLast('/', "")) }
     BackHandler(enabled = dir.isNotEmpty(), onBack = up)
     Scaffold(topBar = {
         TopAppBar(
@@ -39,6 +41,10 @@ internal fun SshWorkspaceScreen(
         )
     }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
+            Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                FilterChip(selected = true, onClick = { refresh++ }, label = { Text(WorkspaceTab.FILES.label) })
+                FilterChip(selected = false, onClick = openMemory, label = { Text(WorkspaceTab.MEMORIES.label) })
+            }
             Text("SSH · 只读浏览", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelMedium)
             Text(listOf(status.rootPath.trimEnd('/'), dir).joinToString("/").trimEnd('/').ifEmpty { "/" },
                 Modifier.padding(16.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -69,7 +75,7 @@ internal fun SshWorkspaceScreen(
                                     headlineContent = { Text(name) },
                                     leadingContent = { Icon(if (entry.isDirectory) Icons.Rounded.Folder else Icons.Rounded.Description, null) },
                                     modifier = if (entry.isDirectory) Modifier.clickable {
-                                        dir = if (path.isEmpty()) name else "$path/$name"
+                                        changeDir(entry.path)
                                     } else Modifier,
                                 )
                             }

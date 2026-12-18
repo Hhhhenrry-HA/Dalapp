@@ -126,6 +126,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
     ): List<JsonObject> {
         val projected = HistoryProjector.projectForModel(request.messages)
         val supportsVision = request.preset.supportsVision
+        val replay = RequestImages(projected, supportsVision)
         // 当前工具循环（最后一条真实用户消息之后）回放完整原生消息；经 Claude 中转时为保持缓存前缀，全部回放。
         val lastUserIndex = if (family == ModelFamily.CLAUDE) -1 else projected.indexOfLast { it.role == MessageRole.USER }
         val out = ArrayList<JsonObject>()
@@ -142,7 +143,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
                 MessageRole.USER -> out += buildJsonObject {
                     put("role", JsonPrimitive("user"))
                     val text = ProviderContent.userText(msg, supportsVision)
-                    val images = ProviderContent.images(msg, supportsVision)
+                    val images = replay.userImages(index)
                     if (images.isEmpty()) {
                         put("content", textContent(text, arrayContent))
                     } else {
@@ -150,7 +151,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
                             "content",
                             buildJsonArray {
                                 if (text.isNotEmpty()) add(textPart(text))
-                                images.forEach { add(imagePart(it)) }
+                                images.forEach { add(imagePart(it.encode())) }
                                 if (arrayContent) add(textPart(trailingImageLabel(text, images)))
                             },
                         )
@@ -167,7 +168,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
                         put("content", textContent(content, arrayContent))
                     }
                     val batchEnds = projected.getOrNull(index + 1)?.role != MessageRole.TOOL
-                    if (batchEnds) toolImagesMessage(projected, index, supportsVision, arrayContent)?.let { out += it }
+                    if (batchEnds) toolImagesMessage(projected, index, replay, arrayContent)?.let { out += it }
                 }
 
                 MessageRole.NOTICE, MessageRole.CHECKPOINT -> Unit
@@ -240,10 +241,10 @@ internal object OpenAiChatAdapter : ProviderAdapter {
         return message.with("reasoning_content", JsonPrimitive(reasoning))
     }
 
-    private fun toolImagesMessage(projected: List<AgentMessage>, lastToolIndex: Int, supportsVision: Boolean, arrayContent: Boolean): JsonObject? {
+    private fun toolImagesMessage(projected: List<AgentMessage>, lastToolIndex: Int, replay: RequestImages, arrayContent: Boolean): JsonObject? {
         var start = lastToolIndex
         while (start > 0 && projected[start - 1].role == MessageRole.TOOL) start--
-        val images = ProviderContent.toolImages(projected.subList(start, lastToolIndex + 1), supportsVision)
+        val images = replay.toolImages(start, lastToolIndex + 1)
         if (images.isEmpty()) return null
         return buildJsonObject {
             put("role", JsonPrimitive("user"))
@@ -252,10 +253,10 @@ internal object OpenAiChatAdapter : ProviderAdapter {
                 buildJsonArray {
                     add(textPart(ProviderContent.TOOL_IMAGES_HEADER))
                     for (image in images) {
-                        add(textPart(image.label))
-                        add(imagePart(image.attachment))
+                        add(textPart(image.text))
+                        image.encoded?.let { add(imagePart(it)) }
                     }
-                    if (arrayContent) add(textPart(images.last().label))
+                    if (arrayContent && images.last().encoded != null) add(textPart(images.last().text))
                 },
             )
         }
@@ -273,14 +274,14 @@ internal object OpenAiChatAdapter : ProviderAdapter {
         put("text", JsonPrimitive(text))
     }
 
-    private fun imagePart(attachment: MessageAttachment) = buildJsonObject {
-        val (mime, b64) = ProviderContent.encodeImage(attachment)
+    private fun imagePart(image: ProviderContent.EncodedImage) = buildJsonObject {
+        val (mime, b64) = image
         put("type", JsonPrimitive("image_url"))
         put("image_url", buildJsonObject { put("url", JsonPrimitive("data:$mime;base64,$b64")) })
     }
 
     /** Claude 中转只在 text part 上读取缓存断点；末尾是图片时补一个稳定的文本锚点，使每次回放字节一致。 */
-    private fun trailingImageLabel(text: String, images: List<MessageAttachment>): String =
+    private fun trailingImageLabel(text: String, images: List<RequestImages.Part>): String =
         if (text.isNotBlank()) images.last().name else images.joinToString(", ") { it.name }
 
     private fun textContent(text: String, asArray: Boolean): JsonElement =

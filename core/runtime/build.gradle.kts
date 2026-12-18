@@ -20,7 +20,9 @@ dependencies {
     api(project(":core:model"))
     api(project(":core:llm"))
     implementation(libs.okhttp)
+    implementation(libs.jsoup)
 
     testImplementation(libs.junit)
+    testImplementation(libs.okhttp.mockwebserver)
     testImplementation(libs.kotlinx.coroutines.test)
 }

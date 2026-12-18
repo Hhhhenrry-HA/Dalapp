@@ -9,7 +9,7 @@ import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
-import com.jcraft.jsch.SftpATTRS
+import com.jcraft.jsch.SftpException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -34,6 +35,7 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.security.Security
@@ -261,7 +263,10 @@ private class ProcessInteractiveSession(
 class SshRemoteWorkspace(
     val config: SshEnvironmentConfig,
     private val connectTimeoutMs: Int = 15_000,
+    private val sftpRequestTimeoutMs: Long = 30_000L,
 ) : WorkspacePort, ShellExecutionPort, Closeable {
+
+    init { require(sftpRequestTimeoutMs > 0L) }
 
     companion object {
         init {
@@ -287,14 +292,10 @@ class SshRemoteWorkspace(
             ready = true,
         )
 
-    override fun createTools(): List<AgentTool> = listOf(
-        sshReadTool(),
-        sshWriteTool(),
-        sshEditTool(),
-        sshListDirTool(),
-        sshGlobTool(),
-        sshGrepTool(),
-    )
+    override val files: FileSpace = FileSpace(SftpFiles(object : SftpConnection {
+        override suspend fun <T> withChannel(block: (ChannelSftp) -> T): T =
+            runInterruptible(Dispatchers.IO) { withSftp(block) }
+    }, ::resolveRemoteRoot))
 
     private fun ensureSession(): Session {
         sessionLock.lockInterruptibly()
@@ -333,16 +334,27 @@ class SshRemoteWorkspace(
         sftpLock.lockInterruptibly()
         try {
             val s = ensureSession()
-            val ch = sftpChannel?.takeIf { it.isConnected } ?: run {
-                val opened = s.openChannel("sftp") as ChannelSftp
-                opened.connect(connectTimeoutMs)
-                sftpChannel = opened
-                opened
-            }
+            val open = sftpChannel?.takeIf { it.isConnected }
+            val ch = open ?: s.openChannel("sftp") as ChannelSftp
             return try {
-                block(ch)
+                sftpWithDeadline(ch, sftpRequestTimeoutMs) {
+                    if (open == null) {
+                        ch.connect(connectTimeoutMs)
+                        sftpChannel = ch
+                    }
+                    block(ch)
+                }
+            } catch (e: SftpRequestTimeout) {
+                // The watchdog owns closing this channel. Rollback or the next
+                // operation must open a fresh one, even if the reply arrives late.
+                sftpChannel = null
+                throw e
             } catch (e: Exception) {
-                if (e is InterruptedException || !ch.isConnected) {
+                val interrupted = Thread.currentThread().isInterrupted || generateSequence<Throwable>(e) { it.cause }
+                    .any { it is InterruptedException || it is InterruptedIOException }
+                val status = (e as? SftpException)?.id
+                if (interrupted || !ch.isConnected || status == ChannelSftp.SSH_FX_NO_CONNECTION ||
+                    status == ChannelSftp.SSH_FX_CONNECTION_LOST || status == ChannelSftp.SSH_FX_BAD_MESSAGE) {
                     runCatching { ch.disconnect() }
                     sftpChannel = null
                 }
@@ -361,14 +373,6 @@ class SshRemoteWorkspace(
         return home
     }
 
-    private fun resolveRemotePath(sftp: ChannelSftp, path: String): String {
-        val cleaned = path.trim()
-        if (cleaned.startsWith("/")) return cleaned
-        val base = resolveRemoteRoot(sftp)
-        if (cleaned.isEmpty() || cleaned == ".") return base
-        return if (base == "/") "/$cleaned" else "$base/$cleaned"
-    }
-
     suspend fun testConnection(): String = withContext(Dispatchers.IO) {
         val res = executeCommand("uname -sr && pwd", timeoutMs = 15_000L)
         if (res.exitCode != 0 && res.stdout.isBlank()) {
@@ -383,327 +387,10 @@ class SshRemoteWorkspace(
         val sizeBytes: Long,
     )
 
-    data class RemoteGrepHit(
-        val path: String,
-        val line: Int,
-        val preview: String,
-    )
-
-    suspend fun read(path: String, offsetLine: Int = 1, limitLines: Int = 400): String = withContext(Dispatchers.IO) {
-        val raw = withSftp { sftp ->
-            val remote = resolveRemotePath(sftp, path)
-            val baos = ByteArrayOutputStream()
-            sftp.get(remote, baos)
-            baos.toString(StandardCharsets.UTF_8.name())
-        }
-        val lines = raw.split('\n')
-        val start = (offsetLine - 1).coerceAtLeast(0)
-        if (start >= lines.size) return@withContext "(end of file; total ${lines.size} lines)"
-        val end = (start + limitLines.coerceIn(1, 2000)).coerceAtMost(lines.size)
-        buildString {
-            for (i in start until end) {
-                append(i + 1).append(": ").append(lines[i].take(2000)).append('\n')
-            }
-            if (end < lines.size) append("... (${lines.size - end} more lines)")
-        }
-    }
-
-    suspend fun write(path: String, content: String): String = withContext(Dispatchers.IO) {
-        withSftp { sftp ->
-            val remote = resolveRemotePath(sftp, path)
-            ensureRemoteParentDirs(sftp, remote)
-            val bytes = content.toByteArray(StandardCharsets.UTF_8)
-            bytes.inputStream().use { ins -> sftp.put(ins, remote, ChannelSftp.OVERWRITE) }
-            "Wrote ${bytes.size} bytes to $remote"
-        }
-    }
-
-    suspend fun edit(path: String, oldText: String, newText: String, replaceAll: Boolean = false): String = withContext(Dispatchers.IO) {
-        require(oldText.isNotEmpty()) { "old_text must not be empty" }
-        withSftp { sftp ->
-            val remote = resolveRemotePath(sftp, path)
-            val baos = ByteArrayOutputStream()
-            sftp.get(remote, baos)
-            val current = baos.toString(StandardCharsets.UTF_8.name())
-            val occurrences = countLiteralOccurrences(current, oldText)
-            if (occurrences == 0) throw IllegalArgumentException("old_text not found in $remote")
-            if (!replaceAll && occurrences > 1) {
-                throw IllegalArgumentException("old_text matched $occurrences times in $remote; set replace_all=true or provide more context")
-            }
-            val updated = if (replaceAll) current.replace(oldText, newText) else current.replaceFirst(oldText, newText)
-            updated.toByteArray(StandardCharsets.UTF_8).inputStream().use { ins ->
-                sftp.put(ins, remote, ChannelSftp.OVERWRITE)
-            }
-            "Updated $remote (${if (replaceAll) occurrences else 1} replacement(s))"
-        }
-    }
-
-    suspend fun listDir(path: String = ""): List<RemoteEntry> = withContext(Dispatchers.IO) {
-        withSftp { sftp ->
-            val remote = resolveRemotePath(sftp, path)
-            @Suppress("UNCHECKED_CAST")
-            val entries = sftp.ls(remote) as java.util.Vector<ChannelSftp.LsEntry>
-            entries
-                .filter { it.filename != "." && it.filename != ".." }
-                .map { e ->
-                    val attrs: SftpATTRS = e.attrs
-                    val full = if (remote == "/") "/${e.filename}" else "$remote/${e.filename}"
-                    RemoteEntry(
-                        path = full,
-                        isDirectory = attrs.isDir,
-                        sizeBytes = attrs.size,
-                    )
-                }
-                .sortedWith(compareBy<RemoteEntry> { !it.isDirectory }.thenBy { it.path })
-        }
-    }
-
-    suspend fun glob(pattern: String): List<String> = withContext(Dispatchers.IO) {
-        val safePattern = shellSingleQuote(pattern)
-        val res = executeCommand("find . -maxdepth 5 -path $safePattern -o -name $safePattern 2>/dev/null | head -n 100")
-        res.stdout.lineSequence().map { it.trim().removePrefix("./") }.filter { it.isNotBlank() }.toList()
-    }
-
-    suspend fun grep(query: String, relativeDir: String = ""): List<RemoteGrepHit> = withContext(Dispatchers.IO) {
-        val safeQuery = shellSingleQuote(query)
-        val target = if (relativeDir.isBlank()) "." else shellSingleQuote(relativeDir)
-        val res = executeCommand("grep -rnI --color=never -E $safeQuery $target 2>/dev/null | head -n 80")
-        res.stdout.lineSequence().mapNotNull { line ->
-            val first = line.indexOf(':')
-            if (first <= 0) return@mapNotNull null
-            val second = line.indexOf(':', first + 1)
-            if (second <= first) return@mapNotNull null
-            val path = line.substring(0, first).removePrefix("./")
-            val lineNo = line.substring(first + 1, second).toIntOrNull() ?: return@mapNotNull null
-            val preview = line.substring(second + 1).trim().take(240)
-            RemoteGrepHit(path = path, line = lineNo, preview = preview)
-        }.toList()
-    }
-
-    private fun sshReadTool(): AgentTool = object : AgentTool {
-        override val definition = ToolDefinition(
-            name = ToolNames.READ,
-            description = "Read a text file from the remote SSH server with 1-based line numbers.",
-            parametersSchema = buildJsonObject {
-                put("type", JsonPrimitive("object"))
-                put(
-                    "properties",
-                    buildJsonObject {
-                        put("path", buildJsonObject { put("type", JsonPrimitive("string")) })
-                        put("offset", buildJsonObject { put("type", JsonPrimitive("integer")) })
-                        put("limit", buildJsonObject { put("type", JsonPrimitive("integer")) })
-                    },
-                )
-                put("required", buildJsonArray { add(JsonPrimitive("path")) })
-            },
-            readOnly = true,
-        )
-
-        override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-            val path = arguments["path"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val offset = arguments["offset"]?.jsonPrimitive?.intOrNull ?: 1
-            val limit = arguments["limit"]?.jsonPrimitive?.intOrNull ?: 400
-            val text = read(path, offset, limit)
-            return ToolExecutionResult(
-                status = ToolOutcomeStatus.SUCCEEDED,
-                contentJson = buildJsonObject {
-                    put("ok", JsonPrimitive(true))
-                    put("path", JsonPrimitive(path))
-                    put("content", JsonPrimitive(text))
-                }.toString(),
-                summary = "已读取远程 $path",
-            )
-        }
-    }
-
-    private fun sshWriteTool(): AgentTool = object : AgentTool {
-        override val definition = ToolDefinition(
-            name = ToolNames.WRITE,
-            description = "Write or overwrite a UTF-8 file on the remote SSH server.",
-            parametersSchema = buildJsonObject {
-                put("type", JsonPrimitive("object"))
-                put(
-                    "properties",
-                    buildJsonObject {
-                        put("path", buildJsonObject { put("type", JsonPrimitive("string")) })
-                        put("content", buildJsonObject { put("type", JsonPrimitive("string")) })
-                    },
-                )
-                put("required", buildJsonArray { add(JsonPrimitive("path")); add(JsonPrimitive("content")) })
-            },
-            readOnly = false,
-        )
-
-        override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-            val path = arguments["path"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val content = arguments["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val msg = write(path, content)
-            return ToolExecutionResult(
-                status = ToolOutcomeStatus.SUCCEEDED,
-                contentJson = buildJsonObject {
-                    put("ok", JsonPrimitive(true))
-                    put("message", JsonPrimitive(msg))
-                }.toString(),
-                summary = "已写入远程 $path",
-            )
-        }
-    }
-
-    private fun sshEditTool(): AgentTool = object : AgentTool {
-        override val definition = ToolDefinition(
-            name = ToolNames.EDIT,
-            description = "Replace literal text in a remote SSH file.",
-            parametersSchema = buildJsonObject {
-                put("type", JsonPrimitive("object"))
-                put(
-                    "properties",
-                    buildJsonObject {
-                        put("path", buildJsonObject { put("type", JsonPrimitive("string")) })
-                        put("old_text", buildJsonObject { put("type", JsonPrimitive("string")) })
-                        put("new_text", buildJsonObject { put("type", JsonPrimitive("string")) })
-                        put("replace_all", buildJsonObject { put("type", JsonPrimitive("boolean")) })
-                    },
-                )
-                put("required", buildJsonArray { add(JsonPrimitive("path")); add(JsonPrimitive("old_text")); add(JsonPrimitive("new_text")) })
-            },
-            readOnly = false,
-        )
-
-        override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-            val path = arguments["path"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val oldText = arguments["old_text"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val newText = arguments["new_text"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val replaceAll = arguments["replace_all"]?.jsonPrimitive?.contentOrNull?.equals("true", ignoreCase = true) == true
-            val msg = edit(path, oldText, newText, replaceAll)
-            return ToolExecutionResult(
-                status = ToolOutcomeStatus.SUCCEEDED,
-                contentJson = buildJsonObject {
-                    put("ok", JsonPrimitive(true))
-                    put("message", JsonPrimitive(msg))
-                }.toString(),
-                summary = "已修改远程 $path",
-            )
-        }
-    }
-
-    private fun sshListDirTool(): AgentTool = object : AgentTool {
-        override val definition = ToolDefinition(
-            name = ToolNames.LIST_DIR,
-            description = "List files and directories on the remote SSH server.",
-            parametersSchema = buildJsonObject {
-                put("type", JsonPrimitive("object"))
-                put(
-                    "properties",
-                    buildJsonObject {
-                        put("path", buildJsonObject { put("type", JsonPrimitive("string")) })
-                    },
-                )
-            },
-            readOnly = true,
-        )
-
-        override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-            val path = arguments["path"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val items = listDir(path)
-            return ToolExecutionResult(
-                status = ToolOutcomeStatus.SUCCEEDED,
-                contentJson = buildJsonObject {
-                    put("ok", JsonPrimitive(true))
-                    put(
-                        "entries",
-                        buildJsonArray {
-                            items.forEach { e ->
-                                add(
-                                    buildJsonObject {
-                                        put("path", JsonPrimitive(e.path))
-                                        put("isDirectory", JsonPrimitive(e.isDirectory))
-                                        put("sizeBytes", JsonPrimitive(e.sizeBytes))
-                                    },
-                                )
-                            }
-                        },
-                    )
-                }.toString(),
-                summary = "列出远程目录 (${items.size} 项)",
-            )
-        }
-    }
-
-    private fun sshGlobTool(): AgentTool = object : AgentTool {
-        override val definition = ToolDefinition(
-            name = ToolNames.GLOB,
-            description = "Find files matching a pattern on the remote SSH server.",
-            parametersSchema = buildJsonObject {
-                put("type", JsonPrimitive("object"))
-                put(
-                    "properties",
-                    buildJsonObject {
-                        put("pattern", buildJsonObject { put("type", JsonPrimitive("string")) })
-                    },
-                )
-                put("required", buildJsonArray { add(JsonPrimitive("pattern")) })
-            },
-            readOnly = true,
-        )
-
-        override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-            val pattern = arguments["pattern"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val hits = glob(pattern)
-            return ToolExecutionResult(
-                status = ToolOutcomeStatus.SUCCEEDED,
-                contentJson = buildJsonObject {
-                    put("ok", JsonPrimitive(true))
-                    put("matches", buildJsonArray { hits.forEach { add(JsonPrimitive(it)) } })
-                }.toString(),
-                summary = "远程匹配 ${hits.size} 个文件",
-            )
-        }
-    }
-
-    private fun sshGrepTool(): AgentTool = object : AgentTool {
-        override val definition = ToolDefinition(
-            name = ToolNames.GREP,
-            description = "Search text contents on the remote SSH server.",
-            parametersSchema = buildJsonObject {
-                put("type", JsonPrimitive("object"))
-                put(
-                    "properties",
-                    buildJsonObject {
-                        put("query", buildJsonObject { put("type", JsonPrimitive("string")) })
-                        put("path", buildJsonObject { put("type", JsonPrimitive("string")) })
-                    },
-                )
-                put("required", buildJsonArray { add(JsonPrimitive("query")) })
-            },
-            readOnly = true,
-        )
-
-        override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-            val query = arguments["query"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val path = arguments["path"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val hits = grep(query, path)
-            return ToolExecutionResult(
-                status = ToolOutcomeStatus.SUCCEEDED,
-                contentJson = buildJsonObject {
-                    put("ok", JsonPrimitive(true))
-                    put(
-                        "matches",
-                        buildJsonArray {
-                            hits.forEach { h ->
-                                add(
-                                    buildJsonObject {
-                                        put("path", JsonPrimitive(h.path))
-                                        put("line", JsonPrimitive(h.line))
-                                        put("preview", JsonPrimitive(h.preview))
-                                    },
-                                )
-                            }
-                        },
-                    )
-                }.toString(),
-                summary = "远程检索命中 ${hits.size} 处",
-            )
-        }
+    suspend fun listDir(path: String = ""): List<RemoteEntry> = files.exclusive {
+        files.view.list(relativePath(path, allowRoot = true))
+            .map { RemoteEntry(it.path, it.directory && !it.blocked, it.size) }
+            .sortedWith(compareBy<RemoteEntry> { !it.isDirectory }.thenBy { it.path })
     }
 
     override suspend fun executeCommand(
@@ -778,33 +465,9 @@ class SshRemoteWorkspace(
         session = null
     }
 
-    private fun ensureRemoteParentDirs(sftp: ChannelSftp, remotePath: String) {
-        val parent = remotePath.substringBeforeLast('/', "")
-        if (parent.isBlank() || parent == "/") return
-        val parts = parent.split('/').filter { it.isNotBlank() }
-        var acc = if (remotePath.startsWith("/")) "" else "."
-        for (part in parts) {
-            acc = if (acc == ".") part else "$acc/$part"
-            runCatching { sftp.stat(acc) }.onFailure {
-                runCatching { sftp.mkdir(acc) }
-            }
-        }
-    }
-
     private fun shellSingleQuote(value: String): String =
         "'" + value.replace("'", "'\"'\"'") + "'"
 
-    private fun countLiteralOccurrences(haystack: String, needle: String): Int {
-        var count = 0
-        var idx = 0
-        while (true) {
-            val found = haystack.indexOf(needle, idx)
-            if (found < 0) break
-            count++
-            idx = found + needle.length
-        }
-        return count
-    }
 }
 
 private class SshInteractiveSession(

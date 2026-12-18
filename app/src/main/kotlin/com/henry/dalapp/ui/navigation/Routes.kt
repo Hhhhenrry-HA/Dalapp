@@ -25,6 +25,7 @@ sealed interface Route : NavKey {
     @Serializable data object TaskAlerts : Route
     @Serializable data object WebSearch : Route
     @Serializable data object ImageGeneration : Route
+    @Serializable data object DeliverResponse : Route
     @Serializable data object Backup : Route
     @Serializable data object RemoteConnect : Route
 }

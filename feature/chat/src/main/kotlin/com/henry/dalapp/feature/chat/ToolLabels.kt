@@ -1,14 +1,19 @@
 package com.henry.dalapp.feature.chat
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.res.stringResource
+import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.SKILL_READ_TOOL_NAME
 import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.env.MEMORY_SCOPE
 import com.henry.dalapp.env.ToolNames
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 
 internal data class SkillProposal(val id: String, val name: String, val description: String, val body: String, val update: Boolean)
 
@@ -21,12 +26,22 @@ internal fun skillProposal(call: com.henry.dalapp.agent.ToolCall): SkillProposal
 }
 
 @Composable
-internal fun toolAction(name: String): String = when (name) {
+internal fun toolAction(name: String, localMemory: Boolean = false): String {
+    val action = toolActionName(name)
+    return if (localMemory) stringResource(R.string.tool_file_scoped_action, stringResource(R.string.tool_file_memory), action) else action
+}
+
+@Composable
+private fun toolActionName(name: String): String = when (name) {
     com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME -> stringResource(R.string.plan_update)
     ToolNames.READ -> stringResource(R.string.tool_read)
+    ToolNames.READ_IMAGE -> stringResource(R.string.tool_read_image)
     ToolNames.WRITE -> stringResource(R.string.tool_write)
     ToolNames.EDIT -> stringResource(R.string.tool_edit)
-    ToolNames.LIST_DIR -> stringResource(R.string.tool_list_dir)
+    ToolNames.APPLY_PATCH -> stringResource(R.string.tool_apply_patch)
+    ToolNames.MOVE -> stringResource(R.string.tool_move)
+    ToolNames.DELETE -> stringResource(R.string.tool_delete)
+    ToolNames.LS, ToolNames.LIST_DIR -> stringResource(R.string.tool_list_dir)
     ToolNames.GLOB -> stringResource(R.string.tool_glob)
     ToolNames.GREP -> stringResource(R.string.tool_grep)
     ToolNames.SHELL -> stringResource(R.string.tool_shell)
@@ -36,9 +51,13 @@ internal fun toolAction(name: String): String = when (name) {
     ToolNames.MEMORY_SEARCH -> stringResource(R.string.tool_memory_search)
     SKILL_READ_TOOL_NAME -> stringResource(R.string.tool_skill_read)
     com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME -> stringResource(R.string.tool_skill_save)
-    "web_search" -> stringResource(R.string.tool_web_search)
-    "web_fetch" -> stringResource(R.string.tool_web_fetch)
+    com.henry.dalapp.agent.WEB_SEARCH_TOOL -> stringResource(R.string.tool_web_search)
+    com.henry.dalapp.agent.WEB_FETCH_TOOL -> stringResource(R.string.tool_web_fetch)
+    com.henry.dalapp.agent.WEB_READ_MORE_TOOL -> stringResource(R.string.tool_web_read_more)
     "image_generate" -> stringResource(R.string.tool_image_generate)
+    DeliverResponseProtocol.READ_REQUIREMENTS_TOOL -> stringResource(R.string.tool_deliver_read_requirements)
+    DeliverResponseProtocol.REQUEST_APPROVAL_TOOL -> stringResource(R.string.tool_deliver_request_approval)
+    DeliverResponseProtocol.DELIVER_RESPONSE_TOOL -> stringResource(R.string.tool_deliver_response)
     "" -> stringResource(R.string.tool_other)
     else -> name
 }
@@ -55,6 +74,15 @@ internal fun ToolOutcomeStatus.label() = stringResource(when (this) {
     ToolOutcomeStatus.UNCONFIRMED -> R.string.tool_unconfirmed
 })
 
+// Key by the receipt inputs, not by the rebuilt step or streaming batch.
+@Composable
+internal fun rememberPartialWebFetch(step: ToolStep): PartialWebFetch? =
+    remember(step.name, step.status, step.receipt) { step.partialWebFetch() }
+
+@Composable
+internal fun PartialWebFetch.label(): String =
+    stringResource(R.string.tool_web_fetch_partial, succeeded, failed)
+
 @Composable
 internal fun ToolActivity.durationLabel(): String? {
     val ms = elapsedMs ?: return null
@@ -65,7 +93,90 @@ internal fun ToolActivity.durationLabel(): String? {
     }
 }
 
-/** Never put commands, file contents, URLs or arbitrary extension arguments in a timeline row. */
+internal fun String?.toolJson(): JsonObject? = this?.let {
+    runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull()
+}
+
+internal fun JsonObject.text(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
+internal fun JsonObject.flag(key: String): Boolean = get(key) == JsonPrimitive(true)
+internal fun JsonObject.number(key: String): Int? = (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+internal fun JsonObject.count(key: String): Long? = (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+internal fun JsonObject.objects(key: String): List<JsonObject> = (get(key) as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+internal fun JsonObject.strings(key: String): List<String> = (get(key) as? JsonArray).orEmpty().mapNotNull {
+    (it as? JsonPrimitive)?.takeIf { item -> item.isString }?.content
+}
+
+internal fun isFileTool(name: String): Boolean = when (name) {
+    ToolNames.LS, ToolNames.GLOB, ToolNames.GREP, ToolNames.READ, ToolNames.READ_IMAGE,
+    ToolNames.WRITE, ToolNames.APPLY_PATCH, ToolNames.MOVE, ToolNames.DELETE -> true
+    else -> false
+}
+
+internal fun isLocalMemoryTool(name: String, args: JsonObject?, receipt: JsonObject? = null): Boolean = when (name) {
+    // Legacy saved memory calls did not have scope. These names remain readable in history.
+    ToolNames.MEMORY_LIST, ToolNames.MEMORY_READ, ToolNames.MEMORY_WRITE, ToolNames.MEMORY_SEARCH -> true
+    else -> isFileTool(name) && (args?.text("scope") ?: receipt?.text("scope")) == MEMORY_SCOPE
+}
+
+@Composable
+internal fun rememberLocalMemoryTool(step: ToolStep): Boolean = remember(step.name, step.call, step.receipt) {
+    // The call is sufficient while pending; an orphan historical receipt may carry the scope alone.
+    val args = if (isFileTool(step.name)) step.call?.argumentsJson.toolJson() else null
+    val receipt = if (isFileTool(step.name) && args == null) step.receipt?.content.toolJson() else null
+    isLocalMemoryTool(step.name, args, receipt)
+}
+
+internal enum class FileEffect { CREATE, UPDATE, DELETE, MOVE, WRITE }
+internal data class FileChange(val effect: FileEffect, val path: String, val destination: String? = null)
+internal data class FileApprovalPreview(val changes: List<FileChange>, val mayOverwrite: Boolean)
+
+internal fun JsonObject.patchChanges(): List<FileChange> = objects("changes").mapNotNull { change ->
+    val path = change.text("path") ?: return@mapNotNull null
+    when (change.text("action")) {
+        "add" -> FileChange(FileEffect.CREATE, path)
+        "update" -> FileChange(FileEffect.UPDATE, path)
+        "delete" -> FileChange(FileEffect.DELETE, path)
+        "move" -> FileChange(FileEffect.MOVE, change.text("fromPath") ?: return@mapNotNull null, change.text("toPath"))
+        else -> null
+    }
+}
+
+internal fun fileApprovalPreview(name: String, args: JsonObject, preview: JsonObject? = null): FileApprovalPreview? {
+    fun change(effect: FileEffect) = listOfNotNull(args.text("path")?.let { FileChange(effect, it) })
+    val changes = when (name) {
+        ToolNames.WRITE -> change(if (preview?.flag("created") == true) FileEffect.CREATE else FileEffect.WRITE)
+        ToolNames.DELETE -> change(FileEffect.DELETE)
+        ToolNames.MOVE -> listOfNotNull(args.text("fromPath")?.let { FileChange(FileEffect.MOVE, it, args.text("toPath")) })
+        ToolNames.APPLY_PATCH -> preview?.patchChanges() ?: args.objects("files").flatMap { file ->
+            val path = file.text("path") ?: return@flatMap emptyList()
+            val destination = file.text("moveTo")
+            buildList {
+                if (file.flag("delete")) add(FileChange(FileEffect.DELETE, path))
+                if (file.text("content") != null) add(FileChange(FileEffect.CREATE, path))
+                if (destination != null) add(FileChange(FileEffect.MOVE, path, destination))
+                if (file.objects("edits").isNotEmpty()) add(FileChange(FileEffect.UPDATE, destination ?: path))
+            }
+        }
+        else -> return null
+    }
+    val overwrite = preview?.flag("overwritten") ?: (name == ToolNames.WRITE || (name == ToolNames.MOVE && args.flag("overwrite")))
+    return FileApprovalPreview(changes, overwrite)
+}
+
+@Composable
+internal fun FileChange.label(): String = if (effect == FileEffect.MOVE && destination != null) {
+    stringResource(R.string.tool_file_move_path, path, destination)
+} else {
+    stringResource(when (effect) {
+        FileEffect.CREATE -> R.string.tool_file_create_path
+        FileEffect.UPDATE -> R.string.tool_file_update_path
+        FileEffect.DELETE -> R.string.tool_file_delete_path
+        FileEffect.MOVE -> R.string.tool_file_move_source
+        FileEffect.WRITE -> R.string.tool_file_write_path
+    }, path)
+}
+
+/** Only historical/established display names, never a full path or arbitrary argument. */
 internal fun ToolStep.target(): String? {
     val field = when (name) {
         ToolNames.READ, ToolNames.WRITE, ToolNames.EDIT, ToolNames.LIST_DIR,
@@ -73,13 +184,8 @@ internal fun ToolStep.target(): String? {
         SKILL_READ_TOOL_NAME, com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME -> "id"
         else -> return null
     }
-    val args = call?.argumentsJson ?: return null
-    val obj = try {
-        Json.parseToJsonElement(args) as? JsonObject
-    } catch (_: IllegalArgumentException) {
-        // Partial or invalid arguments are available verbatim in details.
-        null
-    }
-    return (obj?.get(field) as? JsonPrimitive)?.contentOrNull?.trim()?.trimEnd('/')
+    val args = call?.argumentsJson.toolJson()
+    if (isFileTool(name) && isLocalMemoryTool(name, args)) return null
+    return args?.text(field)?.trim()?.trimEnd('/')
         ?.substringAfterLast('/')?.substringAfterLast('\\')?.takeUnless { it.isBlank() || it == "." }
 }

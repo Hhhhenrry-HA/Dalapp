@@ -2,7 +2,15 @@
 
 [正式版和 Debug](DECISIONS.md#33-远程设备进入正式版2026-12-16) 共用的远程外壳由 `DevicePage` 按当前 WebView 绑定增强功能。`AddonPanel` 展示选择与确认，`AddonManager` 串行处理用户请求，`AddonRemote` 负责官方插件管理 RPC，`AddonCatalog` 负责目录和归档校验。持久状态和信任边界见 [决策 #28](DECISIONS.md#28-首次连接的增强功能2026-12-15)。
 
-## 移动端状态归属（2026-12-17）
+## 文件与记忆（2026-12-18）
+
+- `:feature:chat` 的 `LocalChat.toolsFor` 将当前 `WorkspacePort`、本机记忆仓库提供的 `FileSpace` 和可选的 `ImageSnapshot` 组合为一套工具。`:core:environment` 持有文件契约、本机及 SFTP 后端，每个空间独立加锁，`RunFiles` 的读过版本、分页覆盖和可重定位的原文只在本轮有效。
+- `:core:runtime` 的 `AgentRunner` 在审批前调用 `prepare`，`PreparedTool` 暂存操作、失败或预览；预览只给本次审批，不写进历史。`FileBatch` 负责版本复核、同根暂存和回滚。`:core:data` 的 `MarkdownMemoryRepository` 管理 Markdown、编辑校验、摘录和备份快照，批次最后由 `MemoryDao` 在一个 Room 事务里更新文档和全文索引。边界见[决策 #79](DECISIONS.md#79-文件批次与读图回放2026-12-18)。
+- `:core:data` 的 `WorkspaceImageSnapshot` 按本次运行管理读图附件，由 `LocalChat` 在回执写入后交接。`:core:model` 配对工具回执，`:core:llm` 的 `RequestImages` 先为本次请求规划图片，各协议再按原批次回放。文件交付另走成功回执中的本机工作区标记，工具与交付共用 `:core:model` 的 `WorkspacePath`，点开时再由 `FileDeliveryDialog` 核验并复制当前文件。资源与恢复边界见[决策 #80](DECISIONS.md#80-文件并发保护与读图资源边界2026-12-18)。
+
+## 移动端状态归属（2026-12-18）
+
+本机联网工具由 `:core:runtime` 的 `WebToolsClient` 按运行创建，`WebPageTools` 持有本轮临时网页；历史仍只经正常工具回执路径进入仓库。`:feature:chat` 的 `LastMainInput` 只参与用量展示，不进入压缩预算。详见[网页读取与续读](DECISIONS.md#70-本机网页读取与续读2026-12-18)和[实测输入与估算](DECISIONS.md#71-本机聊天的实测输入与估算2026-12-18)。
 
 本机入口分工见[功能入口与返回](MOBILE_UX.md#功能入口与返回)。`SettingsHubScreen` 中的 `settingsSections` 描述设置分组、目的路由和摘要。`MainActivity` 绑定页面与状态，聊天快捷入口和设置使用同一条目的路由。`AppNavigator` 以实际进入路径维护返回栈。`ShellViewModel` 继续持有版本检查与下载状态。
 

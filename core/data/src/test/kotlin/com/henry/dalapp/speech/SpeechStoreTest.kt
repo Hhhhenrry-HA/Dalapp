@@ -54,6 +54,16 @@ class SpeechStoreTest {
         assertFalse(config.tts.toString().contains("synthetic"))
         val reader = store()
         assertEquals(config, reader.load())
+        val multi = config
+            .selectAsrProvider(AsrProvider.OPENAI)
+            .updateAsr(AsrProvider.OPENAI) { it.copy(apiKey = "synthetic-oai-asr", model = "whisper-1") }
+            .selectTtsProvider(TtsProvider.OPENAI)
+            .updateTts(TtsProvider.OPENAI) { it.copy(apiKey = "synthetic-oai-tts", voiceId = "alloy") }
+        writer.save(multi)
+        val reloaded = store().load()
+        assertEquals("synthetic-asr-key", reloaded.selectAsrProvider(AsrProvider.DEEPSEEK).asr.apiKey)
+        assertEquals("synthetic-tts-key", reloaded.selectTtsProvider(TtsProvider.FISH_AUDIO).tts.apiKey)
+        assertFalse(reloaded.toString().contains("synthetic"))
         reader.clear()
         assertEquals(SpeechConfig(), reader.config.value)
         assertFalse(file.exists())

@@ -1,0 +1,156 @@
+package com.henry.dalapp.agent
+
+import kotlinx.serialization.json.JsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.util.Base64
+
+/** Tests the actual outbound JSON for a complete batch, rather than checking a base64 substring anywhere in it. */
+class ReadImageProtocolTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    private val png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7IkAAAAASUVORK5CYII="
+    private val imageCall = ToolCall("local-image", READ_IMAGE_TOOL_NAME, "{}", "wire-image")
+    private val otherCall = ToolCall("local-other", "list_dir", "{}", "wire-other")
+    private val user = AgentMessage(role = MessageRole.USER, content = "Inspect the workspace")
+    private val assistant = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(imageCall, otherCall))
+    private val other = AgentMessage(role = MessageRole.TOOL, toolCallId = otherCall.id, content = "{}", toolStatus = ToolOutcomeStatus.SUCCEEDED)
+
+    @Test fun `workspace image is sent after all tool results and replayed with its own batch`() {
+        val source = tmp.newFile().apply { writeBytes(Base64.getDecoder().decode(png)) }
+        val read = receipt(MessageAttachment(name = "shot.png", mimeType = "image/png", localPath = source.path,
+            kind = AttachmentKind.IMAGE, sizeBytes = source.length()))
+        val followUp = user.copy(id = "follow-up", content = "And the earlier image?")
+        for (provider in ProviderType.entries) {
+            // This is the second request of the active tool loop.
+            assertEquals(provider.name, expected(png), wireParts(provider, listOf(user, assistant, read, other)))
+            // An interrupted sibling still has its own paired result before any image.
+            assertEquals(provider.name, expected(png), wireParts(provider, listOf(user, assistant, read)))
+            // Later requests replay the correct image only once, even if a provider reuses the same call IDs.
+            val secondCalls = assistant.copy(id = "second-batch")
+            assertEquals(provider.name, expected(png) + expected(), wireParts(provider, listOf(user, assistant, read, other,
+                followUp, secondCalls, read.copy(id = "second-image", attachments = emptyList()), other.copy(id = "second-other"))))
+        }
+    }
+
+    @Test fun `deleted and oversized snapshots keep paired receipts without sending misleading or invalid image blocks`() {
+        val source = tmp.newFile().apply { writeBytes(Base64.getDecoder().decode(png)) }
+        val read = receipt(MessageAttachment(name = "shot.png", mimeType = "image/png", localPath = source.path,
+            kind = AttachmentKind.IMAGE, sizeBytes = source.length()))
+        val messages = listOf(user, assistant, read, other)
+        assertTrue(source.delete())
+        for (provider in ProviderType.entries) {
+            assertEquals(provider.name, expected() + Wire.Note("shot.png"), wireParts(provider, messages))
+            assertEquals(provider.name, expected(), wireParts(provider, messages, vision = false))
+        }
+        java.io.RandomAccessFile(source, "rw").use { it.setLength(MessageAttachment.MAX_BYTES + 1) }
+        for (provider in ProviderType.entries) {
+            assertEquals(provider.name, expected() + Wire.Note("shot.png"), wireParts(provider, messages))
+            assertEquals(provider.name, expected(), wireParts(provider,
+                listOf(user, assistant, read.copy(toolStatus = ToolOutcomeStatus.FAILED), other)))
+        }
+    }
+
+    @Test fun `budget covers the whole request including padding repeated files and user attachments`() {
+        val file = tmp.newFile().apply { writeBytes(byteArrayOf(42)) }
+        val image = MessageAttachment(name = "shot.png", mimeType = "image/png", localPath = file.path, kind = AttachmentKind.IMAGE)
+        val tools = listOf(assistant, receipt(image), other)
+        val history = HistoryProjector.projectForModel(tools + user.copy(attachments = listOf(image)) + tools)
+        // Three occurrences of one single-byte file require 12 bytes, not 4. Keep the user
+        // attachment and the newest read, without losing the older batch's omission note.
+        val plan = RequestImages(history, true, maxBase64Bytes = 8)
+        assertEquals(null, plan.toolImages(1, 3).single().encoded)
+        assertEquals("Kg==", plan.userImages(3).single().encode().base64)
+        assertEquals("Kg==", plan.toolImages(5, 7).single().encoded?.base64)
+        org.junit.Assert.assertThrows(ModelInputTooLarge::class.java) { RequestImages(history, true, maxBase64Bytes = 3) }
+        file.appendBytes(byteArrayOf(7))
+        org.junit.Assert.assertThrows(ModelInputTooLarge::class.java) { plan.toolImages(5, 7) }
+    }
+
+    @Test fun `adapters skip an older snapshot before allocating its payload and preserve both batches`() {
+        val large = tmp.newFile().apply { java.io.RandomAccessFile(this, "rw").use { it.setLength(MessageAttachment.MAX_BYTES) } }
+        val small = tmp.newFile().apply { writeBytes(Base64.getDecoder().decode(png)) }
+        // Deliberately stale metadata: the byte budget must use the file being sent.
+        val image = MessageAttachment(name = "shot.png", mimeType = "image/png", localPath = large.path, kind = AttachmentKind.IMAGE, sizeBytes = 1)
+        val history = listOf(user, assistant, receipt(image), other, user.copy(id = "follow-up"),
+            assistant.copy(id = "second"), receipt(image.copy(localPath = small.path)), other.copy(id = "other-2"))
+        val sent = expected() + Wire.Note("shot.png") + expected(png)
+        for (provider in ProviderType.entries) assertEquals(provider.name, sent, wireParts(provider, history))
+    }
+
+    private fun receipt(image: MessageAttachment) = AgentMessage(role = MessageRole.TOOL, toolCallId = imageCall.id,
+        content = "{}", toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(image))
+
+    private fun expected(image: String? = null): List<Wire> = buildList {
+        add(Wire.Result("wire-image"))
+        add(Wire.Result("wire-other"))
+        image?.let { add(Wire.Image("image/png", it)) }
+    }
+
+    private sealed interface Wire {
+        data class Result(val id: String) : Wire
+        data class Image(val mime: String, val data: String) : Wire
+        data class Note(val filename: String) : Wire
+    }
+
+    private fun wireParts(provider: ProviderType, messages: List<AgentMessage>, vision: Boolean = true): List<Wire> {
+        val preset = ModelPreset(provider = provider, model = "test-model", supportsVision = vision)
+        val body = DirectLlmClient.adapterFor(provider).buildBody(LlmChatRequest(preset, "", messages))
+        return buildList {
+            fun dataUrl(url: String) = Wire.Image(url.substringAfter("data:").substringBefore(";base64,"), url.substringAfter(";base64,"))
+            fun note(part: JsonObject) {
+                if (part["text"].str()?.startsWith("shot.png:") == true) add(Wire.Note("shot.png"))
+            }
+            val key = when (provider) {
+                ProviderType.OPENAI_RESPONSES -> "input"
+                ProviderType.GOOGLE, ProviderType.GOOGLE_VERTEX -> "contents"
+                else -> "messages"
+            }
+            for (row in body.getValue(key).arr().orEmpty().map { requireNotNull(it.obj()) }) {
+                when (provider) {
+                    ProviderType.OPENAI_COMPATIBLE -> {
+                        if (row["role"].str() == "tool") add(Wire.Result(requireNotNull(row["tool_call_id"].str())))
+                        if (row["role"].str() != "user") continue
+                        for (part in row["content"].arr().orEmpty().map { requireNotNull(it.obj()) }) {
+                            if (part["type"].str() == "image_url") add(dataUrl(requireNotNull(part["image_url"].obj()?.get("url").str()))) else note(part)
+                        }
+                    }
+                    ProviderType.OPENAI_RESPONSES -> {
+                        if (row["type"].str() == "function_call_output") add(Wire.Result(requireNotNull(row["call_id"].str())))
+                        if (row["role"].str() != "user") continue
+                        for (part in row["content"].arr().orEmpty().map { requireNotNull(it.obj()) }) {
+                            if (part["type"].str() == "input_image") add(dataUrl(requireNotNull(part["image_url"].str()))) else note(part)
+                        }
+                    }
+                    ProviderType.ANTHROPIC -> {
+                        if (row["role"].str() != "user") continue
+                        for (part in row["content"].arr().orEmpty().map { requireNotNull(it.obj()) }) when (part["type"].str()) {
+                            "tool_result" -> add(Wire.Result(requireNotNull(part["tool_use_id"].str())))
+                            "image" -> {
+                                val source = requireNotNull(part["source"].obj())
+                                assertEquals("base64", source["type"].str())
+                                add(Wire.Image(requireNotNull(source["media_type"].str()), requireNotNull(source["data"].str())))
+                            }
+                            else -> note(part)
+                        }
+                    }
+                    ProviderType.GOOGLE, ProviderType.GOOGLE_VERTEX -> {
+                        if (row["role"].str() != "user") continue
+                        for (part in row["parts"].arr().orEmpty().map { requireNotNull(it.obj()) }) {
+                            val response = part["functionResponse"].obj()
+                            val image = part["inlineData"].obj()
+                            when {
+                                response != null -> add(Wire.Result(requireNotNull(response["id"].str())))
+                                image != null -> add(Wire.Image(requireNotNull(image["mimeType"].str()), requireNotNull(image["data"].str())))
+                                else -> note(part)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

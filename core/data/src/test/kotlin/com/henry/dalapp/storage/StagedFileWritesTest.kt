@@ -49,6 +49,22 @@ class StagedFileWritesTest {
     }
 
     @Test
+    fun previousRecoveryArtifactsAreNotOverwrittenOrCleanedUp() {
+        for (suffix in listOf("restore-tmp", "restore-bak")) {
+            val root = tmp.newFolder(suffix)
+            val target = root.resolve("note.md").apply { writeText("current") }
+            val leftover = root.resolve(".note.md.$suffix").apply { writeText("recoverable") }
+            val writes = StagedFileWrites()
+            writes.put(root.resolve("new/child.md"), "new".encodeToByteArray())
+            writes.put(target, "incoming".encodeToByteArray())
+            org.junit.Assert.assertThrows(java.io.IOException::class.java) { writes.apply() }
+            assertEquals("current", target.readText())
+            assertEquals("recoverable", leftover.readText())
+            assertFalse(root.resolve("new").exists())
+        }
+    }
+
+    @Test
     fun stagingFailureLeavesTargetsUntouched() {
         val root = tmp.newFolder("data")
         val existing = File(root, "a.md").apply { writeText("old") }

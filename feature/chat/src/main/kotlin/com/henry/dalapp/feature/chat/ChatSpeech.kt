@@ -93,22 +93,22 @@ class ChatSpeech internal constructor(
         job.invokeOnCompletion { if (recognition === job) recognition = null }
         job.start()
     }
-    fun autoRead(id: String, message: AgentMessage) {
+    fun autoRead(id: String, message: AgentMessage, text: String = message.content) {
         if (visible?.owner != id || !store.config.value.autoSpeak || busy || !ready) return
         if (engine.playback.value.phase in listOf(PlaybackPhase.LOADING, PlaybackPhase.PLAYING, PlaybackPhase.PAUSED) || system.speakingId.value != null) return
-        if (message.hasVisibleText() && store.config.value.tts.provider != TtsProvider.DISABLED) toggle(message)
+        if (text.isNotBlank() && store.config.value.tts.provider != TtsProvider.DISABLED) toggle(message, text)
     }
-    fun toggle(message: AgentMessage) {
+    fun toggle(message: AgentMessage, text: String = message.content) {
         if (busy || !ready) return
         val audio = engine.playback.value
         val playing = system.speakingId.value == message.id || (audio.sourceId == message.id &&
             audio.phase in listOf(PlaybackPhase.LOADING, PlaybackPhase.PLAYING, PlaybackPhase.PAUSED))
         stop()
-        if (playing) return
+        if (playing || text.isBlank()) return
         when (store.config.value.tts.provider) {
-            TtsProvider.SYSTEM -> if (!system.speak(message.id, message.content, rate())) messages.error("系统朗读不可用，请检查文字转语音设置。")
+            TtsProvider.SYSTEM -> if (!system.speak(message.id, text, rate())) messages.error("系统朗读不可用，请检查文字转语音设置。")
             TtsProvider.DISABLED -> messages.toast("请先在语音设置中开启朗读。")
-            else -> if (!engine.speak(message.content, message.id)) messages.error("无法朗读这条消息，请检查语音服务。")
+            else -> if (!engine.speak(text, message.id)) messages.error("无法朗读这条消息，请检查语音服务。")
         }
     }
 }

@@ -7,7 +7,54 @@ data class SpeechConfig(
     val asr: AsrConfig = AsrConfig(),
     val tts: TtsConfig = TtsConfig(),
     val autoSpeak: Boolean = false,
+    val asrProfiles: Map<AsrProvider, AsrConfig> = emptyMap(),
+    val ttsProfiles: Map<TtsProvider, TtsConfig> = emptyMap(),
 ) {
+    fun selectAsrProvider(target: AsrProvider): SpeechConfig {
+        if (asr.provider == target) return this
+        val saved = syncedAsrProfiles()
+        val next = if (target == AsrProvider.DISABLED) {
+            AsrConfig(AsrProvider.DISABLED)
+        } else {
+            saved[target]?.copy(provider = target) ?: AsrConfig(target)
+        }
+        return copy(asr = next, asrProfiles = saved)
+    }
+
+    fun updateAsr(target: AsrProvider, edit: (AsrConfig) -> AsrConfig): SpeechConfig {
+        require(target != AsrProvider.DISABLED)
+        val saved = syncedAsrProfiles()
+        val next = edit(saved[target] ?: AsrConfig(target)).copy(provider = target)
+        return copy(asr = if (asr.provider == target) next else asr, asrProfiles = saved + (target to next))
+    }
+
+    fun selectTtsProvider(target: TtsProvider): SpeechConfig {
+        if (tts.provider == target) return this
+        val saved = syncedTtsProfiles()
+        val next = when (target) {
+            TtsProvider.DISABLED, TtsProvider.SYSTEM -> TtsConfig(target)
+            else -> saved[target]?.copy(provider = target) ?: TtsConfig(target)
+        }
+        return copy(tts = next, ttsProfiles = saved)
+    }
+
+    fun updateTts(target: TtsProvider, edit: (TtsConfig) -> TtsConfig): SpeechConfig {
+        require(target != TtsProvider.DISABLED && target != TtsProvider.SYSTEM)
+        val saved = syncedTtsProfiles()
+        val next = edit(saved[target] ?: TtsConfig(target)).copy(provider = target)
+        return copy(tts = if (tts.provider == target) next else tts, ttsProfiles = saved + (target to next))
+    }
+
+    fun syncedAsrProfiles(): Map<AsrProvider, AsrConfig> =
+        if (asr.provider != AsrProvider.DISABLED) asrProfiles + (asr.provider to asr) else asrProfiles
+
+    fun syncedTtsProfiles(): Map<TtsProvider, TtsConfig> =
+        if (tts.provider != TtsProvider.DISABLED && tts.provider != TtsProvider.SYSTEM) {
+            ttsProfiles + (tts.provider to tts)
+        } else {
+            ttsProfiles
+        }
+
     override fun toString() = "SpeechConfig(asr=${asr.provider}, tts=${tts.provider})"
 }
 

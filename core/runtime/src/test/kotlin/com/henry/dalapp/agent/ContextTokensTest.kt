@@ -105,6 +105,25 @@ class ContextTokensTest {
         assertEquals(ContextTokens.messageCost(receipt, textOnly), ContextTokens.messageCost(imageReceipt, textOnly))
     }
 
+    @Test fun `prices only successful attached workspace reads for a vision request`() {
+        val call = argument.copy(name = READ_IMAGE_TOOL_NAME)
+        val assistant = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call))
+        val attachment = MessageAttachment(name = "snap.png", mimeType = "image/png", localPath = "/private/attachment", kind = AttachmentKind.IMAGE)
+        val result = receipt.copy(toolName = call.name, toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(attachment))
+        for (provider in ProviderType.entries) {
+            val vision = chat.copy(provider = provider)
+            val base = request(vision, user, assistant, result.copy(attachments = emptyList()))
+            val withImage = request(vision, user, assistant, result)
+            assertTrue(provider.name, ContextTokens.estimate(withImage) - ContextTokens.estimate(base) in 1_600..1_650)
+            val text = vision.copy(supportsVision = false)
+            assertEquals(ContextTokens.estimate(base.copy(preset = text)), ContextTokens.estimate(withImage.copy(preset = text)))
+            val failed = result.copy(toolStatus = ToolOutcomeStatus.FAILED)
+            assertEquals(ContextTokens.estimate(request(vision, user, assistant, failed.copy(attachments = emptyList()))),
+                ContextTokens.estimate(request(vision, user, assistant, failed)))
+            assertEquals(ContextTokens.estimate(request(vision, user)), ContextTokens.estimate(request(vision, user, result)))
+        }
+    }
+
     @Test fun `saturates large attachment totals instead of wrapping`() {
         val attachment = MessageAttachment(name = "document.txt", mimeType = "text/plain", localPath = "/unused", kind = AttachmentKind.TEXT_DOCUMENT, sizeBytes = Long.MAX_VALUE)
         val message = user.copy(attachments = List(40_000) { attachment })

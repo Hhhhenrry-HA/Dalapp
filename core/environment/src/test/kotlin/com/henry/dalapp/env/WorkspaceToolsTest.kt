@@ -1,84 +1,369 @@
 package com.henry.dalapp.env
 
-import com.henry.dalapp.agent.AgentMessage
-import com.henry.dalapp.agent.MessageRole
-import com.henry.dalapp.agent.ToolExecutionResult
-import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.agent.*
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.IOException
+import java.nio.file.Files
 
 class WorkspaceToolsTest {
+    @get:Rule val tempFolder = TemporaryFolder()
+    private fun args(text: String) = Json.parseToJsonElement(text).jsonObject
+    private fun ToolExecutionResult.body() = args(contentJson)
+    private fun ToolExecutionResult.receipt(tool: String) = AgentMessage(
+        role = MessageRole.TOOL, toolName = tool, toolStatus = status, content = contentJson,
+    )
+    private suspend fun Map<String, AgentTool>.call(tool: String, json: String) = getValue(tool).execute(args(json))
+    private fun WorkspacePort.registry(memory: FileSpace? = null) = createTools(memory).associateBy { it.definition.name }
 
-    @get:Rule
-    val tempFolder = TemporaryFolder()
-
-    @Test
-    fun writeReadEditGrepGlobRoundTripInsideWorkspace() = runTest {
-        val workspace = LocalDirectoryWorkspace(tempFolder.newFolder("ws"))
-        val tools = workspace.createTools().associateBy { it.definition.name }
-
-        val writeRes = tools[ToolNames.WRITE]!!.execute(
-            buildJsonObject {
-                put("path", JsonPrimitive("notes/todo.md"))
-                put("content", JsonPrimitive("line1\nhello dalapp\nline3"))
-            },
-        )
-        assertEquals(ToolOutcomeStatus.SUCCEEDED, writeRes.status)
-        assertEquals("notes/todo.md", localWorkspaceOutput(receipt(ToolNames.WRITE, writeRes)))
-
-        val readRes = tools[ToolNames.READ]!!.execute(
-            buildJsonObject {
-                put("path", JsonPrimitive("notes/todo.md"))
-                put("offset", JsonPrimitive(2))
-                put("limit", JsonPrimitive(1))
-            },
-        )
-        assertEquals(ToolOutcomeStatus.SUCCEEDED, readRes.status)
-        assertTrue(readRes.contentJson.contains("2: hello dalapp"))
-
-        val editRes = tools[ToolNames.EDIT]!!.execute(
-            buildJsonObject {
-                put("path", JsonPrimitive("notes/todo.md"))
-                put("old_string", JsonPrimitive("hello dalapp"))
-                put("new_string", JsonPrimitive("hello native dalapp"))
-            },
-        )
-        assertEquals(ToolOutcomeStatus.SUCCEEDED, editRes.status)
-        val editReceipt = receipt(ToolNames.EDIT, editRes)
-        assertEquals("notes/todo.md", localWorkspaceOutput(editReceipt))
-        assertNull(localWorkspaceOutput(editReceipt.copy(content = """{"ok":true,"path":"notes/todo.md"}""")))
-        assertNull(localWorkspaceOutput(editReceipt.copy(role = MessageRole.ASSISTANT)))
-        assertNull(localWorkspaceOutput(editReceipt.copy(toolName = ToolNames.SHELL)))
-        assertNull(localWorkspaceOutput(editReceipt.copy(toolStatus = ToolOutcomeStatus.FAILED)))
-
-        val grepRes = tools[ToolNames.GREP]!!.execute(
-            buildJsonObject { put("pattern", JsonPrimitive("native dalapp")) },
-        )
-        assertTrue(grepRes.contentJson.contains("notes/todo.md"))
-
-        val globRes = tools[ToolNames.GLOB]!!.execute(
-            buildJsonObject { put("pattern", JsonPrimitive("*.md")) },
-        )
-        assertTrue(globRes.contentJson.contains("notes/todo.md"))
+    @Test fun singleRegistrySeparatesScopesAndPublishesOnlyLocalOutputs() = runTest {
+        val root = tempFolder.newFolder("workspace")
+        val memory = tempFolder.newFolder("memory")
+        val space = FileSpace.markdown(memory) { }
+        val workspace = LocalDirectoryWorkspace(root)
+        val tools = workspace.registry(space)
+        assertEquals(setOf("ls", "glob", "grep", "read", "write", "apply_patch", "delete", "move"), tools.keys)
+        assertEquals(setOf("ls", "glob", "grep", "read"), tools.filterValues { it.definition.readOnly }.keys)
+        val write = tools.call("write", """{"path":"one.md","content":"1\nhello\n3"}""")
+        assertEquals(listOf("one.md"), localWorkspaceOutputs(write.receipt("write")))
+        val read = tools.call("read", """{"path":"one.md","offset":2,"limit":1}""")
+        assertEquals("2\thello", read.body().getValue("content").jsonPrimitive.content)
+        val privateWrite = tools.call("write", """{"scope":"memory","path":"one.md","content":"secret"}""")
+        assertTrue(localWorkspaceOutputs(privateWrite.receipt("write")).isEmpty())
+        assertEquals("secret", memory.resolve("one.md").readText())
+        assertEquals("1\nhello\n3", root.resolve("one.md").readText())
+        assertEquals(0, tools.call("grep", """{"pattern":"secret"}""").body().getValue("returned").jsonPrimitive.int)
+        assertEquals(1, tools.call("grep", """{"pattern":"secret","scope":"memory"}""").body().getValue("returned").jsonPrimitive.int)
+        val patch = tools.call("apply_patch", """{"files":[{"path":"one.md","edits":[{"oldString":"hello","newString":"updated"}]},{"path":"notes/two.md","content":"new"}]}""")
+        val receipt = patch.receipt("apply_patch")
+        assertEquals(listOf("one.md", "notes/two.md"), localWorkspaceOutputs(receipt))
+        assertEquals("1\nupdated\n3", root.resolve("one.md").readText())
+        assertTrue(localWorkspaceOutputs(receipt.copy(role = MessageRole.ASSISTANT)).isEmpty())
+        assertTrue(localWorkspaceOutputs(receipt.copy(toolName = ToolNames.SHELL)).isEmpty())
+        assertTrue(localWorkspaceOutputs(receipt.copy(toolStatus = ToolOutcomeStatus.FAILED)).isEmpty())
+        assertTrue(localWorkspaceOutputs(receipt.copy(content = """{"ok":true,"path":"one.md"}""")).isEmpty())
+        val oldEdit = receipt.copy(toolName = "edit", content = """{"ok":true,"path":"one.md","localWorkspaceOutput":"one.md"}""")
+        assertEquals(listOf("one.md"), localWorkspaceOutputs(oldEdit))
     }
 
-    private fun receipt(toolName: String, result: ToolExecutionResult) = AgentMessage(
-        role = MessageRole.TOOL,
-        toolName = toolName,
-        toolStatus = result.status,
-        content = result.contentJson,
-    )
+    @Test fun sshNeverReceivesMemoryPathsAndDoesNotPublishLocalFiles() = runTest {
+        val remoteRoot = tempFolder.newFolder("remote")
+        val local = tempFolder.newFolder("memory")
+        val remote = LocalDirectoryWorkspace(remoteRoot, EnvironmentStatus("ssh", "SSH", EnvironmentKind.SSH_REMOTE, "/home", true))
+        val tools = remote.registry(FileSpace.markdown(local) {})
+        val write = tools.call("write", """{"path":"remote.txt","content":"ok"}""")
+        assertTrue(localWorkspaceOutputs(write.receipt("write")).isEmpty())
+        val memory = tools.call("write", """{"scope":"memory","path":"note.md","content":"private"}""")
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, memory.status)
+        assertEquals(listOf("remote.txt"), remoteRoot.list()!!.toList())
+        assertEquals("private", local.resolve("note.md").readText())
+        for (payload in listOf("""{"scope":"memory","path":"note.txt","content":"bad"}""",
+            """{"scope":"other","path":"note.md","content":"bad"}""", """{"scope":null,"path":"note.md","content":"bad"}""")) {
+            assertEquals(ToolOutcomeStatus.FAILED, tools.call("write", payload).status)
+        }
+        assertEquals(listOf("note.md"), local.list()!!.toList())
+    }
 
-    @Test(expected = SecurityException::class)
-    fun pathTraversalOutsideWorkspaceIsBlocked() {
-        val workspace = LocalDirectoryWorkspace(tempFolder.newFolder("sandbox"))
-        workspace.resolveSafePath("../../etc/passwd")
+    @Test fun failedOrPartialRereadCannotAuthorizeStaleOverwriteAndUnaffectedPatchCanRebase() = runTest {
+        val root = tempFolder.newFolder()
+        val file = root.resolve("book.md").apply { writeText("chapter\nnotes\nend") }
+        val tools = LocalDirectoryWorkspace(root).registry()
+        tools.call("read", """{"path":"book.md"}""")
+        file.writeText("new chapter\nnotes\nend")
+        assertEquals(ToolOutcomeStatus.FAILED, tools.call("read", """{"path":"book.md","offset":99}""").status)
+        val overwrite = """{"path":"book.md","content":"stale"}"""
+        assertEquals(JsonPrimitive("workspace_conflict"), tools.call("write", overwrite).body()["error"])
+        tools.call("read", """{"path":"book.md","offset":3,"limit":1}""")
+        assertEquals(JsonPrimitive("workspace_conflict"), tools.call("write", overwrite).body()["error"])
+        val patched = tools.call("apply_patch", """{"files":[{"path":"book.md","edits":[{"oldString":"notes","newString":"new notes"}]}]}""")
+        assertEquals(JsonPrimitive("applied"), patched.body()["phase"])
+        assertEquals("new chapter\nnew notes\nend", file.readText())
+        file.writeText("new chapter\nuser notes\nend")
+        val bad = tools.call("apply_patch", """{"files":[{"path":"book.md","edits":[{"startLine":2,"endLine":2,"newString":"stale"}]}]}""")
+        assertEquals(JsonPrimitive("workspace_conflict"), bad.body()["error"])
+        assertEquals("new chapter\nuser notes\nend", file.readText())
+        tools.call("read", """{"path":"book.md","limit":1}""")
+        tools.call("read", """{"path":"book.md","offset":2}""")
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, tools.call("write", overwrite).status)
+    }
+
+    @Test fun rebasingAQuoteDoesNotAuthorizeQueuedLineNumbersOrWholeFileWrites() = runTest {
+        val root = tempFolder.newFolder()
+        val file = root.resolve("list.md").apply { writeText("Header\nPrice: 10") }
+        val tools = LocalDirectoryWorkspace(root).registry()
+        tools.call("read", """{"path":"list.md"}""")
+        file.writeText("Header\nStock: 8\nPrice: 10")
+        val edit = tools.call("apply_patch", """{"files":[
+            {"path":"list.md","edits":[{"oldString":"Price: 10","newString":"Price: 20"}]},
+            {"path":"other.md","content":"separate"}
+        ]}""")
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, edit.status)
+        assertEquals(listOf(JsonPrimitive("list.md")), edit.body().getValue("rebasedPaths").jsonArray.toList())
+        val stale = """{"files":[{"path":"list.md","edits":[{"startLine":2,"endLine":2,"newString":"Price: 20"}]}]}"""
+        assertEquals(JsonPrimitive("workspace_conflict"), tools.call("apply_patch", stale).body()["error"])
+        val write = """{"path":"list.md","content":"reviewed"}"""
+        tools.call("read", """{"path":"list.md","offset":3}""")
+        assertEquals(JsonPrimitive("workspace_conflict"), tools.call("write", write).body()["error"])
+        assertEquals("Header\nStock: 8\nPrice: 20", file.readText())
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, tools.call("delete", """{"path":"other.md"}""").status)
+        tools.call("read", """{"path":"list.md","limit":2}""")
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, tools.call("write", write).status)
+    }
+
+    @Test fun rereadingFragmentsOfTheSameVersionRequiresEveryColumn() = runTest {
+        val root = tempFolder.newFolder()
+        val file = root.resolve("note.md").apply { writeText("before") }
+        val tools = LocalDirectoryWorkspace(root).registry()
+        tools.call("read", """{"path":"note.md"}""")
+        file.writeText("abcdef")
+        val overwrite = """{"path":"note.md","content":"replaced"}"""
+        tools.call("read", """{"path":"note.md","endColumn":2}""")
+        tools.call("read", """{"path":"note.md","column":4}""")
+        assertEquals(JsonPrimitive("workspace_conflict"), tools.call("write", overwrite).body()["error"])
+        tools.call("read", """{"path":"note.md","endColumn":3}""")
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, tools.call("write", overwrite).status)
+        assertEquals("replaced", file.readText())
+    }
+
+    @Test fun aNewQuoteCanBeUsedAfterRereadingItsCompleteRow() = runTest {
+        val root = tempFolder.newFolder()
+        val file = root.resolve("note.md").apply { writeText("alpha\nbeta\ngamma") }
+        val tools = LocalDirectoryWorkspace(root).registry()
+        tools.call("read", """{"path":"note.md"}""")
+        file.writeText("alpha\nrevised\ngamma")
+        val patch = """{"files":[{"path":"note.md","edits":[{"oldString":"revised","newString":"updated"}]}]}"""
+        assertEquals(JsonPrimitive("workspace_conflict"), tools.call("apply_patch", patch).body()["error"])
+        tools.call("read", """{"path":"note.md","offset":2,"limit":1}""")
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, tools.call("apply_patch", patch).status)
+        assertEquals("alpha\nupdated\ngamma", file.readText())
+    }
+
+    @Test fun approvalChecksAllOriginalPathsBeforePublishingAnything() = runTest {
+        val root = tempFolder.newFolder()
+        val original = root.resolve("note.md").apply { writeText("before") }
+        val tools = LocalDirectoryWorkspace(root).registry()
+        val pending = tools.getValue("apply_patch").prepare(args("""{"files":[{"path":"new/first.md","content":"a"},{"path":"note.md","delete":true}]}"""))
+        assertFalse(root.resolve("new").exists())
+        original.writeText("edited")
+        assertEquals(JsonPrimitive("workspace_conflict"), pending().body()["error"])
+        assertEquals("edited", original.readText())
+        assertEquals(listOf("note.md"), root.list()!!.toList())
+        val create = tools.getValue("write").prepare(args("""{"path":"just-added.md","content":"new"}"""))
+        root.resolve("just-added.md").writeText("user")
+        assertEquals(ToolOutcomeStatus.FAILED, create().status)
+        assertEquals("user", root.resolve("just-added.md").readText())
+    }
+
+    @Test fun aSiblingCanCreateTheParentButCannotClaimTheRequestedPath() = runTest {
+        val root = tempFolder.newFolder()
+        val tools = LocalDirectoryWorkspace(root).registry()
+        tools.call("ls", """{"path":""}""")
+        val pending = tools.getValue("write").prepare(args("""{"path":"shared/first.md","content":"first"}"""))
+        val shared = root.resolve("shared").apply { mkdir() }
+        shared.resolve("second.md").writeText("second")
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, pending().status)
+        assertEquals("second", shared.resolve("second.md").readText())
+        root.resolve("later.md").writeText("external")
+        val overwrite = tools.call("write", """{"path":"later.md","content":"stale"}""")
+        assertEquals(JsonPrimitive("workspace_conflict"), overwrite.body()["error"])
+        assertEquals("external", root.resolve("later.md").readText())
+    }
+
+    @Test fun invalidSecondFileDoesNotChangeFirstAndReportsPreciseIssue() = runTest {
+        val root = tempFolder.newFolder()
+        val tools = LocalDirectoryWorkspace(root).registry()
+        root.resolve("old.md").writeText("foo\nfoo")
+        val bad = tools.call("apply_patch", """{"files":[{"path":"new.md","content":"a"},{"path":"old.md","edits":[{"oldString":"foo","newString":"bar"}]}]}""")
+        assertEquals(ToolOutcomeStatus.FAILED, bad.status)
+        val issue = bad.body().getValue("issue").jsonObject
+        assertEquals(JsonPrimitive(1), issue["fileIndex"])
+        assertEquals(JsonPrimitive(0), issue["editIndex"])
+        assertEquals(2, issue.getValue("candidates").jsonArray.size)
+        assertFalse(root.resolve("new.md").exists())
+        assertEquals("foo\nfoo", root.resolve("old.md").readText())
+    }
+
+    @Test fun moveEditAndDirectoryOverwriteHonorNoOpAndRecursiveCounts() = runTest {
+        val root = tempFolder.newFolder()
+        root.resolve("a.md").writeText("old")
+        val tools = LocalDirectoryWorkspace(root).registry()
+        val patch = tools.call("apply_patch", """{"files":[{"path":"a.md","moveTo":"src/a.md","edits":[{"startLine":1,"endLine":1,"newString":"edited"}]},{"path":"src/b.md","content":""}]}""")
+        assertEquals(JsonPrimitive(1), patch.body()["movedCount"])
+        assertFalse(root.resolve("a.md").exists())
+        assertEquals("edited", root.resolve("src/a.md").readText())
+        root.resolve("dst").mkdir()
+        root.resolve("dst/old.md").writeText("discard")
+        val occupied = tools.call("move", """{"fromPath":"src","toPath":"dst"}""")
+        assertEquals(ToolOutcomeStatus.FAILED, occupied.status)
+        assertEquals(JsonPrimitive("destination_exists"), occupied.body()["error"])
+        assertEquals(JsonPrimitive("dst"), occupied.body()["path"])
+        assertEquals("discard", root.resolve("dst/old.md").readText())
+        assertEquals(JsonPrimitive(true), tools.call("move", """{"fromPath":"src","toPath":"src"}""").body()["noOp"])
+        val moved = tools.call("move", """{"fromPath":"src","toPath":"dst","overwrite":true}""")
+        assertEquals(JsonPrimitive(2), moved.body()["movedCount"])
+        assertFalse(root.resolve("dst/old.md").exists())
+        assertEquals(JsonPrimitive(2), tools.call("delete", """{"path":"dst"}""").body()["removedCount"])
+        assertTrue(root.list()!!.isEmpty())
+    }
+
+    @Test fun committedParentsAndMovedContentBecomeTheNewBaseline() = runTest {
+        val root = tempFolder.newFolder()
+        val tools = LocalDirectoryWorkspace(root).registry()
+        tools.call("ls", """{"path":""}""")
+        tools.call("write", """{"path":"src/item.md","content":"old"}""")
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, tools.call("move", """{"fromPath":"src","toPath":"dst"}""").status)
+        val file = root.resolve("dst/item.md")
+        val time = Files.getLastModifiedTime(file.toPath())
+        file.writeText("new")
+        Files.setLastModifiedTime(file.toPath(), time)
+        assertEquals(JsonPrimitive("workspace_conflict"), tools.call("delete", """{"path":"dst"}""").body()["error"])
+        assertEquals("new", file.readText())
+    }
+
+    @Test fun invalidPathsCannotTouchOtherSpacesAndLinksAreNotFollowed() = runTest {
+        val root = tempFolder.newFolder()
+        val outside = tempFolder.newFolder()
+        outside.resolve("secret.md").writeText("safe")
+        val tools = LocalDirectoryWorkspace(root).registry()
+        for (path in listOf("", ".", "/", "..", "../secret.md", "/etc", "dir/../file", "C:/data", ".dalapp-txn-test")) {
+            assertEquals(ToolOutcomeStatus.FAILED, tools.call("delete", """{"path":"$path"}""").status)
+        }
+        if (java.io.File.separatorChar == '/') {
+            Files.createSymbolicLink(root.resolve("link").toPath(), outside.toPath())
+            assertEquals(ToolOutcomeStatus.FAILED, tools.call("read", """{"path":"link/secret.md"}""").status)
+            assertEquals(ToolOutcomeStatus.FAILED, tools.call("delete", """{"path":"link"}""").status)
+            val search = tools.call("grep", """{"pattern":"safe"}""").body()
+            assertEquals(JsonPrimitive(false), search["searchComplete"])
+            assertEquals(JsonPrimitive(0), search["returned"])
+        }
+        assertEquals("safe", outside.resolve("secret.md").readText())
+    }
+
+    @Test fun editorReadsOnlyTextAndCannotOverwriteALaterToolWrite() = runTest {
+        val root = tempFolder.newFolder()
+        val workspace = LocalDirectoryWorkspace(root)
+        val files = workspace.files
+        val binary = byteArrayOf(0xff.toByte(), 1)
+        root.resolve("binary.dat").writeBytes(binary)
+        assertTrue(runCatching { files.readDocument("binary.dat") }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { files.editDocument("picture.png", "text") { true } }.exceptionOrNull() is IllegalArgumentException)
+        assertFalse(root.resolve("picture.png").exists())
+        assertArrayEquals(binary, root.resolve("binary.dat").readBytes())
+        val path = " folder/ draft.txt"
+        assertTrue(files.editDocument(path, "before") { it == null })
+        val original = files.readDocument(path)
+        assertEquals("before", original)
+        val result = workspace.registry().call("write", """{"path":"$path","content":"after"}""")
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, result.status)
+        assertFalse(files.editDocument(path, "stale") { it == original })
+        assertEquals("after", files.readDocument(path))
+    }
+
+    @Test fun onlySuccessfulWorkspaceImagesBecomeObservationsAndAttachments() = runTest {
+        val root = tempFolder.newFolder()
+        val image = root.resolve("picture.png").apply { writeBytes(byteArrayOf(1)) }
+        val local = LocalDirectoryWorkspace(root)
+        val memory = FileSpace.markdown(tempFolder.newFolder()) { }
+        val copy = MessageAttachment(name = image.name, mimeType = "image/png", localPath = "/private/copy.png",
+            kind = AttachmentKind.IMAGE, sizeBytes = 1)
+        val tools = local.createTools(memory, ImageSnapshot { _, _, bytes ->
+            require(bytes.single() == 1.toByte())
+            copy
+        }).associateBy { it.definition.name }
+        val args = """{"path":"picture.png"}"""
+        val result = tools.call("read_image", args)
+        assertEquals(listOf(copy), result.attachments)
+        assertFalse(result.contentJson.contains(copy.localPath))
+        assertEquals(ToolOutcomeStatus.FAILED, tools.call("read_image", """{"path":"picture.png","scope":"memory"}""").status)
+        image.writeBytes(byteArrayOf(2))
+        assertEquals(ToolOutcomeStatus.FAILED, tools.call("read_image", args).status)
+        assertEquals(JsonPrimitive("workspace_conflict"), tools.call("delete", args).body()["error"])
+        assertTrue(image.exists())
+    }
+
+    @Test fun movingLargeBinaryFilesDoesNotNeedATextOrImageBuffer() = runTest {
+        val root = tempFolder.newFolder()
+        val file = root.resolve("large.bin")
+        java.io.RandomAccessFile(file, "rw").use { it.setLength(MessageAttachment.MAX_BYTES + 1L) }
+        val tools = LocalDirectoryWorkspace(root).registry()
+        val move = tools.call("move", """{"fromPath":"large.bin","toPath":"data/large.bin"}""")
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, move.status)
+        assertEquals(MessageAttachment.MAX_BYTES + 1L, root.resolve("data/large.bin").length())
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, tools.call("delete", """{"path":"data"}""").status)
+        assertTrue(root.list()!!.isEmpty())
+    }
+
+    @Test fun unverifiableRenameKeepsBackupAndRecoveryMapOutOfLookups() = runTest {
+        val root = tempFolder.newFolder()
+        root.resolve("old.md").writeText("old")
+        val local = LocalFiles(root)
+        var offline = false
+        val backend = object : FileBackend by local {
+            override suspend fun rename(from: String, to: String) {
+                local.rename(from, to)
+                offline = true
+                throw IOException("lost reply")
+            }
+            override suspend fun stat(path: String): FileEntry? {
+                if (offline) throw IOException("offline")
+                return local.stat(path)
+            }
+        }
+        val tools = LocalDirectoryWorkspace(tempFolder.newFolder()).registry(FileSpace(backend) {})
+        val result = tools.call("delete", """{"scope":"memory","path":"old.md"}""").body()
+        assertEquals(JsonPrimitive("rollback_unconfirmed"), result["error"])
+        val dir = root.resolve(result.getValue("recoveryPath").jsonPrimitive.content)
+        val step = args(dir.resolve("plan.json").readText()).getValue("steps").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive("old.md"), step["path"])
+        assertEquals("old", dir.resolve(step.getValue("backup").jsonPrimitive.content).readText())
+        offline = false
+        assertEquals(JsonPrimitive(0), tools.call("ls", """{"path":"","scope":"memory"}""").body()["total"])
+    }
+
+    @Test fun rollbackPreservesAnInterveningEditAndTheOriginalBackup() = runTest {
+        val root = tempFolder.newFolder()
+        val document = root.resolve("draft.md").apply { writeText("original") }
+        val space = FileSpace.markdown(root) {
+            val published = Files.getLastModifiedTime(document.toPath())
+            document.writeText("user")
+            Files.setLastModifiedTime(document.toPath(), published)
+            throw IOException("index unavailable")
+        }
+        val tools = LocalDirectoryWorkspace(tempFolder.newFolder()).registry(space)
+        val failed = tools.call("write", """{"scope":"memory","path":"draft.md","content":"tool"}""").body()
+        assertEquals(JsonPrimitive("rollback_unconfirmed"), failed["error"])
+        assertEquals("user", document.readText())
+        val recovery = root.resolve(failed.getValue("recoveryPath").jsonPrimitive.content)
+        val step = args(recovery.resolve("plan.json").readText()).getValue("steps").jsonArray.single().jsonObject
+        assertEquals("original", recovery.resolve(step.getValue("backup").jsonPrimitive.content).readText())
+    }
+
+    @Test fun failedIndexCommitAndLostRenameReplyBothRestoreOriginals() = runTest {
+        for (lostReply in listOf(false, true)) {
+            val root = tempFolder.newFolder()
+            val original = root.resolve("old.md").apply { writeText("old") }
+            val local = LocalFiles(root)
+            var failOnce = lostReply
+            val backend = object : FileBackend by local {
+                override suspend fun rename(from: String, to: String) {
+                    local.rename(from, to)
+                    if (failOnce && from == "old.md") {
+                        failOnce = false
+                        throw IOException("lost reply")
+                    }
+                }
+            }
+            val space = FileSpace(backend) { throw IOException("index unavailable") }
+            val tools = LocalDirectoryWorkspace(tempFolder.newFolder()).registry(space)
+            val result = tools.call("apply_patch", """{"scope":"memory","files":[{"path":"new/section.md","content":"created"},{"path":"old.md","delete":true}]}""")
+            assertEquals(ToolOutcomeStatus.FAILED, result.status)
+            assertFalse("recoveryPath" in result.body())
+            assertEquals(listOf("old.md"), root.list()!!.toList())
+            assertEquals("old", original.readText())
+        }
     }
 }

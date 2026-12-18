@@ -97,19 +97,20 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
     }
 
     private fun buildContents(projected: List<AgentMessage>, supportsVision: Boolean) = buildJsonArray {
+        val replay = RequestImages(projected, supportsVision)
         var i = 0
         while (i < projected.size) {
             val msg = projected[i]
             when (msg.role) {
                 MessageRole.USER -> {
                     val text = ProviderContent.userText(msg, supportsVision)
-                    val images = ProviderContent.images(msg, supportsVision)
+                    val images = replay.userImages(i)
                     add(
                         content(
                             "user",
                             buildJsonArray {
                                 if (text.isNotEmpty() || images.isEmpty()) add(textPart(text))
-                                images.forEach { add(inlineData(it)) }
+                                images.forEach { add(inlineData(it.encode())) }
                             },
                         ),
                     )
@@ -148,12 +149,12 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
                         i++
                     }
                     // 工具返回的图片紧跟在同一 user turn 的 functionResponse 之后。
-                    val images = ProviderContent.toolImages(projected.subList(start, i), supportsVision)
+                    val images = replay.toolImages(start, i)
                     if (images.isNotEmpty()) {
                         parts += textPart(ProviderContent.TOOL_IMAGES_HEADER)
                         for (image in images) {
-                            parts += textPart(image.label)
-                            parts += inlineData(image.attachment)
+                            parts += textPart(image.text)
+                            image.encoded?.let { parts += inlineData(it) }
                         }
                     }
                     add(content("user", JsonArray(parts)))
@@ -190,8 +191,8 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
 
     private fun textPart(text: String) = buildJsonObject { put("text", JsonPrimitive(text)) }
 
-    private fun inlineData(attachment: MessageAttachment) = buildJsonObject {
-        val (mime, b64) = ProviderContent.encodeImage(attachment)
+    private fun inlineData(image: ProviderContent.EncodedImage) = buildJsonObject {
+        val (mime, b64) = image
         put(
             "inlineData",
             buildJsonObject {

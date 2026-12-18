@@ -268,6 +268,20 @@ class DalappRepository(
         local.checkpoint(id, reply.id, reply.content)
     }
 
+    /** Append local delivery prelude messages to main history or the active regeneration draft. */
+    suspend fun appendPrelude(conversationId: String, messages: List<AgentMessage>) = writeMutex.withLock {
+        if (messages.isEmpty()) return@withLock
+        db.withTransaction {
+            if (convDao.findById(conversationId) == null) return@withTransaction
+            val draft = versions.draft(conversationId)
+            if (draft != null) {
+                for (message in messages) appendVersionMessage(draft.id, message)
+            } else {
+                for (message in messages) convDao.appendToHistory(conversationId, message.toEntity(conversationId, 0))
+            }
+        }
+    }
+
     /** A committed answer and the corresponding journal update are indivisible on process exit. */
     suspend fun commitReply(id: String, reply: AgentMessage) = writeMutex.withLock {
         db.withTransaction {
@@ -286,12 +300,24 @@ class DalappRepository(
         }
     }
 
+    /** Finish a normally completed run, promoting any regeneration draft concluded by a terminal tool. */
+    suspend fun completeRun(id: String) = writeMutex.withLock {
+        db.withTransaction {
+            val draft = versions.draft(id)
+            if (draft != null) {
+                promoteRegeneration(id, draft, reply = null)
+            } else {
+                local.finish(id)
+            }
+        }
+    }
+
     private suspend fun appendVersionMessage(versionId: String, message: AgentMessage) {
         versions.insertMessages(listOf(message.versionRow(versionId, versions.maxPosition(versionId) + 1)))
     }
 
     /** Keep the prior answer in the main transcript until a complete replacement exists. */
-    private suspend fun promoteRegeneration(conversationId: String, draft: ReplyVersionRow, reply: AgentMessage) {
+    private suspend fun promoteRegeneration(conversationId: String, draft: ReplyVersionRow, reply: AgentMessage?) {
         val history = convDao.getMessages(conversationId)
         val question = checkNotNull(history.lastOrNull { it.role == MessageRole.USER.name })
         check(question.id == draft.questionId)
@@ -299,7 +325,7 @@ class DalappRepository(
         versions.insert(superseded)
         val oldSuffix = history.filter { it.position > question.position }
         versions.insertMessages(oldSuffix.mapIndexed { index, row -> row.toDomain().versionRow(superseded.id, index) })
-        val updatedSuffix = versions.messages(draft.id).map { it.decode() } + reply
+        val updatedSuffix = versions.messages(draft.id).map { it.decode() } + listOfNotNull(reply)
         convDao.deleteFromPosition(conversationId, question.position + 1)
         convDao.insertMessages(updatedSuffix.mapIndexed { index, message -> message.toEntity(conversationId, question.position + 1 + index) })
         convDao.touchConversation(conversationId, System.currentTimeMillis())
@@ -390,9 +416,9 @@ class DalappRepository(
         deleteUnreferencedAttachments(dropped + unsent)
     }
 
-    suspend fun appendMessage(conversationId: String, message: AgentMessage) = writeMutex.withLock {
+    suspend fun appendMessage(conversationId: String, message: AgentMessage): Boolean = writeMutex.withLock {
         // Guard: if conversation was deleted while a run was finishing, do NOT resurrect or orphan-insert
-        if (convDao.findById(conversationId) == null) return@withLock
+        if (convDao.findById(conversationId) == null) return@withLock false
         val draft = versions.draft(conversationId)
         if (draft != null) {
             check(message.role == MessageRole.TOOL)
@@ -400,18 +426,35 @@ class DalappRepository(
         } else {
             convDao.appendToHistory(conversationId, message.toEntity(conversationId, 0))
         }
+        true
     }
 
     suspend fun deleteMessage(conversationId: String, messageId: String) = writeMutex.withLock {
         val history = convDao.getMessages(conversationId)
-        val target = history.firstOrNull { it.id == messageId } ?: return@withLock
-        val receiptIds = if (target.role == MessageRole.ASSISTANT.name) {
-            val receipts = ToolReceipts(history.map { it.toDomain() })
-            receipts[messageId].values.mapTo(mutableSetOf()) { it.id }
-        } else emptySet()
+        val targetIndex = history.indexOfFirst { it.id == messageId }
+        if (targetIndex < 0) return@withLock
+        val target = history[targetIndex]
+        val domainHistory = history.map { it.toDomain() }
+        val pairedIds = mutableSetOf<String>()
+        val targetPrelude = com.henry.dalapp.agent.DeliverResponseProtocol.findPreludeContaining(domainHistory, messageId)
+        if (targetPrelude != null) {
+            pairedIds.addAll(targetPrelude.ids)
+        } else if (target.role == MessageRole.ASSISTANT.name) {
+            val receipts = ToolReceipts(domainHistory)
+            receipts[messageId].values.mapTo(pairedIds) { it.id }
+            val precedingPrelude = if (targetIndex >= 5) {
+                com.henry.dalapp.agent.DeliverResponseProtocol.matchPreludeAt(domainHistory, targetIndex - 5)
+            } else null
+            if (precedingPrelude != null) {
+                val tailAssistant = domainHistory.drop(targetIndex + 1)
+                    .takeWhile { it.role != MessageRole.USER && it.role != MessageRole.CHECKPOINT }
+                    .any { it.role == MessageRole.ASSISTANT }
+                if (!tailAssistant) pairedIds.addAll(precedingPrelude.ids)
+            }
+        }
         if (versions.draft(conversationId) != null) return@withLock
         val removed = history.filter {
-            it.id == messageId || it.id in receiptIds ||
+            it.id == messageId || it.id in pairedIds ||
                 (it.position > target.position && it.role == MessageRole.CHECKPOINT.name && target.role != MessageRole.NOTICE.name)
         }
         val archived = if (target.role == MessageRole.USER.name) {
@@ -488,14 +531,7 @@ class DalappRepository(
 
     // ---- Full-text message search & Verified Backup ----
 
-    suspend fun searchMessages(query: String): List<MessageSearchHit> {
-        val cleaned = query.trim()
-        if (cleaned.isEmpty()) return emptyList()
-        return convDao.searchMessagesByContent(escapeLike(cleaned))
-    }
-
-    private fun escapeLike(raw: String): String =
-        raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    suspend fun searchMessages(query: String): List<MessageSearchHit> = findConversationMessages(db, query)
 
     val backupManager: DalappBackupManager by lazy { DalappBackupManager(this) }
 
@@ -540,10 +576,7 @@ class DalappRepository(
                 attachments.getOrPut(file.name) { file.readBytes() }
             }
         }
-        val memories = LinkedHashMap<String, String>()
-        for (path in memoryRepo.listPaths()) {
-            memoryRepo.readMemory(path)?.let { memories[path] = it }
-        }
+        val memories = memoryRepo.snapshot()
         DalappBackupPayload(
             conversations = convs,
             presets = getProviderProfiles().flatMap { it.toPresets() },
@@ -565,6 +598,10 @@ class DalappRepository(
      * 任一步失败时，已替换的文件与设置都回滚到恢复前；回滚本身失败抛 [RestoreIncompleteException]。
      */
     internal suspend fun restoreFromBackup(payload: DalappBackupPayload) = writeMutex.withLock {
+        memoryRepo.files.exclusive { restoreLocked(payload) }
+    }
+
+    private suspend fun restoreLocked(payload: DalappBackupPayload) {
         val files = StagedFileWrites()
         for ((name, bytes) in payload.attachments) files.put(attachmentStore.fileFor(name), bytes)
         val memoryRows = payload.memories.map { (path, body) ->
@@ -608,13 +645,9 @@ class DalappRepository(
     internal fun mergeRestoredSettings(current: AppSettings, payload: DalappBackupPayload): AppSettings {
         val restored = payload.settings.copy(lastConversationId = current.lastConversationId)
         if (payload.includeSecrets) return restored
-        val sameWebDestination = restored.webSearch.provider == current.webSearch.provider &&
-            restored.webSearch.endpointOverride == current.webSearch.endpointOverride
-        val sameImageDestination = restored.imageGen.provider == current.imageGen.provider &&
-            restored.imageGen.baseUrl == current.imageGen.baseUrl
         return restored.copy(
-            webSearch = restored.webSearch.copy(apiKey = if (sameWebDestination) current.webSearch.apiKey else ""),
-            imageGen = restored.imageGen.copy(apiKey = if (sameImageDestination) current.imageGen.apiKey else ""),
+            webSearch = restored.webSearch.preserveSecretsFrom(current.webSearch),
+            imageGen = restored.imageGen.preserveSecretsFrom(current.imageGen),
         )
     }
 
@@ -702,8 +735,7 @@ class DalappRepository(
             }
             sshDao.upsert(restored.toEntity())
         }
-        val memoryDao = db.memoryDao()
-        for (row in memoryRows) memoryDao.upsert(row)
+        db.memoryDao().applyDocumentChanges(memoryRows.map { it.path }, memoryRows)
     }
 
     internal fun groupPresetsIntoProfiles(presets: List<ModelPreset>): List<ProviderProfile> {

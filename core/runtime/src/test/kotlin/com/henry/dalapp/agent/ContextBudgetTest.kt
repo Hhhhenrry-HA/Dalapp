@@ -56,6 +56,39 @@ class ContextBudgetTest {
         assertTrue(attempt.exceptionOrNull() is CompactionFailure)
     }
 
+    @Test fun deliveryPreludeIsFixedInputButNeverSummaryMaterial() = runTest {
+        val model = Model { "small" }
+        val run = ContextCompactor(model).newRun(80, auxiliary, {}, {})
+        val question = user("unsent-question")
+        val prelude = DeliverResponseProtocol.buildPreludeMessages(callPrefix = "test1234")
+        val pending = listOf(question) + prelude
+        val history = previous + listOf(user("recent"), answer("reply"))
+        val marker = checkNotNull(run.prepare(request(history), pending = question, pendingTail = prelude))
+        assertEquals(ContextTokens.estimate(request(history + pending)), marker.compaction?.before)
+        assertEquals(ContextTokens.estimate(request(history + marker + pending)), marker.compaction?.after)
+        assertEquals(listOf(marker) + history.takeLast(2) + pending, HistoryProjector.activeSlice(history + marker + pending))
+        assertTrue(model.requests.isNotEmpty())
+        assertTrue(model.requests.all { summary ->
+            summary.messages.none { question.content in it.content || "test1234" in it.content ||
+                DeliverResponseProtocol.CHECKLIST_TEXT in it.content || DeliverResponseProtocol.READ_RESULT in it.content }
+        })
+    }
+
+    @Test fun aQuestionThatFitsAloneCanOverflowWithItsDeliveryPrelude() = runTest {
+        val model = Model { error("No history to summarize") }
+        val question = user("文".repeat(2000))
+        val prelude = DeliverResponseProtocol.buildPreludeMessages()
+        val total = ContextTokens.estimate(request(listOf(question) + prelude))
+        val input = request(emptyList()).copy(preset = main.copy(contextLength = total + main.maxOutputTokens - 1))
+        for (percent in listOf(80, ContextBudget.OFF)) {
+            val run = ContextCompactor(model).newRun(percent, auxiliary, {}, {})
+            assertNull(run.prepare(input, pending = question))
+            val failure = runCatching { run.prepare(input, pending = question, pendingTail = prelude) }.exceptionOrNull()
+            assertTrue(failure is CompactionFailure)
+            assertTrue(model.requests.isEmpty())
+        }
+    }
+
     @Test fun manualCutKeepsTheLastTurnAndRewindNeverContainsItsAnswer() = runTest {
         val model = Model { if (it.messages.single().content.contains("new-answer")) "with-new-answer" else "prior-only" }
         val run = ContextCompactor(model).newRun(ContextBudget.OFF, auxiliary, {}, {})
@@ -96,6 +129,24 @@ class ContextBudgetTest {
         assertEquals(question, outgoing.last().last())
         assertTrue(outgoing.last().first().content.contains("archived work"))
         assertTrue(model.requests.any { it.messages.single().content.contains("文") })
+    }
+
+    @Test fun autoCompactionDoesNotArchiveAnUnseenWorkspaceImageBatch() = runTest {
+        val model = Model { "earlier work" }
+        val run = ContextCompactor(model).newRun(80, auxiliary, {}, {})
+        val question = user("look at the workspace image")
+        val calls = listOf(ToolCall("photo", READ_IMAGE_TOOL_NAME, "{}"), ToolCall("files", "list_dir", "{}"))
+        val image = MessageAttachment(name = "snap.png", mimeType = "image/png", localPath = "/private/snap.png", kind = AttachmentKind.IMAGE)
+        val batch = listOf(answer("").copy(toolCalls = calls)) + calls.map { call ->
+            AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name, content = "{}",
+                toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = if (call.name == READ_IMAGE_TOOL_NAME) listOf(image) else emptyList())
+        }
+        val history = previous + question + batch
+        val marker = checkNotNull(run.prepare(request(history)))
+        assertTrue(marker.compaction?.applied == true)
+        val replay = HistoryProjector.projectForModel(history + marker)
+        assertEquals(batch, replay.takeLast(batch.size))
+        assertTrue(model.requests.none { summary -> summary.messages.any { it.attachments.isNotEmpty() } })
     }
 
     @Test fun unhelpfulSummaryHasNoEffectAndSameRunDoesNotBuyItTwice() = runTest {

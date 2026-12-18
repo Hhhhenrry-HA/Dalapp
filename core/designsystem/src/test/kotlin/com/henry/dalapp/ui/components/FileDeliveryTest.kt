@@ -16,7 +16,10 @@ class FileDeliveryTest {
 
     @Test fun workspacePathsRejectAmbiguousOrEscapingSegments() {
         assertEquals(listOf("reports", "说明.txt"), deliveryPathSegments("reports/说明.txt"))
-        listOf("", "/file", "../file", "dir/../file", "./file", "dir//file", "a/", "dir\\file", "C:/file", "dir/a\u0000").forEach {
+        assertEquals(listOf("report:final.md"), deliveryPathSegments("report:final.md"))
+        assertEquals(listOf("reports", "v:📎.md"), deliveryPathSegments("reports/v:📎.md"))
+        listOf("", "/file", "../file", "dir/../file", "./file", "dir//file", "a/", "dir\\file", "C:/file", "C:file",
+            "dir/a\u0000", "dir/a\uD800", "dir/.dalapp-txn-test/old-1", "dir/ \t/child").forEach {
             assertNull(deliveryPathSegments(it))
         }
     }

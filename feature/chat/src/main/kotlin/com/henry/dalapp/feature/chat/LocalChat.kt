@@ -16,8 +16,13 @@ import com.henry.dalapp.agent.ApprovalRequester
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.ContextCompactor
 import com.henry.dalapp.agent.DalappPrompts
+import com.henry.dalapp.agent.DeliverResponseConfig
+import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.DirectLlmClient
-import com.henry.dalapp.agent.ContextTokens
+import com.henry.dalapp.agent.ToolReceipts
+import com.henry.dalapp.agent.createDeliverResponseTools
+import com.henry.dalapp.env.SshEnvironmentConfig
+import com.henry.dalapp.env.SshRemoteWorkspace
 import com.henry.dalapp.agent.CompactionFailure
 import com.henry.dalapp.agent.CompactionRun
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +64,8 @@ import com.henry.dalapp.agent.MODEL_RETRY_MAX_WAIT_MS
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.delay
+import com.henry.dalapp.agent.canReadWorkspaceImages
+import com.henry.dalapp.media.WorkspaceImageSnapshot
 import com.henry.dalapp.media.AttachmentImporter
 import com.henry.dalapp.media.GallerySaver
 import com.henry.dalapp.media.SpeechOutput
@@ -88,11 +95,13 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
 
 data class PendingApproval(
     val call: ToolCall,
     val workspaceName: String,
     val deferred: CompletableDeferred<Boolean>,
+    val preview: JsonObject? = null,
 )
 
 data class MediaUiState(
@@ -117,7 +126,7 @@ data class ChatUiState(
     val activePreset: ModelPreset? = null,
     val activeReasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
     val activeApprovalMode: ApprovalMode = ApprovalMode.ASK,
-    val estimatedContextTokens: Int = 0,
+    val contextUsage: ContextUsage = ContextUsage.Pending,
     val isGenerating: Boolean = false,
     val busyElsewhere: String? = null,
     val interruptedElsewhere: String? = null,
@@ -249,22 +258,47 @@ class LocalChat(
         }
     }.stateIn(scope, SharingStarted.Eagerly, null to emptyList<AgentMessage>())
 
+    private val lastMainInput = MutableStateFlow<LastMainInput?>(null)
+    private val nextPrelude = MutableStateFlow(NextTurnPrelude())
+    private val ActiveEnvironment.sshConfig get() = (this.workspace as? SshRemoteWorkspace)?.config
+
+    // The displayed SSH status can stay identical when credentials or a host with a fixed root change.
+    private val contextDependencies = combine(
+        skillCatalog.skills, mcp.discovered, mcp.servers, repo.observeMemories(), environments.activeSsh,
+    ) { _, _, _, _, _ -> Unit }
+
     // Reprice committed changes without serializing the entire transcript on each streamed token.
-    private val contextCost = combine(messagesFlow, session.selection, settings, environments.activeStatus,
-        combine(skillCatalog.skills, mcp.discovered, mcp.servers, repo.observeMemories()) { _, _, _, _ -> Unit }) { history, selection, _, _, _ ->
-        history to selection.activePreset?.copy(reasoningLevel = selection.reasoningLevel)
-    }.mapLatest { (history, preset) ->
-        val (id, records) = history
-        if (preset == null) return@mapLatest id to 0
+    private val contextInputs = combine(messagesFlow, session.selection, settings, contextDependencies,
+        combine(environments.activeStatus, runOwner, nextPrelude, ::Triple)) { history, selection, settings, _, (environment, running, next) ->
+        val preview = next.takeUnless { running != null && running == history.first }
+        ContextInput(history.first, history.second, selection.activePreset?.copy(reasoningLevel = selection.reasoningLevel),
+            settings, environment, preview)
+    }.stateIn(scope, SharingStarted.Eagerly, null)
+
+    private val contextCost = contextInputs.filterNotNull().mapLatest { input ->
+        val preset = input.preset ?: return@mapLatest ContextReading(input)
         try {
-            val request = requestFor(records, preset, id, environments.resolveActive())
-            id to withContext(Dispatchers.Default) { ContextTokens.estimate(request) }
+            val env = environments.resolveActive()
+            val delivery = input.settings.deliverResponse
+            val request = requestFor(input.messages, preset, input.owner, env, delivery)
+            val estimate = withContext(Dispatchers.Default) {
+                request.estimateWithTail(input.nextTurn?.forRequest(delivery, preset).orEmpty())
+            }
+            ContextReading(input, estimate, request, env.sshConfig)
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) {
             messages.error("暂时无法计算上下文用量，请检查工作区与记忆文件。")
-            id to 0
+            ContextReading(input)
         }
     }
+
+    private val contextWithUsage = combine(contextCost, lastMainInput, ::Pair).mapLatest { (reading, sample) ->
+        val request = reading.request
+        val actual = if (sample == null || request == null) null else withContext(Dispatchers.Default) {
+            sample.tokensFor(request, reading.ssh)
+        }
+        ContextDisplay(reading.input, reading.estimate, sample, actual)
+    }.stateIn(scope, SharingStarted.Eagerly, null)
 
     private val mediaFlow = combine(speech.speakingId, session.jumpToMessage, newApprovalMode) { speaking, jump, mode ->
         Triple(speaking, jump, mode)
@@ -331,8 +365,8 @@ class LocalChat(
             draftInsertion = meta.draftInsertion?.takeIf { it.owner == id },
             media = MediaUiState(editor(id), meta.media.first, meta.media.second),
         )
-    }.combine(contextCost) { state, (owner, tokens) ->
-        if (owner == state.currentConversation?.id) state.copy(estimatedContextTokens = tokens) else state
+    }.combine(combine(contextWithUsage, contextInputs, lastMainInput, ::Triple)) { state, (reading, current, measured) ->
+        state.copy(contextUsage = reading?.forState(state, current, measured) ?: ContextUsage.Pending)
     }.combine(versionFlow) { state, (owner, versions) ->
         if (owner == state.currentConversation?.id) state.copy(versions = versions) else state
     }.combine(planFlow) { state, plan ->
@@ -495,12 +529,13 @@ class LocalChat(
             return
         }
         if (speech.busy) return
-        submit(draft, sendingDraft = true) { state, preset, run, env ->
+        submit(draft, sendingDraft = true) { state, preset, run, env, prelude ->
             val seed = text.ifEmpty { attachments.first().name }
             val question = AgentMessage(role = MessageRole.USER, content = text, attachments = attachments)
             val history = draft.owner?.let { repo.getMessages(it) }.orEmpty()
-            val request = requestFor(history, preset.copy(reasoningLevel = state.activeReasoningLevel), draft.owner, env)
-            val marker = prepareCheckpoint(run, request, pending = question)
+            val request = requestFor(history, preset.copy(reasoningLevel = state.activeReasoningLevel), draft.owner, env,
+                state.settings.deliverResponse)
+            val marker = prepareCheckpoint(run, request, pending = question, pendingTail = prelude)
             currentCoroutineContext().ensureActive()
             draft.owner?.let { validateBeforeSend(state, it) }
             val checkpoint = marker?.let { DalappRepository.PendingSummary(it, history) }
@@ -518,7 +553,7 @@ class LocalChat(
     fun branchFrom(questionId: String, newText: String?) {
         val id = activeConvId.value ?: return
         if (newText != null && newText.isBlank()) return
-        submit(editor(id)) { state, _, _, _ ->
+        submit(editor(id)) { state, _, _, _, _ ->
             val title = state.currentConversation?.title.orEmpty().removePrefix("分支 · ")
             repo.branchConversation(id, questionId, newText?.trim(), "分支 · $title")
         }
@@ -543,14 +578,14 @@ class LocalChat(
             editor(id).error = "当前模型不能查看原问题中的图片，请切换模型后重答。"
             return
         }
-        submit(editor(id), replacement = questionId to expectedTail) { _, _, _, _ -> id }
+        submit(editor(id), replacement = questionId to expectedTail) { _, _, _, _, _ -> id }
     }
 
     private fun submit(
         draft: ChatDraft,
         sendingDraft: Boolean = false,
         replacement: Pair<String, String>? = null,
-        persist: suspend (ChatUiState, ModelPreset, CompactionRun, ActiveEnvironment) -> String,
+        persist: suspend (ChatUiState, ModelPreset, CompactionRun, ActiveEnvironment, List<AgentMessage>) -> String,
     ) {
         if (saving.value || isGenerating.value || isCompacting.value) return
         val state = currentState() ?: return
@@ -590,14 +625,17 @@ class LocalChat(
                         return@run
                     }
                     val run = compressionRun(state, preset)
-                    val id = persist(state, preset, run, env)
+                    val delivery = state.settings.deliverResponse
+                    val prelude = nextPrelude.value.forRequest(delivery, preset)
+                    val id = persist(state, preset, run, env, prelude)
                     if (activeConvId.value == draft.owner && id != draft.owner) switchTo(id)
                     val history = replacement?.let { (question, tail) ->
                         repo.beginRegeneration(id, question, tail) ?: throw StaleReply()
                     }
                     draft.saving = false
                     saving.value = false
-                    runAgent(id, preset, state.activeReasoningLevel, mode, env, run, history)
+                    if (prelude.isNotEmpty()) nextPrelude.value = NextTurnPrelude()
+                    runAgent(id, preset, state.activeReasoningLevel, mode, env, run, delivery, prelude, history)
                 }
             } catch (_: GenerationUnavailable) {
                 draft.error = "无法启动后台任务，请回到应用后重试。草稿已保留。"
@@ -652,23 +690,33 @@ class LocalChat(
         else if (isCompacting.value && compressionOwner.value == activeConvId.value) pendingOperation?.cancel()
     }
 
-    private suspend fun promptFor(history: List<AgentMessage>, env: ActiveEnvironment): String {
+    private suspend fun promptFor(
+        history: List<AgentMessage>, preset: ModelPreset, env: ActiveEnvironment, delivery: DeliverResponseConfig,
+    ): String {
         val currentSettings = settings.value
         val memorySummary = repo.memoryRepo.buildPromptSummary()
         val skillCatalogPrompt = SkillActivationProjector.buildCatalogPrompt(skillCatalog.skills.value)
         val isFirstRun = session.conversations.value.size <= 1 && history.size <= 1
+        val deliverResponseActive = DeliverResponseProtocol.isActive(delivery, preset)
         return DalappPrompts.buildSystemPrompt(
             personaPrompt = currentSettings.personaPrompt,
             memoryContext = memorySummary,
             workspaceSummary = env.description,
             skillCatalog = skillCatalogPrompt,
             isFirstRun = isFirstRun,
+            deliverResponseActive = deliverResponseActive,
         )
     }
 
-    private fun toolsFor(env: ActiveEnvironment, conversationImages: List<MessageAttachment>): ToolRegistry {
+    private fun toolsFor(
+        preset: ModelPreset, env: ActiveEnvironment, conversationImages: List<MessageAttachment>, delivery: DeliverResponseConfig,
+        snapshots: WorkspaceImageSnapshot = WorkspaceImageSnapshot(repo.attachmentStore),
+    ): ToolRegistry {
         val currentSettings = settings.value
         val capabilityTools = buildList {
+            if (DeliverResponseProtocol.isActive(delivery, preset)) {
+                addAll(createDeliverResponseTools(delivery))
+            }
             addAll(webTools.createTools { settings.value.webSearch })
             if (currentSettings.imageGen.provider != ImageGenProvider.NONE) {
                 add(
@@ -680,16 +728,20 @@ class LocalChat(
             }
         }
         return ToolRegistry(
-            env.workspace.createTools() +
-                createShellAgentTool(env.shell) + skillCatalog.tools +
-                repo.memoryRepo.createTools() +
+            env.workspace.createTools(
+                memory = repo.memoryRepo.files,
+                images = if (preset.canReadWorkspaceImages) snapshots else null,
+            ) + createShellAgentTool(env.shell) + skillCatalog.tools +
                 capabilityTools +
                 mcp.agentTools() + TaskPlanTool,
         )
     }
 
-    private suspend fun requestFor(history: List<AgentMessage>, preset: ModelPreset, id: String?, env: ActiveEnvironment) =
-        LlmChatRequest(preset, promptFor(history, env), history, toolsFor(env, emptyList()).definitions(), id)
+    private suspend fun requestFor(
+        history: List<AgentMessage>, preset: ModelPreset, id: String?, env: ActiveEnvironment,
+        delivery: DeliverResponseConfig = settings.value.deliverResponse,
+    ) = LlmChatRequest(preset, promptFor(history, preset, env, delivery), history,
+        toolsFor(preset, env, emptyList(), delivery).definitions(), id)
 
     private fun compressionRun(state: ChatUiState, main: ModelPreset): CompactionRun {
         val selected = state.settings.compactionPresetId
@@ -698,6 +750,7 @@ class LocalChat(
                 profile.models.firstOrNull { it.id == selected }?.let(profile::toPreset)
             }
         return compactor.newRun(state.settings.autoCompactPercent, preset, repo::recordRequestLog) { active ->
+            if (active) lastMainInput.value = null
             compressionOwner.value = if (active) runOwner.value ?: state.currentConversation?.id else null
             isCompacting.value = active
             host.update(GenerationProgress(runOwner.value ?: state.currentConversation?.id,
@@ -710,6 +763,7 @@ class LocalChat(
         request: LlmChatRequest,
         pending: AgentMessage? = null,
         manual: Boolean = false,
+        pendingTail: List<AgentMessage> = emptyList(),
     ): AgentMessage? {
         val id = request.conversationId
         val running = pending == null && !manual
@@ -719,7 +773,7 @@ class LocalChat(
             if (running) repo.saveRunSummary(id, record) else repo.saveSummary(id, record)
         }
         val marker = try {
-            run.prepare(request, pending, manual)
+            run.prepare(request, pending, manual, pendingTail)
         } catch (failure: CompactionFailure) {
             // A live failure is written by the run's terminal handler, once, alongside its journal update.
             if (!running) failure.marker?.let { save(it) }
@@ -737,12 +791,15 @@ class LocalChat(
         approvalMode: ApprovalMode,
         env: ActiveEnvironment,
         compression: CompactionRun,
+        delivery: DeliverResponseConfig,
+        prelude: List<AgentMessage>,
         regenerationHistory: List<AgentMessage>? = null,
     ) {
         val runId = java.util.UUID.randomUUID().toString()
         val plan = TaskPlanProjection(conversationId)
         currentPlan.value = plan
         runOwner.value = conversationId
+        lastMainInput.value = null
         isGenerating.value = true
         streamingMessage.value = null
         runningTool.value = null
@@ -751,17 +808,30 @@ class LocalChat(
         host.update(GenerationProgress(conversationId, GenerationPhase.GENERATING))
         kotlinx.coroutines.coroutineScope {
             try {
-                val history = regenerationHistory ?: repo.getMessages(conversationId)
-                val conversationImages = history
+                val baseHistory = regenerationHistory ?: repo.getMessages(conversationId)
+                val conversationImages = baseHistory
                     .flatMap { it.attachments }
                     .filter { it.kind == AttachmentKind.IMAGE }
                     .toMutableList()
-                val toolRegistry = toolsFor(env, conversationImages)
-                val systemPrompt = promptFor(history, env)
+                val snapshots = WorkspaceImageSnapshot(repo.attachmentStore)
+                val toolRegistry = toolsFor(preset, env, conversationImages, delivery, snapshots)
+                val systemPrompt = promptFor(baseHistory, preset, env, delivery)
+                val history = if (prelude.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+                    val committed = prelude.map { it.copy(createdAt = now + it.createdAt) }
+                    withContext(NonCancellable) { repo.appendPrelude(conversationId, committed) }
+                    baseHistory + committed
+                } else {
+                    baseHistory
+                }
                 val approver = object : ApprovalRequester {
-                    override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean {
+                    override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = ask(call, null)
+                    override suspend fun requestPreparedApproval(call: ToolCall, tool: ToolDefinition, preview: JsonObject) =
+                        ask(call, preview)
+
+                    private suspend fun ask(call: ToolCall, preview: JsonObject?): Boolean {
                         val deferred = CompletableDeferred<Boolean>()
-                        pendingApproval.value = PendingApproval(call, env.workspace.status.name, deferred)
+                        pendingApproval.value = PendingApproval(call, env.workspace.status.name, deferred, preview)
                         val requestId = "$runId:${java.util.UUID.randomUUID()}"
                         return try {
                             host.update(GenerationProgress(conversationId, GenerationPhase.APPROVAL))
@@ -790,6 +860,7 @@ class LocalChat(
                     }
                 }
                 try {
+                    var lastMainRequest: LlmChatRequest? = null
                     val produced = runner.run(
                         preset = preset,
                         systemPrompt = systemPrompt,
@@ -799,13 +870,20 @@ class LocalChat(
                         approvalRequester = approver,
                         conversationId = conversationId,
                         reasoningLevel = reasoningLevel,
-                        beforeRequest = { request -> prepareCheckpoint(compression, request) },
+                        beforeRequest = { request ->
+                            val marker = prepareCheckpoint(compression, request)
+                            // Mirror AgentRunner's applied checkpoint, not a reconstructed UI request.
+                            lastMainRequest = if (marker == null) request else request.copy(messages = request.messages + marker)
+                            marker
+                        },
                         onStreamDraft = { draft ->
                             streamingMessage.value = draft
                         },
                         onEvent = { event ->
                             when (event) {
                                 is AgentRunEvent.ModelRetry -> {
+                                    // Recovery may add transient messages below the beforeRequest hook.
+                                    lastMainRequest = null
                                     retry.value = ChatRetry(event, android.os.SystemClock.elapsedRealtime() + event.waitMs)
                                 }
                                 is AgentRunEvent.AssistantCommitted -> {
@@ -833,7 +911,11 @@ class LocalChat(
 
                                 is AgentRunEvent.ToolFinished -> {
                                     runningTool.value = null
-                                    withContext(NonCancellable) { repo.appendMessage(conversationId, event.message) }
+                                    withContext(NonCancellable) {
+                                        if (repo.appendMessage(conversationId, event.message)) {
+                                            snapshots.receiptStored(event.message.attachments)
+                                        }
+                                    }
                                     plan.onToolFinished(event)
                                     conversationImages.addAll(event.message.attachments.filter { it.kind == AttachmentKind.IMAGE })
                                 }
@@ -844,12 +926,20 @@ class LocalChat(
                             }
                         },
                     )
-                    val answer = produced.last()
-                    repo.finishRun(conversationId)
+                    val producedReceipts = ToolReceipts(produced)
+                    val spoken = produced.lastOrNull { it.role == MessageRole.ASSISTANT }
+                    val measured = withContext(Dispatchers.Default) {
+                        LastMainInput.completed(lastMainRequest, produced, env.sshConfig)
+                    }
+                    repo.completeRun(conversationId)
+                    lastMainInput.value = measured
                     alerts.localCompleted(conversationId, runId)
-                    if (activeConvId.value == conversationId) speech.autoRead(conversationId, answer)
+                    if (activeConvId.value == conversationId && spoken != null) {
+                        speech.autoRead(conversationId, spoken, DeliverResponseProtocol.readableText(spoken, producedReceipts))
+                    }
                 } finally {
                     checkpoints.cancel()
+                    snapshots.discardPending()
                 }
             } catch (e: CancellationException) {
                 withContext(NonCancellable) {
@@ -894,6 +984,7 @@ class LocalChat(
         val waitMs = failure?.retryAfterMillis
         val detail = when {
             error is CompactionFailure -> error.reason
+            error is com.henry.dalapp.agent.ModelInputTooLarge -> error.message.orEmpty()
             error is DalappRepository.HistoryChanged -> "压缩期间对话有变化，已停止生成。请核对后重试。"
             error is InterruptedReply -> "${error.issue.label}。请从当前进度继续。"
             code == 401 || code == 403 -> "模型服务未授权访问，请检查密钥和模型权限（$code）。"
@@ -925,11 +1016,12 @@ class LocalChat(
             messages.error("请先在「设置 → 模型服务」中添加模型。")
             return
         }
-        if (translatingId.value != null || message.content.isBlank()) return
+        val sourceText = DeliverResponseProtocol.readableText(message, ToolReceipts(state.messages))
+        if (translatingId.value != null || sourceText.isBlank()) return
         translatingId.value = message.id
         scope.launch {
             try {
-                val targetLang = if (message.content.any { it in '\u4E00'..'\u9FFF' }) "自然流畅的英文" else "自然流畅的简体中文"
+                val targetLang = if (sourceText.any { it in '\u4E00'..'\u9FFF' }) "自然流畅的英文" else "自然流畅的简体中文"
                 val result = llmClient.streamChat(
                     LlmChatRequest(
                         preset = preset,
@@ -937,7 +1029,7 @@ class LocalChat(
                         messages = listOf(
                             AgentMessage(
                                 role = MessageRole.USER,
-                                content = "请将下面内容翻译成${targetLang}：\n\n${message.content}",
+                                content = "请将下面内容翻译成${targetLang}：\n\n${sourceText}",
                             ),
                         ),
                         conversationId = owner,
@@ -1066,7 +1158,15 @@ class LocalChat(
         }
     }
 
-    fun toggleSpeak(message: AgentMessage) = speech.toggle(message)
+    fun toggleSpeak(message: AgentMessage) {
+        val state = currentState()
+        val text = if (state != null) {
+            DeliverResponseProtocol.readableText(message, ToolReceipts(state.messages))
+        } else {
+            message.content
+        }
+        speech.toggle(message, text)
+    }
 
     // ---- 搜索跳转、草稿插入 ----
 
@@ -1087,6 +1187,13 @@ class LocalChat(
         if (current.owner != target.owner || editors[current.owner] !== target || target.saving) return
         if (session.draftInsertion.compareAndSet(current, null)) target.insert(current.text)
     }
+
+    private class ContextReading(
+        val input: ContextInput,
+        val estimate: Int? = null,
+        val request: LlmChatRequest? = null,
+        val ssh: SshEnvironmentConfig? = null,
+    )
 
     private data class RuntimeSlice(
         val streamingMessage: AgentMessage?,

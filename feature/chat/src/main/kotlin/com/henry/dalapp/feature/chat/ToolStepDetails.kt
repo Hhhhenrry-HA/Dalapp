@@ -31,11 +31,29 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.style.TextOverflow
-import kotlinx.serialization.json.Json
+import com.henry.dalapp.env.ToolNames
+import com.henry.dalapp.ui.components.MessageAttachmentsView
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+
+private val webFields = mapOf(
+    "url" to R.string.tool_web_urls,
+    "urls" to R.string.tool_web_urls,
+    "snippet" to R.string.tool_web_snippet,
+    "results" to R.string.tool_web_results,
+    "failures" to R.string.tool_web_failures,
+    "reference" to R.string.tool_web_reference,
+    "offset" to R.string.tool_web_offset,
+    "nextOffset" to R.string.tool_web_next_offset,
+    "totalChars" to R.string.tool_web_total,
+    "max_chars" to R.string.tool_web_budget,
+    "max_results" to R.string.tool_web_count,
+    "refresh" to R.string.tool_web_refresh,
+    "sourceTruncated" to R.string.tool_web_partial,
+)
 
 private val fieldLabels = mapOf(
     "path" to R.string.tool_detail_path,
@@ -60,51 +78,258 @@ private fun JsonElement.readable(): String = when {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
-    var raw by remember { mutableStateOf(false) }
+    val web = step.name == com.henry.dalapp.agent.WEB_FETCH_TOOL || step.name == com.henry.dalapp.agent.WEB_SEARCH_TOOL ||
+        step.name == com.henry.dalapp.agent.WEB_READ_MORE_TOOL
+    val partial = rememberPartialWebFetch(step)
+    val action = toolAction(step.name, rememberLocalMemoryTool(step))
+    var raw by remember(step.call?.id, step.receipt?.id) { mutableStateOf(false) }
     val sheet = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
         Column(Modifier.padding(horizontal = 20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.tool_action_status, toolAction(step.name), step.status.label()),
-                    Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (partial == null) {
+                    Text(stringResource(R.string.tool_action_status, action, step.status.label()),
+                        Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                } else {
+                    Column(Modifier.weight(1f)) {
+                        Text(action, style = MaterialTheme.typography.titleMedium)
+                        Text(partial.label(), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.tertiary)
+                    }
+                }
                 IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, stringResource(R.string.tool_close)) }
             }
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        SelectionContainer(Modifier.weight(1f)) {
-                            Text(step.name, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                        if (raw || !isFileTool(step.name)) {
+                            SelectionContainer(Modifier.weight(1f)) {
+                                Text(step.name, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                            }
                         }
                         TextButton(onClick = { raw = !raw }) {
                             Text(stringResource(if (raw) R.string.tool_formatted else R.string.tool_raw))
                         }
                     }
                 }
-                step.call?.let { item { DetailSection(stringResource(R.string.tool_arguments), it.argumentsJson, raw) } }
-                step.receipt?.let { item { DetailSection(stringResource(R.string.tool_result), it.content, raw) } }
+                step.call?.let {
+                    item { DetailSection(stringResource(R.string.tool_arguments), it.argumentsJson, raw, web, step.name, result = false) }
+                }
+                step.receipt?.let {
+                    if (!raw && step.name == ToolNames.READ_IMAGE && it.attachments.isNotEmpty()) {
+                        item { MessageAttachmentsView(it.attachments, alignEnd = false) }
+                    }
+                    item { DetailSection(stringResource(R.string.tool_result), it.content, raw, web, step.name, result = true) }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun DetailSection(label: String, text: String, raw: Boolean) {
-    val fields = remember(text, raw) {
-        if (raw || text.length > 65_536) null else try {
-            Json.parseToJsonElement(text) as? JsonObject
-        } catch (_: IllegalArgumentException) {
-            null
+private fun readableFields(fields: JsonObject, web: Boolean, nested: Boolean = false): String {
+    val rows = mutableListOf<String>()
+    for ((key, value) in fields) {
+        if (key == "ok" && fields.size > 1 && value is JsonPrimitive && !value.isString) continue
+        val label = fieldLabels[key] ?: if (web) webFields[key] else null
+        val title = label?.let { stringResource(it) } ?: key
+        val body = when {
+            web && !nested && (key == "results" || key == "failures") && value is JsonArray && value.all { it is JsonObject } -> {
+                val items = mutableListOf<String>()
+                for (item in value) items += readableFields(item as JsonObject, web = true, nested = true)
+                items.joinToString("\n\n")
+            }
+            web && key == "nextOffset" && value is JsonNull -> stringResource(R.string.tool_web_end)
+            web && (key == "refresh" || key == "sourceTruncated") && value == JsonPrimitive(true) -> stringResource(R.string.tool_web_yes)
+            web && (key == "refresh" || key == "sourceTruncated") && value == JsonPrimitive(false) -> stringResource(R.string.tool_web_no)
+            else -> value.readable()
+        }
+        rows += "$title\n${body.ifEmpty { stringResource(R.string.tool_none) }}"
+    }
+    return rows.joinToString("\n\n")
+}
+
+@Composable
+internal fun fileRequestText(name: String, args: JsonObject, includePaths: Boolean = true): String? {
+    if (!isFileTool(name)) return null
+    val rows = mutableListOf<String>()
+    val preview = fileApprovalPreview(name, args)
+    if (includePaths) {
+        if (preview != null) {
+            for (change in preview.changes) rows += change.label()
+        } else {
+            args.text("path")?.let { rows += stringResource(R.string.tool_file_path, it) }
         }
     }
-    val display = if (fields == null) text else {
-        val rows = mutableListOf<String>()
-        for ((key, value) in fields) {
-            if (key == "ok" && fields.size > 1 && value is JsonPrimitive && !value.isString) continue
-            val title = fieldLabels[key]?.let { stringResource(it) } ?: key
-            val body = value.readable().ifEmpty { stringResource(R.string.tool_none) }
-            rows += "$title\n$body"
+    args.text("pattern")?.let { rows += stringResource(R.string.tool_file_query, it) }
+    args.text("include")?.takeIf(String::isNotBlank)?.let { rows += stringResource(R.string.tool_file_include, it) }
+    args.text("content")?.let { content ->
+        rows += stringResource(R.string.tool_file_new_text, content.ifEmpty { stringResource(R.string.tool_file_empty_text) })
+    }
+    for (file in args.objects("files")) {
+        val path = file.text("path") ?: continue
+        val edits = file.objects("edits")
+        val content = file.text("content")
+        if (edits.isEmpty() && content == null) continue
+        val section = mutableListOf(path)
+        if (content != null) section += stringResource(R.string.tool_file_new_text, content.ifEmpty { stringResource(R.string.tool_file_empty_text) })
+        for (edit in edits) {
+            val insert = edit.number("insertAtLine")
+            val start = edit.number("startLine")
+            val end = edit.number("endLine")
+            if (insert != null) section += stringResource(R.string.tool_file_insert_at, insert)
+            if (start != null && end != null) section += stringResource(R.string.tool_file_line_range, start, end)
+            edit.text("oldString")?.let { section += stringResource(R.string.tool_file_original_text, it) }
+            edit.text("newString")?.let { new ->
+                section += if (new.isEmpty()) stringResource(R.string.tool_file_remove_text)
+                else stringResource(R.string.tool_file_new_text, new)
+            }
         }
-        rows.joinToString("\n\n")
+        rows += section.joinToString("\n")
+    }
+    return rows.joinToString("\n\n")
+}
+
+internal enum class FileReceiptNotice {
+    MORE_RESULTS, SEARCH_INCOMPLETE, FILES_SKIPPED, READ_PARTIAL, PATCH_UNCHANGED, MOVE_UNCHANGED, ROLLBACK_UNCONFIRMED,
+}
+
+internal fun fileReceiptNotices(name: String, receipt: JsonObject): List<FileReceiptNotice> = buildList {
+    if (receipt.text("error") == "rollback_unconfirmed") add(FileReceiptNotice.ROLLBACK_UNCONFIRMED)
+    if (receipt["ok"] == JsonPrimitive(false)) return@buildList
+    if (name == ToolNames.GLOB || name == ToolNames.GREP) {
+        if (receipt.flag("truncated")) add(FileReceiptNotice.MORE_RESULTS)
+        if (receipt["searchComplete"] == JsonPrimitive(false)) add(FileReceiptNotice.SEARCH_INCOMPLETE)
+        if ((receipt.number("skippedFiles") ?: 0) > 0) add(FileReceiptNotice.FILES_SKIPPED)
+    }
+    if (name == ToolNames.READ && receipt.text("type") == "file" && receipt.flag("truncated")) add(FileReceiptNotice.READ_PARTIAL)
+    if (name == ToolNames.APPLY_PATCH && receipt.text("phase") == "unchanged") add(FileReceiptNotice.PATCH_UNCHANGED)
+    if (name == ToolNames.MOVE && receipt.flag("noOp")) add(FileReceiptNotice.MOVE_UNCHANGED)
+}
+
+@Composable
+private fun fileResultText(name: String, fields: JsonObject): String {
+    val rows = mutableListOf<String>()
+    if (fields["approved"] == JsonPrimitive(false)) return stringResource(R.string.tool_rejected)
+    val notices = fileReceiptNotices(name, fields)
+    for (notice in notices) rows += when (notice) {
+        FileReceiptNotice.MORE_RESULTS -> stringResource(R.string.tool_file_more_results)
+        FileReceiptNotice.SEARCH_INCOMPLETE -> stringResource(R.string.tool_file_search_incomplete)
+        FileReceiptNotice.FILES_SKIPPED -> stringResource(R.string.tool_file_skipped, fields.number("skippedFiles") ?: 0)
+        FileReceiptNotice.READ_PARTIAL -> stringResource(R.string.tool_file_read_partial)
+        FileReceiptNotice.PATCH_UNCHANGED -> stringResource(R.string.tool_file_patch_unchanged)
+        FileReceiptNotice.MOVE_UNCHANGED -> stringResource(R.string.tool_file_move_unchanged)
+        FileReceiptNotice.ROLLBACK_UNCONFIRMED -> stringResource(R.string.tool_file_rollback_unconfirmed)
+    }
+    if (fields["ok"] == JsonPrimitive(false)) {
+        if (FileReceiptNotice.ROLLBACK_UNCONFIRMED !in notices) rows += stringResource(when (fields.text("error")) {
+            "workspace_conflict" -> R.string.tool_file_conflict
+            "ambiguous_block_match" -> R.string.tool_file_ambiguous
+            "missing_block_match" -> R.string.tool_file_missing_block
+            "conflicting_patch_edits", "overlapping_line_ranges", "insert_inside_line_range" -> R.string.tool_file_overlapping_edits
+            "file_not_found", "path_not_found", "directory_not_found" -> R.string.tool_file_not_found
+            "destination_exists" -> R.string.tool_file_destination_exists
+            "invalid_path" -> R.string.tool_file_invalid_path
+            "invalid_regex", "invalid_glob" -> R.string.tool_file_invalid_query
+            else -> if (fields.text("phase") == "failed") R.string.tool_file_patch_failed else R.string.tool_file_failed
+        })
+        val issue = fields["issue"] as? JsonObject
+        val path = issue?.text("path") ?: fields.text("path")
+        if (path != null) rows += stringResource(R.string.tool_file_path, path)
+        issue?.number("editIndex")?.let { rows += stringResource(R.string.tool_file_edit_number, it + 1) }
+        issue?.text("expected")?.let { rows += stringResource(R.string.tool_file_expected_text, it) }
+        val candidates = issue?.objects("candidates").orEmpty().mapNotNull { it.text("content") }
+        if (candidates.isNotEmpty()) rows += stringResource(R.string.tool_file_candidates, candidates.joinToString("\n\n"))
+        if (issue?.flag("moreMatches") == true) rows += stringResource(R.string.tool_file_other_candidates)
+        val conflicts = fields.strings("conflictPaths")
+        if (conflicts.isNotEmpty()) rows += stringResource(R.string.tool_file_affected_paths, conflicts.joinToString("\n"))
+        val suggestions = fields.strings("suggestions")
+        if (suggestions.isNotEmpty()) rows += stringResource(R.string.tool_file_path_suggestions, suggestions.joinToString("\n"))
+        fields.text("recoveryPath")?.let { rows += stringResource(R.string.tool_file_recovery_path, it) }
+        return rows.joinToString("\n\n")
+    }
+
+    val directory = fields.text("type") == "directory"
+    when {
+        name == ToolNames.LS || directory || name == ToolNames.GLOB || name == ToolNames.GREP -> {
+            (fields.text("directoryPath") ?: fields.text("searchPath"))?.let { rows += stringResource(R.string.tool_file_path, it) }
+            val items = fields.objects("items").ifEmpty { fields.objects("matches") }
+            val lines = mutableListOf<String>()
+            for (item in items) {
+                val path = item.text("path") ?: continue
+                val line = item.number("line")
+                val count = item.count("matchCount")
+                lines += when {
+                    line != null -> stringResource(R.string.tool_file_match_line, path, line, item.text("context") ?: item.text("text").orEmpty())
+                    count != null -> stringResource(R.string.tool_file_match_count, path, count)
+                    item.text("type") == "directory" -> "$path/"
+                    else -> path
+                }
+            }
+            lines += fields.strings("matches") // Older Glob stored an array of paths.
+            rows += if (lines.isNotEmpty()) lines.joinToString(if (name == ToolNames.GREP) "\n\n" else "\n")
+            else stringResource(if (directory || name == ToolNames.LS) R.string.tool_file_no_entries
+                else if (notices.isNotEmpty()) R.string.tool_file_no_page_matches else R.string.tool_file_no_matches)
+            if (directory && fields.flag("hasMoreAfter")) rows += stringResource(R.string.tool_file_more_entries)
+            val skipped = fields.strings("skippedPaths")
+            if (skipped.isNotEmpty()) rows += stringResource(R.string.tool_file_skipped_paths, skipped.joinToString("\n"))
+        }
+        name == ToolNames.READ || name == ToolNames.READ_IMAGE -> {
+            fields.text("path")?.let { rows += stringResource(R.string.tool_file_path, it) }
+            val start = fields.number("startLine")
+            val end = fields.number("endLine")
+            val total = fields.number("totalLines")
+            if (start != null && end != null && total != null && total > 0) {
+                rows += stringResource(R.string.tool_file_read_range, start, end, total)
+            }
+            fields.number("nextOffset")?.let { next ->
+                val column = fields.number("nextColumn")
+                rows += if (column == null || column == 1) stringResource(R.string.tool_file_read_next, next)
+                else stringResource(R.string.tool_file_read_next_column, next, column)
+            }
+            fields.text("content")?.let { rows += it.ifEmpty { stringResource(R.string.tool_file_empty_text) } }
+        }
+        name == ToolNames.APPLY_PATCH -> {
+            for (change in fields.patchChanges()) rows += change.label()
+        }
+        name == ToolNames.WRITE -> fields.text("path")?.let { path ->
+            rows += if (fields.flag("overwritten")) stringResource(R.string.tool_file_overwritten_path, path)
+            else FileChange(if (fields.flag("created")) FileEffect.CREATE else FileEffect.WRITE, path).label()
+        }
+        name == ToolNames.MOVE -> {
+            val from = fields.text("fromPath")
+            val to = fields.text("toPath")
+            if (fields.flag("noOp")) {
+                from?.let { rows += stringResource(R.string.tool_file_path, it) }
+            } else if (from != null) {
+                rows += FileChange(FileEffect.MOVE, from, to).label()
+                if (fields.flag("overwritten") && to != null) rows += stringResource(R.string.tool_file_overwritten_path, to)
+                if (fields.text("mode") == "directory") fields.number("movedCount")?.let { rows += stringResource(R.string.tool_file_moved_count, it) }
+            }
+        }
+        name == ToolNames.DELETE -> fields.text("path")?.let { path ->
+            val count = fields.number("removedCount")
+            rows += if (fields.text("mode") == "directory" && count != null) stringResource(R.string.tool_file_directory_deleted, path, count)
+            else FileChange(FileEffect.DELETE, path).label()
+        }
+    }
+    if (fields.text("warning") != null) rows += stringResource(R.string.tool_file_cleanup_warning)
+    return rows.joinToString("\n\n").ifEmpty {
+        // Earlier SSH write receipts returned a human-readable message, without a path.
+        fields.text("message").orEmpty()
+    }
+}
+
+@Composable
+private fun DetailSection(label: String, text: String, raw: Boolean, web: Boolean, name: String, result: Boolean) {
+    val file = isFileTool(name)
+    val fields = remember(text, raw, file) {
+        if (raw || (!file && text.length > 65_536)) null else text.toolJson()
+    }
+    val display = when {
+        fields == null -> text
+        file && result -> fileResultText(name, fields)
+        file -> fileRequestText(name, fields).orEmpty()
+        else -> readableFields(fields, web)
     }
     var limit by remember(text, raw) { mutableStateOf(4096) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

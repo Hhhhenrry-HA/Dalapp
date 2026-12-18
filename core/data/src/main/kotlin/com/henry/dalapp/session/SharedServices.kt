@@ -117,12 +117,12 @@ class ExecutionEnvironments(
                 existing?.close()
                 SshRemoteWorkspace(sshCfg).also { cachedSsh = it }
             }
-            val desc = "当前远程 SSH 服务器：${sshCfg.name}（${sshCfg.username}@${sshCfg.host}:${sshCfg.port}，目录 ${sshCfg.remoteRootDir.ifBlank { "用户主目录" }}；可使用 shell/read/write/edit/list_dir/glob/grep 工具）"
+            val desc = "当前远程 SSH 服务器：${sshCfg.name}（${sshCfg.username}@${sshCfg.host}:${sshCfg.port}，目录 ${sshCfg.remoteRootDir.ifBlank { "用户主目录" }}；文件路径相对于此目录，shell 在远程服务器上运行）"
             return ActiveEnvironment(ssh, ssh, desc)
         }
         cachedSsh?.close()
         cachedSsh = null
-        val desc = "当前本机工作区：${workspace.status.name}（可使用 shell/read/write/edit/list_dir/glob/grep 工具安全操作本机工作目录）"
+        val desc = "当前本机工作区：${workspace.status.name}（文件路径相对于本机工作区，shell 在本机运行）"
         return ActiveEnvironment(workspace, localShell, desc)
     }
 

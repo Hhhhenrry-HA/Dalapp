@@ -18,6 +18,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.FactCheck
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Public
@@ -69,6 +70,9 @@ internal val settingsSections = listOf(
         SettingsEntry(Icons.Rounded.Mic, "语音输入与朗读", Route.Speech),
     )),
     SettingsSection("工具与扩展", listOf(
+        SettingsEntry(Icons.Rounded.FactCheck, "答复交付", Route.DeliverResponse) { state ->
+            if (state.settings.deliverResponse.enabled) "已开启" else null
+        },
         SettingsEntry(Icons.Rounded.Public, "联网搜索", Route.WebSearch) { state ->
             state.settings.webSearch.provider.takeUnless { it == WebSearchProvider.NONE }?.labelZh
         },

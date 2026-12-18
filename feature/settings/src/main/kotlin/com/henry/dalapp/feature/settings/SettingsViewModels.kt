@@ -3,6 +3,7 @@ import android.content.ContentResolver
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.henry.dalapp.agent.DeliverResponseConfig
 import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.agent.WebSearchConfig
@@ -36,8 +37,11 @@ import kotlinx.coroutines.withContext
 class AppSettingsViewModel(
     private val repo: DalappRepository,
     settingsState: SettingsState,
+    private val messages: UiMessages,
 ) : ViewModel() {
     val settings: StateFlow<AppSettings> = settingsState.settings
+
+    fun retryProviderSettings() = repo.preferences.retryProviderSettings()
 
     fun updateWebSearch(change: (WebSearchConfig) -> WebSearchConfig) =
         update { it.copy(webSearch = change(it.webSearch)) }
@@ -45,8 +49,19 @@ class AppSettingsViewModel(
     fun updateImageGeneration(change: (ImageGenConfig) -> ImageGenConfig) =
         update { it.copy(imageGen = change(it.imageGen)) }
 
+    suspend fun updateDeliverResponse(change: (DeliverResponseConfig) -> DeliverResponseConfig) =
+        repo.preferences.update { it.copy(deliverResponse = change(it.deliverResponse)) }
+
     fun update(transform: (AppSettings) -> AppSettings) {
-        viewModelScope.launch { repo.preferences.update(transform) }
+        viewModelScope.launch {
+            try {
+                repo.preferences.update(transform)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                messages.toast("未能保存设置，请重试。")
+            }
+        }
     }
 }
 

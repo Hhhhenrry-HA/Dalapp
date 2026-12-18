@@ -69,7 +69,7 @@ interface WorkspacePort {
 class LocalDirectoryWorkspace(
     rootDir: File,
     override val status: EnvironmentStatus = EnvironmentStatus(
-        id = "local-workspace",
+        id = LOCAL_WORKSPACE_ID,
         name = "本机工作区",
         kind = EnvironmentKind.LOCAL_WORKSPACE,
         rootPath = rootDir.absolutePath,
@@ -157,6 +157,7 @@ private class FileTool(
             is PatchFailure -> error.issue["code"].patchString() ?: "patch_failed"
             is WorkspaceConflict -> "workspace_conflict"
             is IncompleteCommit -> "rollback_unconfirmed"
+            is SshHostChanged -> "ssh_host_changed"
             is SecurityException -> "invalid_path"
             else -> "file_operation_failed"
         }

@@ -320,13 +320,16 @@ class MainActivity : ComponentActivity() {
 
                 entry<Route.MemoryPersona> {
                     val vm: MemoryViewModel = metroViewModel()
-                    val settings by vm.settings.collectAsStateWithLifecycle()
+                    val profileEditor by vm.profileEditor.collectAsStateWithLifecycle()
                     val memories by vm.memories.collectAsStateWithLifecycle()
                     MemoryAndPersonaScreen(
-                        settings = settings,
+                        profileEditor = profileEditor,
                         memories = memories,
                         onSearchMemories = vm::search,
-                        onSavePersona = vm::savePersona,
+                        onEditProfile = vm::editResidentProfile,
+                        onSaveProfile = vm::saveResidentProfile,
+                        onDiscardProfileDraft = vm::discardResidentProfileDraft,
+                        onRetryProfile = vm::retryResidentProfile,
                         onSaveMemory = vm::save,
                         onDeleteMemory = vm::delete,
                         onBack = shell::navigateBack,

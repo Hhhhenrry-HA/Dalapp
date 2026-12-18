@@ -381,7 +381,7 @@ interface SshEnvironmentDao {
         DraftRow::class, ReadingMark::class, InflightRow::class,
         ReplyVersionRow::class, ReplyVersionMessageRow::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class DalappDatabase : RoomDatabase() {
@@ -519,10 +519,17 @@ abstract class DalappDatabase : RoomDatabase() {
             }
         }
 
+        internal val sshApprovalMigration = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE ssh_environments ADD COLUMN assistantHostKey TEXT")
+            }
+        }
+
         fun build(context: Context): DalappDatabase = Room.databaseBuilder(
             context.applicationContext,
             DalappDatabase::class.java,
             "dalapp.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, localChatMigration, replyVersionMigration, compactionMigration).build()
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, localChatMigration, replyVersionMigration,
+            compactionMigration, sshApprovalMigration).build()
     }
 }

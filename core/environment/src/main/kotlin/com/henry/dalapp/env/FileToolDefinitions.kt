@@ -43,8 +43,8 @@ private val patchFiles = field("array", "File operations in order. Group edits t
 
 internal fun fileDefinitions(memory: Boolean, vision: Boolean): List<ToolDefinition> = buildList {
     val scope = field("string", if (memory) {
-        "workspace (default) is the active local or SSH directory. memory is the assistant's local Markdown collection; its file paths end in .md. Paths are relative to the chosen root."
-    } else "Paths are relative to the active workspace.") {
+        "workspace (default) uses paths relative to the selected directory. memory uses .md paths in the assistant's local Markdown collection."
+    } else "Paths are relative to the selected workspace.") {
         put("enum", buildJsonArray { add(WORKSPACE_SCOPE); if (memory) add(MEMORY_SCOPE) })
     }
     addAll(lookupDefinitions(scope))
@@ -52,7 +52,8 @@ internal fun fileDefinitions(memory: Boolean, vision: Boolean): List<ToolDefinit
         add(ToolDefinition(name, description, schema(*required) { put("scope", scope); fields() }, readOnly = false))
     }
     mutation(ToolNames.WRITE,
-        "Create or overwrite a UTF-8 text file, including missing parent directories. Returns path, mode (create or overwrite), sizeBytes and totalLines. Use apply_patch for partial edits.",
+        "Create or overwrite a UTF-8 text file, including missing parent directories. Returns path, mode (create or overwrite), sizeBytes and totalLines. Use apply_patch for partial edits." +
+            if (memory) " For memory files, omitting an existing directory description keeps its first line and returns descriptionPreserved=true. Use apply_patch to remove it." else "",
         "path", "content") {
         put("path", field("string", "Target file."))
         put("content", field("string", "Complete new file text."))
@@ -74,6 +75,6 @@ internal fun fileDefinitions(memory: Boolean, vision: Boolean): List<ToolDefinit
         "Remove one file or a directory and all its contents. Returns path, mode and removedCount. Removing an empty directory reports zero files.",
         "path") { put("path", field("string", "File or directory below the root.")) }
     if (vision) add(ToolDefinition(ToolNames.READ_IMAGE,
-        "View a PNG, JPEG, WebP or GIF from the active workspace. Returns path, mimeType, sizeBytes and an image for you and the user. Large images are resized; GIFs use the first frame.",
+        "View a PNG, JPEG, WebP or GIF from the selected workspace. Returns path, mimeType, sizeBytes and an image for you and the user. Large images are resized; GIFs use the first frame.",
         schema("path") { put("path", field("string", "Workspace-relative image path. Maximum ${MessageAttachment.MAX_BYTES} bytes.")) }))
 }

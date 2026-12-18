@@ -95,6 +95,27 @@ class GenerationServiceTest {
         assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
     }
 
+    @Test fun localApprovalNoticesOpenOnlyTheirChatAndExpireWithTheWaitingRequest() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val manager = app.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        val alerts = app.graph.taskAlerts as TaskNotifications
+        alerts.setEnabled(true)
+        alerts.localApprovalRequested("chat", "first")
+        val pending = manager.activeNotifications.single().notification
+        assertEquals(TaskNotificationTarget.Local("chat"), alerts.target(shadowOf(pending.contentIntent).savedIntent))
+        assertTrue(pending.actions.isNullOrEmpty())
+        alerts.localApprovalResolved("chat", "first")
+        assertTrue(manager.activeNotifications.isEmpty())
+        alerts.localApprovalRequested("chat", "next")
+        alerts.localCompleted("chat", "run")
+        assertEquals(2, manager.activeNotifications.size)
+        TaskNotifications(app) // New process: no approval deferred survived, but completion is still valid.
+        assertEquals(1, manager.activeNotifications.size)
+        alerts.localApprovalResolved("chat", "next")
+        assertEquals(1, manager.activeNotifications.size)
+        alerts.setEnabled(false)
+    }
+
     @Test fun approvalReleasesWakeLockAndResumeReacquiresIt() = runTest {
         backgroundScope.launch(Dispatchers.Main) {
             host.run(GenerationProgress("chat-approval")) { awaitCancellation() }

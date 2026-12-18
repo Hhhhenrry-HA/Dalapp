@@ -131,14 +131,15 @@ class GenerationService : Service() {
             GenerationPhase.PREPARING -> R.string.generation_preparing
             GenerationPhase.GENERATING -> R.string.generation_running
             GenerationPhase.COMPACTING -> R.string.generation_compacting
-            GenerationPhase.APPROVAL -> R.string.generation_approval
+            GenerationPhase.APPROVAL -> R.string.generation_approval_body
         }
+        val title = if (progress.phase == GenerationPhase.APPROVAL) R.string.generation_approval_title else R.string.generation_title
         val stop = Intent(this, GenerationService::class.java).setAction(STOP)
             .setData(Uri.fromParts("dalapp-generation", work.id, null)).putExtra(WORK_ID, work.id)
         val stopAction = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_popup_sync)
-            .setContentTitle(getString(R.string.generation_title))
+            .setContentTitle(getString(title))
             .setContentText(getString(text))
             .setContentIntent(notices.localGenerationIntent(progress.conversationId))
             .addAction(Notification.Action.Builder(null, getString(R.string.generation_stop), stopAction).build())

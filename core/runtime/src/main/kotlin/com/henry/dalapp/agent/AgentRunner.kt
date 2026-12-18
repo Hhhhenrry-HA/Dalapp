@@ -13,6 +13,8 @@ interface AgentTool {
     val definition: ToolDefinition
     val concludesTurn: Boolean get() = false
     fun requiresApproval(mode: ApprovalMode): Boolean = !definition.readOnly && mode == ApprovalMode.ASK
+    /** Pure routing only. Committing a batch must not connect, reserve resources or prepare later operations. */
+    fun workspaceFor(arguments: JsonObject): ToolWorkspace? = null
     /** Read-only preparation, e.g. capture file versions before the approval dialog opens. */
     suspend fun prepare(arguments: JsonObject): PreparedTool = PreparedTool { execute(arguments) }
     suspend fun execute(arguments: JsonObject): ToolExecutionResult
@@ -128,12 +130,17 @@ class AgentRunner(
                 throw InterruptedReply(result.completionState)
             }
 
+            // requestWithRetry validated the whole batch. Record the original route before any side
+            // effects, including when the model omitted the workspace and the process dies mid-call.
+            val arguments = result.toolCalls.map { AgentJson.parseToJsonElement(it.argumentsJson.ifBlank { "{}" }).jsonObject }
             val assistantMsg = AgentMessage(
                 id = draftId,
                 role = MessageRole.ASSISTANT,
                 content = result.text,
                 thoughts = result.thoughts,
-                toolCalls = result.toolCalls,
+                toolCalls = result.toolCalls.mapIndexed { index, call ->
+                    call.copy(workspace = toolRegistry.find(call.name)?.workspaceFor(arguments[index]))
+                },
                 providerPayloadJson = result.providerPayloadJson,
                 usage = result.usage,
                 modelName = preset.model,
@@ -148,10 +155,10 @@ class AgentRunner(
             }
 
             var turnConcluded = false
-            for (call in result.toolCalls) {
+            for ((index, call) in assistantMsg.toolCalls.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 onEvent(AgentRunEvent.ToolStarted(call))
-                val toolMsg = executeSingleTool(call, toolRegistry, approvalMode, approvalRequester)
+                val toolMsg = executeSingleTool(call, arguments[index], toolRegistry, approvalMode, approvalRequester)
                 working.add(feedback.forModel(call, toolMsg))
                 produced.add(toolMsg)
                 onEvent(AgentRunEvent.ToolFinished(toolMsg))
@@ -169,42 +176,23 @@ class AgentRunner(
 
     private suspend fun executeSingleTool(
         call: ToolCall,
+        parsedArgs: JsonObject,
         toolRegistry: ToolRegistry,
         approvalMode: ApprovalMode,
         approvalRequester: ApprovalRequester,
     ): AgentMessage {
-        val tool = toolRegistry.find(call.name)
-            ?: return toolResultMessage(
-                call = call,
-                status = ToolOutcomeStatus.FAILED,
-                contentJson = buildJsonObject {
-                    put("ok", JsonPrimitive(false))
-                    put("error", JsonPrimitive("Unknown tool: ${call.name}"))
-                }.toString(),
-            )
-
-        val parsedArgs = try {
-            AgentJson.parseToJsonElement(call.argumentsJson.ifBlank { "{}" }).jsonObject
-        } catch (e: Throwable) {
-            return toolResultMessage(
-                call = call,
-                status = ToolOutcomeStatus.FAILED,
-                contentJson = buildJsonObject {
-                    put("ok", JsonPrimitive(false))
-                    put("error", JsonPrimitive("Invalid JSON tool arguments: ${e.message}"))
-                }.toString(),
-            )
-        }
-
+        fun failure(message: String) = toolResultMessage(call, ToolOutcomeStatus.FAILED, buildJsonObject {
+            call.workspace?.receiptFields()?.forEach { (key, value) -> put(key, value) }
+            put("ok", JsonPrimitive(false))
+            put("error", JsonPrimitive(message))
+        }.toString())
+        val tool = toolRegistry.find(call.name) ?: return failure("Unknown tool: ${call.name}")
         val execute = try {
             tool.prepare(parsedArgs)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            return toolResultMessage(call, ToolOutcomeStatus.FAILED, buildJsonObject {
-                put("ok", JsonPrimitive(false))
-                put("error", JsonPrimitive(e.message ?: "Tool preparation failed"))
-            }.toString())
+            return failure(e.message ?: "Tool preparation failed")
         }
         execute.failure?.let { return toolResultMessage(call, it.status, it.contentJson) }
         if (tool.requiresApproval(approvalMode)) {
@@ -215,6 +203,7 @@ class AgentRunner(
                     call = call,
                     status = ToolOutcomeStatus.SKIPPED,
                     contentJson = buildJsonObject {
+                        call.workspace?.receiptFields()?.forEach { (key, value) -> put(key, value) }
                         put("ok", JsonPrimitive(false))
                         put("approved", JsonPrimitive(false))
                         put("message", JsonPrimitive("User declined tool execution."))
@@ -223,20 +212,14 @@ class AgentRunner(
             }
         }
 
+        currentCoroutineContext().ensureActive()
         return try {
             val res = execute()
             toolResultMessage(call = call, status = res.status, contentJson = res.contentJson, attachments = res.attachments)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            toolResultMessage(
-                call = call,
-                status = ToolOutcomeStatus.FAILED,
-                contentJson = buildJsonObject {
-                    put("ok", JsonPrimitive(false))
-                    put("error", JsonPrimitive(e.message ?: "Tool execution failed"))
-                }.toString(),
-            )
+            failure(e.message ?: "Tool execution failed")
         }
     }
 

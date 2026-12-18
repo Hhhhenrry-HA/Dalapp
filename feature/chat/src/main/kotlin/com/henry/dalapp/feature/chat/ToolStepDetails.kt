@@ -62,8 +62,10 @@ private val fieldLabels = mapOf(
     "files" to R.string.tool_detail_files,
     "entries" to R.string.tool_detail_files,
     "error" to R.string.tool_detail_error,
+    "message" to R.string.tool_detail_message,
     "query" to R.string.tool_detail_query,
     "command" to R.string.tool_detail_command,
+    "exitCode" to R.string.tool_shell_exit_code,
     "stdout" to R.string.tool_detail_output,
     "stderr" to R.string.tool_detail_error,
     "matches" to R.string.tool_detail_matches,
@@ -81,7 +83,8 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
     val web = step.name == com.henry.dalapp.agent.WEB_FETCH_TOOL || step.name == com.henry.dalapp.agent.WEB_SEARCH_TOOL ||
         step.name == com.henry.dalapp.agent.WEB_READ_MORE_TOOL
     val partial = rememberPartialWebFetch(step)
-    val action = toolAction(step.name, rememberLocalMemoryTool(step))
+    val place = rememberToolPlace(step)
+    val action = toolAction(step.name, place.memory)
     var raw by remember(step.call?.id, step.receipt?.id) { mutableStateOf(false) }
     val sheet = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
@@ -99,6 +102,14 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
                 IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, stringResource(R.string.tool_close)) }
             }
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                place.workspace?.let { target ->
+                    item {
+                        SelectionContainer {
+                            Text(target.label(), style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (raw || !isFileTool(step.name)) {
@@ -126,10 +137,12 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun readableFields(fields: JsonObject, web: Boolean, nested: Boolean = false): String {
+private fun readableFields(fields: JsonObject, web: Boolean, shell: Boolean = false, nested: Boolean = false): String {
     val rows = mutableListOf<String>()
+    if (shell && fields["timedOut"] == JsonPrimitive(true)) rows += stringResource(R.string.tool_shell_timed_out)
     for ((key, value) in fields) {
         if (key == "ok" && fields.size > 1 && value is JsonPrimitive && !value.isString) continue
+        if (shell && (key == "workspace" || key == "workspaceName" || key == "timedOut")) continue
         val label = fieldLabels[key] ?: if (web) webFields[key] else null
         val title = label?.let { stringResource(it) } ?: key
         val body = when {
@@ -141,10 +154,23 @@ private fun readableFields(fields: JsonObject, web: Boolean, nested: Boolean = f
             web && key == "nextOffset" && value is JsonNull -> stringResource(R.string.tool_web_end)
             web && (key == "refresh" || key == "sourceTruncated") && value == JsonPrimitive(true) -> stringResource(R.string.tool_web_yes)
             web && (key == "refresh" || key == "sourceTruncated") && value == JsonPrimitive(false) -> stringResource(R.string.tool_web_no)
+            shell && key == "error" -> workspaceFailureLabel(fields.text(key))?.let { stringResource(it) } ?: value.readable()
             else -> value.readable()
         }
         rows += "$title\n${body.ifEmpty { stringResource(R.string.tool_none) }}"
     }
+    return rows.joinToString("\n\n")
+}
+
+@Composable
+internal fun shellRequestText(args: JsonObject, preview: JsonObject? = null): String {
+    val rows = mutableListOf<String>()
+    val command = preview?.text("command") ?: args.text("command")
+    val directory = preview?.text("working_dir") ?: args.text("working_dir")
+    val timeout = preview?.count("timeout_ms") ?: args.count("timeout_ms")
+    if (command != null) rows += stringResource(R.string.tool_shell_command, command)
+    if (!directory.isNullOrBlank()) rows += stringResource(R.string.tool_shell_working_dir, directory)
+    if (timeout != null) rows += stringResource(R.string.tool_shell_timeout, timeout)
     return rows.joinToString("\n\n")
 }
 
@@ -206,6 +232,18 @@ internal fun fileReceiptNotices(name: String, receipt: JsonObject): List<FileRec
     if (name == ToolNames.MOVE && receipt.flag("noOp")) add(FileReceiptNotice.MOVE_UNCHANGED)
 }
 
+private fun workspaceFailureLabel(code: String?): Int? = when (code) {
+    "invalid_workspace" -> R.string.tool_workspace_invalid
+    "no_default_workspace" -> R.string.tool_workspace_no_default
+    "command_outcome_unconfirmed" -> R.string.tool_shell_unconfirmed
+    "ssh_host_changed" -> R.string.tool_ssh_host_changed
+    "workspace_unavailable" -> R.string.tool_workspace_unavailable
+    "workspace_operation_failed" -> R.string.tool_workspace_operation_failed
+    "memory_has_no_workspace" -> R.string.tool_memory_has_no_workspace
+    "invalid_scope" -> R.string.tool_workspace_invalid_scope
+    else -> null
+}
+
 @Composable
 private fun fileResultText(name: String, fields: JsonObject): String {
     val rows = mutableListOf<String>()
@@ -221,7 +259,8 @@ private fun fileResultText(name: String, fields: JsonObject): String {
         FileReceiptNotice.ROLLBACK_UNCONFIRMED -> stringResource(R.string.tool_file_rollback_unconfirmed)
     }
     if (fields["ok"] == JsonPrimitive(false)) {
-        if (FileReceiptNotice.ROLLBACK_UNCONFIRMED !in notices) rows += stringResource(when (fields.text("error")) {
+        val code = fields.text("error")
+        val failureLabel = when (code) {
             "workspace_conflict" -> R.string.tool_file_conflict
             "ambiguous_block_match" -> R.string.tool_file_ambiguous
             "missing_block_match" -> R.string.tool_file_missing_block
@@ -230,8 +269,14 @@ private fun fileResultText(name: String, fields: JsonObject): String {
             "destination_exists" -> R.string.tool_file_destination_exists
             "invalid_path" -> R.string.tool_file_invalid_path
             "invalid_regex", "invalid_glob" -> R.string.tool_file_invalid_query
-            else -> if (fields.text("phase") == "failed") R.string.tool_file_patch_failed else R.string.tool_file_failed
-        })
+            else -> workspaceFailureLabel(code)
+        }
+        if (FileReceiptNotice.ROLLBACK_UNCONFIRMED !in notices) {
+            rows += stringResource(failureLabel ?: if (fields.text("phase") == "failed") R.string.tool_file_patch_failed else R.string.tool_file_failed)
+            if (failureLabel == null || code == "workspace_operation_failed") {
+                fields.text("message")?.takeIf(String::isNotBlank)?.let { rows += it }
+            }
+        }
         val issue = fields["issue"] as? JsonObject
         val path = issue?.text("path") ?: fields.text("path")
         if (path != null) rows += stringResource(R.string.tool_file_path, path)
@@ -294,6 +339,7 @@ private fun fileResultText(name: String, fields: JsonObject): String {
         name == ToolNames.WRITE -> fields.text("path")?.let { path ->
             rows += if (fields.flag("overwritten")) stringResource(R.string.tool_file_overwritten_path, path)
             else FileChange(if (fields.flag("created")) FileEffect.CREATE else FileEffect.WRITE, path).label()
+            if (fields.flag("descriptionPreserved")) rows += stringResource(R.string.tool_memory_description_kept)
         }
         name == ToolNames.MOVE -> {
             val from = fields.text("fromPath")
@@ -322,14 +368,18 @@ private fun fileResultText(name: String, fields: JsonObject): String {
 @Composable
 private fun DetailSection(label: String, text: String, raw: Boolean, web: Boolean, name: String, result: Boolean) {
     val file = isFileTool(name)
-    val fields = remember(text, raw, file) {
-        if (raw || (!file && text.length > 65_536)) null else text.toolJson()
+    val shell = name == ToolNames.SHELL
+    val fields = remember(text, raw, file, shell) {
+        if (raw || (!file && !shell && text.length > 65_536)) null else text.toolJson()
     }
     val display = when {
         fields == null -> text
+        !result && name == com.henry.dalapp.agent.UpdateProfileTool.TOOL_NAME -> profileChangesText(fields).ifEmpty { text }
         file && result -> fileResultText(name, fields)
         file -> fileRequestText(name, fields).orEmpty()
-        else -> readableFields(fields, web)
+        shell && !result -> shellRequestText(fields).ifEmpty { text }
+        shell && fields["approved"] == JsonPrimitive(false) -> stringResource(R.string.tool_rejected)
+        else -> readableFields(fields, web, shell = shell)
     }
     var limit by remember(text, raw) { mutableStateOf(4096) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

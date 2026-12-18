@@ -208,17 +208,17 @@ private fun EnvironmentButton(state: ShellUiState, onClick: () -> Unit, modifier
         EnvironmentKind.LOCAL_LINUX -> Icons.Rounded.Terminal
         EnvironmentKind.SSH_REMOTE -> Icons.Rounded.Dns
     }
-    // Avoid "本机工作区 / 本机工作区" when the environment keeps its default name.
-    val kind = environment.kind.labelZh.takeIf { it != environment.name }
-    val status = if (environment.ready) kind else listOfNotNull(kind, "未就绪").joinToString(" · ")
+    val defaultLabel = stringResource(R.string.drawer_workspace_default)
+    val openLabel = stringResource(R.string.drawer_workspace_open)
+    val status = if (environment.ready) defaultLabel else stringResource(R.string.drawer_workspace_assistant_unavailable)
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClickLabel = "打开执行环境", onClick = onClick, role = Role.Button)
+            .clickable(onClickLabel = openLabel, onClick = onClick, role = Role.Button)
             .heightIn(min = 56.dp)
             .padding(horizontal = 12.dp, vertical = 6.dp)
             .semantics(mergeDescendants = true) {
-                contentDescription = listOfNotNull("执行环境", environment.name, status).joinToString("，")
+                contentDescription = "${environment.name}，$status"
             },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -226,14 +226,12 @@ private fun EnvironmentButton(state: ShellUiState, onClick: () -> Unit, modifier
         Icon(icon, null, Modifier.size(20.dp), tint = if (environment.ready) colors.onSurfaceVariant else colors.error)
         Column(Modifier.weight(1f)) {
             Text(environment.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (status != null) {
-                Text(
-                    status,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (environment.ready) colors.onSurfaceVariant else colors.error,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Text(
+                status,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (environment.ready) colors.onSurfaceVariant else colors.error,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
         }
         Icon(Icons.Rounded.ChevronRight, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
     }

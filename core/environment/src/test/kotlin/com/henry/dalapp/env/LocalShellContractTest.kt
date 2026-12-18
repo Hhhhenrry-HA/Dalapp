@@ -19,7 +19,7 @@ class LocalShellContractTest {
     fun `local shell executes command inside workspace and returns stdout`() = runTest {
         val root = tempFolder.newFolder("ws")
         val port = LocalShellPort(root)
-        val res = port.executeCommand("echo dalapp_m2_ok")
+        val res = port.prepareCommand("echo dalapp_m2_ok").execute()
         assertEquals(0, res.exitCode)
         assertTrue(res.stdout.contains("dalapp_m2_ok"))
     }
@@ -28,7 +28,21 @@ class LocalShellContractTest {
     fun `local shell blocks working directory traversal outside workspace`() = runTest {
         val root = tempFolder.newFolder("ws")
         val port = LocalShellPort(root)
-        port.executeCommand("echo nope", relativeWorkingDir = "../../outside")
+        port.prepareCommand("echo nope", relativeWorkingDir = "../../outside")
+    }
+
+    @Test
+    fun `a directory substituted during approval cannot redirect the command`() = runTest {
+        org.junit.Assume.assumeTrue(java.io.File.separatorChar == '/')
+        val root = tempFolder.newFolder("ws")
+        val port = LocalShellPort(root)
+        val pending = port.prepareCommand("echo unexpected > result", relativeWorkingDir = "report")
+        val directory = root.resolve("report")
+        assertTrue(!directory.exists())
+        val other = tempFolder.newFolder("other")
+        java.nio.file.Files.createSymbolicLink(directory.toPath(), other.toPath())
+        assertTrue(runCatching { pending.execute() }.exceptionOrNull() is SecurityException)
+        assertTrue(!other.resolve("result").exists())
     }
 
     @Test

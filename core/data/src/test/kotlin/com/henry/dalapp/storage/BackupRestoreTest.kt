@@ -14,16 +14,30 @@ import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.ImageGenProvider
 import com.henry.dalapp.agent.MarkdownSkillRepository
 import com.henry.dalapp.agent.McpServerConfig
+import com.henry.dalapp.agent.MemoryDescription
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.agent.WebSearchConfig
 import com.henry.dalapp.agent.WebSearchProvider
+import com.henry.dalapp.env.LocalDirectoryWorkspace
+import com.henry.dalapp.env.LocalShellPort
 import com.henry.dalapp.env.SshEnvironmentConfig
+import com.henry.dalapp.env.ToolNames
+import com.henry.dalapp.env.WorkspaceEndpoint
+import com.henry.dalapp.session.AssistantWorkspaces
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import com.henry.dalapp.session.GenerationState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -87,6 +101,133 @@ class BackupRestoreTest {
         assertNull(generation.tryAcquireChatOperation())
         restore()
         checkNotNull(generation.tryAcquireChatOperation())()
+    }
+
+    @Test
+    fun residentProfileSavesCompareAgainstLegacyValuesAndPreserveOtherPreferences() = runTest {
+        val unrelated = stringPreferencesKey("unrelated_fixture")
+        store.edit {
+            it[stringPreferencesKey("assistant_name")] = "旧助手"
+            it[stringPreferencesKey("persona_prompt")] = "  保留风格\n"
+            it[unrelated] = "unchanged"
+        }
+        val preferences = repo.preferences
+        val legacy = ResidentProfile(name = "旧助手", soul = "  保留风格\n")
+        assertEquals(legacy, preferences.current().residentProfile)
+        val candidates = listOf(legacy.copy(user = "更新后的用户资料"), legacy.copy(identity = "更新后的助手身份"))
+
+        val accepted = candidates.map { candidate -> async { preferences.replaceResidentProfile(legacy, candidate) } }.awaitAll()
+
+        assertEquals(1, accepted.count { it })
+        assertEquals(candidates[accepted.indexOf(true)], preferences.current().residentProfile)
+        assertEquals("unchanged", store.data.first()[unrelated])
+    }
+
+    @Test
+    fun secretlessBackupRestoresClearedResidentProfileWithoutConfusingItWithUserMemory() = runTest {
+        val profile = ResidentProfile(name = "本机助手", identity = "资料整理员\n", soul = "  简洁而准确\n", user = "我的常驻资料\n")
+        val preferences = repo.preferences
+        assertTrue(preferences.replaceResidentProfile(ResidentProfile(), profile))
+        val note = MemoryDescription.compose("旅行约定", "另外保存的普通记忆", "")
+        assertTrue(repo.memoryRepo.saveIfCurrent("user.md", note, null))
+        val directory = repo.memoryRepo.directory().listing
+        assertTrue("旅行约定" in directory)
+        assertFalse("另外保存的普通记忆" in directory)
+        val backupManager = DalappBackupManager(repo)
+        val archive = ByteArrayOutputStream()
+        backupManager.export(archive, includeSecrets = false)
+
+        assertTrue(preferences.replaceResidentProfile(profile, ResidentProfile(name = "")))
+        assertEquals(ResidentProfile(), preferences.current().residentProfile)
+        assertTrue(repo.memoryRepo.saveIfCurrent("user.md", "导出后修改的版本", note))
+        assertFalse("旅行约定" in repo.memoryRepo.directory().listing)
+        backupManager.import(archive.toByteArray().inputStream())
+
+        assertEquals(profile, preferences.current().residentProfile)
+        assertEquals(note, repo.memoryRepo.readMemory("user.md"))
+        assertEquals(note, db.memoryDao().findByPath("user.md")?.body)
+        assertEquals(directory, repo.memoryRepo.directory().listing)
+    }
+
+    @Test
+    fun v7SshProfilesSurviveUpgradeWithoutGrantingDeviceAccess() {
+        // The v7 table as created by migration 1→2; no later migration touched it until 7→8.
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("DROP TABLE ssh_environments")
+        sql.execSQL("""CREATE TABLE ssh_environments (
+            id TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
+            username TEXT NOT NULL, authType TEXT NOT NULL, encryptedPassword TEXT NOT NULL,
+            encryptedPrivateKeyPem TEXT NOT NULL, encryptedPassphrase TEXT NOT NULL, remoteRootDir TEXT NOT NULL,
+            updatedAt INTEGER NOT NULL, PRIMARY KEY(id))""")
+        sql.execSQL("""INSERT INTO ssh_environments VALUES
+            ('home','Home','home.invalid',2222,'user','PASSWORD','existing','','','/data',42)""")
+        DalappDatabase.sshApprovalMigration.migrate(sql)
+        sql.query("SELECT id, port, encryptedPassword, remoteRootDir, assistantHostKey FROM ssh_environments").use { rows ->
+            assertTrue(rows.moveToFirst())
+            assertEquals("home", rows.getString(0))
+            assertEquals(2222, rows.getInt(1))
+            assertEquals("existing", rows.getString(2))
+            assertEquals("/data", rows.getString(3))
+            assertTrue(rows.isNull(4))
+        }
+    }
+
+    @Test
+    fun manualOnlySelectionHasNoImplicitTargetAndEstimatesDoNotReserveSsh() = runTest {
+        val manual = SshEnvironmentConfig(id = "manual", name = "Private", host = "hidden.invalid", username = "user")
+        val allowed = manual.copy(id = "home", name = "Home", assistantHostKey = "SHA256:fixture")
+        db.sshEnvironmentDao().upsert(allowed.toEntity())
+        val phone = WorkspaceEndpoint(LocalDirectoryWorkspace(memoryRoot), LocalShellPort(memoryRoot))
+        for (selected in listOf(manual.id, "missing")) {
+            AssistantWorkspaces(repo, phone, selected, listOf(allowed, manual)).use { turn ->
+                assertFalse(turn.selectedStatus.ready)
+                val catalog = Json.parseToJsonElement(turn.tools.description).jsonObject
+                assertEquals(JsonNull, catalog["defaultWorkspace"])
+                assertEquals(listOf(JsonPrimitive("local"), JsonPrimitive("home")),
+                    catalog.getValue("workspaces").jsonArray.map { it.jsonObject["workspace"] })
+                assertFalse(turn.tools.description.contains(manual.host))
+                assertFalse(turn.tools.description.contains(checkNotNull(allowed.assistantHostKey)))
+                val read = turn.tools.createTools().single { it.definition.name == ToolNames.READ }
+                assertTrue(repo.reserveAssistantSsh(allowed))
+                repo.releaseAssistantSsh(allowed.id)
+                assertTrue(read.prepare(Json.parseToJsonElement("""{"path":"file"}""").jsonObject).failure != null)
+                // Preparation reserves the SSH profile, but a read does not touch the network until invoked.
+                val pending = read.prepare(Json.parseToJsonElement("""{"workspace":"home","path":"file"}""").jsonObject)
+                assertNull(pending.failure)
+                assertFalse(repo.deleteSshEnvironment(allowed.id))
+            }
+            assertTrue(repo.reserveAssistantSsh(allowed))
+            repo.releaseAssistantSsh(allowed.id)
+        }
+    }
+
+    @Test
+    fun aTurnChecksCurrentConsentAndProtectsOnlyTheDeviceInUse() = runTest {
+        val manual = SshEnvironmentConfig(id = "one", name = "Home", host = "one.invalid", username = "user")
+        db.sshEnvironmentDao().upsert(manual.toEntity())
+        assertFalse(repo.reserveAssistantSsh(manual))
+        val allowed = manual.copy(assistantHostKey = "SHA256:fixture")
+        assertTrue(repo.saveSshEnvironment(allowed, manual))
+        val original = repo.observeSshEnvironments().first().single()
+        assertTrue(original.assistantAllowed)
+        assertFalse(repo.reserveAssistantSsh(original.copy(host = "elsewhere.invalid")))
+        assertTrue(repo.reserveAssistantSsh(original))
+        val backup = DalappBackupPayload(sshEnvironments = listOf(original))
+        try {
+            assertFalse(repo.saveSshEnvironment(original.copy(name = "changed"), original))
+            assertFalse(repo.deleteSshEnvironment(original.id))
+            assertTrue(repo.saveSshEnvironment(manual.copy(id = "two"), null))
+            assertTrue(runCatching { repo.restoreFromBackup(backup) }.exceptionOrNull() is IllegalStateException)
+        } finally {
+            repo.releaseAssistantSsh(original.id)
+        }
+        repo.restoreFromBackup(backup)
+        assertNull(checkNotNull(db.sshEnvironmentDao().findById(original.id)).assistantHostKey)
+        assertFalse(repo.reserveAssistantSsh(original))
+        val stale = runCatching { repo.saveSshEnvironment(original.copy(name = "stale"), original) }
+        assertTrue(stale.exceptionOrNull() is DalappRepository.SshEditConflict)
+        assertTrue(repo.deleteSshEnvironment(original.id))
+        assertFalse(repo.reserveAssistantSsh(original))
     }
 
     @Test

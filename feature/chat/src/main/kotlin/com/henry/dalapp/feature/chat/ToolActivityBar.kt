@@ -198,6 +198,7 @@ private fun StepRow(step: ToolStep, above: Boolean, below: Boolean, onClick: () 
     val colors = MaterialTheme.colorScheme
     val line = colors.outlineVariant
     val target = remember(step.call) { step.target() }
+    val place = rememberToolPlace(step)
     val partial = rememberPartialWebFetch(step)
     Row(
         Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = stringResource(R.string.tool_details), onClick = onClick)
@@ -217,8 +218,11 @@ private fun StepRow(step: ToolStep, above: Boolean, below: Boolean, onClick: () 
         }
         Spacer(Modifier.width(10.dp))
         FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-            Text(toolAction(step.name, rememberLocalMemoryTool(step)), style = MaterialTheme.typography.bodyMedium)
-            if (target != null) Text(target, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+            Text(toolAction(step.name, place.memory), style = MaterialTheme.typography.bodyMedium)
+            place.workspace?.let {
+                Text(it.label(), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            if (target != null && !place.memory) Text(target, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (partial != null) {
                 Text(partial.label(), style = MaterialTheme.typography.labelMedium, color = colors.tertiary)

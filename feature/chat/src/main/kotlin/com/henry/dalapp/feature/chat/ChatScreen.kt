@@ -105,6 +105,7 @@ import com.henry.dalapp.agent.ContextTokens
 import com.henry.dalapp.agent.HistoryProjector
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ProviderProfile
+import com.henry.dalapp.agent.UpdateProfileTool
 import com.henry.dalapp.ui.markdown.MarkdownText
 import android.app.Activity
 import android.content.ActivityNotFoundException
@@ -125,6 +126,8 @@ import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ReasoningLevel
+import com.henry.dalapp.env.LOCAL_WORKSPACE_ID
+import com.henry.dalapp.env.ToolNames
 import com.henry.dalapp.media.GallerySaver
 import com.henry.dalapp.speech.AsrProvider
 import com.henry.dalapp.ui.components.DalappSpacing
@@ -322,7 +325,14 @@ fun ChatScreen(
                 if (showHeader) {
                     FloatingTopBar(
                         title = state.currentConversation?.title ?: state.settings.assistantName,
-                        workspaceLabel = state.workspaceStatus.name,
+                        workspaceLabel = stringResource(
+                            when {
+                                !state.workspaceStatus.ready -> R.string.chat_manual_workspace
+                                state.isGenerating || state.saving -> R.string.chat_next_default_workspace
+                                else -> R.string.chat_default_workspace
+                            },
+                            state.workspaceStatus.name,
+                        ),
                         compact = compactHeight,
                         onOpenDrawer = { leaveEditing(); onOpenDrawer() },
                         onWorkspaceClick = { leaveEditing(); onOpenWorkspace() },
@@ -1002,18 +1012,26 @@ private fun ToolApprovalInlineCard(
     onApprove: () -> Unit,
     onDecline: () -> Unit,
 ) {
-    val args = remember(approval.call) { approval.call.argumentsJson.toolJson() }
-    val localMemory = isLocalMemoryTool(approval.call.name, args)
-    val action = toolAction(approval.call.name, localMemory)
-    val proposal = remember(approval.call) { skillProposal(approval.call) }
+    val call = approval.call
+    val args = remember(call) { call.argumentsJson.toolJson() }
     val preview = approval.preview
-    val file = remember(approval.call, args, preview) { args?.let { fileApprovalPreview(approval.call.name, it, preview) } }
+    val localMemory = isLocalMemoryTool(call.name, args, preview)
+    val target = remember(call.name, args, preview) { workspaceToolTarget(call.name, args, preview) }
+    val workspaceLabel = target?.label() ?: if (isWorkspaceTool(call.name) && !localMemory) {
+        stringResource(R.string.tool_workspace_unrecorded)
+    } else null
+    val action = toolAction(call.name, localMemory)
+    val proposal = remember(call) { skillProposal(call) }
+    val profile = preview?.takeIf { call.name == UpdateProfileTool.TOOL_NAME }
+    val file = remember(call, args, preview) { args?.let { fileApprovalPreview(call.name, it, preview) } }
+    val shell = call.name == ToolNames.SHELL
     val title = when {
         proposal != null -> stringResource(if (proposal.update) R.string.skill_confirm_update else R.string.skill_confirm_new, proposal.name)
-        localMemory -> action
-        else -> "${approval.workspaceName} · $action"
+        workspaceLabel != null -> stringResource(R.string.tool_action_workspace, action, workspaceLabel)
+        else -> action
     }
     val detail = when {
+        profile != null -> stringResource(R.string.tool_profile_confirm) + "\n\n" + profileChangesText(profile)
         proposal != null -> {
             val effect = stringResource(if (proposal.update) R.string.skill_confirm_keep else R.string.skill_confirm_off)
             "$effect\n${proposal.id} · ${proposal.description}\n\n${proposal.body}"
@@ -1021,11 +1039,12 @@ private fun ToolApprovalInlineCard(
         file != null -> {
             val lines = mutableListOf<String>()
             val folder = preview?.text("mode") == "directory"
-            val move = approval.call.name == com.henry.dalapp.env.ToolNames.MOVE
+            val move = call.name == ToolNames.MOVE
             if (file.mayOverwrite) lines += when {
-                preview == null -> stringResource(if (move) R.string.tool_file_move_overwrite else R.string.tool_file_write_overwrite)
+                preview == null || "overwritten" !in preview -> stringResource(if (move) R.string.tool_file_move_overwrite else R.string.tool_file_write_overwrite)
                 folder -> stringResource(R.string.tool_file_replace_folder, preview.number("replacedCount") ?: 0)
                 move -> stringResource(R.string.tool_file_replace_target)
+                preview.flag("descriptionPreserved") -> stringResource(R.string.tool_memory_replace_body)
                 else -> stringResource(R.string.tool_file_replace_all)
             }
             when {
@@ -1033,25 +1052,28 @@ private fun ToolApprovalInlineCard(
                 preview?.text("phase") == "unchanged" -> lines += stringResource(R.string.tool_file_patch_unchanged)
                 move && folder -> lines += stringResource(R.string.tool_file_move_folder, preview?.number("movedCount") ?: 0)
                 folder -> lines += stringResource(R.string.tool_file_delete_folder, preview?.number("removedCount") ?: 0)
-                preview == null && approval.call.name == com.henry.dalapp.env.ToolNames.DELETE ->
+                preview?.text("mode") == null && call.name == ToolNames.DELETE ->
                     lines += stringResource(R.string.tool_file_delete_warning)
             }
             for (change in file.changes) lines += change.label()
             lines.joinToString("\n").ifBlank { stringResource(R.string.tool_file_request_review) }
         }
-        else -> approval.call.argumentsJson
+        shell && args != null -> shellRequestText(args, preview)
+        else -> call.argumentsJson
     }
-    var showDetails by remember(approval) { mutableStateOf(proposal != null) }
-    var rawFileRequest by remember(approval, showDetails) { mutableStateOf(false) }
-    if (compact || proposal != null) {
+    val hasFullRequest = file != null || (shell && args != null)
+    val remoteReview = target != null && target.id != LOCAL_WORKSPACE_ID
+    val reviewInDialog = proposal != null || profile != null || remoteReview
+    var showDetails by remember(approval) { mutableStateOf(reviewInDialog) }
+    var rawRequest by remember(approval, showDetails) { mutableStateOf(false) }
+    if (compact || reviewInDialog) {
         FilledTonalButton(onClick = { onOpenDetails(); showDetails = true }, modifier = Modifier.heightIn(min = ChatTouchTarget)) {
-            Text(if (file != null) stringResource(R.string.tool_file_waiting, action) else "待确认 · $action",
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(stringResource(R.string.tool_file_waiting, title), maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     } else {
         Column(Modifier.fillMaxWidth()) {
             ToolApprovalCard(title, detail, onApprove, onDecline, modifier = Modifier)
-            if (file != null) TextButton(onClick = { onOpenDetails(); showDetails = true }) {
+            if (hasFullRequest) TextButton(onClick = { onOpenDetails(); showDetails = true }) {
                 Text(stringResource(R.string.tool_file_full_request))
             }
         }
@@ -1059,22 +1081,28 @@ private fun ToolApprovalInlineCard(
     if (showDetails) {
         AlertDialog(
             onDismissRequest = { showDetails = false },
-            title = { Text(title) },
+            title = { Text(if (remoteReview) action else title) },
             text = {
-                if (file == null || args == null) {
-                    Text(detail, modifier = Modifier.verticalScroll(rememberScrollState()))
+                if (!hasFullRequest || args == null) {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        if (remoteReview && workspaceLabel != null) Text(workspaceLabel)
+                        Text(detail)
+                    }
                 } else {
                     Column {
-                        TextButton(onClick = { rawFileRequest = !rawFileRequest }) {
-                            Text(stringResource(if (rawFileRequest) R.string.tool_formatted else R.string.tool_raw))
+                        TextButton(onClick = { rawRequest = !rawRequest }) {
+                            Text(stringResource(if (rawRequest) R.string.tool_formatted else R.string.tool_raw))
                         }
                         SelectionContainer {
                             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                if (rawFileRequest) Text(approval.call.argumentsJson)
+                                if (remoteReview && workspaceLabel != null) Text(workspaceLabel, fontWeight = FontWeight.SemiBold)
+                                if (rawRequest) Text(call.argumentsJson)
                                 else {
                                     Text(detail)
-                                    fileRequestText(approval.call.name, args, includePaths = false)
-                                        ?.takeIf { it.isNotBlank() }?.let { Text(it) }
+                                    if (file != null) {
+                                        fileRequestText(call.name, args, includePaths = false)
+                                            ?.takeIf { it.isNotBlank() }?.let { Text(it) }
+                                    }
                                 }
                             }
                         }

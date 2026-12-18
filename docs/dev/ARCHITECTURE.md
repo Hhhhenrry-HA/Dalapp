@@ -2,10 +2,17 @@
 
 [正式版和 Debug](DECISIONS.md#33-远程设备进入正式版2026-12-16) 共用的远程外壳由 `DevicePage` 按当前 WebView 绑定增强功能。`AddonPanel` 展示选择与确认，`AddonManager` 串行处理用户请求，`AddonRemote` 负责官方插件管理 RPC，`AddonCatalog` 负责目录和归档校验。持久状态和信任边界见 [决策 #28](DECISIONS.md#28-首次连接的增强功能2026-12-15)。
 
+## 本机助手的工作区（2026-12-18）
+
+- `ExecutionEnvironments` 观察默认偏好 `activeEnvironmentId` 与 SSH 配置。`forManualUse` 供文件浏览和终端使用；远程 DSH 仍由 `DevicePage` 独立打开。`LocalChat` 提交时通过 `forTurn` 固定本轮的 `AssistantWorkspaces`，估算和压缩只组装目录与工具定义，不连接服务器。规则见[决策 #82](DECISIONS.md#82-本机助手与默认工作区2026-12-18)。
+- Room 7→8 为每条 SSH 配置增加可空的 `assistantHostKey`，其值就是[授权](DECISIONS.md#83-ssh-逐台授权给本机助手2026-12-18)时确认的 SHA-256 指纹，不另存布尔值。首次准备该目标时 `DalappRepository` 在写锁内核对原配置并标为在用；锁外按需连接、审批和执行，整轮结束或取消后关闭并释放。编辑、删除、导入不得覆盖在用连接。`AssistantHostKeys` 在 SSH 认证前核对主机；命令与文件复用 `SftpFiles` 固定的根目录。
+- `TurnWorkspaces` 按 `workspace` 路由；省略时只用本轮默认值。每台设备独立持有文件读取版本与 Shell，记忆只交给手机。`AgentRunner` 提交工具批次前，把公开的 `ToolWorkspace` 随调用保存，保留原始模型参数。审批使用 `PreparedTool` 的本机预览，命令在执行前重新核对已确认的目录。拒绝、失败和进程中断后的未确认记录都保留原目标，不从当前设置推断。文件交付拒绝显式非本机的回执。
+
 ## 文件与记忆（2026-12-18）
 
-- `:feature:chat` 的 `LocalChat.toolsFor` 将当前 `WorkspacePort`、本机记忆仓库提供的 `FileSpace` 和可选的 `ImageSnapshot` 组合为一套工具。`:core:environment` 持有文件契约、本机及 SFTP 后端，每个空间独立加锁，`RunFiles` 的读过版本、分页覆盖和可重定位的原文只在本轮有效。
-- `:core:runtime` 的 `AgentRunner` 在审批前调用 `prepare`，`PreparedTool` 暂存操作、失败或预览；预览只给本次审批，不写进历史。`FileBatch` 负责版本复核、同根暂存和回滚。`:core:data` 的 `MarkdownMemoryRepository` 管理 Markdown、编辑校验、摘录和备份快照，批次最后由 `MemoryDao` 在一个 Room 事务里更新文档和全文索引。边界见[决策 #79](DECISIONS.md#79-文件批次与读图回放2026-12-18)。
+- `:feature:chat` 的 `LocalChat.toolsFor` 将本轮的 `TurnWorkspaces`、本机记忆仓库提供的 `FileSpace` 和可选的 `ImageSnapshot` 组合为一套工具。`:core:environment` 持有文件契约、本机及 SFTP 后端，每个空间独立加锁，`RunFiles` 的读过版本、分页覆盖和可重定位的原文只在本轮有效。
+- `:core:runtime` 的 `AgentRunner` 在审批前调用 `prepare`，`PreparedTool` 暂存操作、失败或预览；预览只给本次审批，不写进历史。`FileBatch` 负责版本复核、同根暂存和回滚。`:core:data` 的 `MarkdownMemoryRepository` 管理 Markdown、编辑校验、目录和备份快照，批次最后由 `MemoryDao` 在一个 Room 事务里更新文档和全文索引。边界见[决策 #79](DECISIONS.md#79-文件批次与读图回放2026-12-18)。
+- `LocalChat` 每轮从同一份 `AppSettings` 为 `DalappPrompts` 和 `UpdateProfileTool` 取得 `ResidentProfile`。手动编辑与工具都通过 `AppPreferencesStore.replaceResidentProfile` 比较并写入。目录由 `MarkdownMemoryRepository.directory` 在文件锁内枚举已发布路径、按需检查有限长度的文件头，再由 `MemoryDirectory` 排序和控制预算。聊天只观察索引变更信号，正文走原有文件工具、消息入库和 `HistoryProjector` 回放，见[决策 #81](DECISIONS.md#81-稳定的记忆目录与按需读取2026-12-18)。
 - `:core:data` 的 `WorkspaceImageSnapshot` 按本次运行管理读图附件，由 `LocalChat` 在回执写入后交接。`:core:model` 配对工具回执，`:core:llm` 的 `RequestImages` 先为本次请求规划图片，各协议再按原批次回放。文件交付另走成功回执中的本机工作区标记，工具与交付共用 `:core:model` 的 `WorkspacePath`，点开时再由 `FileDeliveryDialog` 核验并复制当前文件。资源与恢复边界见[决策 #80](DECISIONS.md#80-文件并发保护与读图资源边界2026-12-18)。
 
 ## 移动端状态归属（2026-12-18）

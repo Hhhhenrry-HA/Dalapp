@@ -27,6 +27,24 @@ class FileToolPresentationTest {
         assertFalse(isLocalMemoryTool(ToolNames.READ, args("""{"path":"memory/user.md"}""")))
     }
 
+    @Test fun workspacePresentationUsesTheRecordedTargetForEveryOutcome() {
+        val request = args("""{"path":"report.txt","workspace":"server-a"}""")
+        val actual = WorkspaceToolTarget("server-b", "服务器 · sam@b:/data")
+        for (name in listOf(ToolNames.WRITE, ToolNames.SHELL)) {
+            for (outcome in listOf("\"ok\":true", "\"ok\":false", "\"ok\":false,\"approved\":false")) {
+                val snapshot = args("""{"workspace":"server-b","workspaceName":"服务器 · sam@b:/data",$outcome}""")
+                assertEquals(actual, workspaceToolTarget(name, request, snapshot))
+                assertEquals(actual, workspaceToolTarget(name, null, snapshot))
+            }
+        }
+        val prepared = args("""{"workspace":"local","workspaceName":"手机工作区"}""")
+        assertEquals(WorkspaceToolTarget("local", "手机工作区"), workspaceToolTarget(ToolNames.WRITE, request, prepared))
+        assertEquals(WorkspaceToolTarget("server-a", null), workspaceToolTarget(ToolNames.WRITE, request, null))
+        assertNull(workspaceToolTarget(ToolNames.WRITE, args("""{"path":"report.txt"}"""), null))
+        assertNull(workspaceToolTarget(ToolNames.WRITE, args("""{"scope":"memory","path":"user.md"}"""), null))
+        assertNull(workspaceToolTarget(ToolNames.WRITE, null, args("""{"scope":"memory","path":"user.md"}""")))
+    }
+
     @Test fun approvalReportsDestructiveEffectsBeforeExecutionWithoutClaimingAnActualOverwrite() {
         val write = fileApprovalPreview(ToolNames.WRITE, args("""{"path":"user.md","content":""}"""))!!
         assertTrue(write.mayOverwrite)
@@ -63,6 +81,11 @@ class FileToolPresentationTest {
         assertEquals(2, fileApprovalPreview(ToolNames.APPLY_PATCH, request)!!.changes.size)
         assertEquals(listOf(FileChange(FileEffect.MOVE, "b", "c")),
             fileApprovalPreview(ToolNames.APPLY_PATCH, request, planned)!!.changes)
+        val targetOnly = args("""{"workspace":"local","workspaceName":"手机工作区"}""")
+        assertEquals(fileApprovalPreview(ToolNames.APPLY_PATCH, request), fileApprovalPreview(ToolNames.APPLY_PATCH, request, targetOnly))
+        val move = args("""{"fromPath":"./b","toPath":"./c"}""")
+        val normalized = args("""{"workspace":"server-b","workspaceName":"服务器 · sam@b:/data","fromPath":"b","toPath":"c"}""")
+        assertEquals(listOf(FileChange(FileEffect.MOVE, "b", "c")), fileApprovalPreview(ToolNames.MOVE, move, normalized)!!.changes)
     }
 
     @Test fun timelineDoesNotExposeNewMutationPathsSearchTermsOrLocalMemoryNames() {

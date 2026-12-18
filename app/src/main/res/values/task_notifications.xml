@@ -2,7 +2,7 @@
     <string name="task_notifications_title">任务通知</string>
     <string name="task_notifications_switch">接收任务通知</string>
     <string name="task_notifications_note">提醒本机任务完成、远程任务结束，以及需要审批或输入的请求。</string>
-    <string name="task_notifications_limit">本机任务运行时显示后台状态，完成提醒由此开关控制。强制停止应用会中断本机任务；远程通知仅跟随当前保留的设备连接。</string>
+    <string name="task_notifications_limit">本机任务的后台状态会显示是否正等待工具审批。开启任务通知后，还会单独提醒。强制停止应用会中断本机任务；远程通知仅跟随当前保留的设备连接。</string>
     <string name="task_notifications_blocked">Android 通知权限未开启。</string>
     <string name="task_notifications_system">打开系统通知设置</string>
     <string name="task_notifications_finished">任务结束</string>

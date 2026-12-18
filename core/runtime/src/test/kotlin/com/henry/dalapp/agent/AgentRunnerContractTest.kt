@@ -75,6 +75,7 @@ class AgentRunnerContractTest {
         val effects = mutableListOf<String>()
         val tool = object : AgentTool {
             override val definition = ToolDefinition("mutation", "", JsonObject(emptyMap()), readOnly = false)
+            override fun workspaceFor(arguments: JsonObject) = ToolWorkspace("home", "Home")
             override suspend fun execute(arguments: JsonObject): ToolExecutionResult = error("Must execute the prepared operation")
             override suspend fun prepare(arguments: JsonObject): PreparedTool {
                 val id = (arguments.getValue("id") as JsonPrimitive).content
@@ -104,6 +105,12 @@ class AgentRunnerContractTest {
                     return call.id == "allow"
                 }
             })
+        val committed = results.first().toolCalls
+        assertEquals(listOf("home", "home", "home"), committed.map { it.workspace?.id })
+        assertEquals(false, committed.any { "workspace" in (AgentJson.parseToJsonElement(it.argumentsJson) as JsonObject) })
+        val refusal = AgentJson.parseToJsonElement(results.single { it.toolStatus == ToolOutcomeStatus.SKIPPED }.content) as JsonObject
+        assertEquals(JsonPrimitive("home"), refusal["workspace"])
+        assertEquals(false, "id" in refusal) // The approval-only preview is not part of the receipt.
         assertEquals(listOf("prepare:invalid", "prepare:deny", "approve:deny", "prepare:allow", "approve:allow", "execute:allow"), effects)
         assertEquals(listOf(ToolOutcomeStatus.FAILED, ToolOutcomeStatus.SKIPPED, ToolOutcomeStatus.SUCCEEDED),
             results.mapNotNull { it.toolStatus })

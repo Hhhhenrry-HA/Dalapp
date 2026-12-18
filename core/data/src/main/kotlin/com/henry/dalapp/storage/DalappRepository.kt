@@ -521,12 +521,32 @@ class DalappRepository(
     fun observeSshEnvironments(): Flow<List<SshEnvironmentConfig>> =
         sshDao.observeAll().map { list -> list.map { it.toDomain() } }
 
-    suspend fun saveSshEnvironment(config: SshEnvironmentConfig) {
-        sshDao.upsert(config.copy(updatedAt = System.currentTimeMillis()).toEntity())
+    // Admission and edits are serialized with backup restore. A lease spans preparation, approval
+    // and execution, but no database or file lock is held while waiting for a person or network.
+    private val sshInUse = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    internal suspend fun reserveAssistantSsh(expected: SshEnvironmentConfig): Boolean = writeMutex.withLock {
+        expected.assistantAllowed && sshDao.findById(expected.id)?.toDomain() == expected && sshInUse.add(expected.id)
     }
 
-    suspend fun deleteSshEnvironment(id: String) {
+    internal fun releaseAssistantSsh(id: String) { sshInUse.remove(id) }
+
+    class SshEditConflict : IllegalStateException()
+
+    suspend fun saveSshEnvironment(config: SshEnvironmentConfig, original: SshEnvironmentConfig?): Boolean = writeMutex.withLock {
+        if (config.id in sshInUse) return@withLock false
+        require(config.id.isNotBlank() && config.id != com.henry.dalapp.env.LOCAL_WORKSPACE_ID)
+        // A draft opened before a restore, deletion or revocation cannot resurrect consent.
+        if (sshDao.findById(config.id)?.toDomain() != original) throw SshEditConflict()
+        sshDao.upsert(config.copy(updatedAt = System.currentTimeMillis()).toEntity())
+        true
+    }
+
+    suspend fun deleteSshEnvironment(id: String): Boolean = writeMutex.withLock {
+        if (id in sshInUse) return@withLock false
         sshDao.deleteById(id)
+        preferences.update { if (it.activeEnvironmentId == id) it.copy(activeEnvironmentId = null) else it }
+        true
     }
 
     // ---- Full-text message search & Verified Backup ----
@@ -598,6 +618,7 @@ class DalappRepository(
      * 任一步失败时，已替换的文件与设置都回滚到恢复前；回滚本身失败抛 [RestoreIncompleteException]。
      */
     internal suspend fun restoreFromBackup(payload: DalappBackupPayload) = writeMutex.withLock {
+        check(payload.sshEnvironments.none { it.id in sshInUse }) { "有正在使用的 SSH 工作区，请先停止相关任务。" }
         memoryRepo.files.exclusive { restoreLocked(payload) }
     }
 
@@ -733,7 +754,7 @@ class DalappRepository(
                 ssh.copy(password = keep?.password.orEmpty(), privateKeyPem = keep?.privateKeyPem.orEmpty(),
                     passphrase = keep?.passphrase.orEmpty())
             }
-            sshDao.upsert(restored.toEntity())
+            sshDao.upsert(restored.copy(assistantHostKey = null).toEntity())
         }
         db.memoryDao().applyDocumentChanges(memoryRows.map { it.path }, memoryRows)
     }

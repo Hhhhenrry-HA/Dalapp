@@ -5,14 +5,12 @@ import com.henry.dalapp.agent.McpHttpClient
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.McpToolDescriptor
 import com.henry.dalapp.agent.SkillDocument
-import com.henry.dalapp.env.EnvironmentKind
 import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.env.LocalShellPort
-import com.henry.dalapp.env.ShellExecutionPort
+import com.henry.dalapp.env.WorkspaceEndpoint
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.env.SshRemoteWorkspace
-import com.henry.dalapp.env.WorkspacePort
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ProviderProfile
@@ -69,16 +67,9 @@ class SettingsState(repo: DalappRepository, scope: CoroutineScope) {
         repo.preferences.settings.stateIn(scope, SharingStarted.Eagerly, AppSettings())
 }
 
-/** 本次 Agent 运行要用的工作区、Shell 和给模型看的环境说明。 */
-data class ActiveEnvironment(
-    val workspace: WorkspacePort,
-    val shell: ShellExecutionPort,
-    val description: String,
-)
-
-/** 当前执行环境（本机或某台 SSH），并缓存 SSH 连接。 */
+/** A preference for future requests; manual file browsing and the terminal share a separate connection. */
 class ExecutionEnvironments(
-    repo: DalappRepository,
+    private val repo: DalappRepository,
     settingsState: SettingsState,
     private val workspace: LocalDirectoryWorkspace,
     private val localShell: LocalShellPort,
@@ -88,28 +79,21 @@ class ExecutionEnvironments(
     val sshEnvironments: StateFlow<List<SshEnvironmentConfig>> =
         repo.observeSshEnvironments().stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    val activeSsh: StateFlow<SshEnvironmentConfig?> = combine(settings, sshEnvironments) { s, envs ->
-        envs.firstOrNull { it.id == s.activeEnvironmentId }
-    }.stateIn(scope, SharingStarted.Eagerly, null)
-
-    val activeStatus: StateFlow<EnvironmentStatus> = activeSsh.map { ssh ->
-        ssh?.let {
-            EnvironmentStatus(
-                id = it.id,
-                name = it.name,
-                kind = EnvironmentKind.SSH_REMOTE,
-                rootPath = it.remoteRootDir.ifBlank { "${it.username}@${it.host}:${it.port}" },
-                ready = true,
-            )
-        } ?: workspace.status
+    val activeStatus: StateFlow<EnvironmentStatus> = combine(settings, sshEnvironments) { s, servers ->
+        servers.statusForSelection(s.activeEnvironmentId, workspace.status)
     }.stateIn(scope, SharingStarted.Eagerly, workspace.status)
+
+    private val phone = WorkspaceEndpoint(workspace, localShell)
+
+    fun forTurn(selectedId: String?) = AssistantWorkspaces(repo, phone, selectedId, sshEnvironments.value)
 
     private var cachedSsh: SshRemoteWorkspace? = null
 
     @Synchronized
-    fun resolveActive(): ActiveEnvironment {
-        val sshCfg = sshEnvironments.value.firstOrNull { it.id == settings.value.activeEnvironmentId }
-        if (sshCfg != null) {
+    fun forManualUse(): WorkspaceEndpoint {
+        val id = settings.value.activeEnvironmentId
+        if (id != null) {
+            val sshCfg = checkNotNull(sshEnvironments.value.firstOrNull { it.id == id }) { "SSH 工作区不可用，请重新选择。" }
             val existing = cachedSsh
             val ssh = if (existing != null && existing.config == sshCfg) {
                 existing
@@ -117,13 +101,11 @@ class ExecutionEnvironments(
                 existing?.close()
                 SshRemoteWorkspace(sshCfg).also { cachedSsh = it }
             }
-            val desc = "当前远程 SSH 服务器：${sshCfg.name}（${sshCfg.username}@${sshCfg.host}:${sshCfg.port}，目录 ${sshCfg.remoteRootDir.ifBlank { "用户主目录" }}；文件路径相对于此目录，shell 在远程服务器上运行）"
-            return ActiveEnvironment(ssh, ssh, desc)
+            return WorkspaceEndpoint(ssh, ssh)
         }
         cachedSsh?.close()
         cachedSsh = null
-        val desc = "当前本机工作区：${workspace.status.name}（文件路径相对于本机工作区，shell 在本机运行）"
-        return ActiveEnvironment(workspace, localShell, desc)
+        return phone
     }
 
     /** 某个 SSH 配置被修改或删除时，丢弃它的缓存连接。 */

@@ -48,6 +48,12 @@ class WorkspaceToolsTest {
         assertTrue(localWorkspaceOutputs(receipt.copy(content = """{"ok":true,"path":"one.md"}""")).isEmpty())
         val oldEdit = receipt.copy(toolName = "edit", content = """{"ok":true,"path":"one.md","localWorkspaceOutput":"one.md"}""")
         assertEquals(listOf("one.md"), localWorkspaceOutputs(oldEdit))
+        for (marker in listOf(JsonPrimitive("ssh"), JsonNull, JsonPrimitive(0))) {
+            for (source in listOf(oldEdit, receipt)) {
+                val mismatched = JsonObject(args(source.content) + ("workspace" to marker))
+                assertTrue(localWorkspaceOutputs(source.copy(content = mismatched.toString())).isEmpty())
+            }
+        }
     }
 
     @Test fun sshNeverReceivesMemoryPathsAndDoesNotPublishLocalFiles() = runTest {

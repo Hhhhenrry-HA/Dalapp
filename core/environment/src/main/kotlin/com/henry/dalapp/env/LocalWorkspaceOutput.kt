@@ -16,6 +16,7 @@ fun localWorkspaceOutputs(receipt: AgentMessage): List<String> {
         receipt.toolName !in setOf(ToolNames.WRITE, ToolNames.EDIT, ToolNames.APPLY_PATCH, ToolNames.MOVE)) return emptyList()
     val json = runCatching { Json.parseToJsonElement(receipt.content) as? JsonObject }.getOrNull() ?: return emptyList()
     if (json["ok"] != JsonPrimitive(true)) return emptyList()
+    if ("workspace" in json && json["workspace"] != JsonPrimitive(LOCAL_WORKSPACE_ID)) return emptyList()
     val paths = when {
         json["scope"] == JsonPrimitive(WORKSPACE_SCOPE) -> json[LOCAL_WORKSPACE_OUTPUTS] as? JsonArray ?: return emptyList()
         // Pre-scope write/edit receipts only carried a single, explicitly local output marker.

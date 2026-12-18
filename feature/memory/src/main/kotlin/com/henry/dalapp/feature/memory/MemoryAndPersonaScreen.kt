@@ -45,7 +45,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
-import com.henry.dalapp.storage.AppSettings
+import com.henry.dalapp.agent.MemoryDescription
+import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.storage.MemoryDocEntity
 import com.henry.dalapp.ui.components.*
 
@@ -54,44 +55,75 @@ import com.henry.dalapp.ui.components.*
 // 1. 记忆与人设页（纯文本 Markdown + SQLite 全文索引）
 // -----------------------------------------------------------------------------
 
+@Composable
+private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentProfile) -> ResidentProfile) -> Unit)?) {
+    val readOnly = onEdit == null
+    OutlinedTextField(
+        value = profile.user,
+        onValueChange = { value -> onEdit?.invoke { it.copy(user = value) } },
+        label = { Text("我的资料") },
+        readOnly = readOnly,
+        minLines = 3,
+        maxLines = 6,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = profile.name,
+        onValueChange = { value -> onEdit?.invoke { it.copy(name = value) } },
+        label = { Text("助手名称") },
+        supportingText = if (!readOnly) { { Text("清空后恢复默认名称") } } else null,
+        readOnly = readOnly,
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = profile.identity,
+        onValueChange = { value -> onEdit?.invoke { it.copy(identity = value) } },
+        label = { Text("助手身份") },
+        readOnly = readOnly,
+        minLines = 3,
+        maxLines = 6,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = profile.soul,
+        onValueChange = { value -> onEdit?.invoke { it.copy(soul = value) } },
+        label = { Text("性格与风格") },
+        readOnly = readOnly,
+        minLines = 3,
+        maxLines = 6,
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MemoryAndPersonaScreen(
-    settings: AppSettings,
+    profileEditor: ResidentProfileEditorState,
     memories: List<MemoryDocEntity>,
     onSearchMemories: suspend (String) -> List<MemoryDocEntity>,
-    onSavePersona: (String, String) -> Unit,
+    onEditProfile: ((ResidentProfile) -> ResidentProfile) -> Unit,
+    onSaveProfile: (ResidentProfile?) -> Unit,
+    onDiscardProfileDraft: () -> Unit,
+    onRetryProfile: () -> Unit,
     onSaveMemory: suspend (String, String, String?) -> Boolean,
     onDeleteMemory: (MemoryDocEntity) -> Unit,
     onBack: () -> Unit,
 ) {
-    var nameDraft by remember { mutableStateOf(settings.assistantName) }
-    var personaDraft by remember { mutableStateOf(settings.personaPrompt) }
-    // 草稿最近一次同步时的设置值，用来判断草稿是否被手动编辑过。
-    var baseName by remember { mutableStateOf(settings.assistantName) }
-    var basePersona by remember { mutableStateOf(settings.personaPrompt) }
+    var discardProfile by remember { mutableStateOf(false) }
+    var reviewedProfile by remember { mutableStateOf<ResidentProfile?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var displayedMemories by remember(memories) { mutableStateOf(memories) }
     var editingDoc by remember { mutableStateOf<MemoryEdit?>(null) }
     var pendingDelete by remember { mutableStateOf<MemoryDocEntity?>(null) }
-    var discardPersona by remember { mutableStateOf(false) }
-    // 与 MemoryViewModel.savePersona 的规范化保持一致，保存后不会因首尾空白仍显示“未保存”。
-    val personaDirty = nameDraft.trim().ifBlank { "Dalapp" } != settings.assistantName ||
-        personaDraft.trim() != settings.personaPrompt
-    val leave: () -> Unit = { if (personaDirty) discardPersona = true else onBack() }
-    val newMemory: () -> Unit = { editingDoc = MemoryEdit("notes/preference.md", "# 我的偏好\n", isNew = true) }
-    BackHandler(enabled = personaDirty, onBack = leave)
-
-    // 外部设置变化时只同步未编辑的草稿，正在编辑的内容不被覆盖。
-    LaunchedEffect(settings.assistantName, settings.personaPrompt) {
-        val untouched = nameDraft == baseName && personaDraft == basePersona
-        if (untouched || !personaDirty) {
-            nameDraft = settings.assistantName
-            personaDraft = settings.personaPrompt
+    val profileDirty = profileEditor.draft != null
+    val leave: () -> Unit = {
+        if (!profileEditor.saving) {
+            if (profileDirty) discardProfile = true else onBack()
         }
-        baseName = settings.assistantName
-        basePersona = settings.personaPrompt
     }
+    val newMemory: () -> Unit = { editingDoc = MemoryEdit("notes/preference.md", "# 我的偏好\n", isNew = true) }
+    BackHandler(enabled = profileDirty || profileEditor.saving, onBack = leave)
 
     LaunchedEffect(searchQuery, memories) {
         displayedMemories = onSearchMemories(searchQuery)
@@ -119,35 +151,41 @@ fun MemoryAndPersonaScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
-                        OutlinedTextField(
-                            value = nameDraft,
-                            onValueChange = { nameDraft = it },
-                            label = { Text("助手名称") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                        Text("常驻资料", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+                        Text(
+                            "已保存的常驻资料会随每轮本机对话请求发送给所选模型。请勿填写不愿发送的敏感信息。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        OutlinedTextField(
-                            value = personaDraft,
-                            onValueChange = { personaDraft = it },
-                            label = { Text("长期人设与回复风格（留空则采用默认风格）") },
-                            minLines = 3,
-                            maxLines = 6,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
-                        ) {
-                            Button(enabled = personaDirty, onClick = { onSavePersona(nameDraft, personaDraft) }) {
-                                Text("保存身份设置")
+                        val profile = profileEditor.draft?.value ?: profileEditor.saved
+                        val readFailed = profileEditor.problem == ResidentProfileProblem.ReadFailed
+                        if (profile != null) {
+                            ResidentProfileFields(profile, onEditProfile.takeUnless { profileEditor.saving })
+                            if (profileEditor.problem == ResidentProfileProblem.SaveFailed) {
+                                Text("保存失败，草稿已保留。请重试。", color = MaterialTheme.colorScheme.error)
                             }
-                            if (personaDirty) {
-                                Text(
-                                    "未保存",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                            if (profileEditor.conflict && !readFailed && !profileEditor.saving) {
+                                Text("已保存的资料发生变化，你的草稿仍保留。请查看已保存的资料后再决定是否替换。", color = MaterialTheme.colorScheme.error)
+                                Button(onClick = { reviewedProfile = profileEditor.saved }) { Text("查看已保存的资料") }
+                            } else if (!readFailed) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
+                                ) {
+                                    Button(enabled = profileDirty && !profileEditor.saving, onClick = { onSaveProfile(null) }) {
+                                        Text(if (profileEditor.saving) "保存中…" else "保存资料")
+                                    }
+                                    if (profileDirty && !profileEditor.saving) {
+                                        Text("未保存", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
                             }
+                        } else if (!readFailed) {
+                            Text("正在读取资料…")
+                        }
+                        if (readFailed) {
+                            Text("无法读取已保存的资料，请重试。", color = MaterialTheme.colorScheme.error)
+                            Button(onClick = onRetryProfile) { Text("重新读取") }
                         }
                     }
                 }
@@ -155,6 +193,8 @@ fun MemoryAndPersonaScreen(
 
             item {
                 Text("长期记忆", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+                Text("目录只列路径和介绍。助手需要时才会用工具查阅正文。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
                     value = searchQuery,
@@ -207,7 +247,7 @@ fun MemoryAndPersonaScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Text(
-                                    doc.body.take(120).replace('\n', ' '),
+                                    MemoryDescription.parse(doc.body) ?: doc.body.take(120).replace('\n', ' '),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2,
@@ -242,33 +282,61 @@ fun MemoryAndPersonaScreen(
         )
     }
 
-    if (discardPersona) {
+    reviewedProfile?.let { reviewed ->
         AlertDialog(
-            onDismissRequest = { discardPersona = false },
-            title = { Text("身份设置未保存") },
-            text = { Text("助手名称或人设的改动还没保存，离开后会丢失。") },
+            onDismissRequest = { reviewedProfile = null },
+            title = { Text("已保存的资料") },
+            text = {
+                DalappDialogBody {
+                    Text("下方是当前已保存的内容。替换后将改用你的四项草稿。")
+                    ResidentProfileFields(reviewed, onEdit = null)
+                    TextButton(onClick = { onDiscardProfileDraft(); reviewedProfile = null }) {
+                        Text("舍弃草稿，载入已保存的资料")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = profileDirty && !profileEditor.saving && profileEditor.problem != ResidentProfileProblem.ReadFailed,
+                    onClick = { onSaveProfile(reviewed); reviewedProfile = null },
+                ) { Text("用草稿替换") }
+            },
+            dismissButton = { TextButton(onClick = { reviewedProfile = null }) { Text("继续编辑") } },
+        )
+    }
+
+    if (discardProfile) {
+        AlertDialog(
+            onDismissRequest = { discardProfile = false },
+            title = { Text("常驻资料未保存") },
+            text = { Text("现在离开会丢失尚未保存的资料改动。") },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        discardPersona = false
+                        onDiscardProfileDraft()
+                        discardProfile = false
                         onBack()
                     },
                 ) { Text("放弃更改") }
             },
             dismissButton = {
-                TextButton(onClick = { discardPersona = false }) { Text("继续编辑") }
+                TextButton(onClick = { discardProfile = false }) { Text("继续编辑") }
             },
         )
     }
 
     editingDoc?.let { edit ->
         var pathDraft by remember(edit) { mutableStateOf(edit.path) }
-        var bodyDraft by remember(edit) { mutableStateOf(edit.body) }
+        val originalDescription = remember(edit) { MemoryDescription.parse(edit.body).orEmpty() }
+        val originalText = remember(edit) { MemoryDescription.body(edit.body) }
+        var descriptionDraft by remember(edit) { mutableStateOf(originalDescription) }
+        var bodyDraft by remember(edit) { mutableStateOf(originalText) }
+        val validDescription = MemoryDescription.valid(descriptionDraft)
         var discardEdit by remember(edit) { mutableStateOf(false) }
         val scope = rememberCoroutineScope()
         var saving by remember(edit) { mutableStateOf(false) }
         var failed by remember(edit) { mutableStateOf(false) }
-        val editDirty = pathDraft != edit.path || bodyDraft != edit.body
+        val editDirty = pathDraft != edit.path || descriptionDraft != originalDescription || bodyDraft != originalText
         val closeEdit: () -> Unit = {
             if (!saving) {
                 if (editDirty) discardEdit = true else editingDoc = null
@@ -290,6 +358,22 @@ fun MemoryAndPersonaScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
+                        value = descriptionDraft,
+                        onValueChange = { descriptionDraft = it; failed = false },
+                        readOnly = saving,
+                        label = { Text("目录介绍（可选）") },
+                        singleLine = true,
+                        isError = !validDescription,
+                        supportingText = {
+                            Text(when {
+                                descriptionDraft.length > MemoryDescription.MAX_LENGTH -> "最多 ${MemoryDescription.MAX_LENGTH} 个字符"
+                                !validDescription -> "请使用单行文字，不含制表符或 -->"
+                                else -> "会随目录发给模型。只写主题，细节留在正文。"
+                            })
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
                         value = bodyDraft,
                         onValueChange = { bodyDraft = it },
                         readOnly = saving,
@@ -307,12 +391,13 @@ fun MemoryAndPersonaScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = !saving && pathDraft.isNotBlank(),
+                    enabled = !saving && pathDraft.isNotBlank() && validDescription,
                     onClick = {
                         saving = true
                         scope.launch {
                             try {
-                                failed = !onSaveMemory(pathDraft, bodyDraft, if (edit.isNew) null else edit.body)
+                                val markdown = MemoryDescription.compose(descriptionDraft, bodyDraft, edit.body)
+                                failed = !onSaveMemory(pathDraft, markdown, if (edit.isNew) null else edit.body)
                                 if (!failed) editingDoc = null
                             } finally {
                                 saving = false

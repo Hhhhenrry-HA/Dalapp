@@ -1,11 +1,14 @@
 package com.henry.dalapp.storage
 
+import com.henry.dalapp.agent.MemoryDescription
+import com.henry.dalapp.agent.MemoryDirectory
 import com.henry.dalapp.env.FileSpace
 import com.henry.dalapp.env.isFileStagingPath
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
 /** Markdown is authoritative. The local editor, backup and tool runs share this space, including during SSH runs. */
 class MarkdownMemoryRepository(
@@ -80,19 +83,30 @@ class MarkdownMemoryRepository(
         documents().associate { it.relativeTo(memoryRoot).invariantSeparatorsPath to it.readText() }
     }
 
-    suspend fun buildPromptSummary(maxChars: Int = 2_400): String = files.exclusive {
-        val sb = StringBuilder()
-        for (file in documents().sortedByDescending { it.lastModified() }) {
-            val path = file.relativeTo(memoryRoot).invariantSeparatorsPath
-            val snippet = file.bufferedReader().use { reader ->
-                val buffer = CharArray(600)
-                val count = reader.read(buffer).coerceAtLeast(0)
-                String(buffer, 0, if (count > 0 && buffer[count - 1].isHighSurrogate()) count - 1 else count).trim()
+    // The chat estimate only needs a change signal, never the editor's full list of bodies.
+    fun observeChanges() = memoryDao.observeInvalidations()
+
+    suspend fun directory(): MemoryDirectory = files.exclusive {
+        // Markdown owns the metadata, including for files not yet indexed. Only inspect a bounded
+        // header for entries that fit, never hydrate the Room body or a whole unbroken line.
+        val docs = documents().associateBy { it.relativeTo(memoryRoot).invariantSeparatorsPath }
+        val prefix = MemoryDescription.PREFIX.encodeToByteArray()
+        val buffer = ByteArray(MemoryDescription.headerLimit * 3) // At most three UTF-8 bytes per UTF-16 unit.
+        MemoryDirectory.from(docs.keys) { path ->
+            Files.newInputStream(docs.getValue(path).toPath(), NOFOLLOW_LINKS).use { input ->
+                var count = 0
+                fun fillTo(limit: Int) {
+                    while (count < limit) {
+                        val n = input.read(buffer, count, limit - count)
+                        if (n < 0) return
+                        count += n
+                    }
+                }
+                fillTo(prefix.size)
+                if (count < prefix.size || prefix.indices.any { prefix[it] != buffer[it] }) return@use null
+                fillTo(buffer.size)
+                MemoryDescription.parse(buffer.decodeToString(0, count))
             }
-            val entry = "### $path\n$snippet\n\n"
-            if (sb.length + entry.length > maxChars) break
-            sb.append(entry)
         }
-        sb.toString().trim()
     }
 }

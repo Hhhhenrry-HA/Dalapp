@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -53,6 +54,7 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -66,6 +68,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -93,7 +97,7 @@ fun EnvironmentsScreen(
     sshEnvironments: List<SshEnvironmentConfig>,
     remoteAssistants: List<RemoteAssistantEntry>,
     onSelectEnvironment: (String?) -> Unit,
-    onSaveSsh: (SshEnvironmentConfig) -> Unit,
+    onSaveSsh: (SshEnvironmentConfig, SshEnvironmentConfig?, (Boolean) -> Unit) -> Unit,
     onDeleteSsh: (String) -> Unit,
     onTestSsh: (SshEnvironmentConfig, (Result<String>) -> Unit) -> Unit,
     onOpenTerminal: () -> Unit,
@@ -102,17 +106,21 @@ fun EnvironmentsScreen(
 ) {
     var editingSsh by remember { mutableStateOf<SshEnvironmentConfig?>(null) }
     var showServers by rememberSaveable { mutableStateOf(false) }
+    // Keep the baseline at dialog open: a deleted row must not be mistaken for a new server.
+    var editingExisting by remember { mutableStateOf(false) }
     fun addServer() {
+        editingExisting = false
         editingSsh = SshEnvironmentConfig(name = "我的 VPS", host = "", port = 22, username = "root")
     }
     var testingId by remember { mutableStateOf<String?>(null) }
     var testFeedback by remember { mutableStateOf<SshTestFeedback?>(null) }
     var deletingSsh by remember { mutableStateOf<SshEnvironmentConfig?>(null) }
+    val selectedSsh = sshEnvironments.firstOrNull { it.id == activeEnvironmentId }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("执行环境", style = MaterialTheme.typography.titleMedium) },
+                title = { Text(stringResource(R.string.workspace_settings_title), style = MaterialTheme.typography.titleMedium) },
                 navigationIcon = {
                     DalappIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", onBack)
                 },
@@ -121,7 +129,9 @@ fun EnvironmentsScreen(
     ) { padding ->
         EnvironmentChoices(
             phoneSelected = activeEnvironmentId == null,
-            selectedServer = sshEnvironments.firstOrNull { it.id == activeEnvironmentId }?.name,
+            selectedServer = selectedSsh?.let {
+                stringResource(R.string.workspace_ssh_selected_summary, it.name, sshAuthorizationLabel(it.assistantAllowed))
+            },
             serverCount = sshEnvironments.size,
             remoteAssistants = remoteAssistants,
             onPhone = { if (activeEnvironmentId != null) onSelectEnvironment(null) },
@@ -148,7 +158,7 @@ fun EnvironmentsScreen(
                 item {
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
                         itemVerticalAlignment = Alignment.CenterVertically) {
-                        Text("选择 SSH 服务器", style = MaterialTheme.typography.titleMedium)
+                        Text(stringResource(R.string.workspace_ssh_choose_default), style = MaterialTheme.typography.titleMedium)
                         TextButton(onClick = ::addServer) {
                             Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
                             Text("添加服务器")
@@ -184,8 +194,21 @@ fun EnvironmentsScreen(
                                     )
                                 }
                                 if (selected) {
-                                    Icon(Icons.Rounded.CheckCircle, contentDescription = "当前环境", tint = MaterialTheme.colorScheme.primary)
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = stringResource(R.string.workspace_default_title), tint = MaterialTheme.colorScheme.primary)
                                 }
+                            }
+                            Text(sshAuthorizationLabel(ssh.assistantAllowed), style = MaterialTheme.typography.labelMedium)
+                            if (ssh.assistantAllowed && sshEnvironments.any { it.id != ssh.id && it.assistantAllowed && it.name == ssh.name }) {
+                                SelectionContainer {
+                                    Text(stringResource(R.string.workspace_ssh_same_name, ssh.id), style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            if (selected && !ssh.assistantAllowed) {
+                                Text(
+                                    stringResource(R.string.workspace_ssh_no_assistant_default),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
 
                             val feedback = testFeedback?.takeIf { it.id == ssh.id }
@@ -235,7 +258,7 @@ fun EnvironmentsScreen(
                                     Text("测试连接")
                                 }
                                 Spacer(Modifier.weight(1f))
-                                IconButton(onClick = { editingSsh = ssh }) {
+                                IconButton(onClick = { editingExisting = true; editingSsh = ssh }) {
                                     Icon(Icons.Rounded.Edit, contentDescription = "编辑", modifier = Modifier.size(18.dp))
                                 }
                                 IconButton(onClick = { deletingSsh = ssh }) {
@@ -253,7 +276,10 @@ fun EnvironmentsScreen(
         AlertDialog(
             onDismissRequest = { deletingSsh = null },
             title = { Text("删除 SSH 服务器？") },
-            text = { Text("将删除「${target.name}」保存的主机、密码和私钥，无法恢复。") },
+            text = {
+                val change = if (target.id == activeEnvironmentId) "\n" + stringResource(R.string.workspace_ssh_delete_default) else ""
+                Text("将删除「${target.name}」保存的主机、密码和私钥，无法恢复。$change")
+            },
             confirmButton = {
                 TextButton(onClick = {
                     onDeleteSsh(target.id)
@@ -277,44 +303,83 @@ fun EnvironmentsScreen(
         var privateKey by remember(initial) { mutableStateOf(initial.privateKeyPem) }
         var passphrase by remember(initial) { mutableStateOf(initial.passphrase) }
         var rootDir by remember(initial) { mutableStateOf(initial.remoteRootDir) }
+        var assistantKey by remember(initial) { mutableStateOf(initial.assistantHostKey) }
+        var verifying by remember(initial) { mutableStateOf(false) }
+        val assistantAllowed = assistantKey != null
+        val port = portText.toIntOrNull()?.takeIf { it in 1..65535 }
+        val validServer = host.isNotBlank() && port != null && username.isNotBlank()
+        var reconnectAuthorization by remember(initial) { mutableStateOf(false) }
+        var saving by remember(initial) { mutableStateOf(false) }
         var confirmDiscard by remember(initial) { mutableStateOf(false) }
         val isDirty = name != initial.name || host != initial.host || portText != initial.port.toString() ||
             username != initial.username || authType != initial.authType || password != initial.password ||
-            privateKey != initial.privateKeyPem || passphrase != initial.passphrase || rootDir != initial.remoteRootDir
+            privateKey != initial.privateKeyPem || passphrase != initial.passphrase || rootDir != initial.remoteRootDir ||
+            assistantKey != initial.assistantHostKey
+
+        fun updateConnection(changed: Boolean, update: () -> Unit) {
+            if (!changed || saving) return
+            verifying = false
+            update()
+            if (assistantKey != null) {
+                assistantKey = null
+                reconnectAuthorization = true
+            }
+        }
 
         AlertDialog(
             // 有改动时点外部不关闭；按返回先确认，避免误丢私钥和口令。
-            onDismissRequest = { if (isDirty) confirmDiscard = true else editingSsh = null },
-            properties = DialogProperties(dismissOnClickOutside = !isDirty),
+            onDismissRequest = {
+                if (!saving) {
+                    if (isDirty) confirmDiscard = true else editingSsh = null
+                }
+            },
+            properties = DialogProperties(dismissOnBackPress = !saving, dismissOnClickOutside = !saving && !isDirty),
             title = { Text("配置 SSH 服务器") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = name, onValueChange = { name = it }, enabled = !saving, label = { Text("名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("主机 / IP") }, singleLine = true, modifier = Modifier.weight(2f))
-                        OutlinedTextField(value = portText, onValueChange = { portText = it.filter(Char::isDigit) }, label = { Text("端口") }, singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(
+                            value = host, onValueChange = { next -> updateConnection(host != next) { host = next } },
+                            enabled = !saving, label = { Text("主机 / IP") }, singleLine = true, modifier = Modifier.weight(2f),
+                        )
+                        OutlinedTextField(
+                            value = portText, onValueChange = { next ->
+                                val digits = next.filter(Char::isDigit)
+                                updateConnection(portText != digits) { portText = digits }
+                            }, enabled = !saving, label = { Text("端口") }, singleLine = true, modifier = Modifier.weight(1f),
+                        )
                     }
-                    OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("用户名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = rootDir, onValueChange = { rootDir = it }, label = { Text("默认工作目录（留空则主目录）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = username, onValueChange = { next -> updateConnection(username != next) { username = next } },
+                        enabled = !saving, label = { Text("用户名") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = rootDir, onValueChange = { next -> updateConnection(rootDir != next) { rootDir = next } },
+                        enabled = !saving, label = { Text("默认工作目录（留空则主目录）") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = authType == SshAuthType.PASSWORD,
-                            onClick = { authType = SshAuthType.PASSWORD },
+                            onClick = { updateConnection(authType != SshAuthType.PASSWORD) { authType = SshAuthType.PASSWORD } },
+                            enabled = !saving,
                             label = { Text("密码") },
                         )
                         FilterChip(
                             selected = authType == SshAuthType.PRIVATE_KEY,
-                            onClick = { authType = SshAuthType.PRIVATE_KEY },
+                            onClick = { updateConnection(authType != SshAuthType.PRIVATE_KEY) { authType = SshAuthType.PRIVATE_KEY } },
+                            enabled = !saving,
                             label = { Text("私钥 PEM") },
                         )
                     }
                     if (authType == SshAuthType.PASSWORD) {
                         OutlinedTextField(
                             value = password,
-                            onValueChange = { password = it },
+                            onValueChange = { next -> updateConnection(password != next) { password = next } },
+                            enabled = !saving,
                             label = { Text("密码（Keystore 加密保存）") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
@@ -323,48 +388,99 @@ fun EnvironmentsScreen(
                     } else {
                         OutlinedTextField(
                             value = privateKey,
-                            onValueChange = { privateKey = it },
+                            onValueChange = { next -> updateConnection(privateKey != next) { privateKey = next } },
+                            enabled = !saving,
                             label = { Text("私钥内容（OpenSSH / PEM）") },
                             minLines = 4,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             value = passphrase,
-                            onValueChange = { passphrase = it },
+                            onValueChange = { next -> updateConnection(passphrase != next) { passphrase = next } },
+                            enabled = !saving,
                             label = { Text("私钥口令（可选）") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .toggleable(
+                                value = assistantAllowed,
+                                enabled = !saving && (assistantAllowed || validServer),
+                                role = Role.Switch,
+                                onValueChange = { enable ->
+                                    if (enable) verifying = true else assistantKey = null
+                                },
+                            )
+                            .heightIn(min = DalappSpacing.TouchTarget),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(stringResource(R.string.workspace_ssh_allow_assistant), Modifier.weight(1f))
+                        Switch(checked = assistantAllowed, onCheckedChange = null, enabled = !saving && (assistantAllowed || validServer))
+                    }
+                    if (port == null) Text(stringResource(R.string.workspace_ssh_invalid_port), color = MaterialTheme.colorScheme.error)
+                    assistantKey?.let { key ->
+                        SelectionContainer { Text(key, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+                    }
+                    Text(stringResource(R.string.workspace_ssh_allow_assistant_note), style = MaterialTheme.typography.bodySmall)
+                    if (reconnectAuthorization) {
+                        Text(
+                            stringResource(R.string.workspace_ssh_reconfirm_authorization),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = name.isNotBlank() && host.isNotBlank() && username.isNotBlank(),
+                    enabled = !saving && !verifying && name.isNotBlank() && validServer,
                     onClick = {
-                        onSaveSsh(
-                            initial.copy(
-                                name = name.trim(),
-                                host = host.trim(),
-                                port = portText.toIntOrNull()?.coerceIn(1, 65535) ?: 22,
-                                username = username.trim(),
-                                authType = authType,
-                                password = password,
-                                privateKeyPem = privateKey,
-                                passphrase = passphrase,
-                                remoteRootDir = rootDir.trim(),
-                            ),
-                        )
-                        editingSsh = null
-                        showServers = true
+                        if (!saving && port != null) {
+                            saving = true
+                            onSaveSsh(
+                                initial.copy(
+                                    name = name.trim(),
+                                    host = host.trim(),
+                                    port = port,
+                                    username = username.trim(),
+                                    authType = authType,
+                                    password = password,
+                                    privateKeyPem = privateKey,
+                                    passphrase = passphrase,
+                                    remoteRootDir = rootDir.trim(),
+                                    assistantHostKey = assistantKey,
+                                ),
+                                initial.takeIf { editingExisting },
+                            ) { saved ->
+                                saving = false
+                                if (saved) {
+                                    editingSsh = null
+                                    showServers = true
+                                }
+                            }
+                        }
                     },
-                ) { Text("保存") }
+                ) { Text(if (saving) stringResource(R.string.workspace_ssh_saving) else "保存") }
             },
             dismissButton = {
-                TextButton(onClick = { editingSsh = null }) { Text("取消") }
+                TextButton(enabled = !saving, onClick = { editingSsh = null }) { Text("取消") }
             },
         )
+
+        if (verifying && port != null) {
+            val verifiedHost = host.trim()
+            VerifySshHost(verifiedHost, port, dismiss = { verifying = false }) { key ->
+                if (verifying && host.trim() == verifiedHost && portText.toIntOrNull() == port) {
+                    assistantKey = key
+                    reconnectAuthorization = false
+                }
+                verifying = false
+            }
+        }
 
         // 放在表单之后，确保确认框叠在表单上方。
         if (confirmDiscard) {
@@ -385,6 +501,11 @@ fun EnvironmentsScreen(
         }
     }
 }
+
+@Composable
+private fun sshAuthorizationLabel(allowed: Boolean) = stringResource(
+    if (allowed) R.string.workspace_ssh_assistant_allowed else R.string.workspace_ssh_manual_only,
+)
 
 // -----------------------------------------------------------------------------
 // 2. 交互式终端页（支持本机 Shell 与远程 SSH 实时 PTY）

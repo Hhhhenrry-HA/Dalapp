@@ -73,6 +73,13 @@ internal class SftpFiles(
     private fun existing(channel: ChannelSftp, path: String, allowRoot: Boolean = false): Target =
         resolve(channel, path, allowRoot)?.takeIf { it.attrs != null } ?: throw NoSuchFileException(path)
 
+    /** Agent commands and file tools share the pinned root, including across reconnects. */
+    suspend fun commandDirectory(relative: String): String = withPaths(relative) { channel ->
+        val directory = existing(channel, relative, allowRoot = true)
+        if (directory.attrs?.isDir != true) throw NotDirectoryException(relative)
+        directory.absolute
+    }
+
     private fun vacant(channel: ChannelSftp, path: String): String {
         val target = resolve(channel, path) ?: throw NoSuchFileException(path.substringBeforeLast('/'))
         if (target.attrs != null) throw FileAlreadyExistsException(path)

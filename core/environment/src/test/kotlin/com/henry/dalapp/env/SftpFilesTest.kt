@@ -32,6 +32,21 @@ class SftpFilesTest {
     }
 
     @Test
+    fun commandDirectoryCannotFollowAReplacementLinkOrRetargetTheFileRoot() = runTest {
+        val channel = FakeSftp()
+        val dir = "${channel.resolvedRoot}/src"
+        channel.nodes[dir] = Node(Kind.DIRECTORY)
+        assertEquals(dir, channel.files.commandDirectory("src"))
+        channel.nodes[dir] = Node(Kind.LINK)
+        failure<SecurityException> { channel.files.commandDirectory("src") }
+        channel.resolvedRoot = "/new"
+        channel.nodes["/new"] = Node(Kind.DIRECTORY)
+        channel.nodes["/new/src"] = Node(Kind.DIRECTORY)
+        failure<SecurityException> { channel.files.commandDirectory("src") }
+        failure<SecurityException> { channel.files.list("") }
+    }
+
+    @Test
     fun malformedUtf16NeverReachesJschAndSupplementaryNamesSurvive() = runTest {
         val channel = FakeSftp()
         val files = channel.files

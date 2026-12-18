@@ -1,5 +1,6 @@
 package com.henry.dalapp.env
 
+import com.henry.dalapp.agent.MemoryDescription
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -37,13 +38,17 @@ internal suspend fun RunFiles.plan(name: String, args: JsonObject): FileMutation
         ToolNames.APPLY_PATCH -> PatchPlan(this, batch).plan(parseFilePatches(args))
         ToolNames.WRITE -> {
             val path = space.textPath(args.string("path"))
-            val text = args.string("content")
+            val requested = args.string("content")
+            val before = batch.capture(path, text = true)?.fileText()
+            val retained = if (space.markdownOnly && before != null && MemoryDescription.parse(requested) == null) {
+                MemoryDescription.parse(before)
+            } else null
+            val text = if (retained == null) requested else MemoryDescription.compose(retained, requested, checkNotNull(before))
             val bytes = text.textBytes()
-            val before = batch.capture(path, text = true)
-            before?.fileText()
             batch.save(path, bytes, if (before == null) null else path)
             FileMutation(batch, buildJsonObject {
                 put("path", path)
+                if (retained != null) put("descriptionPreserved", true)
                 put("mode", if (before == null) "create" else "overwrite")
                 put("created", before == null)
                 put("overwritten", before != null)

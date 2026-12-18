@@ -33,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -60,7 +61,9 @@ internal fun EnvironmentChoices(
         contentPadding = PaddingValues(DalappSpacing.Page),
         verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
     ) {
-        item { SectionTitle("本机助手", "切换工作区，继续当前对话。") }
+        item {
+            SectionTitle(stringResource(R.string.workspace_default_title), stringResource(R.string.workspace_default_note))
+        }
         item {
             WorkspaceChoice(
                 title = "本机工作区", icon = Icons.Rounded.Smartphone, active = phoneSelected,
@@ -159,7 +162,7 @@ private fun ChoiceLabel(icon: ImageVector, title: String, detail: String?, trail
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
-        if (active) Icon(Icons.Rounded.CheckCircle, "当前环境", tint = MaterialTheme.colorScheme.primary)
+        if (active) Icon(Icons.Rounded.CheckCircle, stringResource(R.string.workspace_default_title), tint = MaterialTheme.colorScheme.primary)
         if (trailing != null) Icon(trailing, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

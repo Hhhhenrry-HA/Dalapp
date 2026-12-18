@@ -172,6 +172,7 @@ data class SshEnvironmentEntity(
     val encryptedPassphrase: String = "",
     val remoteRootDir: String = "",
     val updatedAt: Long = System.currentTimeMillis(),
+    val assistantHostKey: String? = null,
 )
 
 data class MessageSearchHit(
@@ -312,6 +313,7 @@ fun SshEnvironmentEntity.toDomain(): SshEnvironmentConfig = SshEnvironmentConfig
     passphrase = SecretCipher.decrypt(encryptedPassphrase),
     remoteRootDir = remoteRootDir,
     updatedAt = updatedAt,
+    assistantHostKey = assistantHostKey,
 )
 
 fun SshEnvironmentConfig.toEntity(): SshEnvironmentEntity = SshEnvironmentEntity(
@@ -326,6 +328,7 @@ fun SshEnvironmentConfig.toEntity(): SshEnvironmentEntity = SshEnvironmentEntity
     encryptedPassphrase = SecretCipher.encrypt(passphrase),
     remoteRootDir = remoteRootDir,
     updatedAt = updatedAt,
+    assistantHostKey = assistantHostKey,
 )
 
 fun RequestLogEntity.toDomain(): RequestLogEntry = RequestLogEntry(

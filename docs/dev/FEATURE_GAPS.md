@@ -4,18 +4,18 @@
 
 ## 本机人设、记忆与消息版本
 
-2026-12-18 静态对照 Dalapp `46ede73` 加当前工作区改动与 RikkaHub 改版 `7773807d`。这里只记录本机实现，不代替[专项验收目标](BLUEPRINT.md#本机助手专项)，也不改变下方 v0.0.6 的历史基线。
+2026-12-18 静态对照 Dalapp 当前工作区与 RikkaHub 改版 `7773807d`。这里只记录本机实现，不代替[专项验收目标](BLUEPRINT.md#本机助手专项)，也不改变下方 v0.0.6 的历史基线。
 
 | 用户操作 | Dalapp 当前工作区 | RikkaHub 改版 |
 |---|---|---|
-| 选人设，重开旧对话 | 全局一套名称和风格。名称用于界面，主请求从当前设置读取人设文本，会话没有人设归属。 | 可创建、切换预设，会话绑定人设 ID，引用现有预设而非冻结文本。在聊天中切换也改变新会话默认；对话自定义系统提示非空时替代人设文本。人设不划分记忆库。 |
-| 让助手记住与回忆 | 当前单助手使用本机 Markdown 目录，按修改时间从新到旧摘录，每份最多 600 字符，连路径共 2,400 字符。可分页检索和续读、整篇写入、局部修订、批量拆合、移动和删除，带[冲突检查](DECISIONS.md#79-文件批次与读图回放2026-12-18)。未接多人设分库或后台整理。 | 共用全局库，个人资料、偏好全文进入请求，其余先给路径、描述和别名。支持按需读取、局部替换、追加和写入冲突检测；手动或后台整理另行调用模型。 |
+| 选人设，重开旧对话 | 全局一套常驻资料。助手名称、身份、风格和用户资料在设置中编辑，也可在聊天中确认修改；会话没有人设归属。 | 可创建、切换预设，会话绑定人设 ID，引用现有预设而非冻结文本。在聊天中切换也改变新会话默认；对话自定义系统提示非空时替代人设文本。人设不划分记忆库。 |
+| 让助手记住与回忆 | 单助手使用[稳定目录和按需读取](DECISIONS.md#81-稳定的记忆目录与按需读取2026-12-18)，读到的正文作为工具结果进入历史。可分页检索和续读、整篇写入、局部修订、批量拆合、移动和删除，带[冲突检查](DECISIONS.md#79-文件批次与读图回放2026-12-18)。未接多人设分库或后台整理。 | 共用全局库，个人资料、偏好全文进入请求，其余先给路径、描述和别名。支持按需读取、局部替换、追加和写入冲突检测；手动或后台整理另行调用模型。 |
 | 修改提问、比较回复 | 编辑提问或重答较早问题会复制前文另开会话。最新一问原地重答，成功才替换；旧答和中断记录可查看，不能选回主对话。 | 普通提问和回复可在原楼层编辑成新版本，保存编辑不自动生成。重生成助手回复通常在原楼增加版本；从用户消息确认重新生成则先截去后文、保存，再发请求。另开分支是另一项操作。 |
 | 切回旧版续聊 | 查看旧回复只改变面板，下一次发送仍用当前主历史。重答保护的是对话记录，不会撤回工具已写入的长期记忆。 | `selectBranch` 只改一楼，`currentMessages` 逐楼拼接当前选择，后续楼层不随之切换。若改的是压缩检查点之前的内容，`limitContext` 仍可沿用切换前的摘要。 |
 
 **为什么只看聊天气泡不够：** 原版 `pendingMemoryTurns` 按用户消息创建时间和每个会话的整理进度挑选新轮次，重答不会重新整理已处理的原提问。`MessageFtsManager.indexConversation` 却索引各楼所有版本的文本，历史搜索可能找回未选中的内容。主聊天的「引用最近对话」控制按需列出和搜索；后台整理另有搜索和读取工具，不受这个开关控制。两者都不按人设分库。
 
-Dalapp 的关键入口：[请求人设与文件工具](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalChat.kt#L693-L737)、[记忆摘录](../../core/data/src/main/kotlin/com/henry/dalapp/storage/MarkdownMemoryRepository.kt#L92-L106)、[编辑与重答分流](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatScreen.kt#L639-L683)、[候选回复与中断处理](../../core/data/src/main/kotlin/com/henry/dalapp/storage/DalappRepository.kt#L319-L358)。
+Dalapp 的关键入口：[请求人设与文件工具](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalChat.kt#L695-L747)、[记忆目录](../../core/data/src/main/kotlin/com/henry/dalapp/storage/MarkdownMemoryRepository.kt#L89-L111)、[编辑与重答分流](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatScreen.kt#L639-L683)、[候选回复与中断处理](../../core/data/src/main/kotlin/com/henry/dalapp/storage/DalappRepository.kt#L319-L358)。
 
 ## 2026-12-17 · v0.0.7 已发布
 

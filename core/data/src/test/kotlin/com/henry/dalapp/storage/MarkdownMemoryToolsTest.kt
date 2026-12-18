@@ -4,9 +4,28 @@ import android.content.Context
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.AgentRunEvent
+import com.henry.dalapp.agent.AgentRunner
 import com.henry.dalapp.agent.AgentTool
+import com.henry.dalapp.agent.ApprovalMode
+import com.henry.dalapp.agent.ApprovalRequester
+import com.henry.dalapp.agent.DalappPrompts
+import com.henry.dalapp.agent.HistoryProjector
+import com.henry.dalapp.agent.MemoryDescription
+import com.henry.dalapp.agent.ResidentProfile
+import com.henry.dalapp.agent.LlmAdapter
+import com.henry.dalapp.agent.LlmChatRequest
+import com.henry.dalapp.agent.LlmChatResult
 import com.henry.dalapp.agent.MarkdownSkillRepository
+import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.RequestLogEntry
+import com.henry.dalapp.agent.StreamDraft
+import com.henry.dalapp.agent.ToolCall
+import com.henry.dalapp.agent.ToolDefinition
 import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.agent.ToolRegistry
 import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.env.ToolNames
 import kotlinx.coroutines.CoroutineScope
@@ -20,6 +39,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -62,6 +82,139 @@ class MarkdownMemoryToolsTest {
     fun tearDown() {
         preferenceScope.cancel()
         if (::db.isInitialized) db.close()
+    }
+
+    @Test
+    fun memoryToolHistoryKeepsTheOldReadWhenTheNextReadSeesAnEdit() = runTest {
+        val path = "note.md"
+        val oldBody = "# Original memory"
+        val newBody = "# Revised memory"
+        val readArgs = buildJsonObject { put("scope", "memory"); put("path", path) }
+        assertTrue(repo.saveIfCurrent(path, oldBody, null))
+        val firstRead = ToolCall("read-before-edit", ToolNames.READ, readArgs.toString(), providerId = "provider-read-1")
+        val nextRead = ToolCall("read-after-edit", ToolNames.READ, readArgs.toString())
+        val replies = listOf(firstRead, null, nextRead, null).iterator()
+        val requests = mutableListOf<LlmChatRequest>()
+        val runner = AgentRunner(object : LlmAdapter {
+            override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+                requests += request
+                val call = replies.next()
+                return LlmChatResult(
+                    text = if (call == null) "done" else "",
+                    toolCalls = listOfNotNull(call),
+                    requestLog = RequestLogEntry(provider = request.preset.provider, model = request.preset.model, url = "mock"),
+                )
+            }
+
+            override suspend fun fetchModels(preset: ModelPreset) = emptyList<String>()
+        })
+        val preset = ModelPreset(name = "Test", model = "mock")
+        val local = LocalDirectoryWorkspace(temporary.newFolder("turn-workspace"))
+        val approval = object : ApprovalRequester {
+            override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean = error("Unexpected approval")
+        }
+        val chat = applicationRepository()
+        suspend fun runTurn(owner: String?, question: AgentMessage): String {
+            val id = chat.saveQuestion(owner, question, "memory", preset.id, preset.reasoningLevel, ApprovalMode.AUTO, local.status.rootPath)
+            runner.run(
+                preset, DalappPrompts.buildSystemPrompt(directory = repo.directory()),
+                HistoryProjector.projectForModel(chat.getMessages(id), preset),
+                ToolRegistry(local.createTools(memory = repo.files)), ApprovalMode.AUTO, approval, id,
+                onEvent = { event ->
+                    when (event) {
+                        is AgentRunEvent.AssistantCommitted -> chat.commitReply(id, event.message)
+                        is AgentRunEvent.ToolFinished -> assertTrue(chat.appendMessage(id, event.message))
+                        else -> Unit
+                    }
+                },
+            )
+            chat.completeRun(id)
+            return id
+        }
+        fun receipts(messages: List<AgentMessage>, vararg calls: ToolCall): List<JsonObject> {
+            val exchanges = messages.filter { it.role == MessageRole.TOOL || it.toolCalls.isNotEmpty() }
+            assertEquals(calls.size * 2, exchanges.size)
+            return calls.mapIndexed { index, call ->
+                val request = exchanges[index * 2]
+                val result = exchanges[index * 2 + 1]
+                assertEquals(MessageRole.ASSISTANT, request.role)
+                assertEquals(call, request.toolCalls.single())
+                assertEquals(MessageRole.TOOL, result.role)
+                assertEquals(call.providerId ?: call.id, result.toolCallId)
+                assertEquals(call.name, result.toolName)
+                assertEquals(ToolOutcomeStatus.SUCCEEDED, result.toolStatus)
+                Json.parseToJsonElement(result.content).jsonObject.also {
+                    assertEquals(JsonPrimitive(true), it["ok"])
+                    assertEquals(JsonPrimitive("memory"), it["scope"])
+                    assertEquals(JsonPrimitive(path), it["path"])
+                }
+            }
+        }
+        fun readBody(receipt: JsonObject) = receipt.getValue("content").jsonPrimitive.content.substringAfter('\t')
+
+        val firstQuestion = AgentMessage(role = MessageRole.USER, content = "turn-1")
+        val id = runTurn(null, firstQuestion)
+        assertEquals(listOf(firstQuestion), requests.first().messages)
+        val originalRead = receipts(chat.getMessages(id), firstRead).single()
+        assertEquals(oldBody, readBody(originalRead))
+
+        assertTrue(repo.saveIfCurrent(path, newBody, oldBody))
+        runTurn(id, AgentMessage(role = MessageRole.USER, content = "turn-2"))
+
+        assertEquals(4, requests.size)
+        assertTrue(requests.all { it.systemPrompt == requests.first().systemPrompt })
+        assertTrue(requests.all { oldBody !in it.systemPrompt && newBody !in it.systemPrompt })
+        assertTrue(requests.first().systemPrompt.contains(path))
+        val (replayedRead, updatedRead) = receipts(requests.last().messages, firstRead, nextRead)
+        assertEquals(originalRead, replayedRead)
+        assertEquals(newBody, readBody(updatedRead))
+        assertEquals(listOf(originalRead, updatedRead), receipts(chat.getMessages(id), firstRead, nextRead))
+    }
+
+    @Test
+    fun onlyPathsAndOptedInDescriptionsEnterTheDirectory() = runTest {
+        val profile = ResidentProfile(name = "assistant-name-781", identity = "role-125", soul = "voice-365", user = "user-812")
+        val old = MemoryDescription.compose("travel-intro-74", "# heading-683\nbody-942", "")
+        write("user.md", "private-784")
+        write("trips/note.md", old)
+        write("SOUL.md", "private-782")
+        root.resolve(".dalapp-txn-abandoned/old.md").apply { parentFile!!.mkdirs(); writeText("secret") }
+        val initial = repo.directory()
+        val entries = initial.listing.lines().map { Json.parseToJsonElement(it).jsonObject }
+        assertEquals(listOf("SOUL.md", "trips/note.md", "user.md"), entries.map { it.getValue("path").jsonPrimitive.content })
+        assertEquals(listOf(JsonPrimitive("travel-intro-74")), entries.mapNotNull { it["description"] })
+        val before = DalappPrompts.buildSystemPrompt(profile, initial)
+        for (prompt in listOf(before, DalappPrompts.buildSystemPrompt(profile, initial, supportsTools = false))) {
+            for (field in listOf(profile.name, profile.identity, profile.soul, profile.user, "travel-intro-74")) assertTrue(field in prompt)
+            for (privateText in listOf("heading-683", "body-942", "private-784", "private-782")) assertFalse(privateText in prompt)
+        }
+
+        call(ToolNames.GREP, """{"pattern":"body-942"}""")
+        call(ToolNames.READ, """{"path":"trips/note.md"}""")
+        call(ToolNames.APPLY_PATCH, """{"files":[{"path":"trips/note.md","edits":[{"oldString":"heading-683","newString":"renamed-795"}]}]}""")
+        val edited = old.replace("heading-683", "renamed-795")
+        val appended = edited + "\nnew-detail-801"
+        assertTrue(repo.saveIfCurrent("trips/note.md", appended, edited))
+        write("user.md", "latest-user-note-381")
+        assertTrue(before.encodeToByteArray().contentEquals(DalappPrompts.buildSystemPrompt(profile, repo.directory()).encodeToByteArray()))
+
+        val updated = MemoryDescription.compose("different-intro-942", MemoryDescription.body(appended), appended)
+        assertTrue(repo.saveIfCurrent("trips/note.md", updated, appended))
+        val changed = DalappPrompts.buildSystemPrompt(profile, repo.directory())
+        assertEquals(before.replace("travel-intro-74", "different-intro-942"), changed)
+        assertEquals(updated, repo.snapshot()["trips/note.md"])
+        // Use a fresh tool run after the manual edit; the old one observed the previous revision.
+        val next = LocalDirectoryWorkspace(temporary.newFolder("next")).createTools(memory = repo.files)
+        tools = next.associateBy { it.definition.name }
+        val beforeRewrite = repo.directory().listing
+        write("trips/note.md", "replacement-935")
+        assertEquals(beforeRewrite, repo.directory().listing)
+        assertDocument("trips/note.md", MemoryDescription.compose("different-intro-942", "replacement-935", updated))
+        call(ToolNames.MOVE, """{"fromPath":"trips/note.md","toPath":"new.md"}""")
+        val moved = repo.directory().listing
+        assertTrue("new.md" in moved && "different-intro-942" in moved && "trips/note.md" !in moved)
+        call(ToolNames.DELETE, """{"path":"new.md"}""")
+        assertFalse("different-intro-942" in repo.directory().listing)
     }
 
     @Test
@@ -139,16 +292,19 @@ class MarkdownMemoryToolsTest {
         root.resolve("atlas/.dalapp-txn-preview.md").writeText("hidden")
         root.resolve("atlas/notes.txt").writeText("hidden")
 
-        val appRoot = temporary.newFolder("application")
-        val store = PreferenceDataStoreFactory.create(scope = preferenceScope) { appRoot.resolve("test.preferences_pb") }
-        val preferences = AppPreferencesStore(store, ProviderPreferences({ it }, { it }))
-        val backupRepo = DalappRepository(db, repo, MarkdownSkillRepository(appRoot.resolve("skills")),
-            preferences, AttachmentStore(appRoot.resolve("attachments")))
-
+        val backupRepo = applicationRepository()
         assertEquals(
             mapOf("atlas/overview.md" to "publishedword", "atlas/places.MD" to "ridgeword"),
             backupRepo.snapshotForBackup(includeSecrets = false).memories,
         )
+    }
+
+    private fun applicationRepository(): DalappRepository {
+        val appRoot = temporary.newFolder("application")
+        val store = PreferenceDataStoreFactory.create(scope = preferenceScope) { appRoot.resolve("test.preferences_pb") }
+        val preferences = AppPreferencesStore(store, ProviderPreferences({ it }, { it }))
+        return DalappRepository(db, repo, MarkdownSkillRepository(appRoot.resolve("skills")),
+            preferences, AttachmentStore(appRoot.resolve("attachments")))
     }
 
     @Test

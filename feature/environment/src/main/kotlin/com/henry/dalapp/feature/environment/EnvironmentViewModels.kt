@@ -58,32 +58,50 @@ class EnvironmentsViewModel(
 
     fun select(environmentId: String?) {
         viewModelScope.launch {
-            repo.preferences.update { it.copy(activeEnvironmentId = environmentId) }
-            val label = if (environmentId == null) {
-                workspace.status.name
-            } else {
-                sshEnvironments.value.firstOrNull { it.id == environmentId }?.name ?: "SSH 环境"
+            val target = sshEnvironments.value.firstOrNull { it.id == environmentId }
+            if (environmentId != null && target == null) {
+                messages.toast("找不到这台服务器，请重新选择。")
+                return@launch
             }
-            messages.toast("已切换执行环境为：$label")
+            try {
+                repo.preferences.update { it.copy(activeEnvironmentId = environmentId) }
+                messages.toast(if (target?.assistantAllowed == false) "${target.name} 仅供手动使用，助手没有默认工作区。"
+                    else "下一轮默认使用${target?.name ?: workspace.status.name}")
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { messages.toast("未能保存默认工作区，请重试。") }
         }
     }
 
-    fun saveSsh(config: SshEnvironmentConfig) {
+    private suspend fun changeSsh(id: String, change: suspend () -> Boolean): Boolean {
+        try {
+            if (!change()) {
+                messages.toast("助手正在使用这台服务器，请先停止相关任务或等待任务结束。")
+                return false
+            }
+            environments.invalidate(id)
+            return true
+        } catch (e: CancellationException) { throw e }
+        catch (_: DalappRepository.SshEditConflict) {
+            messages.toast("这台服务器的设置已变化，请重新打开配置并核对授权。")
+            return false
+        }
+        catch (_: Exception) {
+            messages.toast("无法更新 SSH 设置，请核对服务器列表后重试。")
+            return false
+        }
+    }
+
+    fun saveSsh(config: SshEnvironmentConfig, original: SshEnvironmentConfig?, onResult: (Boolean) -> Unit) {
         viewModelScope.launch {
-            repo.saveSshEnvironment(config)
-            environments.invalidate(config.id)
-            messages.toast("已保存 SSH 环境「${config.name}」")
+            val saved = changeSsh(config.id) { repo.saveSshEnvironment(config, original) }
+            if (saved) messages.toast("已保存 SSH 工作区「${config.name}」")
+            onResult(saved)
         }
     }
 
     fun deleteSsh(id: String) {
         viewModelScope.launch {
-            if (settings.value.activeEnvironmentId == id) {
-                repo.preferences.update { it.copy(activeEnvironmentId = null) }
-            }
-            environments.invalidate(id)
-            repo.deleteSshEnvironment(id)
-            messages.toast("已删除 SSH 环境")
+            if (changeSsh(id) { repo.deleteSshEnvironment(id) }) messages.toast("已删除 SSH 工作区")
         }
     }
 
@@ -109,6 +127,7 @@ class TerminalViewModel(
 
     private var collectJob: Job? = null
     private var session: InteractiveTerminalSession? = null
+    private var connecting: Any? = null
 
     init {
         // 切换执行环境时断开旧终端
@@ -124,16 +143,27 @@ class TerminalViewModel(
     fun connect() {
         viewModelScope.launch {
             close()
-            val shellPort = environments.resolveActive().shell
-            val envName = environments.activeStatus.value.name
+            val attempt = Any()
+            connecting = attempt
+            val expected = environments.activeStatus.value
+            val envName = expected.name
             _state.value = TerminalUiState(
                 sessionLabel = envName,
                 outputText = "正在连接到 $envName …\n",
                 isConnected = false,
                 isConnecting = true,
             )
-            runCatching { shellPort.openInteractiveTerminal() }
+            runCatching {
+                val manual = environments.forManualUse()
+                check(manual.workspace.status.id == expected.id) { "工作区已切换，请重新连接。" }
+                manual.shell.openInteractiveTerminal()
+            }
                 .onSuccess { opened ->
+                    if (connecting !== attempt || expected != environments.activeStatus.value) {
+                        opened.close()
+                        return@launch
+                    }
+                    connecting = null
                     session = opened
                     _state.value = TerminalUiState(
                         sessionLabel = opened.label,
@@ -151,6 +181,9 @@ class TerminalViewModel(
                     }
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (connecting !== attempt || expected != environments.activeStatus.value) return@launch
+                    connecting = null
                     _state.value = TerminalUiState(
                         sessionLabel = envName,
                         outputText = "终端连接失败：${err.message ?: "未知错误"}\n",
@@ -184,6 +217,7 @@ class TerminalViewModel(
     }
 
     fun close() {
+        connecting = null
         collectJob?.cancel()
         collectJob = null
         runCatching { session?.close() }
@@ -213,7 +247,7 @@ class WorkspaceViewModel(
         repo.observeMemories().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     suspend fun listRemoteEntries(expected: EnvironmentStatus, dir: String): List<SshRemoteWorkspace.RemoteEntry> {
-        val remote = environments.resolveActive().workspace
+        val remote = environments.forManualUse().workspace
         check(remote is SshRemoteWorkspace && remote.status.id == expected.id)
         return remote.listDir(dir)
     }

@@ -7,7 +7,8 @@ import kotlinx.serialization.json.buildJsonObject
 
 /** The full transcript stays on disk. Only the latest applied checkpoint changes the model view. */
 object HistoryProjector {
-    val UNCONFIRMED_TOOL_RESULT_JSON: String = buildJsonObject {
+    private fun unconfirmedResult(call: ToolCall): String = buildJsonObject {
+        call.workspace?.receiptFields()?.forEach { (key, value) -> put(key, value) }
         put("status", JsonPrimitive("unconfirmed"))
         put("message", JsonPrimitive("No result was received for this tool call."))
     }.toString()
@@ -62,7 +63,7 @@ object HistoryProjector {
             for (call in pendingCalls) {
                 result.add(AgentMessage(
                     id = "replay-unconfirmed-${call.id}", role = MessageRole.TOOL,
-                    content = UNCONFIRMED_TOOL_RESULT_JSON, toolCallId = call.wireId(),
+                    content = unconfirmedResult(call), toolCallId = call.wireId(),
                     toolName = call.name, toolStatus = ToolOutcomeStatus.UNCONFIRMED,
                 ))
             }

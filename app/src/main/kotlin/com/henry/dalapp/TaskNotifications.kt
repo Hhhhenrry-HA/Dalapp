@@ -38,6 +38,12 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
     private val _permission = MutableStateFlow(permitted())
     val permission = _permission.asStateFlow()
 
+    init {
+        // Local approval only exists in the live chat run. A new process has no deferred request to answer.
+        manager.activeNotifications.filter { it.tag?.startsWith(LOCAL_APPROVAL_TAG_PREFIX) == true }
+            .forEach { manager.cancel(it.tag, it.id) }
+    }
+
     fun refreshPermission() { _permission.value = permitted() }
     private val seen = object : LinkedHashMap<String, Unit>() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>) = size > 1024
@@ -77,14 +83,19 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
         val channelName = if (channel == ATTENTION) R.string.task_notifications_attention else R.string.task_notifications_finished
         manager.createNotificationChannel(NotificationChannel(channel, app.getString(channelName), NotificationManager.IMPORTANCE_DEFAULT))
         val launch = launchIntent(target, tag)
+        val localApproval = target is TaskNotificationTarget.Local && kind == TaskNoticeKind.APPROVAL
         val title = when (kind) {
             TaskNoticeKind.COMPLETION -> R.string.task_notice_completed
             TaskNoticeKind.REMOTE_ENDED -> R.string.task_notice_remote_ended
             TaskNoticeKind.REMOTE_ERROR -> R.string.task_notice_remote_error
-            TaskNoticeKind.APPROVAL -> R.string.task_notice_approval
+            TaskNoticeKind.APPROVAL -> if (localApproval) R.string.generation_approval_title else R.string.task_notice_approval
             TaskNoticeKind.INPUT -> R.string.task_notice_input
         }
-        val body = if (target is TaskNotificationTarget.Local) R.string.task_notice_local_body else R.string.task_notice_remote_body
+        val body = when {
+            localApproval -> R.string.generation_approval_body
+            target is TaskNotificationTarget.Local -> R.string.task_notice_local_body
+            else -> R.string.task_notice_remote_body
+        }
         val notice = Notification.Builder(app, channel)
             .setSmallIcon(android.R.drawable.ic_popup_reminder)
             .setContentTitle(app.getString(title))
@@ -165,10 +176,14 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
         private const val FINISHED = "task_finished"
         private const val ATTENTION = "task_attention"
         private const val TAG_PREFIX = "task-notice:"
+        private const val LOCAL_APPROVAL_TAG_PREFIX = "${TAG_PREFIX}local-approval:"
 
         private fun noticeTag(target: TaskNotificationTarget, kind: TaskNoticeKind, eventId: String): String {
             val owner = (target as? TaskNotificationTarget.Remote)?.deviceKey.orEmpty()
-            return TAG_PREFIX + taskDeviceKey("$owner\u0000${target.sessionId}\u0000${kind.name}\u0000$eventId")
+            val prefix = if (target is TaskNotificationTarget.Local && kind == TaskNoticeKind.APPROVAL) {
+                LOCAL_APPROVAL_TAG_PREFIX
+            } else TAG_PREFIX
+            return prefix + taskDeviceKey("$owner\u0000${target.sessionId}\u0000${kind.name}\u0000$eventId")
         }
     }
 }

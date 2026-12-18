@@ -3,6 +3,7 @@ package com.henry.dalapp.agent
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.UUID
 
 val AgentJson: Json = Json {
@@ -145,12 +146,19 @@ data class ThoughtBlock(
     val text: String,
 )
 
+/** The turn's public routing decision, retained even when execution never returns a receipt. */
+@Serializable
+data class ToolWorkspace(val id: String, val name: String) {
+    fun receiptFields() = JsonObject(mapOf("workspace" to JsonPrimitive(id), "workspaceName" to JsonPrimitive(name)))
+}
+
 @Serializable
 data class ToolCall(
     val id: String,
     val name: String,
     val argumentsJson: String,
     val providerId: String? = null,
+    val workspace: ToolWorkspace? = null,
 ) {
     fun wireId(): String = providerId?.ifBlank { id } ?: id
 }

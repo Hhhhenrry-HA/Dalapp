@@ -27,6 +27,8 @@ internal data class ContextFingerprint private constructor(private val digest: S
             append(AgentJson.encodeToString(request.conversationId))
             // A fixed remote directory can hide a connection or credential change from the visible status.
             append(AgentJson.encodeToString(ssh?.copy(updatedAt = 0L)))
+            // The device-local host pin is deliberately absent from the portable serializer.
+            append(ssh?.assistantHostKey.orEmpty())
             append(AgentJson.encodeToString(request.preset.copy(reasoningLevel = request.reasoningLevel)))
             append(AgentJson.encodeToString(request.systemPrompt))
             append(AgentJson.encodeToString(request.tools))

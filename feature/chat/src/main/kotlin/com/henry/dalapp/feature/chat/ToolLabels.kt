@@ -6,6 +6,7 @@ import androidx.compose.ui.res.stringResource
 import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.SKILL_READ_TOOL_NAME
 import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.agent.UpdateProfileTool
 import com.henry.dalapp.env.MEMORY_SCOPE
 import com.henry.dalapp.env.ToolNames
 import kotlinx.serialization.json.Json
@@ -32,7 +33,25 @@ internal fun toolAction(name: String, localMemory: Boolean = false): String {
 }
 
 @Composable
+internal fun profileChangesText(fields: JsonObject): String {
+    val rows = mutableListOf<String>()
+    for (key in fields.keys) {
+        val value = fields.text(key) ?: continue
+        val label = when (key) {
+            UpdateProfileTool.NAME -> R.string.tool_profile_name
+            UpdateProfileTool.IDENTITY -> R.string.tool_profile_identity
+            UpdateProfileTool.SOUL -> R.string.tool_profile_soul
+            UpdateProfileTool.USER -> R.string.tool_profile_user
+            else -> continue
+        }
+        rows += stringResource(label) + "\n" + value.ifBlank { stringResource(R.string.tool_profile_clear) }
+    }
+    return rows.joinToString("\n\n")
+}
+
+@Composable
 private fun toolActionName(name: String): String = when (name) {
+    UpdateProfileTool.TOOL_NAME -> stringResource(R.string.tool_update_profile)
     com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME -> stringResource(R.string.plan_update)
     ToolNames.READ -> stringResource(R.string.tool_read)
     ToolNames.READ_IMAGE -> stringResource(R.string.tool_read_image)
@@ -112,18 +131,38 @@ internal fun isFileTool(name: String): Boolean = when (name) {
     else -> false
 }
 
+internal fun isWorkspaceTool(name: String): Boolean = isFileTool(name) || name == ToolNames.SHELL
+
 internal fun isLocalMemoryTool(name: String, args: JsonObject?, receipt: JsonObject? = null): Boolean = when (name) {
     // Legacy saved memory calls did not have scope. These names remain readable in history.
     ToolNames.MEMORY_LIST, ToolNames.MEMORY_READ, ToolNames.MEMORY_WRITE, ToolNames.MEMORY_SEARCH -> true
-    else -> isFileTool(name) && (args?.text("scope") ?: receipt?.text("scope")) == MEMORY_SCOPE
+    else -> isFileTool(name) && (receipt?.text("scope") ?: args?.text("scope")) == MEMORY_SCOPE
+}
+
+internal data class WorkspaceToolTarget(val id: String, val recordedName: String?)
+
+/** Use only the recorded route, prepared preview or receipt; never infer a past target from current settings. */
+internal fun workspaceToolTarget(name: String, args: JsonObject?, snapshot: JsonObject?): WorkspaceToolTarget? {
+    if (!isWorkspaceTool(name) || isLocalMemoryTool(name, args, snapshot)) return null
+    val id = snapshot?.text("workspace")?.takeIf(String::isNotBlank)
+    val recordedName = snapshot?.text("workspaceName")?.takeIf(String::isNotBlank)
+    if (id != null && recordedName != null) return WorkspaceToolTarget(id, recordedName)
+    return args?.text("workspace")?.takeIf(String::isNotBlank)?.let { WorkspaceToolTarget(it, null) }
 }
 
 @Composable
-internal fun rememberLocalMemoryTool(step: ToolStep): Boolean = remember(step.name, step.call, step.receipt) {
-    // The call is sufficient while pending; an orphan historical receipt may carry the scope alone.
-    val args = if (isFileTool(step.name)) step.call?.argumentsJson.toolJson() else null
-    val receipt = if (isFileTool(step.name) && args == null) step.receipt?.content.toolJson() else null
-    isLocalMemoryTool(step.name, args, receipt)
+internal fun WorkspaceToolTarget.label(): String = recordedName?.let { stringResource(R.string.tool_workspace_target, it) }
+    ?: stringResource(R.string.tool_workspace_requested, id)
+
+internal data class ToolPlace(val memory: Boolean, val workspace: WorkspaceToolTarget?)
+
+@Composable
+internal fun rememberToolPlace(step: ToolStep): ToolPlace = remember(step.name, step.call, step.receipt) {
+    val args = if (isWorkspaceTool(step.name)) step.call?.argumentsJson.toolJson() else null
+    val snapshot = if (isWorkspaceTool(step.name)) {
+        step.receipt?.content.toolJson() ?: step.call?.workspace?.receiptFields()
+    } else null
+    ToolPlace(isLocalMemoryTool(step.name, args, snapshot), workspaceToolTarget(step.name, args, snapshot))
 }
 
 internal enum class FileEffect { CREATE, UPDATE, DELETE, MOVE, WRITE }
@@ -142,12 +181,13 @@ internal fun JsonObject.patchChanges(): List<FileChange> = objects("changes").ma
 }
 
 internal fun fileApprovalPreview(name: String, args: JsonObject, preview: JsonObject? = null): FileApprovalPreview? {
-    fun change(effect: FileEffect) = listOfNotNull(args.text("path")?.let { FileChange(effect, it) })
+    fun field(key: String) = preview?.text(key) ?: args.text(key)
+    fun change(effect: FileEffect) = listOfNotNull(field("path")?.let { FileChange(effect, it) })
     val changes = when (name) {
         ToolNames.WRITE -> change(if (preview?.flag("created") == true) FileEffect.CREATE else FileEffect.WRITE)
         ToolNames.DELETE -> change(FileEffect.DELETE)
-        ToolNames.MOVE -> listOfNotNull(args.text("fromPath")?.let { FileChange(FileEffect.MOVE, it, args.text("toPath")) })
-        ToolNames.APPLY_PATCH -> preview?.patchChanges() ?: args.objects("files").flatMap { file ->
+        ToolNames.MOVE -> listOfNotNull(field("fromPath")?.let { FileChange(FileEffect.MOVE, it, field("toPath")) })
+        ToolNames.APPLY_PATCH -> preview?.takeIf { "changes" in it }?.patchChanges() ?: args.objects("files").flatMap { file ->
             val path = file.text("path") ?: return@flatMap emptyList()
             val destination = file.text("moveTo")
             buildList {
@@ -159,7 +199,8 @@ internal fun fileApprovalPreview(name: String, args: JsonObject, preview: JsonOb
         }
         else -> return null
     }
-    val overwrite = preview?.flag("overwritten") ?: (name == ToolNames.WRITE || (name == ToolNames.MOVE && args.flag("overwrite")))
+    val overwrite = preview?.get("overwritten")?.let { it == JsonPrimitive(true) }
+        ?: (name == ToolNames.WRITE || (name == ToolNames.MOVE && args.flag("overwrite")))
     return FileApprovalPreview(changes, overwrite)
 }
 

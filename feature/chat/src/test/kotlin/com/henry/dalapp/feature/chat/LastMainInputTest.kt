@@ -52,7 +52,7 @@ class LastMainInputTest {
         assertEquals(190, sample.tokensFor(current, ssh.copy(updatedAt = 200L)))
         assertNull(sample.tokensFor(current))
         for (changed in listOf(ssh.copy(host = "other.example"), ssh.copy(port = 2222), ssh.copy(username = "other"),
-            ssh.copy(password = "rotated"), ssh.copy(authType = SshAuthType.PRIVATE_KEY),
+            ssh.copy(assistantHostKey = "SHA256:changed"), ssh.copy(password = "rotated"), ssh.copy(authType = SshAuthType.PRIVATE_KEY),
             ssh.copy(privateKeyPem = "fixture-key"), ssh.copy(passphrase = "fixture-passphrase"))) {
             assertNull(sample.tokensFor(current, changed))
         }

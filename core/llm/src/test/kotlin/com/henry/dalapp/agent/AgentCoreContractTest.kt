@@ -23,7 +23,8 @@ class AgentCoreContractTest {
             AgentMessage(
                 role = MessageRole.ASSISTANT,
                 content = "",
-                toolCalls = listOf(ToolCall(id = "call_1", name = "read", argumentsJson = """{"path":"a.txt"}""")),
+                toolCalls = listOf(ToolCall(id = "call_1", name = "read", argumentsJson = """{"path":"a.txt"}""",
+                    workspace = ToolWorkspace("home", "Home"))),
             ),
             // No tool receipt for batch 1 -> user interrupts with next turn
             AgentMessage(role = MessageRole.USER, content = "Try again"),
@@ -47,7 +48,10 @@ class AgentCoreContractTest {
         assertEquals(MessageRole.TOOL, projected[2].role)
         assertEquals("call_1", projected[2].toolCallId)
         assertEquals(ToolOutcomeStatus.UNCONFIRMED, projected[2].toolStatus)
-        assertTrue(projected[2].content.contains("unconfirmed"))
+        val unconfirmed = AgentJson.parseToJsonElement(projected[2].content).jsonObject
+        assertEquals(JsonPrimitive("unconfirmed"), unconfirmed["status"])
+        assertEquals(JsonPrimitive("home"), unconfirmed["workspace"])
+        assertEquals(JsonPrimitive("Home"), unconfirmed["workspaceName"])
         assertEquals(MessageRole.TOOL, projected[5].role)
         assertEquals(ToolOutcomeStatus.SUCCEEDED, projected[5].toolStatus)
         // Persisted history untouched

@@ -35,6 +35,12 @@ jobs:
           set +o pipefail
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
       - uses: gradle/actions/setup-gradle@v4
+      - name: Cache Robolectric SDK jars
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: robolectric-${{ runner.os }}-
       - name: Run unit tests and build both APK variants
         run: |
           ./gradlew test :app:assembleRelease :app:assembleDebug -PverifyUnsigned=true --console=plain --stacktrace

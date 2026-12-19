@@ -8,14 +8,31 @@ plugins {
 }
 
 // The APK signature protects the exact installer bytes. No download URL comes from a model.
-val serverAssets = tasks.register<Sync>("packageServerAssets") {
-    dependsOn(":server:distZip")
-    from(project(":server").layout.buildDirectory.file("distributions/dalapp-server.zip"))
-    into(layout.buildDirectory.dir("generated/dalappServer/assets"))
+evaluationDependsOn(":server")
+
+abstract class PackageServerAssets : DefaultTask() {
+    @get:InputFile abstract val archive: RegularFileProperty
+    @get:OutputDirectory abstract val output: DirectoryProperty
+
+    @TaskAction fun copy() {
+        val target = output.get().asFile
+        target.deleteRecursively()
+        target.mkdirs()
+        archive.get().asFile.copyTo(target.resolve("dalapp-server.zip"))
+    }
+}
+
+val serverAssets = tasks.register<PackageServerAssets>("packageServerAssets") {
+    archive.set(project(":server").tasks.named<Zip>("distZip").flatMap { it.archiveFile })
+}
+
+androidComponents {
+    onVariants { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(serverAssets, PackageServerAssets::output)
+    }
 }
 
 android {
-    sourceSets.getByName("main").assets.srcDir(serverAssets)
     namespace = "com.henry.dalapp"
     compileSdk {
         version = release(37) {

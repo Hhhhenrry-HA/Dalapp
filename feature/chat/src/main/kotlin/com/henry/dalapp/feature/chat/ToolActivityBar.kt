@@ -130,7 +130,7 @@ internal fun ToolHistory(activity: ToolActivity, onInspect: () -> Unit = {}) {
 
 @Composable
 internal fun DeliveryPreludeBar(prelude: DeliveryPrelude, onInspect: () -> Unit = {}) {
-    val anchor = prelude.checklist.id
+    val anchor = prelude.readAssistant.id
     var expanded by rememberSaveable(anchor) { mutableStateOf(false) }
     var selected by remember(anchor) { mutableStateOf<ToolStep?>(null) }
     val steps = remember(prelude) {

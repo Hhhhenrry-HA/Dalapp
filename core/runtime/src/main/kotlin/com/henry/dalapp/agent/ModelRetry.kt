@@ -27,6 +27,7 @@ private fun LlmChatRequest.recover(prefix: String, issue: ReplyIssue): LlmChatRe
     val instruction = when {
         issue == ReplyIssue.TOOL_ARGUMENTS -> "上一批工具调用格式不完整，整批均未执行。请重新生成完整的工具调用，参数必须是 JSON 对象。"
         prefix.isNotEmpty() -> "上条回复中断。请从断点接着写，不重复已显示的内容。"
+        tools.any { it.name == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL } -> DeliverResponseProtocol.DELIVERY_FINAL_STEP
         else -> "上条回复没有完整结果。请继续未完成的工作，完成后给出正文。"
     }
     val context = if (prefix.isEmpty()) messages else messages + AgentMessage(role = MessageRole.ASSISTANT, content = prefix)

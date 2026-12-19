@@ -39,11 +39,11 @@ class DeliverResponseContractTest {
     }
 
     @Test
-    fun preludeMatchesFiveMessageSequenceAndProjectsChecklistToModelOnly() {
+    fun preludeMatchesOnlyLocalCallsAndReplaysAsToolTurns() {
         val user = AgentMessage(role = MessageRole.USER, content = "Hello")
         val plainNotice = AgentMessage(role = MessageRole.NOTICE, content = "Local notice")
         val prelude = DeliverResponseProtocol.buildPreludeMessages(random = Random(7), callPrefix = "abc12345", now = 1000L)
-        assertEquals(5, prelude.size)
+        assertEquals(4, prelude.size)
         val history = listOf(user, plainNotice) + prelude
 
         val matched = DeliverResponseProtocol.matchPreludeAt(history, 2)
@@ -51,15 +51,20 @@ class DeliverResponseContractTest {
         assertEquals(prelude, matched!!.messages)
         assertNull(DeliverResponseProtocol.matchPreludeAt(history, 0))
 
+        // The model calling the same tools itself is real work, not the local prelude.
+        val modelCalls = prelude.map { message ->
+            message.copy(
+                toolCalls = message.toolCalls.map { it.copy(id = it.id.replace("delivery-", "call_")) },
+                toolCallId = message.toolCallId?.replace("delivery-", "call_"),
+            )
+        }
+        assertNull(DeliverResponseProtocol.matchPreludeAt(modelCalls, 0))
+
         val projected = HistoryProjector.projectForModel(history)
-        assertFalse(projected.any { it.id == plainNotice.id })
-        assertEquals(MessageRole.USER, projected[0].role)
-        assertEquals(MessageRole.USER, projected[1].role)
-        assertEquals(prelude[0].id, projected[1].id)
-        assertEquals(MessageRole.ASSISTANT, projected[2].role)
-        assertEquals(MessageRole.TOOL, projected[3].role)
-        assertEquals(MessageRole.ASSISTANT, projected[4].role)
-        assertEquals(MessageRole.TOOL, projected[5].role)
+        assertEquals(
+            listOf(MessageRole.USER, MessageRole.ASSISTANT, MessageRole.TOOL, MessageRole.ASSISTANT, MessageRole.TOOL),
+            projected.map { it.role },
+        )
     }
 
     @Test
@@ -74,7 +79,7 @@ class DeliverResponseContractTest {
             toolCallId = "d1",
             toolName = DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
             toolStatus = ToolOutcomeStatus.SUCCEEDED,
-            content = DeliverResponseProtocol.DELIVERY_RESULT,
+            content = DeliverResponseProtocol.DELIVERY_RECEIPT,
         )
         assertEquals("# Delivered\n\nDone.", DeliverResponseProtocol.deliveredBodyOrNull(validCall, okReceipt))
 
@@ -143,7 +148,7 @@ class DeliverResponseContractTest {
         val runner = AgentRunner(adapter)
         val produced = runner.run(
             preset = ModelPreset(name = "Test", model = "test", supportsTools = true),
-            systemPrompt = DalappPrompts.buildSystemPrompt(deliverResponseActive = true),
+            systemPrompt = DeliverResponseProtocol.systemPrompt(DalappPrompts.buildSystemPrompt()),
             initialHistory = listOf(AgentMessage(role = MessageRole.USER, content = "task")),
             toolRegistry = ToolRegistry(tools),
             approvalMode = ApprovalMode.ASK,
@@ -231,13 +236,13 @@ class DeliverResponseContractTest {
             toolCallId = "call_del",
             toolName = DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
             toolStatus = ToolOutcomeStatus.SUCCEEDED,
-            content = DeliverResponseProtocol.DELIVERY_RESULT,
+            content = DeliverResponseProtocol.DELIVERY_RECEIPT,
         )
 
         val records = SummaryRecords.from("", listOf(user) + prelude + listOf(assistant, receipt), emptyList(), emptySet())
         assertTrue(records.archive.contains("Actual delivered reply content."))
         assertFalse(records.archive.contains(DeliverResponseProtocol.READ_REQUIREMENTS_TOOL))
         assertFalse(records.archive.contains(DeliverResponseProtocol.REQUEST_APPROVAL_TOOL))
-        assertFalse(records.archive.contains(DeliverResponseProtocol.DELIVERY_RESULT))
+        assertFalse(records.archive.contains(DeliverResponseProtocol.DELIVERY_RECEIPT))
     }
 }

@@ -93,8 +93,9 @@ private fun LazyListState.endOverflow(lastId: String): Int? {
     return (last.offset + last.size + layout.afterContentPadding - layout.viewportEndOffset).coerceAtLeast(0)
 }
 
-private fun List<AgentMessage>.latestReply() = lastOrNull { it.role == MessageRole.ASSISTANT }
-    ?.let { ReplyMarker(it.id, it.content.length) }
+private fun List<AgentMessage>.latestReply(timeline: ToolTimeline) =
+    lastOrNull { it.role == MessageRole.ASSISTANT && timeline.prelude(it) == null }
+        ?.let { ReplyMarker(it.id, it.content.length) }
 
 /** Use stable message IDs as LazyColumn item keys, and apply [LocalMessageNavigation.gestureModifier] to the list. */
 @Composable
@@ -117,7 +118,7 @@ internal fun rememberMessageNavigation(
     val list = navigation.listState
     val currentMessages by rememberUpdatedState(messages)
     val currentTimeline by rememberUpdatedState(timeline)
-    val reply by rememberUpdatedState(remember(messages) { messages.latestReply() })
+    val reply by rememberUpdatedState(remember(messages, timeline) { messages.latestReply(timeline) })
     val currentSearch by rememberUpdatedState(searchMessageId)
     val searchLanded by rememberUpdatedState(onSearchLanded)
     LaunchedEffect(navigation, explicitOpen) {

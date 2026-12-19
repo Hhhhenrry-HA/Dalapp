@@ -93,7 +93,7 @@
     },
     {
       "name": "@hhhhenrry/dsh-plugin-deliver-response",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "dsh": [
         ">=0.3.0-rc.1 <0.4.0-0"
       ],
@@ -106,8 +106,8 @@
         "en": "Deliver final replies through deliver_response with configurable work requirements and Markdown presentation."
       },
       "recommended": false,
-      "file": "hhhhenrry-dsh-plugin-deliver-response-0.1.0-6c4f97def4ba0160926669e18fe945c9371bcfe5660fdebecbc5d4e5f5132ad4.tgz",
-      "sha256": "6c4f97def4ba0160926669e18fe945c9371bcfe5660fdebecbc5d4e5f5132ad4"
+      "file": "hhhhenrry-dsh-plugin-deliver-response-0.1.1-6d4a9f790cad7fb5edf11520fa9647ec08105c202c08ae1b934d3521fe7f1d1b.tgz",
+      "sha256": "6d4a9f790cad7fb5edf11520fa9647ec08105c202c08ae1b934d3521fe7f1d1b"
     }
   ]
 }

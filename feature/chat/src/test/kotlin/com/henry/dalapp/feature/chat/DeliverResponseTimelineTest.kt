@@ -29,7 +29,7 @@ class DeliverResponseTimelineTest {
             toolCallId = "del_1",
             toolName = DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
             toolStatus = ToolOutcomeStatus.SUCCEEDED,
-            content = DeliverResponseProtocol.DELIVERY_RESULT,
+            content = DeliverResponseProtocol.DELIVERY_RECEIPT,
         )
 
         val timeline = ToolTimeline(listOf(user) + prelude + listOf(assistant, receipt))
@@ -63,7 +63,7 @@ class DeliverResponseTimelineTest {
             toolCallId = "d1",
             toolName = DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
             toolStatus = ToolOutcomeStatus.SUCCEEDED,
-            content = DeliverResponseProtocol.DELIVERY_RESULT,
+            content = DeliverResponseProtocol.DELIVERY_RECEIPT,
         )
 
         val timeline = ToolTimeline(listOf(assistant, readReceipt, deliverReceipt))

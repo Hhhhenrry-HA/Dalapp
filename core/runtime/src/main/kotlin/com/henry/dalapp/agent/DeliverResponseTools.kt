@@ -35,7 +35,7 @@ fun createDeliverResponseTools(config: DeliverResponseConfig): List<AgentTool> {
         override suspend fun execute(arguments: JsonObject): ToolExecutionResult =
             ToolExecutionResult(
                 status = ToolOutcomeStatus.SUCCEEDED,
-                contentJson = DeliverResponseProtocol.READ_RESULT,
+                contentJson = DeliverResponseProtocol.READ_RECEIPT,
             )
     }
 
@@ -50,7 +50,7 @@ fun createDeliverResponseTools(config: DeliverResponseConfig): List<AgentTool> {
         override suspend fun execute(arguments: JsonObject): ToolExecutionResult =
             ToolExecutionResult(
                 status = ToolOutcomeStatus.SUCCEEDED,
-                contentJson = DeliverResponseProtocol.APPROVAL_RESULT,
+                contentJson = DeliverResponseProtocol.APPROVAL_RECEIPT,
             )
     }
 
@@ -83,15 +83,12 @@ fun createDeliverResponseTools(config: DeliverResponseConfig): List<AgentTool> {
             if (DeliverResponseProtocol.extractBody(arguments) == null) {
                 return ToolExecutionResult(
                     status = ToolOutcomeStatus.FAILED,
-                    contentJson = buildJsonObject {
-                        put("ok", JsonPrimitive(false))
-                        put("error", JsonPrimitive(DeliverResponseProtocol.DELIVERY_INVALID_BODY_ERROR))
-                    }.toString(),
+                    contentJson = DeliverResponseProtocol.INVALID_BODY_RECEIPT,
                 )
             }
             return ToolExecutionResult(
                 status = ToolOutcomeStatus.SUCCEEDED,
-                contentJson = DeliverResponseProtocol.DELIVERY_RESULT,
+                contentJson = DeliverResponseProtocol.DELIVERY_RECEIPT,
             )
         }
     }

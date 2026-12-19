@@ -99,7 +99,7 @@ class DelegationCardProjectionTest {
         val deliver = ToolCall("deliver", DeliverResponseProtocol.DELIVER_RESPONSE_TOOL, """{"body":"Handed off."}""")
         val reply = batch.copy(toolCalls = listOf(research, deliver))
         val delivered = AgentMessage(role = MessageRole.TOOL, toolCallId = deliver.id, toolName = deliver.name,
-            toolStatus = ToolOutcomeStatus.SUCCEEDED, content = DeliverResponseProtocol.DELIVERY_RESULT)
+            toolStatus = ToolOutcomeStatus.SUCCEEDED, content = DeliverResponseProtocol.DELIVERY_RECEIPT)
         val timeline = ToolTimeline(listOf(reply, researchReceipt, delivered))
         assertEquals(listOf(reply), timeline.rows)
         assertEquals("Handed off.", timeline.deliveredBody(reply))

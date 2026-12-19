@@ -53,24 +53,6 @@ interface ConversationDao {
         query: String, deliveryTool: String, beforeTime: Long?, beforeId: String?, pageSize: Int,
     ): List<MessageSearchCandidate>
 
-    @Query(
-        """
-        SELECT a.id AS assistantId, n.id, n.position, n.role,
-               CASE WHEN n.role = 'NOTICE' THEN n.content ELSE '' END AS content,
-               n.toolCallsJson, n.toolCallId, n.toolName, n.toolStatus
-        FROM messages a JOIN messages n ON (
-            n.id IN (SELECT p.id FROM messages p
-                     WHERE p.conversationId = a.conversationId AND p.position < a.position
-                     ORDER BY p.position DESC LIMIT 3)
-            OR n.id IN (SELECT p.id FROM messages p
-                        WHERE p.conversationId = a.conversationId AND p.position > a.position
-                        ORDER BY p.position ASC LIMIT 3)
-        )
-        WHERE a.id IN (:assistantIds)
-        """,
-    )
-    suspend fun searchPreludeNeighbors(assistantIds: List<String>): List<MessageSearchNeighbor>
-
     // Bound each batch by its next non-notice message other than a receipt. Never load tool output here.
     @Query(
         """

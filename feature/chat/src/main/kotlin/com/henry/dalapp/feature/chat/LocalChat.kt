@@ -835,15 +835,17 @@ class LocalChat(
             workspaceSummary = env.tools.description,
             skillCatalog = SkillActivationProjector.buildCatalogPrompt(skillCatalog.skills.value),
             isFirstRun = turn?.scheduled == null && turn?.delegation == null && history.size <= 1,
-            deliverResponseActive = DeliverResponseProtocol.isActive(currentSettings.deliverResponse, preset),
             supportsTools = preset.supportsTools,
             hasMemory = persona.memory != null,
         )
-        return when {
+        val prompt = when {
             turn?.scheduled != null -> base + turn.scheduled.context()
             turn?.delegation != null -> base + "\n\n[助手委托]\n本轮任务来自另一位助手。你的最终答复会作为结果返回给委托方。只交付与任务有关的结论和证据，保留私有记忆和无关对话。"
             else -> base
         }
+        return if (DeliverResponseProtocol.isActive(currentSettings.deliverResponse, preset)) {
+            DeliverResponseProtocol.systemPrompt(prompt)
+        } else prompt
     }
 
     private fun toolsFor(

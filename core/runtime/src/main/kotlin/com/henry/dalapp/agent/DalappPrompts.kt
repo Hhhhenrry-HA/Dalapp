@@ -30,7 +30,6 @@ object DalappPrompts {
         workspaceSummary: String = "",
         skillCatalog: String = "",
         isFirstRun: Boolean = false,
-        deliverResponseActive: Boolean = false,
         supportsTools: Boolean = true,
         hasMemory: Boolean = true,
     ): String = buildString {
@@ -63,10 +62,6 @@ object DalappPrompts {
         if (skillCatalog.isNotBlank()) {
             append("\n\n[可用技能目录]\n")
             append(skillCatalog.trim())
-        }
-        if (deliverResponseActive) {
-            append("\n\n[答复交付]\n")
-            append(DeliverResponseProtocol.SYSTEM_INSTRUCTION)
         }
         if (isFirstRun && profile == ResidentProfile() && directory.isEmpty) {
             append("\n\n")

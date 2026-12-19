@@ -209,6 +209,19 @@ class ModelRetryTest {
         assertTrue(events.none { it is AgentRunEvent.AssistantCommitted })
     }
 
+    @Test fun emptyAnswerWithDeliveryToolsIsAskedToDeliver() = runTest {
+        val tools = ToolRegistry(createDeliverResponseTools(DeliverResponseConfig(enabled = true)))
+        val requests = mutableListOf<LlmChatRequest>()
+        val result = run(adapter { request, _ ->
+            requests += request
+            if (requests.size == 1) LlmChatResult("", requestLog = log(200))
+            else LlmChatResult("", toolCalls = listOf(ToolCall("d", DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
+                """{"body":"done"}""")), requestLog = log(200))
+        }, tools = tools)
+        assertTrue(DeliverResponseProtocol.DELIVERY_FINAL_STEP in requests.last().messages.last().content)
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, result.last().toolStatus)
+    }
+
     @Test fun permanentFailureAfterPartialOutputIsNeverReplayed() = runTest {
         val error = failure(403)
         assertSame(error, runCatching { run(adapter { _, emit -> emit(StreamDraft("partial")); throw error }) }.exceptionOrNull())

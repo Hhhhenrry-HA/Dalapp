@@ -72,26 +72,14 @@ private suspend fun ConversationDao.collectMatches(
     val assistants = candidates.filter { it.hit.role == MessageRole.ASSISTANT.name }.associate { (hit, raw) ->
         hit.messageId to AgentMessage(id = hit.messageId, role = MessageRole.ASSISTANT, content = hit.content, toolCalls = decodeCalls(raw))
     }
-    val preludeIds = assistants.filterValues {
-        when (it.toolCalls.singleOrNull()?.name) {
-            DeliverResponseProtocol.READ_REQUIREMENTS_TOOL, DeliverResponseProtocol.REQUEST_APPROVAL_TOOL -> true
-            else -> false
-        }
-    }.keys.toList()
     val deliveryIds = assistants.filterValues { msg ->
         msg.toolCalls.any { it.name == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL }
     }.keys.toList()
-    val neighbors = if (preludeIds.isEmpty()) emptyMap() else searchPreludeNeighbors(preludeIds).groupBy { it.assistantId }
     val receipts = if (deliveryIds.isEmpty()) emptyMap() else searchDeliveryReceipts(deliveryIds).groupBy { it.assistantId }
     for ((hit, _) in candidates) {
         currentCoroutineContext().ensureActive()
         val assistant = assistants[hit.messageId]
-        val nearby = neighbors[hit.messageId]
-        if (assistant != null && nearby != null) {
-            val rows = nearby.map { it.position to it.toMessage() } + (hit.position to assistant)
-            val history = rows.sortedBy { it.first }.map { it.second }
-            if (DeliverResponseProtocol.findPreludeContaining(history, hit.messageId) != null) continue
-        }
+        if (assistant != null && DeliverResponseProtocol.isPreludeCall(assistant)) continue
         val batch = receipts[hit.messageId]
         val readable = if (assistant != null && batch != null) {
             val paired = ToolReceipts(listOf(assistant) + batch.map { it.toMessage() })

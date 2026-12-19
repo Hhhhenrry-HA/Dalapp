@@ -410,7 +410,10 @@ fun ChatScreen(
                                     val activity = remember(timeline, msg.id, state.isGenerating, state.runningToolCall, state.pendingApproval) {
                                         timeline.activity(msg, state.isGenerating, state.runningToolCall?.id, state.pendingApproval?.call?.id)
                                     }
-                                    when (msg.role) {
+                                    val prelude = timeline.prelude(msg)
+                                    if (prelude != null) {
+                                        DeliveryPreludeBar(prelude = prelude, onInspect = { navigation.followEnd = false })
+                                    } else when (msg.role) {
                                         MessageRole.USER -> Column {
                                             UserBubble(
                                                 message = msg,
@@ -489,20 +492,12 @@ fun ChatScreen(
                                         MessageRole.CHECKPOINT -> CheckpointDividerCard(message = msg)
 
                                         MessageRole.NOTICE -> {
-                                            val prelude = timeline.prelude(msg)
-                                            if (prelude != null) {
-                                                DeliveryPreludeBar(
-                                                    prelude = prelude,
-                                                    onInspect = { navigation.followEnd = false },
-                                                )
-                                            } else {
-                                                val question = if (msg.isError && index == displayMessages.lastIndex) {
-                                                    displayMessages.take(index).lastOrNull { it.role == MessageRole.USER }
-                                                } else null
-                                                NoticeBanner(msg, if (canSubmit && question?.id == latestReplaceable) question else null,
-                                                    onRetry = { regenerate = it },
-                                                    onEdit = { editingMessage = it; editDraft = it.content })
-                                            }
+                                            val question = if (msg.isError && index == displayMessages.lastIndex) {
+                                                displayMessages.take(index).lastOrNull { it.role == MessageRole.USER }
+                                            } else null
+                                            NoticeBanner(msg, if (canSubmit && question?.id == latestReplaceable) question else null,
+                                                onRetry = { regenerate = it },
+                                                onEdit = { editingMessage = it; editDraft = it.content })
                                         }
 
                                         MessageRole.TOOL -> ToolActivityBar(

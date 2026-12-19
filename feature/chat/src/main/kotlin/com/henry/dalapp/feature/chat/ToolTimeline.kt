@@ -28,13 +28,13 @@ internal class ToolTimeline(history: List<AgentMessage>) {
             val matchedPrelude = DeliverResponseProtocol.matchPreludeAt(history, i)
             if (matchedPrelude != null) {
                 group = null
-                val anchorId = matchedPrelude.checklist.id
-                preludes[anchorId] = matchedPrelude
-                add(matchedPrelude.checklist)
+                val anchor = matchedPrelude.readAssistant
+                preludes[anchor.id] = matchedPrelude
+                add(anchor)
                 for (id in matchedPrelude.ids) {
-                    if (id != anchorId) anchors[id] = anchorId
+                    if (id != anchor.id) anchors[id] = anchor.id
                 }
-                i += 5
+                i += matchedPrelude.messages.size
                 continue
             }
             val message = history[i++]

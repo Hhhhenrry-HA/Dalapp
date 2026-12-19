@@ -70,7 +70,7 @@ class ContextBudgetTest {
         assertTrue(model.requests.isNotEmpty())
         assertTrue(model.requests.all { summary ->
             summary.messages.none { question.content in it.content || "test1234" in it.content ||
-                DeliverResponseProtocol.CHECKLIST_TEXT in it.content || DeliverResponseProtocol.READ_RESULT in it.content }
+                DeliverResponseProtocol.DELIVERY_CHECKLIST in it.content || DeliverResponseProtocol.READ_RESULT in it.content }
         })
     }
 

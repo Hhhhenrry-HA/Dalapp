@@ -91,7 +91,7 @@ class DeliverResponseRepositoryTest {
             toolCallId = "del_new",
             toolName = DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
             toolStatus = ToolOutcomeStatus.SUCCEEDED,
-            content = DeliverResponseProtocol.DELIVERY_RESULT,
+            content = DeliverResponseProtocol.DELIVERY_RECEIPT,
         )
         repo.commitReply(id, newAssistant)
         repo.appendMessage(id, newReceipt)
@@ -127,7 +127,7 @@ class DeliverResponseRepositoryTest {
             toolCallId = "del_srch",
             toolName = DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
             toolStatus = ToolOutcomeStatus.SUCCEEDED,
-            content = DeliverResponseProtocol.DELIVERY_RESULT,
+            content = DeliverResponseProtocol.DELIVERY_RECEIPT,
         )
         repo.commitReply(id, assistant)
         repo.appendMessage(id, receipt)
@@ -138,8 +138,8 @@ class DeliverResponseRepositoryTest {
         assertEquals(assistant.id, hits[0].messageId)
         assertEquals("UniqueKeywordAlpha in delivered reply", hits[0].content)
         assertTrue(repo.searchMessages(DeliverResponseProtocol.DELIVER_RESPONSE_TOOL).isEmpty())
-        assertTrue(repo.searchMessages(prelude[1].content).isEmpty())
-        assertTrue(repo.searchMessages(prelude[3].content).isEmpty())
+        assertTrue(repo.searchMessages(prelude[0].content).isEmpty())
+        assertTrue(repo.searchMessages(prelude[2].content).isEmpty())
 
         repo.deleteMessage(id, assistant.id)
         assertEquals(listOf(question), repo.getMessages(id))
@@ -209,6 +209,6 @@ class DeliverResponseRepositoryTest {
     private fun deliverySearchReceipt(status: ToolOutcomeStatus = ToolOutcomeStatus.SUCCEEDED) = AgentMessage(
         role = MessageRole.TOOL, toolCallId = "reused-provider-id",
         toolName = DeliverResponseProtocol.DELIVER_RESPONSE_TOOL, toolStatus = status,
-        content = if (status == ToolOutcomeStatus.FAILED) "failure receipt detail" else DeliverResponseProtocol.DELIVERY_RESULT,
+        content = if (status == ToolOutcomeStatus.FAILED) "failure receipt detail" else DeliverResponseProtocol.DELIVERY_RECEIPT,
     )
 }

@@ -15,7 +15,7 @@ internal class SummaryRecords private constructor(val previous: String, val arch
                     val prelude = DeliverResponseProtocol.matchPreludeAt(captured, i)
                     if (prelude != null) {
                         addAll(prelude.ids)
-                        i += 5
+                        i += prelude.messages.size
                     } else {
                         i++
                     }

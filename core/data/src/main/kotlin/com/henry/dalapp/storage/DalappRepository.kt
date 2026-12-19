@@ -752,8 +752,8 @@ class DalappRepository(
         } else if (target.role == MessageRole.ASSISTANT.name) {
             val receipts = ToolReceipts(domainHistory)
             receipts[messageId].values.mapTo(pairedIds) { it.id }
-            val precedingPrelude = if (targetIndex >= 5) {
-                com.henry.dalapp.agent.DeliverResponseProtocol.matchPreludeAt(domainHistory, targetIndex - 5)
+            val precedingPrelude = if (targetIndex >= 4) {
+                com.henry.dalapp.agent.DeliverResponseProtocol.matchPreludeAt(domainHistory, targetIndex - 4)
             } else null
             if (precedingPrelude != null) {
                 val tailAssistant = domainHistory.drop(targetIndex + 1)

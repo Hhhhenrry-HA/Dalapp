@@ -3,6 +3,8 @@ package com.henry.dalapp.ui.navigation
 import androidx.navigation3.runtime.NavKey
 import kotlinx.serialization.Serializable
 
+internal const val TASK_RUN_NOTIFICATION_PREFIX = "task-run:"
+
 /**
  * 类型化路由。以后需要带参数的页面（例如某个远程会话）直接写成 data class。
  * 返回栈最后一项是当前页面，第一项永远是 [Chat]。
@@ -23,6 +25,7 @@ sealed interface Route : NavKey {
     @Serializable data object Search : Route
     @Serializable data object Speech : Route
     @Serializable data object TaskAlerts : Route
+    @Serializable data class Tasks(val runId: String? = null) : Route
     @Serializable data object WebSearch : Route
     @Serializable data object ImageGeneration : Route
     @Serializable data object DeliverResponse : Route
@@ -49,6 +52,18 @@ class AppNavigator {
             returnToChat()
         } else {
             backStack.add(route)
+        }
+    }
+
+    /** Reuse the most recent task center entry rather than stacking two copies. */
+    fun openTaskRun(runId: String) {
+        val target = Route.Tasks(runId)
+        val index = backStack.indexOfLast { it is Route.Tasks }
+        if (index < 0) {
+            navigate(target)
+        } else {
+            while (backStack.lastIndex > index) backStack.removeAt(backStack.lastIndex)
+            if (backStack[index] != target) backStack[index] = target
         }
     }
 

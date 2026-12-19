@@ -85,6 +85,15 @@ interface AppGraph : ViewModelGraph {
     @Provides @SingleIn(AppScope::class) fun notifications(app: Application): com.henry.dalapp.session.TaskAlerts =
         com.henry.dalapp.TaskNotifications(app)
 
+    val localChat: com.henry.dalapp.feature.chat.LocalChat
+    val executionEnvironments: ExecutionEnvironments
+    val taskController: com.henry.dalapp.tasks.TaskController
+
+    @Provides @SingleIn(AppScope::class)
+    fun scheduledTasks(app: Application, repo: DalappRepository, generation: GenerationState, scope: CoroutineScope,
+                       alerts: com.henry.dalapp.session.TaskAlerts, messages: UiMessages): com.henry.dalapp.tasks.TaskController =
+        com.henry.dalapp.tasks.AndroidTasks(app, repo.taskStore, generation, scope, alerts as com.henry.dalapp.TaskNotifications, messages)
+
     val generationHost: com.henry.dalapp.session.GenerationHost
     @Provides @SingleIn(AppScope::class)
     fun generationHost(app: Application): com.henry.dalapp.session.GenerationHost = com.henry.dalapp.GenerationServiceHost(app)

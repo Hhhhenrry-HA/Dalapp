@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.ui.semantics.semantics
@@ -72,6 +73,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.env.EnvironmentKind
+import com.henry.dalapp.feature.chat.R as ChatR
 import com.henry.dalapp.feature.remote.ModeSwitcher
 import com.henry.dalapp.feature.remote.RemoteConnection
 import com.henry.dalapp.feature.remote.RemoteConnectionState
@@ -172,6 +174,7 @@ internal fun DalappDrawerContent(
             }
 
             if (remote == null) {
+                LocalTasksButton { onNavigate(Route.Tasks()) }
                 EnvironmentButton(state, { onNavigate(Route.Environments) }, Modifier.fillMaxWidth())
             }
             Row(
@@ -197,6 +200,22 @@ private fun SectionLabel(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(start = 12.dp, top = 12.dp, bottom = 4.dp).semantics { heading() },
     )
+}
+
+@Composable
+private fun LocalTasksButton(onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = DalappSpacing.TouchTarget).padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(Icons.Rounded.Schedule, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+        Text(stringResource(ChatR.string.local_tasks_title), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Icon(Icons.Rounded.ChevronRight, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+    }
 }
 
 @Composable

@@ -17,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -35,8 +36,11 @@ internal fun TaskNotificationSettings(notifications: TaskNotifications, onBack: 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         notifications.refreshPermission()
     }
+    var restricted by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     LifecycleResumeEffect(notifications) {
         notifications.refreshPermission()
+        restricted = Build.VERSION.SDK_INT >= 28 &&
+            context.getSystemService(android.app.ActivityManager::class.java).isBackgroundRestricted
         onPauseOrDispose { }
     }
     SubPageScaffold(stringResource(R.string.task_notifications_title), onBack) { padding ->
@@ -62,6 +66,20 @@ internal fun TaskNotificationSettings(notifications: TaskNotifications, onBack: 
                     context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                         .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
                 }) { Text(stringResource(R.string.task_notifications_system)) }
+            }
+            if (enabled && permitted) {
+                TextButton(onClick = {
+                    notifications.ensureChannels()
+                    context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                }) { Text(stringResource(R.string.task_notifications_channels)) }
+            }
+            if (restricted) {
+                Text(stringResource(R.string.task_notifications_background), color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = {
+                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.fromParts("package", context.packageName, null)))
+                }) { Text(stringResource(R.string.task_notifications_info)) }
             }
             Text(stringResource(R.string.task_notifications_limit), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }

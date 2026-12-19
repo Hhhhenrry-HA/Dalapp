@@ -87,6 +87,10 @@ class ExecutionEnvironments(
 
     fun forTurn(selectedId: String?) = AssistantWorkspaces(repo, phone, selectedId, sshEnvironments.value)
 
+    // On a worker cold start the UI projection can still be its initial empty list.
+    suspend fun forScheduledTurn(selectedId: String?) =
+        AssistantWorkspaces(repo, phone, selectedId, repo.observeSshEnvironments().first())
+
     private var cachedSsh: SshRemoteWorkspace? = null
 
     @Synchronized

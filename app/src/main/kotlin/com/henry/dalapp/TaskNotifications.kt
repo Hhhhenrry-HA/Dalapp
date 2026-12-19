@@ -27,7 +27,7 @@ internal sealed interface TaskNotificationTarget {
     data class Remote(val deviceKey: String, override val sessionId: String) : TaskNotificationTarget
 }
 
-internal enum class TaskNoticeKind { COMPLETION, REMOTE_ENDED, REMOTE_ERROR, APPROVAL, INPUT }
+internal enum class TaskNoticeKind { COMPLETION, REMOTE_ENDED, REMOTE_ERROR, APPROVAL, INPUT, FAILURE, REMINDER, CHANGE }
 
 internal class TaskNotifications(context: Context) : TaskAlerts {
     private val app = context.applicationContext
@@ -62,17 +62,26 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
 
     override fun localCompleted(sessionId: String, runId: String) =
         post(TaskNotificationTarget.Local(sessionId), TaskNoticeKind.COMPLETION, runId)
+    override fun localFailed(sessionId: String, runId: String) =
+        post(TaskNotificationTarget.Local(sessionId), TaskNoticeKind.FAILURE, runId)
     override fun localApprovalRequested(sessionId: String, requestId: String) =
         post(TaskNotificationTarget.Local(sessionId), TaskNoticeKind.APPROVAL, requestId)
     override fun localApprovalResolved(sessionId: String, requestId: String) =
         dismiss(TaskNotificationTarget.Local(sessionId), TaskNoticeKind.APPROVAL, requestId)
 
     @SuppressLint("MissingPermission")
-    @Synchronized fun post(target: TaskNotificationTarget, kind: TaskNoticeKind, eventId: String) {
+    @Synchronized fun post(target: TaskNotificationTarget, kind: TaskNoticeKind, eventId: String,
+                           reminder: com.henry.dalapp.tasks.TaskRun? = null) {
         if (!validTaskId(target.sessionId) || !validTaskId(eventId)) return
         val tag = noticeTag(target, kind, eventId)
-        if (!enabled.value || !permitted() || seen.put(tag, Unit) != null) return
-        val channel = if (kind == TaskNoticeKind.APPROVAL || kind == TaskNoticeKind.INPUT) ATTENTION else FINISHED
+        if (!enabled.value || !permitted() || tag in seen) return
+        val channel = when (kind) {
+            TaskNoticeKind.APPROVAL, TaskNoticeKind.INPUT -> ATTENTION
+            TaskNoticeKind.FAILURE, TaskNoticeKind.REMOTE_ERROR -> FAILED
+            TaskNoticeKind.REMINDER -> REMINDERS
+            TaskNoticeKind.CHANGE -> CHANGES
+            else -> FINISHED
+        }
         if (target is TaskNotificationTarget.Remote && channel == ATTENTION) {
             // Remember an unresolved slot across document and process restarts.
             // Persist only bounded opaque tags. A confirmed clear re-arms the slot.
@@ -80,12 +89,14 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
             if (tag in recent) return
             prefs.edit().putString(REMOTE_PENDING_SEEN, (recent + tag).takeLast(128).joinToString(",")).apply()
         }
-        val channelName = if (channel == ATTENTION) R.string.task_notifications_attention else R.string.task_notifications_finished
-        manager.createNotificationChannel(NotificationChannel(channel, app.getString(channelName), NotificationManager.IMPORTANCE_DEFAULT))
+        ensureChannels()
         val launch = launchIntent(target, tag)
         val localApproval = target is TaskNotificationTarget.Local && kind == TaskNoticeKind.APPROVAL
         val title = when (kind) {
             TaskNoticeKind.COMPLETION -> R.string.task_notice_completed
+            TaskNoticeKind.FAILURE -> R.string.task_notice_failed
+            TaskNoticeKind.CHANGE -> R.string.task_notice_change
+            TaskNoticeKind.REMINDER -> R.string.task_notice_reminder
             TaskNoticeKind.REMOTE_ENDED -> R.string.task_notice_remote_ended
             TaskNoticeKind.REMOTE_ERROR -> R.string.task_notice_remote_error
             TaskNoticeKind.APPROVAL -> if (localApproval) R.string.generation_approval_title else R.string.task_notice_approval
@@ -93,6 +104,7 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
         }
         val body = when {
             localApproval -> R.string.generation_approval_body
+            target is TaskNotificationTarget.Local && target.sessionId.startsWith(com.henry.dalapp.ui.navigation.TASK_RUN_NOTIFICATION_PREFIX) -> R.string.task_notice_run_body
             target is TaskNotificationTarget.Local -> R.string.task_notice_local_body
             else -> R.string.task_notice_remote_body
         }
@@ -104,9 +116,20 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
+            .apply {
+                if (kind == TaskNoticeKind.REMINDER && reminder != null) {
+                    setPublicVersion(Notification.Builder(app, channel)
+                        .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                        .setContentTitle(app.getString(title)).setContentText(app.getString(body)).build())
+                    setContentTitle(reminder.title)
+                    setContentText(reminder.detail)
+                    setStyle(Notification.BigTextStyle().bigText(reminder.detail))
+                }
+            }
             .build()
         try {
             manager.notify(tag, 0, notice)
+            seen[tag] = Unit
         } catch (_: SecurityException) {
             // Android may revoke permission after the check.
         }
@@ -165,7 +188,20 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
         return target.takeIf { MessageDigest.isEqual(signature.encodeToByteArray(), expected.encodeToByteArray()) }
     }
 
+    fun ensureChannels() {
+        manager.createNotificationChannels(listOf(
+            ATTENTION to R.string.task_notifications_attention,
+            FINISHED to R.string.task_notifications_finished,
+            FAILED to R.string.task_notifications_failed,
+            REMINDERS to R.string.task_notice_reminder,
+            CHANGES to R.string.task_notifications_changes,
+        ).map { (id, label) -> NotificationChannel(id, app.getString(label), NotificationManager.IMPORTANCE_DEFAULT) })
+    }
+
     companion object {
+        private const val FAILED = "task_failure"
+        private const val REMINDERS = "task_reminder"
+        private const val CHANGES = "task_change"
         private const val CLICK_KEY = "notification_click_key"
         private const val SIGNATURE = "task.signature"
         private const val REMOTE_PENDING_SEEN = "remote_pending_seen"

@@ -51,6 +51,9 @@ internal fun profileChangesText(fields: JsonObject): String {
 
 @Composable
 private fun toolActionName(name: String): String = when (name) {
+    com.henry.dalapp.tasks.LIST_TASKS -> stringResource(R.string.local_tasks_list)
+    com.henry.dalapp.tasks.SCHEDULE_TASK -> stringResource(R.string.local_tasks_manage)
+    REPORT_TASK -> stringResource(R.string.local_tasks_report)
     UpdateProfileTool.TOOL_NAME -> stringResource(R.string.tool_update_profile)
     com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME -> stringResource(R.string.plan_update)
     ToolNames.READ -> stringResource(R.string.tool_read)

@@ -1031,6 +1031,7 @@ private fun ToolApprovalInlineCard(
         else -> action
     }
     val detail = when {
+        call.name == com.henry.dalapp.tasks.SCHEDULE_TASK && preview != null -> taskChangePreview(preview)
         profile != null -> stringResource(R.string.tool_profile_confirm) + "\n\n" + profileChangesText(profile)
         proposal != null -> {
             val effect = stringResource(if (proposal.update) R.string.skill_confirm_keep else R.string.skill_confirm_off)
@@ -1063,7 +1064,7 @@ private fun ToolApprovalInlineCard(
     }
     val hasFullRequest = file != null || (shell && args != null)
     val remoteReview = target != null && target.id != LOCAL_WORKSPACE_ID
-    val reviewInDialog = proposal != null || profile != null || remoteReview
+    val reviewInDialog = proposal != null || profile != null || remoteReview || call.name == com.henry.dalapp.tasks.SCHEDULE_TASK
     var showDetails by remember(approval) { mutableStateOf(reviewInDialog) }
     var rawRequest by remember(approval, showDetails) { mutableStateOf(false) }
     if (compact || reviewInDialog) {

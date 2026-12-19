@@ -1,7 +1,16 @@
 <resources>
     <string name="task_notifications_title">任务通知</string>
     <string name="task_notifications_switch">接收任务通知</string>
-    <string name="task_notifications_note">提醒本机任务完成、远程任务结束，以及需要审批或输入的请求。</string>
+    <string name="task_notifications_note">接收定时提醒、主动检查结果、任务完成与异常，以及需要审批或输入的请求。</string>
+    <string name="task_notice_failed">任务未完成，请查看记录</string>
+    <string name="task_notice_change">你关注的事情有新进展</string>
+    <string name="task_notice_reminder">定时提醒</string>
+    <string name="task_notice_run_body">点击查看执行记录</string>
+    <string name="task_notifications_background">系统限制了应用在后台运行，定时任务可能延迟。可在应用信息里查看电池设置。</string>
+    <string name="task_notifications_info">打开应用信息</string>
+    <string name="task_notifications_channels">选择要接收的通知类型和声音</string>
+    <string name="task_notifications_failed">任务异常</string>
+    <string name="task_notifications_changes">主动检查</string>
     <string name="task_notifications_limit">本机任务的后台状态会显示是否正等待工具审批。开启任务通知后，还会单独提醒。强制停止应用会中断本机任务；远程通知仅跟随当前保留的设备连接。</string>
     <string name="task_notifications_blocked">Android 通知权限未开启。</string>
     <string name="task_notifications_system">打开系统通知设置</string>

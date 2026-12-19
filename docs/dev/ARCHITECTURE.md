@@ -15,13 +15,19 @@
 - `LocalChat` 每轮从同一份 `AppSettings` 为 `DalappPrompts` 和 `UpdateProfileTool` 取得 `ResidentProfile`。手动编辑与工具都通过 `AppPreferencesStore.replaceResidentProfile` 比较并写入。目录由 `MarkdownMemoryRepository.directory` 在文件锁内枚举已发布路径、按需检查有限长度的文件头，再由 `MemoryDirectory` 排序和控制预算。聊天只观察索引变更信号，正文走原有文件工具、消息入库和 `HistoryProjector` 回放，见[决策 #81](DECISIONS.md#81-稳定的记忆目录与按需读取2026-12-18)。
 - `:core:data` 的 `WorkspaceImageSnapshot` 按本次运行管理读图附件，由 `LocalChat` 在回执写入后交接。`:core:model` 配对工具回执，`:core:llm` 的 `RequestImages` 先为本次请求规划图片，各协议再按原批次回放。文件交付另走成功回执中的本机工作区标记，工具与交付共用 `:core:model` 的 `WorkspacePath`，点开时再由 `FileDeliveryDialog` 核验并复制当前文件。资源与恢复边界见[决策 #80](DECISIONS.md#80-文件并发保护与读图资源边界2026-12-18)。
 
+## 本机定时任务（2026-12-19）
+
+- `:core:data/tasks` 持有 `TaskSpec`、日历计算、`TaskController`、聊天管理工具和结果判定。`TaskStore` 与 `DalappRepository` 共用写锁；Room 8→9 新增计划与执行记录，保留最近 100 条终态和全部活动记录。计划版本与到期点防止重复领取，执行记录中的接续指纹只在两段交接时使用。接续从结果会话最后一问读取，校验整段消息身份、批次及回执，和会话运行日志在同一事务交接。历史被改动、会话删除或被备份覆盖时不从其他内容续跑。
+- `:app/tasks` 的 `AndroidTasks` 在写锁内登记计划对应的系统请求，再由仓库提交版本。应用进前台时核对 Room 与系统队列，`ScheduledTaskWorker` 负责带回到期或接续标识。模型任务经过 `GenerationState` 进入同一个 `LocalChat`，让出窗口时释放聊天和 SSH 资源。提醒和 `ReleaseWatch` 不占用模型。`TaskNotifications` 按执行记录上的 `pendingNotice` 投递，处理后清除标记；将已签名的记录目标交给 `MainActivity`，审批目标仍是对应聊天。
+- `:feature:chat` 的任务中心、编辑器和聊天调用同一控制器。`ScheduledTurn` 管理本次模型上下文和检查报告，`LocalChat` 复用原有工具、审批和回执链路。约束、删除与验收见[决策 #84](DECISIONS.md#84-本机调度与前后台同权2026-12-19)。
+
 ## 移动端状态归属（2026-12-18）
 
 本机联网工具由 `:core:runtime` 的 `WebToolsClient` 按运行创建，`WebPageTools` 持有本轮临时网页；历史仍只经正常工具回执路径进入仓库。`:feature:chat` 的 `LastMainInput` 只参与用量展示，不进入压缩预算。详见[网页读取与续读](DECISIONS.md#70-本机网页读取与续读2026-12-18)和[实测输入与估算](DECISIONS.md#71-本机聊天的实测输入与估算2026-12-18)。
 
 本机入口分工见[功能入口与返回](MOBILE_UX.md#功能入口与返回)。`SettingsHubScreen` 中的 `settingsSections` 描述设置分组、目的路由和摘要。`MainActivity` 绑定页面与状态，聊天快捷入口和设置使用同一条目的路由。`AppNavigator` 以实际进入路径维护返回栈。`ShellViewModel` 继续持有版本检查与下载状态。
 
-本机聊天由进程单例 `LocalChat` 持有编辑器、阅读位置和运行归属，`ChatViewModel` 只提供页面入口，`DalappRepository` 通过 Room 管理持久状态。`GenerationState` 协调聊天与恢复备份。后台任务通过 `GenerationHost` 接入 `:app` 的 `GenerationService`，生命周期见[决策 #47](DECISIONS.md#47-本机任务的前台服务与状态归属2026-12-17)，事务边界见[决策 #37](DECISIONS.md#37-本机恢复与内容保护2026-12-16)。`DeviceHost` 管理设备选择与页面留存，`DevicePage` 管理各自的 WebView、连接提示和手动恢复。见[决策 #38](DECISIONS.md#38-设备页留存和断线2026-12-16)。
+本机聊天由进程单例 `LocalChat` 持有编辑器、阅读位置和运行归属，`ChatViewModel` 只提供页面入口，`DalappRepository` 通过 Room 管理持久状态。`GenerationState` 协调聊天与恢复备份。交互聊天通过 `GenerationHost` 接入 `:app` 的 `GenerationService`，生命周期见[决策 #47](DECISIONS.md#47-本机任务的前台服务与状态归属2026-12-17)，事务边界见[决策 #37](DECISIONS.md#37-本机恢复与内容保护2026-12-16)。`DeviceHost` 管理设备选择与页面留存，`DevicePage` 管理各自的 WebView、连接提示和手动恢复。见[决策 #38](DECISIONS.md#38-设备页留存和断线2026-12-16)。
 
 `ChatSpeech` 由 `LocalChat` 管理录音、草稿归属和朗读，离开页面时停止录音与播放；设置页与聊天页共享语音配置。`SpeechStore` 单独保管加密配置。`ContextTokens` 估算请求，`ContextBudget` 计算阈值，`CompactionRun` 在发送和工具续跑前确定归档范围。`SummaryWriter` 按压缩模型预算生成摘要，`HistoryProjector` 负责后续回放。详见[决策 #44](DECISIONS.md#44-本机上下文压缩2026-12-17)。`ReplyVersionDao` 保存候选步骤和历史版本，活动历史仍由 `ConversationDao` 管理。`FileDeliveryDialog` 统一处理已校验的工作区文件或远程下载副本。具体边界见[决策 #43](DECISIONS.md#43-本机对话与文件交付2026-12-17)。
 
@@ -46,7 +52,7 @@
 - 本机生成已由前台服务维持，进程中断后的恢复沿用[决策 #37](DECISIONS.md#37-本机恢复与内容保护2026-12-16)。
 - **消息搜索是 `LIKE` 全表扫描**；对话和消息一次全量读入内存；图片自己解码。
 - 没有 Baseline Profile；release 未开 R8（`isMinifyEnabled = false`）。
-原项目（`D:\rikkahub`）用了 Navigation 3、Paging 3、WorkManager、Coil 3、Baseline Profile、Koin，Dalapp 都没有。底层版本两边相同：AGP 9.4.0、Kotlin 2.4.21、Compose BOM 2026.09.00、Room 2.8.5。
+原项目（`D:\rikkahub`）使用的 Navigation 3 与 WorkManager 在 Dalapp 已分别接入导航与本机调度。Paging 3、Coil 3、Baseline Profile、Koin 仍未采用。底层版本两边相同：AGP 9.4.0、Kotlin 2.4.21、Compose BOM 2026.09.00、Room 2.8.5。
 
 ## 目标结构
 
@@ -72,7 +78,7 @@
 - 生成已接入前台服务，详见[决策 #47](DECISIONS.md#47-本机任务的前台服务与状态归属2026-12-17)。
 - 数据：消息搜索改 Room FTS；对话与消息用 Paging 3；图片用 Coil 3。
 - 性能：Baseline Profile、R8 full mode、Compose 稳定性配置。
-- 侧栏只留：新对话、搜索、对话列表、环境状态条、设置入口；其余进分组设置页。
+- 侧栏和设置分工按[功能入口与返回](MOBILE_UX.md#功能入口与返回)维护。
 
 ### 迁移顺序
 

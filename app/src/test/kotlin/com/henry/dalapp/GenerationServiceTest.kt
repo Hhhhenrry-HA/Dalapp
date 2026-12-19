@@ -116,6 +116,27 @@ class GenerationServiceTest {
         alerts.setEnabled(false)
     }
 
+    @Test fun scheduledResultUsesItsOwnSignedTargetAndDoesNotDuplicate() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val manager = app.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        val alerts = app.graph.taskAlerts as TaskNotifications
+        val run = TaskNotificationTarget.Local(com.henry.dalapp.ui.navigation.TASK_RUN_NOTIFICATION_PREFIX + "run-id")
+        alerts.setEnabled(false)
+        alerts.post(run, TaskNoticeKind.REMINDER, "run-id")
+        assertTrue(manager.activeNotifications.isEmpty())
+        alerts.setEnabled(true)
+        val reminder = com.henry.dalapp.tasks.TaskRun("run-id", "plan", "My reminder", 1L,
+            com.henry.dalapp.tasks.RunStatus.SUCCEEDED, detail = "Pick up parcel")
+        repeat(2) { alerts.post(run, TaskNoticeKind.REMINDER, "run-id", reminder) }
+        val note = manager.activeNotifications.single().notification
+        assertEquals(reminder.detail, note.extras.getCharSequence(android.app.Notification.EXTRA_TEXT))
+        assertNotEquals(reminder.detail, checkNotNull(note.publicVersion).extras.getCharSequence(android.app.Notification.EXTRA_TEXT))
+        val intent = shadowOf(note.contentIntent).savedIntent
+        assertEquals(run, alerts.target(intent))
+        alerts.setEnabled(false)
+        assertTrue(manager.activeNotifications.isEmpty())
+    }
+
     @Test fun approvalReleasesWakeLockAndResumeReacquiresIt() = runTest {
         backgroundScope.launch(Dispatchers.Main) {
             host.run(GenerationProgress("chat-approval")) { awaitCancellation() }

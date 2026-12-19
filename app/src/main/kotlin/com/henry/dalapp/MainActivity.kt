@@ -23,12 +23,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.ui.NavDisplay
 import com.henry.dalapp.feature.chat.ChatViewModel
 import com.henry.dalapp.feature.chat.LocalChat
+import com.henry.dalapp.feature.chat.RunningTaskChat
+import com.henry.dalapp.feature.chat.TaskCenterScreen
 import com.henry.dalapp.feature.remote.RemoteChatScreen
 import com.henry.dalapp.feature.remote.RemoteConnectScreen
 import com.henry.dalapp.feature.remote.RemoteViewModel
@@ -45,6 +48,7 @@ import com.henry.dalapp.feature.extensions.SkillsViewModel
 import com.henry.dalapp.feature.shell.ShellUiState
 import com.henry.dalapp.feature.shell.ShellViewModel
 import com.henry.dalapp.ui.navigation.Route
+import com.henry.dalapp.ui.navigation.TASK_RUN_NOTIFICATION_PREFIX
 import com.henry.dalapp.feature.settings.BackupScreen
 import com.henry.dalapp.feature.settings.ImageGenerationScreen
 import com.henry.dalapp.feature.settings.DeliverResponseSettingsScreen
@@ -71,6 +75,12 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     internal val taskNotifications get() = (application as DalappApplication).graph.taskAlerts as TaskNotifications
     internal var notificationTarget by mutableStateOf<TaskNotificationTarget?>(null)
+
+    override fun onStart() {
+        super.onStart()
+        val controller = (application as DalappApplication).graph.taskController
+        (controller as com.henry.dalapp.tasks.AndroidTasks).reconcile()
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -130,7 +140,9 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(localTarget) {
             if (localTarget != null) {
                 if (drawerState.isOpen && nav.current == Route.Chat) drawerState.close()
-                if (chat.openNotification(localTarget.sessionId)) shell.returnToChat()
+                if (localTarget.sessionId.startsWith(TASK_RUN_NOTIFICATION_PREFIX)) {
+                    nav.openTaskRun(localTarget.sessionId.removePrefix(TASK_RUN_NOTIFICATION_PREFIX))
+                } else if (chat.openNotification(localTarget.sessionId)) shell.returnToChat()
                 else chat.showToast("找不到这段对话，可能已经删除。")
                 if (notificationTarget == localTarget) notificationTarget = null
             }
@@ -263,6 +275,49 @@ class MainActivity : ComponentActivity() {
                         systemPreviewActive = source == SpeechSettingsPreviewSource,
                         onSystemPreview = { system.speak(SpeechSettingsPreviewSource, it, prefs.ttsSpeechRate) },
                         onStopSystemPreview = { if (system.speakingId.value == SpeechSettingsPreviewSource) system.stop() },
+                    )
+                }
+                entry<Route.Tasks> { taskRoute ->
+                    val graph = (application as DalappApplication).graph
+                    val chatState by chat.uiState.collectAsStateWithLifecycle()
+                    val owner by chat.taskChatOwner.collectAsStateWithLifecycle()
+                    val workspaces by graph.executionEnvironments.sshEnvironments.collectAsStateWithLifecycle()
+                    val enabled by taskNotifications.enabled.collectAsStateWithLifecycle()
+                    val permitted by taskNotifications.permission.collectAsStateWithLifecycle()
+                    LifecycleResumeEffect(taskNotifications) {
+                        taskNotifications.refreshPermission()
+                        onPauseOrDispose { }
+                    }
+                    TaskCenterScreen(
+                        controller = graph.taskController,
+                        models = chatState.providerProfiles.flatMap { it.toPresets() },
+                        workspaces = workspaces,
+                        currentModelId = chatState.activePreset?.id,
+                        currentWorkspaceId = shellState.settings.activeEnvironmentId,
+                        currentApproval = chatState.activeApprovalMode,
+                        runningChat = owner?.let { id ->
+                            RunningTaskChat(
+                                id = id,
+                                title = shellState.conversations.find { it.id == id }?.title?.takeIf(String::isNotBlank),
+                                awaitingApproval = if (id == chatState.currentConversation?.id) chatState.pendingApproval != null
+                                else id == chatState.busyElsewhere && chatState.waitingElsewhere,
+                            )
+                        },
+                        focusedRunId = taskRoute.runId,
+                        notificationsAvailable = enabled && permitted,
+                        onOpenNotifications = { shell.navigate(Route.TaskAlerts) },
+                        onOpenConversation = { id ->
+                            chat.openNotification(id).also { opened ->
+                                if (opened) {
+                                    if (remoteState != null) remote?.select(null)
+                                    shell.returnToChat()
+                                }
+                            }
+                        },
+                        onStopChat = { id ->
+                            (chat.taskChatOwner.value == id).also { isCurrent -> if (isCurrent) chat.stopTaskChat() }
+                        },
+                        onBack = shell::navigateBack,
                     )
                 }
                 entry<Route.TaskAlerts> {

@@ -71,6 +71,30 @@ class AppNavigatorTest {
     }
 
     @Test
+    fun openingRunReusesTaskCenterAndDoesNotReenterNotificationSettings() {
+        val nav = AppNavigator()
+        nav.navigate(Route.Tasks())
+        nav.navigate(Route.TaskAlerts)
+        nav.openTaskRun("run-1")
+        assertEquals(listOf(Route.Chat, Route.Tasks("run-1")), nav.backStack.toList())
+        nav.openTaskRun("run-1")
+        nav.openTaskRun("run-2")
+        assertEquals(listOf(Route.Chat, Route.Tasks("run-2")), nav.backStack.toList())
+        nav.back()
+        assertEquals(Route.Chat, nav.current)
+    }
+
+    @Test
+    fun openingRunFromAnotherPagePreservesItsBackDestination() {
+        val nav = AppNavigator()
+        nav.navigate(Route.Settings)
+        nav.openTaskRun("run-1")
+        assertEquals(Route.Tasks("run-1"), nav.current)
+        nav.back()
+        assertEquals(Route.Settings, nav.current)
+    }
+
+    @Test
     fun settingsAndChatShortcutsReturnToTheirOwnParent() {
         val nav = AppNavigator()
         nav.navigate(Route.Settings)

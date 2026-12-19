@@ -47,6 +47,10 @@ class TurnWorkspaces(
         require(defaultId == null || defaultId in names)
     }
 
+    fun publicTarget(id: String? = null): ToolWorkspace? = (id ?: defaultId)?.let { key ->
+        names[key]?.let { ToolWorkspace(key, it) }
+    }
+
     val description: String = buildJsonObject {
         put("defaultWorkspace", defaultId?.let(::JsonPrimitive) ?: JsonNull)
         put("workspaces", buildJsonArray {
@@ -78,7 +82,7 @@ class TurnWorkspaces(
                 override fun workspaceFor(arguments: JsonObject): ToolWorkspace? {
                     if ("scope" in arguments && (!fileScope || arguments["scope"].patchString() != WORKSPACE_SCOPE)) return null
                     val id = (if ("workspace" in arguments) arguments["workspace"].patchString() else defaultId) ?: return null
-                    return names[id]?.let { ToolWorkspace(id, it) }
+                    return publicTarget(id)
                 }
 
                 override suspend fun prepare(arguments: JsonObject): PreparedTool {

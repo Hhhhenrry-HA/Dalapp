@@ -1,0 +1,281 @@
+package com.henry.dalapp.tasks
+
+import androidx.room.Dao
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.Insert
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import androidx.room.Update
+import androidx.room.withTransaction
+import com.henry.dalapp.agent.AgentJson
+import com.henry.dalapp.storage.ConversationEntity
+import com.henry.dalapp.storage.DalappDatabase
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.encodeToString
+import java.time.DateTimeException
+import java.util.UUID
+
+@Entity(
+    tableName = "scheduled_tasks",
+    foreignKeys = [ForeignKey(
+        entity = ConversationEntity::class, parentColumns = ["id"], childColumns = ["conversationId"],
+        onDelete = ForeignKey.SET_NULL,
+    )],
+    indices = [Index(value = ["conversationId"], unique = true)],
+)
+internal data class TaskRow(
+    @PrimaryKey val id: String,
+    val revision: String,
+    val specJson: String,
+    val nextAt: Long?,
+    val manualAt: Long?,
+    val baseline: String?,
+    val conversationId: String?,
+) {
+    fun task() = ScheduledTask(id, revision, AgentJson.decodeFromString<TaskSpec>(specJson), nextAt, manualAt, baseline, conversationId)
+}
+
+@Entity(
+    tableName = "task_runs",
+    foreignKeys = [
+        ForeignKey(entity = TaskRow::class, parentColumns = ["id"], childColumns = ["taskId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = ConversationEntity::class, parentColumns = ["id"], childColumns = ["conversationId"], onDelete = ForeignKey.SET_NULL),
+    ],
+    indices = [Index(value = ["taskId", "status"]), Index("conversationId"), Index(value = ["startedAt", "id"])],
+)
+internal data class TaskRunRow(
+    @PrimaryKey val id: String,
+    val taskId: String,
+    val title: String,
+    val startedAt: Long,
+    val status: RunStatus,
+    val conversationId: String? = null,
+    val detail: String = "",
+    val finishedAt: Long? = null,
+    val cursor: String? = null,
+    val pendingNotice: TaskKind? = null,
+) {
+    fun run() = TaskRun(id, taskId, title, startedAt, status, conversationId, detail, finishedAt, cursor)
+}
+
+@Dao
+internal interface TaskDao {
+    @Query("SELECT * FROM scheduled_tasks ORDER BY COALESCE(manualAt, nextAt) IS NULL, COALESCE(manualAt, nextAt), id")
+    fun observeTasks(): Flow<List<TaskRow>>
+
+    // Ended rows are bounded on writes, so this includes every active run without a separate query.
+    @Query("SELECT * FROM task_runs ORDER BY startedAt DESC, id DESC")
+    fun observeRuns(): Flow<List<TaskRunRow>>
+
+    @Query("SELECT * FROM scheduled_tasks WHERE id = :id")
+    suspend fun getTask(id: String): TaskRow?
+
+    @Query("SELECT * FROM task_runs WHERE id = :id")
+    suspend fun getRun(id: String): TaskRunRow?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM task_runs WHERE taskId = :taskId AND status IN (:active))")
+    suspend fun isActive(taskId: String, active: List<RunStatus>): Boolean
+
+    @Insert suspend fun insert(row: TaskRow)
+    @Update suspend fun update(row: TaskRow)
+    @Insert suspend fun insert(row: TaskRunRow)
+    @Update suspend fun update(row: TaskRunRow)
+
+    @Query("DELETE FROM scheduled_tasks WHERE id = :id")
+    suspend fun delete(id: String)
+
+    @Query("UPDATE scheduled_tasks SET conversationId = :conversationId WHERE id = :taskId")
+    suspend fun linkTask(taskId: String, conversationId: String)
+
+    @Query("UPDATE task_runs SET conversationId = :conversationId WHERE id = :runId")
+    suspend fun linkRun(runId: String, conversationId: String)
+
+    @Query("UPDATE scheduled_tasks SET conversationId = NULL WHERE conversationId = :conversationId")
+    suspend fun detachTaskConversation(conversationId: String)
+
+    @Query("UPDATE task_runs SET conversationId = NULL WHERE conversationId = :conversationId")
+    suspend fun detachRunConversation(conversationId: String)
+
+    @Query("SELECT * FROM task_runs WHERE pendingNotice IS NOT NULL ORDER BY startedAt, id")
+    suspend fun pendingNotices(): List<TaskRunRow>
+
+    @Query("UPDATE task_runs SET pendingNotice = NULL WHERE id = :id")
+    suspend fun noticeHandled(id: String)
+
+    @Query("SELECT * FROM task_runs WHERE status IN (:statuses)")
+    suspend fun executing(statuses: List<RunStatus>): List<TaskRunRow>
+
+    @Query("""
+        DELETE FROM task_runs WHERE id IN (
+            SELECT id FROM task_runs WHERE status NOT IN (:active)
+            ORDER BY startedAt DESC, id DESC LIMIT -1 OFFSET :keep
+        )
+    """)
+    suspend fun trim(active: List<RunStatus>, keep: Int)
+}
+
+/** The plan and its consumed occurrence are persisted before the caller can start a task. */
+class TaskStore internal constructor(private val db: DalappDatabase, private val writeMutex: Mutex) {
+    private val dao = db.taskDao()
+    private var recovered = false
+
+    val tasks: Flow<List<ScheduledTask>> = dao.observeTasks().map { rows -> rows.map { it.task() } }
+    val runs: Flow<List<TaskRun>> = dao.observeRuns().map { rows -> rows.map { it.run() } }
+
+    suspend fun get(id: String): ScheduledTask? = dao.getTask(id)?.task()
+
+    suspend fun save(original: ScheduledTask?, spec: TaskSpec, now: Long, register: suspend (ScheduledTask) -> Unit = {}) =
+        replace(original, register) { current ->
+            spec.validate()
+            TaskRow(
+                id = current?.id ?: newId(), revision = newId(), specJson = AgentJson.encodeToString(spec),
+                nextAt = nextFor(spec, now), manualAt = null, baseline = current?.takeIf { sameBaselineInput(it.task().spec, spec) }?.baseline,
+                conversationId = current?.conversationId,
+            )
+        }
+
+    suspend fun setEnabled(original: ScheduledTask, enabled: Boolean, now: Long, register: suspend (ScheduledTask) -> Unit = {}) =
+        replace(original, register) { row ->
+            requireTime(now)
+            val current = checkNotNull(row)
+            check(if (enabled) current.nextAt == null else current.nextAt != null || current.manualAt != null) {
+                "Task is already in that state"
+            }
+            current.copy(revision = newId(), nextAt = if (enabled) nextFor(current.task().spec, now) else null, manualAt = null)
+        }
+
+    suspend fun runNow(original: ScheduledTask, now: Long, register: suspend (ScheduledTask) -> Unit = {}) =
+        replace(original, register) { row ->
+            requireTime(now)
+            val current = checkNotNull(row)
+            check(current.manualAt == null) { "Task already has a manual occurrence" }
+            current.copy(revision = newId(), manualAt = now)
+        }
+
+    // The worker passes through recover() on this same mutex before looking up its ticket.
+    // Publish the revision only after registration; an orphaned ticket can never match a different revision.
+    private suspend fun replace(original: ScheduledTask?, register: suspend (ScheduledTask) -> Unit,
+                                prepare: (TaskRow?) -> TaskRow): ScheduledTask = writeMutex.withLock {
+        val row = prepare(original?.let { editable(it) })
+        val saved = row.task()
+        if (saved.dueAt != null) register(saved)
+        if (original == null) dao.insert(row) else dao.update(row)
+        saved
+    }
+
+    suspend fun delete(original: ScheduledTask): Unit = write {
+        dao.delete(editable(original).id)
+    }
+
+    suspend fun claim(original: ScheduledTask, now: Long): TaskRun? = write {
+        requireTime(now)
+        val plan = dao.getTask(original.id) ?: return@write null
+        val current = plan.task()
+        val due = current.dueAt ?: return@write null
+        if (current.revision != original.revision || due != original.dueAt || due > now || dao.isActive(current.id, active)) {
+            return@write null
+        }
+        val next = current.nextAt?.let {
+            if (it <= now) current.spec.timing.nextAfter(now)?.takeIf { next -> next <= LAST_SUPPORTED_MILLIS } else it
+        }
+        val run = TaskRunRow(newId(), current.id, current.spec.title, now, RunStatus.RUNNING)
+        dao.update(plan.copy(nextAt = next, manualAt = null))
+        dao.insert(run)
+        run.run()
+    }
+
+    suspend fun run(id: String): TaskRun? = dao.getRun(id)?.run()
+
+    suspend fun claimContinuation(task: ScheduledTask, runId: String, cursor: String): TaskRun? = write {
+        val row = dao.getRun(runId) ?: return@write null
+        if (row.taskId != task.id || row.status != RunStatus.CONTINUING || row.cursor != cursor ||
+            dao.getTask(task.id)?.revision != task.revision) return@write null
+        val claimed = row.copy(status = RunStatus.RUNNING)
+        dao.update(claimed)
+        claimed.run()
+    }
+
+    suspend fun approval(runId: String, waiting: Boolean): Unit = write {
+        val row = dao.getRun(runId) ?: return@write
+        val target = if (waiting) RunStatus.APPROVAL else RunStatus.RUNNING
+        if (row.status.executing && row.status != target) dao.update(row.copy(status = target))
+    }
+
+    suspend fun pendingNotices(): List<Pair<TaskRun, TaskKind>> =
+        dao.pendingNotices().map { it.run() to checkNotNull(it.pendingNotice) }
+
+    suspend fun noticeHandled(id: String) = writeMutex.withLock { dao.noticeHandled(id) }
+
+    private suspend fun TaskRunRow.ended(status: RunStatus, detail: String, now: Long, notificationsEnabled: Boolean): TaskRunRow {
+        val spec = if (notificationsEnabled) dao.getTask(taskId)?.task()?.spec else null
+        val pending = spec?.takeIf { TaskResult(status, detail).shouldNotify(it.notice) }?.kind
+        return copy(status = status, detail = detail, finishedAt = maxOf(now, startedAt), cursor = null, pendingNotice = pending)
+    }
+
+    suspend fun finish(runId: String, status: RunStatus, detail: String, now: Long, baseline: String? = null,
+                       notificationsEnabled: Boolean = false): Boolean = write {
+        require(!status.active)
+        requireTime(now)
+        val row = dao.getRun(runId) ?: return@write false
+        if (!row.status.executing && !(row.status == RunStatus.CONTINUING && status == RunStatus.STOPPED)) return@write false
+        dao.update(row.ended(status, detail, now, notificationsEnabled))
+        if (baseline != null) {
+            val plan = checkNotNull(dao.getTask(row.taskId))
+            dao.update(plan.copy(baseline = baseline))
+        }
+        dao.trim(active, RECENT_RUNS)
+        true
+    }
+
+    /** Cold-start recovery and admission share the same lock. Safe boundaries survive process death. */
+    suspend fun recover(now: Long, notificationsEnabled: Boolean = false): List<TaskRun> = writeMutex.withLock {
+        if (recovered) return@withLock emptyList()
+        requireTime(now)
+        val interrupted = db.withTransaction {
+            val rows = dao.executing(RunStatus.entries.filter { it.executing })
+            val ended = rows.map { it.ended(RunStatus.INTERRUPTED, "", now, notificationsEnabled) }
+            ended.forEach { dao.update(it) }
+            dao.trim(active, RECENT_RUNS)
+            ended.map { it.run() }
+        }
+        recovered = true
+        interrupted
+    }
+
+    private suspend fun editable(original: ScheduledTask): TaskRow {
+        val current = dao.getTask(original.id)
+        check(current != null && current.revision == original.revision &&
+            current.manualAt == original.manualAt && current.nextAt == original.nextAt) {
+            "Task has changed"
+        }
+        check(!dao.isActive(current.id, active)) { "Task is running" }
+        return current
+    }
+
+    private suspend fun <T> write(action: suspend () -> T): T = writeMutex.withLock { db.withTransaction(action) }
+
+    companion object {
+        private val active = RunStatus.entries.filter { it.active }
+        private const val RECENT_RUNS = 100
+        private const val LAST_SUPPORTED_MILLIS = 253402300799999L // End of 9999 UTC.
+        private fun newId() = UUID.randomUUID().toString()
+        private fun requireTime(now: Long) = require(now in 0..LAST_SUPPORTED_MILLIS) { "Invalid task time" }
+        private fun nextFor(spec: TaskSpec, now: Long): Long {
+            requireTime(now)
+            val next = try {
+                spec.timing.nextAfter(now)
+            } catch (e: DateTimeException) {
+                throw IllegalArgumentException("Invalid task schedule", e)
+            }
+            require(next != null && next > now && next <= LAST_SUPPORTED_MILLIS) { "Task needs a future occurrence" }
+            return next
+        }
+        private fun sameBaselineInput(old: TaskSpec, new: TaskSpec) = old.kind == new.kind &&
+            old.instruction == new.instruction && old.presetId == new.presetId && old.workspaceId == new.workspaceId
+    }
+}

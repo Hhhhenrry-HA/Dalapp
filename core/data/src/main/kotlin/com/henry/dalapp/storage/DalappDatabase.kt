@@ -13,6 +13,9 @@ import androidx.room.Transaction
 import androidx.room.Upsert
 import androidx.room.migration.Migration
 import com.henry.dalapp.agent.ModelListAuth
+import com.henry.dalapp.tasks.TaskDao
+import com.henry.dalapp.tasks.TaskRow
+import com.henry.dalapp.tasks.TaskRunRow
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -102,6 +105,13 @@ interface ConversationDao {
 
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY position ASC")
     suspend fun getMessages(conversationId: String): List<MessageEntity>
+
+    @Query("""
+        SELECT * FROM messages WHERE conversationId = :id AND position >= (
+            SELECT MAX(position) FROM messages WHERE conversationId = :id AND role = 'USER'
+        ) ORDER BY position
+    """)
+    suspend fun latestTurn(id: String): List<MessageEntity>
 
     @Query("SELECT COALESCE(MAX(position), -1) FROM messages WHERE conversationId = :conversationId")
     suspend fun maxPosition(conversationId: String): Int
@@ -380,13 +390,15 @@ interface SshEnvironmentDao {
         SshEnvironmentEntity::class,
         DraftRow::class, ReadingMark::class, InflightRow::class,
         ReplyVersionRow::class, ReplyVersionMessageRow::class,
+        TaskRow::class, TaskRunRow::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = false,
 )
 abstract class DalappDatabase : RoomDatabase() {
     internal abstract fun localChatDao(): LocalChatDao
     internal abstract fun replyVersionDao(): ReplyVersionDao
+    internal abstract fun taskDao(): TaskDao
     abstract fun conversationDao(): ConversationDao
     abstract fun providerProfileDao(): ProviderProfileDao
     abstract fun requestLogDao(): RequestLogDao
@@ -525,11 +537,31 @@ abstract class DalappDatabase : RoomDatabase() {
             }
         }
 
+        internal val scheduledTaskMigration = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE scheduled_tasks (
+                    id TEXT NOT NULL PRIMARY KEY, revision TEXT NOT NULL, specJson TEXT NOT NULL,
+                    nextAt INTEGER, manualAt INTEGER, baseline TEXT, conversationId TEXT,
+                    FOREIGN KEY(conversationId) REFERENCES conversations(id) ON UPDATE NO ACTION ON DELETE SET NULL)
+                """)
+                db.execSQL("CREATE UNIQUE INDEX index_scheduled_tasks_conversationId ON scheduled_tasks (conversationId)")
+                db.execSQL("""CREATE TABLE task_runs (
+                    id TEXT NOT NULL PRIMARY KEY, taskId TEXT NOT NULL, title TEXT NOT NULL, startedAt INTEGER NOT NULL,
+                    status TEXT NOT NULL, conversationId TEXT, detail TEXT NOT NULL, finishedAt INTEGER, cursor TEXT, pendingNotice TEXT,
+                    FOREIGN KEY(taskId) REFERENCES scheduled_tasks(id) ON UPDATE NO ACTION ON DELETE CASCADE,
+                    FOREIGN KEY(conversationId) REFERENCES conversations(id) ON UPDATE NO ACTION ON DELETE SET NULL)
+                """)
+                db.execSQL("CREATE INDEX index_task_runs_taskId_status ON task_runs (taskId, status)")
+                db.execSQL("CREATE INDEX index_task_runs_conversationId ON task_runs (conversationId)")
+                db.execSQL("CREATE INDEX index_task_runs_startedAt_id ON task_runs (startedAt, id)")
+            }
+        }
+
         fun build(context: Context): DalappDatabase = Room.databaseBuilder(
             context.applicationContext,
             DalappDatabase::class.java,
             "dalapp.db",
         ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, localChatMigration, replyVersionMigration,
-            compactionMigration, sshApprovalMigration).build()
+            compactionMigration, sshApprovalMigration, scheduledTaskMigration).build()
     }
 }

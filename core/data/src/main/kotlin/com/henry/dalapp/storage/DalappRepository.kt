@@ -12,7 +12,11 @@ import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.agent.SkillMarkdownCodec
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolReceipts
+import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.env.SshEnvironmentConfig
+import com.henry.dalapp.tasks.RunStatus
+import com.henry.dalapp.tasks.ScheduledTask
+import com.henry.dalapp.tasks.TaskStore
 import androidx.room.withTransaction
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
@@ -81,6 +85,8 @@ class DalappRepository(
     private val logDao = db.requestLogDao()
     private val mcpDao = db.mcpServerDao()
     private val sshDao = db.sshEnvironmentDao()
+    private val taskDao = db.taskDao()
+    val taskStore: TaskStore = TaskStore(db, writeMutex)
 
     companion object {
         fun create(
@@ -227,6 +233,84 @@ class DalappRepository(
             local.start(InflightRow(id))
             id
         }
+    }
+
+    /** Append only this occurrence's question; the result inbox is independent of the chat editor. */
+    suspend fun startTaskQuestion(
+        task: ScheduledTask,
+        runId: String,
+        question: AgentMessage,
+        reasoning: ReasoningLevel,
+        workspacePath: String,
+    ): String = writeMutex.withLock {
+        require(question.role == MessageRole.USER)
+        db.withTransaction {
+            val plan = checkNotNull(taskDao.getTask(task.id))
+            val run = checkNotNull(taskDao.getRun(runId))
+            check(plan.revision == task.revision && run.taskId == task.id &&
+                run.status == RunStatus.RUNNING && run.conversationId == null) { "Task occurrence cannot start a result conversation" }
+            val spec = plan.task().spec
+            check(spec.usesModel)
+            val id = plan.conversationId ?: UUID.randomUUID().toString()
+            if (plan.conversationId == null) {
+                val parent = ConversationEntity(
+                    id = id, title = spec.title, presetId = spec.presetId, reasoningLevel = reasoning.name,
+                    approvalMode = spec.approval.name, workspacePath = workspacePath,
+                )
+                convDao.startConversation(parent, listOf(question.toEntity(id, 0)))
+                taskDao.linkTask(task.id, id)
+            } else {
+                check(!local.isRunning(id) && versions.draft(id) == null)
+                convDao.appendToHistory(id, question.toEntity(id, 0))
+            }
+            local.start(InflightRow(id))
+            taskDao.linkRun(runId, id)
+            id
+        }
+    }
+
+    /** Park only between model requests, after the whole tool batch is durable. */
+    suspend fun parkTask(runId: String, expected: List<AgentMessage>) = writeMutex.withLock {
+        db.withTransaction {
+            val run = checkNotNull(taskDao.getRun(runId))
+            val id = checkNotNull(run.conversationId)
+            check(run.status == RunStatus.RUNNING)
+            val turn = convDao.latestTurn(id).map { it.toDomain() }
+            // Model-only compaction records and loop hints are not part of the journal.
+            check(turn.map { it.id } == expected.filterNot { it.role == MessageRole.CHECKPOINT }.map { it.id })
+            val cursor = turn.batchCursor()
+            check(cursor != run.cursor && local.finish(id) == 1)
+            taskDao.update(run.copy(status = RunStatus.CONTINUING, cursor = cursor))
+        }
+    }
+
+    suspend fun resumeTaskQuestion(runId: String, cursor: String): List<AgentMessage> = writeMutex.withLock {
+        db.withTransaction {
+            val run = checkNotNull(taskDao.getRun(runId))
+            val id = checkNotNull(run.conversationId)
+            check(run.status == RunStatus.RUNNING && run.cursor == cursor && !local.isRunning(id) && versions.draft(id) == null)
+            val turn = convDao.latestTurn(id).map { it.toDomain() }
+            check(turn.batchCursor() == cursor)
+            local.start(InflightRow(id))
+            turn
+        }
+    }
+
+    private fun List<AgentMessage>.batchCursor(): String {
+        check(firstOrNull()?.role == MessageRole.USER && lastOrNull()?.role == MessageRole.TOOL)
+        val receipts = ToolReceipts(this)
+        for (row in drop(1)) when (row.role) {
+            MessageRole.ASSISTANT -> check(row.toolCalls.isNotEmpty() && row.toolCalls.size == receipts[row.id].size)
+            MessageRole.TOOL -> check(receipts.isAttached(row) && when (row.toolStatus) {
+                ToolOutcomeStatus.SUCCEEDED, ToolOutcomeStatus.FAILED,
+                ToolOutcomeStatus.SKIPPED -> true
+                else -> false
+            })
+            else -> error("Not a completed tool batch")
+        }
+        val identity = joinToString("\u0000") { it.id }
+        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+            java.security.MessageDigest.getInstance("SHA-256").digest(identity.encodeToByteArray()))
     }
 
     suspend fun branchConversation(
@@ -675,6 +759,9 @@ class DalappRepository(
     private suspend fun restoreRows(payload: DalappBackupPayload, memoryRows: List<MemoryDocEntity>) {
         val readingMarks = local.positions().associateBy { it.owner }
         for (item in payload.conversations) {
+            // An imported transcript is not the locally owned task inbox, even if its id matches.
+            taskDao.detachTaskConversation(item.id)
+            taskDao.detachRunConversation(item.id)
             convDao.upsert(
                 ConversationEntity(
                     id = item.id,

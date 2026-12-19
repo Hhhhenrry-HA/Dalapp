@@ -132,13 +132,14 @@ data class RequestLogEntity(
     val createdAt: Long,
 )
 
-@Entity(tableName = "memory_docs")
+@Entity(tableName = "memory_docs", indices = [androidx.room.Index(value = ["scope", "path"])])
 data class MemoryDocEntity(
     @PrimaryKey(autoGenerate = true) val rowid: Long = 0,
     val path: String,
     val title: String,
     val body: String,
     val updatedAt: Long,
+    @androidx.room.ColumnInfo(defaultValue = "''") val scope: String = "",
 )
 
 @Fts4(contentEntity = MemoryDocEntity::class)

@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.session.GenerationPhase
 import com.henry.dalapp.session.GenerationProgress
+import com.henry.dalapp.session.GenerationStopped
 import com.henry.dalapp.session.GenerationUnavailable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -44,14 +45,26 @@ class GenerationServiceTest {
         Dispatchers.resetMain()
     }
 
-    private fun start(work: GenerationServiceHost.Work, startId: Int = 1): GenerationService {
+    private val manager get() = app.getSystemService(android.app.NotificationManager::class.java)
+    private val alerts get() = app.graph.taskAlerts as TaskNotifications
+
+    private fun start(ticket: String = checkNotNull(host.pendingStart), startId: Int = 1): GenerationService {
         val service = controller?.get() ?: Robolectric.buildService(GenerationService::class.java)
             .create().also { controller = it }.get()
         assertEquals(android.app.Service.START_NOT_STICKY, service.onStartCommand(
-            Intent(app, GenerationService::class.java).putExtra(GenerationService.WORK_ID, work.id), 0, startId,
+            Intent(app, GenerationService::class.java).putExtra(GenerationService.WORK_ID, ticket), 0, startId,
         ))
         return service
     }
+
+    private fun androidNotices(): List<android.app.Notification> = manager.activeNotifications
+        .filter { it.notification.channelId == "local_generation" }.map { it.notification }
+
+    private fun ownerOf(notice: android.app.Notification) =
+        (alerts.target(shadowOf(notice.contentIntent).savedIntent) as? TaskNotificationTarget.Local)?.sessionId
+
+    private fun stopIntent(notice: android.app.Notification): Intent =
+        shadowOf(notice.actions.single().actionIntent).savedIntent
 
     @Test fun requestsWaitForForegroundAndFinishRemovesService() = runTest {
         var requests = 0
@@ -60,7 +73,7 @@ class GenerationServiceTest {
             host.run(GenerationProgress("chat-one")) { requests++; finish.await() }
         }
         assertEquals(0, requests)
-        val service = start(checkNotNull(host.current))
+        val service = start()
         assertEquals(1, requests)
         val notice = shadowOf(service).lastForegroundNotification
         val click = shadowOf(notice.contentIntent).savedIntent
@@ -69,7 +82,7 @@ class GenerationServiceTest {
         finish.complete(Unit)
         job.join()
         runCurrent()
-        assertNull(host.current)
+        assertTrue(host.activeWork().isEmpty())
         assertTrue(shadowOf(service).isStoppedBySelf)
         assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
     }
@@ -82,8 +95,7 @@ class GenerationServiceTest {
                 try { requests++; awaitCancellation() } finally { cleaned = true }
             }
         }
-        val work = checkNotNull(host.current)
-        val service = start(work)
+        val service = start()
         val stop = shadowOf(shadowOf(service).lastForegroundNotification.actions.single().actionIntent).savedIntent
         service.onStartCommand(stop, 0, 2)
         job.join()
@@ -141,7 +153,7 @@ class GenerationServiceTest {
         backgroundScope.launch(Dispatchers.Main) {
             host.run(GenerationProgress("chat-approval")) { awaitCancellation() }
         }
-        start(checkNotNull(host.current))
+        start()
         host.update(GenerationProgress("chat-approval", GenerationPhase.APPROVAL))
         assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
         host.update(GenerationProgress("chat-approval", GenerationPhase.GENERATING))
@@ -152,13 +164,13 @@ class GenerationServiceTest {
         val first = backgroundScope.launch(Dispatchers.Main) {
             host.run(GenerationProgress("chat-first")) { awaitCancellation() }
         }
-        start(checkNotNull(host.current))
+        start()
         first.cancel()
         first.join()
         val second = backgroundScope.launch(Dispatchers.Main) {
             host.run(GenerationProgress("chat-second")) { awaitCancellation() }
         }
-        val next = checkNotNull(host.current)
+        val next = checkNotNull(host.pendingStart)
         controller!!.destroy()
         controller = null
         assertTrue(second.isActive)
@@ -175,12 +187,12 @@ class GenerationServiceTest {
         val job = backgroundScope.launch(Dispatchers.Main) {
             host.run(GenerationProgress("chat-timeout")) { requests++; awaitCancellation() }
         }
-        val service = start(checkNotNull(host.current))
+        val service = start()
         assertEquals(1, requests)
         service.onTimeout(1, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         job.join()
         assertTrue(job.isCancelled)
-        assertNull(host.current)
+        assertTrue(host.activeWork().isEmpty())
         assertEquals(1, requests)
         assertTrue(shadowOf(service).isStoppedBySelf)
         assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
@@ -191,14 +203,165 @@ class GenerationServiceTest {
         var failed = false
         val job = backgroundScope.launch(Dispatchers.Main) {
             try {
-                host.run(GenerationProgress(null)) { requests++ }
+                host.run(GenerationProgress("rejected")) { requests++ }
             } catch (_: GenerationUnavailable) { failed = true }
         }
-        checkNotNull(host.current).ready.completeExceptionally(GenerationUnavailable(IllegalStateException("not allowed")))
+        host.rejectStart(checkNotNull(host.pendingStart), IllegalStateException("not allowed"))
         job.join()
         assertTrue(failed)
         assertEquals(0, requests)
-        assertNull(host.current)
+        assertTrue(host.activeWork().isEmpty())
+    }
+
+    @Test fun bothRecipientsOutliveDispatchAndTheIssuerCanFinishAnotherTurnWhileTheyWork() = runTest {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val entered = mutableSetOf<String>()
+        val recipients = mapOf("research" to GenerationPhase.GENERATING, "design" to GenerationPhase.APPROVAL)
+        val caller = backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress("delegator")) {
+                for ((id, phase) in recipients) {
+                    backgroundScope.launch(Dispatchers.Main, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                        host.run(GenerationProgress(id, phase)) {
+                            entered += id
+                            awaitCancellation()
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue(entered.isEmpty())
+        assertNotNull(shadowOf(app).nextStartedService)
+        val service = start()
+        caller.join()
+        assertEquals(recipients.keys, entered)
+        var visibleDuringFollowUp = emptySet<String>()
+        val followUp = backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress("delegator", GenerationPhase.GENERATING)) {
+                visibleDuringFollowUp = host.activeWork().map { it.progress.conversationId }.toSet()
+            }
+        }
+        followUp.join()
+        assertEquals(recipients.keys + "delegator", visibleDuringFollowUp)
+        assertEquals(recipients.keys, androidNotices().map(::ownerOf).toSet())
+        assertNull(shadowOf(app).nextStartedService)
+        assertFalse(shadowOf(service).isStoppedBySelf)
+        assertTrue(ShadowPowerManager.getLatestWakeLock().isHeld)
+        service.onStartCommand(stopIntent(androidNotices().single { ownerOf(it) == "research" }), 0, 2)
+        runCurrent()
+        assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
+        val remaining = androidNotices().single()
+        assertEquals("design", ownerOf(remaining))
+        service.onStartCommand(stopIntent(remaining), 0, 3)
+        runCurrent()
+        assertTrue(host.activeWork().isEmpty())
+        assertTrue(shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test fun overlappingStartSharesPromotionAndStopTargetsOnlySelectedOwner() = runTest {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        var calls = 0
+        val asking = backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress("asking", GenerationPhase.APPROVAL)) { calls++; awaitCancellation() }
+        }
+        val running = backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress("running", GenerationPhase.GENERATING)) { calls++; awaitCancellation() }
+        }
+        assertEquals(0, calls)
+        assertNotNull(shadowOf(app).nextStartedService)
+        assertNull(shadowOf(app).nextStartedService)
+        val service = start()
+        assertEquals(2, calls)
+        assertTrue(ShadowPowerManager.getLatestWakeLock().isHeld)
+        var stopped: Throwable? = null
+        var timedOut: Throwable? = null
+        running.invokeOnCompletion { stopped = it }
+        asking.invokeOnCompletion { timedOut = it }
+        val stopRunning = stopIntent(androidNotices().single { ownerOf(it) == "running" })
+        service.onStartCommand(stopRunning, 0, 2)
+        running.join()
+        assertTrue(running.isCancelled)
+        assertTrue(stopped is GenerationStopped)
+        assertTrue(asking.isActive)
+        assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
+        assertEquals(listOf("asking"), androidNotices().map(::ownerOf))
+        service.onStartCommand(stopRunning, 0, 3)
+        assertTrue(asking.isActive)
+        host.update(GenerationProgress("asking", GenerationPhase.GENERATING))
+        assertTrue(ShadowPowerManager.getLatestWakeLock().isHeld)
+        service.onTimeout(3, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        asking.join()
+        assertTrue(asking.isCancelled)
+        assertFalse(timedOut is GenerationStopped)
+        assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
+        assertTrue(androidNotices().isEmpty())
+    }
+
+    @Test fun duplicateOwnerCannotEnterOrReplaceAnExistingForegroundOperation() = runTest {
+        val existing = backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress("existing")) { awaitCancellation() }
+        }
+        start()
+        var duplicateEntered = false
+        val failure = runCatching { host.run(GenerationProgress("existing")) { duplicateEntered = true } }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException)
+        assertFalse(duplicateEntered)
+        assertTrue(existing.isActive)
+        assertEquals("existing", host.activeWork().single().progress.conversationId)
+    }
+    @Test fun destroyingServiceCancelsEachOwnersWorkWithoutRestart() = runTest {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val owners = mapOf("working" to GenerationPhase.GENERATING, "approval" to GenerationPhase.APPROVAL)
+        val cleaned = mutableSetOf<String>()
+        val operations = owners.map { (owner, phase) ->
+            backgroundScope.launch(Dispatchers.Main) {
+                host.run(GenerationProgress(owner, phase)) {
+                    try { awaitCancellation() } finally { cleaned += owner }
+                }
+            }
+        }
+        start()
+        controller!!.destroy()
+        controller = null
+        operations.forEach { it.join(); assertTrue(it.isCancelled) }
+        assertEquals(owners.keys, cleaned)
+        assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
+        assertTrue(androidNotices().isEmpty())
+        assertTrue(host.activeWork().isEmpty())
+        assertNull(host.pendingStart)
+    }
+
+    @Test fun cancellingFirstWaiterDoesNotStrandAnotherOperationOnItsStartupTicket() = runTest {
+        val first = backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress("first")) { fail("Cancelled operation started") }
+        }
+        val started = CompletableDeferred<Unit>()
+        val second = backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress("second")) { started.complete(Unit) }
+        }
+        first.cancel()
+        first.join()
+        assertFalse(started.isCompleted)
+        start()
+        second.join()
+        assertTrue(started.isCompleted)
+        assertTrue(host.activeWork().isEmpty())
+    }
+
+    @Test fun coldHostClearsOnlyStaleAuxiliaryNoticesWithoutRestoringWork() = runTest {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress("primary")) { awaitCancellation() }
+        }
+        backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress("secondary")) { awaitCancellation() }
+        }
+        start()
+        assertEquals(setOf("primary", "secondary"), androidNotices().map(::ownerOf).toSet())
+        // A replacement process has no operations; Android separately owns the live FGS notice.
+        val restarted = GenerationServiceHost(app)
+        assertTrue(restarted.activeWork().isEmpty())
+        assertNull(restarted.pendingStart)
+        assertEquals(listOf("primary"), androidNotices().map(::ownerOf))
     }
 
     @Test fun serviceStartWithoutAnInMemoryTaskDoesNotRestoreOrSubmitAnything() {
@@ -206,6 +369,6 @@ class GenerationServiceTest {
             .also { controller = it }.get()
         assertEquals(android.app.Service.START_NOT_STICKY, service.onStartCommand(null, 0, 1))
         assertTrue(shadowOf(service).isStoppedBySelf)
-        assertNull(host.current)
+        assertTrue(host.activeWork().isEmpty())
     }
 }

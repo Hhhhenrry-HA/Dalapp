@@ -73,12 +73,7 @@ class SkillsViewModel(
         }
     }
 
-    fun prepareGeneration() {
-        session.draftInsertion.value = ChatSession.DraftInsertion(
-            owner = session.activeConversationId.value,
-            text = "把这段对话中可复用的流程整理并保存为技能。",
-        )
-    }
+    fun prepareGeneration() = session.prepareDraftInsertion("把这段对话中可复用的流程整理并保存为技能。")
 
     private fun mutate(failureMessage: String, action: suspend () -> Unit) {
         if (!isMutating.compareAndSet(false, true)) return

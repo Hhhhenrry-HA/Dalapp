@@ -73,7 +73,7 @@ private enum class TasksTab(val label: Int) {
 private data class TaskEdit(val original: ScheduledTask?)
 
 /** A running chat is a live item, not a synthetic scheduled-task record. */
-data class RunningTaskChat(val id: String, val title: String?, val awaitingApproval: Boolean)
+data class RunningTaskChat(val id: String, val title: String?, val activity: AssistantActivity)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -84,7 +84,9 @@ fun TaskCenterScreen(
     currentModelId: String?,
     currentWorkspaceId: String?,
     currentApproval: ApprovalMode,
-    runningChat: RunningTaskChat?,
+    currentAssistantId: String?,
+    assistantNames: Map<String, String>,
+    runningChats: List<RunningTaskChat>,
     focusedRunId: String?,
     notificationsAvailable: Boolean,
     onOpenNotifications: () -> Unit,
@@ -170,6 +172,8 @@ fun TaskCenterScreen(
                 defaultModelId = currentModelId,
                 defaultWorkspaceId = currentWorkspaceId,
                 defaultApproval = currentApproval,
+                currentAssistantId = currentAssistantId,
+                assistantNames = assistantNames,
                 saving = mutating,
                 blocked = blocked,
                 failed = editorFailure,
@@ -222,22 +226,20 @@ fun TaskCenterScreen(
                 }
                 when (tab) {
                     TasksTab.ACTIVE -> {
-                        val manual = runningChat
-                        if (manual != null) item {
+                        items(runningChats, key = { "chat:${it.id}" }) { manual ->
                             TaskSurface {
                                 TaskHeading(manual.title ?: stringResource(R.string.local_tasks_untitled_chat))
-                                TaskCaption(stringResource(R.string.local_tasks_chat))
-                                TaskRunStatus(if (manual.awaitingApproval) RunStatus.APPROVAL else RunStatus.RUNNING)
+                                AssistantWorkStatus(manual.activity)
                                 RunActions(
-                                    awaitingApproval = manual.awaitingApproval,
+                                    awaitingApproval = manual.activity.awaitingApproval,
                                     onOpen = { openConversation(manual.id) },
-                                    onStop = { feedback(if (onStopChat(manual.id)) R.string.local_tasks_stop_requested
+                                    onStop = { feedback(if (onStopChat(manual.activity.runId)) R.string.local_tasks_stop_requested
                                     else R.string.local_tasks_chat_ended) },
                                 )
                             }
                         }
                         if (runs == null || tasks == null) item { TaskCaption(stringResource(R.string.local_tasks_loading)) }
-                        else if (activeRuns.isEmpty() && queuedTasks.isEmpty() && manual == null) item {
+                        else if (activeRuns.isEmpty() && queuedTasks.isEmpty() && runningChats.isEmpty()) item {
                             TaskCaption(stringResource(R.string.local_tasks_no_active))
                         }
                         items(queuedTasks, key = { "queued:${it.id}" }) { task ->
@@ -275,6 +277,7 @@ fun TaskCenterScreen(
                                 task = task,
                                 running = task.id in activeTasks,
                                 mutating = mutating,
+                                assistantName = task.spec.assistantId?.let(assistantNames::get),
                                 modelMissing = modelMissing,
                                 workspaceMissing = workspaceMissing,
                                 onEdit = { editorFailure = null; editor = TaskEdit(task) },
@@ -343,6 +346,7 @@ private fun TaskPlanCard(
     task: ScheduledTask,
     running: Boolean,
     mutating: Boolean,
+    assistantName: String?,
     modelMissing: Boolean,
     workspaceMissing: Boolean,
     onEdit: () -> Unit,
@@ -354,6 +358,7 @@ private fun TaskPlanCard(
     var menu by remember { mutableStateOf(false) }
     val now = System.currentTimeMillis()
     val canResume = task.nextAt == null && task.spec.timing.nextAfter(now) != null
+    val ownerMissing = task.spec.usesModel && task.spec.assistantId != null && assistantName == null
     val next = task.nextAt
     TaskSurface {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -363,6 +368,13 @@ private fun TaskPlanCard(
                 TaskCaption(stringResource(R.string.local_tasks_option_qualified, stringResource(task.spec.kind.label()),
                     if (timing.repeat == TaskRepeat.INTERVAL) stringResource(R.string.local_tasks_repeat_minutes, timing.minutes)
                     else stringResource(timing.repeat.label())))
+                if (task.spec.usesModel) {
+                    TaskCaption(when {
+                        assistantName != null -> stringResource(R.string.local_tasks_assigned_assistant, assistantName)
+                        ownerMissing -> stringResource(R.string.local_tasks_assistant_unavailable)
+                        else -> stringResource(R.string.task_owner_legacy)
+                    })
+                }
             }
             if (!running) Box {
                 IconButton(onClick = { menu = true }, enabled = !mutating) {
@@ -371,14 +383,14 @@ private fun TaskPlanCard(
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.local_tasks_run_now)) },
-                        enabled = !mutating && task.manualAt == null && !modelMissing && !workspaceMissing,
+                        enabled = !mutating && task.manualAt == null && !modelMissing && !workspaceMissing && !ownerMissing,
                         onClick = { menu = false; onRun() },
                     )
                     if (next != null || task.manualAt != null || canResume) {
                         val enabling = next == null && task.manualAt == null
                         DropdownMenuItem(
                             text = { Text(stringResource(if (enabling) R.string.local_tasks_resume else R.string.local_tasks_pause)) },
-                            enabled = !mutating,
+                            enabled = !mutating && (!enabling || !ownerMissing),
                             onClick = { menu = false; onToggle(enabling) },
                         )
                     }

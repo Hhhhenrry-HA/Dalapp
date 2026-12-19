@@ -1,7 +1,7 @@
 package com.henry.dalapp.feature.chat
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -22,7 +21,6 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Psychology
@@ -51,8 +49,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -63,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.ui.components.ComposerAttachmentStrip
 import com.henry.dalapp.ui.components.DalappSpacing
@@ -152,42 +151,37 @@ internal fun ChatComposer(
             )
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val target = minOf(DalappSpacing.TouchTarget, maxWidth / 5)
-                val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f).coerceAtMost(2f)
-                val modelLabelWidth = 80.dp * fontScale
-                val showVoice = hasVoiceConfiguration && !running && maxWidth >= target * 5 + 104.dp * fontScale
-                val modelWidth = maxWidth - target * (if (showVoice) 5 else 4)
+                // Every control is a fixed icon now: add, permission, usage, model and send, plus mic when it fits.
+                val showVoice = hasVoiceConfiguration && !running && maxWidth >= target * 6
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.weight(1f, fill = false)) {
-                            ComposerModelControl(
-                                preset = activePreset,
-                                reasoningLevel = reasoningLevel,
-                                showLabel = modelWidth >= modelLabelWidth,
-                                target = target,
-                                onOpenModelPicker = onOpenModelPicker,
-                                onSetReasoning = onSetReasoning,
-                            )
-                        }
+                        ComposerMoreMenu(
+                            target = target,
+                            enabled = !saving,
+                            showVoice = !showVoice,
+                            onPickImages = onPickImages,
+                            onPickFiles = onPickFiles,
+                            onOpenSkills = onOpenSkills,
+                            onVoiceInput = onVoiceInput,
+                            onOpenSpeech = onOpenSpeech,
+                        )
                         ComposerPermission(approvalMode, target, onToggleApproval)
                     }
                     ContextUsageButton(contextUsage, contextLimit, contextTrigger, isCompacting, onOpenContext,
                         modifier = Modifier.size(target, DalappSpacing.TouchTarget))
-                    ComposerMoreMenu(
-                        target = target,
-                        enabled = !saving,
-                        showVoice = !showVoice,
-                        onPickImages = onPickImages,
-                        onPickFiles = onPickFiles,
-                        onOpenSkills = onOpenSkills,
-                        onVoiceInput = onVoiceInput,
-                        onOpenSpeech = onOpenSpeech,
-                    )
                     if (showVoice) {
                         IconButton(onClick = onVoiceInput, enabled = !saving,
                             modifier = Modifier.size(target, DalappSpacing.TouchTarget)) {
                             Icon(Icons.Rounded.Mic, stringResource(R.string.composer_voice_input), tint = colors.onSurfaceVariant)
                         }
                     }
+                    ComposerModelControl(
+                        preset = activePreset,
+                        reasoningLevel = reasoningLevel,
+                        target = target,
+                        onOpenModelPicker = onOpenModelPicker,
+                        onSetReasoning = onSetReasoning,
+                    )
                     Surface(
                         onClick = if (running) onStop else onSend,
                         enabled = running || canSend,
@@ -226,7 +220,6 @@ internal fun ChatComposer(
 private fun ComposerModelControl(
     preset: ModelPreset?,
     reasoningLevel: ReasoningLevel,
-    showLabel: Boolean,
     target: Dp,
     onOpenModelPicker: () -> Unit,
     onSetReasoning: (ReasoningLevel) -> Unit,
@@ -239,29 +232,14 @@ private fun ComposerModelControl(
     val description = if (supportsReasoning) stringResource(R.string.composer_model_and_reasoning, modelLabel, reasoning)
         else modelLabel
     Box {
-        Surface(
+        // The full model name lives in the menu and the accessibility label; the bar shows only its protocol.
+        IconButton(
             onClick = { if (supportsReasoning) expanded = true else onOpenModelPicker() },
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.heightIn(min = DalappSpacing.TouchTarget)
-                .widthIn(min = target, max = if (showLabel) 240.dp else target)
-                .semantics { contentDescription = description },
+            modifier = Modifier.size(target, DalappSpacing.TouchTarget).semantics { contentDescription = description },
         ) {
-            Row(
-                Modifier.padding(horizontal = if (showLabel) 10.dp else 0.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-            ) {
-                if (showLabel) {
-                    Text(modelLabel, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.width(4.dp))
-                    Icon(if (supportsReasoning) Icons.Rounded.AutoAwesome else Icons.Rounded.ExpandMore,
-                        contentDescription = null, Modifier.size(16.dp))
-                } else {
-                    Icon(if (supportsReasoning) Icons.Rounded.AutoAwesome else Icons.Rounded.Psychology,
-                        contentDescription = null, Modifier.size(20.dp))
+            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                    ProtocolIcon(preset?.provider, Modifier.size(20.dp))
                 }
             }
         }
@@ -280,6 +258,18 @@ private fun ComposerModelControl(
                 )
             }
         }
+    }
+}
+
+/** Brand marks keep their own colours; the monochrome OpenAI mark follows the theme. */
+@Composable
+private fun ProtocolIcon(provider: ProviderType?, modifier: Modifier) {
+    when (provider) {
+        null -> Icon(Icons.Rounded.Psychology, null, modifier, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        ProviderType.OPENAI_COMPATIBLE, ProviderType.OPENAI_RESPONSES ->
+            Icon(painterResource(R.drawable.ic_protocol_openai), null, modifier, tint = MaterialTheme.colorScheme.onSurface)
+        ProviderType.ANTHROPIC -> Image(painterResource(R.drawable.ic_protocol_claude), null, modifier)
+        ProviderType.GOOGLE, ProviderType.GOOGLE_VERTEX -> Image(painterResource(R.drawable.ic_protocol_gemini), null, modifier)
     }
 }
 

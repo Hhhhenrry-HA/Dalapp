@@ -186,6 +186,8 @@ internal data class EncodedReferenceImage(
     val dataUrl: String get() = "data:$mime;base64,$base64"
 }
 
+const val IMAGE_GENERATE_TOOL_NAME = "image_generate"
+
 class ImageGenClient(
     private val outputDir: File,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -501,7 +503,7 @@ class ImageGenClient(
                     "Text-to-image only for the current backend (${cfg.provider.labelZh}); do not pass reference images."
                 }
                 return ToolDefinition(
-                    name = "image_generate",
+                    name = IMAGE_GENERATE_TOOL_NAME,
                     description = "Generate or edit images using the configured backend (${cfg.provider.labelZh}). $refHint " +
                         "Never retry automatically after a network or billing-ambiguous error.",
                     parametersSchema = buildJsonObject {

@@ -6,6 +6,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.henry.dalapp.feature.chat.AssistantActivity
+import com.henry.dalapp.feature.chat.AssistantWorkStatus
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -72,6 +78,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.env.EnvironmentKind
 import com.henry.dalapp.feature.chat.R as ChatR
 import com.henry.dalapp.feature.remote.ModeSwitcher
@@ -93,13 +100,18 @@ private fun drawerFill() = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05
 @Composable
 internal fun DalappDrawerContent(
     state: ShellUiState,
+    activities: Map<String, AssistantActivity>,
+    localReady: Boolean,
+    hosts: Collection<com.henry.dalapp.storage.HostDevice>,
+    selectedHost: String?,
+    onOpenDsh: (() -> Unit)?,
     remote: RemoteConnectionState?,
     remoteConnections: List<RemoteConnection>,
     updateAction: @Composable () -> Unit,
     remoteHint: String?,
     onSelectMode: (String?) -> Unit,
     onSelectConversation: (String) -> Unit,
-    onNewChat: () -> Unit,
+    onCreateAssistant: () -> Unit,
     onPinConversation: (String) -> Unit,
     onRenameConversation: (String, String) -> Unit,
     onDeleteConversation: (String) -> Unit,
@@ -128,7 +140,7 @@ internal fun DalappDrawerContent(
             ) {
                 if (remoteHint == null) {
                     ModeSwitcher(
-                        localName = state.settings.assistantName,
+                        localName = stringResource(R.string.assistant_drawer_title),
                         connections = remoteConnections,
                         activeId = remote?.connection?.id,
                         onSelect = onSelectMode,
@@ -138,19 +150,21 @@ internal fun DalappDrawerContent(
                     )
                 } else {
                     Text(
-                        state.settings.assistantName,
+                        stringResource(R.string.assistant_drawer_title),
                         style = MaterialTheme.typography.titleLarge,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp).semantics { heading() },
                     )
                 }
-                val newLabel = if (remote != null) "新建会话" else "新建对话"
+                val newLabel = if (remote != null) "新建会话" else stringResource(ChatR.string.assistant_create_action)
                 FilledTonalIconButton(
-                    onClick = if (remote != null) onNewRemoteSession else onNewChat,
+                    onClick = if (remote != null) onNewRemoteSession else onCreateAssistant,
+                    enabled = remote != null || localReady,
                     colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = drawerFill(), contentColor = colors.onSurface),
                     modifier = Modifier.size(DalappSpacing.TouchTarget),
                 ) {
-                    Icon(Icons.Rounded.EditNote, contentDescription = newLabel, modifier = Modifier.size(24.dp))
+                    Icon(if (remote != null) Icons.Rounded.EditNote else Icons.Rounded.Add,
+                        contentDescription = newLabel, modifier = Modifier.size(24.dp))
                 }
             }
 
@@ -163,8 +177,11 @@ internal fun DalappDrawerContent(
                     remoteSessionItems(remote, onOpenRemoteSession)
                 }
             } else {
-                LocalConversations(
+                LocalAssistantList(
                     state = state,
+                    activities = activities,
+                    ready = localReady,
+                    hosts = hosts.filter { it.paired }, selectedHost = selectedHost, onOpenDsh = onOpenDsh,
                     onSelectConversation = onSelectConversation,
                     onPinConversation = onPinConversation,
                     onRenameConversation = onRenameConversation,
@@ -266,8 +283,13 @@ private sealed interface ConversationDialog {
 /** 本机对话搜索与列表。 */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun ColumnScope.LocalConversations(
+private fun ColumnScope.LocalAssistantList(
     state: ShellUiState,
+    activities: Map<String, AssistantActivity>,
+    ready: Boolean,
+    hosts: List<com.henry.dalapp.storage.HostDevice>,
+    selectedHost: String?,
+    onOpenDsh: (() -> Unit)?,
     onSelectConversation: (String) -> Unit,
     onPinConversation: (String) -> Unit,
     onRenameConversation: (String, String) -> Unit,
@@ -295,24 +317,32 @@ private fun ColumnScope.LocalConversations(
         Text("搜索", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 
-    SectionLabel("对话")
-
+    val assistants = remember(state.conversations) {
+        state.conversations.filter { it.isAssistant }.sortedWith(
+            compareByDescending<com.henry.dalapp.storage.ConversationSummary> { it.pinned }.thenBy { it.title }.thenBy { it.id },
+        )
+    }
+    val history = remember(state.conversations) { state.conversations.filterNot { it.isAssistant } }
+    val current = state.currentConversation.takeIf { selectedHost == null }
+    var showHistory by rememberSaveable(current?.id) { mutableStateOf(current?.isAssistant == false) }
     val motion = MaterialTheme.motionScheme
     LazyColumn(
-        modifier = Modifier.weight(1f),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = Modifier.weight(1f).padding(top = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        if (state.conversations.isEmpty()) {
-            item(key = "empty") {
-                Text("还没有对话", style = MaterialTheme.typography.bodyMedium,
+        if (ready && assistants.isEmpty() && hosts.none { it.assistants.isNotEmpty() }) {
+            item(key = "assistant-list-empty") {
+                Text(stringResource(R.string.assistant_drawer_empty), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(12.dp))
             }
         }
-        items(state.conversations, key = { it.id }) { conv ->
+        items(assistants, key = { "assistant:${it.id}" }) { conv ->
             ConversationRow(
-                title = conv.title,
+                title = if (hosts.isEmpty()) conv.title else stringResource(R.string.host_lives_on, conv.title, stringResource(R.string.host_phone)),
                 pinned = conv.pinned,
-                selected = conv.id == state.currentConversation?.id,
+                selected = conv.id == current?.id,
+                isAssistant = true,
+                activity = activities[conv.id],
                 modifier = Modifier.animateItem(
                     fadeInSpec = motion.fastEffectsSpec(),
                     fadeOutSpec = motion.fastEffectsSpec(),
@@ -324,14 +354,67 @@ private fun ColumnScope.LocalConversations(
                 onDelete = { dialog = ConversationDialog.Delete(conv.id) },
             )
         }
+        for (host in hosts) {
+            items(host.assistants, key = { "host:${host.serverId}:${it.id}" }) { assistant ->
+                val id = com.henry.dalapp.host.HostedId(host.serverId, assistant.id).key
+                val run = assistant.active
+                val status = stringResource(when {
+                    !host.online -> R.string.host_offline
+                    run == null -> ChatR.string.assistant_idle
+                    run.status == "APPROVAL" -> ChatR.string.assistant_delegate_approval
+                    else -> R.string.host_busy
+                })
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(if (id == selectedHost) drawerSelected() else Color.Transparent)
+                    .clickable(role = Role.Tab) { onSelectConversation(id) }.semantics { selected = id == selectedHost }
+                    .heightIn(min = DalappSpacing.TouchTarget).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Text(stringResource(R.string.host_lives_on, assistant.name, host.name), style = MaterialTheme.typography.titleMedium)
+                    Text(if (run != null && run.issuer.isNotBlank()) stringResource(R.string.host_delegated, status, run.issuer) else status,
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        if (onOpenDsh != null) item(key = "dsh-web") {
+            TextButton(onClick = onOpenDsh) { Text(stringResource(R.string.host_open_dsh)) }
+        }
+        if (history.isNotEmpty()) {
+            item(key = "assistant-list-history-header") {
+                val toggle = stringResource(if (showHistory) R.string.assistant_drawer_history_collapse else R.string.assistant_drawer_history_expand)
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                        .clickable(role = Role.Button, onClickLabel = toggle) { showHistory = !showHistory }
+                        .heightIn(min = DalappSpacing.TouchTarget).padding(horizontal = 12.dp)
+                        .semantics { heading() },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(stringResource(R.string.assistant_drawer_history), Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Icon(if (showHistory) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (showHistory) items(history, key = { "history:${it.id}" }) { conv ->
+                ConversationRow(
+                    title = conv.title, pinned = conv.pinned, selected = conv.id == current?.id,
+                    isAssistant = false, activity = activities[conv.id], modifier = Modifier,
+                    onOpen = { onSelectConversation(conv.id) },
+                    onPin = { onPinConversation(conv.id) },
+                    onRename = { dialog = ConversationDialog.Rename(conv.id) },
+                    onDelete = { dialog = ConversationDialog.Delete(conv.id) },
+                )
+            }
+        }
     }
 
     val action = dialog
     val conversation = state.conversations.firstOrNull { it.id == action?.id }
     if (action != null && conversation != null) {
+        val isAssistant = conversation.isAssistant
+        val blocked = conversation.id in activities || activities.values.any { it.issuerId == conversation.id }
         when (action) {
             is ConversationDialog.Rename -> RenameConversationDialog(
                 id = conversation.id,
+                isAssistant = isAssistant,
                 title = conversation.title,
                 onDismiss = closeDialog,
                 onRename = {
@@ -341,12 +424,12 @@ private fun ColumnScope.LocalConversations(
             )
             is ConversationDialog.Delete -> AlertDialog(
                 onDismissRequest = closeDialog,
-                title = { Text(stringResource(R.string.drawer_conversation_delete_title)) },
+                title = { Text(stringResource(if (isAssistant) R.string.assistant_drawer_delete_title else R.string.drawer_conversation_delete_title)) },
                 text = {
-                    Text(
-                        stringResource(R.string.drawer_conversation_delete_body, conversation.title),
-                        modifier = Modifier.verticalScroll(rememberScrollState()),
-                    )
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(if (isAssistant) R.string.assistant_drawer_delete_body else R.string.drawer_conversation_delete_body, conversation.title))
+                        if (blocked) Text(stringResource(R.string.assistant_drawer_delete_busy), color = MaterialTheme.colorScheme.error)
+                    }
                 },
                 dismissButton = {
                     TextButton(onClick = closeDialog, modifier = Modifier.heightIn(min = DalappSpacing.TouchTarget)) {
@@ -359,9 +442,11 @@ private fun ColumnScope.LocalConversations(
                             closeDialog()
                             onDeleteConversation(conversation.id)
                         },
+                        enabled = !blocked,
                         modifier = Modifier.heightIn(min = DalappSpacing.TouchTarget),
                     ) {
-                        Text(stringResource(R.string.drawer_conversation_delete), color = MaterialTheme.colorScheme.error)
+                        Text(stringResource(if (isAssistant) R.string.assistant_drawer_delete else R.string.drawer_conversation_delete),
+                            color = if (blocked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
                     }
                 },
             )
@@ -376,6 +461,8 @@ private fun ConversationRow(
     title: String,
     pinned: Boolean,
     selected: Boolean,
+    isAssistant: Boolean,
+    activity: AssistantActivity?,
     modifier: Modifier,
     onOpen: () -> Unit,
     onPin: () -> Unit,
@@ -386,7 +473,7 @@ private fun ConversationRow(
     val haptics = LocalHapticFeedback.current
     val pinLabel = stringResource(if (pinned) R.string.drawer_conversation_unpin else R.string.drawer_conversation_pin)
     val renameLabel = stringResource(R.string.drawer_conversation_rename)
-    val deleteLabel = stringResource(R.string.drawer_conversation_delete)
+    val deleteLabel = stringResource(if (isAssistant) R.string.assistant_drawer_delete else R.string.drawer_conversation_delete)
     Row(
         modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
             .background(if (selected) drawerSelected() else Color.Transparent),
@@ -402,9 +489,9 @@ private fun ConversationRow(
                 )
                 .semantics {
                     this.selected = selected
-                    customActions = listOf(
+                    customActions = listOfNotNull(
                         CustomAccessibilityAction(pinLabel) { onPin(); true },
-                        CustomAccessibilityAction(renameLabel) { onRename(); true },
+                        CustomAccessibilityAction(renameLabel) { onRename(); true }.takeUnless { isAssistant },
                         CustomAccessibilityAction(deleteLabel) { onDelete(); true },
                     )
                 }
@@ -413,15 +500,16 @@ private fun ConversationRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = title,
+                    style = if (isAssistant) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (isAssistant || activity != null) AssistantWorkStatus(activity)
+            }
             if (pinned) {
                 Icon(
                     Icons.Rounded.PushPin,
@@ -442,7 +530,7 @@ private fun ConversationRow(
                     leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
                     onClick = { expanded = false; onPin() },
                 )
-                DropdownMenuItem(
+                if (!isAssistant) DropdownMenuItem(
                     text = { Text(renameLabel) },
                     leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
                     onClick = { expanded = false; onRename() },
@@ -458,8 +546,9 @@ private fun ConversationRow(
 }
 
 @Composable
-private fun RenameConversationDialog(id: String, title: String, onDismiss: () -> Unit, onRename: (String) -> Unit) {
+private fun RenameConversationDialog(id: String, isAssistant: Boolean, title: String, onDismiss: () -> Unit, onRename: (String) -> Unit) {
     var name by remember(id) { mutableStateOf(title) }
+    val malformed = isAssistant && !ResidentProfile.validName(name)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.drawer_conversation_rename)) },
@@ -468,7 +557,9 @@ private fun RenameConversationDialog(id: String, title: String, onDismiss: () ->
                 value = name,
                 onValueChange = { name = it },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text(stringResource(R.string.drawer_conversation_name)) },
+                label = { Text(stringResource(if (isAssistant) R.string.assistant_create_name else R.string.drawer_conversation_name)) },
+                isError = malformed,
+                supportingText = if (malformed) ({ Text(stringResource(R.string.assistant_create_name_invalid, ResidentProfile.MAX_NAME_LENGTH)) }) else null,
                 singleLine = true,
             )
         },
@@ -480,7 +571,7 @@ private fun RenameConversationDialog(id: String, title: String, onDismiss: () ->
         confirmButton = {
             TextButton(
                 onClick = { onRename(name.trim()) },
-                enabled = name.isNotBlank() && name.trim() != title,
+                enabled = !malformed && name.isNotBlank() && name.trim() != title,
                 modifier = Modifier.heightIn(min = DalappSpacing.TouchTarget),
             ) {
                 Text(stringResource(R.string.drawer_save))

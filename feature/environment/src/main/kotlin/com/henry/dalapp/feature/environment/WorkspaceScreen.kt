@@ -52,6 +52,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,7 +71,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.env.EnvironmentKind
 import com.henry.dalapp.env.EnvironmentStatus
-import com.henry.dalapp.env.SshRemoteWorkspace
 import com.henry.dalapp.storage.MemoryDocEntity
 import com.henry.dalapp.ui.components.*
 import androidx.compose.material3.SnackbarDuration
@@ -89,7 +90,7 @@ import java.io.File
 
 internal enum class WorkspaceTab(val label: String) {
     FILES("文件"),
-    MEMORIES("本机记忆"),
+    MEMORIES("助手记忆"),
 }
 
 private sealed interface WorkspaceRemoval {
@@ -103,13 +104,63 @@ private sealed interface WorkspaceRemoval {
 
 private enum class EditorExit { LIST, QUOTE }
 
+@Composable
+fun WorkspaceScreen(vm: WorkspaceViewModel, onQuoteToChat: (String) -> Unit, onBack: () -> Unit) {
+    val status by vm.status.collectAsStateWithLifecycle()
+    val assistant by vm.assistant.collectAsStateWithLifecycle()
+    val memory by vm.memories.collectAsStateWithLifecycle()
+    var activeTab by remember(status.id) { mutableStateOf(WorkspaceTab.FILES) }
+    var currentDir by remember(status.id) { mutableStateOf("") }
+    val owner = assistant
+    val scope = memory.scope?.takeIf { it.ownerId == owner?.id && vm.isCurrent(it) }
+    val memoryReady = scope != null && memory.docs != null
+    if (status.kind == EnvironmentKind.SSH_REMOTE && activeTab == WorkspaceTab.FILES) {
+        key(status) {
+            SshWorkspaceScreen(status, vm::listRemoteEntries, currentDir, { currentDir = it }, onBack) {
+                activeTab = WorkspaceTab.MEMORIES
+            }
+        }
+        return
+    }
+    key(if (activeTab == WorkspaceTab.MEMORIES) scope else null) {
+        WorkspaceContent(
+            status = status,
+            activeTab = activeTab,
+            onTabChange = { activeTab = it },
+            currentDir = currentDir,
+            onDirectoryChange = { currentDir = it },
+            memoryAssistantName = owner?.title,
+            memories = memory.docs.takeIf { memoryReady },
+            memoryReadFailed = scope != null && memory.readFailed,
+            retryMemories = { if (scope != null) vm.retryMemories(scope) },
+            listEntries = vm::listEntries,
+            searchFiles = vm::searchFiles,
+            readFile = vm::readFile,
+            saveFile = vm::saveFile,
+            createDirectory = vm::createDirectory,
+            renameEntry = vm::renameEntry,
+            deleteEntry = vm::deleteEntry,
+            saveMemory = { path, content, original -> scope != null && vm.saveMemory(scope, path, content, original) },
+            deleteMemory = { expected -> scope != null && vm.deleteMemory(scope, expected) },
+            onQuoteToChat = onQuoteToChat,
+            onBack = onBack,
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun WorkspaceScreen(
+private fun WorkspaceContent(
     status: EnvironmentStatus,
-    memories: List<MemoryDocEntity>,
+    activeTab: WorkspaceTab,
+    onTabChange: (WorkspaceTab) -> Unit,
+    currentDir: String,
+    onDirectoryChange: (String) -> Unit,
+    memoryAssistantName: String?,
+    memories: List<MemoryDocEntity>?,
+    memoryReadFailed: Boolean,
+    retryMemories: () -> Unit,
     listEntries: (String) -> List<File>,
-    listRemoteEntries: suspend (EnvironmentStatus, String) -> List<SshRemoteWorkspace.RemoteEntry>,
     searchFiles: (String) -> List<File>,
     readFile: suspend (String) -> String?,
     saveFile: suspend (String, String, String?) -> Boolean,
@@ -121,16 +172,6 @@ fun WorkspaceScreen(
     onQuoteToChat: (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    var activeTab by remember(status.id) { mutableStateOf(WorkspaceTab.FILES) }
-    var currentDir by remember(status.id) { mutableStateOf("") }
-    if (status.kind == EnvironmentKind.SSH_REMOTE && activeTab == WorkspaceTab.FILES) {
-        androidx.compose.runtime.key(status) {
-            SshWorkspaceScreen(status, listRemoteEntries, currentDir, { currentDir = it }, onBack) {
-                activeTab = WorkspaceTab.MEMORIES
-            }
-        }
-        return
-    }
     var searchQuery by remember { mutableStateOf("") }
     var refreshTick by remember { mutableIntStateOf(0) }
 
@@ -248,7 +289,7 @@ fun WorkspaceScreen(
         )
     }
     val canGoUp = activeTab == WorkspaceTab.FILES && currentDir.isNotEmpty()
-    val goUp: () -> Unit = { currentDir = currentDir.substringBeforeLast('/', "") }
+    val goUp: () -> Unit = { onDirectoryChange(currentDir.substringBeforeLast('/', "")) }
     BackHandler(enabled = openedPath != null || canGoUp || pendingDeletion != null) {
         when {
             openedPath != null -> requestFileExit(EditorExit.LIST)
@@ -281,7 +322,7 @@ fun WorkspaceScreen(
                                     Spacer(Modifier.width(6.dp))
                                 }
                                 Text(
-                                    text = (if (openedFileIsMemory) "记忆 · " else "工作区 · ") +
+                                    text = (if (openedFileIsMemory) "$memoryAssistantName 的记忆 · " else "工作区 · ") +
                                         openedPath.substringBeforeLast('/', "").ifEmpty { "根目录" },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -419,12 +460,14 @@ fun WorkspaceScreen(
             emptyList()
         }
     }
-    val filteredMemories = remember(memories, searchQuery, pendingDeletion) {
-        val q = searchQuery.trim()
-        val pendingMemory = pendingDeletion as? WorkspaceRemoval.Memory
-        memories.filter {
-            it.path != pendingMemory?.path && (q.isEmpty() || it.path.contains(q, ignoreCase = true) ||
-                it.title.contains(q, ignoreCase = true) || it.body.contains(q, ignoreCase = true))
+    val filteredMemories = remember(activeTab, memories, searchQuery, pendingDeletion) {
+        if (activeTab != WorkspaceTab.MEMORIES) emptyList() else {
+            val q = searchQuery.trim()
+            val pendingMemory = pendingDeletion as? WorkspaceRemoval.Memory
+            memories.orEmpty().filter {
+                it.path != pendingMemory?.path && (q.isEmpty() || it.path.contains(q, ignoreCase = true) ||
+                    it.title.contains(q, ignoreCase = true) || it.body.contains(q, ignoreCase = true))
+            }
         }
     }
 
@@ -440,7 +483,10 @@ fun WorkspaceScreen(
                     if (activeTab == WorkspaceTab.FILES) {
                         DalappIconButton(Icons.Rounded.CreateNewFolder, "新建文件夹", { showNewDirDialog = true })
                     }
-                    DalappIconButton(Icons.Rounded.Add, "新建文件", { showNewFileDialog = true })
+                    if (activeTab == WorkspaceTab.FILES || memories != null) {
+                        val label = if (activeTab == WorkspaceTab.FILES) "新建文件" else "新建记忆"
+                        DalappIconButton(Icons.Rounded.Add, label, { showNewFileDialog = true })
+                    }
                 },
             )
         },
@@ -455,13 +501,28 @@ fun WorkspaceScreen(
                     WorkspaceTab.entries.forEach { tab ->
                         FilterChip(
                             selected = activeTab == tab,
-                            onClick = { activeTab = tab; searchQuery = "" },
+                            onClick = { onTabChange(tab); searchQuery = "" },
                             label = { Text(tab.label) },
                         )
                     }
                 }
             }
-            item {
+            if (activeTab == WorkspaceTab.MEMORIES) {
+                item {
+                    if (memoryAssistantName == null) {
+                        Text("请先从侧栏选择一位助手，再查看它的记忆。")
+                    } else {
+                        Text("$memoryAssistantName 的记忆", style = MaterialTheme.typography.titleMedium)
+                        if (memoryReadFailed) {
+                            Text("无法读取这位助手的记忆。", color = MaterialTheme.colorScheme.error)
+                            TextButton(onClick = retryMemories) { Text("重试") }
+                        } else if (memories == null) {
+                            Text("正在读取记忆…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+            if (activeTab == WorkspaceTab.FILES || memories != null) item {
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
@@ -479,11 +540,11 @@ fun WorkspaceScreen(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Small),
                     ) {
-                        FilterChip(selected = dirs.isEmpty(), onClick = { currentDir = "" }, label = { Text("根目录") })
+                        FilterChip(selected = dirs.isEmpty(), onClick = { onDirectoryChange("") }, label = { Text("根目录") })
                         dirs.forEachIndexed { index, segment ->
                             FilterChip(
                                 selected = index == dirs.lastIndex,
-                                onClick = { currentDir = dirs.take(index + 1).joinToString("/") },
+                                onClick = { onDirectoryChange(dirs.take(index + 1).joinToString("/")) },
                                 label = { Text(segment) },
                             )
                         }
@@ -508,7 +569,7 @@ fun WorkspaceScreen(
                         Surface(
                             onClick = {
                                 if (isDir) {
-                                    currentDir = rel
+                                    onDirectoryChange(rel)
                                 } else {
                                     requestedRead = rel
                                 }
@@ -590,7 +651,7 @@ fun WorkspaceScreen(
                         }
                     }
                 }
-            } else {
+            } else if (memories != null) {
                 // 记忆 Tab：同套清爽浏览/点开直接阅读与编辑
                 if (filteredMemories.isEmpty()) {
                     item {
@@ -783,8 +844,11 @@ fun WorkspaceScreen(
             onDismissRequest = { deletingTarget = null },
             title = { Text("确认删除") },
             text = {
-                Text(if (isDirectory) "删除空文件夹 ${target.path}？稍后可点「撤销」。"
-                    else "删除 ${target.path}？稍后可点「撤销」。")
+                Text(when {
+                    target is WorkspaceRemoval.Memory -> "删除 $memoryAssistantName 的记忆 ${target.path}？稍后可点「撤销」。"
+                    isDirectory -> "删除空文件夹 ${target.path}？稍后可点「撤销」。"
+                    else -> "删除 ${target.path}？稍后可点「撤销」。"
+                })
             },
             confirmButton = {
                 Button(onClick = {

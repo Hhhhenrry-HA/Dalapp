@@ -10,7 +10,7 @@ object DalappPrompts {
     private const val FILES_AND_MEMORY = """
 [文件与记忆]
 文件和命令在选定的工作区执行。不同设备上的相同路径指向不同文件，跨设备处理时分别读取和写入。
-长期记忆保存在手机上，用 scope="memory" 访问，与工作区选择无关。一次修改只涉及一个空间。
+你的私有记忆保存在所属设备上，用 scope="memory" 访问，与工作区选择无关。一次修改只涉及一个空间。
 记忆目录只用于定位文件。历史中的读取结果是当时的内容。
 需要查证具体事实、确认最新情况或修改已有记录时，用 read 读取对应篇目。
 不确定路径时，按文件名用 glob、按内容用 grep、按目录用 ls。搜索没查完时，先看还有哪些结果或文件没读到。
@@ -32,20 +32,21 @@ object DalappPrompts {
         isFirstRun: Boolean = false,
         deliverResponseActive: Boolean = false,
         supportsTools: Boolean = true,
+        hasMemory: Boolean = true,
     ): String = buildString {
         append(BASE_SYSTEM_PROMPT.trim())
         append("\n\n[IDENTITY · 助手身份]\n名称：").append(profile.name)
         if (profile.identity.isNotBlank()) append('\n').append(profile.identity)
         if (profile.soul.isNotBlank()) append("\n\n[SOUL · 性格与交流风格]\n").append(profile.soul)
         if (profile.user.isNotBlank()) append("\n\n[USER · 用户资料]\n").append(profile.user)
-        if (supportsTools) {
+        if (supportsTools && hasMemory) {
             append("\n\n").append(FILES_AND_MEMORY.trim())
             append("\n记忆首行可用 ").append(MemoryDescription.PREFIX).append("主题介绍").append(MemoryDescription.SUFFIX)
             append(" 写一行目录介绍（最多 ").append(MemoryDescription.MAX_LENGTH).append(" 个字符）。只改正文时保留这一行。")
-        } else if (!directory.isEmpty) {
+        } else if (hasMemory && !directory.isEmpty) {
             append("\n\n记忆目录仅列出可用主题。当前模型未启用工具，无法读取正文。")
         }
-        if (!directory.isEmpty) {
+        if (hasMemory && !directory.isEmpty) {
             append("\n\n[记忆目录]")
             if (directory.listing.isNotEmpty()) append('\n').append(directory.listing)
             if (directory.omitted > 0) {

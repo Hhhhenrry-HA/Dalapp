@@ -28,7 +28,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicReference
 
 /*
  * 跨功能共享、活在整个进程里的状态。
@@ -47,17 +46,25 @@ class UiMessages {
 
 /** Shared reservation for chat writes/runs and backup restore, including their setup phases. */
 class GenerationState {
-    val isGenerating = MutableStateFlow(false)
-    private val operation = AtomicReference<Any?>(null)
+    private val owners = mutableMapOf<String, Any>()
+    private var exclusive: Any? = null
 
-    fun tryAcquireChatOperation(): (() -> Unit)? = tryAcquire()
-
-    fun tryAcquireBackupRestore(): (() -> Unit)? = tryAcquire()
-
-    private fun tryAcquire(): (() -> Unit)? {
+    /** Both admission and release can run on a WorkManager thread. Late cleanup must not
+     * free a newer operation, even if an owner has already started its next turn. */
+    @Synchronized fun tryAcquireChatOperation(owner: String): (() -> Unit)? {
+        if (exclusive != null || owner in owners) return null
         val token = Any()
-        if (!operation.compareAndSet(null, token)) return null
-        return { operation.compareAndSet(token, null) }
+        owners[owner] = token
+        return { synchronized(this) { if (owners[owner] === token) owners.remove(owner) } }
+    }
+
+    @Synchronized fun isBusy(owner: String): Boolean = owner in owners
+
+    @Synchronized fun tryAcquireBackupRestore(): (() -> Unit)? {
+        if (exclusive != null || owners.isNotEmpty()) return null
+        val token = Any()
+        exclusive = token
+        return { synchronized(this) { if (exclusive === token) exclusive = null } }
     }
 }
 
@@ -178,13 +185,20 @@ class McpToolbox(
 class ChatSession(
     private val repo: DalappRepository,
     settingsState: SettingsState,
+    private val generation: GenerationState,
     scope: CoroutineScope,
 ) {
     private val settings = settingsState.settings
     val activeConversationId = MutableStateFlow<String?>(null)
     /** 从工作区等页面引用到聊天输入框的文字，聊天页取走后清空。 */
-    data class DraftInsertion(val owner: String?, val text: String)
+    data class DraftInsertion(val owner: String, val text: String)
     val draftInsertion = MutableStateFlow<DraftInsertion?>(null)
+
+    fun prepareDraftInsertion(text: String): Boolean {
+        val owner = currentAssistant()?.id ?: return false
+        draftInsertion.value = DraftInsertion(owner, text)
+        return true
+    }
     /** 全文搜索选中的消息，聊天页滚动到位后清空。 */
     val jumpToMessage = MutableStateFlow<String?>(null)
 
@@ -196,9 +210,7 @@ class ChatSession(
     val selection: StateFlow<Selection> = combine(settings, conversations, activeConversationId, providerProfiles) { s, convs, id, profiles ->
         val presets = profiles.flatMap { it.toPresets() }
         val current = convs.firstOrNull { it.id == id }
-        val preset = presets.firstOrNull { it.id == current?.presetId }
-            ?: presets.firstOrNull { it.id == s.defaultPresetId }
-            ?: presets.firstOrNull()
+        val preset = current.resolvePreset(presets, s.defaultPresetId)
         Selection(
             currentConversation = current,
             presets = presets,
@@ -216,12 +228,11 @@ class ChatSession(
         val approvalMode: ApprovalMode = ApprovalMode.ASK,
     )
 
-    init {
-        // Read once. A settings change must never reopen an old chat over a new draft.
-        scope.launch {
-            val lastId = repo.preferences.settings.first().lastConversationId ?: return@launch
-            if (repo.getConversation(lastId) != null && !selectedByUser) activeConversationId.value = lastId
-        }
+    /** Complete profile and private-memory hydration before exposing an assistant to editors. */
+    suspend fun restoreSelection() {
+        val firstAssistant = repo.ensureAssistant()
+        val last = repo.preferences.settings.first().lastConversationId?.let { repo.getConversation(it) }
+        if (!selectedByUser) activeConversationId.value = last?.takeIf { it.isAssistant }?.id ?: firstAssistant
     }
 
     private var selectedByUser = false
@@ -231,11 +242,17 @@ class ChatSession(
         activeConversationId.value = id
     }
 
-    /** 给当前对话（没有就只改默认）换模型。 */
-    suspend fun selectPreset(preset: ModelPreset) {
-        val convId = activeConversationId.value
-        repo.preferences.update { it.copy(defaultPresetId = preset.id) }
-        if (convId == null) return
-        repo.updateConversation(convId) { it.copy(presetId = preset.id, reasoningLevel = preset.reasoningLevel) }
+    /** Both the model settings screen and the composer reserve the captured assistant before writing. */
+    suspend fun selectPreset(preset: ModelPreset, owner: String? = currentAssistant()?.id) {
+        val release = checkNotNull(generation.tryAcquireChatOperation(owner ?: "default-preset"))
+        try {
+            if (owner != null) {
+                checkNotNull(repo.updateConversation(owner) {
+                    check(it.isAssistant)
+                    it.copy(presetId = preset.id, reasoningLevel = preset.reasoningLevel)
+                })
+            }
+            repo.preferences.update { it.copy(defaultPresetId = preset.id) }
+        } finally { release() }
     }
 }

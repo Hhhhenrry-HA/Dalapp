@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="assistant_idle">空闲</string>
+    <string name="assistant_scheduled_busy">这位助手正在执行定时任务，稍后可以继续聊天。点顶部状态可查看进度。</string>
+    <string name="assistant_scheduled_starting">这位助手正在启动定时任务，稍后可以继续聊天。</string>
+    <string name="assistant_work_from">%1$s委托</string>
+    <string name="assistant_work_default">当前请求</string>
+    <string name="assistant_work_preparing">正在准备 · %1$s</string>
+    <string name="assistant_work_active">正在处理 · %1$s</string>
+    <string name="assistant_work_approval">等待确认 · %1$s</string>
+    <string name="assistant_work_compacting">正在整理上下文</string>
+    <string name="assistant_choose_title">找一位助手聊聊</string>
+    <string name="assistant_choose_message">从菜单打开已有助手，或创建一位新的助手。</string>
+    <string name="assistant_choose_action">打开助手列表</string>
+    <string name="assistant_create_action">创建助手</string>
+    <string name="assistant_history_caption">历史对话</string>
+    <string name="assistant_history_draft">这段对话原有的草稿</string>
+    <string name="assistant_edit_resubmit">修改后再发送</string>
+    <string name="assistant_edit_resubmit_hint">修改后的内容会作为新消息发给此助手。原消息与对话会保留，助手仍会看到之前的对话。</string>
+    <string name="assistant_delegate_action">委托助手</string>
+    <string name="assistant_delegate_status_action">查看委托进度</string>
+    <string name="assistant_list_action">查看助手列表</string>
+    <string name="assistant_delegated_to">已委托 %1$s</string>
+    <string name="assistant_delegate_queued">待接手</string>
+    <string name="assistant_delegate_running">进行中</string>
+    <string name="assistant_delegate_approval">等待确认</string>
+    <string name="assistant_delegate_succeeded">已完成</string>
+    <string name="assistant_delegate_failed">未完成</string>
+    <string name="assistant_delegate_interrupted">已中断</string>
+    <string name="assistant_delegate_stopped">已停止</string>
+    <string name="assistant_delegate_unknown">暂无进度记录</string>
+    <string name="assistant_delegate_open">打开接手助手</string>
+    <string name="assistant_delegate_review">前往确认</string>
+    <string name="assistant_delegate_result">查看结果</string>
+    <string name="assistant_delegate_confirm_title">委托给 %1$s</string>
+    <string name="assistant_delegate_confirm_task">任务：%1$s</string>
+    <string name="assistant_delegate_confirm_auto">接手助手使用自动模式。允许委托后，它可以直接在已授权设备上执行命令或修改文件。</string>
+    <string name="assistant_delegate_confirm_ask">接手助手使用询问模式。需要确认的操作会在它的对话中等你处理。</string>
+    <string name="local_tasks_assigned_assistant">执行助手：%1$s</string>
+    <string name="local_tasks_assistant_unavailable">执行助手不可用</string>
+</resources>

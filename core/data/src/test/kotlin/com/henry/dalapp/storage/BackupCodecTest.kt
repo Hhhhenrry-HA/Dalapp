@@ -117,7 +117,7 @@ class BackupCodecTest {
     }
 
     // Frozen legacy archive entries, independent of today's AppSettings serializer.
-    private fun legacyBackup(format: String): ByteArray {
+    internal fun legacyBackup(format: String): ByteArray {
         val entries = linkedMapOf(
             "conversations.json" to "[]",
             "presets.json" to "[]",

@@ -7,7 +7,15 @@ plugins {
     alias(libs.plugins.metro)
 }
 
+// The APK signature protects the exact installer bytes. No download URL comes from a model.
+val serverAssets = tasks.register<Sync>("packageServerAssets") {
+    dependsOn(":server:distZip")
+    from(project(":server").layout.buildDirectory.file("distributions/dalapp-server.zip"))
+    into(layout.buildDirectory.dir("generated/dalappServer/assets"))
+}
+
 android {
+    sourceSets.getByName("main").assets.srcDir(serverAssets)
     namespace = "com.henry.dalapp"
     compileSdk {
         version = release(37) {

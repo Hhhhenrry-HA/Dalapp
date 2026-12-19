@@ -154,9 +154,9 @@ internal class LocalFiles(rootDir: File) : FileBackend {
 /** Shared by the editor and model runs. Each run owns its own version observations, never this lock. */
 class FileSpace internal constructor(
     internal val backend: FileBackend,
+    private val mutex: Mutex = Mutex(),
     internal val updateIndex: (suspend (Map<String, String?>) -> Unit)? = null,
 ) {
-    private val mutex = Mutex()
     suspend fun <T> exclusive(block: suspend () -> T): T = withContext(Dispatchers.IO) { mutex.withLock { block() } }
 
     internal val markdownOnly get() = updateIndex != null
@@ -204,6 +204,6 @@ class FileSpace internal constructor(
 
     companion object {
         fun markdown(root: File, updateIndex: suspend (Map<String, String?>) -> Unit): FileSpace =
-            FileSpace(LocalFiles(root), updateIndex)
+            FileSpace(LocalFiles(root), updateIndex = updateIndex)
     }
 }

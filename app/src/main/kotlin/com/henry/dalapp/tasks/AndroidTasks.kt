@@ -208,7 +208,9 @@ internal class AndroidTasks(
             return true
         }
         if (ticket.due > System.currentTimeMillis()) return false
-        val release = if (task.spec.usesModel) generation.tryAcquireChatOperation() ?: return false else null
+        val release = if (task.spec.usesModel) {
+            generation.tryAcquireChatOperation(task.spec.assistantId ?: "task:${task.id}") ?: return false
+        } else null
         try {
             return supervisorScope {
                 val (run, work) = gate.withLock {

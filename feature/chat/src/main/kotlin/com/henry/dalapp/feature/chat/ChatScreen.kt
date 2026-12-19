@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -84,6 +85,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
+import androidx.compose.runtime.key
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -142,6 +145,7 @@ private val ChatTouchTarget = DalappSpacing.TouchTarget
 fun ChatScreen(
     state: ChatUiState,
     onOpenDrawer: () -> Unit,
+    onCreateAssistant: () -> Unit,
     onSend: (ChatDraft) -> Unit,
     onStop: () -> Unit,
     onSelectPreset: (ModelPreset) -> Unit,
@@ -155,7 +159,7 @@ fun ChatScreen(
     speech: ChatSpeech,
     onOpenSpeech: () -> Unit,
     onOpenSkills: () -> Unit,
-    onBranch: (String, String?) -> Unit,
+    onResubmit: (String, String, () -> Unit) -> Unit,
     onOpenConversation: (String) -> Unit,
     onConnectComputer: (() -> Unit)?,
     readingPositions: ChatReadingPositions,
@@ -174,6 +178,15 @@ fun ChatScreen(
     onShowMessage: (String) -> Unit,
     onSaveImage: (MessageAttachment) -> Unit,
 ) {
+    val conversation = state.currentConversation
+    if (conversation == null) {
+        SelectAssistantPrompt(onOpenDrawer, onCreateAssistant)
+        return
+    }
+    val isAssistant = conversation.isAssistant
+    val currentActivity = state.activities[conversation.id]
+    val scheduledElsewhere = isAssistant && currentActivity?.scheduled == true &&
+        currentActivity.conversationId != conversation.id
     val draft = state.media.draft
     val speechConfig by speech.store.config.collectAsStateWithLifecycle()
     val activePreset = state.activePreset?.copy(reasoningLevel = state.activeReasoningLevel)
@@ -207,7 +220,8 @@ fun ChatScreen(
         history.indexOfLast { it.role == MessageRole.USER } > 0
     }
     val canDelete = !state.isGenerating && !state.saving && !state.isCompacting
-    val canBranch = canDelete && state.busyElsewhere == null && state.activePreset != null
+    val canSubmit = isAssistant && canDelete && !scheduledElsewhere && state.activePreset != null
+    val latestReplaceable = remember(state.messages) { com.henry.dalapp.storage.latestReplaceableQuestion(state.messages)?.id }
     val canTranslate = state.activePreset != null && state.translatingMessageId == null
     var regenerate by remember(draft) { mutableStateOf<AgentMessage?>(null) }
     var deleting by remember(draft) { mutableStateOf<AgentMessage?>(null) }
@@ -219,9 +233,9 @@ fun ChatScreen(
         keyboard?.hide()
     }
     var expandedActionMessageId by remember(draft) { mutableStateOf<String?>(null) }
-    var showModelPicker by remember { mutableStateOf(false) }
-    var showContextSheet by remember { mutableStateOf(false) }
-    var showCompactionModelPicker by remember { mutableStateOf(false) }
+    var showModelPicker by remember(draft) { mutableStateOf(false) }
+    var showContextSheet by remember(draft) { mutableStateOf(false) }
+    var showCompactionModelPicker by remember(draft) { mutableStateOf(false) }
     var editingMessage by remember(draft) { mutableStateOf<AgentMessage?>(null) }
     var editDraft by remember(draft) { mutableStateOf("") }
     var confirmAutomatic by remember(draft) { mutableStateOf(false) }
@@ -289,6 +303,9 @@ fun ChatScreen(
     val timeline = remember(state.messages, toolDraft) {
         ToolTimeline(if (toolDraft == null) state.messages else state.messages + toolDraft)
     }
+    val delegationSnapshot = remember(conversation.id, state.delegations, state.activities) {
+        DelegationSnapshot(conversation.id, state.delegations, state.activities)
+    }
     val displayMessages = remember(timeline, state.streamingMessage) {
         if (state.streamingMessage != null && toolDraft == null) timeline.rows + state.streamingMessage else timeline.rows
     }
@@ -324,7 +341,12 @@ fun ChatScreen(
             ) {
                 if (showHeader) {
                     FloatingTopBar(
-                        title = state.currentConversation?.title ?: state.settings.assistantName,
+                        title = conversation.title,
+                        assistant = isAssistant,
+                        activity = currentActivity,
+                        onOpenActivity = currentActivity?.conversationId?.takeIf { it != conversation.id }?.let { id ->
+                            { leaveEditing(); onOpenConversation(id) }
+                        },
                         workspaceLabel = stringResource(
                             when {
                                 !state.workspaceStatus.ready -> R.string.chat_manual_workspace
@@ -365,7 +387,7 @@ fun ChatScreen(
                         }
                     }
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        if (displayMessages.isEmpty()) {
+                        if (displayMessages.isEmpty() && isAssistant) {
                             ChatWelcome(
                                 hasPreset = state.activePreset != null,
                                 onConnectComputer = onConnectComputer,
@@ -392,7 +414,7 @@ fun ChatScreen(
                                         MessageRole.USER -> Column {
                                             UserBubble(
                                                 message = msg,
-                                                canBranch = canBranch,
+                                                canBranch = canSubmit,
                                                 canDelete = canDelete,
                                                 canTranslate = canTranslate,
                                                 actionsExpanded = expandedActionMessageId == msg.id,
@@ -416,16 +438,28 @@ fun ChatScreen(
                                                     deleting = msg
                                                 },
                                             )
-                                            state.versions[msg.id]?.let { ReplyVersionsButton(it) }
+                                            state.versions[msg.id]?.let {
+                                                ReplyVersionsButton(it, delegations = delegationSnapshot,
+                                                    onOpenRecipient = { id -> leaveEditing(); onOpenConversation(id) }, onSaveImage = saveImage)
+                                            }
                                         }
 
                                         MessageRole.ASSISTANT -> AssistantBlock(
                                             message = msg,
                                             deliveredBody = timeline.deliveredBody(msg),
                                             retry = state.retry.takeIf { msg.isStreaming },
-                                            tools = activity,
-                                            onInspectTools = { navigation.followEnd = false },
-                                            canBranch = canBranch,
+                                            toolContent = {
+                                                val projected = remember(activity) { DelegationActivity(activity) }
+                                                projected.otherTools?.let { ToolActivityBar(it, { navigation.followEnd = false }, saveImage) }
+                                                if (projected.cards.isNotEmpty() && projected.otherTools != null) Spacer(Modifier.height(8.dp))
+                                                DelegationCards(projected.cards, delegationSnapshot,
+                                                    onOpenRecipient = { id -> leaveEditing(); onOpenConversation(id) }, onSaveImage = saveImage)
+                                                if (activity != null && (msg.content.isNotBlank() || timeline.deliveredBody(msg) != null)) {
+                                                    Spacer(Modifier.height(8.dp))
+                                                }
+                                            },
+                                            canBranch = canSubmit && latestReplaceable != null &&
+                                                displayMessages.take(index).findLast { it.role == MessageRole.USER }?.id == latestReplaceable,
                                             canDelete = canDelete,
                                             canTranslate = canTranslate,
                                             actionsExpanded = expandedActionMessageId == msg.id && !msg.isStreaming,
@@ -438,7 +472,6 @@ fun ChatScreen(
                                                 }
                                             },
                                             onSpeak = { onToggleSpeak(msg) },
-                                            onSaveImage = saveImage,
                                             onRegenerate = {
                                                 expandedActionMessageId = null
                                                 regenerate = displayMessages.take(index).lastOrNull { it.role == MessageRole.USER }
@@ -466,7 +499,7 @@ fun ChatScreen(
                                                 val question = if (msg.isError && index == displayMessages.lastIndex) {
                                                     displayMessages.take(index).lastOrNull { it.role == MessageRole.USER }
                                                 } else null
-                                                NoticeBanner(msg, if (canBranch) question else null,
+                                                NoticeBanner(msg, if (canSubmit && question?.id == latestReplaceable) question else null,
                                                     onRetry = { regenerate = it },
                                                     onEdit = { editingMessage = it; editDraft = it.content })
                                             }
@@ -488,7 +521,7 @@ fun ChatScreen(
 
                 // 3. 非阻断工具审批条（挂起时贴在输入坞上方）
                 AnimatedVisibility(visible = state.pendingApproval != null) {
-                    state.pendingApproval?.let { approval ->
+                    state.pendingApproval?.let { approval -> key(conversation.id) {
                         ToolApprovalInlineCard(
                             approval = approval,
                             compact = compactHeight,
@@ -496,19 +529,10 @@ fun ChatScreen(
                             onApprove = { leaveEditing(); onResolveApproval(approval, true) },
                             onDecline = { leaveEditing(); onResolveApproval(approval, false) },
                         )
-                    }
+                    } }
                 }
 
-                state.busyElsewhere?.let { id ->
-                    TextButton(onClick = { leaveEditing(); onOpenConversation(id) }, modifier = Modifier.fillMaxWidth()) {
-                        Text(if (state.waitingElsewhere) "查看待确认的对话" else "查看正在生成的回复")
-                    }
-                }
-                if (state.busyElsewhere == null) state.interruptedElsewhere?.let { id ->
-                    TextButton(onClick = { leaveEditing(); onOpenConversation(id) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("查看中断的回复")
-                    }
-                }
+                if (!isAssistant) HistoryControls(draft, state.isGenerating || state.isCompacting, onStop)
                 draft.error?.let { error ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(error, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -517,10 +541,15 @@ fun ChatScreen(
                 }
                 if (state.pendingApproval == null) state.taskPlan?.let { TaskPlanBar(plan = it) }
                 ChatAudioBar(speech)
-                ChatComposer(
+                if (scheduledElsewhere) {
+                    Text(stringResource(if (currentActivity?.conversationId != null) R.string.assistant_scheduled_busy
+                        else R.string.assistant_scheduled_starting), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp))
+                }
+                if (isAssistant) ChatComposer(
                     text = draft.text,
                     saving = state.saving,
-                    blocked = state.busyElsewhere != null,
+                    blocked = scheduledElsewhere,
                     compact = compactHeight,
                     maxEditorLines = maxEditorLines,
                     onTextChange = { draft.text = it },
@@ -624,7 +653,7 @@ fun ChatScreen(
                     separatePreset = separatePreset,
                     followsChatModel = compactionPresetId == null,
                     summaryActive = summaryActive,
-                    canCompact = canBranch && hasEarlierTurns,
+                    canCompact = canSubmit && hasEarlierTurns,
                     autoPercent = autoPercent,
                     onChooseThreshold = onChooseThreshold,
                     isCompacting = state.isCompacting,
@@ -647,9 +676,9 @@ fun ChatScreen(
         )
     }
     val branchTarget = editingMessage ?: regenerate
-    if (branchTarget != null) {
+    if (branchTarget != null && isAssistant) {
         val editing = editingMessage != null
-        val replaceHere = !editing && com.henry.dalapp.storage.latestReplaceableQuestion(state.messages)?.id == branchTarget.id
+        val replaceHere = !editing && latestReplaceable == branchTarget.id
         val usesTools = remember(state.messages, branchTarget.id) {
             state.messages.asSequence().dropWhile { it.id != branchTarget.id }.drop(1)
                 .takeWhile { it.role != MessageRole.USER }.any { it.toolCalls.isNotEmpty() }
@@ -668,7 +697,7 @@ fun ChatScreen(
             confirmButton = { TextButton(onClick = close) { Text("放弃修改") } },
         ) else AlertDialog(
             onDismissRequest = requestClose,
-            title = { Text(if (editing) "在新对话中编辑" else if (replaceHere) "重新回答？" else "在新对话中重答？") },
+            title = { Text(if (editing) stringResource(R.string.assistant_edit_resubmit) else "重新回答？") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (editing) OutlinedTextField(value = editDraft, onValueChange = { editDraft = it },
@@ -678,18 +707,20 @@ fun ChatScreen(
                     if (branchTarget.attachments.isNotEmpty()) {
                         Text("附件：" + branchTarget.attachments.joinToString("、") { it.name })
                     }
-                    Text(if (replaceHere) "原回答将保存在「旧回复」中。" else "原对话保留。")
-                    if (usesTools) Text("已执行的操作不会撤销，可能再次执行。")
+                    Text(if (replaceHere) "原回答将保存在「旧回复」中。" else stringResource(R.string.assistant_edit_resubmit_hint))
+                    if (usesTools && replaceHere) Text("已执行的操作不会撤销，可能再次执行。")
                     draft.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             },
             confirmButton = {
-                Button(enabled = canBranch && (!editing || editDraft.isNotBlank()), onClick = {
-                    // Successful branching changes the keyed draft and dismisses the dialog. Keep edits on failure.
+                Button(enabled = canSubmit && (if (editing) editDraft.isNotBlank() else replaceHere), onClick = {
+                    // Resubmit within this assistant; the original message is not replaced.
                     if (replaceHere) {
                         onRegenerateHere(branchTarget.id, state.messages.last().id)
                         regenerate = null
-                    } else onBranch(branchTarget.id, if (editing) editDraft else null)
+                    } else if (editing) {
+                        onResubmit(branchTarget.id, editDraft, close)
+                    }
                 }) { Text(if (editing) "发送" else "重答") }
             },
             dismissButton = { TextButton(onClick = requestClose, enabled = !draft.saving) { Text("取消") } },
@@ -717,6 +748,9 @@ fun ChatScreen(
 @Composable
 private fun FloatingTopBar(
     title: String,
+    assistant: Boolean,
+    activity: AssistantActivity?,
+    onOpenActivity: (() -> Unit)?,
     workspaceLabel: String,
     compact: Boolean,
     onOpenDrawer: () -> Unit,
@@ -747,16 +781,22 @@ private fun FloatingTopBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = workspaceLabel,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            val statusLine: @Composable () -> Unit = {
+                if (assistant || activity != null) AssistantWorkStatus(activity, maxLines = if (compact) 1 else 2)
+                else Text(stringResource(R.string.assistant_history_caption), style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (onOpenActivity != null) {
+                Row(Modifier.clip(RoundedCornerShape(12.dp))
+                    .clickable(role = Role.Button, onClickLabel = stringResource(R.string.local_tasks_open_chat), onClick = onOpenActivity)
+                    .heightIn(min = ChatTouchTarget), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f, fill = false)) { statusLine() }
+                    Icon(Icons.Rounded.ChevronRight, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else statusLine()
         }
         IconButton(onClick = onWorkspaceClick, modifier = Modifier.size(ChatTouchTarget)) {
-            Icon(Icons.Rounded.FolderOpen, contentDescription = "打开工作区")
+            Icon(Icons.Rounded.FolderOpen, contentDescription = workspaceLabel)
         }
     }
 }
@@ -847,8 +887,7 @@ private fun AssistantBlock(
     message: AgentMessage,
     deliveredBody: String?,
     retry: ChatRetry?,
-    tools: ToolActivity?,
-    onInspectTools: () -> Unit,
+    toolContent: @Composable () -> Unit,
     canBranch: Boolean,
     canDelete: Boolean,
     canTranslate: Boolean,
@@ -857,7 +896,6 @@ private fun AssistantBlock(
     isSpeaking: Boolean,
     onToggleActions: () -> Unit,
     onSpeak: () -> Unit,
-    onSaveImage: (MessageAttachment) -> Unit,
     onRegenerate: () -> Unit,
     onTranslate: () -> Unit,
     onDelete: () -> Unit,
@@ -875,10 +913,7 @@ private fun AssistantBlock(
             Spacer(Modifier.height(8.dp))
         }
 
-        if (tools != null) {
-            ToolActivityBar(tools, onInspectTools, onSaveImage)
-            if (message.content.isNotBlank() || !deliveredBody.isNullOrBlank()) Spacer(Modifier.height(8.dp))
-        }
+        toolContent()
 
         if (hasDeliveredBody && message.content.isNotBlank()) {
             MarkdownText(markdown = message.content, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1023,15 +1058,26 @@ private fun ToolApprovalInlineCard(
     val action = toolAction(call.name, localMemory)
     val proposal = remember(call) { skillProposal(call) }
     val profile = preview?.takeIf { call.name == UpdateProfileTool.TOOL_NAME }
+    val delegation = (preview ?: args)?.takeIf { call.name == DELEGATE_TASK_TOOL }
     val file = remember(call, args, preview) { args?.let { fileApprovalPreview(call.name, it, preview) } }
     val shell = call.name == ToolNames.SHELL
     val title = when {
         proposal != null -> stringResource(if (proposal.update) R.string.skill_confirm_update else R.string.skill_confirm_new, proposal.name)
+        delegation?.text("targetName") != null -> stringResource(R.string.assistant_delegate_confirm_title, delegation.text("targetName").orEmpty())
         workspaceLabel != null -> stringResource(R.string.tool_action_workspace, action, workspaceLabel)
         else -> action
     }
     val detail = when {
         call.name == com.henry.dalapp.tasks.SCHEDULE_TASK && preview != null -> taskChangePreview(preview)
+        delegation != null -> listOfNotNull(
+            when (delegation.text("approval")) {
+                ApprovalMode.AUTO.name.lowercase() -> stringResource(R.string.assistant_delegate_confirm_auto)
+                ApprovalMode.ASK.name.lowercase() -> stringResource(R.string.assistant_delegate_confirm_ask)
+                else -> null
+            },
+            delegation.text("title")?.let { stringResource(R.string.assistant_delegate_confirm_task, it) },
+            delegation.text("task"),
+        ).joinToString("\n\n")
         profile != null -> stringResource(R.string.tool_profile_confirm) + "\n\n" + profileChangesText(profile)
         proposal != null -> {
             val effect = stringResource(if (proposal.update) R.string.skill_confirm_keep else R.string.skill_confirm_off)
@@ -1064,7 +1110,7 @@ private fun ToolApprovalInlineCard(
     }
     val hasFullRequest = file != null || (shell && args != null)
     val remoteReview = target != null && target.id != LOCAL_WORKSPACE_ID
-    val reviewInDialog = proposal != null || profile != null || remoteReview || call.name == com.henry.dalapp.tasks.SCHEDULE_TASK
+    val reviewInDialog = delegation != null || proposal != null || profile != null || remoteReview || call.name == com.henry.dalapp.tasks.SCHEDULE_TASK
     var showDetails by remember(approval) { mutableStateOf(reviewInDialog) }
     var rawRequest by remember(approval, showDetails) { mutableStateOf(false) }
     if (compact || reviewInDialog) {

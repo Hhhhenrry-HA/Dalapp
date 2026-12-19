@@ -69,6 +69,8 @@ internal fun TaskEditorScreen(
     defaultModelId: String?,
     defaultWorkspaceId: String?,
     defaultApproval: ApprovalMode,
+    currentAssistantId: String?,
+    assistantNames: Map<String, String>,
     saving: Boolean,
     blocked: Int?,
     failed: Int?,
@@ -76,6 +78,7 @@ internal fun TaskEditorScreen(
     onSave: (TaskSpec) -> Unit,
 ) {
     val originalSpec = original?.spec
+    var assistantId by rememberSaveable { mutableStateOf(if (originalSpec == null) currentAssistantId else originalSpec.assistantId) }
     var title by rememberSaveable { mutableStateOf(originalSpec?.title.orEmpty()) }
     var kind by rememberSaveable { mutableStateOf(originalSpec?.kind ?: TaskKind.REMINDER) }
     var instruction by rememberSaveable { mutableStateOf(originalSpec?.instruction.orEmpty()) }
@@ -97,6 +100,7 @@ internal fun TaskEditorScreen(
     val zoneId = ZoneId.of(zone)
     val invalidMinutes = repeat == TaskRepeat.INTERVAL && (minutes.toIntOrNull() ?: 0) < TaskTiming.MIN_INTERVAL
     val usesModel = kind == TaskKind.ASSISTANT || kind == TaskKind.CHECK
+    val missingAssistant = usesModel && assistantNames.keys.none { it == assistantId }
     val selectedModel = models.find { it.id == modelId }
     val selectedWorkspace = workspaces.find { it.id == workspaceId }
     val missingWorkspace = usesModel && workspaceId != null && selectedWorkspace == null
@@ -109,7 +113,7 @@ internal fun TaskEditorScreen(
         it <= System.currentTimeMillis()
     } == true
     val invalid = whenLocal == null || pastOnce || invalidMinutes || invalidTitle || invalidInstruction ||
-        invalidProject || missingWorkspace || missingModel
+        invalidProject || missingWorkspace || missingModel || missingAssistant
     val canEdit = !saving && blocked == null
 
     fun submit() {
@@ -125,6 +129,7 @@ internal fun TaskEditorScreen(
         onSave(TaskSpec(
             title = title.trim(), kind = kind, instruction = instruction.trim(), timing = timing,
             presetId = modelId.takeIf { usesModel }, workspaceId = workspaceId.takeIf { usesModel }, approval = approval, notice = notice,
+            assistantId = assistantId,
         ))
     }
 
@@ -225,6 +230,27 @@ internal fun TaskEditorScreen(
             }
             SectionCard(stringResource(R.string.local_tasks_execution)) {
                 if (usesModel) {
+                    val names = assistantNames.map { (id, name) ->
+                        id to if (assistantNames.values.count { it == name } > 1) {
+                            stringResource(R.string.local_tasks_option_qualified, name, id.takeLast(6))
+                        } else name
+                    }
+                    TaskChoiceField(
+                        label = stringResource(R.string.task_owner_field),
+                        selected = names.find { it.first == assistantId }?.second ?: stringResource(R.string.task_owner_choose),
+                        choices = names,
+                        enabled = canEdit && (originalSpec?.usesModel != true || assistantNames.keys.none { it == originalSpec.assistantId }),
+                        onChoose = { id ->
+                            if (id != assistantId) approval = ApprovalMode.ASK
+                            assistantId = id
+                        },
+                    )
+                    if (missingAssistant && originalSpec?.usesModel == true) {
+                        if (originalSpec.assistantId == null) {
+                            Text(stringResource(R.string.task_owner_legacy), style = MaterialTheme.typography.bodySmall)
+                        } else TaskError(R.string.task_owner_deleted)
+                    }
+                    if (missingAssistant && attempted) TaskError(R.string.task_owner_choose)
                     val modelLabels = models.map { model ->
                         val name = model.name.ifBlank { model.model }
                         model.id to if (model.providerName.isBlank()) name

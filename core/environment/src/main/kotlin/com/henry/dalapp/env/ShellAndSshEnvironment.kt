@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -275,6 +276,7 @@ class SshRemoteWorkspace(
     val config: SshEnvironmentConfig,
     private val connectTimeoutMs: Int = 15_000,
     private val sftpRequestTimeoutMs: Long = 30_000L,
+    fileMutex: Mutex = Mutex(),
 ) : WorkspacePort, ShellExecutionPort, Closeable {
 
     init { require(sftpRequestTimeoutMs > 0L) }
@@ -309,7 +311,7 @@ class SshRemoteWorkspace(
         override suspend fun <T> withChannel(block: (ChannelSftp) -> T): T =
             runInterruptible(Dispatchers.IO) { withSftp(block) }
     }, ::resolveRemoteRoot)
-    override val files = FileSpace(sftp)
+    override val files = FileSpace(sftp, fileMutex)
 
     private fun ensureSession(): Session {
         sessionLock.lockInterruptibly()
@@ -463,6 +465,35 @@ class SshRemoteWorkspace(
             channel.disconnect()
         }
     }
+
+    // Separate management channels share the SSH handshake, never the workspace's shell or logs.
+    internal suspend fun dalappUpload(archive: File, path: String) = runInterruptible(Dispatchers.IO) {
+        withSftp { channel -> archive.inputStream().use { channel.put(it, path) } }
+    }
+
+    internal suspend fun dalappExec(command: String, input: ByteArray?, timeoutMs: Long): String =
+        runInterruptible(Dispatchers.IO) {
+            val channel = ensureSession().openChannel("exec") as ChannelExec
+            val stdout = DalappOutput()
+            try {
+                channel.setCommand(command)
+                channel.setInputStream(input?.inputStream())
+                channel.setOutputStream(stdout)
+                channel.setErrStream(DalappOutput(discard = true))
+                try {
+                    channel.connect(connectTimeoutMs)
+                } catch (_: com.jcraft.jsch.JSchException) {
+                    throw DalappHostOperationUnconfirmed()
+                }
+                val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+                while (!channel.isClosed && System.nanoTime() - deadline < 0L) Thread.sleep(25L)
+                if (!channel.isClosed || channel.exitStatus == -1) throw DalappHostOperationUnconfirmed()
+                if (channel.exitStatus != 0) throw DalappHostCommandFailed(channel.exitStatus)
+                stdout.text()
+            } finally {
+                channel.disconnect()
+            }
+        }
 
     override suspend fun openInteractiveTerminal(cols: Int, rows: Int): InteractiveTerminalSession = withContext(Dispatchers.IO) {
         val s = ensureSession()

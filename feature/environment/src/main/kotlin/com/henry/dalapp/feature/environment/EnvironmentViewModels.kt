@@ -6,7 +6,10 @@ import com.henry.dalapp.env.InteractiveTerminalSession
 import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.env.SshRemoteWorkspace
+import com.henry.dalapp.session.AssistantEditorScope
 import com.henry.dalapp.session.ChatSession
+import com.henry.dalapp.session.currentAssistant
+import com.henry.dalapp.session.observeAssistant
 import com.henry.dalapp.session.ExecutionEnvironments
 import com.henry.dalapp.session.SettingsState
 import com.henry.dalapp.session.UiMessages
@@ -18,16 +21,17 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import com.henry.dalapp.env.isFileStagingPath
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -231,6 +235,12 @@ class TerminalViewModel(
     }
 }
 
+internal data class WorkspaceMemories(
+    val scope: AssistantEditorScope? = null,
+    val docs: List<MemoryDocEntity>? = null,
+    val readFailed: Boolean = false,
+)
+
 /** 本机工作区文件浏览与编辑。路径都限制在工作区根目录内。 */
 @Inject
 @ViewModelKey
@@ -243,8 +253,38 @@ class WorkspaceViewModel(
     private val messages: UiMessages,
 ) : ViewModel() {
     val status: StateFlow<EnvironmentStatus> = environments.activeStatus
-    val memories: StateFlow<List<MemoryDocEntity>> =
-        repo.observeMemories().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    internal val assistant = session.observeAssistant()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, session.currentAssistant())
+    private val memoryRetry = MutableStateFlow(0)
+    private val _memories = MutableStateFlow(WorkspaceMemories())
+    internal val memories = _memories.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            combine(assistant.map { it?.id }.distinctUntilChanged(), memoryRetry) { owner, _ -> owner }
+                .collectLatest { owner ->
+                    val scope = owner?.let(::AssistantEditorScope)
+                    _memories.value = WorkspaceMemories(scope)
+                    if (scope != null) {
+                        try {
+                            repo.observeMemories(scope.ownerId).collect { docs ->
+                                if (isCurrent(scope)) _memories.value = WorkspaceMemories(scope, docs)
+                            }
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) {
+                            if (isCurrent(scope)) _memories.value = WorkspaceMemories(scope, readFailed = true)
+                        }
+                    }
+                }
+        }
+    }
+
+    internal fun isCurrent(scope: AssistantEditorScope): Boolean =
+        scope.isCurrent(_memories.value.scope, session.currentAssistant()?.id)
+
+    internal fun retryMemories(scope: AssistantEditorScope) {
+        if (isCurrent(scope) && _memories.value.readFailed) memoryRetry.value++
+    }
 
     suspend fun listRemoteEntries(expected: EnvironmentStatus, dir: String): List<SshRemoteWorkspace.RemoteEntry> {
         val remote = environments.forManualUse().workspace
@@ -255,9 +295,7 @@ class WorkspaceViewModel(
     private val root: File get() = File(workspace.status.rootPath).canonicalFile
 
     /** 把一段文字放进聊天输入框；调用方负责回到聊天页。 */
-    fun quoteToChat(snippet: String) {
-        session.draftInsertion.value = ChatSession.DraftInsertion(session.activeConversationId.value, snippet)
-    }
+    fun quoteToChat(snippet: String) = session.prepareDraftInsertion(snippet)
 
     fun listEntries(relativeDir: String = ""): List<File> {
         val r = root
@@ -334,18 +372,18 @@ class WorkspaceViewModel(
             }
         }
 
-    suspend fun saveMemory(path: String, content: String, original: String?): Boolean = workspaceResult(false) {
-        if (path.isBlank() || !repo.memoryRepo.saveIfCurrent(path, content, original)) return@workspaceResult false
-        messages.toast("已保存记忆文件")
+    internal suspend fun saveMemory(scope: AssistantEditorScope, path: String, content: String, original: String?): Boolean = workspaceResult(false) {
+        if (!isCurrent(scope) || path.isBlank() || !repo.memoryFor(scope.ownerId).saveIfCurrent(path, content, original)) {
+            return@workspaceResult false
+        }
+        if (isCurrent(scope)) messages.toast("已保存记忆文件")
         true
     }
 
-    suspend fun deleteMemory(expected: MemoryDocEntity): Boolean = withContext(NonCancellable) {
-        workspaceResult(false) {
-            if (!repo.memoryRepo.deleteIfCurrent(expected)) return@workspaceResult false
-            messages.toast("已删除记忆文件")
-            true
-        }
+    internal suspend fun deleteMemory(scope: AssistantEditorScope, expected: MemoryDocEntity): Boolean = workspaceResult(false) {
+        if (!isCurrent(scope) || !repo.memoryFor(scope.ownerId).deleteIfCurrent(expected)) return@workspaceResult false
+        if (isCurrent(scope)) messages.toast("已删除记忆文件")
+        true
     }
 
     private inline fun <T> workspaceResult(fallback: T, operation: () -> T): T = try {

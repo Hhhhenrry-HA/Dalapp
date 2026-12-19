@@ -24,8 +24,8 @@ class UpdateProfileTool(
             }) return PreparedTool(failure("Provide at least one profile field as text."))
         fun text(key: String) = (arguments[key] as? JsonPrimitive)?.content?.ifBlank { "" }
         val name = text(NAME)?.trim()
-        if (name != null && (name.isBlank() || name.any { it.isISOControl() })) {
-            return PreparedTool(failure("The assistant name must be a nonempty single line."))
+        if (name != null && !ResidentProfile.validName(name)) {
+            return PreparedTool(failure(fields.getValue(NAME)))
         }
         val before = observed
         val next = ResidentProfile(
@@ -61,10 +61,10 @@ class UpdateProfileTool(
         const val SOUL = "soul"
         const val USER = "user"
         private val fields = mapOf(
-            NAME to "Assistant display name, one nonempty line.",
+            NAME to "Assistant display name, one nonempty line up to ${ResidentProfile.MAX_NAME_LENGTH} characters.",
             IDENTITY to "Assistant identity or role, separate from the name.",
             SOUL to "Assistant personality and communication style.",
-            USER to "User profile to share across conversations, not the assistant's identity.",
+            USER to "User profile shared by the user's assistants, separate from your own identity.",
         )
         private val DEFINITION = ToolDefinition(
             name = TOOL_NAME,

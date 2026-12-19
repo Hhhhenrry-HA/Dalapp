@@ -229,7 +229,7 @@ interface RequestLogDao {
 private const val MEMORY_CHUNK_BYTES = 256 * 1024
 private const val MEMORY_TITLE_BYTES = "CAST(d.title AS BLOB)"
 private const val MEMORY_BODY_BYTES = "CAST(d.body AS BLOB)"
-private const val MEMORY_READ_COLUMNS = "d.rowid, d.path, d.updatedAt, " +
+private const val MEMORY_READ_COLUMNS = "d.rowid, d.path, d.updatedAt, d.scope, " +
     "length($MEMORY_TITLE_BYTES) AS titleSize, length($MEMORY_BODY_BYTES) AS bodySize, " +
     "ifnull(substr($MEMORY_TITLE_BYTES, 1, $MEMORY_CHUNK_BYTES), x'') AS title, " +
     "ifnull(substr($MEMORY_BODY_BYTES, 1, $MEMORY_CHUNK_BYTES), x'') AS body"
@@ -237,6 +237,7 @@ private const val MEMORY_READ_COLUMNS = "d.rowid, d.path, d.updatedAt, " +
 // Room projections only; these are not entities and do not change either memory table.
 data class MemoryReadRow(
     val rowid: Long,
+    val scope: String,
     val path: String,
     val updatedAt: Long,
     val titleSize: Int,
@@ -249,26 +250,26 @@ data class MemoryReadChunks(val title: ByteArray, val body: ByteArray)
 
 @Dao
 interface MemoryDao {
-    @Query("SELECT EXISTS(SELECT 1 FROM memory_docs)")
-    fun observeInvalidations(): Flow<Boolean>
+    @Query("SELECT EXISTS(SELECT 1 FROM memory_docs WHERE scope = :scope)")
+    fun observeInvalidations(scope: String = ""): Flow<Boolean>
 
     // Room's query Flow emits on table invalidation even when the flag's value is unchanged.
-    fun observeAll(): Flow<List<MemoryDocEntity>> = observeInvalidations().map { getAll() }
+    fun observeAll(scope: String = ""): Flow<List<MemoryDocEntity>> = observeInvalidations(scope).map { getAll(scope) }
 
-    @Query("SELECT $MEMORY_READ_COLUMNS FROM memory_docs d ORDER BY d.updatedAt DESC")
-    suspend fun getReadRows(): List<MemoryReadRow>
-
-    @Transaction
-    suspend fun getAll(): List<MemoryDocEntity> = getReadRows().map { readDocument(it) }
-
-    @Query("SELECT $MEMORY_READ_COLUMNS FROM memory_docs d WHERE d.path = :path LIMIT 1")
-    suspend fun findReadRow(path: String): MemoryReadRow?
+    @Query("SELECT $MEMORY_READ_COLUMNS FROM memory_docs d WHERE d.scope = :scope ORDER BY d.updatedAt DESC")
+    suspend fun getReadRows(scope: String = ""): List<MemoryReadRow>
 
     @Transaction
-    suspend fun findByPath(path: String): MemoryDocEntity? = findReadRow(path)?.let { readDocument(it) }
+    suspend fun getAll(scope: String = ""): List<MemoryDocEntity> = getReadRows(scope).map { readDocument(it) }
 
-    @Query("SELECT rowid FROM memory_docs WHERE path = :path LIMIT 1")
-    suspend fun findRowIdByPath(path: String): Long?
+    @Query("SELECT $MEMORY_READ_COLUMNS FROM memory_docs d WHERE d.scope = :scope AND d.path = :path LIMIT 1")
+    suspend fun findReadRow(path: String, scope: String = ""): MemoryReadRow?
+
+    @Transaction
+    suspend fun findByPath(path: String, scope: String = ""): MemoryDocEntity? = findReadRow(path, scope)?.let { readDocument(it) }
+
+    @Query("SELECT rowid FROM memory_docs WHERE scope = :scope AND path = :path LIMIT 1")
+    suspend fun findRowIdByPath(path: String, scope: String = ""): Long?
 
     @Query(
         """
@@ -288,56 +289,59 @@ interface MemoryDao {
             if (offset < title.size) chunks.title.copyInto(title, offset)
             if (offset < body.size) chunks.body.copyInto(body, offset)
         }
-        return MemoryDocEntity(row.rowid, row.path, title.decodeToString(), body.decodeToString(), row.updatedAt)
+        return MemoryDocEntity(row.rowid, row.path, title.decodeToString(), body.decodeToString(), row.updatedAt, row.scope)
     }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(doc: MemoryDocEntity)
 
-    @Query("DELETE FROM memory_docs WHERE path = :path")
-    suspend fun deleteByPath(path: String)
+    @Query("DELETE FROM memory_docs WHERE scope = :scope AND path = :path")
+    suspend fun deleteByPath(path: String, scope: String = "")
+
+    @Query("DELETE FROM memory_docs WHERE scope = :scope")
+    suspend fun deleteScope(scope: String)
 
     @Transaction
-    suspend fun applyDocumentChanges(removed: List<String>, documents: List<MemoryDocEntity>) {
-        for (path in removed) deleteByPath(path)
-        for (document in documents) upsert(document)
+    suspend fun applyDocumentChanges(removed: List<String>, documents: List<MemoryDocEntity>, scope: String = "") {
+        for (path in removed) deleteByPath(path, scope)
+        for (document in documents) upsert(document.copy(scope = scope))
     }
 
     @Query(
         """
         SELECT $MEMORY_READ_COLUMNS FROM memory_docs d
         JOIN memory_docs_fts f ON d.rowid = f.docid
-        WHERE memory_docs_fts MATCH :ftsQuery
+        WHERE d.scope = :scope AND memory_docs_fts MATCH :ftsQuery
         ORDER BY d.updatedAt DESC
         LIMIT 20
         """,
     )
-    suspend fun searchFtsRows(ftsQuery: String): List<MemoryReadRow>
+    suspend fun searchFtsRows(ftsQuery: String, scope: String = ""): List<MemoryReadRow>
 
     @Transaction
-    suspend fun searchFts(ftsQuery: String): List<MemoryDocEntity> = searchFtsRows(ftsQuery).map { readDocument(it) }
+    suspend fun searchFts(ftsQuery: String, scope: String = ""): List<MemoryDocEntity> = searchFtsRows(ftsQuery, scope).map { readDocument(it) }
 
     @Query(
         """
         SELECT $MEMORY_READ_COLUMNS FROM memory_docs d
-        WHERE d.title LIKE '%' || :query || '%' OR d.body LIKE '%' || :query || '%' OR d.path LIKE '%' || :query || '%'
+        WHERE d.scope = :scope AND (d.title LIKE '%' || :query || '%' OR d.body LIKE '%' || :query || '%' OR d.path LIKE '%' || :query || '%')
         ORDER BY d.updatedAt DESC
         LIMIT 20
         """,
     )
-    suspend fun searchLikeRows(query: String): List<MemoryReadRow>
+    suspend fun searchLikeRows(query: String, scope: String = ""): List<MemoryReadRow>
 
     @Transaction
-    suspend fun searchLike(query: String): List<MemoryDocEntity> = searchLikeRows(query).map { readDocument(it) }
+    suspend fun searchLike(query: String, scope: String = ""): List<MemoryDocEntity> = searchLikeRows(query, scope).map { readDocument(it) }
 
     @Transaction
-    suspend fun search(ftsQuery: String?, query: String): List<MemoryDocEntity> {
+    suspend fun search(ftsQuery: String?, query: String, scope: String = ""): List<MemoryDocEntity> {
         val ftsHits = try {
-            if (ftsQuery == null) emptyList() else searchFtsRows(ftsQuery)
+            if (ftsQuery == null) emptyList() else searchFtsRows(ftsQuery, scope)
         } catch (_: SQLiteException) {
             emptyList() // LIKE still supports punctuation and fragments outside the FTS tokenizer.
         }
-        return (ftsHits + searchLikeRows(query)).distinctBy { it.path }.map { readDocument(it) }
+        return (ftsHits + searchLikeRows(query, scope)).distinctBy { it.path }.map { readDocument(it) }
     }
 }
 
@@ -391,14 +395,17 @@ interface SshEnvironmentDao {
         DraftRow::class, ReadingMark::class, InflightRow::class,
         ReplyVersionRow::class, ReplyVersionMessageRow::class,
         TaskRow::class, TaskRunRow::class,
+        AssistantRow::class, AssistantHomeRow::class, DelegationRow::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = false,
 )
 abstract class DalappDatabase : RoomDatabase() {
     internal abstract fun localChatDao(): LocalChatDao
     internal abstract fun replyVersionDao(): ReplyVersionDao
     internal abstract fun taskDao(): TaskDao
+    internal abstract fun assistantDao(): AssistantDao
+    internal abstract fun delegationDao(): DelegationDao
     abstract fun conversationDao(): ConversationDao
     abstract fun providerProfileDao(): ProviderProfileDao
     abstract fun requestLogDao(): RequestLogDao
@@ -557,11 +564,25 @@ abstract class DalappDatabase : RoomDatabase() {
             }
         }
 
+        internal val assistantMigration = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE local_assistants (
+                    conversationId TEXT NOT NULL PRIMARY KEY, identity TEXT NOT NULL, soul TEXT NOT NULL, memoryKey TEXT NOT NULL,
+                    FOREIGN KEY(conversationId) REFERENCES conversations(id) ON UPDATE NO ACTION ON DELETE CASCADE)
+                """)
+                db.execSQL("CREATE UNIQUE INDEX index_local_assistants_memoryKey ON local_assistants(memoryKey)")
+                db.execSQL("CREATE TABLE assistant_home (singleton INTEGER NOT NULL PRIMARY KEY, user TEXT NOT NULL, seededId TEXT, legacyCleanupPending INTEGER NOT NULL)")
+                db.execSQL("ALTER TABLE memory_docs ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX index_memory_docs_scope_path ON memory_docs(scope, path)")
+                createDelegations(db)
+            }
+        }
+
         fun build(context: Context): DalappDatabase = Room.databaseBuilder(
             context.applicationContext,
             DalappDatabase::class.java,
             "dalapp.db",
         ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, localChatMigration, replyVersionMigration,
-            compactionMigration, sshApprovalMigration, scheduledTaskMigration).build()
+            compactionMigration, sshApprovalMigration, scheduledTaskMigration, assistantMigration).build()
     }
 }

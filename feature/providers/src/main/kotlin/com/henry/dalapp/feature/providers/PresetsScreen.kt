@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
@@ -53,10 +55,12 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ProviderModel
 import com.henry.dalapp.agent.ProviderProfile
+import com.henry.dalapp.storage.HostFleet
 import com.henry.dalapp.ui.components.ModelCapabilityBadgesRow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -100,7 +104,12 @@ fun PresetsScreen(
     onSaveProfile: suspend (ProviderProfile, String?) -> Unit,
     onDeleteProfile: suspend (String) -> Unit,
     onFetchModels: suspend (ProviderProfile) -> Result<List<String>>,
+    fleet: HostFleet,
 ) {
+    val devices by fleet.devices.collectAsStateWithLifecycle()
+    val servers by fleet.servers.collectAsStateWithLifecycle()
+    val hostStorageFailed by fleet.storageFailed.collectAsStateWithLifecycle()
+    val hostStorageReady by fleet.storageReady.collectAsStateWithLifecycle()
     val editor: ProviderEditorState = viewModel()
     val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
@@ -155,11 +164,15 @@ fun PresetsScreen(
     // The app's navigation callback runs only after the profile is saved and the model is selected.
     BackHandler(enabled = draft != null || saving, onBack = ::back)
     if (draft != null) {
-        val saved = profiles.any { it.id == draft.id }
+        val saved = profiles.firstOrNull { it.id == draft.id }
+        val availability: (@Composable () -> Unit)? = if (saved == null) null else {
+            { ProviderAvailabilityEntry(fleet, saved, enabled = !saving, hasDraft = editor.dirty) }
+        }
         ProviderDetailScreen(
             draft = draft,
             showModels = editor.showModels,
-            isSaved = saved,
+            isSaved = saved != null,
+            availability = availability,
             activePresetId = activePresetId,
             saving = saving,
             saveFailed = saveFailed,
@@ -182,7 +195,7 @@ fun PresetsScreen(
         )
         if (confirmDiscard) {
             DiscardChangesDialog(
-                canSave = draft.models.isNotEmpty() || saved,
+                canSave = draft.models.isNotEmpty() || saved != null,
                 onKeepEditing = { confirmDiscard = false },
                 onDiscard = ::leaveEditor,
                 onSave = { confirmDiscard = false; editor.requestSave = true },
@@ -241,10 +254,27 @@ fun PresetsScreen(
         AlertDialog(
             onDismissRequest = { deletingProfile = null },
             title = { Text(stringResource(R.string.providers_delete_service)) },
-            text = { Text(stringResource(R.string.providers_delete_service_hint, target.effectiveName(), target.models.size)) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(stringResource(R.string.providers_delete_service_hint, target.effectiveName(), target.models.size))
+                    if (!hostStorageReady) {
+                        ProviderStatus(R.string.provider_host_storage_loading)
+                    } else if (hostStorageFailed) {
+                        ProviderStatus(R.string.provider_host_storage_failed, error = true)
+                    } else {
+                        ProviderRevocationImpact(target, devices.values, servers, includePhone = true)
+                        if (target.models.any { it.id == activePresetId }) ProviderHint(R.string.provider_host_uses_current_model)
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(
+                    enabled = hostStorageReady && !hostStorageFailed,
                     onClick = {
+                        if (!fleet.storageReady.value || fleet.storageFailed.value) return@TextButton
                         deletingProfile = null
                         save { onDeleteProfile(target.id) }
                     },

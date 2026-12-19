@@ -42,12 +42,15 @@ internal class ToolTimeline(history: List<AgentMessage>) {
             val delivered = DeliverResponseProtocol.deliveredBodyOrNull(message, receipts)
             if (delivered != null) deliveredBodies[message.id] = delivered
             val toolOnly = message.isToolOnly && delivered == null
-            if (!toolOnly) group = null
+            // A handoff may outlive this turn. Keep it anchored to its original batch instead
+            // of rolling it into the surrounding generic tool steps or moving it as those stream.
+            val hasHandoff = message.toolCalls.any { it.name == DELEGATE_TASK_TOOL }
+            if (!toolOnly || hasHandoff) group = null
             val anchor = group ?: message.id
             if (group == null) add(message) else anchors[message.id] = anchor
             if (message.role == MessageRole.ASSISTANT && message.toolCalls.isNotEmpty()) {
                 batches.getOrPut(anchor) { mutableListOf() }.add(message)
-                if (toolOnly) group = anchor
+                if (toolOnly && !hasHandoff) group = anchor
             }
         }
     }

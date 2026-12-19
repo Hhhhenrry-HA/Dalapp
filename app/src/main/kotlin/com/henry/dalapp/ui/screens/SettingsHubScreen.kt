@@ -61,7 +61,9 @@ internal data class SettingsSection(val title: String, val entries: List<Setting
 internal val settingsSections = listOf(
     SettingsSection("本机助手", listOf(
         SettingsEntry(Icons.Rounded.Tune, "模型服务", Route.Presets) { it.activePreset?.name },
-        SettingsEntry(Icons.Rounded.Memory, "记忆与人设", Route.MemoryPersona) { it.settings.assistantName },
+        SettingsEntry(Icons.Rounded.Memory, "记忆与人设", Route.MemoryPersona) { state ->
+            state.currentConversation?.takeIf { it.isAssistant }?.title ?: "请先选择助手"
+        },
     )),
     SettingsSection("多媒体", listOf(
         SettingsEntry(Icons.Rounded.Image, "图片生成", Route.ImageGeneration) { state ->

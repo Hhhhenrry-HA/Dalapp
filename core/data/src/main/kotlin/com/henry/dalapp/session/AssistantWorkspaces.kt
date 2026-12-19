@@ -47,9 +47,9 @@ class AssistantWorkspaces internal constructor(
     private suspend fun open(config: SshEnvironmentConfig): WorkspaceEndpoint? {
         check(!closed)
         connections[config.id]?.let { return WorkspaceEndpoint(it, it) }
-        if (!repo.reserveAssistantSsh(config)) return null
+        val fileMutex = repo.reserveAssistantSsh(config) ?: return null
         try {
-            val ssh = SshRemoteWorkspace(config)
+            val ssh = SshRemoteWorkspace(config, fileMutex = fileMutex)
             connections[config.id] = ssh
             return WorkspaceEndpoint(ssh, ssh)
         } catch (error: Throwable) {

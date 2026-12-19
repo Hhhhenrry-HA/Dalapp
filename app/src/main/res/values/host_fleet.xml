@@ -1,0 +1,18 @@
+<resources>
+    <string name="host_location">住在哪 · 创建后不能更改</string>
+    <string name="host_phone">此手机</string>
+    <string name="host_offline">暂时联系不上，请检查设备连接</string>
+    <string name="host_no_model">先在模型服务中为此设备开启同步</string>
+    <string name="host_pick_model">选择已同步的模型</string>
+    <string name="host_check_creation">创建结果待核实，请检查原设备，不要重复创建。</string>
+    <string name="host_check">核对结果</string>
+    <string name="host_open_dsh">打开 DSH 网页</string>
+    <string name="host_lives_on">%1$s · %2$s</string>
+    <string name="host_busy">工作中</string>
+    <string name="host_delegated">%1$s · %2$s委托</string>
+    <string name="host_storage_issue">设备配对记录无法读取，已暂停同步。</string>
+    <string name="host_setup_title">安装 Dalapp</string>
+    <string name="host_setup_select">请在工作区选择或添加 SSH 服务器，再点「安装 Dalapp」。</string>
+    <string name="host_choose_device">选择设备</string>
+    <string name="host_stop_unknown">未确认停止结果，请打开原助手核实。</string>
+</resources>

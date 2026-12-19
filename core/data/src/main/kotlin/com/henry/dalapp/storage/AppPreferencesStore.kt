@@ -21,10 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -58,7 +56,8 @@ data class AppSettings(
     val assistantIdentity: String = "",
 )
 
-val AppSettings.residentProfile: ResidentProfile
+// Legacy DataStore and backup fields only. Runtime profiles live in Room.
+internal val AppSettings.residentProfile: ResidentProfile
     get() = ResidentProfile(name = assistantName, identity = assistantIdentity, soul = personaPrompt, user = userProfile)
 
 class AppPreferencesStore internal constructor(
@@ -102,19 +101,6 @@ class AppPreferencesStore internal constructor(
         p[Keys.ASSISTANT_IDENTITY] = profile.identity
         p[Keys.PERSONA_PROMPT] = profile.soul
         p[Keys.USER_PROFILE] = profile.user
-    }
-
-    val residentProfiles: Flow<ResidentProfile> = store.data.map(::readResidentProfile).distinctUntilChanged()
-
-    suspend fun replaceResidentProfile(expected: ResidentProfile, replacement: ResidentProfile): Boolean {
-        var replaced = false
-        store.edit { p ->
-            if (readResidentProfile(p) == expected) {
-                writeResidentProfile(p, replacement.normalized())
-                replaced = true
-            }
-        }
-        return replaced
     }
 
     private fun decode(p: Preferences): AppSettings {
@@ -177,7 +163,7 @@ class AppPreferencesStore internal constructor(
             if (next.defaultPresetId != null) p[Keys.DEFAULT_PRESET_ID] = next.defaultPresetId else p.remove(Keys.DEFAULT_PRESET_ID)
             if (next.lastConversationId != null) p[Keys.LAST_CONVERSATION_ID] = next.lastConversationId else p.remove(Keys.LAST_CONVERSATION_ID)
             if (next.activeEnvironmentId != null) p[Keys.ACTIVE_ENVIRONMENT_ID] = next.activeEnvironmentId else p.remove(Keys.ACTIVE_ENVIRONMENT_ID)
-            writeResidentProfile(p, next.residentProfile)
+            if (current.residentProfile != next.residentProfile) writeResidentProfile(p, next.residentProfile)
             p[Keys.COMPACT_PERCENT] = ContextBudget.validThreshold(next.autoCompactPercent)
             if (next.compactionPresetId == null) p.remove(Keys.COMPACTION_PRESET_ID)
             else p[Keys.COMPACTION_PRESET_ID] = next.compactionPresetId

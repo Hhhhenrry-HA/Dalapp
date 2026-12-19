@@ -72,6 +72,9 @@ internal interface TaskDao {
     @Query("SELECT * FROM task_runs ORDER BY startedAt DESC, id DESC")
     fun observeRuns(): Flow<List<TaskRunRow>>
 
+    @Query("SELECT * FROM scheduled_tasks")
+    suspend fun allTasks(): List<TaskRow>
+
     @Query("SELECT * FROM scheduled_tasks WHERE id = :id")
     suspend fun getTask(id: String): TaskRow?
 
@@ -135,7 +138,7 @@ class TaskStore internal constructor(private val db: DalappDatabase, private val
             TaskRow(
                 id = current?.id ?: newId(), revision = newId(), specJson = AgentJson.encodeToString(spec),
                 nextAt = nextFor(spec, now), manualAt = null, baseline = current?.takeIf { sameBaselineInput(it.task().spec, spec) }?.baseline,
-                conversationId = current?.conversationId,
+                conversationId = current?.takeIf { it.task().spec.assistantId == spec.assistantId }?.conversationId,
             )
         }
 
@@ -163,9 +166,28 @@ class TaskStore internal constructor(private val db: DalappDatabase, private val
                                 prepare: (TaskRow?) -> TaskRow): ScheduledTask = writeMutex.withLock {
         val row = prepare(original?.let { editable(it) })
         val saved = row.task()
-        if (saved.dueAt != null) register(saved)
+        if (saved.dueAt != null) {
+            if (saved.spec.usesModel) saved.spec.assistantId?.let { check(db.assistantDao().find(it) != null) }
+            register(saved)
+        }
         if (original == null) dao.insert(row) else dao.update(row)
         saved
+    }
+
+    /** Called inside the owner's deletion transaction, already holding writeMutex. Invalidate
+     * outstanding worker tickets but keep the user's plans, results and non-model reminders. */
+    internal suspend fun retireAssistant(id: String) {
+        val plans = dao.allTasks().filter { row -> row.task().spec.let { it.usesModel && it.assistantId == id } }
+        if (plans.isEmpty()) return
+        val owners = plans.mapTo(hashSetOf()) { it.id }
+        for (run in dao.executing(active)) if (run.taskId in owners) {
+            // A running worker owns this assistant's reservation. Only parked continuations
+            // may be retired here; never delete a workspace out from under an executing tool.
+            check(run.status == RunStatus.CONTINUING) { "Assistant task still executing" }
+            dao.update(run.ended(RunStatus.STOPPED, "原助手已删除，任务已停止。", System.currentTimeMillis(), false))
+        }
+        for (row in plans) dao.update(row.copy(revision = newId(), nextAt = null, manualAt = null))
+        dao.trim(active, RECENT_RUNS)
     }
 
     suspend fun delete(original: ScheduledTask): Unit = write {
@@ -276,6 +298,7 @@ class TaskStore internal constructor(private val db: DalappDatabase, private val
             return next
         }
         private fun sameBaselineInput(old: TaskSpec, new: TaskSpec) = old.kind == new.kind &&
-            old.instruction == new.instruction && old.presetId == new.presetId && old.workspaceId == new.workspaceId
+            old.assistantId == new.assistantId && old.instruction == new.instruction &&
+            old.presetId == new.presetId && old.workspaceId == new.workspaceId
     }
 }

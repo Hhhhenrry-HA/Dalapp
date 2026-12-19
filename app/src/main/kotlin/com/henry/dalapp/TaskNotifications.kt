@@ -147,9 +147,8 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
 
     private fun pendingTags() = prefs.getString(REMOTE_PENDING_SEEN, "").orEmpty().split(',').filter { it.isNotEmpty() }
 
-    internal fun localGenerationIntent(sessionId: String?): PendingIntent = if (sessionId == null) {
-        PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-    } else launchIntent(TaskNotificationTarget.Local(sessionId), "${TAG_PREFIX}generation:$sessionId")
+    internal fun localGenerationIntent(sessionId: String): PendingIntent =
+        launchIntent(TaskNotificationTarget.Local(sessionId), "${TAG_PREFIX}generation:$sessionId")
 
     private fun launchIntent(target: TaskNotificationTarget, tag: String): PendingIntent {
         val intent = Intent(app, MainActivity::class.java).setAction(OPEN_TASK)

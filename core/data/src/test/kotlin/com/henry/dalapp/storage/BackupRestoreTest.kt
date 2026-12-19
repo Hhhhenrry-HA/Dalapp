@@ -93,14 +93,23 @@ class BackupRestoreTest {
     @Test
     fun restoreAndChatExcludeEachOtherUntilTheirOwnLeaseIsReleased() {
         val generation = GenerationState()
-        val chat = checkNotNull(generation.tryAcquireChatOperation())
+        val caller = checkNotNull(generation.tryAcquireChatOperation("caller"))
+        val research = checkNotNull(generation.tryAcquireChatOperation("research"))
+        val design = checkNotNull(generation.tryAcquireChatOperation("design"))
+        assertNull(generation.tryAcquireChatOperation("research"))
+        caller()
+        val nextTurn = checkNotNull(generation.tryAcquireChatOperation("caller"))
+        caller()
+        assertNull(generation.tryAcquireChatOperation("caller"))
+        nextTurn()
+        design()
         assertNull(generation.tryAcquireBackupRestore())
-        chat()
+        research()
         val restore = checkNotNull(generation.tryAcquireBackupRestore())
-        chat()
-        assertNull(generation.tryAcquireChatOperation())
+        research()
+        assertNull(generation.tryAcquireChatOperation("caller"))
         restore()
-        checkNotNull(generation.tryAcquireChatOperation())()
+        checkNotNull(generation.tryAcquireChatOperation("caller"))()
     }
 
     @Test
@@ -114,39 +123,42 @@ class BackupRestoreTest {
         val preferences = repo.preferences
         val legacy = ResidentProfile(name = "旧助手", soul = "  保留风格\n")
         assertEquals(legacy, preferences.current().residentProfile)
+        val owner = repo.ensureAssistant()
+        assertEquals(legacy, repo.profileFor(owner))
         val candidates = listOf(legacy.copy(user = "更新后的用户资料"), legacy.copy(identity = "更新后的助手身份"))
 
-        val accepted = candidates.map { candidate -> async { preferences.replaceResidentProfile(legacy, candidate) } }.awaitAll()
+        val accepted = candidates.map { candidate -> async { repo.replaceProfile(owner, legacy, candidate) } }.awaitAll()
 
         assertEquals(1, accepted.count { it })
-        assertEquals(candidates[accepted.indexOf(true)], preferences.current().residentProfile)
+        assertEquals(candidates[accepted.indexOf(true)], repo.profileFor(owner))
         assertEquals("unchanged", store.data.first()[unrelated])
     }
 
     @Test
     fun secretlessBackupRestoresClearedResidentProfileWithoutConfusingItWithUserMemory() = runTest {
         val profile = ResidentProfile(name = "本机助手", identity = "资料整理员\n", soul = "  简洁而准确\n", user = "我的常驻资料\n")
-        val preferences = repo.preferences
-        assertTrue(preferences.replaceResidentProfile(ResidentProfile(), profile))
+        val owner = repo.ensureAssistant()
+        val memory = repo.memoryFor(owner)
+        assertTrue(repo.replaceProfile(owner, ResidentProfile(), profile))
         val note = MemoryDescription.compose("旅行约定", "另外保存的普通记忆", "")
-        assertTrue(repo.memoryRepo.saveIfCurrent("user.md", note, null))
-        val directory = repo.memoryRepo.directory().listing
+        assertTrue(memory.saveIfCurrent("user.md", note, null))
+        val directory = memory.directory().listing
         assertTrue("旅行约定" in directory)
         assertFalse("另外保存的普通记忆" in directory)
         val backupManager = DalappBackupManager(repo)
         val archive = ByteArrayOutputStream()
         backupManager.export(archive, includeSecrets = false)
 
-        assertTrue(preferences.replaceResidentProfile(profile, ResidentProfile(name = "")))
-        assertEquals(ResidentProfile(), preferences.current().residentProfile)
-        assertTrue(repo.memoryRepo.saveIfCurrent("user.md", "导出后修改的版本", note))
-        assertFalse("旅行约定" in repo.memoryRepo.directory().listing)
+        assertTrue(repo.replaceProfile(owner, profile, ResidentProfile()))
+        assertEquals(ResidentProfile(), repo.profileFor(owner))
+        assertTrue(memory.saveIfCurrent("user.md", "导出后修改的版本", note))
+        assertFalse("旅行约定" in memory.directory().listing)
         backupManager.import(archive.toByteArray().inputStream())
 
-        assertEquals(profile, preferences.current().residentProfile)
-        assertEquals(note, repo.memoryRepo.readMemory("user.md"))
-        assertEquals(note, db.memoryDao().findByPath("user.md")?.body)
-        assertEquals(directory, repo.memoryRepo.directory().listing)
+        assertEquals(profile, repo.profileFor(owner))
+        assertEquals(note, memory.readMemory("user.md"))
+        assertEquals(note, repo.observeMemories(owner).first().single().body)
+        assertEquals(directory, memory.directory().listing)
     }
 
     @Test
@@ -188,7 +200,7 @@ class BackupRestoreTest {
                 assertFalse(turn.tools.description.contains(manual.host))
                 assertFalse(turn.tools.description.contains(checkNotNull(allowed.assistantHostKey)))
                 val read = turn.tools.createTools().single { it.definition.name == ToolNames.READ }
-                assertTrue(repo.reserveAssistantSsh(allowed))
+                checkNotNull(repo.reserveAssistantSsh(allowed))
                 repo.releaseAssistantSsh(allowed.id)
                 assertTrue(read.prepare(Json.parseToJsonElement("""{"path":"file"}""").jsonObject).failure != null)
                 // Preparation reserves the SSH profile, but a read does not touch the network until invoked.
@@ -196,7 +208,7 @@ class BackupRestoreTest {
                 assertNull(pending.failure)
                 assertFalse(repo.deleteSshEnvironment(allowed.id))
             }
-            assertTrue(repo.reserveAssistantSsh(allowed))
+            checkNotNull(repo.reserveAssistantSsh(allowed))
             repo.releaseAssistantSsh(allowed.id)
         }
     }
@@ -205,13 +217,17 @@ class BackupRestoreTest {
     fun aTurnChecksCurrentConsentAndProtectsOnlyTheDeviceInUse() = runTest {
         val manual = SshEnvironmentConfig(id = "one", name = "Home", host = "one.invalid", username = "user")
         db.sshEnvironmentDao().upsert(manual.toEntity())
-        assertFalse(repo.reserveAssistantSsh(manual))
+        assertNull(repo.reserveAssistantSsh(manual))
         val allowed = manual.copy(assistantHostKey = "SHA256:fixture")
         assertTrue(repo.saveSshEnvironment(allowed, manual))
         val original = repo.observeSshEnvironments().first().single()
         assertTrue(original.assistantAllowed)
-        assertFalse(repo.reserveAssistantSsh(original.copy(host = "elsewhere.invalid")))
-        assertTrue(repo.reserveAssistantSsh(original))
+        assertNull(repo.reserveAssistantSsh(original.copy(host = "elsewhere.invalid")))
+        val first = checkNotNull(repo.reserveAssistantSsh(original))
+        val second = checkNotNull(repo.reserveAssistantSsh(original))
+        first.lock()
+        try { assertFalse(second.tryLock()) } finally { first.unlock() }
+        repo.releaseAssistantSsh(original.id)
         val backup = DalappBackupPayload(sshEnvironments = listOf(original))
         try {
             assertFalse(repo.saveSshEnvironment(original.copy(name = "changed"), original))
@@ -223,11 +239,11 @@ class BackupRestoreTest {
         }
         repo.restoreFromBackup(backup)
         assertNull(checkNotNull(db.sshEnvironmentDao().findById(original.id)).assistantHostKey)
-        assertFalse(repo.reserveAssistantSsh(original))
+        assertNull(repo.reserveAssistantSsh(original))
         val stale = runCatching { repo.saveSshEnvironment(original.copy(name = "stale"), original) }
         assertTrue(stale.exceptionOrNull() is DalappRepository.SshEditConflict)
         assertTrue(repo.deleteSshEnvironment(original.id))
-        assertFalse(repo.reserveAssistantSsh(original))
+        assertNull(repo.reserveAssistantSsh(original))
     }
 
     @Test

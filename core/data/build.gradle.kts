@@ -34,7 +34,7 @@ kotlin {
 
 dependencies {
     api(project(":core:runtime"))
-    api(project(":core:environment"))
+    api(project(":core:host"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)

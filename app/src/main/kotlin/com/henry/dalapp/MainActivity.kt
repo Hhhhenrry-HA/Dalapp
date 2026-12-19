@@ -20,8 +20,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -29,6 +31,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.ui.NavDisplay
 import com.henry.dalapp.feature.chat.ChatViewModel
+import com.henry.dalapp.ui.screens.CreateAssistantDialog
 import com.henry.dalapp.feature.chat.LocalChat
 import com.henry.dalapp.feature.chat.RunningTaskChat
 import com.henry.dalapp.feature.chat.TaskCenterScreen
@@ -106,10 +109,10 @@ class MainActivity : ComponentActivity() {
                     // 只在真正切到远程后退出环境页，取消登录或设备选择时仍回到原处。
                     if (shell.navigator.current == Route.Environments) shell.returnToChat()
                 }) { chooseDevice ->
-                    val chat = metroViewModel<ChatViewModel>().chat
+                    val chatViewModel: ChatViewModel = metroViewModel()
                     Box(androidx.compose.ui.Modifier.fillMaxSize()) {
-                        AppContent(chooseDevice, shell, state, chat)
-                        ChatRemovalHost(chat.removals)
+                        AppContent(chooseDevice, shell, state, chatViewModel)
+                        ChatRemovalHost(chatViewModel.chat.removals)
                         ForegroundUpdates(shell.updateChecker, androidx.compose.ui.Modifier.align(androidx.compose.ui.Alignment.TopCenter))
                     }
                 }
@@ -118,7 +121,27 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun AppContent(chooseDevice: DshEntry?, shell: ShellViewModel, shellState: ShellUiState, chat: LocalChat) {
+    private fun AppContent(chooseDevice: DshEntry?, shell: ShellViewModel, shellState: ShellUiState, chatViewModel: ChatViewModel) {
+        val chat = chatViewModel.chat
+        val fleet = chat.fleet
+        val devices by fleet.devices.collectAsStateWithLifecycle()
+        val storageIssue by fleet.storageFailed.collectAsStateWithLifecycle()
+        var hosted by rememberSaveable { mutableStateOf<String?>(null) }
+        var initialHost by rememberSaveable { mutableStateOf<String?>(null) }
+        val activeHost = com.henry.dalapp.host.HostedId.parse(hosted)
+        val device = devices.values.singleOrNull { it.serverId == activeHost?.server && it.paired }
+        LaunchedEffect(storageIssue) { if (storageIssue) chat.showToast(getString(R.string.host_storage_issue)) }
+        LaunchedEffect(fleet) {
+            lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                while (true) {
+                    fleet.refreshAll()
+                    kotlinx.coroutines.delay(if (fleet.devices.value.values.any { d -> d.assistants.any { it.active != null } }) 8_000L else 60_000L)
+                }
+            }
+        }
+        val chatState by chat.uiState.collectAsStateWithLifecycle()
+        val creation by chatViewModel.creation.collectAsStateWithLifecycle()
+        var createDialog by rememberSaveable { mutableStateOf(false) }
         val remote = if (chooseDevice == null) metroViewModel<RemoteViewModel>() else null
         val remoteState = remote?.state?.collectAsStateWithLifecycle()?.value
         val remoteConnections = remote?.connections?.collectAsStateWithLifecycle()?.value.orEmpty()
@@ -142,7 +165,11 @@ class MainActivity : ComponentActivity() {
                 if (drawerState.isOpen && nav.current == Route.Chat) drawerState.close()
                 if (localTarget.sessionId.startsWith(TASK_RUN_NOTIFICATION_PREFIX)) {
                     nav.openTaskRun(localTarget.sessionId.removePrefix(TASK_RUN_NOTIFICATION_PREFIX))
-                } else if (chat.openNotification(localTarget.sessionId)) shell.returnToChat()
+                } else if (chat.openNotification(localTarget.sessionId)) {
+                    hosted = null
+                    remote?.select(null)
+                    shell.returnToChat()
+                }
                 else chat.showToast("找不到这段对话，可能已经删除。")
                 if (notificationTarget == localTarget) notificationTarget = null
             }
@@ -156,8 +183,73 @@ class MainActivity : ComponentActivity() {
         }
 
         val openConversation: (String) -> Unit = { id ->
-            chat.selectConversation(id)
+            remote?.select(null)
+            hosted = com.henry.dalapp.host.HostedId.parse(id)?.key
+            if (hosted == null) chat.selectConversation(id)
             shell.returnToChat()
+        }
+
+        fun returnToDraft(prepared: Boolean) {
+            if (prepared) { hosted = null; shell.returnToChat() }
+            else chat.showToast(context.getString(R.string.assistant_draft_needs_owner))
+        }
+
+        val openRecordedConversation: suspend (String) -> Boolean = { id ->
+            if (com.henry.dalapp.host.HostedId.parse(id) != null) {
+                openConversation(id)
+                true
+            } else chat.openNotification(id).also { opened ->
+                if (opened) {
+                    hosted = null
+                    remote?.select(null)
+                    shell.returnToChat()
+                }
+            }
+        }
+        LaunchedEffect(creation) {
+            if (creation == ChatViewModel.Creation.COMPLETE) {
+                createDialog = false
+                hosted = null
+                remote?.select(null)
+                shell.returnToChat()
+                chatViewModel.clearCreation()
+            }
+        }
+        if (createDialog) CreateAssistantDialog(
+            submission = creation, fleet = fleet, initialHost = initialHost,
+            onHosted = { createDialog = false; openConversation(it) },
+            onDismiss = { createDialog = false; chatViewModel.clearCreation() },
+            onCreate = chatViewModel::createAssistant,
+        )
+        val openCreate: () -> Unit = { initialHost = null; createDialog = true }
+        val createHosted: (String) -> Unit = { initialHost = it; createDialog = true }
+        val setup by chat.setupRequest.collectAsStateWithLifecycle()
+        val savedDevices by fleet.servers.collectAsStateWithLifecycle()
+        setup?.let { request ->
+            if (nav.current == Route.Chat && hosted == null && remoteState == null &&
+                chatState.currentConversation?.id == request.first && !createDialog) {
+                fun clear() { chat.setupRequest.compareAndSet(request, null) }
+                val selected = savedDevices.singleOrNull { it.name == request.second }
+                if (selected != null) com.henry.dalapp.feature.environment.HostSetupDialog(
+                    fleet, selected, onDismiss = { clear() },
+                    onCreateHosted = { clear(); createHosted(it) },
+                    onOpenProviders = { clear(); shell.navigate(Route.Presets) },
+                ) else androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { clear() }, title = { androidx.compose.material3.Text(stringResource(R.string.host_setup_title)) },
+                    text = { androidx.compose.material3.Text(stringResource(R.string.host_setup_select)) },
+                    confirmButton = { androidx.compose.material3.TextButton(onClick = { clear(); shell.navigate(Route.Environments) }) {
+                        androidx.compose.material3.Text(stringResource(R.string.host_choose_device))
+                    } },
+                    dismissButton = { androidx.compose.material3.TextButton(onClick = { clear() }) {
+                        androidx.compose.material3.Text(stringResource(R.string.drawer_cancel))
+                    } },
+                )
+            }
+        }
+        val openRecipient: (String) -> Unit = { id ->
+            scope.launch {
+                if (!openRecordedConversation(id)) chat.showToast(context.getString(R.string.assistant_recipient_missing))
+            }
         }
 
         // 子页面覆盖聊天及其侧栏，普通返回保留抽屉位置。明确打开聊天时才重置。
@@ -168,6 +260,10 @@ class MainActivity : ComponentActivity() {
                 drawerContent = {
                     DalappDrawerContent(
                         state = shellState,
+                        activities = chatState.activities,
+                        localReady = chatState.ready,
+                        hosts = devices.values, selectedHost = hosted,
+                        onOpenDsh = chooseDevice?.let { entry -> { scope.launch { drawerState.close(); entry.open() }; Unit } },
                         remote = remoteState,
                         remoteConnections = remoteConnections,
                         updateAction = {
@@ -192,11 +288,7 @@ class MainActivity : ComponentActivity() {
                             openConversation(id)
                             scope.launch { drawerState.close() }
                         },
-                        onNewChat = {
-                            chat.startNewConversation()
-                            shell.returnToChat()
-                            scope.launch { drawerState.close() }
-                        },
+                        onCreateAssistant = openCreate,
                         onPinConversation = chat::togglePinConversation,
                         onDeleteConversation = chat::deleteConversation,
                         onRenameConversation = chat::renameConversation,
@@ -245,8 +337,22 @@ class MainActivity : ComponentActivity() {
                                 onAnswerQuestions = remote::answerQuestions,
                                 onReLogin = { shell.navigate(Route.RemoteConnect) },
                             )
+                        } else if (activeHost != null) {
+                            androidx.compose.runtime.key(activeHost.key) {
+                                if (device != null) com.henry.dalapp.feature.chat.HostedChatScreen(
+                                    fleet = fleet, sshId = device.sshId, assistantId = activeHost.assistant,
+                                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                                    onOpenProviders = { shell.navigate(Route.Presets) }, onDeleted = { hosted = null },
+                                ) else Box(androidx.compose.ui.Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                                    androidx.compose.material3.TextButton(onClick = { scope.launch { drawerState.open() } }) {
+                                        androidx.compose.material3.Text(stringResource(R.string.host_offline))
+                                    }
+                                }
+                            }
                         } else {
-                            LocalChatEntry(chat, shell, chooseDevice?.open, onOpenDrawer = { scope.launch { drawerState.open() } })
+                            LocalChatEntry(chat, chatState, shell, chooseDevice?.open,
+                                onOpenDrawer = { scope.launch { drawerState.open() } },
+                                onCreateAssistant = openCreate, onOpenConversation = openRecipient)
                         }
                     }
                 }
@@ -257,6 +363,7 @@ class MainActivity : ComponentActivity() {
                         onSearch = chat::searchMessages,
                         onOpenConversation = openConversation,
                         onOpenHit = { hit ->
+                            hosted = null
                             chat.openSearchHit(hit)
                             shell.returnToChat()
                         },
@@ -279,8 +386,7 @@ class MainActivity : ComponentActivity() {
                 }
                 entry<Route.Tasks> { taskRoute ->
                     val graph = (application as DalappApplication).graph
-                    val chatState by chat.uiState.collectAsStateWithLifecycle()
-                    val owner by chat.taskChatOwner.collectAsStateWithLifecycle()
+
                     val workspaces by graph.executionEnvironments.sshEnvironments.collectAsStateWithLifecycle()
                     val enabled by taskNotifications.enabled.collectAsStateWithLifecycle()
                     val permitted by taskNotifications.permission.collectAsStateWithLifecycle()
@@ -295,27 +401,37 @@ class MainActivity : ComponentActivity() {
                         currentModelId = chatState.activePreset?.id,
                         currentWorkspaceId = shellState.settings.activeEnvironmentId,
                         currentApproval = chatState.activeApprovalMode,
-                        runningChat = owner?.let { id ->
-                            RunningTaskChat(
-                                id = id,
-                                title = shellState.conversations.find { it.id == id }?.title?.takeIf(String::isNotBlank),
-                                awaitingApproval = if (id == chatState.currentConversation?.id) chatState.pendingApproval != null
-                                else id == chatState.busyElsewhere && chatState.waitingElsewhere,
-                            )
-                        },
+                        currentAssistantId = chatState.currentConversation?.takeIf { it.isAssistant }?.id,
+                        assistantNames = shellState.conversations.filter { it.isAssistant }.associate { it.id to it.title },
+                        runningChats = chatState.activities.entries.filterNot { it.value.scheduled || com.henry.dalapp.host.HostedId.parse(it.key) != null }.map { (id, activity) ->
+                            RunningTaskChat(id, shellState.conversations.find { it.id == id }?.title?.takeIf(String::isNotBlank), activity)
+                        } + devices.values.filter { it.online }.flatMap { host -> host.assistants.mapNotNull { assistant ->
+                            val run = assistant.active ?: return@mapNotNull null
+                            val id = com.henry.dalapp.host.HostedId(host.serverId, assistant.id).key
+                            RunningTaskChat(id, getString(R.string.host_lives_on, assistant.name, host.name),
+                                com.henry.dalapp.feature.chat.AssistantActivity("$id/${run.id}", assistant.name,
+                                    if (run.status == "APPROVAL") com.henry.dalapp.session.GenerationPhase.APPROVAL
+                                    else com.henry.dalapp.session.GenerationPhase.GENERATING,
+                                    fromName = run.issuer.ifBlank { null }, conversationId = id))
+                        } },
                         focusedRunId = taskRoute.runId,
                         notificationsAvailable = enabled && permitted,
                         onOpenNotifications = { shell.navigate(Route.TaskAlerts) },
-                        onOpenConversation = { id ->
-                            chat.openNotification(id).also { opened ->
-                                if (opened) {
-                                    if (remoteState != null) remote?.select(null)
-                                    shell.returnToChat()
+                        onOpenConversation = openRecordedConversation,
+                        onStopChat = { token ->
+                            val id = com.henry.dalapp.host.HostedId.parse(token.substringBefore('/'))
+                            val target = devices.values.singleOrNull { it.serverId == id?.server && it.online }
+                            if (id == null) chat.stopRun(token) else if (target == null) false else {
+                                scope.launch {
+                                    try {
+                                        fleet.request(target.sshId, com.henry.dalapp.host.HostRequest("stop", id.server,
+                                            assistantId = id.assistant, runId = token.substringAfter('/')))
+                                        fleet.refresh(target.sshId)
+                                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                                    catch (_: Exception) { chat.showToast(getString(R.string.host_stop_unknown)) }
                                 }
+                                true
                             }
-                        },
-                        onStopChat = { id ->
-                            (chat.taskChatOwner.value == id).also { isCurrent -> if (isCurrent) chat.stopTaskChat() }
                         },
                         onBack = shell::navigateBack,
                     )
@@ -360,6 +476,7 @@ class MainActivity : ComponentActivity() {
                     val vm: ProvidersViewModel = metroViewModel()
                     val state by vm.uiState.collectAsStateWithLifecycle()
                     PresetsScreen(
+                        fleet = fleet,
                         profiles = state.profiles,
                         activePresetId = state.activePresetId,
                         onBack = shell::navigateBack,
@@ -375,20 +492,7 @@ class MainActivity : ComponentActivity() {
 
                 entry<Route.MemoryPersona> {
                     val vm: MemoryViewModel = metroViewModel()
-                    val profileEditor by vm.profileEditor.collectAsStateWithLifecycle()
-                    val memories by vm.memories.collectAsStateWithLifecycle()
-                    MemoryAndPersonaScreen(
-                        profileEditor = profileEditor,
-                        memories = memories,
-                        onSearchMemories = vm::search,
-                        onEditProfile = vm::editResidentProfile,
-                        onSaveProfile = vm::saveResidentProfile,
-                        onDiscardProfileDraft = vm::discardResidentProfileDraft,
-                        onRetryProfile = vm::retryResidentProfile,
-                        onSaveMemory = vm::save,
-                        onDeleteMemory = vm::delete,
-                        onBack = shell::navigateBack,
-                    )
+                    MemoryAndPersonaScreen(vm = vm, onBack = shell::navigateBack)
                 }
 
                 entry<Route.Skills> {
@@ -401,7 +505,7 @@ class MainActivity : ComponentActivity() {
                         onSaveSkill = vm::save,
                         onToggleSkill = vm::toggleEnabled,
                         onDeleteSkill = vm::delete,
-                        onGenerate = { vm.prepareGeneration(); shell.returnToChat() },
+                        onGenerate = { returnToDraft(vm.prepareGeneration()) },
                         onBack = shell::navigateBack,
                     )
                 }
@@ -422,25 +526,9 @@ class MainActivity : ComponentActivity() {
 
                 entry<Route.Workspace> {
                     val vm: WorkspaceViewModel = metroViewModel()
-                    val status by vm.status.collectAsStateWithLifecycle()
-                    val memories by vm.memories.collectAsStateWithLifecycle()
                     WorkspaceScreen(
-                        status = status,
-                        memories = memories,
-                        listEntries = vm::listEntries,
-                        listRemoteEntries = vm::listRemoteEntries,
-                        searchFiles = vm::searchFiles,
-                        readFile = vm::readFile,
-                        saveFile = vm::saveFile,
-                        createDirectory = vm::createDirectory,
-                        renameEntry = vm::renameEntry,
-                        deleteEntry = vm::deleteEntry,
-                        saveMemory = vm::saveMemory,
-                        deleteMemory = vm::deleteMemory,
-                        onQuoteToChat = { snippet ->
-                            vm.quoteToChat(snippet)
-                            shell.returnToChat()
-                        },
+                        vm = vm,
+                        onQuoteToChat = { snippet -> returnToDraft(vm.quoteToChat(snippet)) },
                         onBack = shell::navigateBack,
                     )
                 }
@@ -450,12 +538,13 @@ class MainActivity : ComponentActivity() {
                     val activeId by vm.activeEnvironmentId.collectAsStateWithLifecycle()
                     val sshEnvs by vm.sshEnvironments.collectAsStateWithLifecycle()
                     EnvironmentsScreen(
+                        fleet = fleet, onCreateHosted = createHosted,
+                        onOpenProviders = { shell.navigate(Route.Presets) },
                         activeEnvironmentId = activeId,
                         sshEnvironments = sshEnvs,
                         remoteAssistants = listOfNotNull(chooseDevice?.let { entry ->
-                            // Title names the thing, detail gives its state; no "DSH"/product jargon.
                             RemoteAssistantEntry(
-                                "电脑上的助手",
+                                stringResource(R.string.host_open_dsh),
                                 if (entry.label == R.string.web_sign_in_dsh) "尚未连接" else "选择要打开的电脑",
                                 entry.open,
                             )
@@ -545,8 +634,15 @@ class MainActivity : ComponentActivity() {
 
 /** 本机模式的聊天页。 */
 @Composable
-private fun LocalChatEntry(chat: LocalChat, shell: ShellViewModel, onConnectComputer: (() -> Unit)?, onOpenDrawer: () -> Unit) {
-    val state by chat.uiState.collectAsStateWithLifecycle()
+private fun LocalChatEntry(
+    chat: LocalChat,
+    state: com.henry.dalapp.feature.chat.ChatUiState,
+    shell: ShellViewModel,
+    onConnectComputer: (() -> Unit)?,
+    onOpenDrawer: () -> Unit,
+    onCreateAssistant: () -> Unit,
+    onOpenConversation: (String) -> Unit,
+) {
     val restored by chat.restored.collectAsStateWithLifecycle()
     if (!state.ready) {
         androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.fillMaxSize(),
@@ -563,7 +659,7 @@ private fun LocalChatEntry(chat: LocalChat, shell: ShellViewModel, onConnectComp
         state = state,
         onOpenDrawer = onOpenDrawer,
         onSend = chat::sendMessage,
-        onStop = chat::stopGeneration,
+        onStop = { state.runId?.let(chat::stopRun) },
         onSelectPreset = chat::selectPresetForCurrent,
         onSetReasoningLevel = chat::setReasoningLevel,
         onToggleApprovalMode = chat::toggleApprovalMode,
@@ -576,9 +672,10 @@ private fun LocalChatEntry(chat: LocalChat, shell: ShellViewModel, onConnectComp
         onOpenSpeech = { shell.navigate(Route.Speech) },
         onOpenSkills = { shell.navigate(Route.Skills) },
         readingPositions = chat.readingPositions,
-        onBranch = chat::branchFrom,
+        onResubmit = chat::resubmitQuestion,
         onConnectComputer = onConnectComputer,
-        onOpenConversation = chat::selectConversation,
+        onOpenConversation = onOpenConversation,
+        onCreateAssistant = onCreateAssistant,
         onTranslateMessage = chat::translateMessage,
         onDeleteMessage = chat::deleteMessage,
         onDismissError = chat::clearError,

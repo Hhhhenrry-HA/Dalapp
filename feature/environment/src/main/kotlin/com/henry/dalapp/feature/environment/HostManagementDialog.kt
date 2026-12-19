@@ -1,0 +1,323 @@
+package com.henry.dalapp.feature.environment
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.henry.dalapp.agent.ProviderProfile
+import com.henry.dalapp.env.DalappHostBlocker
+import com.henry.dalapp.env.DalappHostNotReady
+import com.henry.dalapp.env.DalappHostOperationUnconfirmed
+import com.henry.dalapp.env.SshEnvironmentConfig
+import com.henry.dalapp.env.SshHostChanged
+import com.henry.dalapp.host.ServiceGrant
+import com.henry.dalapp.host.providerDigest
+import com.henry.dalapp.storage.HostDevice
+import com.henry.dalapp.storage.HostExtension
+import com.henry.dalapp.storage.HostFleet
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+private enum class HostChange(val title: Int, val body: Int, val confirm: Int, val progress: Int, val failure: Int) {
+    UPGRADE(R.string.host_upgrade, R.string.host_upgrade_scope, R.string.host_upgrade,
+        R.string.host_upgrading, R.string.host_upgrade_failed),
+    UNINSTALL(R.string.host_uninstall, R.string.host_uninstall_scope, R.string.host_uninstall,
+        R.string.host_uninstalling, R.string.host_uninstall_failed),
+    SHARE_USER(R.string.host_user_share, R.string.host_user_share_scope, R.string.host_share,
+        R.string.host_syncing, R.string.host_sync_failed),
+    REMOVE_USER(R.string.host_user_remove, R.string.host_user_remove_scope, R.string.host_remove,
+        R.string.host_syncing, R.string.host_sync_failed),
+}
+
+private enum class HostExtensionGroup(val kind: String, val title: Int, val shareBody: Int, val removeBody: Int) {
+    SKILL("skill", R.string.host_skills, R.string.host_skill_share_scope, R.string.host_skill_remove_scope),
+    MCP("mcp", R.string.host_mcp, R.string.host_mcp_share_scope, R.string.host_mcp_remove_scope),
+}
+
+private data class HostExtensionChange(val extension: HostExtension, val group: HostExtensionGroup, val allow: Boolean)
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+internal fun HostManagementDialog(
+    fleet: HostFleet,
+    config: SshEnvironmentConfig,
+    device: HostDevice,
+    profiles: List<ProviderProfile>,
+    onDismiss: () -> Unit,
+    onCreateHosted: (String) -> Unit,
+    onOpenProviders: () -> Unit,
+    mustInspect: Boolean,
+    onRequireInspection: () -> Unit,
+    onRepair: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val extensions by fleet.extensions.collectAsStateWithLifecycle()
+    var change by remember { mutableStateOf<HostChange?>(null) }
+    var extensionChange by remember { mutableStateOf<HostExtensionChange?>(null) }
+    var busy by remember { mutableStateOf<Int?>(null) }
+    var notice by remember { mutableStateOf<Pair<Int, Boolean>?>(null) }
+    val profilesById = profiles.associateBy { it.id }
+    val userShare = device.user
+    val hasGrants = userShare.needsRemovalBeforeUninstall() ||
+        device.grants.values.any { it.needsRemovalBeforeUninstall() } ||
+        device.extensions.values.any { it.needsRemovalBeforeUninstall() }
+    val canCreate = device.paired && device.online && device.models(profiles).isNotEmpty()
+
+    fun run(progress: Int, failure: Int, action: suspend () -> Unit) {
+        if (busy != null) return
+        notice = null
+        busy = progress
+        scope.launch {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: SshHostChanged) {
+                onRequireInspection()
+                notice = R.string.host_fingerprint_changed to true
+            } catch (e: DalappHostNotReady) {
+                onRequireInspection()
+                notice = (if (DalappHostBlocker.DEPLOYMENT_PENDING in e.inspection.blockers) {
+                    R.string.host_block_deployment
+                } else R.string.host_upgrade_blocked) to true
+            } catch (_: DalappHostOperationUnconfirmed) {
+                onRequireInspection()
+                notice = R.string.host_operation_unconfirmed to true
+            } catch (_: Exception) {
+                if (progress == R.string.host_upgrading || progress == R.string.host_uninstalling) onRequireInspection()
+                notice = failure to true
+            } finally {
+                busy = null
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (busy == null) onDismiss() },
+        title = { Text(stringResource(R.string.host_manage)) },
+        text = {
+            HostDialogContent(config) {
+                Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    busy?.let { HostProgress(it) }
+                    notice?.let { (label, error) -> HostMessage(label, error = error) }
+                    if (notice == null || device.paired) {
+                        HostMessage(when {
+                            !device.paired -> R.string.host_uninstalled
+                            device.online -> R.string.host_connected
+                            else -> R.string.host_not_connected
+                        })
+                    }
+                }
+                if (device.paired) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HostDialogButton(R.string.host_check_connection, {
+                            run(R.string.host_checking, R.string.host_check_failed) {
+                                fleet.refresh(config.id)
+                                // A successful check reconciles connectivity, not an uncertain install outcome.
+                            }
+                        }, enabled = busy == null)
+                        HostDialogButton(R.string.host_repair, onRepair, enabled = busy == null)
+                        HostDialogButton(R.string.host_upgrade, { change = HostChange.UPGRADE }, enabled = busy == null && !mustInspect)
+                        HostDialogButton(R.string.host_uninstall, { change = HostChange.UNINSTALL },
+                            enabled = busy == null && !hasGrants && !mustInspect, danger = true)
+                    }
+                    if (mustInspect) HostMessage(R.string.host_manage_recheck_scope)
+                    if (hasGrants) HostMessage(R.string.host_uninstall_requires_removal)
+                    HostGrantToggle(stringResource(R.string.host_user_title), userShare, device.online, busy == null) { allow ->
+                        change = if (allow) HostChange.SHARE_USER else HostChange.REMOVE_USER
+                    }
+                    Text(stringResource(R.string.host_services), style = MaterialTheme.typography.titleSmall)
+                    val unnamedRemoved = device.grants.count { (id, grant) -> id !in profilesById && !grant.shared && !grant.pending }
+                    val unnamedPending = device.grants.count { (id, grant) -> id !in profilesById && !grant.shared && grant.pending }
+                    val missingSource = device.grants.count { (id, grant) -> id !in profilesById && grant.shared }
+                    device.grants.forEach { (id, grant) ->
+                        val profile = profilesById[id] ?: return@forEach
+                        val state = hostGrantState(grant, device.online, id in device.unsupported,
+                            stale = grant.shared && grant.digest != providerDigest(profile))
+                        Text(stringResource(R.string.host_service_status,
+                            profile.effectiveName(), stringResource(state)))
+                    }
+                    if (missingSource > 0) HostMessage(R.string.host_items_unverified, missingSource)
+                    if (unnamedPending > 0) HostMessage(R.string.host_deleted_items_pending, unnamedPending)
+                    if (unnamedRemoved > 0) HostMessage(R.string.host_deleted_items_removed, unnamedRemoved)
+                    if (device.grants.any { it.value.pending && !it.value.shared } || missingSource > 0) {
+                        HostMessage(R.string.host_revoke_credential)
+                    }
+                    HostDialogButton(R.string.host_open_providers, onOpenProviders, enabled = busy == null)
+                    HostExtensionGrants(extensions, device, enabled = busy == null, onChange = { extensionChange = it })
+                }
+            }
+        },
+        confirmButton = {
+            if (canCreate) HostDialogButton(R.string.host_create, { onCreateHosted(config.id) }, enabled = busy == null)
+        },
+        dismissButton = { HostDialogButton(R.string.host_close, onDismiss, enabled = busy == null) },
+        properties = hostDialogProperties(busy != null),
+    )
+
+    change?.let { request ->
+        AlertDialog(
+            onDismissRequest = { change = null },
+            title = { Text(stringResource(request.title)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HostMessage(request.body, config.name)
+                    if (request == HostChange.UNINSTALL) {
+                        device.assistants.forEach { assistant ->
+                            val active = assistant.active
+                            if (active == null) HostMessage(R.string.host_affected_assistant, assistant.name)
+                            else HostMessage(R.string.host_affected_running_assistant, assistant.name)
+                        }
+                        if (!device.online) HostMessage(R.string.host_roster_may_be_stale)
+                    }
+                }
+            },
+            confirmButton = {
+                HostDialogButton(request.confirm, {
+                    change = null
+                    run(request.progress, request.failure) {
+                        val latest = fleet.devices.value[config.id] ?: error("Host not found")
+                        check(latest.paired)
+                        when (request) {
+                            HostChange.UPGRADE -> {
+                                fleet.upgrade(config.id)
+                                notice = R.string.host_upgraded to false
+                            }
+                            HostChange.UNINSTALL -> {
+                                fleet.uninstall(config.id)
+                                notice = R.string.host_uninstalled to false
+                            }
+                            HostChange.SHARE_USER -> fleet.shareUser(config.id, true)
+                            HostChange.REMOVE_USER -> fleet.shareUser(config.id, false)
+                        }
+                    }
+                }, danger = request == HostChange.UNINSTALL || request == HostChange.REMOVE_USER)
+            },
+            dismissButton = { HostDialogButton(R.string.host_cancel, { change = null }) },
+        )
+    }
+    extensionChange?.let { request ->
+        val available = extensions.any { it == request.extension }
+        AlertDialog(
+            onDismissRequest = { extensionChange = null },
+            title = { Text(stringResource(if (request.allow) R.string.host_extension_share else R.string.host_extension_remove)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(request.extension.name, style = MaterialTheme.typography.titleMedium)
+                    if (request.allow && !available) HostMessage(R.string.host_extension_source_changed, error = true)
+                    else HostMessage(if (request.allow) request.group.shareBody else request.group.removeBody, config.name)
+                }
+            },
+            confirmButton = {
+                HostDialogButton(if (request.allow) R.string.host_share else R.string.host_remove, {
+                    extensionChange = null
+                    run(R.string.host_syncing, R.string.host_sync_failed) {
+                        check(fleet.devices.value[config.id]?.paired == true)
+                        if (request.allow) check(request.extension in fleet.extensions.value)
+                        fleet.shareExtension(config.id, request.extension.key, request.allow)
+                    }
+                }, enabled = device.paired && (!request.allow || available), danger = !request.allow)
+            },
+            dismissButton = { HostDialogButton(R.string.host_cancel, { extensionChange = null }) },
+        )
+    }
+}
+
+@Composable
+private fun HostExtensionGrants(
+    extensions: List<HostExtension>,
+    device: HostDevice,
+    enabled: Boolean,
+    onChange: (HostExtensionChange) -> Unit,
+) {
+    val visibleKeys = mutableSetOf<String>()
+    var pendingMcpRemoval = false
+    HostExtensionGroup.entries.forEach { group ->
+        val entries = extensions.filter { it.kind == group.kind }
+        if (entries.isNotEmpty()) {
+            Text(stringResource(group.title), style = MaterialTheme.typography.titleSmall)
+            entries.forEach { extension ->
+                visibleKeys += extension.key
+                val grant = device.extensions[extension.key]
+                if (group == HostExtensionGroup.MCP && grant?.let { !it.shared && it.pending } == true) {
+                    pendingMcpRemoval = true
+                }
+                HostGrantToggle(extension.name, grant, device.online, enabled) { allow ->
+                    onChange(HostExtensionChange(extension, group, allow))
+                }
+            }
+        }
+    }
+    val unlisted = device.extensions.filterKeys { it !in visibleKeys }.values
+    val missing = unlisted.count { it.shared }
+    val removing = unlisted.count { !it.shared && it.pending }
+    val removed = unlisted.count { !it.shared && !it.pending }
+    if (missing + removing + removed > 0) {
+        Text(stringResource(R.string.host_unlisted_extensions), style = MaterialTheme.typography.titleSmall)
+        if (missing > 0) HostMessage(R.string.host_extensions_unverified, missing)
+        if (removing > 0) HostMessage(R.string.host_extensions_pending, removing)
+        if (removed > 0) HostMessage(R.string.host_extensions_removed, removed)
+    }
+    if (pendingMcpRemoval || missing > 0 || removing > 0) HostMessage(R.string.host_mcp_revoke_credential)
+}
+
+@Composable
+private fun HostGrantToggle(
+    name: String,
+    grant: ServiceGrant?,
+    online: Boolean,
+    enabled: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    val shared = grant?.shared == true
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+            value = shared, enabled = enabled, role = Role.Switch, onValueChange = onChange,
+        ).padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(name)
+            HostMessage(hostGrantState(grant, online))
+        }
+        Switch(checked = shared, onCheckedChange = null, enabled = enabled)
+    }
+}
+
+private fun ServiceGrant?.needsRemovalBeforeUninstall() = this != null && (shared || pending)
+
+private fun hostGrantState(grant: ServiceGrant?, online: Boolean, unsupported: Boolean = false, stale: Boolean = false): Int = when {
+    grant == null -> R.string.host_not_shared
+    !grant.shared && grant.pending -> R.string.host_removal_pending
+    !grant.shared -> R.string.host_removed
+    unsupported && online && !stale -> R.string.host_needs_upgrade
+    (grant.pending || stale) && !online -> R.string.host_sync_pending_offline
+    grant.pending || stale -> R.string.host_sync_pending
+    else -> R.string.host_synced
+}

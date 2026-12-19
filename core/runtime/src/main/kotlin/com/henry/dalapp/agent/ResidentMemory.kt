@@ -14,6 +14,8 @@ data class ResidentProfile(
 
     companion object {
         const val DEFAULT_NAME = "Dalapp"
+        const val MAX_NAME_LENGTH = 64
+        fun validName(name: String): Boolean = name.trim().length in 1..MAX_NAME_LENGTH && name.none(Char::isISOControl)
     }
 }
 

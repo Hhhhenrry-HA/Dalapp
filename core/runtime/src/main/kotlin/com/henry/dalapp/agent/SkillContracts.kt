@@ -233,48 +233,50 @@ class MarkdownSkillRepository(private val rootDir: File) {
     fun prepareSave(skill: SkillDocument): Pair<File, String> =
         fileFor(skill.id) to SkillMarkdownCodec.format(skill)
 
-    fun createReadSkillTool(): AgentTool = object : AgentTool {
-        override val definition = ToolDefinition(
-            name = SKILL_READ_TOOL_NAME,
-            description = "Read an enabled skill before applying or revising it. Returns ok, id, name, description, instructions and revision for updates. Unavailable skills return ok=false and an error.",
-            parametersSchema = buildJsonObject {
-                put("type", JsonPrimitive("object"))
-                put(
-                    "properties",
-                    buildJsonObject {
-                        put("id", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Skill id from the catalog")) })
-                    },
-                )
-                put("required", buildJsonArray { add(JsonPrimitive("id")) })
-            },
-            readOnly = true,
-        )
+    fun createReadSkillTool(): AgentTool = createReadSkillTool(::readSkill)
+}
 
-        override suspend fun execute(arguments: JsonObject): ToolExecutionResult = withContext(Dispatchers.IO) {
-            val id = arguments["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val skill = readSkill(id)
-            if (skill == null || !skill.enabled) {
-                return@withContext ToolExecutionResult(
-                    status = ToolOutcomeStatus.FAILED,
-                    contentJson = buildJsonObject {
-                        put("ok", JsonPrimitive(false))
-                        put("error", JsonPrimitive("Skill not found or disabled: $id"))
-                    }.toString(),
-                    summary = "未找到技能 $id",
-                )
-            }
-            ToolExecutionResult(
-                status = ToolOutcomeStatus.SUCCEEDED,
+fun createReadSkillTool(readSkill: (String) -> SkillDocument?): AgentTool = object : AgentTool {
+    override val definition = ToolDefinition(
+        name = SKILL_READ_TOOL_NAME,
+        description = "Read an enabled skill before applying or revising it. Returns ok, id, name, description, instructions and revision for updates. Unavailable skills return ok=false and an error.",
+        parametersSchema = buildJsonObject {
+            put("type", JsonPrimitive("object"))
+            put(
+                "properties",
+                buildJsonObject {
+                    put("id", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Skill id from the catalog")) })
+                },
+            )
+            put("required", buildJsonArray { add(JsonPrimitive("id")) })
+        },
+        readOnly = true,
+    )
+
+    override suspend fun execute(arguments: JsonObject): ToolExecutionResult = withContext(Dispatchers.IO) {
+        val id = arguments["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val skill = readSkill(id)
+        if (skill == null || !skill.enabled) {
+            return@withContext ToolExecutionResult(
+                status = ToolOutcomeStatus.FAILED,
                 contentJson = buildJsonObject {
-                    put("ok", JsonPrimitive(true))
-                    put("id", JsonPrimitive(skill.id))
-                    put("name", JsonPrimitive(skill.name))
-                    put("description", JsonPrimitive(skill.description))
-                    put("instructions", JsonPrimitive(skill.body))
-                    put("revision", JsonPrimitive(skill.revision()))
+                    put("ok", JsonPrimitive(false))
+                    put("error", JsonPrimitive("Skill not found or disabled: $id"))
                 }.toString(),
-                summary = "已载入技能「${skill.name}」",
+                summary = "未找到技能 $id",
             )
         }
+        ToolExecutionResult(
+            status = ToolOutcomeStatus.SUCCEEDED,
+            contentJson = buildJsonObject {
+                put("ok", JsonPrimitive(true))
+                put("id", JsonPrimitive(skill.id))
+                put("name", JsonPrimitive(skill.name))
+                put("description", JsonPrimitive(skill.description))
+                put("instructions", JsonPrimitive(skill.body))
+                put("revision", JsonPrimitive(skill.revision()))
+            }.toString(),
+            summary = "已载入技能「${skill.name}」",
+        )
     }
 }

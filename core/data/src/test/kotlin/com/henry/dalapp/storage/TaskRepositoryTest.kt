@@ -407,6 +407,104 @@ class TaskRepositoryTest {
         assertEquals("Imported conversation", repo.getMessages(result).single().content)
     }
 
+    @Test fun retiringAnAssistantStopsItsContinuationButKeepsRemindersAndPastResults() = runTest {
+        val owner = repo.ensureAssistant()
+        val other = repo.createAssistant("Other")
+        val store = repo.taskStore
+        val task = store.save(null, spec.copy(assistantId = owner), now)
+        val reminder = store.save(null, task.spec.copy(kind = TaskKind.REMINDER, presetId = null), now)
+        val unrelated = store.save(null, spec.copy(assistantId = other), now)
+        val queued = store.runNow(store.save(null, task.spec, now), now)
+        val run = checkNotNull(store.claim(task, first))
+        val input = question(spec.instruction)
+        val inbox = repo.startTaskQuestion(task, run.id, input, ReasoningLevel.AUTO, "phone")
+        val call = ToolCall("read", "read", "{}")
+        val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call))
+        val receipt = AgentMessage(role = MessageRole.TOOL, toolName = call.name, toolCallId = call.id,
+            toolStatus = ToolOutcomeStatus.SUCCEEDED)
+        repo.commitReply(inbox, batch)
+        repo.appendMessage(inbox, receipt)
+        repo.parkTask(run.id, listOf(input, batch, receipt))
+        val cursor = checkNotNull(store.run(run.id)?.cursor)
+
+        repo.deleteConversation(owner)
+        val paused = checkNotNull(store.get(task.id))
+        assertNull(paused.dueAt)
+        assertNull(store.get(queued.id)?.dueAt)
+        assertNull(store.claim(queued, first))
+        assertEquals(RunStatus.STOPPED, store.run(run.id)?.status)
+        assertNull(store.claimContinuation(task, run.id, cursor))
+        assertRejected { store.runNow(paused, first) }
+        assertRejected { store.setEnabled(paused, true, first) }
+        assertEquals(reminder, store.get(reminder.id))
+        assertEquals(unrelated, store.get(unrelated.id))
+        val reassigned = store.save(paused, paused.spec.copy(assistantId = other), first)
+        assertNull(reassigned.conversationId)
+        assertEquals(inbox, store.run(run.id)?.conversationId)
+        assertEquals(listOf(input, batch, receipt), repo.getMessages(inbox))
+    }
+
+    @Test fun handoffProgressIsPrivateToItsIssuerAndCannotRestartAfterProcessLoss() = runTest {
+        val caller = repo.ensureAssistant()
+        val chen = repo.createAssistant("Chen")
+        val ya = repo.createAssistant("Ya")
+        val store = repo.delegations
+        store.recover()
+        val research = Delegation("one", caller, chen, "Chen", "Research", DelegationStatus.QUEUED)
+        val icon = Delegation("two", caller, ya, "Ya", "Icon", DelegationStatus.QUEUED)
+        assertTrue(repo.appendMessage(caller, question("Project and icon")))
+        assertTrue(repo.appendMessage(caller, delegationBatch(research, icon)))
+        val receipt = research.testReceipt()
+        assertTrue(repo.appendMessage(caller, receipt, research))
+        assertTrue(repo.appendMessage(caller, icon.testReceipt(), icon))
+        assertTrue(store.start(research.id))
+        assertTrue(store.start(icon.id))
+        store.approval(icon.id, true)
+        store.recover()
+        assertEquals(DelegationStatus.APPROVAL, store.find(caller, icon.id)?.status)
+        assertTrue(store.finish(research.id, DelegationStatus.SUCCEEDED, "answer"))
+        assertNull(store.find(ya, research.id))
+        assertTrue(store.observe(chen).first().isEmpty())
+
+        val reopened = repository(db).delegations
+        reopened.recover()
+        val cards = reopened.observe(caller).first()
+        assertEquals(research.copy(status = DelegationStatus.SUCCEEDED, detail = "answer", receiptId = receipt.id), cards[research.id])
+        assertEquals(DelegationStatus.INTERRUPTED, cards[icon.id]?.status)
+        assertTrue(!reopened.start(icon.id))
+        assertTrue(!reopened.finish(icon.id, DelegationStatus.SUCCEEDED, "late"))
+        repo.deleteConversation(chen)
+        assertEquals(cards, reopened.observe(caller).first())
+        repo.deleteConversation(caller)
+        assertTrue(reopened.observe(caller).first().isEmpty())
+    }
+
+    @Test fun hostedHandoffSurvivesPhoneRestartAndOnlyItsOwnRunCanFinishItsCard() = runTest {
+        val owner = repo.ensureAssistant()
+        fun uuid() = java.util.UUID.randomUUID().toString()
+        val assistantId = uuid()
+        val first = com.henry.dalapp.host.HostedId(uuid(), assistantId)
+        val other = com.henry.dalapp.host.HostedId(uuid(), assistantId)
+        val item = Delegation(uuid(), owner, first.key, "Chen", "Research", DelegationStatus.QUEUED)
+        repo.delegations.recover()
+        assertTrue(repo.appendMessage(owner, question("Research")))
+        assertTrue(repo.appendMessage(owner, delegationBatch(item)))
+        assertTrue(repo.appendMessage(owner, item.testReceipt(), item))
+        val store = repository(db).delegations
+        store.recover()
+        val original = store.outstanding().single()
+        assertEquals(first, com.henry.dalapp.host.HostedId.parse(original.targetId))
+        val waiting = com.henry.dalapp.host.HostRun(item.id, "APPROVAL")
+        store.reconcile(original.copy(targetId = other.key), waiting)
+        assertEquals(DelegationStatus.QUEUED, store.find(owner, item.id)?.status)
+        store.reconcile(original, waiting)
+        assertEquals(DelegationStatus.APPROVAL, store.find(owner, item.id)?.status)
+        store.reconcile(original, waiting.copy(status = "SUCCEEDED", detail = "done"))
+        store.reconcile(original, waiting)
+        assertTrue(store.outstanding().isEmpty())
+        assertEquals("done", store.find(owner, item.id)?.detail)
+    }
+
     @Test fun taskMigrationPreservesV8ConversationAndCreatesUsableTaskTables() = runTest {
         // Only the v8 conversations parent is touched by the new foreign keys. Exercise the
         // migration against that fixed SQL boundary, not a current database relabelled as v8.

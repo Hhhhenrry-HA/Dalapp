@@ -8,7 +8,7 @@ import kotlinx.coroutines.runInterruptible
 import java.security.MessageDigest
 import java.util.Base64
 
-internal class SshHostChanged : java.io.IOException("SSH host key changed")
+class SshHostChanged : java.io.IOException("SSH host key changed")
 
 /** JSch calls check after key exchange and before authentication. A probe always rejects the key. */
 internal class AssistantHostKeys(jsch: JSch, private val expected: String?) : HostKeyRepository by jsch.hostKeyRepository {

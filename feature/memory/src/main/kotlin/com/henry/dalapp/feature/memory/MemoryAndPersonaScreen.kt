@@ -30,6 +30,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,6 +61,7 @@ import com.henry.dalapp.ui.components.*
 @Composable
 private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentProfile) -> ResidentProfile) -> Unit)?) {
     val readOnly = onEdit == null
+    val invalidName = !ResidentProfile.validName(profile.normalized().name)
     OutlinedTextField(
         value = profile.user,
         onValueChange = { value -> onEdit?.invoke { it.copy(user = value) } },
@@ -71,7 +75,10 @@ private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentP
         value = profile.name,
         onValueChange = { value -> onEdit?.invoke { it.copy(name = value) } },
         label = { Text("助手名称") },
-        supportingText = if (!readOnly) { { Text("清空后恢复默认名称") } } else null,
+        isError = invalidName,
+        supportingText = if (!readOnly) { {
+            Text(if (invalidName) "请输入不超过 ${ResidentProfile.MAX_NAME_LENGTH} 个字符的单行名称" else "清空后恢复默认名称")
+        } } else null,
         readOnly = readOnly,
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
@@ -96,12 +103,50 @@ private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentP
     )
 }
 
+@Composable
+fun MemoryAndPersonaScreen(vm: MemoryViewModel, onBack: () -> Unit) {
+    val assistant by vm.assistant.collectAsStateWithLifecycle()
+    val editor by vm.editor.collectAsStateWithLifecycle()
+    val scope = editor.scope
+    val owner = assistant
+    if (owner == null || scope == null || !vm.isCurrent(scope) || owner.id != scope.ownerId) {
+        SubPageScaffold("记忆与人设", onBack) { padding ->
+            Text(
+                if (owner == null) "请先从侧栏选择一位助手，再查看它的资料和记忆。" else "正在读取助手资料…",
+                modifier = Modifier.dalappPageWidth().padding(padding).padding(DalappSpacing.Page),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        return
+    }
+    key(scope) {
+        AssistantMemoryAndPersonaScreen(
+            assistantName = owner.title,
+            profileEditor = editor.profile,
+            memories = editor.memories,
+            memoryReadFailed = editor.memoryReadFailed,
+            onRetryMemories = { vm.retryMemories(scope) },
+            onSearchMemories = { vm.search(scope, it) },
+            onEditProfile = { vm.editResidentProfile(scope, it) },
+            onSaveProfile = { vm.saveResidentProfile(scope, it) },
+            onDiscardProfileDraft = { vm.discardResidentProfileDraft(scope) },
+            onRetryProfile = { vm.retryResidentProfile(scope) },
+            onSaveMemory = { path, content, original -> vm.save(scope, path, content, original) },
+            onDeleteMemory = { vm.delete(scope, it) },
+            onBack = onBack,
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MemoryAndPersonaScreen(
+private fun AssistantMemoryAndPersonaScreen(
+    assistantName: String,
     profileEditor: ResidentProfileEditorState,
-    memories: List<MemoryDocEntity>,
-    onSearchMemories: suspend (String) -> List<MemoryDocEntity>,
+    memories: List<MemoryDocEntity>?,
+    memoryReadFailed: Boolean,
+    onRetryMemories: () -> Unit,
+    onSearchMemories: suspend (String) -> List<MemoryDocEntity>?,
     onEditProfile: ((ResidentProfile) -> ResidentProfile) -> Unit,
     onSaveProfile: (ResidentProfile?) -> Unit,
     onDiscardProfileDraft: () -> Unit,
@@ -113,7 +158,10 @@ fun MemoryAndPersonaScreen(
     var discardProfile by remember { mutableStateOf(false) }
     var reviewedProfile by remember { mutableStateOf<ResidentProfile?>(null) }
     var searchQuery by remember { mutableStateOf("") }
-    var displayedMemories by remember(memories) { mutableStateOf(memories) }
+    var searchResult by remember(searchQuery, memories) { mutableStateOf<List<MemoryDocEntity>?>(null) }
+    var searchFailed by remember(searchQuery, memories) { mutableStateOf(false) }
+    var searchRetry by remember { mutableStateOf(0) }
+    val displayedMemories = if (searchQuery.isBlank()) memories else searchResult
     var editingDoc by remember { mutableStateOf<MemoryEdit?>(null) }
     var pendingDelete by remember { mutableStateOf<MemoryDocEntity?>(null) }
     val profileDirty = profileEditor.draft != null
@@ -125,15 +173,20 @@ fun MemoryAndPersonaScreen(
     val newMemory: () -> Unit = { editingDoc = MemoryEdit("notes/preference.md", "# 我的偏好\n", isNew = true) }
     BackHandler(enabled = profileDirty || profileEditor.saving, onBack = leave)
 
-    LaunchedEffect(searchQuery, memories) {
-        displayedMemories = onSearchMemories(searchQuery)
+    LaunchedEffect(searchQuery, memories, searchRetry) {
+        if (searchQuery.isBlank() || memories == null) return@LaunchedEffect
+        searchFailed = false
+        try {
+            searchResult = onSearchMemories(searchQuery)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { searchFailed = true }
     }
 
     SubPageScaffold(
         title = "记忆与人设",
         onBack = leave,
         actions = {
-            DalappIconButton(Icons.Rounded.Add, "新建记忆", newMemory)
+            DalappIconButton(Icons.Rounded.Add, "新建记忆", newMemory, enabled = memories != null)
         },
     ) { padding ->
         LazyColumn(
@@ -151,9 +204,10 @@ fun MemoryAndPersonaScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
-                        Text("常驻资料", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+                        Text("正在编辑：$assistantName", style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.semantics { heading() })
                         Text(
-                            "已保存的常驻资料会随每轮本机对话请求发送给所选模型。请勿填写不愿发送的敏感信息。",
+                            "已保存的资料会发给所选模型，请勿填写不愿发送的敏感信息。我的资料由所有助手共享；名称、身份和风格只属于这位助手。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -172,7 +226,7 @@ fun MemoryAndPersonaScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
                                 ) {
-                                    Button(enabled = profileDirty && !profileEditor.saving, onClick = { onSaveProfile(null) }) {
+                                    Button(enabled = profileDirty && !profileEditor.saving && ResidentProfile.validName(profile.normalized().name), onClick = { onSaveProfile(null) }) {
                                         Text(if (profileEditor.saving) "保存中…" else "保存资料")
                                     }
                                     if (profileDirty && !profileEditor.saving) {
@@ -207,7 +261,14 @@ fun MemoryAndPersonaScreen(
                 )
             }
 
-            if (displayedMemories.isEmpty()) {
+            if (memoryReadFailed || searchFailed) {
+                item {
+                    Text(if (memoryReadFailed) "无法读取这位助手的记忆。" else "搜索失败，请重试。", color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = if (memoryReadFailed) onRetryMemories else ({ searchRetry++ })) { Text("重试") }
+                }
+            } else if (displayedMemories == null) {
+                item { Text(if (memories == null) "正在读取记忆…" else "正在搜索…") }
+            } else if (displayedMemories.isEmpty()) {
                 item {
                     if (searchQuery.isBlank()) {
                         Column(verticalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
@@ -266,7 +327,7 @@ fun MemoryAndPersonaScreen(
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("删除记忆？") },
-            text = { Text("将删除 ${doc.path}，无法恢复。") },
+            text = { Text("将删除 $assistantName 的记忆 ${doc.path}，无法恢复。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -288,7 +349,7 @@ fun MemoryAndPersonaScreen(
             title = { Text("已保存的资料") },
             text = {
                 DalappDialogBody {
-                    Text("下方是当前已保存的内容。替换后将改用你的四项草稿。")
+                    Text("下方是 $assistantName 已保存的资料。只替换草稿中改过的项目，其余内容保留。")
                     ResidentProfileFields(reviewed, onEdit = null)
                     TextButton(onClick = { onDiscardProfileDraft(); reviewedProfile = null }) {
                         Text("舍弃草稿，载入已保存的资料")

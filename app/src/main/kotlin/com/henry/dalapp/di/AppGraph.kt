@@ -85,6 +85,10 @@ interface AppGraph : ViewModelGraph {
     @Provides @SingleIn(AppScope::class) fun notifications(app: Application): com.henry.dalapp.session.TaskAlerts =
         com.henry.dalapp.TaskNotifications(app)
 
+    @Provides @SingleIn(AppScope::class)
+    fun fleet(app: Application, repo: DalappRepository, scope: CoroutineScope, catalog: SkillCatalog): com.henry.dalapp.storage.HostFleet =
+        com.henry.dalapp.storage.HostFleet(app, repo, scope, catalog)
+
     val localChat: com.henry.dalapp.feature.chat.LocalChat
     val executionEnvironments: ExecutionEnvironments
     val taskController: com.henry.dalapp.tasks.TaskController
@@ -114,8 +118,8 @@ interface AppGraph : ViewModelGraph {
     fun settingsState(repo: DalappRepository, scope: CoroutineScope): SettingsState = SettingsState(repo, scope)
 
     @Provides @SingleIn(AppScope::class)
-    fun chatSession(repo: DalappRepository, settings: SettingsState, scope: CoroutineScope): ChatSession =
-        ChatSession(repo, settings, scope)
+    fun chatSession(repo: DalappRepository, settings: SettingsState, generation: GenerationState, scope: CoroutineScope): ChatSession =
+        ChatSession(repo, settings, generation, scope)
 
     @Provides @SingleIn(AppScope::class)
     fun executionEnvironments(

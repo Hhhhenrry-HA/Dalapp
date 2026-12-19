@@ -63,6 +63,7 @@ data class TaskSpec(
     val workspaceId: String? = null, // null = phone, never "follow current selection"
     val approval: ApprovalMode = ApprovalMode.ASK,
     val notice: TaskNotice = TaskNotice.ALL,
+    val assistantId: String? = null,
 ) {
     val usesModel get() = kind == TaskKind.ASSISTANT || kind == TaskKind.CHECK
 

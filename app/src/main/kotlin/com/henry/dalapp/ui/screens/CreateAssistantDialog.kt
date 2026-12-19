@@ -1,0 +1,129 @@
+package com.henry.dalapp.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
+import com.henry.dalapp.host.HostRequest
+import com.henry.dalapp.host.HostedId
+import com.henry.dalapp.R
+import com.henry.dalapp.agent.ResidentProfile
+import com.henry.dalapp.feature.chat.ChatViewModel.Creation
+import com.henry.dalapp.feature.chat.R as ChatR
+
+@Composable
+internal fun CreateAssistantDialog(
+    submission: Creation,
+    onDismiss: () -> Unit,
+    fleet: com.henry.dalapp.storage.HostFleet,
+    initialHost: String?,
+    onHosted: (String) -> Unit,
+    onCreate: (String, String, String) -> Unit,
+) {
+    val devices by fleet.devices.collectAsStateWithLifecycle()
+    val profiles by fleet.profiles.collectAsStateWithLifecycle()
+    var hostId by rememberSaveable { mutableStateOf(initialHost) }
+    val host = devices[hostId]?.takeIf { it.paired }
+    var modelId by rememberSaveable(hostId) { mutableStateOf<String?>(null) }
+    val models = host?.models(profiles).orEmpty()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val assistantId = rememberSaveable(hostId) { java.util.UUID.randomUUID().toString() }
+    var sending by androidx.compose.runtime.remember { mutableStateOf(false) }
+    var unknown by rememberSaveable(hostId) { mutableStateOf(false) }
+    var error by rememberSaveable(hostId) { mutableStateOf(false) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var identity by rememberSaveable { mutableStateOf("") }
+    var soul by rememberSaveable { mutableStateOf("") }
+    val submitted = sending || submission == Creation.SAVING || submission == Creation.COMPLETE
+    val trimmedName = name.trim()
+    val malformed = name.isNotEmpty() && !ResidentProfile.validName(name)
+    AlertDialog(
+        onDismissRequest = { if (!submitted) onDismiss() },
+        title = { Text(stringResource(ChatR.string.assistant_create_action)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(stringResource(R.string.assistant_create_summary))
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it }, enabled = !submitted, singleLine = true,
+                    label = { Text(stringResource(R.string.assistant_create_name)) }, isError = malformed,
+                    supportingText = if (malformed) ({ Text(stringResource(R.string.assistant_create_name_invalid, ResidentProfile.MAX_NAME_LENGTH)) }) else null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = identity, onValueChange = { identity = it }, enabled = !submitted,
+                    label = { Text(stringResource(R.string.assistant_create_identity)) },
+                    minLines = 2, maxLines = 5, modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = soul, onValueChange = { soul = it }, enabled = !submitted,
+                    label = { Text(stringResource(R.string.assistant_create_soul)) },
+                    minLines = 2, maxLines = 5, modifier = Modifier.fillMaxWidth(),
+                )
+                if (devices.values.any { it.paired } || hostId != null) {
+                    Text(stringResource(R.string.host_location))
+                    androidx.compose.material3.FilterChip(selected = hostId == null, onClick = { hostId = null },
+                        enabled = !submitted && !unknown, label = { Text(stringResource(R.string.host_phone)) })
+                    devices.values.filter { it.paired }.forEach { device ->
+                        androidx.compose.material3.FilterChip(selected = device.sshId == hostId,
+                            enabled = !submitted && !unknown, onClick = { hostId = device.sshId }, label = { Text(device.name) })
+                    }
+                    if (hostId != null) {
+                        Text(stringResource(if (host?.online != true) R.string.host_offline else if (models.isEmpty()) R.string.host_no_model else R.string.host_pick_model))
+                        for (model in models) androidx.compose.material3.FilterChip(selected = modelId == model.id,
+                            enabled = !submitted && !unknown, onClick = { modelId = model.id }, label = { Text(model.effectiveDisplayName()) })
+                    }
+                }
+                if (error || unknown) Text(stringResource(if (unknown) R.string.host_check_creation else R.string.assistant_create_failed), color = MaterialTheme.colorScheme.error)
+                if (submission == Creation.FAILED) {
+                    Text(stringResource(R.string.assistant_create_failed), color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                if (hostId == null) onCreate(trimmedName, identity, soul)
+                else if (host != null) {
+                    sending = true
+                    scope.launch {
+                        try {
+                            if (!unknown) {
+                                unknown = true
+                                fleet.request(host.sshId, HostRequest("create", host.serverId, assistantId = assistantId,
+                                    name = trimmedName, identity = identity, soul = soul, modelId = checkNotNull(modelId)))
+                            }
+                            fleet.refresh(host.sshId)
+                            val actual = fleet.devices.value[host.sshId]?.assistants?.any { it.id == assistantId } == true
+                            if (actual) onHosted(HostedId(host.serverId, assistantId).key)
+                            else { unknown = false; error = true }
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (_: Exception) { error = true }
+                        finally { sending = false }
+                    }
+                }
+            }, enabled = !submitted && (unknown || (trimmedName.isNotEmpty() && !malformed &&
+                (hostId == null || (host?.online == true && models.any { it.id == modelId }))))) {
+                Text(stringResource(when { submitted -> R.string.assistant_create_saving; unknown -> R.string.host_check; else -> R.string.assistant_create_submit }))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !submitted) { Text(stringResource(R.string.drawer_cancel)) }
+        },
+    )
+}

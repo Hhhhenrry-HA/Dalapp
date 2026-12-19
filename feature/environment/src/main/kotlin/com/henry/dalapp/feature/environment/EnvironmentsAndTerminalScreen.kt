@@ -79,6 +79,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.henry.dalapp.storage.HostFleet
 import com.henry.dalapp.env.SshAuthType
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.feature.environment.TerminalUiState
@@ -103,7 +105,14 @@ fun EnvironmentsScreen(
     onOpenTerminal: () -> Unit,
     onOpenFiles: () -> Unit,
     onBack: () -> Unit,
+    fleet: HostFleet,
+    onCreateHosted: (String) -> Unit,
+    onOpenProviders: () -> Unit,
 ) {
+    val hostDevices by fleet.devices.collectAsStateWithLifecycle()
+    val hostStorageFailed by fleet.storageFailed.collectAsStateWithLifecycle()
+    val hostStorageReady by fleet.storageReady.collectAsStateWithLifecycle()
+    var managingHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingSsh by remember { mutableStateOf<SshEnvironmentConfig?>(null) }
     var showServers by rememberSaveable { mutableStateOf(false) }
     // Keep the baseline at dialog open: a deleted row must not be mistaken for a new server.
@@ -168,6 +177,8 @@ fun EnvironmentsScreen(
                 items(sshEnvironments, key = { it.id }) { ssh ->
                     val selected = activeEnvironmentId == ssh.id
                     val isTesting = testingId == ssh.id
+                    val device = hostDevices[ssh.id]
+                    val canDeleteSsh = hostStorageReady && !hostStorageFailed && device?.paired != true
                     Surface(
                         onClick = {
                             if (!selected) onSelectEnvironment(ssh.id)
@@ -261,9 +272,23 @@ fun EnvironmentsScreen(
                                 IconButton(onClick = { editingExisting = true; editingSsh = ssh }) {
                                     Icon(Icons.Rounded.Edit, contentDescription = "编辑", modifier = Modifier.size(18.dp))
                                 }
-                                IconButton(onClick = { deletingSsh = ssh }) {
+                                IconButton(onClick = { deletingSsh = ssh }, enabled = canDeleteSsh) {
                                     Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", modifier = Modifier.size(18.dp))
                                 }
+                            }
+                            TextButton(onClick = { managingHostId = ssh.id }) {
+                                Text(stringResource(when {
+                                    device?.paired == true -> R.string.host_manage
+                                    device != null -> R.string.host_continue_setup
+                                    else -> R.string.host_setup
+                                }))
+                            }
+                            if (!hostStorageReady || hostStorageFailed || !canDeleteSsh) {
+                                Text(stringResource(when {
+                                    !hostStorageReady -> R.string.host_storage_loading
+                                    hostStorageFailed -> R.string.host_storage_failed
+                                    else -> R.string.host_uninstall_before_ssh_delete
+                                }), style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
@@ -272,16 +297,30 @@ fun EnvironmentsScreen(
         }
     }
 
+    if (showServers) sshEnvironments.firstOrNull { it.id == managingHostId }?.let { target ->
+        HostSetupDialog(
+            fleet = fleet,
+            config = target,
+            onDismiss = { managingHostId = null },
+            onCreateHosted = { id -> managingHostId = null; showServers = false; onCreateHosted(id) },
+            onOpenProviders = onOpenProviders,
+        )
+    }
+
     deletingSsh?.let { target ->
         AlertDialog(
             onDismissRequest = { deletingSsh = null },
             title = { Text("删除 SSH 服务器？") },
             text = {
                 val change = if (target.id == activeEnvironmentId) "\n" + stringResource(R.string.workspace_ssh_delete_default) else ""
-                Text("将删除「${target.name}」保存的主机、密码和私钥，无法恢复。$change")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("将删除「${target.name}」保存的主机、密码和私钥，无法恢复。$change")
+                    Text(stringResource(R.string.host_ssh_delete_note))
+                }
             },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(enabled = hostStorageReady && !hostStorageFailed && hostDevices[target.id]?.paired != true, onClick = {
+                    if (!fleet.storageReady.value || fleet.storageFailed.value || fleet.devices.value[target.id]?.paired == true) return@TextButton
                     onDeleteSsh(target.id)
                     if (testFeedback?.id == target.id) testFeedback = null
                     deletingSsh = null

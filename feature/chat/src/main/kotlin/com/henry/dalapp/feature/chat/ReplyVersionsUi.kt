@@ -34,6 +34,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.storage.ReplyVersion
 import com.henry.dalapp.ui.chat.ThoughtCard
@@ -41,18 +42,32 @@ import com.henry.dalapp.ui.components.MessageAttachmentsView
 import com.henry.dalapp.ui.markdown.MarkdownText
 
 @Composable
-internal fun ReplyVersionsButton(versions: List<ReplyVersion>, modifier: Modifier = Modifier) {
+internal fun ReplyVersionsButton(
+    versions: List<ReplyVersion>,
+    delegations: DelegationSnapshot,
+    onOpenRecipient: (String) -> Unit,
+    onSaveImage: (MessageAttachment) -> Unit,
+) {
     if (versions.isEmpty()) return
     var open by rememberSaveable { mutableStateOf(false) }
-    TextButton(onClick = { open = true }, modifier = modifier) {
+    TextButton(onClick = { open = true }) {
         Text(pluralStringResource(R.plurals.reply_versions_open, versions.size, versions.size))
     }
-    if (open) ReplyVersionsSheet(versions, onDismiss = { open = false })
+    if (open) ReplyVersionsSheet(versions, delegations, onOpenRecipient = { id ->
+        open = false
+        onOpenRecipient(id)
+    }, onSaveImage = onSaveImage, onDismiss = { open = false })
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReplyVersionsSheet(versions: List<ReplyVersion>, onDismiss: () -> Unit) {
+private fun ReplyVersionsSheet(
+    versions: List<ReplyVersion>,
+    delegations: DelegationSnapshot,
+    onOpenRecipient: (String) -> Unit,
+    onSaveImage: (MessageAttachment) -> Unit,
+    onDismiss: () -> Unit,
+) {
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
     val index = versions.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
@@ -83,7 +98,7 @@ private fun ReplyVersionsSheet(versions: List<ReplyVersion>, onDismiss: () -> Un
                 Text(stringResource(R.string.reply_versions_interrupted), Modifier.padding(vertical = 8.dp),
                     style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error)
             }
-            key(selected.id) { ArchivedReply(selected.messages) }
+            key(selected.id) { ArchivedReply(selected.messages, delegations, onOpenRecipient, onSaveImage) }
         }
     }
 }
@@ -95,7 +110,12 @@ private fun archiveVersionLabel(version: ReplyVersion, number: Int): String = st
 )
 
 @Composable
-private fun ArchivedReply(messages: List<AgentMessage>) {
+private fun ArchivedReply(
+    messages: List<AgentMessage>,
+    delegations: DelegationSnapshot,
+    onOpenRecipient: (String) -> Unit,
+    onSaveImage: (MessageAttachment) -> Unit,
+) {
     val timeline = remember(messages) { ToolTimeline(messages) }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(vertical = 12.dp)) {
         items(timeline.rows, key = { it.id }) { message ->
@@ -111,7 +131,9 @@ private fun ArchivedReply(messages: List<AgentMessage>) {
                         ThoughtCard(message.thoughts.joinToString("\n\n") { it.text }, false, message.id)
                     }
                     val activity = timeline.activity(message, generating = false, runningId = null, waitingId = null)
-                    if (activity != null) ToolHistory(activity)
+                    val projected = remember(activity) { DelegationActivity(activity) }
+                    projected.otherTools?.let { ToolHistory(it) }
+                    DelegationCards(projected.cards, delegations, onOpenRecipient, onSaveImage)
                     for (step in activity?.steps.orEmpty()) {
                         MessageAttachmentsView(step.receipt?.attachments.orEmpty(), alignEnd = false)
                     }
@@ -121,7 +143,9 @@ private fun ArchivedReply(messages: List<AgentMessage>) {
                     MessageAttachmentsView(message.attachments, alignEnd = false)
                 } else {
                     val activity = timeline.activity(message, generating = false, runningId = null, waitingId = null)
-                    if (activity != null) ToolHistory(activity)
+                    val projected = remember(activity) { DelegationActivity(activity) }
+                    projected.otherTools?.let { ToolHistory(it) }
+                    DelegationCards(projected.cards, delegations, onOpenRecipient, onSaveImage)
                     for (step in activity?.steps.orEmpty()) {
                         MessageAttachmentsView(step.receipt?.attachments.orEmpty(), alignEnd = false)
                     }

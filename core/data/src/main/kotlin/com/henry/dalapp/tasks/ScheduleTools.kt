@@ -30,8 +30,11 @@ private val actions = listOf("create", "edit", "pause", "resume", "run_now", "de
 
 fun scheduleTools(
     controller: TaskController, preset: ModelPreset, mode: ApprovalMode, target: (String?) -> ToolWorkspace?,
+    assistantId: String? = null,
     now: () -> Instant = { Instant.now() },
-): List<AgentTool> = listOf(TaskListTool(controller, now), ScheduleTool(controller, preset, mode, target, now))
+): List<AgentTool> = listOf(TaskListTool(controller, assistantId, now), ScheduleTool(controller, preset, mode, target, assistantId, now))
+
+private suspend fun TaskController.forOwner(id: String?) = tasks.first().filter { it.spec.assistantId == id }
 
 private fun field(description: String, choices: List<String> = emptyList(), integer: Boolean = false) = buildJsonObject {
     put("type", if (integer) "integer" else "string")
@@ -84,16 +87,16 @@ private fun ok(data: JsonObject) = ToolExecutionResult(ToolOutcomeStatus.SUCCEED
 private fun invalid(code: String) = ToolExecutionResult(ToolOutcomeStatus.FAILED,
     buildJsonObject { put("ok", false); put("error", code) }.toString())
 
-private class TaskListTool(private val controller: TaskController, private val now: () -> Instant) : AgentTool {
+private class TaskListTool(private val controller: TaskController, private val assistantId: String?, private val now: () -> Instant) : AgentTool {
     override val definition = ToolDefinition(LIST_TASKS,
-        "Read the phone clock and saved schedules. Use the clock for relative dates and the current id and revision to change a task. " +
+        "Read the phone clock and schedules saved by this assistant. Use the clock for relative dates and the current id and revision to change a task. " +
             "Returns ok, now, zone, tasks with their rules, model, approval, workspace, enabled state and next due time, and nextOffset if more remain.",
         schema(buildJsonObject { put("offset", field("Zero-based, default 0. Up to $PAGE_SIZE schedules per page.", integer = true)) }))
 
     override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
         val offset = try { arguments.integer("offset") ?: 0 } catch (_: IllegalArgumentException) { return invalid("invalid_offset") }
         if (offset < 0 || arguments.keys.any { it != "offset" }) return invalid("invalid_offset")
-        val tasks = controller.tasks.first()
+        val tasks = controller.forOwner(assistantId)
         val zone = ZoneId.systemDefault()
         return ok(buildJsonObject {
             put("now", now().atZone(zone).toOffsetDateTime().toString())
@@ -110,6 +113,7 @@ private class ScheduleTool(
     private val preset: ModelPreset,
     private val mode: ApprovalMode,
     private val target: (String?) -> ToolWorkspace?,
+    private val assistantId: String?,
     private val now: () -> Instant,
 ) : AgentTool {
     private val properties = buildJsonObject {
@@ -154,7 +158,7 @@ private class ScheduleTool(
         } else {
             val id = requireNotNull(args.string("id"))
             val revision = requireNotNull(args.string("revision"))
-            controller.tasks.first().find { it.id == id && it.revision == revision }
+            controller.forOwner(assistantId).find { it.id == id && it.revision == revision }
                 ?: return PreparedTool(invalid("task_changed_or_missing"))
         }
         val saving = action == "create" || action == "edit"
@@ -209,7 +213,7 @@ private class ScheduleTool(
         val spec = TaskSpec(args.string("title") ?: requireNotNull(old).title, kind,
             args.string("instruction") ?: requireNotNull(old).instruction, rule,
             if (usesModel) inherited?.presetId ?: preset.id else null, workspace,
-            inherited?.approval ?: mode, args.choice<TaskNotice>("notice") ?: old?.notice ?: TaskNotice.ALL)
+            inherited?.approval ?: mode, args.choice<TaskNotice>("notice") ?: old?.notice ?: TaskNotice.ALL, assistantId)
         spec.validate()
         return spec
     }

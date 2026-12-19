@@ -7,7 +7,7 @@
 - `feat/deliver-response` 按[决策 #84](DECISIONS.md#84-本机调度与前后台同权2026-12-19)完成四步源码工作：① 运行记录、互斥、通知与中断恢复；② 本机提醒、助手调度、聊天管理和[任务入口](MOBILE_UX.md#功能入口与返回)；③ 结构化条件检查、GitHub 正式版比较与去重；④ 回归源码和静态复核。数据归属、Room 8→9 和分段接续见[架构](ARCHITECTURE.md#本机定时任务2026-12-19)。未发布，版本号不变。
 - 已核对 Android 官方调度、服务和窗口限制及实际执行链路。复核后改为先登记新唤醒再发布计划版本，终态与待发通知一起落库；长任务在已确认的批次边界交接，未确认操作、审批中断与安全接续分开处理。聊天建计划会返回通知总开关状态。
 - 新增回归源码覆盖日历与夏令时、任务工具与审批继承、重复领取、接续与停止、恢复与通知交接、检查结果、草稿和会话隔离、备份与迁移边界、通知点击及返回栈。只做源码核对、全部改动空白检查和资源 XML 解析与重名检查；未在本机编译、执行测试、启动模拟器或调用模型、GitHub 版本接口及 SSH。
-- 云端待验证：按本次提交 SHA 核对 `Verify Dalapp` 的单测、未签名 Release 和 Debug；下方 #81 / #82 的成功记录不覆盖本次改动。
+- 云端已通过：[首轮编译](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50444311874)发现任务编辑页缺少 Material 3 下拉菜单的扩展函数导入。修复后，`feat/deliver-response` 提交 `c757263cb74c2ca4bc85db11bb10b9a80b49573f` 的 [Verify Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50444880751) 已通过单测、未签名 Release 和 Debug 构建；[Debug APK](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50444880751/artifacts/17291874687) 已上传（临时产物）。未推送 `main`，未打标签。
 - 真机待验收：用同签名旧包验证 Room 升级，再按 #84 验收锁屏、断网、系统停止、普通提醒的私密展示与通知关闭、长任务跨窗口、授权撤销以及已授权 VPS 的 AUTO 部署与 ASK 回跳。
 
 ## 2026-12-19 · #81 / #82 开发分支验证
@@ -433,7 +433,7 @@ Android 35 只读模拟器、WebView 124.0.6367.219、官方 DSH 0.3.0-rc.1、�
 
 1. 在真实平板与折叠屏上复核铰链遮挡、多窗口和大字号操作。
 2. Phase 1 剩余扫码、厂商输入法、真实切网和锁屏集中做真机验收。保留旧远程入口作为对照。
-3. [本机任务](#2026-12-19--本机任务)按清单完成验证和真机验收；后续保留 Room FTS 消息搜索、Paging 3，以及按职责继续拆分聊天组件的待办。
+3. [本机任务](#2026-12-19--本机任务)按清单完成真机验收；后续保留 Room FTS 消息搜索、Paging 3，以及按职责继续拆分聊天组件的待办。
 4. 已完成[本机助手源码对照](FEATURE_GAPS.md#本机人设记忆与消息版本)，确定[用户档案与助手私有空间的边界](DECISIONS.md#75-用户档案与助手私有空间2026-12-18)。[专项](BLUEPRINT.md#本机助手专项)中的多人设、按助手分库和消息分支尚未实施，未迁移旧资料。
    - 单助手已接入[稳定目录和按需读取](#2026-12-18--常驻资料与按需读取featdeliver-response未提交)，待云端与真机验证。
    - 单助手记忆调研：对照 OpenClaw 的[当前偏好与变更历史](https://docs.openclaw.ai/concepts/user-model#supersede-in-place)、[长期结论与日常记录](https://docs.openclaw.ai/concepts/memory#what-goes-where)、[按需回忆](https://docs.openclaw.ai/concepts/active-memory/how-it-works)和[遗忘范围](https://docs.openclaw.ai/concepts/memory-provenance)。下一步先用同一助手跨会话核对「现在按什么做」「上次为什么这么定」「改口后哪条有效」「忘记后旧来源会不会再写回来」，再检查切换消息版本和删除助手后的行为。

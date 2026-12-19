@@ -264,7 +264,7 @@ private fun AssistantMemoryAndPersonaScreen(
             if (memoryReadFailed || searchFailed) {
                 item {
                     Text(if (memoryReadFailed) "无法读取这位助手的记忆。" else "搜索失败，请重试。", color = MaterialTheme.colorScheme.error)
-                    TextButton(onClick = if (memoryReadFailed) onRetryMemories else ({ searchRetry++ })) { Text("重试") }
+                    TextButton(onClick = { if (memoryReadFailed) onRetryMemories() else searchRetry++ }) { Text("重试") }
                 }
             } else if (displayedMemories == null) {
                 item { Text(if (memories == null) "正在读取记忆…" else "正在搜索…") }

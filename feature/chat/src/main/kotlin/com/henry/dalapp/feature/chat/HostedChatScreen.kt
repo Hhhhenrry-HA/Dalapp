@@ -253,8 +253,8 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
         }
     }
 
-    fun setDraft(text: String) { if (!working && pending?.command != HostedCommand.SEND) draft = text }
-    fun setEdit(value: HostedPersona) { if (!working && pending == null) edit = value }
+    fun updateDraft(text: String) { if (!working && pending?.command != HostedCommand.SEND) draft = text }
+    fun updateEdit(value: HostedPersona) { if (!working && pending == null) edit = value }
     fun show(which: HostedDialog) {
         when (which) {
             HostedDialog.MODEL -> if (deleted) return
@@ -623,7 +623,7 @@ private fun HostedComposer(session: HostedSession, model: HostedModel?, run: Hos
     val keyboard = LocalSoftwareKeyboardController.current
     val canSend = session.manageable && model != null && session.draft.isNotBlank()
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(value = session.draft, onValueChange = session::setDraft, modifier = Modifier.weight(1f),
+        OutlinedTextField(value = session.draft, onValueChange = session::updateDraft, modifier = Modifier.weight(1f),
             label = { Text(stringResource(R.string.hosted_chat_input)) }, minLines = 1, maxLines = 4,
             readOnly = session.working || session.pending?.command == HostedCommand.SEND, enabled = !session.deleted)
         FilledIconButton(
@@ -678,11 +678,11 @@ private fun HostedDialogs(session: HostedSession, device: HostDevice, models: Li
                     if (issue != null) ChatNotice(stringResource(issue), true)
                     if (session.pending != null || session.working) HostedPendingNotice(session)
                     val enabled = !session.working && session.pending == null
-                    OutlinedTextField(edit.name, { session.setEdit(edit.copy(name = it)) }, Modifier.fillMaxWidth(), singleLine = true,
+                    OutlinedTextField(edit.name, { session.updateEdit(edit.copy(name = it)) }, Modifier.fillMaxWidth(), singleLine = true,
                         enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_assistant_name)) })
-                    OutlinedTextField(edit.identity, { session.setEdit(edit.copy(identity = it)) }, Modifier.fillMaxWidth(), maxLines = 4,
+                    OutlinedTextField(edit.identity, { session.updateEdit(edit.copy(identity = it)) }, Modifier.fillMaxWidth(), maxLines = 4,
                         enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_identity)) })
-                    OutlinedTextField(edit.soul, { session.setEdit(edit.copy(soul = it)) }, Modifier.fillMaxWidth(), maxLines = 5,
+                    OutlinedTextField(edit.soul, { session.updateEdit(edit.copy(soul = it)) }, Modifier.fillMaxWidth(), maxLines = 5,
                         enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_soul)) })
                 }
             }, confirmButton = { TextButton(onClick = session::saveEdits,

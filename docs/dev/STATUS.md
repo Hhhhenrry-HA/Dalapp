@@ -1,10 +1,11 @@
 # 当前状态
 
-最后更新于 2026-12-19（v0.0.13 已发布）
+最后更新于 2026-12-19（v0.0.14 准备发布）
 
-## 2026-12-19 · 答复交付提示对齐小白助手（未编译）
+## 2026-12-19 · 答复交付提示对齐小白助手（云端验证已通过，待正式发布）
 
-- 按[决策 #90](DECISIONS.md#90-答复交付提示与小白助手对齐2026-12-19)改交付文字、空回复提醒、清单位置（移到系统提示末尾，每轮历史只存 4 条预演）、回执 JSON 和 `delivery-` 预演编号；同步历史投影、时间线折叠、删除、检索（去掉邻近消息查询）、压缩与相关测试。只做了 `git diff --check` 和残留引用检索；未编译、未跑测试、未提交推送。
+- 按[决策 #90](DECISIONS.md#90-答复交付提示与小白助手对齐2026-12-19)改交付文字、空回复提醒、清单位置（移到系统提示末尾，每轮历史只存 4 条预演）、回执 JSON 和 `delivery-` 预演编号；同步历史投影、时间线折叠、删除、检索（去掉邻近消息查询）、压缩与相关测试，并同步内置 `dalapp_catalog.json` 中的 `deliver-response` 插件快照至 `0.1.1`（公开分发仓 `Hhhhenrry-HA/dsh-plugins` 提交 `6233464` 已推送）。
+- 首轮云端 `Verify Dalapp`（`50490009518`）遇到 Maven Central 对 Robolectric 运行时 SDK 下载的 HTTP 429 限流；随后在 `build.gradle.kts` 将 Robolectric 下载源切至 Google Maven Central 镜像并在工作流中缓存 `~/.m2/repository/org/robolectric`。提交 `592657e5ebef2c6f6551ff92e54769ba5772dcea` 的 [Verify Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50491187320) 已通过单测、未签名 Release 与 Debug 构建。准备推送 `main` 发布 `v0.0.14`。
 ## 2026-12-19 · 输入栏模型按钮改为协议图标（未编译）
 
 - 本机聊天输入栏不再显示模型全名，按当前模型的协议显示一个圆形图标：OpenAI（兼容 / Responses，跟随主题色）、Claude、Gemini（含 Vertex 中转），未选模型时显示原通用图标。点按行为不变（支持思考强度时弹菜单，菜单内显示全名），读屏仍朗读模型名与思考强度。底排顺序改为：「+」（最左）、权限、用量环、（语音，宽度够时）、模型、发送。图标由主人提供的 SVG 转为矢量资源 `feature/chat/src/main/res/drawable/ic_protocol_*.xml`。未编译、未上机查看。

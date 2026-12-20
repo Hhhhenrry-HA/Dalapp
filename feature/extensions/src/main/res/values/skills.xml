@@ -17,6 +17,10 @@
     <string name="skills_name">技能名称</string>
     <string name="skills_id">标识</string>
     <string name="skills_id_help">以小写英文字母或数字开头，可用下划线和短横线，最多 64 个字符。</string>
+    <string name="skills_id_auto">标识：%1$s（按名称自动生成）</string>
+    <string name="skills_id_customize">自定义标识</string>
+    <string name="skills_import">导入 Markdown 文件</string>
+    <string name="skills_import_failed">无法读取这个文件。请选择 UTF-8 编码的 Markdown 文本文件。</string>
     <string name="skills_description">触发说明</string>
     <string name="skills_description_help">说明技能做什么、什么时候使用。</string>
     <string name="skills_body">技能正文（Markdown）</string>

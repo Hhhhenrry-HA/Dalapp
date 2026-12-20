@@ -90,6 +90,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -254,6 +255,12 @@ fun ChatScreen(
     val context = LocalContext.current
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), onFinishPicking)
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), onFinishPicking)
+    var cameraShot by rememberSaveable { mutableStateOf<String?>(null) }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        val shot = cameraShot?.let(Uri::parse)
+        cameraShot = null
+        onFinishPicking(if (saved && shot != null) listOf(shot) else emptyList())
+    }
     val voiceInput = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
         onFinishVoice(spoken.takeIf { result.resultCode == Activity.RESULT_OK })
@@ -557,6 +564,13 @@ fun ChatScreen(
                     onPickFiles = {
                         pickAttachments(R.string.composer_file_picker_unavailable) {
                             filePicker.launch(arrayOf("*/*"))
+                        }
+                    },
+                    onTakePhoto = {
+                        pickAttachments(R.string.composer_camera_unavailable) {
+                            val uri = cameraCaptureUri(context)
+                            cameraShot = uri.toString()
+                            camera.launch(uri)
                         }
                     },
                     onRemoveAttachment = { leaveEditing(); onRemoveAttachment(draft, it) },

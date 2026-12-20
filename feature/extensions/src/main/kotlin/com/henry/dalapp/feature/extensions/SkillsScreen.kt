@@ -1,6 +1,9 @@
 package com.henry.dalapp.feature.extensions
 
+import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -30,6 +34,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -40,9 +45,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
@@ -54,14 +61,20 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.SkillDocument
+import com.henry.dalapp.agent.SkillMarkdownCodec
 import com.henry.dalapp.agent.isValidSkillId
+import com.henry.dalapp.agent.suggestSkillId
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.henry.dalapp.ui.components.DalappIconButton
 import com.henry.dalapp.ui.components.DalappSpacing
 import com.henry.dalapp.ui.components.SubPageScaffold
 import com.henry.dalapp.ui.components.dalappPageWidth
 import com.henry.dalapp.ui.markdown.MarkdownText
 
-private class SkillEditSession(val original: SkillDocument?)
+/** [draft] 是导入文件得到的未保存内容；[original] 为空表示新建。 */
+private class SkillEditSession(val original: SkillDocument?, val draft: SkillDocument? = null)
 
 @Composable
 fun SkillsScreen(
@@ -77,12 +90,38 @@ fun SkillsScreen(
     var editor by remember { mutableStateOf<SkillEditSession?>(null) }
     var deleting by remember { mutableStateOf<SkillDocument?>(null) }
     val listState = rememberLazyListState()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var importFailed by remember { mutableStateOf(false) }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val imported = withContext(Dispatchers.IO) {
+                runCatching {
+                    val resolver = context.contentResolver
+                    val fileName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }.orEmpty()
+                    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: error("unreadable")
+                    require(bytes.size <= 1024 * 1024 && 0.toByte() !in bytes)
+                    val text = bytes.decodeToString(throwOnInvalidSequence = true)
+                    val stem = fileName.substringBeforeLast('.').let { if (it.equals("SKILL", ignoreCase = true)) "" else it }
+                    val parsed = SkillMarkdownCodec.parse("", text)
+                    val name = parsed.name.ifBlank { stem }
+                    parsed.copy(id = suggestSkillId(stem.ifBlank { name }, skills.map { it.id }.toSet()), name = name)
+                }.getOrNull()
+            }
+            if (imported == null) importFailed = true else editor = SkillEditSession(null, imported)
+        }
+    }
 
     val opened = editor
     if (opened != null) {
         key(opened) {
             SkillEditor(
                 original = opened.original,
+                draft = opened.draft,
+                takenIds = skills.map { it.id }.toSet(),
                 isSaving = isMutating,
                 onSave = { changed ->
                     onSaveSkill(opened.original, changed) {
@@ -109,9 +148,19 @@ fun SkillsScreen(
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
             item {
-                FilledTonalButton(onClick = onGenerate) {
-                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null)
-                    Text(stringResource(R.string.skills_generate), modifier = Modifier.padding(start = 8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
+                    FilledTonalButton(onClick = onGenerate) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null)
+                        Text(stringResource(R.string.skills_generate), modifier = Modifier.padding(start = 8.dp))
+                    }
+                    OutlinedButton(onClick = { importLauncher.launch(arrayOf("text/markdown", "text/plain", "text/*", "application/octet-stream")) }) {
+                        Icon(Icons.Rounded.FileOpen, contentDescription = null)
+                        Text(stringResource(R.string.skills_import), modifier = Modifier.padding(start = 8.dp))
+                    }
+                }
+                if (importFailed) {
+                    Text(stringResource(R.string.skills_import_failed), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error)
                 }
             }
             if (skills.isEmpty()) {
@@ -207,21 +256,28 @@ private fun SkillRow(
 @Composable
 private fun SkillEditor(
     original: SkillDocument?,
+    draft: SkillDocument?,
+    takenIds: Set<String>,
     isSaving: Boolean,
     onSave: (SkillDocument) -> Unit,
     onClose: () -> Unit,
 ) {
-    var id by remember { mutableStateOf(original?.id.orEmpty()) }
-    var name by remember { mutableStateOf(original?.name.orEmpty()) }
-    var description by remember { mutableStateOf(original?.description.orEmpty()) }
-    var body by remember { mutableStateOf(TextFieldValue(original?.body.orEmpty())) }
+    val start = original ?: draft
+    var name by remember { mutableStateOf(start?.name.orEmpty()) }
+    // 新建时标识跟随名称自动生成；用户点「自定义标识」后才手动编辑。已有技能保持原标识。
+    var customId by remember { mutableStateOf<String?>(original?.id ?: draft?.id) }
+    var editingId by remember { mutableStateOf(original != null) }
+    val id = customId ?: suggestSkillId(name, takenIds)
+    var description by remember { mutableStateOf(start?.description.orEmpty()) }
+    var body by remember { mutableStateOf(TextFieldValue(start?.body.orEmpty())) }
     var preview by remember { mutableStateOf(false) }
     var confirmDiscard by remember { mutableStateOf(false) }
     val editorScroll = rememberScrollState()
     val previewScroll = rememberScrollState()
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val focusManager = LocalFocusManager.current
-    val dirty = id != original?.id.orEmpty() || name != original?.name.orEmpty() ||
+    // 自动生成的标识只是名称的派生值，不单独算作修改；导入的草稿本身就是未保存内容。
+    val dirty = draft != null || (customId != null && id != original?.id.orEmpty()) || name != original?.name.orEmpty() ||
         description != original?.description.orEmpty() || body.text != original?.body.orEmpty()
     val canSave = !isSaving && isValidSkillId(id.trim()) && name.isNotBlank() && body.text.isNotBlank() && dirty
     val back: () -> Unit = {
@@ -265,11 +321,21 @@ private fun SkillEditor(
             } else {
                 OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(),
                     label = { Text(stringResource(R.string.skills_name)) }, singleLine = true, readOnly = isSaving)
-                val invalidId = id.isNotBlank() && !isValidSkillId(id.trim())
-                OutlinedTextField(id, { id = it }, Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.skills_id)) }, singleLine = true, isError = invalidId, readOnly = isSaving,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
-                    supportingText = { Text(stringResource(R.string.skills_id_help)) })
+                if (editingId) {
+                    val invalidId = id.isNotBlank() && !isValidSkillId(id.trim())
+                    OutlinedTextField(id, { customId = it }, Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.skills_id)) }, singleLine = true, isError = invalidId, readOnly = isSaving,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
+                        supportingText = { Text(stringResource(R.string.skills_id_help)) })
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(R.string.skills_id_auto, id), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                        TextButton(enabled = !isSaving, onClick = { customId = id; editingId = true }) {
+                            Text(stringResource(R.string.skills_id_customize))
+                        }
+                    }
+                }
                 OutlinedTextField(description, { description = it }, Modifier.fillMaxWidth(),
                     label = { Text(stringResource(R.string.skills_description)) }, minLines = 2, maxLines = 5, readOnly = isSaving,
                     supportingText = { Text(stringResource(R.string.skills_description_help)) })

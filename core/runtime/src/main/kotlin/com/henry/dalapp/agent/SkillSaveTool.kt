@@ -12,6 +12,22 @@ import kotlinx.serialization.json.put
 const val SKILL_SAVE_TOOL_NAME = "skill_save"
 private val skillIdPattern = Regex("[a-z0-9][a-z0-9_-]{0,63}")
 fun isValidSkillId(id: String) = skillIdPattern.matches(id)
+
+/**
+ * 从名称或文件名推一个可用标识：保留 ASCII 字母数字，其余折成短横线；
+ * 推不出（例如纯中文名）时用 `skill`；与 [taken] 冲突时追加序号。
+ */
+fun suggestSkillId(source: String, taken: Set<String>): String {
+    val slug = source.lowercase()
+        .map { if (it in 'a'..'z' || it in '0'..'9') it else '-' }
+        .joinToString("")
+        .split('-').filter(String::isNotEmpty).joinToString("-")
+        .take(48).trimEnd('-')
+        .ifEmpty { "skill" }
+    return generateSequence(1) { it + 1 }
+        .map { n -> if (n == 1) slug else "$slug-$n" }
+        .first { it !in taken }
+}
 class SkillEditException(message: String) : IllegalArgumentException(message)
 
 internal fun SkillDocument.revision(): String =

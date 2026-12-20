@@ -14,6 +14,16 @@ import org.junit.rules.TemporaryFolder
 class SkillEditingTest {
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun suggestedIdsAreAlwaysSavableAndAvoidTakenIds() {
+        for (source in listOf("Deploy DSH!", "写周报", "", "  --A__b--  ", "x".repeat(200))) {
+            val id = suggestSkillId(source, emptySet())
+            assertTrue("$source -> $id", isValidSkillId(id))
+        }
+        assertEquals("deploy-dsh", suggestSkillId("Deploy DSH", emptySet()))
+        assertEquals("deploy-dsh-2", suggestSkillId("Deploy DSH", setOf("deploy-dsh")))
+        assertEquals("skill-2", suggestSkillId("写周报", setOf("skill")))
+    }
+
     @Test fun startersNeverOverwriteExistingDocumentsOrReviveDeletedSkills() {
         val dir = temp.newFolder()
         val custom = dir.resolve("deploy-dsh.md").apply { writeText("# Original\n") }

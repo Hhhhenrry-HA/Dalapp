@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
@@ -81,6 +82,7 @@ internal fun ChatComposer(
     blocked: Boolean,
     onPickImages: () -> Unit,
     onPickFiles: () -> Unit,
+    onTakePhoto: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onVoiceInput: () -> Unit,
     hasVoiceConfiguration: Boolean,
@@ -162,6 +164,7 @@ internal fun ChatComposer(
                             showVoice = !showVoice,
                             onPickImages = onPickImages,
                             onPickFiles = onPickFiles,
+                            onTakePhoto = onTakePhoto,
                             onOpenSkills = onOpenSkills,
                             onVoiceInput = onVoiceInput,
                             onOpenSpeech = onOpenSpeech,
@@ -325,6 +328,7 @@ private fun ComposerMoreMenu(
     showVoice: Boolean,
     onPickImages: () -> Unit,
     onPickFiles: () -> Unit,
+    onTakePhoto: () -> Unit,
     onOpenSkills: () -> Unit,
     onVoiceInput: () -> Unit,
     onOpenSpeech: () -> Unit,
@@ -340,6 +344,12 @@ private fun ComposerMoreMenu(
                 leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null) },
                 enabled = enabled,
                 onClick = { expanded = false; onPickImages() },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.composer_take_photo)) },
+                leadingIcon = { Icon(Icons.Rounded.PhotoCamera, contentDescription = null) },
+                enabled = enabled,
+                onClick = { expanded = false; onTakePhoto() },
             )
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.composer_pick_files)) },

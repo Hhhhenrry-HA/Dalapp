@@ -34,7 +34,8 @@
     <string name="group_reply_to">引用 %1$s</string>
     <string name="group_reply_summary">%1$s：%2$s</string>
     <string name="group_reply_missing">引用的消息已不可用</string>
-    <string name="group_add_files">添加附件</string>
+    <string name="group_add_images">图片</string>
+    <string name="group_add_files">文件</string>
     <string name="group_file_summary">%1$d 个附件</string>
     <string name="group_import_error">有附件无法读取，请重新选择。</string>
     <string name="group_importing">正在添加附件…</string>

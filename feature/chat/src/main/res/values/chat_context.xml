@@ -21,6 +21,8 @@
     <string name="composer_permission_confirm">开启</string>
     <string name="composer_more">更多操作</string>
     <string name="composer_pick_images">选择图片</string>
+    <string name="composer_take_photo">拍照</string>
+    <string name="composer_camera_unavailable">无法打开相机，请改用「选择图片」。</string>
     <string name="composer_pick_files">选择文件</string>
     <string name="composer_image_picker_unavailable">无法打开相册，请用「选择文件」添加图片。</string>
     <string name="composer_file_picker_unavailable">无法打开文件选择器，请检查系统文件管理器是否已启用。</string>

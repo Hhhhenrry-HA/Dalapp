@@ -3,6 +3,7 @@ package com.henry.dalapp.feature.settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -201,6 +202,8 @@ fun SpeechSettingsScreen(
                             SpeechSettingsFeedback(R.string.speech_settings_asr_cloud_help, announce = false)
                             val config = draft.asr
                             fun editAsr(edit: (AsrConfig) -> AsrConfig) = updateSettings(draft.updateAsr(config.provider, edit))
+                            // DeepSeek 转写接口不接收模型和语言参数，只有 OpenAI 兼容接口显示这两项。
+                            val openAiAsr = config.provider == AsrProvider.OPENAI
                             SpeechConnectionFields(
                                 value = config.baseUrl,
                                 model = config.model,
@@ -210,14 +213,22 @@ fun SpeechSettingsScreen(
                                 onUrl = { v -> editAsr { it.copy(baseUrl = v) } },
                                 onModel = { v -> editAsr { it.copy(model = v) } },
                                 onKey = { v -> editAsr { it.copy(apiKey = v) } },
+                                modelChoices = if (openAiAsr) openAiAsrModels else null,
                             )
-                            SpeechField(
-                                config.language,
-                                R.string.speech_settings_language,
-                                R.string.speech_settings_language_hint,
-                                enabled = !saving,
-                                onChange = { v -> editAsr { it.copy(language = v) } },
-                            )
+                            if (openAiAsr) {
+                                SpeechField(
+                                    config.language,
+                                    R.string.speech_settings_language,
+                                    R.string.speech_settings_language_hint,
+                                    enabled = !saving,
+                                    onChange = { v -> editAsr { it.copy(language = v) } },
+                                )
+                                SuggestionChips(
+                                    choices = asrLanguages.map { (code, label) -> code to stringResource(label) },
+                                    selected = config.language.trim(),
+                                    enabled = !saving,
+                                ) { v -> editAsr { it.copy(language = v) } }
+                            }
                         }
                     }
                 }
@@ -245,6 +256,7 @@ fun SpeechSettingsScreen(
                                     onUrl = { v -> editTts { it.copy(baseUrl = v) } },
                                     onModel = { v -> editTts { it.copy(model = v) } },
                                     onKey = { v -> editTts { it.copy(apiKey = v) } },
+                                    modelChoices = if (config.provider == TtsProvider.OPENAI) openAiTtsModels else emptyList(),
                                 )
                                 val fish = config.provider == TtsProvider.FISH_AUDIO
                                 if (fish) {
@@ -482,6 +494,8 @@ private fun SpeechConnectionFields(
     onUrl: (String) -> Unit,
     onModel: (String) -> Unit,
     onKey: (String) -> Unit,
+    /** 常用模型；null 表示该服务不使用模型参数，不显示模型输入。 */
+    modelChoices: List<String>?,
 ) {
     SpeechField(value, R.string.speech_settings_endpoint, R.string.speech_settings_endpoint_hint, enabled, keyboard = KeyboardType.Uri, onChange = onUrl)
     val supportingText: (@Composable () -> Unit)? = if (keyError != null) {
@@ -502,7 +516,46 @@ private fun SpeechConnectionFields(
         shape = MaterialTheme.shapes.medium,
         modifier = Modifier.fillMaxWidth(),
     )
+    if (modelChoices == null) return
     SpeechField(model, R.string.speech_settings_model, R.string.speech_settings_model_hint, enabled, onChange = onModel)
+    if (modelChoices.isNotEmpty()) {
+        SuggestionChips(modelChoices.map { it to it }, model.trim(), enabled, onModel)
+    }
+}
+
+/** 常用 OpenAI 转写模型；留空时服务端默认 whisper-1。 */
+private val openAiAsrModels = listOf("whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe")
+
+/** 常用 OpenAI 朗读模型；留空时使用 gpt-4o-mini-tts。 */
+private val openAiTtsModels = listOf("gpt-4o-mini-tts", "tts-1", "tts-1-hd")
+
+/** ISO 639-1 识别语言；空串表示自动识别。 */
+private val asrLanguages = listOf(
+    "" to R.string.speech_settings_language_auto,
+    "zh" to R.string.speech_settings_language_zh,
+    "en" to R.string.speech_settings_language_en,
+    "ja" to R.string.speech_settings_language_ja,
+    "ko" to R.string.speech_settings_language_ko,
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SuggestionChips(
+    choices: List<Pair<String, String>>,
+    selected: String,
+    enabled: Boolean,
+    onChoose: (String) -> Unit,
+) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
+        choices.forEach { (value, label) ->
+            FilterChip(
+                selected = selected == value,
+                enabled = enabled,
+                onClick = { onChoose(value) },
+                label = { Text(label) },
+            )
+        }
+    }
 }
 
 @Composable

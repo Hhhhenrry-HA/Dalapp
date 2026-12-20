@@ -114,8 +114,8 @@ fun GroupChatScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var follow by remember { mutableStateOf(true) }
     var jumpingTo by remember { mutableStateOf<Int?>(null) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isEmpty() || draft.sending || draft.importing) return@rememberLauncherForActivityResult
+    val importPicked: (List<android.net.Uri>) -> Unit = importPicked@{ uris ->
+        if (uris.isEmpty() || draft.sending || draft.importing) return@importPicked
         draft.importing = true
         draft.failed = false
         scope.launch {
@@ -139,6 +139,8 @@ fun GroupChatScreen(
             }
         }
     }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), importPicked)
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), importPicked)
     DisposableEffect(draft) {
         onDispose {
             draft.disposed = true
@@ -202,6 +204,9 @@ fun GroupChatScreen(
                 recipients, { mentions = ArrayList(it); everyone = false }, everyone, { everyone = it; mentions = arrayListOf() },
                 replyTo?.let(byId::get), { replyTo = null }, draft,
                 onPick = { picker.launch(arrayOf("*/*")) },
+                onPickImages = {
+                    imagePicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
                 onRemove = { id ->
                     val attachment = draft.files.singleOrNull { it.id == id }
                     if (attachment != null && !draft.sending) {
@@ -412,7 +417,7 @@ private fun GroupMessageComposer(
     members: List<GroupMember>, availableIds: Set<String>, mentions: List<String>, onMentions: (List<String>) -> Unit,
     everyone: Boolean, onEveryone: (Boolean) -> Unit,
     quote: GroupEvent?, onClearQuote: () -> Unit, draft: GroupAttachments,
-    onPick: () -> Unit, onRemove: (String) -> Unit, onSend: () -> Unit,
+    onPick: () -> Unit, onPickImages: () -> Unit, onRemove: (String) -> Unit, onSend: () -> Unit,
 ) {
     var choosing by remember { mutableStateOf(false) }
     var marker by remember { mutableStateOf<Int?>(null) }
@@ -481,6 +486,7 @@ private fun GroupMessageComposer(
                     )
                 }
             }
+            TextButton(enabled = enabled && !draft.importing, onClick = onPickImages) { Text(stringResource(R.string.group_add_images)) }
             TextButton(enabled = enabled && !draft.importing, onClick = onPick) { Text(stringResource(R.string.group_add_files)) }
             Box(Modifier.weight(1f))
             Button(enabled = enabled && !draft.importing && (input.text.isNotBlank() || mentions.isNotEmpty() || draft.files.isNotEmpty()), onClick = onSend) {

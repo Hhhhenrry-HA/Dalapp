@@ -188,7 +188,7 @@ internal fun TaskEditorScreen(
             )
             SectionCard(stringResource(R.string.local_tasks_schedule)) {
                 OutlinedTextField(
-                    value = start, onValueChange = { start = it }, enabled = canEdit,
+                    value = start, onValueChange = {}, readOnly = true, enabled = canEdit,
                     label = { Text(stringResource(R.string.local_tasks_start)) }, singleLine = true,
                     isError = attempted && (whenLocal == null || pastOnce),
                     supportingText = when {

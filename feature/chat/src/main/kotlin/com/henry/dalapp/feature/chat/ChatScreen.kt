@@ -758,15 +758,17 @@ fun ChatScreen(
 }
 
 @Composable
-private fun FloatingTopBar(
-    onCommunications: () -> Unit,
+internal fun FloatingTopBar(
+    onCommunications: (() -> Unit)?,
     title: String,
     assistant: Boolean,
     activity: AssistantActivity?,
     onOpenActivity: (() -> Unit)?,
     compact: Boolean,
     onOpenDrawer: () -> Unit,
-    onWorkspaceClick: () -> Unit,
+    onWorkspaceClick: (() -> Unit)? = null,
+    status: (@Composable () -> Unit)? = null,
+    actions: (@Composable () -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = if (compact) 0.dp else 8.dp),
@@ -778,7 +780,7 @@ private fun FloatingTopBar(
             else Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.task_journal_back))
         }
         if (assistant) {
-            IconButton(onClick = onCommunications, modifier = Modifier.size(ChatTouchTarget)) {
+            IconButton(onClick = { onCommunications?.invoke() }, enabled = onCommunications != null, modifier = Modifier.size(ChatTouchTarget)) {
                 Icon(Icons.Rounded.Forum, contentDescription = stringResource(R.string.communication_title))
             }
         }
@@ -800,7 +802,8 @@ private fun FloatingTopBar(
                 overflow = TextOverflow.Ellipsis,
             )
             val statusLine: @Composable () -> Unit = {
-                if (assistant || activity != null) AssistantWorkStatus(activity, maxLines = if (compact) 1 else 2)
+                if (status != null) status()
+                else if (assistant || activity != null) AssistantWorkStatus(activity, maxLines = if (compact) 1 else 2)
                 else Text(stringResource(R.string.task_journal_caption), style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -813,7 +816,7 @@ private fun FloatingTopBar(
                 }
             } else statusLine()
         }
-        if (assistant) {
+        if (actions != null) actions() else if (assistant && onWorkspaceClick != null) {
             Spacer(Modifier.width(ChatTouchTarget))
             IconButton(onClick = onWorkspaceClick, modifier = Modifier.size(ChatTouchTarget)) {
                 Icon(Icons.Rounded.FolderOpen, contentDescription = stringResource(R.string.assistant_open_files, title))
@@ -835,7 +838,7 @@ private fun MessageActions(expanded: Boolean, canDelete: Boolean, onDelete: () -
 }
 
 @Composable
-private fun CopyMessageAction(text: String) {
+internal fun CopyMessageAction(text: String) {
     val clipboard = LocalClipboardManager.current
     var copied by remember(text) { mutableStateOf(false) }
     if (copied) LaunchedEffect(Unit) {
@@ -908,22 +911,13 @@ private fun UserBubble(
 }
 
 @Composable
-private fun AssistantBlock(
+internal fun AssistantMessageBody(
     message: AgentMessage,
     deliveredBody: String?,
     retry: ChatRetry?,
     toolContent: @Composable () -> Unit,
-    canBranch: Boolean,
-    canDelete: Boolean,
-    canTranslate: Boolean,
-    actionsExpanded: Boolean,
-    isTranslating: Boolean,
-    isSpeaking: Boolean,
     onToggleActions: () -> Unit,
-    onSpeak: () -> Unit,
-    onRegenerate: () -> Unit,
-    onTranslate: () -> Unit,
-    onDelete: () -> Unit,
+    streaming: Boolean = message.isStreaming,
 ) {
     val hasDeliveredBody = deliveredBody != null
     val effectiveText = deliveredBody ?: message.content
@@ -932,7 +926,7 @@ private fun AssistantBlock(
         if (message.thoughts.isNotEmpty() && (!message.isToolOnly || hasDeliveredBody)) {
             ThoughtCard(
                 text = message.thoughts.joinToString("\n\n") { it.text },
-                streaming = message.isStreaming,
+                streaming = streaming,
                 key = message.id,
             )
             Spacer(Modifier.height(8.dp))
@@ -950,17 +944,41 @@ private fun AssistantBlock(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .clickable(enabled = !message.isStreaming, onClick = onToggleActions)
+                    .clickable(enabled = !streaming, onClick = onToggleActions)
                     .padding(vertical = 2.dp),
             ) {
                 MarkdownText(markdown = effectiveText)
             }
-        } else if (message.isStreaming && message.thoughts.isEmpty() && message.toolCalls.isEmpty()) {
+        } else if (streaming && message.thoughts.isEmpty() && message.toolCalls.isEmpty()) {
             if (retry == null) GeneratingIndicator()
         }
-        if (message.isStreaming && retry != null && message.toolCalls.isEmpty() && message.thoughts.isEmpty()) {
+        if (streaming && retry != null && message.toolCalls.isEmpty() && message.thoughts.isEmpty()) {
             RetryIndicator(retry, hasText = message.content.isNotBlank())
         }
+    }
+}
+
+@Composable
+private fun AssistantBlock(
+    message: AgentMessage,
+    deliveredBody: String?,
+    retry: ChatRetry?,
+    toolContent: @Composable () -> Unit,
+    canBranch: Boolean,
+    canDelete: Boolean,
+    canTranslate: Boolean,
+    actionsExpanded: Boolean,
+    isTranslating: Boolean,
+    isSpeaking: Boolean,
+    onToggleActions: () -> Unit,
+    onSpeak: () -> Unit,
+    onRegenerate: () -> Unit,
+    onTranslate: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val effectiveText = deliveredBody ?: message.content
+    Column(modifier = Modifier.fillMaxWidth()) {
+        AssistantMessageBody(message, deliveredBody, retry, toolContent, onToggleActions)
 
         if (isTranslating) {
             Row(

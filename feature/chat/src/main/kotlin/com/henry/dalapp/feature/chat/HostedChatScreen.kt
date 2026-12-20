@@ -14,12 +14,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -46,12 +44,10 @@ import com.henry.dalapp.storage.HostFailure
 import com.henry.dalapp.storage.HostFleet
 import com.henry.dalapp.ui.chat.ChatNotice
 import com.henry.dalapp.ui.chat.GeneratingIndicator
-import com.henry.dalapp.ui.chat.ThoughtCard
 import com.henry.dalapp.ui.chat.UserMessageBubble
 import com.henry.dalapp.ui.components.DalappDialogBody
 import com.henry.dalapp.ui.components.DalappIconButton
 import com.henry.dalapp.ui.components.DalappSpacing
-import com.henry.dalapp.ui.components.dalappPageWidth
 import com.henry.dalapp.ui.markdown.MarkdownText
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -88,7 +84,7 @@ fun HostedChatScreen(
     }
     if (device == null || session == null) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-            HostedTopBar(device?.name ?: stringResource(R.string.hosted_chat_title), "", onOpenDrawer)
+            DalappIconButton(Icons.Rounded.Menu, stringResource(R.string.hosted_chat_drawer), onOpenDrawer)
             Box(Modifier.fillMaxSize().padding(DalappSpacing.Page), contentAlignment = Alignment.Center) {
                 ChatNotice(stringResource(if (storageFailed) R.string.hosted_chat_storage else R.string.hosted_chat_pair), true)
             }
@@ -134,7 +130,7 @@ private fun HostAssistant.persona() = HostedPersona(name, identity, soul)
 private data class HostedPending(val command: HostedCommand, val req: HostRequest, val stopping: Boolean = false, val releasable: Boolean = false)
 
 /** Chat writes are user actions. The subscription reads state; device refresh delegates authorized sync to HostFleet. */
-private class HostedSession(private val fleet: HostFleet, val key: HostedKey, private val scope: CoroutineScope) {
+private class HostedSession(val fleet: HostFleet, val key: HostedKey, private val scope: CoroutineScope) {
     private var readJob: Job? = null
     private var readGeneration = 0L
     private var needsLatest = true
@@ -547,31 +543,17 @@ private fun matches(assistant: HostAssistant, req: HostRequest) = assistant.revi
 
 private fun readIssue(code: String) = when (code) {
     "AUTH" -> R.string.hosted_chat_auth
-    "UNSUPPORTED" -> R.string.hosted_chat_unsupported
+    "UNSUPPORTED", "OUTDATED" -> R.string.hosted_chat_unsupported
     else -> R.string.hosted_chat_offline
 }
 
 private fun actionFailure(code: String) = when (code) {
-    "AUTH", "UNSUPPORTED" -> readIssue(code)
+    "AUTH", "UNSUPPORTED", "OUTDATED" -> readIssue(code)
     "BUSY" -> R.string.hosted_chat_busy
     "INVALID" -> R.string.hosted_chat_invalid
     "MODEL_UNAVAILABLE" -> R.string.hosted_chat_model_missing
     "STALE", "NOT_FOUND" -> R.string.hosted_chat_changed
     else -> null
-}
-
-@Composable
-private fun HostedTopBar(title: String, subtitle: String, onDrawer: () -> Unit, actions: @Composable () -> Unit = {}) {
-    Row(Modifier.dalappPageWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        DalappIconButton(Icons.Rounded.Menu, stringResource(R.string.hosted_chat_drawer), onDrawer)
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 2,
-                overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        actions()
-    }
-    HorizontalDivider()
 }
 
 @Composable
@@ -604,7 +586,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
         run != null -> R.string.hosted_chat_checking
         else -> R.string.hosted_chat_ready
     }
-    var subtitle = stringResource(R.string.hosted_chat_status, device.name, stringResource(stateLabel))
+    var subtitle = stringResource(R.string.hosted_chat_vps, device.name, stringResource(stateLabel))
     run?.taskTitle?.takeIf(String::isNotBlank)?.let {
         subtitle = stringResource(R.string.hosted_chat_status, subtitle, stringResource(R.string.hosted_chat_task_running, it))
     }
@@ -617,70 +599,77 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
     var menu by remember { mutableStateOf(false) }
     var showLogs by remember(session) { mutableStateOf(false) }
     if (showLogs) key(session) { CommunicationsDialog(session::received, session::communication) { showLogs = false } }
-    Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
-        HostedTopBar(assistant?.name ?: cachedName ?: stringResource(R.string.hosted_chat_title), subtitle, onDrawer) {
-            DalappIconButton(Icons.Rounded.Refresh, stringResource(R.string.hosted_chat_refresh), session::refresh)
-            Box {
-                DalappIconButton(Icons.Rounded.MoreVert, stringResource(R.string.hosted_chat_menu), { menu = true })
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text(stringResource(R.string.hosted_chat_model)) }, onClick = {
-                        menu = false; session.show(HostedDialog.MODEL)
-                    })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.hosted_chat_edit)) }, enabled = session.manageable, onClick = {
-                        menu = false; session.show(HostedDialog.EDIT)
-                    })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.communication_title)) }, enabled = session.verified,
-                        onClick = { menu = false; showLogs = true })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.hosted_chat_tasks)) }, enabled = session.actionable, onClick = {
-                        menu = false; session.show(HostedDialog.TASKS)
-                    })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.hosted_chat_delete)) }, enabled = session.manageable, onClick = {
-                        menu = false; session.show(HostedDialog.DELETE)
-                    })
-                }
-            }
-        }
-        ContinuationBar(assistant?.pendingContinuations ?: 0, session.actionable, session::cancelContinuations)
-        if (pages.hasEarlier) {
-            TextButton(onClick = session::loadEarlier, enabled = !session.loadingEarlier && !session.working,
-                modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                Text(stringResource(if (session.loadingEarlier) R.string.hosted_chat_loading_earlier else R.string.hosted_chat_earlier))
-            }
-            if (session.earlierFailed) ChatNotice(stringResource(R.string.hosted_chat_earlier_failed), true)
-        }
-        Box(Modifier.dalappPageWidth().weight(1f)) {
-            if (snap.rows.isEmpty() && draft == null) {
-                Box(Modifier.fillMaxSize().padding(DalappSpacing.Page), contentAlignment = Alignment.Center) {
-                    if (session.connectionIssue == null && !session.deleted) {
-                        if (assistant == null) GeneratingIndicator(stringResource(R.string.hosted_chat_loading))
-                        else Text(stringResource(R.string.hosted_chat_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
+    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding(), contentAlignment = Alignment.TopCenter) {
+        val showHeader = maxHeight >= 200.dp
+        val compact = maxHeight < 440.dp
+        val editorLines = when { maxHeight < 260.dp -> 1; compact -> 2; else -> 6 }
+        Column(Modifier.fillMaxHeight().padding(horizontal = DalappSpacing.Page).widthIn(max = DalappSpacing.ContentMaxWidth).fillMaxWidth()) {
+            if (showHeader) FloatingTopBar(
+                onCommunications = if (session.verified) ({ showLogs = true }) else null, title = assistant?.name ?: cachedName ?: stringResource(R.string.hosted_chat_title),
+                assistant = true, activity = null, onOpenActivity = null, compact = compact, onOpenDrawer = onDrawer,
+                status = { Text(subtitle, style = MaterialTheme.typography.labelMedium, maxLines = if (compact) 1 else 2,
+                    overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant) },
+            ) {
+                DalappIconButton(Icons.Rounded.Refresh, stringResource(R.string.hosted_chat_refresh), session::refresh)
+                Box {
+                    DalappIconButton(Icons.Rounded.MoreVert, stringResource(R.string.hosted_chat_menu), { menu = true })
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text(stringResource(R.string.hosted_chat_edit)) }, enabled = session.manageable, onClick = {
+                            menu = false; session.show(HostedDialog.EDIT)
+                        })
+                        DropdownMenuItem(text = { Text(stringResource(R.string.hosted_chat_tasks)) }, enabled = session.actionable, onClick = {
+                            menu = false; session.show(HostedDialog.TASKS)
+                        })
+                        DropdownMenuItem(text = { Text(stringResource(R.string.hosted_chat_delete)) }, enabled = session.manageable, onClick = {
+                            menu = false; session.show(HostedDialog.DELETE)
+                        })
                     }
                 }
-            } else HostedMessages(session, snap, draft, run?.takeIf { it.taskId.isEmpty() && it.groupId.isEmpty() }, session.verified, onOpenRecipient)
-        }
-        Column(Modifier.dalappPageWidth().padding(horizontal = DalappSpacing.Page, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            val issue = session.connectionIssue ?: session.actionIssue
-            if (issue != null) ChatNotice(stringResource(issue), true)
-            HostedPendingNotice(session)
-            if (run?.status == APPROVAL && run.groupId.isEmpty() && run.approvalId.isNotBlank() && session.dialog == null) {
-                val call = run.approvalCall
-                if (session.actionable && call != null && assistant != null) {
-                    val owner = stringResource(R.string.hosted_chat_status, device.name, assistant.name)
-                    val target = listOfNotNull(owner,
-                        if (run.taskId.isNotBlank()) stringResource(R.string.hosted_chat_task_running, run.taskTitle) else null,
-                    ).joinToString("\n")
-                    ToolApprovalInlineCard(approvalKey = run.approvalId, call = call, preview = run.preview.toolJson(),
-                        hostedTarget = target, compact = true, onOpenDetails = { focus.clearFocus(); keyboard?.hide() },
-                        onApprove = { session.approve(run, true) }, onDecline = { session.approve(run, false) })
-                } else if (session.pending == null && !session.working) {
-                    ChatNotice(stringResource(R.string.hosted_chat_approval_stale), false)
+            }
+            ContinuationBar(assistant?.pendingContinuations ?: 0, session.actionable, session::cancelContinuations)
+            if (pages.hasEarlier) {
+                TextButton(onClick = session::loadEarlier, enabled = !session.loadingEarlier && !session.working,
+                    modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Text(stringResource(if (session.loadingEarlier) R.string.hosted_chat_loading_earlier else R.string.hosted_chat_earlier))
                 }
+                if (session.earlierFailed) ChatNotice(stringResource(R.string.hosted_chat_earlier_failed), true)
             }
-            if (assistant != null && model == null && run == null && session.verified && issue != R.string.hosted_chat_model_missing) {
-                ChatNotice(stringResource(R.string.hosted_chat_model_missing), false)
+            Box(Modifier.fillMaxWidth().weight(1f)) {
+                if (snap.rows.isEmpty() && draft == null) {
+                    Box(Modifier.fillMaxSize().padding(DalappSpacing.Page), contentAlignment = Alignment.Center) {
+                        if (session.connectionIssue == null && !session.deleted) {
+                            if (assistant == null) GeneratingIndicator(stringResource(R.string.hosted_chat_loading))
+                            else Text(stringResource(R.string.hosted_chat_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                } else HostedMessages(session, snap, draft, run?.takeIf { it.taskId.isEmpty() && it.groupId.isEmpty() }, session.verified, onOpenRecipient)
             }
-            HostedComposer(session, model, run?.takeIf { it.groupId.isEmpty() })
+            Column(Modifier.fillMaxWidth().padding(vertical = if (compact) 0.dp else 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val issue = session.connectionIssue ?: session.actionIssue
+                if (device.needsUpgrade && session.dialog == null && run == null) {
+                    HostedModelActions(session.fleet, device, !session.working, showServices = false, onUpdated = session::refresh)
+                } else if (issue != null && !device.outdated) ChatNotice(stringResource(issue), true)
+                HostedPendingNotice(session)
+                if (run?.status == APPROVAL && run.groupId.isEmpty() && run.approvalId.isNotBlank() && session.dialog == null) {
+                    val call = run.approvalCall
+                    if (session.actionable && call != null && assistant != null) {
+                        val owner = stringResource(R.string.hosted_chat_status, device.name, assistant.name)
+                        val target = listOfNotNull(owner,
+                            if (run.taskId.isNotBlank()) stringResource(R.string.hosted_chat_task_running, run.taskTitle) else null,
+                        ).joinToString("\n")
+                        ToolApprovalInlineCard(approvalKey = run.approvalId, call = call, preview = run.preview.toolJson(),
+                            hostedTarget = target, compact = true, onOpenDetails = { focus.clearFocus(); keyboard?.hide() },
+                            onApprove = { session.approve(run, true) }, onDecline = { session.approve(run, false) })
+                    } else if (session.pending == null && !session.working) {
+                        ChatNotice(stringResource(R.string.hosted_chat_approval_stale), false)
+                    }
+                }
+                if (!device.needsUpgrade && assistant != null && model == null && run == null && session.verified && issue != R.string.hosted_chat_model_missing) {
+                    ChatNotice(stringResource(R.string.hosted_chat_model_missing), false)
+                }
+                HostedComposer(session, model, run?.takeIf { it.groupId.isEmpty() }, compact, editorLines)
+            }
         }
     }
     HostedDialogs(session, device, models, onProviders)
@@ -707,7 +696,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
         }
     }
     LazyColumn(Modifier.fillMaxSize().then(navigation.gestureModifier), state = navigation.listState,
-        contentPadding = PaddingValues(DalappSpacing.Page), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        contentPadding = PaddingValues(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         items(rows, key = { it.id }) { row ->
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (row.role) {
@@ -716,24 +705,25 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                     }
                     MessageRole.ASSISTANT, MessageRole.TOOL -> {
                         val active = verified && run != null
-                        if (row.thoughts.isNotEmpty() && !row.isToolOnly) ThoughtCard(
-                            row.thoughts.joinToString("\n\n") { it.text }, active && row.isStreaming, row.id,
-                        )
                         val activity = remember(timeline.activityKey(row.id), row.id, active) {
                             timeline.activity(row, active, runningId = null, waitingId = null)
                         }
-                        if (activity != null) {
-                            val delegation = remember(activity) { DelegationActivity(activity) }
-                            for (card in delegation.cards) key(card.id) { HostedHandoff(session, card, verified, onOpenRecipient) }
-                            delegation.otherTools?.let { ToolHistory(it) }
-                            HostedFileDeliveries(activity.steps, session.manageable, session::download)
-                        }
                         val delivered = timeline.deliveredBody(row)
-                        if (row.role == MessageRole.ASSISTANT && row.content.isNotBlank()) MarkdownText(row.content,
-                            color = if (delivered != null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
-                        if (delivered != null) MarkdownText(delivered)
-                        if (active && row.isStreaming && row.content.isBlank() && row.thoughts.isEmpty() && activity == null) {
-                            GeneratingIndicator(stringResource(R.string.hosted_chat_running))
+                        var expanded by remember(row.id) { mutableStateOf(false) }
+                        val tools: @Composable () -> Unit = {
+                            if (activity != null) {
+                                val delegation = remember(activity) { DelegationActivity(activity) }
+                                for (card in delegation.cards) key(card.id) { HostedHandoff(session, card, verified, onOpenRecipient) }
+                                delegation.otherTools?.let { ToolHistory(it) }
+                                HostedFileDeliveries(activity.steps, session.manageable, session::download)
+                            }
+                        }
+                        if (row.role == MessageRole.ASSISTANT) {
+                            AssistantMessageBody(row, delivered, null, tools, { expanded = !expanded }, active && row.isStreaming)
+                            if (expanded) CopyMessageAction(delivered ?: row.content)
+                        } else {
+                            tools()
+                            if (delivered != null) MarkdownText(delivered)
                         }
                         if (row.id in snap.attachments || (draft?.hasAttachments == true && row.id == draft.row.id) || activity?.steps?.any { step ->
                             step.receipt?.id?.let { it in snap.attachments } == true
@@ -748,7 +738,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
             }
         }
     }
-    MessageNavigation(navigation, Modifier.align(Alignment.BottomEnd).padding(end = DalappSpacing.Page))
+    MessageNavigation(navigation, Modifier.align(Alignment.BottomEnd))
 }
 
 @Composable
@@ -784,16 +774,12 @@ private fun HostedHandoff(session: HostedSession, receipt: DelegationReceipt, ve
 @Composable
 private fun HostedUserMessage(message: AgentMessage) {
     var actions by remember { mutableStateOf(false) }
-    val clipboard = LocalClipboardManager.current
     val source = message.delegationSource
     val onToggleActions: () -> Unit = { actions = !actions }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (source == null) Alignment.End else Alignment.Start) {
         if (source == null) UserMessageBubble(message.content, onClick = onToggleActions)
         else DelegatedMessageBubble(message.content, source, onClick = onToggleActions)
-        if (actions) TextButton(onClick = {
-            clipboard.setText(AnnotatedString(message.content))
-            actions = false
-        }) { Text(stringResource(R.string.hosted_chat_copy)) }
+        if (actions) CopyMessageAction(message.content)
     }
 }
 
@@ -819,37 +805,38 @@ private fun HostedPendingNotice(session: HostedSession) {
 }
 
 @Composable
-private fun HostedComposer(session: HostedSession, model: HostedModel?, run: HostRun?) {
+private fun HostedComposer(session: HostedSession, model: HostedModel?, run: HostRun?, compact: Boolean, editorLines: Int) {
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val canSend = session.manageable && model != null && session.draft.isNotBlank()
     val mode = session.assistant?.mode ?: ApprovalMode.ASK
-    var confirmAutomatic by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        // Server writes the mode on the assistant, so it only changes while idle — same rule as switching model.
-        ComposerPermission(mode, DalappSpacing.TouchTarget, enabled = session.manageable && run == null, onClick = {
-            if (mode == ApprovalMode.ASK) confirmAutomatic = true else session.setMode(ApprovalMode.ASK)
-        })
-        OutlinedTextField(value = session.draft, onValueChange = session::updateDraft, modifier = Modifier.weight(1f),
-            label = { Text(stringResource(R.string.hosted_chat_input)) }, minLines = 1, maxLines = 4,
-            readOnly = session.working || session.pending?.command == HostedCommand.SEND, enabled = !session.deleted)
-        ComposerSendButton(
-            running = run != null,
-            enabled = if (run != null) session.actionable else canSend,
-            onClick = {
-                if (run != null) session.stop(run)
-                else { focus.clearFocus(); keyboard?.hide(); model?.let(session::send) }
-            },
-        )
-    }
-    TextButton(onClick = { session.show(HostedDialog.MODEL) }) {
-        Text(model?.name ?: stringResource(R.string.hosted_chat_model), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val profiles by session.fleet.profiles.collectAsStateWithLifecycle()
+    val provider = profiles.firstOrNull { it.id == model?.grant?.serviceId }?.provider
+    var confirmAutomatic by remember(session, mode) { mutableStateOf(false) }
+    ComposerFrame(session.draft, compact, editorLines, session::updateDraft,
+        saving = session.working || session.pending?.command == HostedCommand.SEND || session.deleted) { target, _ ->
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            ComposerPermission(mode, target, enabled = session.manageable, onClick = {
+                if (mode == ApprovalMode.ASK) confirmAutomatic = true else session.setMode(ApprovalMode.ASK)
+            })
+            Spacer(Modifier.weight(1f))
+            ComposerModelControl(modelName = model?.name, provider = provider,
+                reasoningLevel = com.henry.dalapp.agent.ReasoningLevel.AUTO, target = target,
+                onOpenModelPicker = { session.show(HostedDialog.MODEL) })
+            ComposerSendButton(target = target, running = run != null,
+                enabled = if (run != null) session.actionable else canSend,
+                onClick = {
+                    if (run != null) session.stop(run)
+                    else { focus.clearFocus(); keyboard?.hide(); model?.let(session::send) }
+                },
+            )
+        }
     }
     if (confirmAutomatic && mode == ApprovalMode.ASK) {
         AlertDialog(
             onDismissRequest = { confirmAutomatic = false },
             title = { Text(stringResource(R.string.composer_permission_confirm_title, ApprovalMode.AUTO.labelZh)) },
-            text = { Text(stringResource(R.string.hosted_permission_confirm_text)) },
+            text = { Column { Text(stringResource(R.string.hosted_permission_confirm_text)); Text(stringResource(R.string.hosted_schedule_grant_change)) } },
             confirmButton = { TextButton(onClick = { confirmAutomatic = false; session.setMode(ApprovalMode.AUTO) }) {
                 Text(stringResource(R.string.composer_permission_confirm))
             } },
@@ -871,7 +858,8 @@ private fun HostedDialogs(session: HostedSession, device: HostDevice, models: Li
             text = {
                 DalappDialogBody {
                     val issue = session.actionIssue ?: session.connectionIssue
-                    if (issue != null) ChatNotice(stringResource(issue), true)
+                    HostedModelActions(session.fleet, device, !session.working, onUpdated = session::refresh)
+                    if (issue != null && !device.outdated) ChatNotice(stringResource(issue), true)
                     if (session.pending != null || session.working) HostedPendingNotice(session)
                     if (models.isEmpty()) Text(stringResource(R.string.hosted_chat_models_empty))
                     else if (assistant?.active != null && session.verified) Text(stringResource(R.string.hosted_chat_busy))

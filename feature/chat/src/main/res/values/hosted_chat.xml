@@ -1,4 +1,5 @@
 <resources>
+    <string name="hosted_chat_vps">VPS · %1$s · %2$s</string>
     <string name="hosted_chat_title">服务器助手</string>
     <string name="hosted_chat_pair">请先在设备页连接这台服务器。</string>
     <string name="hosted_chat_storage">无法读取设备连接，请到设备页检查。</string>
@@ -36,8 +37,6 @@
     <string name="hosted_chat_release">结束核对</string>
     <string name="hosted_chat_release_detail">目前还无法确定原操作的结果，它仍可能稍后生效。结束核对不会撤销或重发原操作。请先查看对话，再决定是否继续操作。</string>
     <string name="hosted_chat_approval_stale">等待核对这次审批</string>
-    <string name="hosted_chat_input">发给服务器助手</string>
-    <string name="hosted_chat_copy">复制</string>
     <string name="hosted_chat_attachment">附件保存在服务器，暂不能在手机上打开。</string>
     <string name="hosted_chat_edit">编辑助手</string>
     <string name="hosted_chat_assistant_name">名字</string>

@@ -107,6 +107,72 @@ internal fun ChatComposer(
     val canSend = !blocked && !saving && !isImportingAttachment && activePreset != null &&
         (text.isNotBlank() || attachments.isNotEmpty())
     val colors = MaterialTheme.colorScheme
+    ComposerFrame(text, compact, maxEditorLines, onTextChange, saving, attachments = {
+        if (attachments.isNotEmpty() || isImportingAttachment) {
+            Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (isImportingAttachment) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                }
+                ComposerAttachmentStrip(attachments, onRemoveAttachment)
+            }
+        }
+    }) { target, availableWidth ->
+        // Every control is a fixed icon now: add, permission, usage, model and send, plus mic when it fits.
+        val showVoice = hasVoiceConfiguration && !running && availableWidth >= target * 6
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                ComposerMoreMenu(
+                    target = target,
+                    enabled = !saving,
+                    showVoice = !showVoice,
+                    onPickImages = onPickImages,
+                    onPickFiles = onPickFiles,
+                    onTakePhoto = onTakePhoto,
+                    onOpenSkills = onOpenSkills,
+                    onVoiceInput = onVoiceInput,
+                    onOpenSpeech = onOpenSpeech,
+                )
+                ComposerPermission(approvalMode, target, onToggleApproval)
+            }
+            ContextUsageButton(contextUsage, contextLimit, contextTrigger, isCompacting, onOpenContext,
+                modifier = Modifier.size(target, DalappSpacing.TouchTarget))
+            if (showVoice) {
+                IconButton(onClick = onVoiceInput, enabled = !saving,
+                    modifier = Modifier.size(target, DalappSpacing.TouchTarget)) {
+                    Icon(Icons.Rounded.Mic, stringResource(R.string.composer_voice_input), tint = colors.onSurfaceVariant)
+                }
+            }
+            ComposerModelControl(
+                modelName = activePreset?.name, provider = activePreset?.provider,
+                supportsReasoning = activePreset?.supportsReasoning == true,
+                reasoningLevel = reasoningLevel,
+                target = target,
+                onOpenModelPicker = onOpenModelPicker,
+                onSetReasoning = onSetReasoning,
+            )
+            ComposerSendButton(
+                running = running,
+                enabled = running || canSend,
+                onClick = if (running) onStop else onSend,
+                compacting = isCompacting,
+                target = target,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ComposerFrame(
+    text: String,
+    compact: Boolean,
+    maxEditorLines: Int,
+    onTextChange: (String) -> Unit,
+    saving: Boolean,
+    attachments: @Composable () -> Unit = {},
+    controls: @Composable (Dp, Dp) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
     val editorLabel = stringResource(R.string.composer_editor)
 
     Surface(
@@ -116,15 +182,7 @@ internal fun ChatComposer(
         border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.65f)),
     ) {
         Column(Modifier.padding(horizontal = 6.dp, vertical = if (compact) 4.dp else 6.dp)) {
-            if (attachments.isNotEmpty() || isImportingAttachment) {
-                Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (isImportingAttachment) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(8.dp))
-                    }
-                    ComposerAttachmentStrip(attachments, onRemoveAttachment)
-                }
-            }
+            attachments()
             BasicTextField(
                 value = text,
                 onValueChange = onTextChange,
@@ -154,46 +212,7 @@ internal fun ChatComposer(
             )
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val target = minOf(DalappSpacing.TouchTarget, maxWidth / 5)
-                // Every control is a fixed icon now: add, permission, usage, model and send, plus mic when it fits.
-                val showVoice = hasVoiceConfiguration && !running && maxWidth >= target * 6
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                        ComposerMoreMenu(
-                            target = target,
-                            enabled = !saving,
-                            showVoice = !showVoice,
-                            onPickImages = onPickImages,
-                            onPickFiles = onPickFiles,
-                            onTakePhoto = onTakePhoto,
-                            onOpenSkills = onOpenSkills,
-                            onVoiceInput = onVoiceInput,
-                            onOpenSpeech = onOpenSpeech,
-                        )
-                        ComposerPermission(approvalMode, target, onToggleApproval)
-                    }
-                    ContextUsageButton(contextUsage, contextLimit, contextTrigger, isCompacting, onOpenContext,
-                        modifier = Modifier.size(target, DalappSpacing.TouchTarget))
-                    if (showVoice) {
-                        IconButton(onClick = onVoiceInput, enabled = !saving,
-                            modifier = Modifier.size(target, DalappSpacing.TouchTarget)) {
-                            Icon(Icons.Rounded.Mic, stringResource(R.string.composer_voice_input), tint = colors.onSurfaceVariant)
-                        }
-                    }
-                    ComposerModelControl(
-                        preset = activePreset,
-                        reasoningLevel = reasoningLevel,
-                        target = target,
-                        onOpenModelPicker = onOpenModelPicker,
-                        onSetReasoning = onSetReasoning,
-                    )
-                    ComposerSendButton(
-                        running = running,
-                        enabled = running || canSend,
-                        onClick = if (running) onStop else onSend,
-                        compacting = isCompacting,
-                        target = target,
-                    )
-                }
+                controls(target, maxWidth)
             }
         }
     }
@@ -254,18 +273,19 @@ internal fun ComposerSendButton(
 }
 
 @Composable
-private fun ComposerModelControl(
-    preset: ModelPreset?,
+internal fun ComposerModelControl(
+    modelName: String?,
+    provider: ProviderType?,
+    supportsReasoning: Boolean = false,
     reasoningLevel: ReasoningLevel,
     target: Dp,
     onOpenModelPicker: () -> Unit,
-    onSetReasoning: (ReasoningLevel) -> Unit,
+    onSetReasoning: ((ReasoningLevel) -> Unit)? = null,
 ) {
-    var expanded by remember(preset?.id) { mutableStateOf(false) }
+    var expanded by remember(modelName, provider) { mutableStateOf(false) }
     val chooseModel = stringResource(R.string.composer_choose_model)
     val reasoning = stringResource(R.string.composer_reasoning_level, reasoningLevel.labelZh)
-    val supportsReasoning = preset?.supportsReasoning == true
-    val modelLabel = preset?.name ?: chooseModel
+    val modelLabel = modelName ?: chooseModel
     val description = if (supportsReasoning) stringResource(R.string.composer_model_and_reasoning, modelLabel, reasoning)
         else modelLabel
     Box {
@@ -276,8 +296,8 @@ private fun ComposerModelControl(
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             contentColor = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.semantics { contentDescription = description },
-        ) { size -> ProtocolIcon(preset?.provider, size) }
-        if (supportsReasoning) {
+        ) { size -> ProtocolIcon(provider, size) }
+        if (supportsReasoning && onSetReasoning != null) {
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, shape = RoundedCornerShape(20.dp)) {
                 ComposerReasoningSlider(reasoningLevel, onSetReasoning)
                 DropdownMenuItem(

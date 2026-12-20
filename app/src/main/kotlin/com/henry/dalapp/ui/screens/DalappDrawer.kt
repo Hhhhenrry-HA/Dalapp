@@ -302,6 +302,7 @@ private fun ColumnScope.AssistantList(
                 val id = com.henry.dalapp.host.HostedId(host.serverId, assistant.id).key
                 val run = assistant.active
                 val status = stringResource(when {
+                    host.outdated -> R.string.host_upgrade_needed
                     !host.online -> R.string.host_offline
                     run == null -> ChatR.string.assistant_idle
                     run.status == "APPROVAL" -> ChatR.string.assistant_delegate_approval

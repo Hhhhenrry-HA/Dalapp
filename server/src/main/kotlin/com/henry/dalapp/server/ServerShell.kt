@@ -154,7 +154,7 @@ private fun requireTrustedPath(path: Path) {
         val uid = Files.getAttribute(item, "unix:uid") as Int
         val mode = Files.getAttribute(item, "unix:mode") as Int
         // No group/other write or setuid/setgid launchers.
-        check(uid == 0 && mode and 0xC12 == 0) { "Untrusted system path" }
+        check(uid == 0 && mode and 0xC12 == 0) { "Untrusted system path: $item" }
         item = item.parent
     }
 }

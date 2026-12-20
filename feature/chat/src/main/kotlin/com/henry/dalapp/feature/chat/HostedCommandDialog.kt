@@ -92,5 +92,5 @@ internal fun HostedCommandDialog(
 internal fun ApprovalChoice(label: Int, selected: Boolean, enabled: Boolean, choose: () -> Unit) {
     ListItem(headlineContent = { Text(stringResource(label)) },
         leadingContent = { RadioButton(selected, onClick = null, enabled = enabled) },
-        modifier = Modifier.fillMaxWidth().selectable(selected, enabled, Role.RadioButton, choose))
+        modifier = Modifier.fillMaxWidth().selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = choose))
 }

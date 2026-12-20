@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Prepare server isolation tests
+        run: bash .github/scripts/prepare-server-isolation-tests.sh
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

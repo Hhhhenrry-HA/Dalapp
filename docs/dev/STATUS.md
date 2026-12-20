@@ -8,7 +8,9 @@
 - 已补[发布说明](../releases/v0.0.15.md)，正式发布流程接入既有网页通知用例，并在成功或失败时保留测试报告以核对跳过项。首个提交 `4073872` 已推送 `main`；[首轮发布](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50568582162)通知测试通过，按主人新要求主动取消，未生成正式发布。
 - 主人明确要求删除旧库，现按[决策 #102](DECISIONS.md#102-个人开发更新时重建旧版本机库2026-12-20)改为更新时重建旧版本机数据库，不做迁移，也不再因旧库卡住启动。补充旧版重建、当前库重开保留、同版校验失败与新版拒绝回归。
 - 提交 `46b8019` 的[第二轮云端](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50568997346)通知测试通过，Kotlin 在 SSH 连接准入的默认嵌套 suspend lambda 上触发 IR lowering 内部错误，尚未进入完整测试。改为无默认 suspend lambda 的明确调用与重载，保持准入和连接顺序。
-- 提交 `a6a08b5` 的[第三轮云端](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50569654128)已越过 SSH 编译，发现服务器 JSON action 的 `when` 缺少穷尽分支；补上其他 action 继续既有解码的分支。后续 Gradle 用 `--continue` 一次收集各独立任务失败，任何失败仍阻止发布。本机未编译、未运行测试或连接手机、VPS。
+- 提交 `a6a08b5` 的[第三轮云端](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50569654128)已越过 SSH 编译，发现服务器 JSON action 的 `when` 缺少穷尽分支；补上其他 action 继续既有解码的分支。后续 Gradle 用 `--continue` 一次收集各独立任务失败，任何失败仍阻止发布。
+- 提交 `dd204ce` 的[第四轮云端](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50570232634)：本机存储 `AssistantStorageTest` 的 10 项均通过，包括旧库重建、重开不丢新助手、同版损坏与新版不误删。发现命令授权选择行的 Compose `selectable` 参数位置错误，已改为具名参数。
+- 同轮服务器隔离三项失败来自 CI 前提：[对应镜像](https://github.com/actions/runner-images/blob/ubuntu26/20261214.36/images/ubuntu/scripts/build/configure-system.sh)将 `/usr/share` 递归设为可被任何用户写入，生产路径校验因此正确拒绝 Git 工具链。两条工作流共用准备脚本，仅在临时 runner 收紧相关写权限，不改所有权、不跳过用例、不放宽产品隔离；错误补充具体路径。待云端重跑。本机未编译、未运行测试或连接手机、VPS。
 
 
 ## 2026-12-20 · 第四项静态复查：通知和审批时序（开发分支，未提交）

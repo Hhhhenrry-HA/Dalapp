@@ -2,13 +2,14 @@ package com.henry.dalapp.host
 
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
+import com.henry.dalapp.agent.DelegationSource
 import com.henry.dalapp.agent.ProviderProfile
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /** One request and one response per authenticated SSH exec. Only ping is public. */
 object HostWire {
-    const val VERSION = 3
+    const val VERSION = 4
     const val MAX_WAIT_MILLIS = 12_000
     val json = Json { encodeDefaults = true }
 }
@@ -31,7 +32,7 @@ data class HostRequest(
     val itemId: String = "",
     val revision: Long = 0,
     val provider: ProviderProfile? = null,
-    val issuer: String = "",
+    val delegationSource: DelegationSource? = null,
     val version: Int = HostWire.VERSION,
     // Exclusive message cursors; neither means the most recent page.
     val after: Long? = null,

@@ -1,7 +1,6 @@
 package com.henry.dalapp.feature.providers
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -338,7 +337,6 @@ private fun ConnectionForm(
 ) {
     val focus = LocalFocusManager.current
     var showTypes by remember { mutableStateOf(false) }
-    var advanced by remember { mutableStateOf(false) }
 
     Box(Modifier.fillMaxWidth()) {
         OutlinedButton(
@@ -390,33 +388,28 @@ private fun ConnectionForm(
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
     )
     SecretField(label = stringResource(R.string.providers_key), value = draft.apiKey, onChange = { if (enabled) onChange(draft.copy(apiKey = it)) })
-    Column(Modifier.fillMaxWidth().animateContentSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        TextButton(onClick = { advanced = !advanced }, enabled = enabled, modifier = providerActionModifier) {
-            Text(stringResource(if (advanced) R.string.providers_hide_advanced else R.string.providers_show_advanced))
-        }
-        if (advanced) {
-            OutlinedTextField(
-                value = draft.name,
-                onValueChange = { onChange(draft.copy(name = it)) },
-                enabled = enabled,
-                label = { Text(stringResource(R.string.providers_name)) },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            draft.provider.nativeModelListAuthLabel?.let { nativeLabel ->
-                ProviderHint(R.string.providers_list_auth)
-                for ((value, label) in listOf(
-                    ModelListAuth.BEARER to stringResource(R.string.providers_list_auth_bearer),
-                    ModelListAuth.NATIVE to stringResource(R.string.providers_list_auth_native, nativeLabel),
-                )) {
-                    if (value == draft.modelListAuth) {
-                        FilledTonalButton(onClick = { onChange(draft.copy(modelListAuth = value)) }, enabled = enabled, modifier = providerActionModifier) {
-                            Icon(Icons.Rounded.Check, contentDescription = stringResource(R.string.providers_model_selected))
-                            Text(label)
-                        }
-                    } else {
-                        OutlinedButton(onClick = { onChange(draft.copy(modelListAuth = value)) }, enabled = enabled, modifier = providerActionModifier) {
-                            Text(label)
-                        }
+    OutlinedTextField(
+        value = draft.name,
+        onValueChange = { onChange(draft.copy(name = it)) },
+        enabled = enabled,
+        label = { Text(stringResource(R.string.providers_name)) },
+        modifier = Modifier.fillMaxWidth(),
+    )
+    draft.provider.nativeModelListAuthLabel?.let { nativeLabel ->
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ProviderHint(R.string.providers_list_auth)
+            for ((value, label) in listOf(
+                ModelListAuth.BEARER to stringResource(R.string.providers_list_auth_bearer),
+                ModelListAuth.NATIVE to stringResource(R.string.providers_list_auth_native, nativeLabel),
+            )) {
+                if (value == draft.modelListAuth) {
+                    FilledTonalButton(onClick = { onChange(draft.copy(modelListAuth = value)) }, enabled = enabled, modifier = providerActionModifier) {
+                        Icon(Icons.Rounded.Check, contentDescription = stringResource(R.string.providers_model_selected))
+                        Text(label)
+                    }
+                } else {
+                    OutlinedButton(onClick = { onChange(draft.copy(modelListAuth = value)) }, enabled = enabled, modifier = providerActionModifier) {
+                        Text(label)
                     }
                 }
             }

@@ -191,6 +191,11 @@ internal class ServerStore(root: Path) : AutoCloseable {
 
     fun begin(owner: String, question: AgentMessage, run: HostRun, task: HostTask? = null, sender: String? = null) = transaction {
         check((task?.id ?: "") == run.taskId)
+        val source = question.delegationSource
+        check(run.issuer == source?.assistantName.orEmpty())
+        check(source == null || (task == null && source.delegationId == run.id))
+        // Only a reserved peer has a return channel. Never create one from incoming metadata.
+        check(sender == source?.takeIf { it.device == com.henry.dalapp.agent.DelegationDevice.SERVER }?.assistantId)
         if (task != null) {
             val due = checkNotNull(task.nextAt)
             check(run.startedAt >= due)

@@ -82,7 +82,9 @@ private class SummarySourcePrivacy(
     fun format(message: AgentMessage): String? {
         if (message.id in preludeIds) return null
         return when (message.role) {
-            MessageRole.USER -> "用户: ${withAttachments(message).ifBlank { "[空]" }}"
+            MessageRole.USER -> if (message.delegationSource != null) {
+                withAttachments(message, message.modelUserText())
+            } else "用户: ${withAttachments(message).ifBlank { "[空]" }}"
             MessageRole.ASSISTANT -> {
                 val byCall = receipts[message.id]
                 val parts = buildList {
@@ -117,8 +119,8 @@ private class SummarySourcePrivacy(
         }
     }
 
-    private fun withAttachments(message: AgentMessage) = buildString {
-        append(clean(message.content))
+    private fun withAttachments(message: AgentMessage, text: String = message.content) = buildString {
+        append(clean(text))
         for (attachment in message.attachments) {
             if (isNotEmpty()) append('\n')
             val name = clean(attachment.name.substringAfterLast('/').substringAfterLast('\\'))

@@ -2,7 +2,6 @@ package com.henry.dalapp.storage
 
 import android.content.Context
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
-import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AgentRunEvent
@@ -34,6 +33,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -60,7 +60,7 @@ class MarkdownMemoryToolsTest {
     @get:Rule val temporary = TemporaryFolder()
 
     private val preferenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private lateinit var db: DalappDatabase
+    private lateinit var db: LocalDatabases
     private lateinit var dao: MemoryDao
     private lateinit var root: File
     private lateinit var repo: MarkdownMemoryRepository
@@ -69,8 +69,8 @@ class MarkdownMemoryToolsTest {
     @Before
     fun setUp() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        db = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build()
-        dao = db.memoryDao()
+        db = memoryDatabases(context)
+        dao = db.main.memoryDao()
         val homes = temporary.newFolder("assistants")
         repo = AssistantDirectories(homes, dao).forAssistant(java.util.UUID.randomUUID().toString())
         root = homes.resolve(repo.scope).resolve("memory")
@@ -171,6 +171,31 @@ class MarkdownMemoryToolsTest {
         assertEquals(originalRead, replayedRead)
         assertEquals(newBody, readBody(updatedRead))
         assertEquals(listOf(originalRead, updatedRead), receipts(chat.getMessages(id), firstRead, nextRead))
+    }
+
+    @Test
+    fun firstWriteAndPatchPublishQueryableMarkdownFromAnEmptyMemoryRoot() = runTest {
+        val description = "团队规划"
+        val text = MemoryDescription.compose(description, "测试记忆内容。\n", "")
+        for ((tool, path) in listOf(ToolNames.WRITE to "团队规划.md", ToolNames.APPLY_PATCH to "team.md")) {
+            assertEquals(JsonPrimitive(0), call(ToolNames.LS, """{"path":""}""")["total"])
+            val file = buildJsonObject { put("path", path); put("content", text) }
+            val args = if (tool == ToolNames.WRITE) file else buildJsonObject { put("files", JsonArray(listOf(file))) }
+            call(tool, args.toString())
+            // Check the physical directory too: ls deliberately hides staging entries.
+            assertEquals(listOf(path), root.list()!!.toList())
+            val listed = call(ToolNames.LS, """{"path":""}""").getValue("items") as JsonArray
+            assertEquals(JsonPrimitive(path), listed.single().jsonObject["path"])
+            val read = call(ToolNames.READ, """{"path":"$path"}""")
+            assertEquals(text, read.getValue("content").jsonPrimitive.content.lines().joinToString("\n") { it.substringAfter('\t') })
+            assertDocument(path, text)
+            val entry = Json.parseToJsonElement(repo.directory().listing).jsonObject
+            assertEquals(JsonPrimitive(path), entry["path"])
+            assertEquals(JsonPrimitive(description), entry["description"])
+            call(ToolNames.DELETE, """{"path":"$path"}""")
+            assertMissing(path)
+            assertTrue(root.list()!!.isEmpty())
+        }
     }
 
     @Test

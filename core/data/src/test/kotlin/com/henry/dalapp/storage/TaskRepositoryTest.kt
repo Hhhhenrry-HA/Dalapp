@@ -1,7 +1,6 @@
 package com.henry.dalapp.storage
 
 import android.content.Context
-import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AgentJson
@@ -52,7 +51,7 @@ import java.util.UUID
 @Config(sdk = [36])
 class TaskRepositoryTest {
     private lateinit var context: Context
-    private lateinit var db: DalappDatabase
+    private lateinit var db: LocalDatabases
     private lateinit var repo: DalappRepository
     private val now = Instant.parse("2026-12-19T00:00:00Z").toEpochMilli()
     private val first = now + 60_000
@@ -66,7 +65,7 @@ class TaskRepositoryTest {
 
     @Before fun setUp() = runTest {
         context = ApplicationProvider.getApplicationContext()
-        db = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build()
+        db = memoryDatabases(context)
         repo = repository(db)
         ownerId = repo.ensureAssistant()
     }
@@ -80,7 +79,7 @@ class TaskRepositoryTest {
 
     @Test fun modelPlansNeedALocalOwnerAndItsOwnDeviceGrant() = runTest {
         val store = repo.taskStore
-        val dbSsh = db.sshEnvironmentDao()
+        val dbSsh = db.services.sshEnvironmentDao()
         val other = repo.createAssistant("Other")
         val remote = spec.copy(workspaceId = "vps")
         suspend fun reject(issue: TaskTargetIssue, action: suspend () -> Unit) {
@@ -326,7 +325,7 @@ class TaskRepositoryTest {
             override fun stop(runId: String) = error("not a scheduling action")
         }
         val model = ModelPreset(id = "chosen", name = "Test", model = "model")
-        db.sshEnvironmentDao().upsert(taskDevice(setOf(ownerId)).toEntity())
+        db.services.sshEnvironmentDao().upsert(taskDevice(setOf(ownerId)).toEntity())
         fun tools(selected: String, mode: ApprovalMode) = scheduleTools(controller, model, mode, { id ->
             (id ?: selected).takeIf { it in setOf("local", "vps") }?.let { ToolWorkspace(it, it) }
         }, ownerId) { Instant.ofEpochMilli(now) }.associateBy { it.definition.name }
@@ -445,7 +444,7 @@ class TaskRepositoryTest {
         store.finish(run.id, RunStatus.SUCCEEDED, "", first)
         val exported = repo.snapshotForBackup(includeSecrets = false)
         assertEquals(listOf(ownerId), exported.conversations.map { it.id })
-        val otherDb = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build()
+        val otherDb = memoryDatabases(context)
         try {
             val other = repository(otherDb)
             other.restoreFromBackup(exported)
@@ -561,9 +560,9 @@ class TaskRepositoryTest {
 
     private fun question(text: String) = AgentMessage(role = MessageRole.USER, content = text)
 
-    private fun repository(database: DalappDatabase): DalappRepository {
+    private fun repository(database: LocalDatabases): DalappRepository {
         val root = context.cacheDir.resolve("tasks-${UUID.randomUUID()}")
-        return DalappRepository(database, AssistantDirectories(root.resolve("assistants"), database.memoryDao()),
+        return DalappRepository(database, AssistantDirectories(root.resolve("assistants"), database.main.memoryDao()),
             root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
     }
 

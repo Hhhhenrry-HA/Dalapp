@@ -280,6 +280,15 @@ private class FileTransaction(private val fs: FileBackend) {
                 val target = fs.stat(to)
                 if (source == null && target != null) undo += restore
                 uncertain = (source == null) == (target == null)
+                if (fs is LocalFiles && failure is java.io.IOException) {
+                    val parent = fs.stat(to.parent())
+                    java.util.logging.Logger.getLogger(FileTransaction::class.java.name).log(
+                        java.util.logging.Level.WARNING,
+                        "File commit: rename $from -> $to; sourceExists=${source != null}, " +
+                            "destinationExists=${target != null}, destinationParentExists=${parent?.directory == true}",
+                        failure,
+                    )
+                }
             } catch (probe: Exception) {
                 failure.addSuppressed(probe)
             }
@@ -386,6 +395,6 @@ private class FileTransaction(private val fs: FileBackend) {
         fs.remove(dir, true)
         null
     } catch (error: Exception) {
-        "Changes committed; staging cleanup failed at $dir: ${error.message}"
+        "Changes committed; staging cleanup failed at $dir: ${error.fileErrorDetail()}"
     }
 }

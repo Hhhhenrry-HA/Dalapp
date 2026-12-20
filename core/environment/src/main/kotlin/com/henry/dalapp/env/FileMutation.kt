@@ -10,6 +10,10 @@ internal data class FileMutation(val batch: FileBatch, val receipt: JsonObject, 
 
 internal class FilePathFailure(val code: String, val path: String, message: String) : IllegalArgumentException(message)
 
+// FileSystemException.message embeds absolute paths, including the private staging directory.
+internal fun Exception.fileErrorDetail(): String =
+    if (this is java.nio.file.FileSystemException) javaClass.simpleName else message.orEmpty()
+
 private fun List<FileEntry>.source(path: String) = firstOrNull()
     ?: throw FilePathFailure("path_not_found", path, "Path not found: $path")
 
@@ -121,7 +125,7 @@ private class PatchPlan(private val run: RunFiles, private val batch: FileBatch)
                 val issue = e.detail ?: patchIssue("workspace_conflict", e.message.orEmpty(), file.path)
                 throw WorkspaceConflict(e.paths, JsonObject(issue + ("fileIndex" to JsonPrimitive(index))))
             } catch (e: Exception) {
-                val issue = (e as? PatchFailure)?.issue ?: patchIssue("file_operation_failed", e.message.orEmpty(), file.path)
+                val issue = (e as? PatchFailure)?.issue ?: patchIssue("file_operation_failed", e.fileErrorDetail(), file.path)
                 throw PatchFailure(JsonObject(issue + ("fileIndex" to JsonPrimitive(index))))
             }
         }

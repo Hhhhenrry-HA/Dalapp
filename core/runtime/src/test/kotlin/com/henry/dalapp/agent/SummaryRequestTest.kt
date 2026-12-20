@@ -38,6 +38,20 @@ class SummaryRequestTest {
     }
 
     @Test
+    fun summaryEvidenceRetainsIssuerAttributionWithoutPrivateRoutingIds() {
+        val from = DelegationSource("private-run", "private-owner", "Reviewer", DelegationDevice.SERVER)
+        val archived = user("first").copy(delegationSource = from)
+        val pinned = user("second").copy(delegationSource = from.copy(delegationId = "private-run-2"))
+        val records = SummaryRecords.from("", listOf(archived, pinned), emptyList(), setOf(pinned.id))
+        for ((text, message) in listOf(records.archive to archived, records.background to pinned)) {
+            assertTrue(text.lines().any { it.startsWith(DELEGATION_HEADER) && it.contains(from.assistantName) })
+            assertTrue(text.contains(message.content))
+            assertFalse(text.contains(from.assistantId))
+            assertFalse(text.contains(from.delegationId))
+        }
+    }
+
+    @Test
     fun onlyValidReceiptsAndAttachmentMetadataEnterEvidence() = runTest {
         val path = "/data/user/0/com.example/files/secret-folder/private.bin"
         val evidence = listOf(

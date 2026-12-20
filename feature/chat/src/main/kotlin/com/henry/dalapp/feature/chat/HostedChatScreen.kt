@@ -688,7 +688,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (row.role) {
                     MessageRole.USER -> if (row.content.isNotBlank()) {
-                        HostedUserMessage(row.content)
+                        HostedUserMessage(row)
                     }
                     MessageRole.ASSISTANT, MessageRole.TOOL -> {
                         val active = verified && run != null
@@ -758,13 +758,16 @@ private fun HostedHandoff(session: HostedSession, receipt: DelegationReceipt, ve
 }
 
 @Composable
-private fun HostedUserMessage(text: String) {
+private fun HostedUserMessage(message: AgentMessage) {
     var actions by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
-        UserMessageBubble(text, onClick = { actions = !actions })
+    val source = message.delegationSource
+    val onToggleActions: () -> Unit = { actions = !actions }
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = if (source == null) Alignment.End else Alignment.Start) {
+        if (source == null) UserMessageBubble(message.content, onClick = onToggleActions)
+        else DelegatedMessageBubble(message.content, source, onClick = onToggleActions)
         if (actions) TextButton(onClick = {
-            clipboard.setText(AnnotatedString(text))
+            clipboard.setText(AnnotatedString(message.content))
             actions = false
         }) { Text(stringResource(R.string.hosted_chat_copy)) }
     }

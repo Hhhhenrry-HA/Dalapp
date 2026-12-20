@@ -178,14 +178,21 @@ internal class AssistantLane(
     }
 
     private fun send(current: HostAssistant, req: HostRequest): HostReply {
-        if (!validUuid(req.runId) || req.text.isBlank() || req.text.length > 512 * 1024 || req.issuer.length > 256) return error("INVALID")
+        if (!validUuid(req.runId) || req.text.isBlank() || req.text.length > 512 * 1024) return error("INVALID")
+        val source = req.delegationSource
+        if (source != null && (source.device != DelegationDevice.PHONE || source.delegationId != req.runId ||
+                !validUuid(source.assistantId) || !ResidentProfile.validName(source.assistantName) ||
+                source.assistantName != source.assistantName.trim())) return error("INVALID")
         store.run(id, req.runId)?.let { previous ->
-            if (previous.state.taskId.isNotEmpty() || previous.question.content != req.text || previous.state.issuer != req.issuer) return error("INVALID")
+            if (previous.state.taskId.isNotEmpty() || previous.question.content != req.text ||
+                previous.question.delegationSource != source || previous.state.issuer != source?.assistantName.orEmpty()) {
+                return error("INVALID")
+            }
             return HostReply(true, run = current.active?.takeIf { it.id == req.runId } ?: previous.state)
         }
         if (current.active != null) return error("BUSY")
         if (current.modelId != req.modelId || current.mode != req.mode || current.commands != req.commands) return error("STALE")
-        return start(current, HostRun(req.runId, RUNNING, issuer = req.issuer), req.text, req.modelGrant)
+        return start(current, HostRun(req.runId, RUNNING), req.text, req.modelGrant, source = source)
     }
 
     suspend fun runDue(taskId: String, now: Long) {
@@ -213,13 +220,16 @@ internal class AssistantLane(
             return null
         }
         return ServerReservation(item, release = { mutex.unlock() }) {
-            start(target, HostRun(item.id, RUNNING, issuer = sender), "来自${sender}的委托 · ${item.title}\n\n$task", grant, sender = item.ownerId)
+            val source = DelegationSource(item.id, item.ownerId, sender, DelegationDevice.SERVER)
+            start(target, HostRun(item.id, RUNNING), delegationText(item.title, task), grant,
+                source = source, sender = item.ownerId)
         }
     }
 
-    private fun start(current: HostAssistant, run: HostRun, text: String, grant: HostModelGrant?,
-        task: HostTask? = null, sender: String? = null): HostReply {
-        val question = AgentMessage(role = MessageRole.USER, content = text)
+    private fun start(current: HostAssistant, initial: HostRun, text: String, grant: HostModelGrant?,
+        task: HostTask? = null, source: DelegationSource? = null, sender: String? = null): HostReply {
+        val question = AgentMessage(role = MessageRole.USER, content = text, delegationSource = source)
+        val run = initial.copy(issuer = source?.assistantName.orEmpty())
         val failure = sharing.admit(id, current.modelId, grant) { config, model ->
             scope.ensureActive()
             store.begin(id, question, run, task, sender)

@@ -69,7 +69,7 @@ class LocalDirectoryWorkspace(
         detail = rootDir.name,
     ),
 ) : WorkspacePort {
-    override val files = FileSpace(LocalFiles(rootDir))
+    override val files = FileSpace(LocalFiles(rootDir.toPath(), status.kind))
 }
 
 private class FileTool(
@@ -153,17 +153,18 @@ private class FileTool(
             is SecurityException -> "invalid_path"
             else -> "file_operation_failed"
         }
+        val detail = error.fileErrorDetail()
         return result(scope, buildJsonObject {
             put("ok", false)
             put("error", code)
-            put("message", error.message.orEmpty())
+            put("message", detail)
             if (error is FilePathFailure) put("path", error.path)
             if (error is WorkspaceConflict) put("conflictPaths", JsonArray(error.paths.map(::JsonPrimitive)))
             if (error is IncompleteCommit) put("recoveryPath", error.recoveryPath)
             if (name == ToolNames.APPLY_PATCH) {
                 put("phase", "failed")
                 val issue = (error as? PatchFailure)?.issue ?: (error as? WorkspaceConflict)?.detail
-                put("issue", issue ?: patchIssue(code, error.message.orEmpty()))
+                put("issue", issue ?: patchIssue(code, detail))
             }
         })
     }

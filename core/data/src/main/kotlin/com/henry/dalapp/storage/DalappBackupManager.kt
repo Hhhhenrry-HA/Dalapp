@@ -284,6 +284,20 @@ object DalappBackupCodec {
         }
         if (!owners.containsAll(payload.assistantMemories.keys)) throw BackupFormatException("备份中的私有记忆没有对应助手")
         validateReplyVersions(payload.conversations)
+        val incoming = HashMap<String, Pair<String, String>>()
+        for (conversation in payload.conversations) {
+            for (message in conversation.backupMessages()) {
+                val source = message.delegationSource ?: continue
+                // The issuer and its receipt may already have been deleted. This is history, never a live grant.
+                if (message.role != MessageRole.USER || source.device != com.henry.dalapp.agent.DelegationDevice.PHONE ||
+                    source.assistantId == conversation.id || source.delegationId.isBlank() ||
+                    !com.henry.dalapp.agent.ResidentProfile.validName(source.assistantName) ||
+                    incoming.put(source.delegationId, source.assistantId to conversation.id) != null) {
+                    throw BackupFormatException("备份中的委托来源无效")
+                }
+                requireSafeFileName(source.assistantId)
+            }
+        }
         val handoffs = HashSet<String>()
         val receiptIds = HashSet<String>()
         for (conversation in payload.conversations) {
@@ -294,7 +308,9 @@ object DalappBackupCodec {
                 .associateBy { it.messageId }
             for (item in cards) {
                 // Returned work belongs to its issuer, even if the recipient has since been deleted.
+                val participants = incoming[item.id]
                 if (item.id.isBlank() || !handoffs.add(item.id) || item.ownerId != conversation.id ||
+                    (participants != null && participants != (item.ownerId to item.targetId)) ||
                     item.targetId.isBlank() || item.targetId == conversation.id || item.detail.length > DelegationStore.MAX_DETAIL ||
                     !receiptIds.add(item.receiptId) || receipts[item.receiptId]?.matches(item) != true ||
                     item.images.any { it.kind != AttachmentKind.IMAGE || item.status != DelegationStatus.SUCCEEDED }) {
@@ -308,7 +324,8 @@ object DalappBackupCodec {
         val messageIds = HashSet<String>()
         val versionIds = HashSet<String>()
         for (conversation in conversations) {
-            val questions = conversation.messages.filter { it.role == MessageRole.USER }.mapTo(HashSet()) { it.id }
+            val questions = conversation.messages.filter { it.role == MessageRole.USER && it.delegationSource == null }
+                .mapTo(HashSet()) { it.id }
             if (conversation.messages.any { it.id.isBlank() || !messageIds.add(it.id) }) {
                 throw BackupFormatException("备份包含无效或重复的消息编号")
             }

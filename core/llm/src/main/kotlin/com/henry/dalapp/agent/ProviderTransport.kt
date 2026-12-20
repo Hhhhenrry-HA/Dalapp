@@ -178,10 +178,11 @@ internal object ProviderContent {
         val textDocs = msg.attachments.filter { it.kind == AttachmentKind.TEXT_DOCUMENT }
         val binaries = msg.attachments.filter { it.kind == AttachmentKind.BINARY }
         val nonVisionImages = if (supportsVision) emptyList() else msg.attachments.filter { it.kind == AttachmentKind.IMAGE }
-        if (textDocs.isEmpty() && binaries.isEmpty() && nonVisionImages.isEmpty()) return msg.content
+        val text = msg.modelUserText()
+        if (textDocs.isEmpty() && binaries.isEmpty() && nonVisionImages.isEmpty()) return text
         return buildString {
-            if (msg.content.isNotBlank()) {
-                append(msg.content.trimEnd())
+            if (text.isNotBlank()) {
+                append(text.trimEnd())
                 append("\n\n")
             }
             for (doc in textDocs) {

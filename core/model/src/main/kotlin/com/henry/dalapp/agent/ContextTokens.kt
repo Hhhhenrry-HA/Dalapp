@@ -69,7 +69,8 @@ object ContextTokens {
 
         private fun addUser(cost: Cost, entry: AgentMessage) {
             val images = if (preset.supportsVision) entry.attachments.filter { it.kind == AttachmentKind.IMAGE } else emptyList()
-            val content = if (images.size != entry.attachments.size) entry.content.trimEnd() else entry.content
+            val text = entry.modelUserText()
+            val content = if (images.size != entry.attachments.size) text.trimEnd() else text
             cost.add(message("user", content))
             cost.images += images.size
             for (attachment in entry.attachments) when (attachment.kind) {

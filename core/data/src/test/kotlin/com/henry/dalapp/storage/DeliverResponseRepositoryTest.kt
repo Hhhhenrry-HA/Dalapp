@@ -1,7 +1,6 @@
 package com.henry.dalapp.storage
 
 import android.content.Context
-import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
@@ -30,17 +29,17 @@ import kotlin.random.Random
 @Config(sdk = [36])
 class DeliverResponseRepositoryTest {
     private lateinit var context: Context
-    private lateinit var db: DalappDatabase
+    private lateinit var db: LocalDatabases
     private lateinit var repo: DalappRepository
 
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
-        db = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build()
+        db = memoryDatabases(context)
         val root = context.cacheDir.resolve("deliver-response-test")
         repo = DalappRepository(
             db,
-            AssistantDirectories(root.resolve("assistants"), db.memoryDao()),
+            AssistantDirectories(root.resolve("assistants"), db.main.memoryDao()),
             root.resolve("skills"),
             AppPreferencesStore(context),
             AttachmentStore(root.resolve("attachments")),
@@ -194,7 +193,7 @@ class DeliverResponseRepositoryTest {
 
     private suspend fun insertSearchHistory(name: String, messages: List<AgentMessage>): String {
         val owner = repo.createAssistant(name)
-        messages.forEachIndexed { index, message -> db.conversationDao().upsertMessage(message.toEntity(owner, index * 2)) }
+        messages.forEachIndexed { index, message -> db.main.conversationDao().upsertMessage(message.toEntity(owner, index * 2)) }
         return owner
     }
 

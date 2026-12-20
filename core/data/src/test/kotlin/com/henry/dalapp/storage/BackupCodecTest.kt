@@ -77,6 +77,30 @@ class BackupCodecTest {
         ByteArrayOutputStream().also { DalappBackupCodec.write(payload, it) }.toByteArray()
 
     @Test
+    fun importedAttributionMustDescribeOneIncomingPhoneQuestion() {
+        val payload = samplePayload(false)
+        val recipient = payload.conversations.single()
+        val source = com.henry.dalapp.agent.DelegationSource("job", "former", "Former", com.henry.dalapp.agent.DelegationDevice.PHONE)
+        val received = AgentMessage(role = MessageRole.USER, content = "Review", delegationSource = source)
+        fun withMessages(vararg messages: AgentMessage) = payload.copy(conversations =
+            listOf(recipient.copy(messages = recipient.messages + messages)))
+        val delegated = withMessages(received)
+        DalappBackupCodec.validate(delegated)
+        val answer = ReplyVersion("version", listOf(AgentMessage(role = MessageRole.ASSISTANT, content = "Done")), false)
+        for (invalid in listOf(
+            delegated.copy(conversations = listOf(delegated.conversations.single().copy(
+                replyVersions = mapOf(received.id to listOf(answer)),
+            ))),
+            withMessages(received.copy(role = MessageRole.ASSISTANT)),
+            withMessages(received.copy(delegationSource = source.copy(assistantId = recipient.id))),
+            withMessages(received.copy(delegationSource = source.copy(device = com.henry.dalapp.agent.DelegationDevice.SERVER))),
+            withMessages(received, received.copy(id = "duplicate")),
+        )) {
+            assertTrue(runCatching { DalappBackupCodec.validate(invalid) }.exceptionOrNull() is BackupFormatException)
+        }
+    }
+
+    @Test
     fun assistantConsentNeverTravelsWithTheBackup() {
         for (secrets in listOf(true, false)) {
             val payload = samplePayload(secrets)

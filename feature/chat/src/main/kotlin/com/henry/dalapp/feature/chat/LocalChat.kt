@@ -611,6 +611,7 @@ class LocalChat(
     fun resubmitQuestion(questionId: String, newText: String, onSaved: () -> Unit) {
         val id = activeConvId.value ?: return
         val original = currentState()?.messages?.singleOrNull { it.id == questionId && it.role == MessageRole.USER } ?: return
+        if (original.delegationSource != null) return
         val text = newText.trim().takeIf { it.isNotEmpty() } ?: return
         if (original.attachments.any { it.kind == AttachmentKind.IMAGE } && currentState()?.activePreset?.supportsVision == false) {
             editor(id).error = "当前模型不能查看原问题中的图片，请切换模型后再试。"
@@ -827,11 +828,7 @@ class LocalChat(
             supportsTools = preset.supportsTools,
             hasMemory = true,
         )
-        val prompt = when {
-            turn?.scheduled != null -> base + turn.scheduled.context()
-            turn?.delegation != null -> base + "\n\n[助手委托]\n本轮任务来自另一位助手。你的最终答复会作为结果返回给委托方。只交付与任务有关的结论和证据，保留私有记忆和无关对话。"
-            else -> base
-        }
+        val prompt = if (turn?.scheduled != null) base + turn.scheduled.context() else base
         return if (DeliverResponseProtocol.isActive(currentSettings.deliverResponse, preset)) {
             DeliverResponseProtocol.systemPrompt(prompt)
         } else prompt
@@ -965,7 +962,8 @@ class LocalChat(
                         val delivery = current.deliverResponse
                         val prelude = nextPrelude(turn.id).forRequest(delivery, preset)
                         val question = AgentMessage(role = MessageRole.USER,
-                            content = "来自${fromName}的委托 · ${item.title}\n\n${handoff.instruction}")
+                            content = com.henry.dalapp.agent.delegationText(item.title, handoff.instruction),
+                            delegationSource = item.phoneSource(fromName))
                         currentCoroutineContext().ensureActive()
                         withContext(NonCancellable) { repo.appendAssistantQuestion(target, question, preset.id) }
                         if (prelude.isNotEmpty()) preludes.remove(turn.id)
@@ -1169,8 +1167,10 @@ class LocalChat(
                                         check(repo.appendMessage(conversationId, event.message, turn.handoff?.item))
                                         snapshots.receiptStored(event.message.attachments)
                                         turn.handoff?.let { handoff ->
+                                            // The issuer may have changed its name since this turn's prompt was built.
+                                            val fromName = checkNotNull(repo.getConversation(handoff.item.ownerId)).title
                                             operation.ensureActive()
-                                            dispatch(handoff, persona.profile.name)
+                                            dispatch(handoff, fromName)
                                             turn.handoff = null
                                         }
                                     }

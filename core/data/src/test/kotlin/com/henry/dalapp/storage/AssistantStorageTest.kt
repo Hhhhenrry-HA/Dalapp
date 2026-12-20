@@ -2,7 +2,6 @@ package com.henry.dalapp.storage
 
 import android.content.Context
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
-import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
@@ -46,14 +45,14 @@ internal fun Delegation.testReceipt() = AgentMessage(
 class AssistantStorageTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
     private val preferenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val databases = mutableListOf<DalappDatabase>()
+    private val databases = mutableListOf<LocalDatabases>()
 
     private fun newRepository(): DalappRepository {
         val root = context.cacheDir.resolve(UUID.randomUUID().toString()).apply { mkdirs() }
-        val db = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build().also(databases::add)
+        val db = memoryDatabases(context).also(databases::add)
         val preferences = AppPreferencesStore(PreferenceDataStoreFactory.create(scope = preferenceScope) { root.resolve("prefs.preferences_pb") },
             ProviderPreferences(encrypt = { it }, decrypt = { it }))
-        return DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.memoryDao()),
+        return DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.main.memoryDao()),
             root.resolve("skills"), preferences, AttachmentStore(root.resolve("attachments")))
     }
 
@@ -63,14 +62,14 @@ class AssistantStorageTest {
     }
 
     private suspend fun insertTaskLog(id: String, title: String, message: AgentMessage): String {
-        val dao = databases.last().conversationDao()
+        val dao = databases.last().main.conversationDao()
         dao.startConversation(ConversationEntity(id, title, journalHomeKey = UUID.randomUUID().toString()), listOf(message.toEntity(id, 0)))
         return id
     }
 
     private fun fileDatabaseName(): String {
-        val database = DalappDatabase.build(context)
-        return try { checkNotNull(database.openHelper.databaseName) } finally { database.close() }
+        val database = LocalDatabases.build(context)
+        return try { checkNotNull(database.main.openHelper.databaseName) } finally { database.close() }
     }
 
     private fun seedDatabase(version: Int): String {
@@ -84,42 +83,22 @@ class AssistantStorageTest {
     }
 
     private suspend fun <T> withFileRepository(root: File, block: suspend (DalappRepository) -> T): T {
-        val database = DalappDatabase.build(context)
+        val database = LocalDatabases.build(context)
         try {
-            return block(DalappRepository(database, AssistantDirectories(root.resolve("assistants"), database.memoryDao()),
+            return block(DalappRepository(database, AssistantDirectories(root.resolve("assistants"), database.main.memoryDao()),
                 root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments"))))
         } finally { database.close() }
     }
 
-    @Test fun olderDatabaseIsRebuiltOnceAndNewAssistantSurvivesReopening() = runTest {
-        val name = seedDatabase(version = 10)
-        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
-        val id = withFileRepository(root) { repo ->
-            repo.openStorage()
-            repo.ensureAssistant()
-        }
-        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
-            assertEquals(11, raw.version)
-            raw.rawQuery("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sentinel'", null).use { cursor ->
-                assertFalse(cursor.moveToFirst())
-            }
-        }
-        withFileRepository(root) { repo ->
-            repo.openStorage()
-            assertEquals(id, repo.ensureAssistant())
-            assertEquals(listOf(id), repo.observeConversations().first().map { it.id })
-        }
-    }
-
     @Test fun newerDatabaseIsRefusedWithoutReplacingItsContents() = runTest {
-        val name = seedDatabase(version = 12)
+        val name = seedDatabase(version = DATABASE_VERSION + 1)
         val root = context.cacheDir.resolve(UUID.randomUUID().toString())
         withFileRepository(root) { repo ->
             assertTrue(runCatching { repo.openStorage() }.isFailure)
             assertFalse(root.resolve("skills").exists())
         }
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
-            assertEquals(12, raw.version)
+            assertEquals(DATABASE_VERSION + 1, raw.version)
             raw.rawQuery("SELECT id FROM sentinel", null).use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(17, cursor.getInt(0))
@@ -135,14 +114,14 @@ class AssistantStorageTest {
         }
         val name = fileDatabaseName()
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
-            assertEquals(11, raw.version)
+            assertEquals(DATABASE_VERSION, raw.version)
             raw.execSQL("UPDATE room_master_table SET identity_hash = 'invalid-identity'")
         }
         withFileRepository(root) { repo ->
             assertTrue(runCatching { repo.openStorage() }.isFailure)
         }
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
-            assertEquals(11, raw.version)
+            assertEquals(DATABASE_VERSION, raw.version)
             raw.rawQuery("SELECT title FROM conversations WHERE id = ?", arrayOf(id)).use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals("Preserve this assistant", cursor.getString(0))
@@ -152,7 +131,7 @@ class AssistantStorageTest {
 
     @Test fun failedOpenPreservesUnreadableCredentialsAndDoesNotInstallSkillsUntilRetry() = runTest {
         val repo = newRepository()
-        val dao = databases.last().sshEnvironmentDao()
+        val dao = databases.last().services.sshEnvironmentDao()
         val unreadable = SshEnvironmentEntity("test", "Test", "host.invalid", username = "test", encryptedPassword = "not-encrypted")
         dao.upsert(unreadable)
         val skills = repo.attachmentStore.root.resolveSibling("skills")
@@ -264,6 +243,48 @@ class AssistantStorageTest {
         repo.completeRun(id)
         repo.deleteConversation(id)
         assertTrue(runCatching { repo.appendAssistantQuestion(current, question("deleted"), "model") }.isFailure)
+    }
+
+    @Test fun receivedDelegationKeepsItsOriginalAttributionAfterReopenRenameAndIssuerDeletion() = runTest {
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        val (recipient, original) = withFileRepository(root) { repo ->
+            repo.openStorage()
+            repo.delegations.recover()
+            val issuer = repo.createAssistant("First")
+            val target = repo.createAssistant("Second")
+            val card = Delegation(UUID.randomUUID().toString(), issuer, target, "Second", "Review", DelegationStatus.QUEUED)
+            val incoming = question(com.henry.dalapp.agent.delegationText(card.title, "Review the draft"))
+                .copy(delegationSource = card.phoneSource("First"))
+            val recipient = checkNotNull(repo.getConversation(target))
+            assertTrue(runCatching { repo.appendAssistantQuestion(recipient, incoming, "model") }.isFailure)
+            repo.appendMessage(issuer, question("Ask Second"))
+            repo.appendMessage(issuer, delegationBatch(card))
+            repo.appendMessage(issuer, card.testReceipt(), card)
+            assertTrue(repo.delegations.start(card.id))
+            repo.appendAssistantQuestion(recipient, incoming, "model")
+            val reply = AgentMessage(role = MessageRole.ASSISTANT, content = "Reviewed")
+            repo.commitReply(target, reply)
+            assertTrue(repo.delegations.finish(card.id, DelegationStatus.SUCCEEDED, reply.content))
+            assertNull(repo.beginRegeneration(target, incoming.id, reply.id))
+            val profile = repo.profileFor(issuer)
+            assertTrue(repo.replaceProfile(issuer, profile, profile.copy(name = "Renamed")))
+            target to incoming
+        }
+        val zip = ByteArrayOutputStream()
+        withFileRepository(root) { repo ->
+            repo.openStorage()
+            assertEquals(original, repo.getMessages(recipient).first())
+            repo.deleteConversation(checkNotNull(original.delegationSource).assistantId)
+            assertEquals(original, repo.getMessages(recipient).first())
+            repo.backupManager.export(zip, includeSecrets = false)
+        }
+        val restored = newRepository()
+        restored.backupManager.import(zip.toByteArray().inputStream())
+        assertEquals(original, restored.getMessages(recipient).first())
+        assertTrue(restored.searchMessages("Review the draft").single().delegated)
+        assertNull(latestReplaceableQuestion(restored.getMessages(recipient)))
+        restored.deleteMessage(recipient, original.id)
+        assertTrue(restored.getMessages(recipient).none { it.delegationSource != null })
     }
 
     @Test fun portableBackupRoundTripsAssistantIdentitiesAndDoesNotExportNonAssistantRows() = runTest {

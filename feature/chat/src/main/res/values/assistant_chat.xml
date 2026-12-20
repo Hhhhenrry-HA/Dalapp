@@ -19,6 +19,13 @@
     <string name="assistant_edit_resubmit">修改后再发送</string>
     <string name="assistant_edit_resubmit_hint">修改后的内容会作为新消息发给此助手。原消息与对话会保留，助手仍会看到之前的对话。</string>
     <string name="assistant_delegate_action">委托助手</string>
+    <string name="chat_delegation_source">%1$s · 助手委托 · %2$s</string>
+    <string name="chat_delegation_phone">本机</string>
+    <string name="chat_delegation_server">本服务器</string>
+    <string name="chat_message_actions">消息操作</string>
+    <string name="chat_search_delegated">助手委托 · %1$s</string>
+    <string name="chat_search_self">我 · %1$s</string>
+    <string name="chat_search_assistant">助手 · %1$s</string>
     <string name="assistant_delegate_status_action">查看委托进度</string>
     <string name="assistant_list_action">查看助手列表</string>
     <string name="assistant_delegated_to">已委托 %1$s</string>

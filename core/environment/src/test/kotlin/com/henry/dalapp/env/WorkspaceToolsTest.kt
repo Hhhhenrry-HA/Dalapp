@@ -301,10 +301,59 @@ class WorkspaceToolsTest {
         assertTrue(root.list()!!.isEmpty())
     }
 
+    @Test fun privateFilesPublishAndRestoreOnAFileSystemWithoutHardLinks() = runTest {
+        // The host JVM's default filesystem normally allows links. The JDK ZIP provider does not.
+        val archive = tempFolder.root.resolve("private.zip").toPath()
+        java.nio.file.FileSystems.newFileSystem(archive, mapOf("create" to "true")).use { fs ->
+            val root = fs.getPath("/memory")
+            val files = LocalFiles(root)
+            val stage = "$TXN_PREFIX${java.util.UUID.randomUUID()}"
+            val path = "团队规划.md"
+            files.mkdir(stage)
+            files.put("$stage/new", "first".encodeToByteArray())
+            files.rename("$stage/new", path)
+            assertNull(files.stat("$stage/new"))
+            files.put("$stage/next", "second".encodeToByteArray())
+            val conflict = runCatching { files.rename("$stage/next", path) }.exceptionOrNull()
+            assertTrue(conflict is java.nio.file.FileAlreadyExistsException)
+            assertEquals("first", Files.readString(root.resolve(path)))
+            files.rename(path, "$stage/old")
+            files.rename("$stage/next", path)
+            assertEquals("second", Files.readString(root.resolve(path)))
+            files.rename(path, "$stage/next")
+            files.rename("$stage/old", path)
+            assertEquals("first", Files.readString(root.resolve(path)))
+        }
+    }
+
+    @Test fun failedPublicationDoesNotExposePrivatePathsOrLeaveStagingBehind() = runTest {
+        val root = tempFolder.newFolder()
+        val local = LocalFiles(root.toPath())
+        val backend = object : FileBackend by local {
+            override suspend fun rename(from: String, to: String) {
+                throw java.nio.file.AccessDeniedException(root.resolve(from).path, root.resolve(to).path, null)
+            }
+        }
+        val memory = FileSpace(backend) { error("A failed publication must not reach the index") }
+        val tools = LocalDirectoryWorkspace(tempFolder.newFolder()).registry(memory)
+        for ((tool, args) in listOf(
+            "write" to """{"scope":"memory","path":"团队规划.md","content":"first"}""",
+            "apply_patch" to """{"scope":"memory","files":[{"path":"team.md","content":"first"}]}""",
+        )) {
+            val result = tools.call(tool, args)
+            assertEquals(ToolOutcomeStatus.FAILED, result.status)
+            val body = result.body()
+            assertEquals(JsonPrimitive("file_operation_failed"), body["error"])
+            assertEquals(JsonPrimitive(java.nio.file.AccessDeniedException::class.java.simpleName), body["message"])
+            if (tool == "apply_patch") assertEquals(body["message"], body.getValue("issue").jsonObject["message"])
+            assertTrue(root.list()!!.isEmpty())
+        }
+    }
+
     @Test fun unverifiableRenameKeepsBackupAndRecoveryMapOutOfLookups() = runTest {
         val root = tempFolder.newFolder()
         root.resolve("old.md").writeText("old")
-        val local = LocalFiles(root)
+        val local = LocalFiles(root.toPath())
         var offline = false
         val backend = object : FileBackend by local {
             override suspend fun rename(from: String, to: String) {
@@ -350,7 +399,7 @@ class WorkspaceToolsTest {
         for (lostReply in listOf(false, true)) {
             val root = tempFolder.newFolder()
             val original = root.resolve("old.md").apply { writeText("old") }
-            val local = LocalFiles(root)
+            val local = LocalFiles(root.toPath())
             var failOnce = lostReply
             val backend = object : FileBackend by local {
                 override suspend fun rename(from: String, to: String) {

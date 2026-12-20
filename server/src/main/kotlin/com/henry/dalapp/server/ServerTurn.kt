@@ -38,6 +38,8 @@ internal class ServerTurn(
     ): List<AgentMessage> {
         val id = assistant.id
         val history = store.history(id, run.journal)
+        val question = history.last()
+        check(question.role == MessageRole.USER)
         currentCoroutineContext().ensureActive()
         val workspace = store.files.directory(id, "workspace")
         val memory = store.files.directory(id, "memory")
@@ -60,11 +62,11 @@ internal class ServerTurn(
             val registry = assembleAssistantTools(
                 preset = model,
                 workspace = AssistantToolWorkspace.FilesOnly(workspacePort),
-                memory = FileSpace.markdown(memory.toFile()) {},
+                memory = FileSpace.markdown(memory.toFile(), kind) {},
                 skills = if (skills.isEmpty()) null else AssistantSkillTools(read = { key -> skills.singleOrNull { it.id == key } }),
                 assistantTools = { buildList {
                     commands.tool(assistant.commands, workspace)?.let { add(it) }
-                    if (run.taskId.isEmpty() && run.issuer.isEmpty()) addAll(handoffs.tools())
+                    if (run.taskId.isEmpty() && question.delegationSource == null) addAll(handoffs.tools())
                 } },
                 mcp = { mcpTools },
             )

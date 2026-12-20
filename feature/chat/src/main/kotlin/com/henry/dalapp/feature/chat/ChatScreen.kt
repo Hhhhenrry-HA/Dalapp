@@ -140,8 +140,9 @@ private val ChatContentMaxWidth = DalappSpacing.ContentMaxWidth
 private val ChatPageGutter = DalappSpacing.Page
 private val ChatTouchTarget = DalappSpacing.TouchTarget
 
-private fun List<AgentMessage>.questionBefore(index: Int): AgentMessage? =
-    subList(0, index).lastOrNull { it.role == MessageRole.USER }
+// 委托同样开启新一轮；取到它时不能回退到更早的主人消息。
+private fun List<AgentMessage>.ownerQuestionBefore(index: Int): AgentMessage? =
+    subList(0, index).lastOrNull { it.role == MessageRole.USER }?.takeIf { it.delegationSource == null }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -400,7 +401,7 @@ fun ChatScreen(
                                         MessageRole.USER -> Column {
                                             UserBubble(
                                                 message = msg,
-                                                canBranch = canSubmit,
+                                                canBranch = canSubmit && msg.delegationSource == null,
                                                 canDelete = canDelete,
                                                 canTranslate = canTranslate,
                                                 actionsExpanded = expandedActionMessageId == msg.id,
@@ -445,7 +446,7 @@ fun ChatScreen(
                                                 }
                                             },
                                             canBranch = canSubmit && latestReplaceable != null &&
-                                                displayMessages.questionBefore(index)?.id == latestReplaceable,
+                                                displayMessages.ownerQuestionBefore(index)?.id == latestReplaceable,
                                             canDelete = canDelete,
                                             canTranslate = canTranslate,
                                             actionsExpanded = expandedActionMessageId == msg.id && !msg.isStreaming,
@@ -460,7 +461,7 @@ fun ChatScreen(
                                             onSpeak = { onToggleSpeak(msg) },
                                             onRegenerate = {
                                                 expandedActionMessageId = null
-                                                regenerate = displayMessages.questionBefore(index)
+                                                regenerate = displayMessages.ownerQuestionBefore(index)
                                             },
                                             onTranslate = {
                                                 expandedActionMessageId = null
@@ -476,7 +477,7 @@ fun ChatScreen(
 
                                         MessageRole.NOTICE -> {
                                             val question = if (msg.isError && index == displayMessages.lastIndex) {
-                                                displayMessages.questionBefore(index)
+                                                displayMessages.ownerQuestionBefore(index)
                                             } else null
                                             NoticeBanner(msg, if (canSubmit && question?.id == latestReplaceable) question else null,
                                                 onRetry = { regenerate = it },
@@ -829,19 +830,23 @@ private fun UserBubble(
     onTranslate: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val source = message.delegationSource
     Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.End,
+        horizontalAlignment = if (source == null) Alignment.End else Alignment.Start,
     ) {
         val hasText = message.content.isNotBlank()
         if (message.attachments.isNotEmpty()) {
             val attachmentTap = if (!hasText && (canBranch || canDelete)) {
-                Modifier.clickable(onClickLabel = "消息操作", onClick = onToggleActions)
+                Modifier.clickable(onClickLabel = stringResource(R.string.chat_message_actions), onClick = onToggleActions)
             } else Modifier
-            Box(attachmentTap) { MessageAttachmentsView(message.attachments, alignEnd = true) }
+            Box(attachmentTap) { MessageAttachmentsView(message.attachments, alignEnd = source == null) }
             if (hasText) Spacer(Modifier.height(6.dp))
         }
-        if (hasText) UserMessageBubble(text = message.content, onClick = onToggleActions)
+        if (hasText) {
+            if (source == null) UserMessageBubble(text = message.content, onClick = onToggleActions)
+            else DelegatedMessageBubble(message.content, source, onClick = onToggleActions)
+        }
 
         if (isTranslating) {
             Row(

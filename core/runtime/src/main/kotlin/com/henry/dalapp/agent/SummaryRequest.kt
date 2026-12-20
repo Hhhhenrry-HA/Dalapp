@@ -185,6 +185,7 @@ private val recordRules = """
     Update the previous handoff through the last supplied record. Replace resolved questions, superseded plans and completed checks with their outcomes.
     Keep an earlier failure when it explains a current blocker or rules out an approach.
     Distinguish user decisions from assistant proposals, tool receipts from interpretation, and unknowns from confirmed results. A call describes an attempt. An unconfirmed receipt leaves the outcome unknown.
+    Attribute delegated tasks to the requesting assistant, separately from the user's requests, preferences and approvals.
     A next step can be an outstanding user request, an agreed action, or the assistant's stated continuation of work already in progress. Keep the attribution and omit unsupported next steps.
 """.trimIndent()
 

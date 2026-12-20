@@ -17,7 +17,7 @@ import com.henry.dalapp.tasks.TaskRunRow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
-private const val DATABASE_VERSION = 11
+internal const val DATABASE_VERSION = SERVICE_SPLIT_VERSION
 
 @Dao
 interface ConversationDao {
@@ -31,7 +31,8 @@ interface ConversationDao {
     @Query(
         """
         SELECT m.id AS messageId, m.conversationId, c.title AS conversationTitle,
-               m.position, m.role, m.content, m.createdAt, m.toolCallsJson
+               m.position, m.role, m.content, m.createdAt, m.toolCallsJson,
+               m.delegationSourceJson IS NOT NULL AS delegated
         FROM messages m
         JOIN conversations c ON c.id = m.conversationId
         JOIN local_assistants owner ON owner.conversationId = c.id
@@ -144,55 +145,6 @@ interface ConversationDao {
 
     @Query("UPDATE conversations SET updatedAt = :updatedAt WHERE id = :id")
     suspend fun touchConversation(id: String, updatedAt: Long)
-}
-
-@Dao
-interface ProviderProfileDao {
-    @Query("SELECT * FROM provider_profiles ORDER BY updatedAt DESC")
-    fun observeProfiles(): Flow<List<ProviderProfileEntity>>
-
-    @Query("SELECT * FROM provider_models ORDER BY sortOrder ASC, displayName ASC")
-    fun observeModels(): Flow<List<ProviderModelEntity>>
-
-    @Query("SELECT * FROM provider_profiles ORDER BY updatedAt DESC")
-    suspend fun getProfiles(): List<ProviderProfileEntity>
-
-    @Query("SELECT * FROM provider_models ORDER BY sortOrder ASC, displayName ASC")
-    suspend fun getModels(): List<ProviderModelEntity>
-
-    @Query("SELECT * FROM provider_profiles WHERE id = :id LIMIT 1")
-    suspend fun findProfileById(id: String): ProviderProfileEntity?
-
-    @Query("SELECT * FROM provider_models WHERE id = :id LIMIT 1")
-    suspend fun findModelById(id: String): ProviderModelEntity?
-
-    @Query("SELECT * FROM provider_models WHERE profileId = :profileId ORDER BY sortOrder ASC, displayName ASC")
-    suspend fun getModelsForProfile(profileId: String): List<ProviderModelEntity>
-
-    @Upsert
-    suspend fun upsertProfile(entity: ProviderProfileEntity)
-
-    @Insert
-    suspend fun insertModels(entities: List<ProviderModelEntity>)
-
-    @Query("DELETE FROM provider_models WHERE profileId = :profileId")
-    suspend fun deleteModelsForProfile(profileId: String)
-
-    @Query("DELETE FROM provider_models WHERE id = :id")
-    suspend fun deleteModelById(id: String)
-
-    @Query("DELETE FROM provider_profiles WHERE id = :id")
-    suspend fun deleteProfileById(id: String)
-
-    @Transaction
-    suspend fun saveProfileWithModels(profile: ProviderProfileEntity, models: List<ProviderModelEntity>) {
-        require(models.all { it.profileId == profile.id })
-        upsertProfile(profile)
-        deleteModelsForProfile(profile.id)
-        if (models.isNotEmpty()) {
-            insertModels(models)
-        }
-    }
 }
 
 @Dao
@@ -331,53 +283,13 @@ interface MemoryDao {
     }
 }
 
-@Dao
-interface McpServerDao {
-    @Query("SELECT * FROM mcp_servers ORDER BY updatedAt DESC")
-    fun observeAll(): Flow<List<McpServerEntity>>
-
-    @Query("SELECT * FROM mcp_servers ORDER BY updatedAt DESC")
-    suspend fun getAll(): List<McpServerEntity>
-
-    @Query("SELECT * FROM mcp_servers WHERE id = :id LIMIT 1")
-    suspend fun findById(id: String): McpServerEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(entity: McpServerEntity)
-
-    @Query("DELETE FROM mcp_servers WHERE id = :id")
-    suspend fun deleteById(id: String)
-}
-
-@Dao
-interface SshEnvironmentDao {
-    @Query("SELECT * FROM ssh_environments ORDER BY updatedAt DESC")
-    fun observeAll(): Flow<List<SshEnvironmentEntity>>
-
-    @Query("SELECT * FROM ssh_environments ORDER BY updatedAt DESC")
-    suspend fun getAll(): List<SshEnvironmentEntity>
-
-    @Query("SELECT * FROM ssh_environments WHERE id = :id LIMIT 1")
-    suspend fun findById(id: String): SshEnvironmentEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(entity: SshEnvironmentEntity)
-
-    @Query("DELETE FROM ssh_environments WHERE id = :id")
-    suspend fun deleteById(id: String)
-}
-
 @Database(
     entities = [
         ConversationEntity::class,
         MessageEntity::class,
-        ProviderProfileEntity::class,
-        ProviderModelEntity::class,
         RequestLogEntity::class,
         MemoryDocEntity::class,
         MemoryDocFtsEntity::class,
-        McpServerEntity::class,
-        SshEnvironmentEntity::class,
         DraftRow::class, ReadingMark::class, InflightRow::class,
         ReplyVersionRow::class, ReplyVersionMessageRow::class,
         TaskRow::class, TaskRunRow::class,
@@ -393,21 +305,16 @@ abstract class DalappDatabase : RoomDatabase() {
     internal abstract fun assistantDao(): AssistantDao
     internal abstract fun delegationDao(): DelegationDao
     abstract fun conversationDao(): ConversationDao
-    abstract fun providerProfileDao(): ProviderProfileDao
     abstract fun requestLogDao(): RequestLogDao
     abstract fun memoryDao(): MemoryDao
-    abstract fun mcpServerDao(): McpServerDao
-    abstract fun sshEnvironmentDao(): SshEnvironmentDao
 
     companion object {
-        // Personal 0.x releases replace older schemas; current-schema errors and downgrades stay strict.
-        fun build(context: Context): DalappDatabase = Room.databaseBuilder(
-            context.applicationContext,
-            DalappDatabase::class.java,
-            "dalapp.db",
-        ).fallbackToDestructiveMigrationFrom(
-            true,
-            *(1 until DATABASE_VERSION).toList().toIntArray(),
-        ).build()
+        internal fun build(context: Context, services: ServiceDatabase): DalappDatabase = Room.databaseBuilder(
+            context.applicationContext, DalappDatabase::class.java, "dalapp.db",
+        ).addMigrations(SplitServices(services))
+            // Only the incompatible pre-assistant-grants schema may reset, after its services are safe.
+            .openHelperFactory(legacyServiceTransfer(services))
+            .fallbackToDestructiveMigrationFrom(true, LEGACY_RESET_VERSION)
+            .build()
     }
 }

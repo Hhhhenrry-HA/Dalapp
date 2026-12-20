@@ -309,7 +309,7 @@ class HostFleet(
     }
 
     suspend fun enroll(config: SshEnvironmentConfig, key: String, selected: ProviderProfile, installed: Boolean) = serial(config.id) {
-        require(selected.models.isNotEmpty() && repo.hostProfiles().single { it.id == selected.id } == selected)
+        require(selected.models.isNotEmpty() && repo.getProviderProfiles().single { it.id == selected.id } == selected)
         connections.exclusive(config.id) {
             markOffline(config.id)
             repo.useHostConnection(config) {
@@ -364,7 +364,7 @@ class HostFleet(
 
     suspend fun share(id: String, service: String, allow: Boolean) = serial(id) {
         val row = saved.value.getValue(id)
-        val digest = if (allow) providerDigest(repo.hostProfiles().single { it.id == service }) else null
+        val digest = if (allow) providerDigest(repo.getProviderProfiles().single { it.id == service }) else null
         val grant = row.grants[service]?.change(digest) ?: ServiceGrant(1, digest)
         persist(row.copy(grants = row.grants + (service to grant)))
         syncLocked(id)
@@ -415,7 +415,8 @@ class HostFleet(
         require(row.serverId == key.server && target.id == item.targetId)
         try {
             val reply = request(row.sshId, HostRequest("send", key.server, assistantId = key.assistant,
-                runId = item.id, issuer = issuer, text = "${item.title}\n\n$instruction", mode = target.approvalMode,
+                runId = item.id, delegationSource = item.phoneSource(issuer),
+                text = com.henry.dalapp.agent.delegationText(item.title, instruction), mode = target.approvalMode,
                 modelId = requireNotNull(target.presetId), commands = checkNotNull(target.hostCommands),
                 modelGrant = checkNotNull(target.hostModelGrant)))
             repo.delegations.reconcile(item, checkNotNull(reply.run))
@@ -454,7 +455,7 @@ class HostFleet(
     private suspend fun syncLocked(id: String) = reportFailure(id, syncing = true) {
         var row = saved.value.getValue(id)
         check(row.paired)
-        val profiles = repo.hostProfiles().associateBy { it.id }
+        val profiles = repo.getProviderProfiles().associateBy { it.id }
         val user = repo.hostUser().first().orEmpty()
         val values = if (row.extensions.values.any { it.shared }) extensionValues() else emptyMap()
         val desired = row.copy(grants = row.grants.mapValues { (key, grant) -> grant.reconcile(profiles[key]) },

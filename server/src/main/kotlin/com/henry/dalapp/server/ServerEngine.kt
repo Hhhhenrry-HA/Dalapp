@@ -46,6 +46,7 @@ internal class ServerEngine(
 
     suspend fun request(req: HostRequest): HostReply {
         if (req.version != HostWire.VERSION) return error("UNSUPPORTED")
+        if (req.delegationSource != null && req.action != "send") return error("INVALID")
         if (req.action == "ping") return info()
         if (!sharing.authenticate(req)) return error("AUTH")
         val reply = when (req.action) {

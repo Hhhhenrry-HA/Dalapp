@@ -43,6 +43,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
+import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.storage.MessageSearchHit
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
@@ -198,8 +200,13 @@ private fun SearchHitCard(hit: MessageSearchHit, query: String, onClick: () -> U
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                val author = when {
+                    hit.delegated -> R.string.chat_search_delegated
+                    hit.role == MessageRole.USER.name -> R.string.chat_search_self
+                    else -> R.string.chat_search_assistant
+                }
                 Text(
-                    (if (hit.role == "USER") "我 · " else "助手 · ") + dateFmt.format(Date(hit.createdAt)),
+                    stringResource(author, dateFmt.format(Date(hit.createdAt))),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

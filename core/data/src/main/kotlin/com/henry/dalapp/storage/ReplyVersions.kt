@@ -25,13 +25,13 @@ data class ReplyVersion(
 data class RegenerationDraft(val questionId: String, val messages: List<AgentMessage>)
 
 fun latestReplaceableQuestion(messages: List<AgentMessage>): AgentMessage? =
-    messages.latestReplaceableQuestionIndex(AgentMessage::role)?.let(messages::get)
+    messages.latestReplaceableQuestionIndex()?.let(messages::get)
 
-internal fun <T> List<T>.latestReplaceableQuestionIndex(role: (T) -> MessageRole?): Int? {
-    val index = indexOfLast { role(it) == MessageRole.USER }
-    if (index < 0) return null
+internal fun List<AgentMessage>.latestReplaceableQuestionIndex(): Int? {
+    val index = indexOfLast { it.role == MessageRole.USER }
+    if (index < 0 || this[index].delegationSource != null) return null
     return index.takeIf {
-        subList(index + 1, size).any { row -> role(row) in replaceableReplyRoles }
+        subList(index + 1, size).any { row -> row.role in replaceableReplyRoles }
     }
 }
 

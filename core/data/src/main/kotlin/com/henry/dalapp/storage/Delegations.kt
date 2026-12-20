@@ -75,6 +75,10 @@ data class Delegation(
 ) {
     companion object { const val TOOL_NAME = com.henry.dalapp.agent.DELEGATE_TASK_TOOL }
 
+    fun phoneSource(issuer: String) = com.henry.dalapp.agent.DelegationSource(
+        id, ownerId, issuer, com.henry.dalapp.agent.DelegationDevice.PHONE,
+    )
+
     internal fun archived(): Delegation = if (!status.active) this else
         copy(status = DelegationStatus.INTERRUPTED, detail = INTERRUPTED_DETAIL)
 

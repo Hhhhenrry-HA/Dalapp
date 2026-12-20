@@ -226,6 +226,18 @@ class GoogleProtocolAndCapabilitiesTest {
     }
 
     @Test
+    fun newModelUses32kOutputUnlessOverridden() {
+        val profile = ProviderProfile(name = "Gemini", provider = ProviderType.GOOGLE)
+        val model = ModelCapabilitiesInference.inferProviderModel("gemini-2.5-pro")
+        fun outputLimit(item: ProviderModel) = GoogleGeminiAdapter.buildBody(
+            LlmChatRequest(profile.toPreset(item), "", listOf(AgentMessage(role = MessageRole.USER, content = "Hi"))),
+        ).getValue("generationConfig").jsonObject.getValue("maxOutputTokens")
+
+        assertEquals(JsonPrimitive(32_000), outputLimit(model))
+        assertEquals(JsonPrimitive(16_384), outputLimit(model.copy(maxOutputTokens = 16_384)))
+    }
+
+    @Test
     fun modelCapabilitiesInferenceDefaultsTo256KAndDistinguishesVision() {
         val gemini = ModelCapabilitiesInference.inferProviderModel("gemini-2.5-pro")
         assertEquals(256_000, gemini.contextLength)

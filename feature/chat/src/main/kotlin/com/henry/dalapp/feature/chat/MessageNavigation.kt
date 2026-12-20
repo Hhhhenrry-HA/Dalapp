@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListState
 import com.henry.dalapp.ui.components.JumpToLatest
 import com.henry.dalapp.ui.components.jumpToTranscriptEnd
@@ -74,9 +75,11 @@ internal class LocalMessageNavigation(
 
     val gestureModifier = Modifier.nestedScroll(object : NestedScrollConnection {
         override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-            if (source == NestedScrollSource.UserInput && consumed.y != 0f) {
-                returning = false
-                followEnd = false
+            val userInput = source == NestedScrollSource.UserInput
+            if (userInput && consumed.y > 0f) returning = false
+            // A fling also traverses the end during a scroll step, before it becomes idle.
+            if (consumed.y < 0f || (userInput && consumed.y > 0f)) {
+                followEnd = followAfterTranscriptScroll(followEnd, consumed.y, listState.canScrollForward)
             }
             return Offset.Zero
         }
@@ -87,11 +90,16 @@ internal class LocalMessageNavigation(
 internal fun readingAnchor(saved: ReadingPosition?, explicitOpen: Boolean, anchorIndex: Int): Int? =
     anchorIndex.takeIf { !explicitOpen && saved != null && !saved.atEnd && it >= 0 }
 
-private fun LazyListState.endOverflow(lastId: String): Int? {
-    val layout = layoutInfo
-    val last = layout.visibleItemsInfo.lastOrNull()?.takeIf { it.key == lastId } ?: return null
-    return (last.offset + last.size + layout.afterContentPadding - layout.viewportEndOffset).coerceAtLeast(0)
+// The user can reach the end just before the next streamed layout pushes the tail down again.
+internal fun followAfterTranscriptScroll(following: Boolean, consumedY: Float, canScrollForward: Boolean): Boolean = when {
+    consumedY > 0f -> false // Dragging toward older messages in our non-reversed list.
+    consumedY < 0f && !canScrollForward -> true
+    else -> following
 }
+
+internal fun transcriptNeedsFollow(
+    following: Boolean, rowCount: Int, measuredRowCount: Int, canScrollForward: Boolean,
+): Boolean = following && rowCount > 0 && measuredRowCount == rowCount && canScrollForward
 
 // A draft may temporarily overlap the matching committed row. Only its id matters here,
 // not the text that continues to change while the model is streaming.
@@ -140,6 +148,7 @@ internal fun rememberMessageNavigation(
     val currentTimeline by rememberUpdatedState(timeline)
     val reply by rememberUpdatedState(remember(timeline, turnFinished) { timeline.completedReply(turnFinished) })
     val currentSearch by rememberUpdatedState(searchMessageId)
+    val currentAutoScroll by rememberUpdatedState(autoScroll)
     val searchLanded by rememberUpdatedState(onSearchLanded)
     LaunchedEffect(navigation, explicitOpen) {
         if (navigation.ready && !explicitOpen) return@LaunchedEffect
@@ -194,22 +203,23 @@ internal fun rememberMessageNavigation(
     }
 
     LaunchedEffect(navigation, autoScroll) {
-        snapshotFlow {
-            val messagesNow = currentMessages
-            messagesNow.lastOrNull()?.takeIf {
-                navigation.ready && autoScroll && navigation.followEnd && currentSearch == null &&
-                    !navigation.returning && list.layoutInfo.totalItemsCount > 0 && !list.isScrollInProgress
-            }?.let { last ->
-                val index = messagesNow.lastIndex
-                val overflow = list.endOverflow(last.id)
-                if (overflow != 0 && (overflow != null || list.layoutInfo.totalItemsCount == messagesNow.size)) {
-                    Triple(index, last.id, overflow)
-                } else null
+        if (!autoScroll) return@LaunchedEffect
+        fun followLayout(): LazyListLayoutInfo? {
+            val layout = list.layoutInfo
+            val following = navigation.ready && navigation.followEnd && currentSearch == null &&
+                !navigation.returning && !list.isScrollInProgress
+            return layout.takeIf {
+                it.visibleItemsInfo.isNotEmpty() &&
+                    transcriptNeedsFollow(following, currentMessages.size, it.totalItemsCount, list.canScrollForward)
             }
-        }.collect { target ->
-            if (target != null && navigation.followEnd && currentSearch == null) {
-                // A higher-priority user drag can cancel the scroll without ending the collector.
-                coroutineScope { launch { list.jumpToTranscriptEnd(target.first) }.join() }
+        }
+        // Each measure can move the end, even with the same row ID, count and overflow.
+        snapshotFlow { followLayout() }.collect { layout ->
+            if (layout != null) {
+                // Recheck after suspension. A higher-priority user drag can cancel the child, not the observer.
+                coroutineScope {
+                    launch { followLayout()?.let { list.jumpToTranscriptEnd(it.totalItemsCount - 1) } }.join()
+                }
             }
         }
     }
@@ -239,7 +249,8 @@ internal fun rememberMessageNavigation(
         val index = list.firstVisibleItemIndex
         val anchor = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }?.key as? String
         if (!navigation.ready || anchor == null || currentMessages.getOrNull(index)?.id != anchor) return null
-        return ReadingPosition(anchor, index, list.firstVisibleItemScrollOffset, !list.canScrollForward, navigation.seenReply)
+        val atEnd = !list.canScrollForward || (navigation.followEnd && currentAutoScroll && currentSearch == null)
+        return ReadingPosition(anchor, index, list.firstVisibleItemScrollOffset, atEnd, navigation.seenReply)
     }
     LaunchedEffect(navigation) {
         snapshotFlow {

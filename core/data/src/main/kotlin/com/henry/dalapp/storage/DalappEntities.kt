@@ -72,6 +72,7 @@ data class MessageEntity(
     val isError: Boolean = false,
     val translation: String? = null,
     val compactionJson: String? = null,
+    val delegationSourceJson: String? = null,
 )
 
 @Entity(tableName = "provider_profiles")
@@ -186,6 +187,7 @@ data class MessageSearchHit(
     val role: String,
     val content: String,
     val createdAt: Long,
+    val delegated: Boolean,
 )
 
 fun MessageEntity.toDomain(): AgentMessage = AgentMessage(
@@ -206,6 +208,7 @@ fun MessageEntity.toDomain(): AgentMessage = AgentMessage(
     isStreaming = false,
     translation = translation,
     compaction = compactionJson?.let { AgentJson.decodeFromString<com.henry.dalapp.agent.CompactionRecord>(it) },
+    delegationSource = delegationSourceJson?.let { AgentJson.decodeFromString<com.henry.dalapp.agent.DelegationSource>(it) },
 )
 
 fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity = MessageEntity(
@@ -227,6 +230,7 @@ fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity 
     isError = isError,
     translation = translation,
     compactionJson = compaction?.let { AgentJson.encodeToString(it) },
+    delegationSourceJson = delegationSource?.let { AgentJson.encodeToString(it) },
 )
 
 fun ProviderProfileEntity.toDomain(models: List<ProviderModel>): ProviderProfile = ProviderProfile(
@@ -307,16 +311,16 @@ private data class SshAssistantGrant(val version: Int, val hostKey: String, val 
 private fun String?.decodeAssistantGrant(): SshAssistantGrant? {
     if (this == null) return null
     return try {
-        Json.decodeFromString<SshAssistantGrant>(this).takeIf { it.version == 1 }
+        Json.decodeFromString<SshAssistantGrant>(this).takeIf { it.version == 1 && it.assistantIds.none(String::isBlank) }
     } catch (_: SerializationException) {
         null
     }
 }
 
-internal fun SshEnvironmentEntity.withoutAssistantGrant(assistantId: String): SshEnvironmentEntity {
+internal fun SshEnvironmentEntity.retainingGrants(keep: (String) -> Boolean): SshEnvironmentEntity {
     val grant = assistantGrant.decodeAssistantGrant() ?: return this
-    if (assistantId !in grant.assistantIds) return this
-    val remaining = grant.assistantIds - assistantId
+    val remaining = grant.assistantIds.filterTo(sortedSetOf(), keep)
+    if (remaining == grant.assistantIds) return this
     return copy(assistantGrant = if (remaining.isEmpty()) null else Json.encodeToString(grant.copy(assistantIds = remaining)))
 }
 

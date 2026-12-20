@@ -56,7 +56,7 @@ enum class ApprovalMode(val labelZh: String, val descZh: String) {
 }
 
 const val DEFAULT_MODEL_CONTEXT_LENGTH: Int = 256_000
-const val DEFAULT_MODEL_MAX_OUTPUT_TOKENS: Int = 16_384
+const val DEFAULT_MODEL_MAX_OUTPUT_TOKENS: Int = 32_000
 
 @Serializable
 data class ProviderModel(
@@ -227,6 +227,9 @@ data class AgentMessage(
     val isStreaming: Boolean = false,
     val translation: String? = null,
     val compaction: CompactionRecord? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val delegationSource: DelegationSource? = null,
 ) {
     fun hasVisibleText(): Boolean = content.isNotBlank()
 }

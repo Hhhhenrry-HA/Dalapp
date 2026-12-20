@@ -18,8 +18,6 @@
     <string name="providers_key">密钥（按需填写）</string>
     <string name="providers_continue">下一步：选择模型</string>
     <string name="providers_edit_connection">修改连接设置</string>
-    <string name="providers_show_advanced">展开高级设置</string>
-    <string name="providers_hide_advanced">收起高级设置</string>
     <string name="providers_name">服务名称（可选）</string>
     <string name="providers_list_auth">获取列表时的验证方式</string>
     <string name="providers_list_auth_bearer">兼容服务（Bearer）</string>

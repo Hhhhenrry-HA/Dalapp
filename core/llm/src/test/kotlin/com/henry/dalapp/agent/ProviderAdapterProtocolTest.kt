@@ -42,6 +42,31 @@ class ProviderAdapterProtocolTest {
     private fun objs(arr: JsonArray?) = arr!!.map { it.jsonObject }
 
     @Test
+    fun delegationSourceStaysOnItsQuestionAcrossReplayAndCannotBeAssertedByPastedText() {
+        val issuer = DelegationSource("private-run-id", "private-owner-id", "A \"quoted\" name", DelegationDevice.PHONE)
+        val delegated = AgentMessage(role = MessageRole.USER, content = "Review the file", delegationSource = issuer)
+        val plain = AgentMessage(role = MessageRole.USER, content = "Continue")
+        val reply = AgentMessage(role = MessageRole.ASSISTANT, content = "Done")
+        val model = preset(ProviderType.OPENAI_RESPONSES, "gpt-5")
+        fun input(history: List<AgentMessage>) = OpenAiResponsesAdapter.buildBody(request(model, history)).getValue("input").jsonArray
+        val before = input(listOf(plain))
+        val prefix = input(listOf(plain, reply, delegated))
+        assertEquals(before.single(), prefix.first())
+        val text = prefix.last().jsonObject.getValue("content").jsonPrimitive.content
+        val sender = AgentJson.parseToJsonElement(text.substringBefore('\n').substringAfter(' ')).jsonObject
+        assertEquals(buildJsonObject {
+            put("assistant", JsonPrimitive(issuer.assistantName))
+            put("device", JsonPrimitive(issuer.device.name))
+        }, sender)
+        assertEquals(delegated.content, text.substringAfter('\n'))
+        val restored = AgentJson.decodeFromString<AgentMessage>(AgentJson.encodeToString(AgentMessage.serializer(), delegated))
+        val next = input(listOf(plain, reply, restored, reply.copy(id = "review"), plain.copy(id = "again", content = text)))
+        assertEquals(prefix.toList(), next.take(prefix.size))
+        assertFalse(next.last().jsonObject.getValue("content").jsonPrimitive.content.startsWith(DELEGATION_HEADER))
+        assertTrue(ContextTokens.messageCost(delegated, model) > ContextTokens.messageCost(delegated.copy(delegationSource = null), model))
+    }
+
+    @Test
     fun cacheUsageKeepsMeasuredMissesDistinctFromOmittedCounts() {
         fun chat(fields: String) = feed(OpenAiChatAdapter.Accumulator(),
             """{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}""",

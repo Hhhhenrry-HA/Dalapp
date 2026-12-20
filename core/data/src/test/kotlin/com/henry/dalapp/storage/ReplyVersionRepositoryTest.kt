@@ -1,7 +1,6 @@
 package com.henry.dalapp.storage
 
 import android.content.Context
-import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.HistoryProjector
@@ -30,13 +29,13 @@ import java.io.File
 @Config(sdk = [36])
 class ReplyVersionRepositoryTest {
     private lateinit var context: Context
-    private lateinit var db: DalappDatabase
+    private lateinit var db: LocalDatabases
     private lateinit var repo: DalappRepository
 
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
-        db = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build()
+        db = memoryDatabases(context)
         repo = repository(db, context.cacheDir.resolve("original"))
     }
 
@@ -81,7 +80,7 @@ class ReplyVersionRepositoryTest {
         val archive = repo.observeReplyVersions(id).first().getValue(latest.id).single()
         assertEquals(listOf(previousReply, afterQuestion), archive.messages)
         assertFalse(archive.interrupted)
-        assertEquals(listOf(id), db.conversationDao().getAll().map { it.id })
+        assertEquals(listOf(id), db.main.conversationDao().getAll().map { it.id })
 
         checkNotNull(repo.beginRegeneration(id, latest.id, newReply.id))
         val emptyDraft = checkNotNull(repo.observeRegenerationDraft(id).first())
@@ -136,7 +135,7 @@ class ReplyVersionRepositoryTest {
         assertTrue(file.exists())
         val bytes = ByteArrayOutputStream().also { repo.backupManager.export(it, includeSecrets = false) }.toByteArray()
 
-        val restoredDb = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build()
+        val restoredDb = memoryDatabases(context)
         try {
             val restored = repository(restoredDb, context.cacheDir.resolve("restored"))
             restored.backupManager.import(ByteArrayInputStream(bytes))
@@ -153,8 +152,8 @@ class ReplyVersionRepositoryTest {
         }
     }
 
-    private fun repository(database: DalappDatabase, root: File) = DalappRepository(
-        database, AssistantDirectories(root.resolve("assistants"), database.memoryDao()),
+    private fun repository(database: LocalDatabases, root: File) = DalappRepository(
+        database, AssistantDirectories(root.resolve("assistants"), database.main.memoryDao()),
         root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")),
     )
 
@@ -180,7 +179,7 @@ class ReplyVersionRepositoryTest {
         assertTrue(runCatching { repo.saveSummary(id, summary) }.exceptionOrNull() is DalappRepository.HistoryChanged)
         assertEquals(expected, repo.getMessages(id))
         assertEquals(draft, repo.loadDrafts().single())
-        assertFalse(db.localChatDao().isRunning(id))
+        assertFalse(db.main.localChatDao().isRunning(id))
     }
 
     @Test

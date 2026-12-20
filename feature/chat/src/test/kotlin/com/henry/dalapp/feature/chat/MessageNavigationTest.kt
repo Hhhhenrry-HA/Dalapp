@@ -4,7 +4,9 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolCall
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MessageNavigationTest {
@@ -52,5 +54,22 @@ class MessageNavigationTest {
 
     @Test fun returningFromSettingsPreservesDeliberateReadingPosition() {
         assertEquals(37, readingAnchor(saved, false, 37))
+    }
+
+    @Test fun theSameReplyBecomingTallerNeedsFollowingAfterLayout() {
+        assertFalse(transcriptNeedsFollow(following = true, rowCount = 6, measuredRowCount = 6, canScrollForward = false))
+        assertTrue(transcriptNeedsFollow(following = true, rowCount = 6, measuredRowCount = 6, canScrollForward = true))
+        assertFalse(transcriptNeedsFollow(following = true, rowCount = 7, measuredRowCount = 6, canScrollForward = true))
+        assertTrue(transcriptNeedsFollow(following = true, rowCount = 7, measuredRowCount = 7, canScrollForward = true))
+    }
+
+    @Test fun readingHistoryPausesFollowingUntilTheUserReachesTheEnd() {
+        var following = followAfterTranscriptScroll(following = true, consumedY = 60f, canScrollForward = true)
+        assertFalse(transcriptNeedsFollow(following, rowCount = 6, measuredRowCount = 6, canScrollForward = true))
+        following = followAfterTranscriptScroll(following, consumedY = -30f, canScrollForward = true)
+        assertFalse(transcriptNeedsFollow(following, rowCount = 6, measuredRowCount = 6, canScrollForward = true))
+        following = followAfterTranscriptScroll(following, consumedY = -30f, canScrollForward = false)
+        // The tail can grow again before the list becomes idle.
+        assertTrue(transcriptNeedsFollow(following, rowCount = 6, measuredRowCount = 6, canScrollForward = true))
     }
 }

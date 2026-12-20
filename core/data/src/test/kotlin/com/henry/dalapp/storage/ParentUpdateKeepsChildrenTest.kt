@@ -1,7 +1,6 @@
 package com.henry.dalapp.storage
 
 import android.content.Context
-import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageAttachment
@@ -26,14 +25,11 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36])
 class ParentUpdateKeepsChildrenTest {
 
-    private lateinit var db: DalappDatabase
+    private lateinit var db: LocalDatabases
 
     @Before
     fun setUp() {
-        db = Room.inMemoryDatabaseBuilder(
-            ApplicationProvider.getApplicationContext<Context>(),
-            DalappDatabase::class.java,
-        ).allowMainThreadQueries().build()
+        db = memoryDatabases(ApplicationProvider.getApplicationContext())
     }
 
     @After
@@ -41,7 +37,7 @@ class ParentUpdateKeepsChildrenTest {
 
     @Test
     fun updatingConversationKeepsMessages() = runTest {
-        val dao = db.conversationDao()
+        val dao = db.main.conversationDao()
         val repo = localRepo()
         val owner = repo.ensureAssistant()
         val question = AgentMessage(id = "u1", role = MessageRole.USER, content = "你好啊")
@@ -63,7 +59,7 @@ class ParentUpdateKeepsChildrenTest {
         val question = AgentMessage(id = "shared-id", role = MessageRole.USER, content = "original")
         repo.submit(owner, question)
         repo.completeRun(owner)
-        val dao = db.conversationDao()
+        val dao = db.main.conversationDao()
         val log = ConversationEntity("run-log", "Task run", journalHomeKey = java.util.UUID.randomUUID().toString())
         val failed = runCatching { dao.startConversation(log, listOf(question.toEntity(log.id, 0))) }
         assertEquals(true, failed.isFailure)
@@ -76,7 +72,7 @@ class ParentUpdateKeepsChildrenTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val root = context.cacheDir
         val files = AttachmentStore(root.resolve("attachments"))
-        val repo = DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.memoryDao()),
+        val repo = DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.main.memoryDao()),
             root.resolve("skills"), AppPreferencesStore(context), files)
         val file = files.fileFor("att_shared.txt").apply { writeText("sample") }
         val attachment = MessageAttachment(name = file.name, mimeType = "text/plain", localPath = file.path)
@@ -101,7 +97,7 @@ class ParentUpdateKeepsChildrenTest {
     fun deletingToolBatchLeavesLaterReceiptWithReusedId() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val root = context.cacheDir
-        val repo = DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.memoryDao()),
+        val repo = DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.main.memoryDao()),
             root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
         val owner = repo.ensureAssistant()
         val call = ToolCall("local", "write", "{}", providerId = "reused")
@@ -121,7 +117,7 @@ class ParentUpdateKeepsChildrenTest {
 
     @Test
     fun updatingProviderProfileKeepsModels() = runTest {
-        val dao = db.providerProfileDao()
+        val dao = db.services.providerProfileDao()
         val profile = ProviderProfileEntity(
             id = "p1", name = "中转", provider = "ANTHROPIC", baseUrl = "https://example.invalid",
             apiKey = "", modelListAuth = "BEARER", updatedAt = 1,
@@ -143,7 +139,7 @@ class ParentUpdateKeepsChildrenTest {
     private fun localRepo(): DalappRepository {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val root = context.cacheDir
-        return DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.memoryDao()),
+        return DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.main.memoryDao()),
             root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
     }
 

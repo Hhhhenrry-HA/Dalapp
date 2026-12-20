@@ -12,6 +12,7 @@ import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
+import java.nio.file.Path
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFileAttributeView
@@ -69,17 +70,17 @@ internal fun ByteArray.fileText(): String {
     }
 }
 
-internal class LocalFiles(rootDir: File) : FileBackend {
-    private val root = rootDir.also {
-        require(!Files.isSymbolicLink(it.toPath())) { "Workspace root cannot be a link" }
-    }.canonicalFile.toPath()
+internal class LocalFiles(rootDir: Path, private val kind: EnvironmentKind = EnvironmentKind.LOCAL_WORKSPACE) : FileBackend {
+    private val root: Path
     private val rootKey: Any?
     init {
-        Files.createDirectories(root)
+        require(!Files.isSymbolicLink(rootDir)) { "Workspace root cannot be a link" }
+        Files.createDirectories(rootDir)
+        root = rootDir.toRealPath()
         rootKey = Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
     }
 
-    private fun resolve(path: String): java.nio.file.Path {
+    private fun resolve(path: String): Path {
         val attrs = Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
         if (!attrs.isDirectory || attrs.fileKey() != rootKey) throw SecurityException("Workspace root changed")
         var target = root
@@ -92,7 +93,7 @@ internal class LocalFiles(rootDir: File) : FileBackend {
         return target
     }
 
-    private fun entry(path: String, target: java.nio.file.Path): FileEntry {
+    private fun entry(path: String, target: Path): FileEntry {
         val attr = Files.readAttributes(target, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
         val mode = if (Files.getFileAttributeView(target, PosixFileAttributeView::class.java, NOFOLLOW_LINKS) != null)
             Files.getPosixFilePermissions(target, NOFOLLOW_LINKS).fold(0) { bits, permission -> bits or (1 shl permission.ordinal) } else 0
@@ -128,12 +129,15 @@ internal class LocalFiles(rootDir: File) : FileBackend {
     override suspend fun rename(from: String, to: String) {
         val source = resolve(from)
         val destination = resolve(to)
-        if (entry(from, source).directory) {
-            if (Files.exists(destination, NOFOLLOW_LINKS)) throw java.nio.file.FileAlreadyExistsException(to)
-            // Never fall back to copying and recursively deleting a tree across mount points.
+        val directory = entry(from, source).directory
+        if (directory || kind == EnvironmentKind.LOCAL_WORKSPACE) {
+            // Android's private roots have a single writer under FileSpace.exclusive. Hard links
+            // aren't required there. ATOMIC_MOVE can replace a target, so require confirmed absence
+            // under that same lock. Never fall back to a copy across filesystems.
+            if (!Files.notExists(destination, NOFOLLOW_LINKS)) throw java.nio.file.FileAlreadyExistsException(to)
             Files.move(source, destination, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
         } else {
-            // Both roots are private app storage. link(2) fails if a destination appeared, or devices differ.
+            // Server files can have writers outside the space lock. Keep exclusive publication.
             Files.createLink(destination, source)
             Files.delete(source)
         }
@@ -203,7 +207,10 @@ class FileSpace internal constructor(
     }
 
     companion object {
-        fun markdown(root: File, updateIndex: suspend (Map<String, String?>) -> Unit): FileSpace =
-            FileSpace(LocalFiles(root), updateIndex = updateIndex)
+        fun markdown(
+            root: File,
+            kind: EnvironmentKind = EnvironmentKind.LOCAL_WORKSPACE,
+            updateIndex: suspend (Map<String, String?>) -> Unit,
+        ): FileSpace = FileSpace(LocalFiles(root.toPath(), kind), updateIndex = updateIndex)
     }
 }

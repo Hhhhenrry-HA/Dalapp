@@ -12,6 +12,7 @@ import androidx.room.withTransaction
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.storage.ConversationEntity
 import com.henry.dalapp.storage.DalappDatabase
+import com.henry.dalapp.storage.SshEnvironmentDao
 import com.henry.dalapp.storage.toDomain
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -149,6 +150,7 @@ internal interface TaskDao {
 /** The plan and its consumed occurrence are persisted before the caller can start a task. */
 class TaskStore internal constructor(
     private val db: DalappDatabase,
+    private val sshDevices: SshEnvironmentDao,
     private val writeMutex: Mutex,
     // The repo drops database references inside our transaction and returns post-commit file cleanup.
     private val removeJournals: suspend (List<String>) -> (suspend () -> Unit),
@@ -196,7 +198,7 @@ class TaskStore internal constructor(
             throw TaskTargetUnavailable(TaskTargetIssue.ASSISTANT_MISSING)
         }
         val id = spec.workspaceId ?: return
-        val ssh = db.sshEnvironmentDao().findById(id)?.toDomain()
+        val ssh = sshDevices.findById(id)?.toDomain()
             ?: throw TaskTargetUnavailable(TaskTargetIssue.DEVICE_MISSING)
         if (!ssh.allowsAssistant(owner)) throw TaskTargetUnavailable(TaskTargetIssue.DEVICE_NOT_AUTHORIZED)
     }

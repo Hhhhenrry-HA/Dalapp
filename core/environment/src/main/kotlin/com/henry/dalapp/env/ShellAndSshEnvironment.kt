@@ -490,9 +490,12 @@ class SshRemoteWorkspace(
         withSftp { channel -> archive.inputStream().use { channel.put(it, path) } }
     }
 
+    internal suspend fun dalappExec(command: String, input: ByteArray?, timeoutMs: Long): String =
+        dalappExec(command, input, timeoutMs) { connect -> connect() }
+
     internal suspend fun dalappExec(
         command: String, input: ByteArray?, timeoutMs: Long,
-        admit: suspend (suspend () -> Unit) -> Unit = { it() },
+        admit: suspend (suspend () -> Unit) -> Unit,
     ): String {
         var opened: ChannelExec? = null
         val stdout = DalappOutput()

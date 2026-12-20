@@ -67,10 +67,13 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
     fun openRpc(): RpcConnection = RpcConnection(workspace())
 
     class RpcConnection internal constructor(private val host: SshRemoteWorkspace) : java.io.Closeable {
+        suspend fun rpc(request: JsonObject, responseTimeoutMs: Long = 120_000L): JsonObject =
+            rpc(request, responseTimeoutMs) { connect -> connect() }
+
         suspend fun rpc(
             request: JsonObject,
-            responseTimeoutMs: Long = 120_000L,
-            admit: suspend (suspend () -> Unit) -> Unit = { it() },
+            responseTimeoutMs: Long,
+            admit: suspend (suspend () -> Unit) -> Unit,
         ): JsonObject = executeDalappRpc(host, DalappHostScripts.rpc, request, responseTimeoutMs, admit)
 
         override fun close() = host.retireDalappConnection()
@@ -133,7 +136,7 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
         // This is a public readiness probe, not an activation, pairing or execution retry.
         val deadline = System.nanoTime() + 15_000_000_000L
         while (true) {
-            val reply = executeDalappRpc(host, command, request, 120_000L)
+            val reply = executeDalappRpc(host, command, request, 120_000L) { connect -> connect() }
             if (reply["ok"] == JsonPrimitive(true)) return reply
             if (token == null || reply["error"] != JsonPrimitive("UNAVAILABLE") || System.nanoTime() - deadline >= 0) {
                 throw IOException("Dalapp health check failed")
@@ -151,7 +154,7 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
 
 private suspend fun executeDalappRpc(
     host: SshRemoteWorkspace, command: String, request: JsonObject, timeoutMs: Long,
-    admit: suspend (suspend () -> Unit) -> Unit = { it() },
+    admit: suspend (suspend () -> Unit) -> Unit,
 ): JsonObject {
     val input = encodeDalappRpc(request)
     try {

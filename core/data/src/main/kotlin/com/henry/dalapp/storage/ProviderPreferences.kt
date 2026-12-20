@@ -27,6 +27,7 @@ internal class ProviderPreferences(
     private val imageProvider = stringPreferencesKey("image_gen_provider")
     private val imageProfiles = stringPreferencesKey("image_gen_profiles")
     private val mainModel = stringPreferencesKey("image_gen_main_model")
+    // 已并入各渠道档案的旧全局质量键；仅在写入时清除，不再读取（决策 #91）。
     private val quality = stringPreferencesKey("image_gen_quality")
     private val steps = intPreferencesKey("image_gen_nai_steps")
     private val scale = doublePreferencesKey("image_gen_nai_scale")
@@ -52,7 +53,6 @@ internal class ProviderPreferences(
         defaults.copy(
             profiles = saved,
             mainModel = p[mainModel]?.takeIf(String::isNotBlank) ?: defaults.mainModel,
-            quality = p[quality]?.takeIf(String::isNotBlank) ?: defaults.quality,
             novelAiSteps = (p[steps] ?: defaults.novelAiSteps).coerceIn(1, 50),
             novelAiScale = (p[scale] ?: defaults.novelAiScale).coerceIn(0.0, 20.0),
             novelAiSampler = p[sampler]?.takeIf(String::isNotBlank) ?: defaults.novelAiSampler,
@@ -75,7 +75,7 @@ internal class ProviderPreferences(
             p[imageProvider] = image.provider.name
             store(p, imageProfiles, image.syncedProfiles())
             p[mainModel] = image.mainModel
-            p[quality] = image.quality
+            p.remove(quality)
             p[steps] = image.novelAiSteps.coerceIn(1, 50)
             p[scale] = image.novelAiScale.coerceIn(0.0, 20.0)
             p[sampler] = image.novelAiSampler

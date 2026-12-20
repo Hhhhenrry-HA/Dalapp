@@ -58,7 +58,7 @@ enum class ImageGenProvider(
 ) {
     NONE("未启用", "", "", ""),
     GPT_RESPONSES("GPT 绘图", "https://api.openai.com/v1", "gpt-image-2.6-flare", "1024x1024", supportsReferences = true),
-    GEMINI("Gemini 原生", "https://generativelanguage.googleapis.com", "gemini-nano-banana-3", "1K", supportsReferences = true),
+    GEMINI("Gemini 原生", "https://generativelanguage.googleapis.com", "gemini-nano-banana-3", "", supportsReferences = true),
     NOVELAI("NovelAI V5", "https://image.novelai.net/ai/generate-image-stream", "nai-diffusion-5-full", "1216x832", supportsReferences = false),
     COMFLY("Comfly 工作流", "", "", "1024x1024", supportsReferences = false),
     OPENAI("OpenAI Images", "https://api.openai.com/v1", "gpt-image-1", "1024x1024", supportsReferences = false),
@@ -70,13 +70,21 @@ data class ImageGenProviderProfile(
     val apiKey: String = "",
     val model: String = "",
     val size: String = "1024x1024",
+    /** GPT 绘图与 OpenAI Images 的默认质量；空表示服务端默认。 */
+    val quality: String = "",
+    /** GPT 绘图与 OpenAI Images 的默认背景；空表示服务端默认。 */
+    val background: String = "",
+    /** Gemini 默认画面比例；空表示由模型决定。 */
+    val aspectRatio: String = "",
 ) {
     companion object {
         fun defaultsFor(provider: ImageGenProvider): ImageGenProviderProfile = ImageGenProviderProfile(
             baseUrl = provider.defaultBaseUrl,
             apiKey = "",
             model = provider.defaultModel,
-            size = provider.defaultSize.ifEmpty { "1024x1024" },
+            // Gemini 的 size 存分辨率档位，空表示交给模型默认。
+            size = if (provider == ImageGenProvider.GEMINI) "" else provider.defaultSize.ifEmpty { "1024x1024" },
+            quality = if (provider == ImageGenProvider.GPT_RESPONSES) "high" else "",
         )
     }
 }
@@ -89,7 +97,9 @@ data class ImageGenConfig(
     val model: String = "",
     val mainModel: String = "gpt-6-luna",
     val size: String = "1024x1024",
-    val quality: String = "high",
+    val quality: String = "",
+    val background: String = "",
+    val aspectRatio: String = "",
     val novelAiSteps: Int = 28,
     val novelAiScale: Double = 6.0,
     val novelAiSampler: String = "k_euler_ancestral",
@@ -116,16 +126,27 @@ data class ImageGenConfig(
             apiKey = next.apiKey,
             model = next.model,
             size = next.size,
+            quality = next.quality,
+            background = next.background,
+            aspectRatio = next.aspectRatio,
             profiles = saved,
         )
     }
 
     fun syncedProfiles(): Map<ImageGenProvider, ImageGenProviderProfile> =
         if (provider != ImageGenProvider.NONE) {
-            profiles + (provider to ImageGenProviderProfile(baseUrl = baseUrl, apiKey = apiKey, model = model, size = size))
+            profiles + (provider to ImageGenProviderProfile(baseUrl, apiKey, model, size, quality, background, aspectRatio))
         } else {
             profiles
         }
+
+    /**
+     * 设置页默认背景：auto/空交给服务端；默认透明只用于支持透明的格式，
+     * 调用方明确要求 jpeg/gif 时以调用方为准。
+     */
+    internal fun defaultBackgroundFor(format: String): String? =
+        background.trim().takeIf { it.isNotEmpty() && it != "auto" }
+            ?.takeUnless { it == "transparent" && format !in setOf("png", "webp") }
 
     fun withoutSecrets(): ImageGenConfig = copy(
         apiKey = "",
@@ -239,6 +260,11 @@ class ImageGenClient(
             put("prompt", JsonPrimitive(request.prompt))
             put("n", JsonPrimitive(1))
             if (size.isNotBlank()) put("size", JsonPrimitive(size))
+            // 空值和 auto 交给服务端默认，不发送，避免不认识该字段的模型拒绝请求。
+            (request.quality ?: config.quality).trim().takeIf { it.isNotEmpty() && it != "auto" }?.let { put("quality", JsonPrimitive(it)) }
+            (request.background ?: config.defaultBackgroundFor(request.outputFormat?.lowercase(Locale.ROOT) ?: "png"))
+                ?.let { put("background", JsonPrimitive(it)) }
+            request.outputFormat?.let { put("output_format", JsonPrimitive(it.lowercase(Locale.ROOT))) }
         }.toString()
 
         val reqBuilder = Request.Builder()
@@ -312,7 +338,7 @@ class ImageGenClient(
         require(request.referenceFiles.size <= 14) { "Gemini 单次最多支持 14 张参考图" }
 
         val refs = request.referenceFiles.map(::encodeReferenceFile)
-        val body = buildGeminiBody(request, refs)
+        val body = buildGeminiBody(request, refs, config)
 
         val req = Request.Builder()
             .url(url)
@@ -609,14 +635,12 @@ class ImageGenClient(
     }
 
     companion object {
-        private val VALID_GEMINI_ASPECT_RATIOS = setOf(
-            "1:1", "1:4", "4:1", "1:8", "8:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9",
-        )
-        private val VALID_GEMINI_TIERS = setOf("1K", "2K", "4K", "8K")
-        private val VALID_BACKGROUNDS = setOf("auto", "opaque", "transparent")
-        private val VALID_THINKING_LEVELS = setOf("minimal", "medium", "high")
-        private val VALID_GPT_QUALITIES = setOf("auto", "low", "medium", "high", "xhigh", "max")
-        private val VALID_GPT_FORMATS = setOf("png", "jpeg", "webp", "gif")
+        private val VALID_GEMINI_ASPECT_RATIOS = ImageGenChoices.GEMINI_ASPECT_RATIOS.toSet()
+        private val VALID_GEMINI_TIERS = ImageGenChoices.GEMINI_TIERS.toSet()
+        private val VALID_BACKGROUNDS = ImageGenChoices.BACKGROUNDS.toSet()
+        private val VALID_THINKING_LEVELS = ImageGenChoices.GEMINI_THINKING_LEVELS.toSet()
+        private val VALID_GPT_QUALITIES = ImageGenChoices.GPT_QUALITIES.toSet()
+        private val VALID_GPT_FORMATS = ImageGenChoices.GPT_FORMATS.toSet()
         private val WXH_REGEX = Regex("""^([1-9]\d*)x([1-9]\d*)$""")
 
         internal fun buildGptResponsesBody(
@@ -629,7 +653,7 @@ class ImageGenClient(
             val format = request.outputFormat?.lowercase(Locale.ROOT) ?: "png"
             require(format in VALID_GPT_FORMATS) { "GPT 绘图仅支持 png / jpeg / webp / gif 格式" }
             val isGif = format == "gif"
-            val background = request.background?.lowercase(Locale.ROOT)
+            val background = (request.background ?: config.defaultBackgroundFor(format))?.lowercase(Locale.ROOT)
             if (background != null) {
                 require(background in VALID_BACKGROUNDS) { "background 仅支持 auto / opaque / transparent" }
                 require(!(background == "transparent" && format !in setOf("png", "webp"))) {
@@ -755,8 +779,10 @@ class ImageGenClient(
         internal fun buildGeminiBody(
             request: ImageGenRequest,
             refs: List<EncodedReferenceImage>,
+            config: ImageGenConfig = ImageGenConfig(),
         ): JsonObject {
             val imageSize = request.imageSize?.trim()?.takeIf { it.isNotEmpty() }
+                ?: config.size.trim().takeIf { it in VALID_GEMINI_TIERS }
             var isCustomWxH = false
             if (imageSize != null) {
                 if (imageSize !in VALID_GEMINI_TIERS) {
@@ -773,7 +799,9 @@ class ImageGenClient(
                     isCustomWxH = true
                 }
             }
+            // 设置页的默认比例只在调用方没有指定比例、也没有给出自定义宽高时生效。
             val aspectRatio = request.aspectRatio?.trim()?.takeIf { it.isNotEmpty() }
+                ?: config.aspectRatio.trim().takeIf { it.isNotEmpty() && !isCustomWxH }
             if (aspectRatio != null) {
                 require(aspectRatio in VALID_GEMINI_ASPECT_RATIOS) { "不支持的画幅比例：$aspectRatio" }
                 require(!isCustomWxH) { "aspect_ratio 与自定义 宽x高 image_size 互斥" }

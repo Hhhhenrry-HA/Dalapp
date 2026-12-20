@@ -525,8 +525,8 @@ class BackupRestoreTest {
             encrypt = { throw AssertionError("Unchanged profiles must not be encrypted") },
             decrypt = { "" },
         ))
-        noKeys.update { it.copy(imageGen = it.imageGen.copy(quality = "medium")) }
-        assertEquals("medium", noKeys.current().imageGen.quality)
+        noKeys.update { it.copy(imageGen = it.imageGen.copy(mainModel = "main-fixture")) }
+        assertEquals("main-fixture", noKeys.current().imageGen.mainModel)
         val web = WebSearchConfig(WebSearchProvider.EXA, "original-key", maxResults = 8)
             .selectProvider(WebSearchProvider.TAVILY)
         val image = ImageGenConfig(provider = ImageGenProvider.GEMINI, apiKey = "original-image-key")

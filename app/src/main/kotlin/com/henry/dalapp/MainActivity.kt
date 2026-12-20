@@ -52,6 +52,7 @@ import com.henry.dalapp.feature.shell.ShellViewModel
 import com.henry.dalapp.ui.navigation.Route
 import com.henry.dalapp.feature.settings.BackupScreen
 import com.henry.dalapp.feature.settings.ImageGenerationScreen
+import com.henry.dalapp.feature.settings.ImageGenSetupViewModel
 import com.henry.dalapp.feature.settings.DeliverResponseSettingsScreen
 import com.henry.dalapp.feature.settings.WebSearchSettingsScreen
 import com.henry.dalapp.feature.chat.ChatScreen
@@ -546,9 +547,12 @@ class MainActivity : ComponentActivity() {
                 }
                 entry<Route.ImageGeneration> {
                     val vm: AppSettingsViewModel = metroViewModel()
+                    val setup: ImageGenSetupViewModel = metroViewModel()
                     val settings by vm.settings.collectAsStateWithLifecycle()
+                    val testDraw by setup.testDraw.collectAsStateWithLifecycle()
+                    val models by setup.models.collectAsStateWithLifecycle()
                     ImageGenerationScreen(
-                        settings.imageGen, vm::updateImageGeneration, shell::navigateBack,
+                        settings.imageGen, vm::updateImageGeneration, setup, testDraw, models, shell::navigateBack,
                         retryRead = if (settings.imageGenUnavailable) vm::retryProviderSettings else null,
                     )
                 }

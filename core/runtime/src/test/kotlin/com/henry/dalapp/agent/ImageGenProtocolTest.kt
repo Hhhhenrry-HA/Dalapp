@@ -212,6 +212,55 @@ class ImageGenProtocolTest {
     }
 
     @Test
+    fun geminiSettingsDefaultsApplyOnlyWhenCallerOmitsThem() {
+        val cfg = ImageGenConfig(provider = ImageGenProvider.GEMINI, size = "2K", aspectRatio = "16:9")
+        val defaults = ImageGenClient.buildGeminiBody(ImageGenRequest(prompt = "海边"), emptyList(), cfg)
+            .getValue("generationConfig").jsonObject.getValue("imageConfig").jsonObject
+        assertEquals("16:9", defaults["aspectRatio"]!!.jsonPrimitive.content)
+        assertEquals("2K", defaults["imageSize"]!!.jsonPrimitive.content)
+
+        val custom = ImageGenClient.buildGeminiBody(ImageGenRequest(prompt = "海边", imageSize = "1536x768"), emptyList(), cfg)
+            .getValue("generationConfig").jsonObject.getValue("imageConfig").jsonObject
+        assertFalse(custom.containsKey("aspectRatio"))
+        assertEquals("1536x768", custom["imageSize"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun comflyImportGuessesStandardWorkflowMappingThatPatchesCorrectNodes() {
+        // ComfyUI「导出（API）」的默认文生图工作流结构。
+        val workflow = """
+            {
+              "3": {"class_type": "KSampler", "inputs": {"seed": 1, "steps": 20, "cfg": 8, "sampler_name": "euler", "scheduler": "normal",
+                    "denoise": 1, "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]}},
+              "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "model.safetensors"}},
+              "5": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}},
+              "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "pos", "clip": ["4", 1]}},
+              "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "neg", "clip": ["4", 1]}},
+              "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+              "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "ComfyUI", "images": ["8", 0]}}
+            }
+        """.trimIndent()
+        val nodes = ComflyWorkflow.nodes(workflow)
+        val map = ComflyWorkflow.guess(nodes)
+        assertTrue(ComflyWorkflow.isComplete(nodes, map))
+        val mapJson = ComflyWorkflow.writeMap(map)
+        assertEquals(map, ComflyWorkflow.readMap(mapJson))
+
+        val (patched, saveNode) = ImageGenClient.patchComflyGraph(
+            workflowJson = workflow,
+            nodeMapJson = mapJson,
+            defaultSize = "832x1216",
+            request = ImageGenRequest(prompt = "sunlit studio", negative = "blurry"),
+            seed = 7L,
+        )
+        assertEquals("9", saveNode)
+        assertEquals("sunlit studio", patched["6"]!!.jsonObject["inputs"]!!.jsonObject["text"]!!.jsonPrimitive.content)
+        assertEquals("blurry", patched["7"]!!.jsonObject["inputs"]!!.jsonObject["text"]!!.jsonPrimitive.content)
+        assertEquals(832, patched["5"]!!.jsonObject["inputs"]!!.jsonObject["width"]!!.jsonPrimitive.int)
+        assertEquals(7, patched["3"]!!.jsonObject["inputs"]!!.jsonObject["seed"]!!.jsonPrimitive.int)
+    }
+
+    @Test
     fun backendsWithoutReferenceSupportRefuseReferenceImagesInsteadOfDropping() = runTest {
         val client = ImageGenClient(tmp.newFolder("out"))
         val ref = tmp.newFile("ref.png").apply { writeBytes(validPng) }

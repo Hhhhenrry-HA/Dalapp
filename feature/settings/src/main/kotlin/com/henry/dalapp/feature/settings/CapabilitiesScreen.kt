@@ -1,7 +1,5 @@
 package com.henry.dalapp.feature.settings
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,29 +21,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
-import com.henry.dalapp.agent.AgentJson
-import com.henry.dalapp.agent.ImageGenConfig
-import com.henry.dalapp.agent.ImageGenProvider
-import com.henry.dalapp.agent.ImageGenProviderProfile
 import com.henry.dalapp.agent.WebSearchConfig
 import com.henry.dalapp.agent.WebSearchProvider
 import com.henry.dalapp.agent.WebSearchProviderProfile
 import com.henry.dalapp.ui.components.*
 import kotlin.math.roundToInt
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.jsonObject
 
 @Composable
-private fun ProviderReadError(retry: () -> Unit) {
+internal fun ProviderReadError(retry: () -> Unit) {
     SectionCard("暂时无法读取渠道设置", "原有密钥和参数未被覆盖。请重新读取后再编辑。") {
         FilledTonalButton(onClick = retry) { Text("重新读取") }
     }
@@ -93,132 +81,9 @@ fun WebSearchSettingsScreen(
     }
 }
 
-@Composable
-fun ImageGenerationScreen(
-    img: ImageGenConfig,
-    onUpdate: ((ImageGenConfig) -> ImageGenConfig) -> Unit,
-    onBack: () -> Unit,
-    retryRead: (() -> Unit)? = null,
-) {
-    fun editProfile(change: (ImageGenProviderProfile) -> ImageGenProviderProfile) =
-        onUpdate { it.updateProfile(img.provider, change) }
-
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var workflowStatus by remember { mutableStateOf<String?>(null) }
-    val pickWorkflow = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                        ?: error("无法读取所选文件")
-                    AgentJson.parseToJsonElement(text).jsonObject
-                    text
-                }
-            }
-            result.onSuccess { json ->
-                onUpdate { it.copy(comflyWorkflowJson = json) }
-                workflowStatus = null
-            }.onFailure { err ->
-                workflowStatus = "导入失败：${err.message ?: "不是有效的 JSON 工作流"}"
-            }
-        }
-    }
-    SubPageScaffold("图片生成", onBack) { padding ->
-        LazyColumn(Modifier.dalappPageWidth().fillMaxSize().padding(padding), contentPadding = PaddingValues(DalappSpacing.Page)) {
-            item {
-                if (retryRead != null) {
-                    ProviderReadError(retryRead)
-                    return@item
-                }
-                SectionCard("绘图服务", "提示词和使用的参考图会发送给所选服务。各渠道密钥与参数独立保存。") {
-                    ProviderChoices(ImageGenProvider.entries, img.provider, { it.labelZh }) { target ->
-                        workflowStatus = null
-                        onUpdate { it.selectProvider(target) }
-                    }
-                    key(img.provider) {
-                        when (img.provider) {
-                            ImageGenProvider.NONE -> Unit
-
-                            ImageGenProvider.GPT_RESPONSES -> {
-                                PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
-                                SecretField("API Key", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
-                                PlainField("外层主模型", img.mainModel) { v -> onUpdate { it.copy(mainModel = v) } }
-                                PlainField("图像模型", img.model) { v -> editProfile { it.copy(model = v) } }
-                                PlainField("默认尺寸", img.size) { v -> editProfile { it.copy(size = v) } }
-                                PlainField("质量", img.quality) { v -> onUpdate { it.copy(quality = v) } }
-                            }
-
-                            ImageGenProvider.GEMINI -> {
-                                PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
-                                SecretField("API Key", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
-                                PlainField("模型", img.model) { v -> editProfile { it.copy(model = v) } }
-                            }
-
-                            ImageGenProvider.NOVELAI -> {
-                                SecretField("NovelAI Token", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
-                                PlainField("模型", img.model) { v -> editProfile { it.copy(model = v) } }
-                                PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
-                                PlainField("默认尺寸", img.size) { v -> editProfile { it.copy(size = v) } }
-                                NumberField(
-                                    label = "步数",
-                                    value = img.novelAiSteps,
-                                    rangeHint = "请输入 1–50 的整数",
-                                    keyboardType = KeyboardType.Number,
-                                    parse = { s -> s.trim().toIntOrNull()?.takeIf { n -> n in 1..50 } },
-                                ) { n -> onUpdate { it.copy(novelAiSteps = n) } }
-                                NumberField(
-                                    label = "CFG",
-                                    value = img.novelAiScale,
-                                    rangeHint = "请输入 0–20 的数值",
-                                    keyboardType = KeyboardType.Decimal,
-                                    parse = { s -> s.trim().toDoubleOrNull()?.takeIf { d -> d.isFinite() && d in 0.0..20.0 } },
-                                ) { d -> onUpdate { it.copy(novelAiScale = d) } }
-                                PlainField("采样器", img.novelAiSampler) { v -> onUpdate { it.copy(novelAiSampler = v) } }
-                                PlainField("调度器", img.novelAiScheduler) { v -> onUpdate { it.copy(novelAiScheduler = v) } }
-                            }
-
-                            ImageGenProvider.COMFLY -> {
-                                PlainField("服务地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
-                                SecretField("登录凭据（可选）", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
-                                Text("格式为 用户名:密码", style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                PlainField("默认尺寸", img.size) { v -> editProfile { it.copy(size = v) } }
-                                FilledTonalButton(
-                                    onClick = { pickWorkflow.launch(arrayOf("application/json", "text/plain", "*/*")) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(if (img.comflyWorkflowJson.isBlank()) "从文件导入工作流 JSON" else "重新导入工作流 JSON")
-                                }
-                                workflowStatus?.let { status ->
-                                    Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                MultilineField("API 工作流 JSON", img.comflyWorkflowJson, maxLines = 5) { v ->
-                                    onUpdate { it.copy(comflyWorkflowJson = v) }
-                                }
-                                MultilineField("节点映射 JSON", img.comflyNodeMapJson, maxLines = 4) { v ->
-                                    onUpdate { it.copy(comflyNodeMapJson = v) }
-                                }
-                            }
-
-                            ImageGenProvider.OPENAI -> {
-                                PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
-                                SecretField("API Key", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
-                                PlainField("模型", img.model) { v -> editProfile { it.copy(model = v) } }
-                                PlainField("默认尺寸", img.size) { v -> editProfile { it.copy(size = v) } }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /** 数值输入：本地保存文本，允许空串、"1." 等中间状态；能解析且在范围内才回写。 */
 @Composable
-private fun <T : Any> NumberField(
+internal fun <T : Any> NumberField(
     label: String,
     value: T,
     rangeHint: String,
@@ -252,7 +117,7 @@ private fun <T : Any> NumberField(
 }
 
 @Composable
-private fun <T : Any> ProviderChoices(
+internal fun <T : Any> ProviderChoices(
     providers: List<T>, selected: T, label: (T) -> String, onSelect: (T) -> Unit,
 ) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {

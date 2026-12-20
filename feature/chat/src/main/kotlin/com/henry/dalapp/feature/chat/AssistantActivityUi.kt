@@ -128,7 +128,7 @@ internal fun DelegationCards(
 }
 
 @Composable
-private fun DelegationCard(
+internal fun DelegationCard(
     receipt: DelegationReceipt,
     record: Delegation?,
     progress: DelegationProgress?,
@@ -223,23 +223,4 @@ internal fun SelectAssistantPrompt(onOpenDrawer: () -> Unit, onCreate: () -> Uni
             }
         }
     }
-}
-
-@Composable
-internal fun HistoryControls(draft: ChatDraft, canStop: Boolean, onStop: () -> Unit) {
-    if (canStop) TextButton(onClick = onStop) { Text(stringResource(R.string.local_tasks_stop)) }
-    if (draft.text.isBlank() && draft.attachments.isEmpty()) return
-    var showDraft by rememberSaveable(draft.owner) { mutableStateOf(false) }
-    TextButton(onClick = { showDraft = true }) { Text(stringResource(R.string.assistant_history_draft)) }
-    if (showDraft) AlertDialog(
-        onDismissRequest = { showDraft = false },
-        title = { Text(stringResource(R.string.assistant_history_draft)) },
-        text = {
-            Column(Modifier.fillMaxWidth().heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
-                SelectionContainer { Text(draft.text) }
-                MessageAttachmentsView(draft.attachments, alignEnd = false)
-            }
-        },
-        confirmButton = { TextButton(onClick = { showDraft = false }) { Text(stringResource(R.string.tool_close)) } },
-    )
 }

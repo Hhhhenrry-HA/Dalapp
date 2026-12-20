@@ -33,10 +33,10 @@ class ContextTokensTest {
     }
 
     @Test fun `projects checkpoints and notices and excludes local reasoning and usage`() {
-        val checkpoint = AgentMessage(role = MessageRole.CHECKPOINT, content = "Earlier summary")
+        val checkpoint = AgentMessage(role = MessageRole.CHECKPOINT, content = "Earlier summary", compaction = CompactionRecord(100, 40, 1))
         val notice = AgentMessage(role = MessageRole.NOTICE, content = large)
         val assistant = AgentMessage(role = MessageRole.ASSISTANT, content = "Answer")
-        val expected = ContextTokens.estimate(request(chat, checkpoint, user, assistant))
+        val expected = ContextTokens.estimate(request(chat, user.copy(content = "archived"), checkpoint, user, assistant))
         val actual = ContextTokens.estimate(request(chat, user.copy(content = large), checkpoint, notice, user, assistant.copy(
             thoughts = listOf(ThoughtBlock(text = large)), usage = TokenUsage(promptTokens = Int.MAX_VALUE), translation = large,
         )))

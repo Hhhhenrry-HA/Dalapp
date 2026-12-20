@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.henry.dalapp.session.TaskAlerts
+import com.henry.dalapp.ui.navigation.TASK_RUN_NOTIFICATION_PREFIX
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -23,7 +24,9 @@ import kotlinx.coroutines.flow.asStateFlow
 
 internal sealed interface TaskNotificationTarget {
     val sessionId: String
-    data class Local(override val sessionId: String) : TaskNotificationTarget
+    data class Local(override val sessionId: String) : TaskNotificationTarget {
+        val taskRunId = sessionId.takeIf { it.startsWith(TASK_RUN_NOTIFICATION_PREFIX) }?.removePrefix(TASK_RUN_NOTIFICATION_PREFIX)
+    }
     data class Remote(val deviceKey: String, override val sessionId: String) : TaskNotificationTarget
 }
 
@@ -37,6 +40,40 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
     val enabled = _enabled.asStateFlow()
     private val _permission = MutableStateFlow(permitted())
     val permission = _permission.asStateFlow()
+    private val _appVisible = MutableStateFlow(false)
+    val appVisible = _appVisible.asStateFlow()
+
+    // Only unanswered requests can outlive a foreground session. Never queue completed turns.
+    private data class Waiting(val target: TaskNotificationTarget, val kind: TaskNoticeKind, val eventId: String)
+    private val waiting = mutableMapOf<String, Waiting>()
+    data class InAppReminder(val target: TaskNotificationTarget.Local, val title: String)
+    private val _reminders = MutableStateFlow<List<InAppReminder>>(emptyList())
+    val reminders = _reminders.asStateFlow()
+
+    @Synchronized fun setAppVisible(visible: Boolean) {
+        if (_appVisible.value == visible) return
+        _appVisible.value = visible
+        if (!visible) {
+            val outstanding = waiting.values.toList()
+            waiting.clear()
+            for (request in outstanding) post(request.target, request.kind, request.eventId)
+        }
+    }
+
+    @Synchronized fun dismissReminder(item: InAppReminder) { _reminders.value -= item }
+
+    @Synchronized fun forgetPendingDevice(deviceKey: String, sessionId: String? = null) {
+        // Losing observation is not evidence of resolution. Retain deduplication for already posted alerts.
+        waiting.values.removeAll {
+            val remote = it.target as? TaskNotificationTarget.Remote
+            remote != null && remote.deviceKey == deviceKey && (sessionId == null || remote.sessionId == sessionId)
+        }
+    }
+
+    // Do not clear other assistants' unread results, scheduled reminders or unresolved requests.
+    @Synchronized fun chatOpened(sessionId: String) {
+        if (appVisible.value) manager.cancel(chatResultTag(sessionId), 0)
+    }
 
     init {
         // Local approval only exists in the live chat run. A new process has no deferred request to answer.
@@ -56,8 +93,12 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
     @Synchronized fun setEnabled(value: Boolean) {
         prefs.edit().putBoolean("enabled", value).apply()
         _enabled.value = value
-        if (!value) manager.activeNotifications.filter { it.tag?.startsWith(TAG_PREFIX) == true }
-            .forEach { manager.cancel(it.tag, it.id) }
+        if (!value) {
+            waiting.clear()
+            _reminders.value = emptyList()
+            manager.activeNotifications.filter { it.tag?.startsWith(TAG_PREFIX) == true }
+                .forEach { manager.cancel(it.tag, it.id) }
+        }
     }
 
     override fun localCompleted(sessionId: String, runId: String) =
@@ -72,9 +113,9 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
     @SuppressLint("MissingPermission")
     @Synchronized fun post(target: TaskNotificationTarget, kind: TaskNoticeKind, eventId: String,
                            reminder: com.henry.dalapp.tasks.TaskRun? = null) {
-        if (!validTaskId(target.sessionId) || !validTaskId(eventId)) return
+        if (!enabled.value || !validTaskId(target.sessionId) || !validTaskId(eventId)) return
         val tag = noticeTag(target, kind, eventId)
-        if (!enabled.value || !permitted() || tag in seen) return
+        if (tag in seen || !permitted()) return
         val channel = when (kind) {
             TaskNoticeKind.APPROVAL, TaskNoticeKind.INPUT -> ATTENTION
             TaskNoticeKind.FAILURE, TaskNoticeKind.REMOTE_ERROR -> FAILED
@@ -82,29 +123,30 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
             TaskNoticeKind.CHANGE -> CHANGES
             else -> FINISHED
         }
-        if (target is TaskNotificationTarget.Remote && channel == ATTENTION) {
-            // Remember an unresolved slot across document and process restarts.
-            // Persist only bounded opaque tags. A confirmed clear re-arms the slot.
-            val recent = pendingTags()
-            if (tag in recent) return
-            prefs.edit().putString(REMOTE_PENDING_SEEN, (recent + tag).takeLast(128).joinToString(",")).apply()
+        if (appVisible.value) {
+            if (channel == ATTENTION) {
+                // A port can report the same slot many times. Only an outstanding request can
+                // notify on departure, and only once until the explicit dismissal re-arms it.
+                waiting[tag] = Waiting(target, kind, eventId)
+            } else {
+                seen[tag] = Unit
+                if (target is TaskNotificationTarget.Local && target.taskRunId != null) {
+                    _reminders.value += InAppReminder(target, reminder?.title ?: app.getString(titleFor(target, kind)))
+                }
+            }
+            return
         }
+        val remotePending = target is TaskNotificationTarget.Remote && channel == ATTENTION
+        if (remotePending && tag in pendingTags()) return
         ensureChannels()
-        val launch = launchIntent(target, tag)
-        val localApproval = target is TaskNotificationTarget.Local && kind == TaskNoticeKind.APPROVAL
-        val title = when (kind) {
-            TaskNoticeKind.COMPLETION -> R.string.task_notice_completed
-            TaskNoticeKind.FAILURE -> R.string.task_notice_failed
-            TaskNoticeKind.CHANGE -> R.string.task_notice_change
-            TaskNoticeKind.REMINDER -> R.string.task_notice_reminder
-            TaskNoticeKind.REMOTE_ENDED -> R.string.task_notice_remote_ended
-            TaskNoticeKind.REMOTE_ERROR -> R.string.task_notice_remote_error
-            TaskNoticeKind.APPROVAL -> if (localApproval) R.string.generation_approval_title else R.string.task_notice_approval
-            TaskNoticeKind.INPUT -> R.string.task_notice_input
-        }
+        val chatResult = target is TaskNotificationTarget.Local && target.taskRunId == null &&
+            (kind == TaskNoticeKind.COMPLETION || kind == TaskNoticeKind.FAILURE)
+        val slot = if (chatResult) chatResultTag(target.sessionId) else tag
+        val launch = launchIntent(target, slot)
+        val title = titleFor(target, kind)
         val body = when {
-            localApproval -> R.string.generation_approval_body
-            target is TaskNotificationTarget.Local && target.sessionId.startsWith(com.henry.dalapp.ui.navigation.TASK_RUN_NOTIFICATION_PREFIX) -> R.string.task_notice_run_body
+            target is TaskNotificationTarget.Local && kind == TaskNoticeKind.APPROVAL -> R.string.generation_approval_body
+            target is TaskNotificationTarget.Local && target.taskRunId != null -> R.string.task_notice_run_body
             target is TaskNotificationTarget.Local -> R.string.task_notice_local_body
             else -> R.string.task_notice_remote_body
         }
@@ -128,15 +170,30 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
             }
             .build()
         try {
-            manager.notify(tag, 0, notice)
+            manager.notify(slot, 0, notice)
             seen[tag] = Unit
+            // Persist only opaque tags for outstanding remote requests. A confirmed clear re-arms the slot.
+            if (remotePending) prefs.edit().putString(REMOTE_PENDING_SEEN,
+                (pendingTags() + tag).takeLast(128).joinToString(",")).apply()
         } catch (_: SecurityException) {
             // Android may revoke permission after the check.
         }
     }
 
+    private fun titleFor(target: TaskNotificationTarget, kind: TaskNoticeKind) = when (kind) {
+        TaskNoticeKind.COMPLETION -> R.string.task_notice_completed
+        TaskNoticeKind.FAILURE -> R.string.task_notice_failed
+        TaskNoticeKind.CHANGE -> R.string.task_notice_change
+        TaskNoticeKind.REMINDER -> R.string.task_notice_reminder
+        TaskNoticeKind.REMOTE_ENDED -> R.string.task_notice_remote_ended
+        TaskNoticeKind.REMOTE_ERROR -> R.string.task_notice_remote_error
+        TaskNoticeKind.APPROVAL -> if (target is TaskNotificationTarget.Local) R.string.generation_approval_title else R.string.task_notice_approval
+        TaskNoticeKind.INPUT -> R.string.task_notice_input
+    }
+
     @Synchronized fun dismiss(target: TaskNotificationTarget, kind: TaskNoticeKind, eventId: String) {
         val tag = noticeTag(target, kind, eventId)
+        waiting.remove(tag)
         if (target is TaskNotificationTarget.Remote && (kind == TaskNoticeKind.APPROVAL || kind == TaskNoticeKind.INPUT)) {
             seen.remove(tag)
             val recent = pendingTags()
@@ -212,6 +269,8 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
         private const val ATTENTION = "task_attention"
         private const val TAG_PREFIX = "task-notice:"
         private const val LOCAL_APPROVAL_TAG_PREFIX = "${TAG_PREFIX}local-approval:"
+
+        private fun chatResultTag(sessionId: String) = "${TAG_PREFIX}chat:${taskDeviceKey(sessionId)}"
 
         private fun noticeTag(target: TaskNotificationTarget, kind: TaskNoticeKind, eventId: String): String {
             val owner = (target as? TaskNotificationTarget.Remote)?.deviceKey.orEmpty()

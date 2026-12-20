@@ -62,18 +62,13 @@ private fun toolActionName(name: String): String = when (name) {
     ToolNames.READ -> stringResource(R.string.tool_read)
     ToolNames.READ_IMAGE -> stringResource(R.string.tool_read_image)
     ToolNames.WRITE -> stringResource(R.string.tool_write)
-    ToolNames.EDIT -> stringResource(R.string.tool_edit)
     ToolNames.APPLY_PATCH -> stringResource(R.string.tool_apply_patch)
     ToolNames.MOVE -> stringResource(R.string.tool_move)
     ToolNames.DELETE -> stringResource(R.string.tool_delete)
-    ToolNames.LS, ToolNames.LIST_DIR -> stringResource(R.string.tool_list_dir)
+    ToolNames.LS -> stringResource(R.string.tool_list_dir)
     ToolNames.GLOB -> stringResource(R.string.tool_glob)
     ToolNames.GREP -> stringResource(R.string.tool_grep)
     ToolNames.SHELL -> stringResource(R.string.tool_shell)
-    ToolNames.MEMORY_LIST -> stringResource(R.string.tool_memory_list)
-    ToolNames.MEMORY_READ -> stringResource(R.string.tool_memory_read)
-    ToolNames.MEMORY_WRITE -> stringResource(R.string.tool_memory_write)
-    ToolNames.MEMORY_SEARCH -> stringResource(R.string.tool_memory_search)
     SKILL_READ_TOOL_NAME -> stringResource(R.string.tool_skill_read)
     com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME -> stringResource(R.string.tool_skill_save)
     com.henry.dalapp.agent.WEB_SEARCH_TOOL -> stringResource(R.string.tool_web_search)
@@ -139,11 +134,8 @@ internal fun isFileTool(name: String): Boolean = when (name) {
 
 internal fun isWorkspaceTool(name: String): Boolean = isFileTool(name) || name == ToolNames.SHELL
 
-internal fun isLocalMemoryTool(name: String, args: JsonObject?, receipt: JsonObject? = null): Boolean = when (name) {
-    // Legacy saved memory calls did not have scope. These names remain readable in history.
-    ToolNames.MEMORY_LIST, ToolNames.MEMORY_READ, ToolNames.MEMORY_WRITE, ToolNames.MEMORY_SEARCH -> true
-    else -> isFileTool(name) && (receipt?.text("scope") ?: args?.text("scope")) == MEMORY_SCOPE
-}
+internal fun isLocalMemoryTool(name: String, args: JsonObject?, receipt: JsonObject? = null): Boolean =
+    isFileTool(name) && (receipt?.text("scope") ?: args?.text("scope")) == MEMORY_SCOPE
 
 internal data class WorkspaceToolTarget(val id: String, val recordedName: String?)
 
@@ -226,8 +218,7 @@ internal fun FileChange.label(): String = if (effect == FileEffect.MOVE && desti
 /** Only historical/established display names, never a full path or arbitrary argument. */
 internal fun ToolStep.target(): String? {
     val field = when (name) {
-        ToolNames.READ, ToolNames.WRITE, ToolNames.EDIT, ToolNames.LIST_DIR,
-        ToolNames.MEMORY_READ, ToolNames.MEMORY_WRITE -> "path"
+        ToolNames.READ, ToolNames.WRITE, ToolNames.LS -> "path"
         SKILL_READ_TOOL_NAME, com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME -> "id"
         else -> return null
     }

@@ -106,9 +106,9 @@ class ChatSpeech internal constructor(
         stop()
         if (playing || text.isBlank()) return
         when (store.config.value.tts.provider) {
-            TtsProvider.SYSTEM -> if (!system.speak(message.id, text, rate())) messages.error("系统朗读不可用，请检查文字转语音设置。")
+            TtsProvider.SYSTEM -> if (!system.speak(message.id, text, rate())) messages.toast("系统朗读不可用，请检查文字转语音设置。")
             TtsProvider.DISABLED -> messages.toast("请先在语音设置中开启朗读。")
-            else -> if (!engine.speak(text, message.id)) messages.error("无法朗读这条消息，请检查语音服务。")
+            else -> if (!engine.speak(text, message.id)) messages.toast("无法朗读这条消息，请检查语音服务。")
         }
     }
 }

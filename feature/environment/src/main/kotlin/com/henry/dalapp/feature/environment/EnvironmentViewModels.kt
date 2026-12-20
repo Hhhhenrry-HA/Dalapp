@@ -1,17 +1,12 @@
 package com.henry.dalapp.feature.environment
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.env.InteractiveTerminalSession
 import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.env.SshRemoteWorkspace
-import com.henry.dalapp.session.AssistantEditorScope
 import com.henry.dalapp.session.ChatSession
-import com.henry.dalapp.session.currentAssistant
-import com.henry.dalapp.session.observeAssistant
 import com.henry.dalapp.session.ExecutionEnvironments
-import com.henry.dalapp.session.SettingsState
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.MemoryDocEntity
@@ -22,14 +17,8 @@ import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import com.henry.dalapp.env.isFileStagingPath
 import kotlinx.coroutines.launch
 import java.io.File
@@ -44,45 +33,23 @@ data class TerminalUiState(
     val isConnecting: Boolean = false,
 )
 
-/** 执行环境列表：本机与 SSH 服务器的切换、增删、测试。 */
+/** 设备管理：保存连接信息与授权，不改变助手的运行设备。 */
 @Inject
 @ViewModelKey
 @ContributesIntoMap(AppScope::class)
 class EnvironmentsViewModel(
     private val repo: DalappRepository,
     private val environments: ExecutionEnvironments,
-    private val workspace: LocalDirectoryWorkspace,
-    settingsState: SettingsState,
     private val messages: UiMessages,
 ) : ViewModel() {
-    private val settings = settingsState.settings
-    val activeEnvironmentId: StateFlow<String?> = settings.map { it.activeEnvironmentId }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, settings.value.activeEnvironmentId)
     val sshEnvironments: StateFlow<List<SshEnvironmentConfig>> = environments.sshEnvironments
 
-    fun select(environmentId: String?) {
-        viewModelScope.launch {
-            val target = sshEnvironments.value.firstOrNull { it.id == environmentId }
-            if (environmentId != null && target == null) {
-                messages.toast("找不到这台服务器，请重新选择。")
-                return@launch
-            }
-            try {
-                repo.preferences.update { it.copy(activeEnvironmentId = environmentId) }
-                messages.toast(if (target?.assistantAllowed == false) "${target.name} 仅供手动使用，助手没有默认工作区。"
-                    else "下一轮默认使用${target?.name ?: workspace.status.name}")
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { messages.toast("未能保存默认工作区，请重试。") }
-        }
-    }
-
-    private suspend fun changeSsh(id: String, change: suspend () -> Boolean): Boolean {
+    private suspend fun changeSsh(change: suspend () -> Boolean): Boolean {
         try {
             if (!change()) {
                 messages.toast("助手正在使用这台服务器，请先停止相关任务或等待任务结束。")
                 return false
             }
-            environments.invalidate(id)
             return true
         } catch (e: CancellationException) { throw e }
         catch (_: DalappRepository.SshEditConflict) {
@@ -97,15 +64,15 @@ class EnvironmentsViewModel(
 
     fun saveSsh(config: SshEnvironmentConfig, original: SshEnvironmentConfig?, onResult: (Boolean) -> Unit) {
         viewModelScope.launch {
-            val saved = changeSsh(config.id) { repo.saveSshEnvironment(config, original) }
-            if (saved) messages.toast("已保存 SSH 工作区「${config.name}」")
+            val saved = changeSsh { repo.saveSshEnvironment(config, original) }
+            if (saved) messages.toast("已保存 SSH 连接「${config.name}」")
             onResult(saved)
         }
     }
 
     fun deleteSsh(id: String) {
         viewModelScope.launch {
-            if (changeSsh(id) { repo.deleteSshEnvironment(id) }) messages.toast("已删除 SSH 工作区")
+            if (changeSsh { repo.deleteSshEnvironment(id) }) messages.toast("已删除 SSH 连接")
         }
     }
 
@@ -119,7 +86,7 @@ class EnvironmentsViewModel(
     }
 }
 
-/** 交互式终端，连接当前执行环境。与 Activity 同生命周期：离开终端页不断开，切换执行环境时断开。 */
+/** 终端只连接打开页面时指定的设备；退出时一起关闭 SSH 会话。 */
 @Inject
 @ViewModelKey
 @ContributesIntoMap(AppScope::class)
@@ -133,24 +100,16 @@ class TerminalViewModel(
     private var session: InteractiveTerminalSession? = null
     private var connecting: Any? = null
 
-    init {
-        // 切换执行环境时断开旧终端
-        viewModelScope.launch {
-            var first = true
-            environments.activeStatus.collect {
-                if (!first) close()
-                first = false
-            }
-        }
-    }
+    private var remote: SshRemoteWorkspace? = null
 
-    fun connect() {
+    fun connect(assistantId: String?, sshId: String?) {
+        require((assistantId == null) != (sshId == null))
         viewModelScope.launch {
             close()
             val attempt = Any()
             connecting = attempt
-            val expected = environments.activeStatus.value
-            val envName = expected.name
+            val config = sshId?.let { id -> environments.sshEnvironments.value.singleOrNull { it.id == id } }
+            val envName = config?.name ?: if (sshId == null) "本机" else "SSH"
             _state.value = TerminalUiState(
                 sessionLabel = envName,
                 outputText = "正在连接到 $envName …\n",
@@ -158,12 +117,13 @@ class TerminalViewModel(
                 isConnecting = true,
             )
             runCatching {
-                val manual = environments.forManualUse()
-                check(manual.workspace.status.id == expected.id) { "工作区已切换，请重新连接。" }
-                manual.shell.openInteractiveTerminal()
+                val shell = if (assistantId != null) environments.phone(assistantId).shell else {
+                    SshRemoteWorkspace(checkNotNull(config) { "找不到这台服务器，请返回设备管理。" }).also { remote = it }
+                }
+                shell.openInteractiveTerminal()
             }
                 .onSuccess { opened ->
-                    if (connecting !== attempt || expected != environments.activeStatus.value) {
+                    if (connecting !== attempt) {
                         opened.close()
                         return@launch
                     }
@@ -186,8 +146,8 @@ class TerminalViewModel(
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
-                    if (connecting !== attempt || expected != environments.activeStatus.value) return@launch
-                    connecting = null
+                    if (connecting !== attempt) return@launch
+                    close()
                     _state.value = TerminalUiState(
                         sessionLabel = envName,
                         outputText = "终端连接失败：${err.message ?: "未知错误"}\n",
@@ -226,6 +186,8 @@ class TerminalViewModel(
         collectJob = null
         runCatching { session?.close() }
         session = null
+        remote?.close()
+        remote = null
         _state.value = _state.value.copy(isConnected = false, isConnecting = false)
     }
 
@@ -235,71 +197,36 @@ class TerminalViewModel(
     }
 }
 
-internal data class WorkspaceMemories(
-    val scope: AssistantEditorScope? = null,
-    val docs: List<MemoryDocEntity>? = null,
-    val readFailed: Boolean = false,
-)
-
-/** 本机工作区文件浏览与编辑。路径都限制在工作区根目录内。 */
 @Inject
 @ViewModelKey
 @ContributesIntoMap(AppScope::class)
 class WorkspaceViewModel(
     private val repo: DalappRepository,
-    private val workspace: LocalDirectoryWorkspace,
-    private val environments: ExecutionEnvironments,
+    environments: ExecutionEnvironments,
     private val session: ChatSession,
     private val messages: UiMessages,
 ) : ViewModel() {
-    val status: StateFlow<EnvironmentStatus> = environments.activeStatus
-    internal val assistant = session.observeAssistant()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, session.currentAssistant())
-    private val memoryRetry = MutableStateFlow(0)
-    private val _memories = MutableStateFlow(WorkspaceMemories())
-    internal val memories = _memories.asStateFlow()
+    internal val servers = environments.sshEnvironments
+    internal val assistants = session.conversations
+    internal fun open(owner: String) = AssistantFiles(repo, messages, owner, repo.workspaceFor(owner))
 
-    init {
-        viewModelScope.launch {
-            combine(assistant.map { it?.id }.distinctUntilChanged(), memoryRetry) { owner, _ -> owner }
-                .collectLatest { owner ->
-                    val scope = owner?.let(::AssistantEditorScope)
-                    _memories.value = WorkspaceMemories(scope)
-                    if (scope != null) {
-                        try {
-                            repo.observeMemories(scope.ownerId).collect { docs ->
-                                if (isCurrent(scope)) _memories.value = WorkspaceMemories(scope, docs)
-                            }
-                        } catch (e: CancellationException) { throw e }
-                        catch (_: Exception) {
-                            if (isCurrent(scope)) _memories.value = WorkspaceMemories(scope, readFailed = true)
-                        }
-                    }
-                }
-        }
-    }
+    fun quoteToChat(owner: String, snippet: String) = session.prepareDraftInsertion(snippet, owner)
+}
 
-    internal fun isCurrent(scope: AssistantEditorScope): Boolean =
-        scope.isCurrent(_memories.value.scope, session.currentAssistant()?.id)
-
-    internal fun retryMemories(scope: AssistantEditorScope) {
-        if (isCurrent(scope) && _memories.value.readFailed) memoryRetry.value++
-    }
-
-    suspend fun listRemoteEntries(expected: EnvironmentStatus, dir: String): List<SshRemoteWorkspace.RemoteEntry> {
-        val remote = environments.forManualUse().workspace
-        check(remote is SshRemoteWorkspace && remote.status.id == expected.id)
-        return remote.listDir(dir)
-    }
+/** One visit captures a specific assistant's files. No operation consults the active chat. */
+internal class AssistantFiles(
+    private val repo: DalappRepository,
+    private val messages: UiMessages,
+    private val owner: String,
+    private val workspace: LocalDirectoryWorkspace,
+) {
+    val status = workspace.status
+    fun memories() = repo.observeMemories(owner)
 
     private val root: File get() = File(workspace.status.rootPath).canonicalFile
 
-    /** 把一段文字放进聊天输入框；调用方负责回到聊天页。 */
-    fun quoteToChat(snippet: String) = session.prepareDraftInsertion(snippet)
-
     fun listEntries(relativeDir: String = ""): List<File> {
         val r = root
-        if (!r.exists()) r.mkdirs()
         val target = resolve(relativeDir, exact = true) ?: return emptyList()
         if (!target.exists() || !target.isDirectory) return emptyList()
         return target.listFiles().orEmpty().filterNot { isFileStagingPath(it.name) || Files.isSymbolicLink(it.toPath()) }
@@ -308,7 +235,6 @@ class WorkspaceViewModel(
 
     fun searchFiles(query: String): List<File> {
         val r = root
-        if (!r.exists()) r.mkdirs()
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
         return r.walkTopDown()
@@ -372,17 +298,17 @@ class WorkspaceViewModel(
             }
         }
 
-    internal suspend fun saveMemory(scope: AssistantEditorScope, path: String, content: String, original: String?): Boolean = workspaceResult(false) {
-        if (!isCurrent(scope) || path.isBlank() || !repo.memoryFor(scope.ownerId).saveIfCurrent(path, content, original)) {
+    internal suspend fun saveMemory(path: String, content: String, original: String?): Boolean = workspaceResult(false) {
+        if (repo.workspaceFor(owner) !== workspace || path.isBlank() || !repo.memoryFor(owner).saveIfCurrent(path, content, original)) {
             return@workspaceResult false
         }
-        if (isCurrent(scope)) messages.toast("已保存记忆文件")
+        messages.toast("已保存记忆文件")
         true
     }
 
-    internal suspend fun deleteMemory(scope: AssistantEditorScope, expected: MemoryDocEntity): Boolean = workspaceResult(false) {
-        if (!isCurrent(scope) || !repo.memoryFor(scope.ownerId).deleteIfCurrent(expected)) return@workspaceResult false
-        if (isCurrent(scope)) messages.toast("已删除记忆文件")
+    internal suspend fun deleteMemory(expected: MemoryDocEntity): Boolean = workspaceResult(false) {
+        if (repo.workspaceFor(owner) !== workspace || !repo.memoryFor(owner).deleteIfCurrent(expected)) return@workspaceResult false
+        messages.toast("已删除记忆文件")
         true
     }
 

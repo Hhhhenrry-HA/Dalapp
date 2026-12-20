@@ -5,12 +5,9 @@ import com.henry.dalapp.agent.McpHttpClient
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.McpToolDescriptor
 import com.henry.dalapp.agent.SkillDocument
-import com.henry.dalapp.env.EnvironmentStatus
-import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.env.LocalShellPort
 import com.henry.dalapp.env.WorkspaceEndpoint
 import com.henry.dalapp.env.SshEnvironmentConfig
-import com.henry.dalapp.env.SshRemoteWorkspace
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ProviderProfile
@@ -27,7 +24,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
 
 /*
  * 跨功能共享、活在整个进程里的状态。
@@ -74,59 +70,25 @@ class SettingsState(repo: DalappRepository, scope: CoroutineScope) {
         repo.preferences.settings.stateIn(scope, SharingStarted.Eagerly, AppSettings())
 }
 
-/** A preference for future requests; manual file browsing and the terminal share a separate connection. */
+/** Assistant turns and manual device pages never share a connection or a selection. */
 class ExecutionEnvironments(
     private val repo: DalappRepository,
-    settingsState: SettingsState,
-    private val workspace: LocalDirectoryWorkspace,
-    private val localShell: LocalShellPort,
     scope: CoroutineScope,
 ) {
-    private val settings = settingsState.settings
     val sshEnvironments: StateFlow<List<SshEnvironmentConfig>> =
         repo.observeSshEnvironments().stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    val activeStatus: StateFlow<EnvironmentStatus> = combine(settings, sshEnvironments) { s, servers ->
-        servers.statusForSelection(s.activeEnvironmentId, workspace.status)
-    }.stateIn(scope, SharingStarted.Eagerly, workspace.status)
-
-    private val phone = WorkspaceEndpoint(workspace, localShell)
-
-    fun forTurn(selectedId: String?) = AssistantWorkspaces(repo, phone, selectedId, sshEnvironments.value)
-
-    // On a worker cold start the UI projection can still be its initial empty list.
-    suspend fun forScheduledTurn(selectedId: String?) =
-        AssistantWorkspaces(repo, phone, selectedId, repo.observeSshEnvironments().first())
-
-    private var cachedSsh: SshRemoteWorkspace? = null
-
-    @Synchronized
-    fun forManualUse(): WorkspaceEndpoint {
-        val id = settings.value.activeEnvironmentId
-        if (id != null) {
-            val sshCfg = checkNotNull(sshEnvironments.value.firstOrNull { it.id == id }) { "SSH 工作区不可用，请重新选择。" }
-            val existing = cachedSsh
-            val ssh = if (existing != null && existing.config == sshCfg) {
-                existing
-            } else {
-                existing?.close()
-                SshRemoteWorkspace(sshCfg).also { cachedSsh = it }
-            }
-            return WorkspaceEndpoint(ssh, ssh)
-        }
-        cachedSsh?.close()
-        cachedSsh = null
-        return phone
+    fun phone(assistantId: String): WorkspaceEndpoint {
+        val workspace = repo.workspaceFor(assistantId)
+        return WorkspaceEndpoint(workspace, LocalShellPort(java.io.File(workspace.status.rootPath), workspace.status.name))
     }
 
-    /** 某个 SSH 配置被修改或删除时，丢弃它的缓存连接。 */
-    @Synchronized
-    fun invalidate(configId: String) {
-        if (cachedSsh?.config?.id == configId) {
-            cachedSsh?.close()
-            cachedSsh = null
-        }
-    }
+    fun forTurn(assistantId: String) =
+        AssistantWorkspaces(repo, repo.workspaceFor(assistantId), assistantId, null, sshEnvironments.value)
+
+    // A worker can run before the UI projection has emitted its first list.
+    suspend fun forScheduledTurn(assistantId: String, targetId: String?) =
+        AssistantWorkspaces(repo, repo.workspaceFor(assistantId), assistantId, targetId, repo.observeSshEnvironments().first())
 }
 
 /** 技能目录（文件系统里的 SKILL.md）。 */
@@ -147,9 +109,9 @@ class SkillCatalog(private val repo: DalappRepository) {
         refresh()
     }
 
-    val tools: List<AgentTool> = listOf(
-        repo.skillRepo.createReadSkillTool(),
-        com.henry.dalapp.agent.SkillSaveTool(repo.skillRepo, ::save),
+    val tools = com.henry.dalapp.env.AssistantSkillTools(
+        read = repo.skillRepo::readSkill,
+        write = com.henry.dalapp.agent.SkillSaveTool(repo.skillRepo, ::save),
     )
 }
 
@@ -194,8 +156,8 @@ class ChatSession(
     data class DraftInsertion(val owner: String, val text: String)
     val draftInsertion = MutableStateFlow<DraftInsertion?>(null)
 
-    fun prepareDraftInsertion(text: String): Boolean {
-        val owner = currentAssistant()?.id ?: return false
+    fun prepareDraftInsertion(text: String, owner: String? = currentAssistant()?.id): Boolean {
+        if (owner == null || conversations.value.none { it.isAssistant && it.id == owner }) return false
         draftInsertion.value = DraftInsertion(owner, text)
         return true
     }
@@ -237,7 +199,7 @@ class ChatSession(
 
     private var selectedByUser = false
 
-    fun selectConversation(id: String?) {
+    fun selectConversation(id: String) {
         selectedByUser = true
         activeConversationId.value = id
     }

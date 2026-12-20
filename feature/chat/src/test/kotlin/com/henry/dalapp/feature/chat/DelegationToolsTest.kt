@@ -103,5 +103,5 @@ class DelegationToolsTest {
         put("targetId", target.id); put("title", target.title); put("task", "do:${target.id}")
     }
     private fun assistant(id: String) = ConversationSummary(id, id, null, ReasoningLevel.AUTO,
-        ApprovalMode.ASK, "", false, 1L, 1L, isAssistant = true)
+        ApprovalMode.ASK, false, 1L, 1L, isAssistant = true)
 }

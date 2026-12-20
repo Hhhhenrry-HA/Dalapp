@@ -107,6 +107,141 @@ class GenerationServiceTest {
         assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
     }
 
+    @Test fun foregroundResultsAreNotReplayedAndReturningClearsOnlyTheOpenedChat() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        alerts.setEnabled(true)
+        val remote = TaskNotificationTarget.Remote("a".repeat(64), "web")
+        fun results() {
+            alerts.localCompleted("chat", "run")
+            alerts.localFailed("other", "failed")
+            alerts.post(remote, TaskNoticeKind.REMOTE_ENDED, "1")
+            alerts.post(remote, TaskNoticeKind.REMOTE_ERROR, "2")
+        }
+        alerts.setAppVisible(true)
+        results()
+        assertTrue(manager.activeNotifications.isEmpty())
+        alerts.setAppVisible(false)
+        results()
+        assertTrue(manager.activeNotifications.isEmpty())
+        repeat(2) { alerts.localCompleted("chat", "next") }
+        alerts.localFailed("other", "next")
+        alerts.post(remote, TaskNoticeKind.REMOTE_ENDED, "3")
+        alerts.chatOpened("chat") // A paused screen cannot consume a result from the background.
+        assertEquals(3, manager.activeNotifications.size)
+        alerts.setAppVisible(true)
+        alerts.chatOpened("chat")
+        val targets = manager.activeNotifications.map { alerts.target(shadowOf(it.notification.contentIntent).savedIntent) }
+        assertEquals(setOf(TaskNotificationTarget.Local("other"), remote), targets.toSet())
+        alerts.setEnabled(false)
+    }
+
+    @Test fun onlyOutstandingApprovalsAndInputCanAlertOnDeparture() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        alerts.setEnabled(true)
+        val remote = TaskNotificationTarget.Remote("a".repeat(64), "web")
+        val disconnected = remote.copy(deviceKey = "b".repeat(64))
+        alerts.setAppVisible(true)
+        alerts.localApprovalRequested("chat", "answered")
+        alerts.localApprovalResolved("chat", "answered")
+        alerts.localApprovalRequested("chat", "waiting")
+        alerts.post(disconnected, TaskNoticeKind.INPUT, "current")
+        alerts.forgetPendingDevice(disconnected.deviceKey)
+        repeat(2) { alerts.post(remote, TaskNoticeKind.INPUT, "current") }
+        alerts.post(remote, TaskNoticeKind.APPROVAL, "current")
+        alerts.dismiss(remote, TaskNoticeKind.APPROVAL, "current")
+        assertTrue(manager.activeNotifications.isEmpty())
+        alerts.setAppVisible(false)
+        assertEquals(2, manager.activeNotifications.size)
+        alerts.localApprovalResolved("chat", "waiting")
+        val input = manager.activeNotifications.single()
+        assertEquals(remote, alerts.target(shadowOf(input.notification.contentIntent).savedIntent))
+        manager.cancel(input.tag, input.id) // User swiped away a still-pending input request.
+        alerts.setAppVisible(true)
+        alerts.post(remote, TaskNoticeKind.INPUT, "current")
+        alerts.setAppVisible(false)
+        assertTrue(manager.activeNotifications.isEmpty())
+        alerts.dismiss(remote, TaskNoticeKind.INPUT, "current")
+        alerts.post(remote, TaskNoticeKind.INPUT, "current")
+        assertEquals(1, manager.activeNotifications.size)
+        alerts.setAppVisible(true)
+        alerts.localApprovalRequested("chat", "disabled")
+        alerts.setEnabled(false)
+        alerts.setEnabled(true)
+        alerts.setAppVisible(false)
+        assertTrue(manager.activeNotifications.isEmpty())
+        alerts.setEnabled(false)
+    }
+
+    @Test fun interruptedObservationNeedsAFreshSnapshotButDoesNotRearmAnAlreadyPostedRequest() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        alerts.setEnabled(true)
+        val a = TaskNotificationTarget.Remote("a".repeat(64), "first")
+        val b = a.copy(sessionId = "second")
+        alerts.setAppVisible(true)
+        alerts.post(a, TaskNoticeKind.INPUT, "current")
+        alerts.post(b, TaskNoticeKind.INPUT, "current")
+        alerts.forgetPendingDevice(a.deviceKey, a.sessionId)
+        alerts.setAppVisible(false)
+        val remaining = manager.activeNotifications.single()
+        assertEquals(b, alerts.target(shadowOf(remaining.notification.contentIntent).savedIntent))
+        // A fresh snapshot is eligible for first delivery, but losing it again is not resolution.
+        alerts.post(a, TaskNoticeKind.INPUT, "current")
+        assertEquals(2, manager.activeNotifications.size)
+        alerts.forgetPendingDevice(a.deviceKey)
+        manager.cancelAll()
+        alerts.setAppVisible(true)
+        alerts.post(a, TaskNoticeKind.INPUT, "current")
+        alerts.setAppVisible(false)
+        assertTrue(manager.activeNotifications.isEmpty())
+        alerts.dismiss(a, TaskNoticeKind.INPUT, "current")
+        alerts.post(a, TaskNoticeKind.INPUT, "current")
+        assertEquals(1, manager.activeNotifications.size)
+        alerts.setEnabled(false)
+    }
+
+    @Test fun foregroundScheduleHasAnActionableInAppResultAndNoDelayedSystemCopy() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        alerts.setEnabled(true)
+        alerts.setAppVisible(true)
+        val target = TaskNotificationTarget.Local(com.henry.dalapp.ui.navigation.TASK_RUN_NOTIFICATION_PREFIX + "run-id")
+        repeat(2) { alerts.post(target, TaskNoticeKind.REMINDER, "run-id") }
+        val item = alerts.reminders.value.single()
+        assertEquals(target, item.target)
+        alerts.dismissReminder(item)
+        assertTrue(alerts.reminders.value.isEmpty())
+        alerts.setAppVisible(false)
+        assertTrue(manager.activeNotifications.isEmpty())
+        alerts.post(target, TaskNoticeKind.CHANGE, "change")
+        assertEquals(1, manager.activeNotifications.size)
+        alerts.setEnabled(false)
+    }
+
+    @Test fun visibleAppKeepsOneQuietServiceNoticeWithoutStoppingParallelWork() = runTest {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        alerts.setAppVisible(true)
+        for (owner in listOf("first", "second")) backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress(owner)) { awaitCancellation() }
+        }
+        start()
+        val notice = androidNotices().single()
+        assertEquals("first", ownerOf(notice))
+        assertTrue(notice.flags and android.app.Notification.FLAG_ONGOING_EVENT != 0)
+        assertTrue(notice.flags and android.app.Notification.FLAG_ONLY_ALERT_ONCE != 0)
+        val channel = checkNotNull(manager.getNotificationChannel(notice.channelId))
+        assertEquals(android.app.NotificationManager.IMPORTANCE_LOW, channel.importance)
+        assertNull(channel.sound)
+        assertFalse(channel.shouldVibrate())
+        assertFalse(channel.canShowBadge())
+        host.update(GenerationProgress("second", GenerationPhase.APPROVAL))
+        alerts.setAppVisible(false)
+        runCurrent()
+        assertEquals(setOf("first", "second"), androidNotices().map(::ownerOf).toSet())
+        alerts.setAppVisible(true)
+        runCurrent()
+        assertEquals("first", ownerOf(androidNotices().single()))
+        assertEquals(2, host.activeWork().size)
+    }
+
     @Test fun localApprovalNoticesOpenOnlyTheirChatAndExpireWithTheWaitingRequest() {
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val manager = app.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager

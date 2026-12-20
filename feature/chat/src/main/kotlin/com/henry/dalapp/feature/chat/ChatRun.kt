@@ -8,10 +8,15 @@ import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.session.GenerationPhase
+import com.henry.dalapp.session.TaskAlerts
 import com.henry.dalapp.storage.Delegation
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.serialization.json.JsonObject
 
 /** Only newly generated outputs are user-facing deliverables. Never forward reference or workspace images. */
 internal fun generatedHandoffImages(produced: List<AgentMessage>): List<MessageAttachment> = produced
@@ -35,6 +40,11 @@ data class AssistantActivity(
     val awaitingApproval get() = phase == GenerationPhase.APPROVAL
 }
 
+/** Each prompt has its own identity, even if the provider reuses the same tool-call ID. */
+class PendingApproval internal constructor(val call: ToolCall, val preview: JsonObject?) {
+    internal val decision = CompletableDeferred<Boolean>()
+}
+
 /** Owned by one application job, not by the visible page. A scheduled turn has a separate
  * transcript, so its inbox and its assistant can both point to the same activity. */
 internal class ChatRun(
@@ -45,13 +55,35 @@ internal class ChatRun(
     private val fromName: String? = null,
 ) {
     val runId = scheduled?.runId ?: java.util.UUID.randomUUID().toString()
-    val assistantId = if (scheduled == null) id else scheduled.plan.spec.assistantId
+    val assistantId = if (scheduled == null) id else checkNotNull(scheduled.plan.spec.assistantId)
     var job: Job? = null
     var handoff: PendingHandoff? = null
     val streaming = MutableStateFlow<AgentMessage?>(null)
     val retry = MutableStateFlow<ChatRetry?>(null)
     val tool = MutableStateFlow<ToolCall?>(null)
-    val approval = MutableStateFlow<PendingApproval?>(null)
+    private val approval = MutableStateFlow<PendingApproval?>(null)
+
+    suspend fun awaitApproval(call: ToolCall, preview: JsonObject?, alerts: TaskAlerts): Boolean {
+        currentCoroutineContext().ensureActive()
+        check(approval.value == null)
+        val request = PendingApproval(call, preview)
+        val requestId = "$runId:${java.util.UUID.randomUUID()}"
+        // Withdraw on the decision itself, before the waiting coroutine resumes and updates storage.
+        request.decision.invokeOnCompletion { alerts.localApprovalResolved(id, requestId) }
+        return try {
+            alerts.localApprovalRequested(id, requestId)
+            approval.value = request
+            request.decision.await()
+        } finally {
+            approval.compareAndSet(request, null)
+            request.decision.cancel()
+        }
+    }
+
+    fun resolveApproval(request: PendingApproval, approved: Boolean) {
+        if (approval.compareAndSet(request, null)) request.decision.complete(approved)
+    }
+
     val compacting = MutableStateFlow(false)
     val preparing = MutableStateFlow(true)
     val plan = TaskPlanProjection(id)

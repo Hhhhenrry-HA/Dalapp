@@ -25,15 +25,26 @@ class DalappSshHostTest {
         assertEquals(17, ready.javaVersion)
         assertEquals(1024000L, ready.availableBytes)
 
-        val offline = parseDalappInspection(inspection("Windows", "armv7l", "8", "0", "0", "0", "1", "1"))
+        val offline = parseDalappInspection(inspection("Windows", "armv7l", "8", "0", "0", "0", "1", "1", "1"))
         assertTrue(offline.installed)
         assertEquals(DalappHostBlocker.entries.toSet(), offline.blockers.toSet())
         assertThrows(IOException::class.java) { parseDalappInspection("Linux\n17") }
     }
 
+    @Test fun requestLimitIsInUtf8BytesExcludingTheTerminatingNewline() {
+        fun request(text: String) = kotlinx.serialization.json.JsonObject(mapOf("text" to JsonPrimitive(text)))
+        val overhead = request("").toString().encodeToByteArray().size
+        val body = "a".repeat(DalappRpcLimits.MAX_REQUEST_BYTES - overhead - 3)
+        val exact = encodeDalappRpc(request(body + "好"))
+        assertEquals(DalappRpcLimits.MAX_REQUEST_BYTES + 1, exact.size)
+        assertEquals('\n'.code.toByte(), exact.last())
+        assertThrows(DalappRequestTooLarge::class.java) { encodeDalappRpc(request(body + "好!")) }
+    }
+
     @Test fun repliesRequireExactlyOneObjectAndDoNotReportPrivateContentInErrors() {
         assertEquals(JsonPrimitive(true), parseDalappRpc("{\"ok\":true}\r\n")["ok"])
-        for (bad in listOf("[true]", "{}\n{}", "private-value\n{}", "{\"private-value\":")) {
+        assertEquals(JsonPrimitive(true), parseDalappRpc("{\"ok\":true}\n")["ok"])
+        for (bad in listOf("{}", "{}\r", "{}\n\n", "[true]\n", "{}\n{}\n", "private-value\n{}\n", "{\"private-value\":\n")) {
             val error = assertThrows(IOException::class.java) { parseDalappRpc(bad) }
             assertFalse(error.stackTraceToString().contains("private-value"))
         }
@@ -60,7 +71,15 @@ class DalappSshHostTest {
 
     @Test fun boundsRepliesAndNeverCollectsStderr() {
         val err = DalappOutput(discard = true)
-        val oversized = ByteArray(DALAPP_RPC_LIMIT + 1)
+        val split = DalappOutput()
+        val wire = "好\n".encodeToByteArray()
+        split.write(wire, 0, 1)
+        split.write(wire, 1, wire.size - 1)
+        assertEquals("好\n", split.text())
+        val invalid = DalappOutput()
+        invalid.write(0xff)
+        assertThrows(IOException::class.java) { invalid.text() }
+        val oversized = ByteArray(DalappRpcLimits.MAX_STDOUT_BYTES + 1)
         err.write(oversized)
         assertEquals("", err.text())
         val out = DalappOutput()
@@ -69,8 +88,8 @@ class DalappSshHostTest {
     }
 
     private fun inspection(os: String = "Linux", arch: String = "aarch64", java: String = "17",
-        systemd: String = "1", linger: String = "1", tools: String = "1", conflict: String = "0", pending: String = "0") =
-        "os=$os\narch=$arch\njava=$java\nsystemd=$systemd\nlinger=$linger\ninstalled=1\nrunning=0\nbytes=1024000\ntools=$tools\nconflict=$conflict\npending=$pending\n"
+        systemd: String = "1", linger: String = "1", tools: String = "1", conflict: String = "0", pending: String = "0", unsupportedData: String = "0") =
+        "os=$os\narch=$arch\njava=$java\nsystemd=$systemd\nlinger=$linger\ninstalled=1\nrunning=0\nbytes=1024000\ntools=$tools\nconflict=$conflict\npending=$pending\nunsupported_data=$unsupportedData\n"
 
     private fun archive(vararg names: String): File = tmp.newFile().also { file ->
         ZipOutputStream(file.outputStream()).use { zip ->

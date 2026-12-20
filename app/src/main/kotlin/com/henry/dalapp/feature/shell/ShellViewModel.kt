@@ -5,10 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.SkillDocument
-import com.henry.dalapp.env.EnvironmentStatus
-import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.session.ChatSession
-import com.henry.dalapp.session.ExecutionEnvironments
 import com.henry.dalapp.session.McpToolbox
 import com.henry.dalapp.session.SettingsState
 import com.henry.dalapp.session.SkillCatalog
@@ -35,7 +32,6 @@ data class ShellUiState(
     val activePreset: ModelPreset? = null,
     val skills: List<SkillDocument> = emptyList(),
     val mcpServers: List<McpServerConfig> = emptyList(),
-    val workspaceStatus: EnvironmentStatus,
 )
 
 /** 应用外壳：导航返回栈、侧栏、设置总入口、Toast、更新检查。 */
@@ -47,8 +43,6 @@ class ShellViewModel(
     session: ChatSession,
     skills: SkillCatalog,
     mcp: McpToolbox,
-    environments: ExecutionEnvironments,
-    workspace: LocalDirectoryWorkspace,
     private val messages: UiMessages,
 ) : ViewModel() {
 
@@ -64,8 +58,7 @@ class ShellViewModel(
         session.conversations,
         session.selection,
         combine(skills.skills, mcp.servers, ::Pair),
-        environments.activeStatus,
-    ) { settings, convs, sel, (skillList, servers), status ->
+    ) { settings, convs, sel, (skillList, servers) ->
         ShellUiState(
             settings = settings,
             conversations = convs,
@@ -73,9 +66,8 @@ class ShellViewModel(
             activePreset = sel.activePreset,
             skills = skillList,
             mcpServers = servers,
-            workspaceStatus = status,
         )
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, ShellUiState(workspaceStatus = workspace.status))
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, ShellUiState())
 
     fun navigate(route: Route) = navigator.navigate(route)
 

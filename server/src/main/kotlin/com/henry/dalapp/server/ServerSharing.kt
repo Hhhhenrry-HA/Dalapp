@@ -1,0 +1,115 @@
+package com.henry.dalapp.server
+
+import com.henry.dalapp.agent.McpServerConfig
+import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.SkillDocument
+import com.henry.dalapp.agent.isValidSkillId
+import com.henry.dalapp.host.HostReply
+import com.henry.dalapp.host.HostRequest
+import com.henry.dalapp.host.HostWire
+import com.henry.dalapp.server.ServerEngine.Companion.error
+import kotlinx.coroutines.Job
+import java.security.MessageDigest
+
+internal const val MAX_PROFILE = 64 * 1024
+
+/** Device configuration has one writer. Admission and revocation share this short critical section;
+ * it never waits on an assistant lane, a remote call, or a job's completion. */
+internal class ServerSharing(private val store: ServerStore) {
+    @Volatile var config = store.config()
+        private set
+
+    private data class Lease(val model: ModelPreset, val job: Job)
+    private val leases = mutableMapOf<String, Lease>()
+
+    fun authenticate(req: HostRequest): Boolean {
+        if (req.serverId != config.serverId || !validUuid(req.token)) return false
+        if (req.action == "pair" && config.token.isEmpty()) synchronized(this) {
+            if (config.token.isEmpty()) {
+                store.pair(req.token)
+                config = config.copy(token = req.token)
+            }
+        }
+        return MessageDigest.isEqual(config.token.encodeToByteArray(), req.token.encodeToByteArray())
+    }
+
+    @Synchronized fun admit(owner: String, modelId: String, grant: com.henry.dalapp.host.HostModelGrant?,
+        launch: (ServerConfig, ModelPreset) -> Job): HostReply? {
+        if (leases.size >= 32 || owner in leases) return error("BUSY")
+        val model = config.preset(modelId) ?: return error("MODEL_UNAVAILABLE")
+        if (grant == null || config.grant(modelId) != grant) return error("STALE")
+        leases[owner] = Lease(model, launch(config, model))
+        return null
+    }
+
+    @Synchronized fun release(owner: String) { leases.remove(owner) }
+
+    @Synchronized fun sync(req: HostRequest): HostReply {
+        if (req.revision <= 0) return error("INVALID")
+        if (req.action == "user") {
+            if (req.text.length > MAX_PROFILE) return error("INVALID")
+            val previous = config.userRevision
+            if (req.revision <= previous) return repeated(req, previous, req.text == config.user)
+            store.user(req.text, req.revision)
+            val changed = config.user != req.text
+            config = config.copy(user = req.text, userRevision = req.revision)
+            if (changed) leases.values.toList().forEach { it.job.cancel() }
+            return synced(req.revision)
+        }
+        val id = req.itemId
+        if (id.isBlank() || id.length > 256 || req.text.length > 1024 * 1024) return error("INVALID")
+        return try { syncItem(req, id) } catch (_: kotlinx.serialization.SerializationException) { error("INVALID") }
+    }
+
+    private fun syncItem(req: HostRequest, id: String): HostReply = when (req.action) {
+            "sync" -> update(req, config.providers, req.provider, { provider ->
+                provider.id == id && provider.models.all { it.id.isNotBlank() && it.modelId.isNotBlank() } &&
+                    provider.models.map { it.id }.distinct().size == provider.models.size
+            }) { next -> config.copy(providers = next) }
+            "skill" -> update(req, config.skills, decode<SkillDocument>(req), { skill ->
+                skill.id == id && isValidSkillId(id) && skill.name.isNotBlank() &&
+                    skill.body.isNotBlank() && skill.body.length <= MAX_PROFILE * 4
+            }) { next -> config.copy(skills = next) }
+            "mcp" -> update(req, config.mcps, decode<McpServerConfig>(req), { mcp ->
+                mcp.id == id && validMcp(mcp)
+            }) { next -> config.copy(mcps = next) }
+            else -> error("UNSUPPORTED")
+        }
+
+    private inline fun <reified T : Any> decode(req: HostRequest): T? = if (req.text.isEmpty()) null
+        else HostWire.json.decodeFromString<T>(req.text)
+
+    private inline fun <reified T : Any> update(
+        req: HostRequest, items: Map<String, Revision<T>>, item: T?, valid: (T) -> Boolean,
+        replace: (Map<String, Revision<T>>) -> ServerConfig,
+    ): HostReply {
+        val id = req.itemId
+        val old = items[id]
+        if (old != null && req.revision <= old.revision) return repeated(req, old.revision, item == old.item)
+        if (item != null && !valid(item)) return error("INVALID")
+        val next = replace(items + (id to Revision(req.revision, item)))
+        val changedModels = if (req.action == "sync") {
+            val ids = listOfNotNull(config.providers[id]?.item, next.providers[id]?.item)
+                .flatMap { it.models }.map { it.id }.toSet()
+            // Offline revoke + re-share can arrive as a single newer grant with the same payload.
+            ids.filterTo(mutableSetOf()) { config.grant(it) != next.grant(it) }
+        } else emptySet()
+        store.share(req.action, id, req.revision, item?.let { HostWire.json.encodeToString(it) }, changedModels)
+        config = next
+        // An edit can also introduce an ambiguous model ID in another profile.
+        val toolRevoked = when (val previous = old?.item) {
+            is McpServerConfig -> previous.enabled && previous != item
+            is SkillDocument -> previous.enabled && previous != item
+            else -> false
+        }
+        for ((model, job) in leases.values.toList()) {
+            if (model.id in changedModels || (model.supportsTools && toolRevoked)) job.cancel()
+        }
+        return synced(req.revision)
+    }
+
+    private fun repeated(req: HostRequest, revision: Long, same: Boolean) =
+        if (req.revision == revision && same) synced(revision) else error("STALE").copy(revision = revision)
+
+    private fun synced(revision: Long) = HostReply(true, revision = revision)
+}

@@ -14,12 +14,14 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 /** Only the reading view groups consecutive steps. Each receipt still belongs to its own assistant batch. */
-internal class ToolTimeline(history: List<AgentMessage>) {
-    private val receipts = ToolReceipts(history)
-    private val batches = mutableMapOf<String, MutableList<AgentMessage>>()
-    private val anchors = mutableMapOf<String, String>()
-    private val preludes = mutableMapOf<String, DeliveryPrelude>()
-    private val deliveredBodies = mutableMapOf<String, String>()
+private class CommittedTimeline(history: List<AgentMessage>) {
+    val receipts = ToolReceipts(history)
+    val batches = mutableMapOf<String, MutableList<AgentMessage>>()
+    val anchors = mutableMapOf<String, String>()
+    val preludes = mutableMapOf<String, DeliveryPrelude>()
+    val deliveredBodies = mutableMapOf<String, String>()
+    var trailingGroup: String? = null
+        private set
 
     val rows = buildList {
         var group: String? = null
@@ -41,40 +43,71 @@ internal class ToolTimeline(history: List<AgentMessage>) {
             if (receipts.isAttached(message)) continue
             val delivered = DeliverResponseProtocol.deliveredBodyOrNull(message, receipts)
             if (delivered != null) deliveredBodies[message.id] = delivered
-            val toolOnly = message.isToolOnly && delivered == null
-            // A handoff may outlive this turn. Keep it anchored to its original batch instead
-            // of rolling it into the surrounding generic tool steps or moving it as those stream.
-            val hasHandoff = message.toolCalls.any { it.name == DELEGATE_TASK_TOOL }
-            if (!toolOnly || hasHandoff) group = null
+            // A handoff may outlive the turn and must keep its own anchor.
+            val grouped = delivered == null && message.groupsWithTools
+            if (!grouped) group = null
             val anchor = group ?: message.id
             if (group == null) add(message) else anchors[message.id] = anchor
             if (message.role == MessageRole.ASSISTANT && message.toolCalls.isNotEmpty()) {
                 batches.getOrPut(anchor) { mutableListOf() }.add(message)
-                if (toolOnly && !hasHandoff) group = anchor
+                for (receipt in receipts[message.id].values) anchors[receipt.id] = anchor
+                if (grouped) group = anchor
             }
         }
+        trailingGroup = group
     }
 
-    fun anchor(id: String): String = anchors[id] ?: id
+    // The immutable prefix contributes the same List hash to every draft in this snapshot.
+    val rowsHash by lazy { rows.hashCode() }
+}
 
-    fun prelude(row: AgentMessage): DeliveryPrelude? = preludes[row.id]
+private val AgentMessage.groupsWithTools: Boolean get() =
+    isToolOnly && toolCalls.none { it.name == DELEGATE_TASK_TOOL }
 
-    fun deliveredBody(row: AgentMessage): String? = deliveredBodies[row.id]
+private class DraftRows(private val base: CommittedTimeline, private val draft: AgentMessage) :
+    AbstractList<AgentMessage>(), RandomAccess {
+    override val size get() = base.rows.size + 1
+    override fun get(index: Int) = if (index == base.rows.size) draft else base.rows[index]
+    override fun equals(other: Any?) = if (other is DraftRows && base === other.base) draft == other.draft
+        else super.equals(other)
+    override fun hashCode() = 31 * base.rowsHash + draft.hashCode()
+}
+
+/** A draft has no receipts. It can extend only the last open group, never change an earlier one. */
+internal class ToolTimeline private constructor(private val base: CommittedTimeline, private val draft: AgentMessage?) {
+    constructor(history: List<AgentMessage>) : this(CommittedTimeline(history), null)
+
+    fun withDraft(message: AgentMessage) = ToolTimeline(base, message)
+
+    private val draftAnchor = base.trailingGroup?.takeIf { draft?.groupsWithTools == true } ?: draft?.id
+    val rows: List<AgentMessage> = if (draft != null && draftAnchor == draft.id) DraftRows(base, draft) else base.rows
+
+    fun anchor(id: String): String = if (id == draft?.id) draftAnchor ?: id else base.anchors[id] ?: id
+
+    // Adding/removing a draft also changes which batch is live. Between deltas only its anchor changes.
+    fun activityKey(id: String): Any = if (draft == null || id == draftAnchor) this else base
+
+    fun prelude(row: AgentMessage): DeliveryPrelude? = base.preludes[row.id]
+
+    fun deliveredBody(row: AgentMessage): String? = base.deliveredBodies[row.id]
 
     fun activity(row: AgentMessage, generating: Boolean, runningId: String?, waitingId: String?): ToolActivity? {
         if (row.role == MessageRole.TOOL) {
             // Unpaired historical result. Don't invent parameters or attach it to a nearby call.
             return ToolActivity(listOf(ToolStep(row, null, row, row.outcome())), rounds = 0)
         }
-        val group = batches[row.id] ?: return null
+        val group = base.batches[row.id]
+        val extra = draft?.takeIf { it.toolCalls.isNotEmpty() && row.id == draftAnchor }
+        if (group == null && extra == null) return null
         // One model turn can request multiple tools, and IDs may repeat in later turns.
+        val latestBatchId = if (draft == null) base.receipts.latestBatchId else draft.id
         var roundsWithVisibleSteps = 0
-        val steps = buildList {
-            for (batch in group) {
-                val live = generating && batch.id == receipts.latestBatchId
+        val steps = buildList<ToolStep> {
+            fun appendBatch(batch: AgentMessage) {
+                val live = generating && batch.id == latestBatchId
                 var batchAdded = false
                 for (call in batch.toolCalls) {
-                    val receipt = receipts[batch.id][call.id]
+                    val receipt = base.receipts[batch.id][call.id]
                     if (DeliverResponseProtocol.deliveredBodyOrNull(call, receipt) != null) {
                         // Successful delivery is promoted out of tool steps as the main Markdown reply.
                         continue
@@ -92,6 +125,8 @@ internal class ToolTimeline(history: List<AgentMessage>) {
                 }
                 if (batchAdded) roundsWithVisibleSteps++
             }
+            for (batch in group.orEmpty()) appendBatch(batch)
+            if (extra != null) appendBatch(extra)
         }
         if (steps.isEmpty()) return null
         return ToolActivity(rounds = roundsWithVisibleSteps, steps = steps)

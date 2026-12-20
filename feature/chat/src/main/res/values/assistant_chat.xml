@@ -13,8 +13,9 @@
     <string name="assistant_choose_message">从菜单打开已有助手，或创建一位新的助手。</string>
     <string name="assistant_choose_action">打开助手列表</string>
     <string name="assistant_create_action">创建助手</string>
-    <string name="assistant_history_caption">历史对话</string>
-    <string name="assistant_history_draft">这段对话原有的草稿</string>
+    <string name="task_journal_back">返回</string>
+    <string name="task_journal_caption">任务执行记录</string>
+    <string name="assistant_open_files">打开%1$s的工作区</string>
     <string name="assistant_edit_resubmit">修改后再发送</string>
     <string name="assistant_edit_resubmit_hint">修改后的内容会作为新消息发给此助手。原消息与对话会保留，助手仍会看到之前的对话。</string>
     <string name="assistant_delegate_action">委托助手</string>
@@ -35,6 +36,7 @@
     <string name="assistant_delegate_confirm_title">委托给 %1$s</string>
     <string name="assistant_delegate_confirm_task">任务：%1$s</string>
     <string name="assistant_delegate_confirm_auto">接手助手使用自动模式。允许委托后，它可以直接在已授权设备上执行命令或修改文件。</string>
+    <string name="assistant_delegate_host_auto">接手助手可以直接修改文件和记忆。命令按下面的权限执行。</string>
     <string name="assistant_delegate_confirm_ask">接手助手使用询问模式。需要确认的操作会在它的对话中等你处理。</string>
     <string name="local_tasks_assigned_assistant">执行助手：%1$s</string>
     <string name="local_tasks_assistant_unavailable">执行助手不可用</string>

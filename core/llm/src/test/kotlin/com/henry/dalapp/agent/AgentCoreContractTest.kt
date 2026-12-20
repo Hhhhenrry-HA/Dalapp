@@ -63,7 +63,7 @@ class AgentCoreContractTest {
         val history = listOf(
             AgentMessage(role = MessageRole.USER, content = "Old turn 1"),
             AgentMessage(role = MessageRole.ASSISTANT, content = "Old reply 1"),
-            AgentMessage(role = MessageRole.CHECKPOINT, content = "- Decided to build Dalapp"),
+            AgentMessage(role = MessageRole.CHECKPOINT, content = "- Decided to build Dalapp", compaction = CompactionRecord(100, 40, 2)),
             AgentMessage(role = MessageRole.USER, content = "Continue"),
         )
         val projected = HistoryProjector.projectForModel(history)

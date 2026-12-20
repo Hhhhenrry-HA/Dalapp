@@ -15,6 +15,10 @@ import com.henry.dalapp.session.GenerationPhase
 import com.henry.dalapp.storage.Delegation
 import com.henry.dalapp.storage.DelegationReceipt
 import com.henry.dalapp.storage.DelegationStatus
+import com.henry.dalapp.session.TaskAlerts
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -47,6 +51,34 @@ class DelegationCardProjectionTest {
         assertEquals(first.conversationId, next.conversationId)
         assertNotEquals(first.runId, next.runId)
         assertNull(next.issuerId)
+    }
+
+    @Test fun approvalEndsOnDecisionAndAStaleCardCannotAnswerTheNextRequest() = runBlocking {
+        val requested = mutableListOf<Pair<String, String>>()
+        val resolved = mutableListOf<Pair<String, String>>()
+        val alerts = object : TaskAlerts {
+            override fun localApprovalRequested(sessionId: String, requestId: String) { requested += sessionId to requestId }
+            override fun localApprovalResolved(sessionId: String, requestId: String) { resolved += sessionId to requestId }
+            override fun localCompleted(sessionId: String, runId: String) = error("Unexpected completion")
+            override fun localFailed(sessionId: String, runId: String) = error("Unexpected failure")
+        }
+        val run = ChatRun("assistant", "task")
+        fun ask() = async(start = CoroutineStart.UNDISPATCHED) { run.awaitApproval(research, null, alerts) }
+        val first = ask()
+        val oldCard = checkNotNull(run.display.first().pendingApproval)
+        assertEquals(listOf(run.id), requested.map { it.first })
+        run.resolveApproval(oldCard, false)
+        // No yield: the waiting coroutine has not resumed to update the task or delegation yet.
+        assertEquals(requested, resolved)
+        assertEquals(false, first.await())
+        val next = ask()
+        run.resolveApproval(oldCard, true)
+        assertEquals(1, resolved.size)
+        assertNotEquals(oldCard, checkNotNull(run.display.first().pendingApproval))
+        assertNotEquals(requested.first(), requested.last())
+        next.cancelAndJoin()
+        assertNull(run.display.first().pendingApproval)
+        assertEquals(requested, resolved)
     }
 
     @Test fun independentHandoffsStayInTheOriginalBatchWhileTheNextTurnContinues() {

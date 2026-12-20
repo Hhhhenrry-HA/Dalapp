@@ -1,105 +1,78 @@
 # 架构
 
-[正式版和 Debug](DECISIONS.md#33-远程设备进入正式版2026-12-16) 共用的远程外壳由 `DevicePage` 按当前 WebView 绑定增强功能。`AddonPanel` 展示选择与确认，`AddonManager` 串行处理用户请求，`AddonRemote` 负责官方插件管理 RPC，`AddonCatalog` 负责目录和归档校验。持久状态和信任边界见 [决策 #28](DECISIONS.md#28-首次连接的增强功能2026-12-15)。
+本文描述当前开发工作区，不是已发布 APK 的功能清单。发布和验证范围见[进度记录](STATUS.md)，后续方向见[蓝图](BLUEPRINT.md)。
 
 ## Dalapp 服务器上的助手（2026-12-19）
 
-- 规则见[决策 #86](DECISIONS.md#86-助手创建时定家2026-12-19)–[#88](DECISIONS.md#88-按设备单向同步配置2026-12-19)。`:core:host` 是手机与服务器共用的 JVM 契约：`HostWire` 请求/回复、`HostedId(serverId, assistantId)` 与 `ServiceGrant`（单调版本、内容摘要、仅以设备回执确认、撤权写持久墓碑）。服务器上的助手以 `host:<服务器 UUID>:<助手 UUID>` 标识，从不按显示名匹配或合并。
-- `:server` 是 JVM 17 Linux 守护进程，`distZip` 产出 `dalapp-server.zip` 并由 `:app` 打包为资产。以用户级 systemd 运行，只监听数据目录内的私有 Unix 套接字；`rpc` 子命令经 SSH exec 转发单行请求与回复（请求上限 4 MiB，回复 8 MiB）。`ServerStore` 原子写入 `config.json`（令牌、用户资料、模型服务、技能与 MCP 的版本条目）和每位助手一份记录及私有工作区、记忆目录。`ServerEngine` 串行处理请求，运行使用工作区与记忆文件工具、执行计划、同步来的只读技能和仅限 HTTPS 的 MCP；没有任意命令工具。守护进程重启把进行中的运行标为中断，不重放。
-- `DalappSshHost` 经已固定主机指纹的 SSH 检查环境、校验 SHA-256 后安装、升级、卸载（保留数据）和按日志恢复部署，不使用 sudo、不开公网端口。手机端 `HostFleet` 是配对的唯一所有者：配对令牌存应用私有 `noBackupFilesDir`，不进便携备份；对每台设备逐项登记模型服务、用户资料、技能和 MCP 的授权版本，变化时按设备串行推送，收到同版本回执才标记已同步。设备离线时保持待同步，撤权在回执前不算生效。
-- 手机端列表合并本机助手与各设备的服务器助手；`HostedChatScreen` 每次从服务器读取完整历史，不在手机落库，不自动重发。跨设备委托复用 `delegations` 表，目标为服务器助手时由 `HostFleet.dispatch` 以委托编号作运行编号发送，重连后按原编号核对；手机重启不会把这类记录标为中断。
+- [创建时定家](DECISIONS.md#86-助手创建时定家2026-12-19)：手机和服务器分别持有各自助手的对话、身份、工作区、记忆和运行状态。手机列表统一展示，不把服务器聊天同步进本机 Room。服务器助手不能控制手机。`:core:host` 是手机与服务器共用的 JVM 契约：`HostWire` 请求/回复、`HostedId(serverId, assistantId)` 与 `ServiceGrant`（版本及内容摘要，撤权写持久记录，以对应版本的设备回执为准）。不按显示名匹配助手。
+- `:server` 是 JVM 17 Linux 守护进程；`distZip` 产出的 `dalapp-server.zip` 由 `:app` 打包为资产。用户级 systemd 启动服务，只监听私有 Unix 套接字。SSH exec 桥接一问一答的单行 JSON（请求正文最多 4 MiB，回复连同末尾换行最多 8 MiB，[边界处理](DECISIONS.md#99-流式草稿与桥接帧的边界2026-12-20)）。[决策 #93](DECISIONS.md#93-服务器采用单进程分助手运行与增量读取2026-12-19)：`ServerStore` 以 SQLite WAL 保存设备、共享项、助手、消息及运行。问题和运行一起提交；删除后编号不可复用，独立工作区和 Markdown 记忆在提交后清理。凭据由账户与文件权限保护，不是落盘加密。安装和服务启动均拒绝旧快照；[数据库缺失时先判断能否初始化](DECISIONS.md#95-缺少服务器数据库时区分首次启动和数据异常2026-12-20)，服务还核对数据库标识与版本。
+- `ServerEngine` 负责认证与分派，`ServerSharing` 串行处理配置、准入和撤权；`AssistantLane` 分助手处理运行与提交，不跨模型请求、工具、等候审批或订阅持锁。当前只接受 `HostWire` 3 和服务器 SQLite schema 3，不迁移旧资料。服务端重启将活动运行标为中断，不重放模型、工具或审批。
+- `ServerTurn` 与本机共用 `AgentRunner`、上下文预算和压缩、[工具装配](#文件与记忆2026-12-18)及委托协议。服务器用已获准的当前模型压缩，先提交检查点再使用；主对话和任务分别取历史。服务器有自己的工作区、Markdown 记忆、执行计划、共享的只读技能和 HTTPS MCP，不照搬手机上的图像、语音等工具。
+- 手机端仅复用与当前设备、指纹、配置、配对和服务器身份相符的短时 SSH 会话。聊天订阅、下载与日志读取、控制请求分开，安装管理独占。首次读取最近一页，可向前翻阅；按提交序号补齐断线缺口，草稿和审批只看追平后的最新状态。最长 12 秒的长轮询不是通知推送。过大的单条消息用提示占位，不改变服务器原文。
+- `DalappSshHost` 经核对主机指纹的 SSH 检查环境、校验归档后安装、升级、卸载（保留数据）和恢复部署，不使用 sudo、不开放新的公网端口。手机端 `HostFleet` 管理配对，配对令牌不进便携备份；获准的模型服务、用户资料、技能和 MCP [按设备逐项单向同步](DECISIONS.md#88-按设备单向同步配置2026-12-19)，撤权在设备回执前不算生效。模型只从已确认、摘要匹配且编号无歧义的服务中选择。
+
+### 服务器上的权限、任务和交付
+
+- [权限边界](DECISIONS.md#94-共用运行规则权限与结果归执行助手2026-12-20)：`ServerCommands` 独立核对命令范围和审批方式。`ServerShell` 只执行非交互命令，依赖 Linux、受信的 Bubblewrap 和可用的用户命名空间。工作区范围只挂载本助手目录及只读系统工具，另有临时目录、进程和网络隔离及系统调用过滤，可使用环境里已有的 Git 和开发工具；账户范围可联网且没有助手间文件隔离。授权前做无副作用探测，运行时仍执行相同隔离要求。
+- `ServerTasks` 在守护进程中约每 5 秒检查到期项。助手忙时等空闲，错过多次只领取一次；领取后从本次时间算下一次。每位助手最多 32 个计划，列表显示最近 30 次运行，单次日志可向前翻页。主对话仅显示执行状态和本次审批；日志不拼入主对话。暂停不停止已领取的工作，模型、服务授权或操作权限改变后，待执行计划须重新确认。没有服务器任务通知推送。操作路径见[移动交互](MOBILE_UX.md#功能入口与返回)。
+- `ServerDownloads` 只在助手空闲时按成功的工作区文件回执与结果序号取文件；任务日志还要匹配运行编号。按块读取并核对摘要，单文件上限 32 MiB。交付的是下载时的文件，不是写入时的历史副本，也不是任意聊天附件。
+- 本机可委托服务器助手，`HostFleet.dispatch` 用原委托编号核对，不因手机重启或断线重发。服务器的 `ServerHandoffs` 只允许主对话委托同一服务里的空闲助手；定时运行和受托运行不再转委托。接手助手用自己的历史、模型和权限，发起方按自己的回执查状态与返回文字。服务器不反向操作手机。
 
 ## 本机助手与委托（2026-12-19）
 
-- [一个助手就是一条对话](DECISIONS.md#85-一个本机助手就是一个会话2026-12-19)。Room 9→10 新增 `local_assistants`、`assistant_home` 和 `delegations`。助手以对话 ID 为主键，沿用对话的名称、模型、思考强度和审批设置，另存身份、性格和私有目录键。尚未配置模型时创建的助手在首次提问入库时绑定实际模型；绑定的模型缺失时不切换到其他服务。`assistant_home` 保存唯一的共享用户资料和旧资料迁移标记。私有 Markdown 按目录键分开，`memory_docs` 检索和索引更新都限定同一个键。
-- `ensureAssistant` 首次将旧设定、普通记忆和未指定对话的草稿交给默认助手，副本提交后才清理旧数据。旧对话和任务记录保留在历史区，不按标题认领。编辑旧问题在当前助手内追加新一问，不另开对话。删除助手先移走私有目录，再清理所属数据；冷启动按存活的目录键恢复未提交的删除或清除残留。删除最后一位后创建空白助手，不重复迁移。
-- `GenerationState` 按助手互斥，恢复备份独占。`LocalChat` 为每次运行持有独立的 `ChatRun`（流式回复、重试、审批、计划、压缩和停止目标）。切换助手只切换订阅。`GenerationServiceHost` 让多项交互工作共用一个前台服务，停止操作按运行编号寻址，最后一项结束才退出。每轮单独连接 SSH；同时使用同一 SSH 配置时共用文件锁，全部释放后才能改动该配置。
-- `delegate_task` 在审批通过后预留接手助手，`DalappRepository.appendMessage` 核对当前工具批次，把成功回执和委托记录同事务写入，再由应用作用域启动独立工作。接手方使用自己的对话、模型与权限，不消耗输入框草稿，不再转委托。发起方的卡片锚定原回执，按委托编号展示状态、答复及本次生成的图片；`delegation_status` 只能查本助手发出的委托。双方都不能在交接期间被删除，完成后删除接手方不清除发起方拿到的结果。
-- `DelegationSnapshot` 为主对话和旧回复提供同一份卡片状态。接手方有已确认的执行计划时，用发起方、接手方、委托编号和原回执匹配当前卡片，只显示已完成步数与总步数。计数来自本轮 `TaskPlanProjection`，不复制步骤正文、不落库，也不以计划走完代替委托结果。
-- 便携备份 v4 按助手携带设定、记忆和委托结果。恢复时分别校验主历史和每个旧回复中的工具调用与回执，不允许跨版本配对。v2/v3 的旧资料只交给原默认助手；若它已删除则另建，不覆盖其他助手。委托记录不是执行队列，进程重启或导入备份后，未结束的委托标为中断，不自动重发。
+- `local_assistants` 以对话 ID 为主键，每位助手只有一条主对话，独立拥有名称、身份、风格、模型选择、思考强度、审批设置、草稿、工作区、记忆和任务归属。`assistant_home` 只存共享用户资料；私有 Markdown 与 `memory_docs` 的搜索和索引按助手目录键隔离。当前没有未归属助手的聊天或「历史对话」入口；搜索只覆盖本机助手主对话。编辑已有提问是在同一助手中发送新一问，不创建另一条对话。
+- `ensureAssistant` 在没有本机助手时创建空白助手，不接管旧数据。删除先隔离助手的私有目录，再清理所属记录；冷启动按存活的目录键恢复未提交的删除或清除残留。删除时移除该助手的 SSH 授权，暂停依赖该助手的模型计划；任务结果的归属见[本机定时任务](#本机定时任务2026-12-19)。
+- `GenerationState` 按助手协调互斥，备份恢复独占。`LocalChat` 为每次运行持有独立的 `ChatRun`（流式回复、重试、审批、计划、压缩和停止目标）。切换助手只切换订阅。多项交互工作可共用 `GenerationServiceHost` 的前台服务，停止按运行编号寻址。
+- `delegate_task` 在审批通过后预留接手助手，`DalappRepository.appendMessage` 在同一事务内保存成功回执和委托记录，再启动独立工作。接手方用自己的对话、模型与权限，不消耗输入框草稿，不再转委托。发起方的卡片按委托编号展示答复、图片和进度；`delegation_status` 只能查自己的委托。双方不能在交接期间被删除；完成后接手方的删除不清掉发起方已经收到的结果。
+- `DelegationSnapshot` 为主对话和旧回复提供同一份卡片状态。计划进度以发起方、接手方、委托编号和原回执匹配；来自本轮 `TaskPlanProjection`，不持久化，也不以计划结束代替委托结果。
 
 ## 本机助手的工作区（2026-12-18）
 
-- `ExecutionEnvironments` 观察默认偏好 `activeEnvironmentId` 与 SSH 配置。`forManualUse` 供文件浏览和终端使用；远程 DSH 仍由 `DevicePage` 独立打开。`LocalChat` 提交时通过 `forTurn` 固定本轮的 `AssistantWorkspaces`，估算和压缩只组装目录与工具定义，不连接服务器。规则见[决策 #82](DECISIONS.md#82-本机助手与默认工作区2026-12-18)。
-- Room 7→8 为每条 SSH 配置增加可空的 `assistantHostKey`，其值就是[授权](DECISIONS.md#83-ssh-逐台授权给本机助手2026-12-18)时确认的 SHA-256 指纹，不另存布尔值。首次准备该目标时 `DalappRepository` 在写锁内核对原配置并标为在用；锁外按需连接、审批和执行，整轮结束或取消后关闭并释放。编辑、删除、导入不得覆盖在用连接。`AssistantHostKeys` 在 SSH 认证前核对主机；命令与文件复用 `SftpFiles` 固定的根目录。
-- `TurnWorkspaces` 按 `workspace` 路由；省略时只用本轮默认值。每台设备独立持有文件读取版本与 Shell，记忆只交给手机。`AgentRunner` 提交工具批次前，把公开的 `ToolWorkspace` 随调用保存，保留原始模型参数。审批使用 `PreparedTool` 的本机预览，命令在执行前重新核对已确认的目录。拒绝、失败和进程中断后的未确认记录都保留原目标，不从当前设置推断。文件交付拒绝显式非本机的回执。
+- 每位本机助手对话默认使用自己的手机工作区。`ExecutionEnvironments.forTurn(assistantId)` 为本轮装配本机端点与该助手获准的 SSH 端点；工具可显式选择这些服务器。需要模型的计划可为本次运行选一个获准的目标；不可用时不换到另一台设备。没有全局执行目标。工作目录不构成命令权限沙箱；SSH 命令按远端登录账户权限执行。
+- 「设备管理」按具体设备打开手动文件或终端，不读取也不改变聊天的目标、助手权限或所在设备。保存连接、手动维护、授权某位本机助手使用以及为服务器安装并配对 Dalapp 是不同操作。
+- 每项 SSH 助手授权由核对过的主机指纹与获准的本机助手 ID 集合决定。没有获准的助手时连接只供手动使用。准备某一目标的工具时，`DalappRepository` 在写锁内复核配置和该助手的授权；按需连接并在本轮释放。已在用的连接受保护，编辑、删除、导入不能覆盖；SSH 握手在认证前核对主机身份。每个目标独立持有文件读取版本与 Shell，同台配置的并发文件操作共用文件锁。
+- `AgentRunner` 提交工具批次前保存公开的 `ToolWorkspace`，保留原模型参数。审批预览来自实际目标的 `PreparedTool`；拒绝、失败、中断后的记录不会按新默认值推断目标。文件交付拒绝显式标为非本机的回执。
 
 ## 文件与记忆（2026-12-18）
 
-- `:feature:chat` 的 `LocalChat.toolsFor` 将本轮的 `TurnWorkspaces`、本机记忆仓库提供的 `FileSpace` 和可选的 `ImageSnapshot` 组合为一套工具。`:core:environment` 持有文件契约、本机及 SFTP 后端，每个空间独立加锁，`RunFiles` 的读过版本、分页覆盖和可重定位的原文只在本轮有效。
-- `:core:runtime` 的 `AgentRunner` 在审批前调用 `prepare`，`PreparedTool` 暂存操作、失败或预览；预览只给本次审批，不写进历史。`FileBatch` 负责版本复核、同根暂存和回滚。`:core:data` 的 `MarkdownMemoryRepository` 管理 Markdown、编辑校验、目录和备份快照，批次最后由 `MemoryDao` 在一个 Room 事务里更新文档和全文索引。边界见[决策 #79](DECISIONS.md#79-文件批次与读图回放2026-12-18)。
-- `LocalChat` 每轮从 `DalappRepository.profileFor` 和 `memoryFor` 取得当前助手的常驻资料与记忆空间。`DalappPrompts` 和 `UpdateProfileTool` 使用同一份资料快照，手动编辑与工具都通过 `replaceProfile` 在 Room 事务中核对原值并写入。目录由 `MarkdownMemoryRepository.directory` 在文件锁内枚举已发布路径、按需检查有限长度的文件头，再由 `MemoryDirectory` 排序和控制预算。聊天只观察索引变更信号，正文走原有文件工具、消息入库和 `HistoryProjector` 回放，见[决策 #81](DECISIONS.md#81-稳定的记忆目录与按需读取2026-12-18)。
-- `:core:data` 的 `WorkspaceImageSnapshot` 按本次运行管理读图附件，由 `LocalChat` 在回执写入后交接。`:core:model` 配对工具回执，`:core:llm` 的 `RequestImages` 先为本次请求规划图片，各协议再按原批次回放。文件交付另走成功回执中的本机工作区标记，工具与交付共用 `:core:model` 的 `WorkspacePath`，点开时再由 `FileDeliveryDialog` 核验并复制当前文件。资源与恢复边界见[决策 #80](DECISIONS.md#80-文件并发保护与读图资源边界2026-12-18)。
+- `:core:environment` 定义文件契约和本机／SFTP 后端。`assembleAssistantTools` 在本机组合 `TurnWorkspaces` 与私有记忆，在服务器使用自身的文件工作区；宿主各自提供获准端点、技能和 MCP。`RunFiles` 的读过版本、分页覆盖和原文重定位只在本轮有效。
+- `:core:runtime` 的 `AgentRunner` 在审批前调用 `prepare`，预览只用于该次审批，不进聊天历史。`FileBatch` 复核版本、暂存和回滚。`:core:data` 的 `MarkdownMemoryRepository` 管理 Markdown、校验与备份快照；`MemoryDao` 在单个 Room 事务内更新文档和全文索引。边界见[决策 #79](DECISIONS.md#79-文件批次与读图回放2026-12-18)。
+- 本机每轮通过 `profileFor` 和 `memoryFor` 获取当前助手资料和记忆。手动编辑和工具经 `replaceProfile` 核对原值。`MemoryDirectory` 控制目录预算；正文按需走文件工具和原有历史投影。见[决策 #81](DECISIONS.md#81-稳定的记忆目录与按需读取2026-12-18)。
+- `WorkspaceImageSnapshot` 按运行管理读图副本；`:core:model` 配对工具回执，`:core:llm` 规划图片和协议回放。文件交付使用成功回执中的本机工作区标记，`FileDeliveryDialog` 打开时再核验文件。资源与恢复边界见[决策 #80](DECISIONS.md#80-文件并发保护与读图资源边界2026-12-18)。
 
 ## 本机定时任务（2026-12-19）
 
-- `:core:data/tasks` 持有 `TaskSpec`、日历计算、`TaskController`、聊天管理工具和结果判定。`TaskStore` 与 `DalappRepository` 共用写锁；Room 8→9 新增计划与执行记录，保留最近 100 条终态和全部活动记录。计划版本与到期点防止重复领取，执行记录中的接续指纹只在两段交接时使用。接续从结果会话最后一问读取，校验整段消息身份、批次及回执，和会话运行日志在同一事务交接。历史被改动、会话删除或被备份覆盖时不从其他内容续跑。
-- `:app/tasks` 的 `AndroidTasks` 在写锁内登记计划对应的系统请求，再由仓库提交版本。应用进前台时核对 Room 与系统队列，`ScheduledTaskWorker` 负责带回到期或接续标识。模型任务经过 `GenerationState` 进入同一个 `LocalChat`，让出窗口时释放聊天和 SSH 资源。提醒和 `ReleaseWatch` 不占用模型。`TaskNotifications` 按执行记录上的 `pendingNotice` 投递，处理后清除标记；将已签名的记录目标交给 `MainActivity`，审批目标仍是对应聊天。
-- `:feature:chat` 的任务中心、编辑器和聊天调用同一控制器。`TaskSpec.assistantId` 决定执行身份与聊天工具可见的计划，结果仍在独立任务记录中。旧计划没有归属时不读取私有资料。删除助手暂停其模型计划，保留提醒、版本关注和既有结果；补选助手时审批重置为询问，新结果另存。`ScheduledTurn` 管理本次模型上下文和检查报告，`LocalChat` 复用原有工具、审批和回执链路。约束、删除与验收见[决策 #84](DECISIONS.md#84-本机调度与前后台同权2026-12-19)。
+**当前只有一位使用者，未实测定时任务。** 下述是源码行为，不是实际运行或已有任务数据的记录。
+
+- `:core:model` 的 `TaskTiming` 供手机与 Linux 共用。`:core:data/tasks` 持有本机计划、调度状态、聊天工具及结果判定，`TaskStore` 与仓库共用写锁。计划版本与到期点防止重复领取；保留最近 100 条终态和全部活动记录。长任务只在确认的历史边界接续，核对原日志中的消息、批次和回执；不从另一条对话接着跑。
+- 需要模型的任务绑定一个本机助手并使用其私有资料及获准的目标。运行结果进入任务中心的独立日志详情；存储复用消息表，但不出现在助手列表、主对话、搜索、草稿或便携备份中。打开日志不改助手选择；审批、停止和接续绑定对应日志与运行。删除助手暂停其模型计划，保留提醒、版本关注与已有结果；重新指定助手按新归属运行，审批恢复为询问。
+- `AndroidTasks` 先登记系统请求再提交计划版本；`ScheduledTaskWorker` 带回到期或接续标识。纯提醒与 `ReleaseWatch` 不占用模型。结果通知定位任务运行记录，待审批的模型任务可返回任务日志处理。界面路径见[功能入口与返回](MOBILE_UX.md#功能入口与返回)。
+
+## 存储与便携备份
+
+- 本机数据库是 **Room 11**，只接受当前 schema。按[决策 #91](DECISIONS.md#91-v10-前不保留向后兼容包袱2026-12-19)，没有旧库迁移，也不启用自动清库重建。本机库无法打开时显示说明与重试，原数据不由应用清除。Room 版本号与 ZIP 格式版本是不同的边界。
+- 便携备份只读写 **V5（`dalapp-backup-v5`）**，模型服务按完整 `ProviderProfile`（含模型列表）写入 `profiles.json`，不是扁平模型预设。校验格式、条目和摘要后才进入恢复；不接收旧格式或转换旧资料。
+- ZIP 包含本机助手的设定、主对话、旧回复、委托结果、私有 Markdown 记忆及相关附件，共享用户资料，以及手机上的模型服务、MCP、SSH 连接配置、技能和应用设置。凭据默认排除；若显式选择导出，ZIP 中的凭据不加密，需妥善保管。无凭据备份只在符合保留条件（如同一模型服务协议与地址）时保留本机已有凭据。**不备份**工作区文件、任务计划和日志、SSH 助手授权、服务器配对或服务器助手数据、DSH 设备和会话、草稿与上次打开位置。
+- 恢复按标识合并，不能借同一个 ID 将任务日志变成助手对话；还原的 SSH 连接不带助手授权。相同内容的附件按摘要复用，不按归档文件名覆盖已有本机文件。未完成的委托作为中断结果导入，不重新下发。写入前暂存文件，失败尝试回滚文件与设置；回滚本身失败要报告，不能保证任何失败都等于数据未改动。
 
 ## 移动端状态归属（2026-12-18）
 
-本机联网工具由 `:core:runtime` 的 `WebToolsClient` 按运行创建，`WebPageTools` 持有本轮临时网页；历史仍只经正常工具回执路径进入仓库。`:feature:chat` 的 `LastMainInput` 只参与用量展示，不进入压缩预算。详见[网页读取与续读](DECISIONS.md#70-本机网页读取与续读2026-12-18)和[实测输入与估算](DECISIONS.md#71-本机聊天的实测输入与估算2026-12-18)。
+- `MainActivity` 与 `AppNavigator` 绑定页面、状态和实际返回栈；设置入口与聊天快捷操作复用路由。`LocalChat` 持有按助手划分的编辑器、阅读位置和运行状态，`ChatViewModel` 提供页面入口，`DalappRepository` 管理持久状态。交互聊天由 `GenerationHost` 接入 Android 前台服务，见[决策 #47](DECISIONS.md#47-本机任务的前台服务与状态归属2026-12-17)。
+- `MainActivity` 向应用级 `TaskNotifications` 提供可见性；`DeviceHost` 展示应用内定时提醒，`GenerationService` 独立维护运行通知和唤醒锁。规则见[决策 #97](DECISIONS.md#97-业务通知只在离开应用后发送2026-12-20)。
+- `ChatSpeech` 管理聊天录音、草稿归属和朗读，`SpeechStore` 单独保存加密配置。`ContextTokens` 估算请求，`LastMainInput` 的实测值只参与用量展示，`CompactionRun` 与 `SummaryWriter` 负责归档和摘要，`HistoryProjector` 投影后续历史。`ReplyVersionDao` 保存候选及旧回复；活动历史仍由 `ConversationDao` 管理。
+- `DeviceHost`、`WebDeviceStore` 与 `DevicePage` 属于独立的 [DSH WebView 流程](DSH_REMOTE.md)：设备选择、保存、网页会话与浏览器登录。`AddonPanel` 展示插件管理，`AddonManager` 串行处理修改，`AddonRemote` 调用所需官方 RPC，`AddonCatalog` 管理目录校验。原生 DSH 聊天已移除；`dsh-client` 只保留增强功能依赖的 RPC 回复解析和错误类型。
 
-本机入口分工见[功能入口与返回](MOBILE_UX.md#功能入口与返回)。`SettingsHubScreen` 中的 `settingsSections` 描述设置分组、目的路由和摘要。`MainActivity` 绑定页面与状态，聊天快捷入口和设置使用同一条目的路由。`AppNavigator` 以实际进入路径维护返回栈。`ShellViewModel` 继续持有版本检查与下载状态。
+## 当前模块
 
-本机聊天由进程单例 `LocalChat` 持有编辑器、阅读位置和运行归属，`ChatViewModel` 只提供页面入口，`DalappRepository` 通过 Room 管理持久状态。`GenerationState` 协调聊天与恢复备份。交互聊天通过 `GenerationHost` 接入 `:app` 的 `GenerationService`，生命周期见[决策 #47](DECISIONS.md#47-本机任务的前台服务与状态归属2026-12-17)，事务边界见[决策 #37](DECISIONS.md#37-本机恢复与内容保护2026-12-16)。`DeviceHost` 管理设备选择与页面留存，`DevicePage` 管理各自的 WebView、连接提示和手动恢复。见[决策 #38](DECISIONS.md#38-设备页留存和断线2026-12-16)。
-
-`ChatSpeech` 由 `LocalChat` 管理录音、草稿归属和朗读，离开页面时停止录音与播放；设置页与聊天页共享语音配置。`SpeechStore` 单独保管加密配置。`ContextTokens` 估算请求，`ContextBudget` 计算阈值，`CompactionRun` 在发送和工具续跑前确定归档范围。`SummaryWriter` 按压缩模型预算生成摘要，`HistoryProjector` 负责后续回放。详见[决策 #44](DECISIONS.md#44-本机上下文压缩2026-12-17)。`ReplyVersionDao` 保存候选步骤和历史版本，活动历史仍由 `ConversationDao` 管理。`FileDeliveryDialog` 统一处理已校验的工作区文件或远程下载副本。具体边界见[决策 #43](DECISIONS.md#43-本机对话与文件交付2026-12-17)。
-
-## 现状（2026-12-12，模块与功能迁移完成后）
-
-模块：`:core:model`、`:core:llm`、`:core:runtime`、`:core:environment`、`:core:data`、`:core:designsystem`、`:dsh-client`、`:feature:chat`、`:feature:providers`、`:feature:memory`、`:feature:extensions`、`:feature:environment`、`:feature:settings`、`:feature:remote`、`:app`。切法与依据见 [DECISIONS.md](DECISIONS.md) #13、#14、#15。
-
-已解决：
-
-- 单个 1300 行 ViewModel → 每页一个 ViewModel，按功能放进各自的 `:feature:*` 模块；共享状态在 `:core:data` 的 `session` 包。
-- enum + `when` 导航 → Navigation 3 类型化路由（`app/.../ui/navigation/Routes.kt`）。
-- `agent-core` 一个大模块 → `model` / `llm` / `runtime` 三个模块。
-- 主题、Markdown、附件及通用页面组件 → `:core:designsystem`。
-- 功能边界由 Gradle 编译器强制：`:feature:*` 只依赖 core 模块（远程模式另依赖 `:dsh-client`），互不依赖，也不依赖 `:app`；`:app` 只剩组装、外壳与版本更新。
-- 两种模式共用的聊天展示组件在 `:core:designsystem` 的 `ui/chat`，各模式把自己的领域数据适配进去。
-- 两个合并页面文件（`SearchCapabilitiesBackupScreens.kt`、`SecondaryScreens.kt`）已拆成每页一文件。
-
-还剩的问题：
-
-- 聊天与供应商页面已拆出输入区、工具摘要、模型详情和编辑组件；后续仍可按职责进一步拆分 `LocalChat`。
-- `:core:llm` 里没按厂商分子包（见 DECISIONS #13）。
-- 本机生成已由前台服务维持，进程中断后的恢复沿用[决策 #37](DECISIONS.md#37-本机恢复与内容保护2026-12-16)。
-- **消息搜索是 `LIKE` 全表扫描**；对话和消息一次全量读入内存；图片自己解码。
-- 没有 Baseline Profile；release 未开 R8（`isMinifyEnabled = false`）。
-原项目（`D:\rikkahub`）使用的 Navigation 3 与 WorkManager 在 Dalapp 已分别接入导航与本机调度。Paging 3、Coil 3、Baseline Profile、Koin 仍未采用。底层版本两边相同：AGP 9.4.0、Kotlin 2.4.21、Compose BOM 2026.09.00、Room 2.8.5。
-
-## 目标结构
-
-### 模块（边界由编译器保证，功能模块之间不互相依赖）
-
-| 模块 | 内容 |
+| 模块 | 归属 |
 |---|---|
-| `:core:model` | 领域模型，纯 Kotlin |
-| `:core:llm` | 协议层，按厂商分子包 `openai/`、`anthropic/`、`google/`，加公共传输 |
-| `:core:data` | Room、DataStore、仓库 |
-| `:core:runtime` | Agent 循环、历史投影、提示词、工具（联网、MCP、技能） |
-| `:core:designsystem` | MD3 Expressive 组件、主题 |
-| `:core:environment` | 本机 Shell、SSH、终端 |
-| `:dsh-client` | DSH 协议：`DshRpc`、`DshLink`（自动重连）、会话记录与审批/提问归并（纯 Kotlin，见 [DSH_REMOTE.md](DSH_REMOTE.md)） |
-| `:feature:chat` `:feature:providers` `:feature:settings` `:feature:memory` `:feature:environment` `:feature:remote` … | 每个功能一个模块，自带页面、ViewModel、导航入口 |
-| `:app` | 只做组装：依赖图、导航宿主、Application |
+| `:core:model`、`:core:llm`、`:core:runtime` | 模型和消息契约、各家推理协议、公共 Agent 循环与工具 |
+| `:core:environment` | 文件、Shell、SSH、终端与工具装配 |
+| `:core:host`、`:server` | Dalapp 设备契约与 Linux 守护进程 |
+| `:core:data` | Android 侧 Room、DataStore、仓库与应用作用域状态 |
+| `:core:designsystem` | 主题、Markdown 和聊天等通用展示 |
+| `:feature:chat`、`:feature:providers`、`:feature:memory`、`:feature:extensions`、`:feature:environment`、`:feature:settings` | 按功能组织页面和页面状态，不相互依赖 |
+| `:app` | 应用组装、导航、Android 任务和 DSH WebView 外壳 |
+| `:dsh-client` | DSH 插件管理所需的 RPC 回复解析 |
 
-### 技术选型
-
-- 依赖注入：Metro（见 DECISIONS #5，已上线）。
-- 导航：Navigation 3，类型化路由带参数，预测性返回；平板/折叠屏自适应双栏。
-- 每页单向数据流：一个 ViewModel、一个不可变 `UiState`、一组操作；SavedState 恢复。
-- 生成已接入前台服务，详见[决策 #47](DECISIONS.md#47-本机任务的前台服务与状态归属2026-12-17)。
-- 数据：消息搜索改 Room FTS；对话与消息用 Paging 3；图片用 Coil 3。
-- 性能：Baseline Profile、R8 full mode、Compose 稳定性配置。
-- 侧栏和设置分工按[功能入口与返回](MOBILE_UX.md#功能入口与返回)维护。
-
-### 迁移顺序
-
-1. ~~Metro 验证~~（已完成）。
-2. ~~搭模块骨架、依赖图、Navigation 3、设计系统~~（2026-12-12 完成）。
-3. ~~按功能把现有代码迁入，行为不变；每步跑测试和 release 打包~~（2026-12-12 完成，6 个 `:feature:*` 模块已迁完）。
-4. 前台生成服务已实现；继续 FTS、Paging。
-5. 补功能（FEATURE_GAPS）。
+2026-12-12 已完成从单一大 ViewModel、枚举导航和 `agent-core` 到按功能划分、Navigation 3、Metro 及核心模块拆分；历史依据见[决策 #13–#15](DECISIONS.md)。当前本机消息搜索仍使用 `LIKE`，历史未分页，未采用 Paging 3、Coil 3 或 Baseline Profile；这些不是已交付能力。

@@ -318,6 +318,7 @@ private fun HostInspectionSummary(result: DalappHostInspection) {
             DalappHostBlocker.REQUIRED_TOOLS_MISSING -> R.string.host_block_tools
             DalappHostBlocker.INSTALL_PATH_CONFLICT -> R.string.host_block_conflict
             DalappHostBlocker.DEPLOYMENT_PENDING -> R.string.host_block_deployment
+            DalappHostBlocker.UNSUPPORTED_DATA -> R.string.host_block_data
         }, error = true)
     }
 }

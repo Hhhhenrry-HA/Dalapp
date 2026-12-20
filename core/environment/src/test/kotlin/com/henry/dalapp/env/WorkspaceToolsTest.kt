@@ -46,13 +46,11 @@ class WorkspaceToolsTest {
         assertTrue(localWorkspaceOutputs(receipt.copy(toolName = ToolNames.SHELL)).isEmpty())
         assertTrue(localWorkspaceOutputs(receipt.copy(toolStatus = ToolOutcomeStatus.FAILED)).isEmpty())
         assertTrue(localWorkspaceOutputs(receipt.copy(content = """{"ok":true,"path":"one.md"}""")).isEmpty())
-        val oldEdit = receipt.copy(toolName = "edit", content = """{"ok":true,"path":"one.md","localWorkspaceOutput":"one.md"}""")
-        assertEquals(listOf("one.md"), localWorkspaceOutputs(oldEdit))
+        val missingScope = JsonObject(args(receipt.content) - "scope")
+        assertTrue(localWorkspaceOutputs(receipt.copy(content = missingScope.toString())).isEmpty())
         for (marker in listOf(JsonPrimitive("ssh"), JsonNull, JsonPrimitive(0))) {
-            for (source in listOf(oldEdit, receipt)) {
-                val mismatched = JsonObject(args(source.content) + ("workspace" to marker))
-                assertTrue(localWorkspaceOutputs(source.copy(content = mismatched.toString())).isEmpty())
-            }
+            val mismatched = JsonObject(args(receipt.content) + ("workspace" to marker))
+            assertTrue(localWorkspaceOutputs(receipt.copy(content = mismatched.toString())).isEmpty())
         }
     }
 

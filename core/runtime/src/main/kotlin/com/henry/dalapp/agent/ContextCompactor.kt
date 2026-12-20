@@ -9,6 +9,20 @@ import kotlinx.serialization.json.JsonObject
 
 class CompactionFailure(val reason: String, val marker: AgentMessage? = null) : Exception(reason)
 
+private fun ModelPreset.usableContextInputLimit(): Int = ContextBudget.inputLimit(this).also { limit ->
+    if (limit == 0) throw CompactionFailure("回复预留已占满上下文。请调低最大输出或增大上下文窗口。")
+}
+
+private fun requireInputFits(size: Int, limit: Int) {
+    if (size > limit) throw CompactionFailure("预计输入 $size 个 token，可用上限为 $limit。请缩短内容、减少附件或选择更大窗口的模型。")
+}
+
+/** Recovery adds ephemeral text to the accepted request; never compact or persist that text. */
+internal fun requireContextFits(request: LlmChatRequest) {
+    val limit = request.preset.copy(reasoningLevel = request.reasoningLevel).usableContextInputLimit()
+    requireInputFits(ContextTokens.estimate(request), limit)
+}
+
 class ContextCompactor(private val adapter: LlmAdapter) {
     /** One instance per send, including every tool continuation. No rejected prefix is purchased twice. */
     fun newRun(
@@ -28,6 +42,19 @@ class CompactionRun internal constructor(
 ) {
     private var skippedThrough: String? = null
 
+    /** AgentRunner's request hook: commit a successful or skipped marker before it changes model context.
+     * A [CompactionFailure] instead carries any failure marker to the host's terminal handler. */
+    suspend fun prepareRequest(
+        request: LlmChatRequest,
+        save: suspend (AgentMessage) -> Unit = {},
+    ): AgentMessage? {
+        val marker = prepare(request)
+        currentCoroutineContext().ensureActive()
+        if (marker != null) save(marker)
+        currentCoroutineContext().ensureActive()
+        return marker
+    }
+
     /** Pending input is priced in full, but never sent to an auxiliary model or incorporated in the checkpoint. */
     suspend fun prepare(
         request: LlmChatRequest,
@@ -40,8 +67,7 @@ class CompactionRun internal constructor(
             require(pending != null || pendingTail.isEmpty())
             val history = request.messages
             val main = request.preset.copy(reasoningLevel = request.reasoningLevel)
-            val limit = ContextBudget.inputLimit(main)
-            if (limit == 0) throw CompactionFailure("回复预留已占满上下文。请调低最大输出或增大上下文窗口。")
+            val limit = main.usableContextInputLimit()
             // The unsent tail is fixed input, not a candidate for archiving or summary background.
             fun count(messages: List<AgentMessage>) = ContextTokens.estimate(
                 request.copy(messages = if (pendingTail.isEmpty()) messages else messages + pendingTail),
@@ -49,9 +75,7 @@ class CompactionRun internal constructor(
             val all = if (pending == null) history else history + pending
             val before = count(all)
             val trigger = ContextBudget.trigger(main, percent)
-            fun checkFits(size: Int) {
-                if (size > limit) throw CompactionFailure("预计输入 $size 个 token，可用上限为 $limit。请缩短内容、减少附件或选择更大窗口的模型。")
-            }
+            fun checkFits(size: Int) = requireInputFits(size, limit)
             fun unchanged(): AgentMessage? {
                 checkFits(before)
                 return null
@@ -70,7 +94,7 @@ class CompactionRun internal constructor(
             if (lastArchived() < 0 || records[lastArchived()].id == skippedThrough) return@withContext unchanged()
             val raw = history.filter(HistoryProjector::isRecord)
             val positions = raw.withIndex().associate { it.value.id to it.index + 1 }
-            val oldBoundary = current?.compaction?.archivedThrough ?: (raw.size - records.size + if (pending == null) 0 else 1)
+            val oldBoundary = current?.compaction?.archivedThrough ?: 0
             fun through(index: Int) = maxOf(oldBoundary, positions.getValue(records[index].id))
             val user = range.pinned.firstOrNull()
             val sameTurn = user != null && current != null && pending == null &&
@@ -147,10 +171,15 @@ class CompactionRun internal constructor(
             }
         }
 
-    private fun TokenUsage?.plusUsage(other: TokenUsage) = TokenUsage(
-        (this?.promptTokens ?: 0) + other.promptTokens, (this?.completionTokens ?: 0) + other.completionTokens,
-        (this?.cachedPromptTokens ?: 0) + other.cachedPromptTokens, (this?.reasoningTokens ?: 0) + other.reasoningTokens,
-    )
+    private fun TokenUsage?.plusUsage(other: TokenUsage): TokenUsage {
+        if (this == null) return other
+        return TokenUsage(
+            promptTokens = promptTokens + other.promptTokens,
+            completionTokens = completionTokens + other.completionTokens,
+            cachedPromptTokens = cachedPromptTokens?.let { first -> other.cachedPromptTokens?.plus(first) },
+            reasoningTokens = reasoningTokens + other.reasoningTokens,
+        )
+    }
 
     /** The plan belongs to the current run. Replay the last valid receipt only if it was archived. */
     private fun latestPlan(raw: List<AgentMessage>, end: Int): String? {

@@ -24,11 +24,10 @@ import kotlinx.coroutines.CancellationException
 @Composable
 internal fun SshWorkspaceScreen(
     status: EnvironmentStatus,
-    listEntries: suspend (EnvironmentStatus, String) -> List<RemoteEntry>,
+    listEntries: suspend (String) -> List<RemoteEntry>,
     dir: String,
     changeDir: (String) -> Unit,
     onBack: () -> Unit,
-    openMemory: () -> Unit,
 ) {
     var refresh by remember { mutableIntStateOf(0) }
     val up = { if (dir.isEmpty()) onBack() else changeDir(dir.substringBeforeLast('/', "")) }
@@ -41,10 +40,6 @@ internal fun SshWorkspaceScreen(
         )
     }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                FilterChip(selected = true, onClick = { refresh++ }, label = { Text(WorkspaceTab.FILES.label) })
-                FilterChip(selected = false, onClick = openMemory, label = { Text(WorkspaceTab.MEMORIES.label) })
-            }
             Text("SSH · 只读浏览", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelMedium)
             Text(listOf(status.rootPath.trimEnd('/'), dir).joinToString("/").trimEnd('/').ifEmpty { "/" },
                 Modifier.padding(16.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -52,7 +47,7 @@ internal fun SshWorkspaceScreen(
                 val path = dir
                 val result by produceState<Result<List<RemoteEntry>>?>(null) {
                     value = try {
-                        Result.success(listEntries(status, path))
+                        Result.success(listEntries(path))
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {

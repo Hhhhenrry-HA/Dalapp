@@ -67,7 +67,6 @@ internal fun TaskEditorScreen(
     models: List<ModelPreset>,
     workspaces: List<SshEnvironmentConfig>,
     defaultModelId: String?,
-    defaultWorkspaceId: String?,
     defaultApproval: ApprovalMode,
     currentAssistantId: String?,
     assistantNames: Map<String, String>,
@@ -90,8 +89,9 @@ internal fun TaskEditorScreen(
     var repeat by rememberSaveable { mutableStateOf(originalSpec?.timing?.repeat ?: TaskRepeat.ONCE) }
     var minutes by rememberSaveable { mutableStateOf((originalSpec?.timing?.minutes ?: 60).toString()) }
     var modelId by rememberSaveable { mutableStateOf(if (originalSpec == null) defaultModelId else originalSpec.presetId) }
-    // A null target is the phone, not "use current". Preserve even a now-unavailable remote ID.
-    var workspaceId by rememberSaveable { mutableStateOf(if (originalSpec == null) defaultWorkspaceId else originalSpec.workspaceId) }
+    // A null target uses the assistant's workspace on the phone. Keep a revoked target visible.
+    var workspaceId by rememberSaveable { mutableStateOf(originalSpec?.workspaceId) }
+    var confirmWorkspace by rememberSaveable { mutableStateOf(false) }
     var approval by rememberSaveable { mutableStateOf(originalSpec?.approval ?: defaultApproval) }
     var notice by rememberSaveable { mutableStateOf(originalSpec?.notice ?: TaskNotice.ALL) }
     var attempted by rememberSaveable { mutableStateOf(false) }
@@ -100,10 +100,14 @@ internal fun TaskEditorScreen(
     val zoneId = ZoneId.of(zone)
     val invalidMinutes = repeat == TaskRepeat.INTERVAL && (minutes.toIntOrNull() ?: 0) < TaskTiming.MIN_INTERVAL
     val usesModel = kind == TaskKind.ASSISTANT || kind == TaskKind.CHECK
-    val missingAssistant = usesModel && assistantNames.keys.none { it == assistantId }
+    val owner = assistantId?.takeIf(assistantNames::containsKey)
     val selectedModel = models.find { it.id == modelId }
-    val selectedWorkspace = workspaces.find { it.id == workspaceId }
-    val missingWorkspace = usesModel && workspaceId != null && selectedWorkspace == null
+    val authorizedWorkspaces = owner?.let { id -> workspaces.filter { it.allowsAssistant(id) } }.orEmpty()
+    val selectedWorkspace = authorizedWorkspaces.find { it.id == workspaceId }
+    val workspaceIssue = if (usesModel && owner != null && workspaceId != null && selectedWorkspace == null) {
+        if (workspaces.none { it.id == workspaceId }) R.string.local_tasks_workspace_missing
+        else R.string.local_tasks_workspace_revoked
+    } else null
     val unsupportedCheck = kind == TaskKind.CHECK && selectedModel?.supportsTools == false
     val missingModel = usesModel && (selectedModel == null || selectedModel.model.isBlank() || unsupportedCheck)
     val invalidTitle = title.isBlank() || title.trim().length > TaskSpec.MAX_TITLE
@@ -113,7 +117,7 @@ internal fun TaskEditorScreen(
         it <= System.currentTimeMillis()
     } == true
     val invalid = whenLocal == null || pastOnce || invalidMinutes || invalidTitle || invalidInstruction ||
-        invalidProject || missingWorkspace || missingModel || missingAssistant
+        invalidProject || missingModel || (usesModel && (owner == null || workspaceIssue != null || confirmWorkspace))
     val canEdit = !saving && blocked == null
 
     fun submit() {
@@ -129,7 +133,7 @@ internal fun TaskEditorScreen(
         onSave(TaskSpec(
             title = title.trim(), kind = kind, instruction = instruction.trim(), timing = timing,
             presetId = modelId.takeIf { usesModel }, workspaceId = workspaceId.takeIf { usesModel }, approval = approval, notice = notice,
-            assistantId = assistantId,
+            assistantId = if (usesModel) owner else originalSpec?.takeUnless { it.usesModel }?.assistantId,
         ))
     }
 
@@ -239,18 +243,19 @@ internal fun TaskEditorScreen(
                         label = stringResource(R.string.task_owner_field),
                         selected = names.find { it.first == assistantId }?.second ?: stringResource(R.string.task_owner_choose),
                         choices = names,
-                        enabled = canEdit && (originalSpec?.usesModel != true || assistantNames.keys.none { it == originalSpec.assistantId }),
+                        enabled = canEdit,
                         onChoose = { id ->
-                            if (id != assistantId) approval = ApprovalMode.ASK
+                            if (id != assistantId) {
+                                approval = ApprovalMode.ASK
+                                if (originalSpec?.usesModel == true || workspaceId != null) confirmWorkspace = true
+                            }
                             assistantId = id
                         },
                     )
-                    if (missingAssistant && originalSpec?.usesModel == true) {
-                        if (originalSpec.assistantId == null) {
-                            Text(stringResource(R.string.task_owner_legacy), style = MaterialTheme.typography.bodySmall)
-                        } else TaskError(R.string.task_owner_deleted)
+                    if (owner == null) {
+                        if (assistantId != null) TaskError(R.string.task_owner_deleted)
+                        else if (attempted || assistantNames.isEmpty()) TaskError(R.string.task_owner_choose)
                     }
-                    if (missingAssistant && attempted) TaskError(R.string.task_owner_choose)
                     val modelLabels = models.map { model ->
                         val name = model.name.ifBlank { model.model }
                         model.id to if (model.providerName.isBlank()) name
@@ -267,8 +272,8 @@ internal fun TaskEditorScreen(
                     else if (unsupportedCheck) TaskError(R.string.local_tasks_check_model)
                     else if (missingModel && (attempted || modelId != null)) TaskError(R.string.local_tasks_model_missing)
                     val phone = stringResource(R.string.local_tasks_phone)
-                    val workspaceLabels = workspaces.map { workspace ->
-                        workspace.id to if (workspaces.count { it.name == workspace.name } > 1) {
+                    val workspaceLabels = authorizedWorkspaces.map { workspace ->
+                        workspace.id to if (authorizedWorkspaces.count { it.name == workspace.name } > 1) {
                             stringResource(R.string.local_tasks_option_qualified, workspace.name, "${workspace.username}@${workspace.host}:${workspace.port}")
                         } else workspace.name
                     }
@@ -277,13 +282,15 @@ internal fun TaskEditorScreen(
                         selected = when {
                             workspaceId == null -> phone
                             selectedWorkspace != null -> workspaceLabels.first { it.first == workspaceId }.second
-                            else -> stringResource(R.string.local_tasks_workspace_unavailable)
+                            else -> workspaces.find { it.id == workspaceId }?.name
+                                ?: stringResource(R.string.local_tasks_workspace_unavailable)
                         },
                         choices = listOf(null to phone) + workspaceLabels,
-                        enabled = canEdit,
-                        onChoose = { workspaceId = it },
+                        enabled = canEdit && owner != null,
+                        onChoose = { workspaceId = it; confirmWorkspace = false },
                     )
-                    if (missingWorkspace) TaskError(R.string.local_tasks_workspace_missing)
+                    if (workspaceIssue != null) TaskError(workspaceIssue)
+                    else if (confirmWorkspace && owner != null) TaskError(R.string.local_tasks_workspace_confirm)
                     TaskChoiceField(
                         label = stringResource(R.string.local_tasks_approval),
                         selected = stringResource(approval.label()),

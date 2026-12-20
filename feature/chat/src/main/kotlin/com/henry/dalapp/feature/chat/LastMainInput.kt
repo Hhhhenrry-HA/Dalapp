@@ -14,7 +14,7 @@ import java.util.Base64
 /** In-memory comparison only: retain no request text, attachments, or credentials in the usage sample. */
 internal data class ContextFingerprint private constructor(private val digest: String) {
     companion object {
-        fun of(request: LlmChatRequest, ssh: SshEnvironmentConfig?, committedReply: List<AgentMessage> = emptyList()): ContextFingerprint {
+        fun of(request: LlmChatRequest, ssh: List<SshEnvironmentConfig>, committedReply: List<AgentMessage> = emptyList()): ContextFingerprint {
             val hash = MessageDigest.getInstance("SHA-256")
             fun append(value: String) {
                 hash.update(value.toByteArray(Charsets.UTF_8))
@@ -25,10 +25,11 @@ internal data class ContextFingerprint private constructor(private val digest: S
                 append(AgentJson.encodeToString(record.copy(usage = null, translation = null)))
             }
             append(AgentJson.encodeToString(request.conversationId))
-            // A fixed remote directory can hide a connection or credential change from the visible status.
-            append(AgentJson.encodeToString(ssh?.copy(updatedAt = 0L)))
-            // The device-local host pin is deliberately absent from the portable serializer.
-            append(ssh?.assistantHostKey.orEmpty())
+            // The model sees names and IDs, not credential or host-key changes on authorized devices.
+            for (device in ssh) {
+                append(AgentJson.encodeToString(device.copy(updatedAt = 0L)))
+                append(device.assistantHostKey.orEmpty())
+            }
             append(AgentJson.encodeToString(request.preset.copy(reasoningLevel = request.reasoningLevel)))
             append(AgentJson.encodeToString(request.systemPrompt))
             append(AgentJson.encodeToString(request.tools))
@@ -46,13 +47,13 @@ internal class LastMainInput private constructor(
     private val recordCount: Int,
     private val tokens: Int,
 ) {
-    fun tokensFor(request: LlmChatRequest, ssh: SshEnvironmentConfig? = null): Int? {
+    fun tokensFor(request: LlmChatRequest, ssh: List<SshEnvironmentConfig> = emptyList()): Int? {
         if (request.messages.size != recordCount || request.messages.lastOrNull()?.id != finalRecordId) return null
         return tokens.takeIf { ContextFingerprint.of(request, ssh) == fingerprint }
     }
 
     companion object {
-        fun completed(request: LlmChatRequest?, produced: List<AgentMessage>, ssh: SshEnvironmentConfig? = null): LastMainInput? {
+        fun completed(request: LlmChatRequest?, produced: List<AgentMessage>, ssh: List<SshEnvironmentConfig> = emptyList()): LastMainInput? {
             if (request?.conversationId == null) return null
             val index = produced.indexOfLast { it.role == MessageRole.ASSISTANT }
             if (index < 0) return null

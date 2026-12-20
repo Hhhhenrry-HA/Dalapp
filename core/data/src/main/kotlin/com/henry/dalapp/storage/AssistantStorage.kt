@@ -25,13 +25,11 @@ internal data class AssistantRow(
     val memoryKey: String,
 )
 
-/** Presence also marks one-time transfer of legacy data; deleting the original assistant never re-arms it. */
+/** User profile shared by this installation, independent of any one assistant. */
 @Entity(tableName = "assistant_home")
 internal data class AssistantHomeRow(
     @PrimaryKey val singleton: Int = 0,
     val user: String,
-    val seededId: String?,
-    val legacyCleanupPending: Boolean = false,
 )
 
 internal data class AssistantProfileRow(val name: String, val identity: String, val soul: String, val user: String) {
@@ -45,13 +43,17 @@ internal data class AssistantConversationRow(
 
 @Dao
 internal interface AssistantDao {
-    @Query("""SELECT c.*, a.conversationId IS NOT NULL AS isAssistant FROM conversations c
-        LEFT JOIN local_assistants a ON a.conversationId = c.id ORDER BY c.pinned DESC, c.updatedAt DESC, c.id""")
-    fun observeConversations(): Flow<List<AssistantConversationRow>>
+    @Query("""SELECT c.* FROM conversations c JOIN local_assistants a ON a.conversationId = c.id
+        ORDER BY c.pinned DESC, c.updatedAt DESC, c.id""")
+    fun observeConversations(): Flow<List<ConversationEntity>>
 
     @Query("""SELECT c.*, a.conversationId IS NOT NULL AS isAssistant FROM conversations c
-        LEFT JOIN local_assistants a ON a.conversationId = c.id WHERE c.id = :id""")
+        LEFT JOIN local_assistants a ON a.conversationId = c.id WHERE c.id = :id
+        AND (a.conversationId IS NOT NULL OR c.journalHomeKey IS NOT NULL)""")
     suspend fun conversation(id: String): AssistantConversationRow?
+
+    @Query("SELECT * FROM conversations WHERE id = :id AND journalHomeKey IS NOT NULL")
+    fun observeJournal(id: String): Flow<ConversationEntity?>
 
     @Query("SELECT memoryKey FROM local_assistants WHERE conversationId = :id")
     fun observeMemoryKey(id: String): Flow<String?>

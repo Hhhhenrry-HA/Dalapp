@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material3.Icon
@@ -32,7 +31,6 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun ChatWelcome(
     hasPreset: Boolean,
-    onConnectComputer: (() -> Unit)?,
     onConfigureModel: () -> Unit,
     onInsertSuggestion: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -80,13 +78,6 @@ internal fun ChatWelcome(
                     onClick = onConfigureModel,
                     prominent = true,
                 )
-                if (onConnectComputer != null) {
-                    WelcomeAction(
-                        title = stringResource(R.string.chat_welcome_connect),
-                        icon = Icons.Rounded.Computer,
-                        onClick = onConnectComputer,
-                    )
-                }
             }
         }
     }

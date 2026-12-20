@@ -38,6 +38,7 @@
     <string name="host_block_linger">当前账户退出登录后无法继续运行服务。请让管理员为该账户开启持续运行。</string>
     <string name="host_block_tools">服务器缺少必需的系统工具。请让管理员补齐安装所需的工具。</string>
     <string name="host_block_conflict">安装位置已被占用。为保留原文件，不会覆盖；请让管理员核对。</string>
+    <string name="host_block_data">这个账户下已有当前版本无法使用的 Dalapp 数据。原文件已保留，安装或升级已停止。请先备份并核对原数据，或改用其他账户。</string>
     <string name="host_block_deployment">上一次安装或升级未确认完成。请先核对并收尾，不要重新安装。</string>
     <string name="host_paired_install_missing">已配对设备未检测到 Dalapp。不会覆盖或创建另一个实例，请先核对这台服务器的原有安装。</string>
     <string name="host_installed_not_running">请先让服务器管理员启动已有服务，再重新检查配对；无需重装。</string>

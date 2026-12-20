@@ -23,19 +23,20 @@ internal fun List<SshEnvironmentConfig>.statusForSelection(id: String?, phone: E
 /** This turn owns its SSH connections. Manual browsing, the terminal and estimates never borrow them. */
 class AssistantWorkspaces internal constructor(
     private val repo: DalappRepository,
-    phone: WorkspaceEndpoint,
+    phone: com.henry.dalapp.env.WorkspacePort,
+    private val assistantId: String,
     selectedId: String?,
     configurations: List<SshEnvironmentConfig>,
 ) : Closeable {
     private val connections = mutableMapOf<String, SshRemoteWorkspace>()
     private var closed = false
-    val selectedStatus = configurations.statusForSelection(selectedId, phone.workspace.status)
-    private val allowed = configurations.filter { it.assistantAllowed }
-    val sshConfig = allowed.firstOrNull { it.id == selectedId }
+    val authorizedServers = configurations.filter { it.allowsAssistant(assistantId) }.sortedBy { it.id }
+    val selectedStatus = authorizedServers.statusForSelection(selectedId, phone.status)
+    val sshConfig = authorizedServers.firstOrNull { it.id == selectedId }
     val tools = TurnWorkspaces(
         phone,
         if (selectedId == null) LOCAL_WORKSPACE_ID else sshConfig?.id,
-        allowed.map { config ->
+        authorizedServers.map { config ->
             val root = config.remoteRootDir.ifBlank { "~" }
             val label = "SSH · ${config.name} · ${config.username}@${config.host}:${config.port} · $root"
             RemoteTarget(config.id, config.name, label) { open(config) }
@@ -47,7 +48,7 @@ class AssistantWorkspaces internal constructor(
     private suspend fun open(config: SshEnvironmentConfig): WorkspaceEndpoint? {
         check(!closed)
         connections[config.id]?.let { return WorkspaceEndpoint(it, it) }
-        val fileMutex = repo.reserveAssistantSsh(config) ?: return null
+        val fileMutex = repo.reserveAssistantSsh(config, assistantId) ?: return null
         try {
             val ssh = SshRemoteWorkspace(config, fileMutex = fileMutex)
             connections[config.id] = ssh

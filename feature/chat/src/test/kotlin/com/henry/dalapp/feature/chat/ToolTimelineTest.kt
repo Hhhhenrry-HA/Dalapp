@@ -11,19 +11,20 @@ import com.henry.dalapp.agent.WEB_READ_MORE_TOOL
 import com.henry.dalapp.agent.WEB_SEARCH_TOOL
 import com.henry.dalapp.env.ToolNames
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ToolTimelineTest {
-    private val call = ToolCall("id", ToolNames.MEMORY_READ, """{"path":"notes/persona.md"}""", "external")
+    private val call = ToolCall("id", ToolNames.READ, """{"path":"notes/persona.md"}""", "external")
     private val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call), createdAt = 1000)
     private val result = AgentMessage(role = MessageRole.TOOL, toolCallId = "external",
         toolStatus = ToolOutcomeStatus.SUCCEEDED, createdAt = 1100)
 
     @Test fun fiveCallsAcrossFourBatchesKeepTheirOwnResultsAndOneReadingAnchor() {
         val file = MessageAttachment(name = "image", mimeType = "image/png", localPath = "x")
-        val first = batch.copy(toolCalls = listOf(call, ToolCall("second", ToolNames.LIST_DIR, "{}")))
+        val first = batch.copy(toolCalls = listOf(call, ToolCall("second", ToolNames.LS, "{}")))
         val last = batch.copy(id = "last", thoughts = listOf(ThoughtBlock(text = "thought")), createdAt = 4000)
         val answer = AgentMessage(role = MessageRole.ASSISTANT, content = "answer")
         val history = listOf(first, result, result.copy(id = "r2", toolCallId = "second"),
@@ -85,7 +86,7 @@ class ToolTimelineTest {
     }
 
     @Test fun parallelCallsCountAsOneRoundRegardlessOfOutcome() {
-        val parallel = batch.copy(toolCalls = listOf(call, ToolCall("second", ToolNames.LIST_DIR, "{}")))
+        val parallel = batch.copy(toolCalls = listOf(call, ToolCall("second", ToolNames.LS, "{}")))
         for (status in ToolOutcomeStatus.entries) {
             val timeline = ToolTimeline(listOf(parallel, result.copy(toolStatus = status),
                 result.copy(id = "second-receipt", toolCallId = "second")))
@@ -133,9 +134,38 @@ class ToolTimelineTest {
         val failed = projected(WEB_FETCH_TOOL, """{"ok":false,"results":[],"failures":[{}]}""", ToolOutcomeStatus.FAILED)
         assertNull(failed.partialWebFetch())
         assertEquals(ToolOutcomeStatus.FAILED, failed.status)
-        for (name in listOf(WEB_READ_MORE_TOOL, WEB_SEARCH_TOOL, ToolNames.MEMORY_READ)) {
+        for (name in listOf(WEB_READ_MORE_TOOL, WEB_SEARCH_TOOL, ToolNames.READ)) {
             assertNull(projected(name, mixed, ToolOutcomeStatus.SUCCEEDED).partialWebFetch())
         }
+    }
+
+    @Test fun draftUpdatesMatchFullProjectionWithoutMutatingOlderSnapshots() {
+        val history = listOf(batch, result)
+        val committed = ToolTimeline(history)
+        val draft = batch.copy(id = "new", isStreaming = true)
+        val text = draft.copy(content = "reply", toolCalls = emptyList())
+        val partial = draft.copy(toolCalls = listOf(call.copy(argumentsJson = "{")))
+        val handoff = draft.copy(toolCalls = listOf(call.copy(name = DELEGATE_TASK_TOOL)))
+        val first = committed.withDraft(text)
+        for (message in listOf(text, partial, draft, handoff, draft.copy(content = "note"), draft.copy(isStreaming = false))) {
+            val incremental = committed.withDraft(message)
+            val rebuilt = ToolTimeline(history + message)
+            assertEquals(rebuilt.rows, incremental.rows)
+            assertEquals(incremental.rows, rebuilt.rows)
+            assertEquals(rebuilt.rows.hashCode(), incremental.rows.hashCode())
+            assertEquals(rebuilt.anchor(message.id), incremental.anchor(message.id))
+            for (row in rebuilt.rows) {
+                val expected = rebuilt.activity(row, true, call.id, call.id)
+                val actual = incremental.activity(row, true, call.id, call.id)
+                assertEquals(expected?.rounds, actual?.rounds)
+                assertEquals(expected?.steps, actual?.steps)
+            }
+        }
+        assertEquals(listOf(batch), committed.rows)
+        assertEquals(listOf(batch, text), first.rows)
+        assertEquals(first.rows, committed.withDraft(text.copy()).rows)
+        assertFalse(first.rows == committed.withDraft(text.copy(content = "updated")).rows)
+        assertEquals(1, committed.activity(batch, false, null, null)?.rounds)
     }
 
     @Test fun provisionalArgumentsAndSensitiveCommandTextStayOutOfTargets() {

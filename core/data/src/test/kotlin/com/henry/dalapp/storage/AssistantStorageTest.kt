@@ -10,9 +10,7 @@ import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.ApprovalMode
-import com.henry.dalapp.agent.MarkdownSkillRepository
 import com.henry.dalapp.agent.MessageRole
-import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.session.resolvePreset
@@ -54,8 +52,8 @@ class AssistantStorageTest {
         val db = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build().also(databases::add)
         val preferences = AppPreferencesStore(PreferenceDataStoreFactory.create(scope = preferenceScope) { root.resolve("prefs.preferences_pb") },
             ProviderPreferences(encrypt = { it }, decrypt = { it }))
-        return DalappRepository(db, MarkdownMemoryRepository(root.resolve("memory"), db.memoryDao()),
-            MarkdownSkillRepository(root.resolve("skills")), preferences, AttachmentStore(root.resolve("attachments")))
+        return DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.memoryDao()),
+            root.resolve("skills"), preferences, AttachmentStore(root.resolve("attachments")))
     }
 
     @After fun tearDown() {
@@ -63,42 +61,71 @@ class AssistantStorageTest {
         preferenceScope.cancel()
     }
 
-    @Test fun bootstrapSeedsOnlyTheDefaultAndKeepsUnrelatedHistoryAndDrafts() = runTest {
-        val repo = newRepository()
-        repo.preferences.update { it.copy(assistantName = "Original", assistantIdentity = "old identity", personaPrompt = "old soul", userProfile = "shared user") }
-        val historical = repo.saveQuestion(null, question("Old chat"), "Original", "model", ReasoningLevel.AUTO, ApprovalMode.ASK, "phone")
-        repo.completeRun(historical)
-        repo.saveDraft(LocalDraft(null, "Unsent draft", emptyList()))
-        repo.saveDraft(LocalDraft(historical, "Historical draft", emptyList()))
-        val selection = repo.preferences.current().lastConversationId
-        assertTrue(repo.memoryRepo.saveIfCurrent("topic.md", "Legacy private note", null))
+    private suspend fun insertTaskLog(id: String, title: String, message: AgentMessage): String {
+        val dao = databases.last().conversationDao()
+        dao.startConversation(ConversationEntity(id, title, journalHomeKey = UUID.randomUUID().toString()), listOf(message.toEntity(id, 0)))
+        return id
+    }
 
+    @Test fun unsupportedDatabaseIsRefusedWithoutReplacingItsContents() = runTest {
+        val database = DalappDatabase.build(context)
+        val name = checkNotNull(database.openHelper.databaseName)
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
+            raw.execSQL("CREATE TABLE sentinel (id INTEGER PRIMARY KEY)")
+            raw.execSQL("INSERT INTO sentinel VALUES (17)")
+            raw.version = 1
+        }
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        try {
+            val repo = DalappRepository(database, AssistantDirectories(root.resolve("assistants"), database.memoryDao()),
+                root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
+            assertTrue(runCatching { repo.openStorage() }.isFailure)
+            assertFalse(root.resolve("skills").exists())
+        } finally { database.close() }
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
+            assertEquals(1, raw.version)
+            raw.rawQuery("SELECT id FROM sentinel", null).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(17, cursor.getInt(0))
+            }
+        }
+    }
+
+    @Test fun failedOpenPreservesUnreadableCredentialsAndDoesNotInstallSkillsUntilRetry() = runTest {
+        val repo = newRepository()
+        val dao = databases.last().sshEnvironmentDao()
+        val unreadable = SshEnvironmentEntity("test", "Test", "host.invalid", username = "test", encryptedPassword = "not-encrypted")
+        dao.upsert(unreadable)
+        val skills = repo.attachmentStore.root.resolveSibling("skills")
+        repeat(2) {
+            assertTrue(runCatching { repo.openStorage() }.exceptionOrNull() is IllegalArgumentException)
+            assertEquals(unreadable, dao.findById(unreadable.id))
+            assertFalse(skills.exists())
+        }
+        dao.upsert(unreadable.copy(encryptedPassword = ""))
+        repo.openStorage()
+        assertTrue(skills.isDirectory)
+    }
+
+    @Test fun concurrentBootstrapCreatesOnlyOneDefaultAndNewAssistantsHaveIndependentIdentity() = runTest {
+        val repo = newRepository()
         val default = List(4) { async { repo.ensureAssistant() } }.awaitAll().distinct().single()
-        assertNotEquals(historical, default)
-        assertEquals(selection, repo.preferences.current().lastConversationId)
-        assertEquals(setOf(default, historical), repo.loadDrafts().map { it.owner }.toSet())
-        assertEquals("Unsent draft", repo.loadDrafts().single { it.owner == default }.text)
-        assertEquals(listOf("Old chat"), repo.getMessages(historical).map { it.content })
-        assertFalse(checkNotNull(repo.getConversation(historical)).isAssistant)
-        assertTrue(checkNotNull(repo.getConversation(default)).isAssistant)
+        assertEquals(listOf(default), repo.observeConversations().first().map { it.id })
+        assertEquals(ResidentProfile(), repo.profileFor(default))
         assertTrue(repo.getMessages(default).isEmpty())
-        assertEquals(ResidentProfile("Original", "old identity", "old soul", "shared user"), repo.profileFor(default))
-        assertEquals("Legacy private note", repo.memoryFor(default).readMemory("topic.md"))
-        assertNull(repo.memoryRepo.readMemory("topic.md"))
-        assertEquals("", repo.preferences.current().assistantIdentity)
-        assertTrue(runCatching { repo.memoryFor(historical) }.exceptionOrNull() is IllegalStateException)
-        assertTrue(runCatching { repo.profileFor(historical) }.exceptionOrNull() is IllegalStateException)
-        val next = repo.createAssistant("Original", "new identity", "new soul")
+        assertTrue(repo.memoryFor(default).saveIfCurrent("topic.md", "Private to the default", null))
+        val next = repo.createAssistant(repo.profileFor(default).name, "new identity", "new soul")
         assertNotEquals(default, next)
-        assertEquals(ResidentProfile("Original", "new identity", "new soul", "shared user"), repo.profileFor(next))
+        assertEquals("new identity", repo.profileFor(next).identity)
+        assertEquals("new soul", repo.profileFor(next).soul)
         assertTrue(repo.observeMemories(next).first().isEmpty())
         assertNull(repo.memoryFor(next).readMemory("topic.md"))
     }
 
-    @Test fun sharedProfileConflictsAndScopedMemoryAreIsolatedAndDeletionNeverReseeds() = runTest {
+    @Test fun sharedProfileConflictsAndScopedMemoryAreIsolatedAndDeletingDoesNotRecreateNotes() = runTest {
         val repo = newRepository()
-        assertTrue(repo.memoryRepo.saveIfCurrent("legacy.md", "Legacy seed", null))
         val first = repo.ensureAssistant()
+        assertTrue(repo.memoryFor(first).saveIfCurrent("first-only.md", "Private note", null))
         val second = repo.createAssistant("Second", identity = "second identity")
         val oldFirst = repo.profileFor(first)
         val oldSecond = repo.observeProfile(second).first()
@@ -127,8 +154,7 @@ class AssistantStorageTest {
         assertFalse(repo.replaceProfile(first, oldFirst, oldFirst))
         val afterDelete = repo.snapshotForBackup(false)
         assertFalse(first in afterDelete.assistantMemories)
-        assertTrue(afterDelete.memories.isEmpty())
-        assertEquals("", afterDelete.settings.assistantIdentity)
+        assertEquals("Shared now", afterDelete.assistantHome.user)
         assertEquals("still here", b.readMemory("same.md"))
         assertEquals(second, repo.ensureAssistant())
         repo.deleteConversation(second)
@@ -136,7 +162,7 @@ class AssistantStorageTest {
         assertNotEquals(first, replacement)
         assertNotEquals(second, replacement)
         assertEquals(ResidentProfile(user = "Shared now"), repo.profileFor(replacement))
-        assertNull(repo.memoryFor(replacement).readMemory("legacy.md"))
+        assertNull(repo.memoryFor(replacement).readMemory("first-only.md"))
     }
 
     @Test fun firstQuestionsBindTheActualModelEvenWhenAssistantsPredateProviderSetup() = runTest {
@@ -147,7 +173,7 @@ class AssistantStorageTest {
         val other = model.copy(id = "other", model = "two")
         val unbound = checkNotNull(repo.getConversation(recipient))
         assertNull(unbound.presetId)
-        repo.saveQuestion(caller, question("Start"), "ignored", model.id, ReasoningLevel.AUTO, ApprovalMode.ASK, "phone")
+        repo.saveQuestion(caller, question("Start"), model.id)
         repo.appendAssistantQuestion(unbound, question("Research"), model.id)
         for (id in listOf(caller, recipient)) {
             repo.completeRun(id)
@@ -170,8 +196,7 @@ class AssistantStorageTest {
         val incoming = question("Delegated work")
         repo.appendAssistantQuestion(current, incoming, "model")
         assertTrue(runCatching { repo.appendAssistantQuestion(current, question("Concurrent"), "model") }.isFailure)
-        assertTrue(runCatching { repo.saveQuestion(id, question("Concurrent"), "ignored", "model", ReasoningLevel.AUTO,
-            ApprovalMode.AUTO, "phone") }.isFailure)
+        assertTrue(runCatching { repo.saveQuestion(id, question("Concurrent"), "model") }.isFailure)
         assertTrue(runCatching { repo.deleteConversation(id) }.isFailure)
         assertTrue(runCatching { repo.deleteMessage(id, incoming.id) }.isFailure)
         assertEquals(listOf(incoming), repo.getMessages(id))
@@ -182,12 +207,11 @@ class AssistantStorageTest {
         assertTrue(runCatching { repo.appendAssistantQuestion(current, question("deleted"), "model") }.isFailure)
     }
 
-    @Test fun portableBackupRoundTripsIdentitiesAndKeepsSameNamedNotesAndHistoricalRowsSeparate() = runTest {
+    @Test fun portableBackupRoundTripsAssistantIdentitiesAndDoesNotExportNonAssistantRows() = runTest {
         val src = newRepository()
         val a = src.ensureAssistant()
         val b = src.createAssistant("Dalapp", identity = "other", soul = "distinct")
-        val historical = src.saveQuestion(null, question("History"), "Dalapp", "model", ReasoningLevel.AUTO, ApprovalMode.ASK, "phone")
-        src.completeRun(historical)
+        val taskLogId = insertTaskLog("task-log", "Dalapp", question("Task history"))
         val profile = src.profileFor(a)
         assertTrue(src.replaceProfile(a, profile, profile.copy(user = "Portable user")))
         assertTrue(src.memoryFor(a).saveIfCurrent("same.md", "private A", null))
@@ -211,24 +235,25 @@ class AssistantStorageTest {
 
         assertTrue(dest.ensureAssistant() in setOf(a, b))
         val rows = dest.observeConversations().first().associateBy { it.id }
-        assertEquals(setOf(a, b, historical), rows.keys)
+        assertEquals(setOf(a, b), rows.keys)
         assertTrue(rows.getValue(a).isAssistant && rows.getValue(b).isAssistant)
-        assertFalse(rows.getValue(historical).isAssistant)
+        assertTrue(dest.getMessages(taskLogId).isEmpty())
         assertEquals(src.profileFor(b), dest.profileFor(b))
         assertEquals("private A", dest.memoryFor(a).readMemory("same.md"))
         assertEquals("private B", dest.memoryFor(b).readMemory("same.md"))
-        assertNull(dest.memoryRepo.readMemory("same.md"))
         assertEquals("answer", dest.delegations.find(a, completed.id)?.detail)
         assertNull(dest.delegations.find(b, completed.id))
         assertEquals(DelegationStatus.INTERRUPTED, dest.delegations.find(b, active.id)?.status)
         assertFalse(dest.delegations.start(active.id))
         assertEquals(DelegationStatus.RUNNING, src.delegations.find(b, active.id)?.status)
-        assertEquals("History", dest.getMessages(historical).single().content)
+        val localTask = question("Local task must survive")
+        insertTaskLog(taskLogId, "Local task", localTask)
         val oldBackup = dest.snapshotForBackup(false)
-        val ownershipConflict = oldBackup.copy(conversations = oldBackup.conversations.map {
-            if (it.id == a) it.copy(assistant = null) else it
-        }, assistantMemories = oldBackup.assistantMemories - a)
+        val incoming = oldBackup.conversations.first().copy(id = taskLogId,
+            assistant = AssistantBackupProfile("", ""), messages = emptyList(), replyVersions = emptyMap())
+        val ownershipConflict = oldBackup.copy(conversations = listOf(incoming), assistantMemories = emptyMap())
         assertTrue(runCatching { dest.restoreFromBackup(ownershipConflict) }.exceptionOrNull() is BackupFormatException)
+        assertEquals(listOf(localTask), dest.getMessages(taskLogId))
         assertTrue(checkNotNull(dest.getConversation(a)).isAssistant)
     }
 
@@ -261,7 +286,9 @@ class AssistantStorageTest {
         val archive = ByteArrayOutputStream()
         src.backupManager.export(archive, includeSecrets = false)
         val dest = newRepository()
-        dest.backupManager.import(archive.toByteArray().inputStream())
+        val localFile = dest.attachmentStore.fileFor(file.name).apply { writeText("Unrelated local file") }
+        val bytes = archive.toByteArray()
+        dest.backupManager.import(bytes.inputStream())
         val snapshot = dest.snapshotForBackup(false)
         val split = snapshot.conversations.single().copy(messages = listOf(input, batch),
             replyVersions = mapOf(input.id to listOf(ReplyVersion("old", listOf(receipt), interrupted = true))))
@@ -271,56 +298,13 @@ class AssistantStorageTest {
         val copy = checkNotNull(dest.attachmentStore.resolveOwned(delivered.localPath))
         assertNotEquals(file, copy)
         assertArrayEquals(file.readBytes(), copy.readBytes())
+        assertEquals("Unrelated local file", localFile.readText())
+        dest.backupManager.import(bytes.inputStream())
+        assertEquals(copy.path, dest.delegations.find(owner, card.id)?.images?.single()?.localPath)
+        assertEquals(setOf(localFile.name, copy.name), dest.attachmentStore.root.list().orEmpty().toSet())
         dest.deleteMessage(owner, batch.id)
         assertNull(dest.delegations.find(owner, card.id))
         assertFalse(copy.exists())
-    }
-
-    @Test fun importingLegacyArchiveAfterSeedDeletionCreatesAnIndependentOwnerRatherThanDiscardingNotes() = runTest {
-        val repo = newRepository()
-        val original = repo.ensureAssistant()
-        val other = repo.createAssistant("Other", "unchanged")
-        repo.deleteConversation(original)
-        val archive = BackupCodecTest().legacyBackup("dalapp-backup-v3")
-        repo.backupManager.import(archive.inputStream())
-        val imported = repo.observeConversations().first().single { it.isAssistant && it.id != other }
-        assertNotEquals(original, imported.id)
-        assertEquals("普通记忆", repo.memoryFor(imported.id).readMemory("user.md"))
-        assertEquals("  原有风格\n", repo.profileFor(imported.id).soul)
-        assertEquals("unchanged", repo.profileFor(other).identity)
-        assertNull(repo.memoryFor(other).readMemory("user.md"))
-        repo.backupManager.import(archive.inputStream())
-        assertEquals(setOf(other, imported.id), repo.observeConversations().first().map { it.id }.toSet())
-    }
-
-    @Test fun v9MigrationPreservesLegacyHistoryAndIndexWithoutGrantingAssistantMembership() = runTest {
-        val repo = newRepository()
-        val db = databases.last()
-        val sql = db.openHelper.writableDatabase
-        // Replace only the touched tables with their fixed v9 layout. Do not relabel current schema as v9.
-        sql.execSQL("DROP TABLE delegations")
-        sql.execSQL("DROP TABLE local_assistants")
-        sql.execSQL("DROP TABLE assistant_home")
-        sql.execSQL("DROP TABLE memory_docs_fts")
-        sql.execSQL("DROP TABLE memory_docs")
-        sql.execSQL("""CREATE TABLE memory_docs (
-            rowid INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, path TEXT NOT NULL, title TEXT NOT NULL,
-            body TEXT NOT NULL, updatedAt INTEGER NOT NULL)""")
-        sql.execSQL("CREATE VIRTUAL TABLE memory_docs_fts USING FTS4(path, title, body, content=memory_docs)")
-        sql.execSQL("INSERT INTO memory_docs VALUES (42, 'old.md', 'Old note', 'migrationfixture', 7)")
-        sql.execSQL("INSERT INTO memory_docs_fts(memory_docs_fts) VALUES('rebuild')")
-        val q = question("Persisted before upgrade")
-        db.conversationDao().startConversation(ConversationEntity("historical", "Legacy"), listOf(q.toEntity("historical", 0)))
-
-        DalappDatabase.assistantMigration.migrate(sql)
-
-        assertEquals(listOf(q), repo.getMessages("historical"))
-        assertFalse(checkNotNull(repo.getConversation("historical")).isAssistant)
-        assertEquals(42L, db.memoryDao().searchFts("\"migrationfixture\"").single().rowid)
-        assertTrue(db.memoryDao().searchFts("\"migrationfixture\"", "other-owner").isEmpty())
-        val assistant = repo.ensureAssistant()
-        assertTrue(checkNotNull(repo.getConversation(assistant)).isAssistant)
-        assertFalse(checkNotNull(repo.getConversation("historical")).isAssistant)
     }
 
     private fun question(content: String) = AgentMessage(role = MessageRole.USER, content = content)

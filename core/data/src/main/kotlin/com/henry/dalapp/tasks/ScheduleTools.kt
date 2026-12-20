@@ -30,7 +30,7 @@ private val actions = listOf("create", "edit", "pause", "resume", "run_now", "de
 
 fun scheduleTools(
     controller: TaskController, preset: ModelPreset, mode: ApprovalMode, target: (String?) -> ToolWorkspace?,
-    assistantId: String? = null,
+    assistantId: String,
     now: () -> Instant = { Instant.now() },
 ): List<AgentTool> = listOf(TaskListTool(controller, assistantId, now), ScheduleTool(controller, preset, mode, target, assistantId, now))
 
@@ -87,7 +87,7 @@ private fun ok(data: JsonObject) = ToolExecutionResult(ToolOutcomeStatus.SUCCEED
 private fun invalid(code: String) = ToolExecutionResult(ToolOutcomeStatus.FAILED,
     buildJsonObject { put("ok", false); put("error", code) }.toString())
 
-private class TaskListTool(private val controller: TaskController, private val assistantId: String?, private val now: () -> Instant) : AgentTool {
+private class TaskListTool(private val controller: TaskController, private val assistantId: String, private val now: () -> Instant) : AgentTool {
     override val definition = ToolDefinition(LIST_TASKS,
         "Read the phone clock and schedules saved by this assistant. Use the clock for relative dates and the current id and revision to change a task. " +
             "Returns ok, now, zone, tasks with their rules, model, approval, workspace, enabled state and next due time, and nextOffset if more remain.",
@@ -113,7 +113,7 @@ private class ScheduleTool(
     private val preset: ModelPreset,
     private val mode: ApprovalMode,
     private val target: (String?) -> ToolWorkspace?,
-    private val assistantId: String?,
+    private val assistantId: String,
     private val now: () -> Instant,
 ) : AgentTool {
     private val properties = buildJsonObject {
@@ -187,6 +187,9 @@ private class ScheduleTool(
                 })
             } catch (e: CancellationException) { throw e }
             catch (_: TaskQueueUnavailable) { invalid("scheduling_unavailable_not_saved") }
+            catch (e: TaskTargetUnavailable) {
+                invalid(if (e.issue == TaskTargetIssue.ASSISTANT_MISSING) "task_changed_or_missing" else "workspace_unavailable")
+            }
             catch (_: IllegalArgumentException) { invalid("invalid_or_expired_schedule") }
             catch (_: IllegalStateException) { invalid("task_changed_or_running") }
         }

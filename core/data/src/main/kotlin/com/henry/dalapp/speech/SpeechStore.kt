@@ -37,7 +37,6 @@ class SpeechStore private constructor(
             null
         }
         val value = if (stored == null) SpeechConfig() else {
-            // SecretCipher passes unrecognized plaintext through for legacy features.
             val plaintext = decrypt(stored)
             if (plaintext.isBlank() || plaintext == stored) throw SpeechException(SpeechError.STORAGE)
             Json.decodeFromString<SpeechConfig>(plaintext)

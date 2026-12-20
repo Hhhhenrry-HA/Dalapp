@@ -12,7 +12,6 @@ import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelListAuth
-import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ProviderModel
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.ProviderType
@@ -24,7 +23,10 @@ import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.env.SshAuthType
 import com.henry.dalapp.env.SshEnvironmentConfig
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 @Entity(tableName = "conversations")
 data class ConversationEntity(
@@ -33,7 +35,7 @@ data class ConversationEntity(
     val presetId: String? = null,
     val reasoningLevel: String = ReasoningLevel.AUTO.name,
     val approvalMode: String = ApprovalMode.ASK.name,
-    val workspacePath: String = "",
+    val journalHomeKey: String? = null,
     val pinned: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
@@ -139,7 +141,7 @@ data class MemoryDocEntity(
     val title: String,
     val body: String,
     val updatedAt: Long,
-    @androidx.room.ColumnInfo(defaultValue = "''") val scope: String = "",
+    val scope: String,
 )
 
 @Fts4(contentEntity = MemoryDocEntity::class)
@@ -173,7 +175,7 @@ data class SshEnvironmentEntity(
     val encryptedPassphrase: String = "",
     val remoteRootDir: String = "",
     val updatedAt: Long = System.currentTimeMillis(),
-    val assistantHostKey: String? = null,
+    val assistantGrant: String? = null,
 )
 
 data class MessageSearchHit(
@@ -230,7 +232,7 @@ fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity 
 fun ProviderProfileEntity.toDomain(models: List<ProviderModel>): ProviderProfile = ProviderProfile(
     id = id,
     name = name,
-    provider = runCatching { ProviderType.valueOf(provider) }.getOrDefault(ProviderType.OPENAI_COMPATIBLE),
+    provider = ProviderType.valueOf(provider),
     baseUrl = baseUrl,
     apiKey = SecretCipher.decrypt(apiKey),
     modelListAuth = ModelListAuth.valueOf(modelListAuth),
@@ -278,11 +280,8 @@ fun ProviderModel.toEntity(profileId: String, sortOrder: Int): ProviderModelEnti
 
 fun McpServerEntity.toDomain(): McpServerConfig {
     val rawHeaders = SecretCipher.decrypt(encryptedHeadersJson)
-    val parsed = if (rawHeaders.isBlank()) {
-        emptyMap()
-    } else {
-        runCatching { AgentJson.decodeFromString<Map<String, String>>(rawHeaders) }.getOrDefault(emptyMap())
-    }
+    val parsed = if (rawHeaders.isEmpty()) emptyMap()
+        else AgentJson.decodeFromString<Map<String, String>>(rawHeaders)
     return McpServerConfig(
         id = id,
         name = name,
@@ -302,20 +301,44 @@ fun McpServerConfig.toEntity(): McpServerEntity = McpServerEntity(
     updatedAt = updatedAt,
 )
 
-fun SshEnvironmentEntity.toDomain(): SshEnvironmentConfig = SshEnvironmentConfig(
-    id = id,
-    name = name,
-    host = host,
-    port = port,
-    username = username,
-    authType = runCatching { SshAuthType.valueOf(authType) }.getOrDefault(SshAuthType.PASSWORD),
-    password = SecretCipher.decrypt(encryptedPassword),
-    privateKeyPem = SecretCipher.decrypt(encryptedPrivateKeyPem),
-    passphrase = SecretCipher.decrypt(encryptedPassphrase),
-    remoteRootDir = remoteRootDir,
-    updatedAt = updatedAt,
-    assistantHostKey = assistantHostKey,
-)
+@Serializable
+private data class SshAssistantGrant(val version: Int, val hostKey: String, val assistantIds: Set<String>)
+
+private fun String?.decodeAssistantGrant(): SshAssistantGrant? {
+    if (this == null) return null
+    return try {
+        Json.decodeFromString<SshAssistantGrant>(this).takeIf { it.version == 1 }
+    } catch (_: SerializationException) {
+        null
+    }
+}
+
+internal fun SshEnvironmentEntity.withoutAssistantGrant(assistantId: String): SshEnvironmentEntity {
+    val grant = assistantGrant.decodeAssistantGrant() ?: return this
+    if (assistantId !in grant.assistantIds) return this
+    val remaining = grant.assistantIds - assistantId
+    return copy(assistantGrant = if (remaining.isEmpty()) null else Json.encodeToString(grant.copy(assistantIds = remaining)))
+}
+
+fun SshEnvironmentEntity.toDomain(): SshEnvironmentConfig {
+    val grant = assistantGrant.decodeAssistantGrant()
+    val config = SshEnvironmentConfig(
+        id = id,
+        name = name,
+        host = host,
+        port = port,
+        username = username,
+        authType = SshAuthType.valueOf(authType),
+        password = SecretCipher.decrypt(encryptedPassword),
+        privateKeyPem = SecretCipher.decrypt(encryptedPrivateKeyPem),
+        passphrase = SecretCipher.decrypt(encryptedPassphrase),
+        remoteRootDir = remoteRootDir,
+        updatedAt = updatedAt,
+        assistantHostKey = grant?.hostKey,
+        assistantIds = grant?.assistantIds.orEmpty(),
+    )
+    return if (grant == null || config.assistantAllowed) config else config.copy(assistantHostKey = null, assistantIds = emptySet())
+}
 
 fun SshEnvironmentConfig.toEntity(): SshEnvironmentEntity = SshEnvironmentEntity(
     id = id,
@@ -329,7 +352,9 @@ fun SshEnvironmentConfig.toEntity(): SshEnvironmentEntity = SshEnvironmentEntity
     encryptedPassphrase = SecretCipher.encrypt(passphrase),
     remoteRootDir = remoteRootDir,
     updatedAt = updatedAt,
-    assistantHostKey = assistantHostKey,
+    assistantGrant = if (assistantAllowed) Json.encodeToString(SshAssistantGrant(
+        version = 1, hostKey = checkNotNull(assistantHostKey), assistantIds = assistantIds.toSortedSet(),
+    )) else null,
 )
 
 fun RequestLogEntity.toDomain(): RequestLogEntry = RequestLogEntry(

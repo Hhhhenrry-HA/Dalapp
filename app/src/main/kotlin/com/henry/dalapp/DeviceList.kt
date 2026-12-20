@@ -16,7 +16,7 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun DeviceList(
-    devices: List<WebDevice>, imports: List<WebDevice>, active: String?, retained: Set<String>, pin: (() -> Unit)?,
+    devices: List<WebDevice>, active: String?, retained: Set<String>, pin: (() -> Unit)?,
     onLocal: () -> Unit, onOpen: (WebDevice) -> Unit, onDialog: (DeviceDialog) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -50,16 +50,6 @@ internal fun DeviceList(
                     }
                 }
                 item { AddDeviceButton { onDialog(DeviceDialog.Add) } }
-                if (imports.isNotEmpty()) {
-                    item {
-                        Text(stringResource(R.string.web_import), Modifier.padding(top = 12.dp, bottom = 4.dp),
-                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.titleSmall)
-                    }
-                    items(imports, key = { it.root }) { device ->
-                        DeviceCard(Icons.Rounded.Computer, device.name, device.root.substringAfter("://").removeSuffix("/"),
-                            false, false, { onOpen(device) })
-                    }
-                }
             }
         }
     }

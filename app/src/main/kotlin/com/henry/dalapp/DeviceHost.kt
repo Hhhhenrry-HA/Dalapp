@@ -16,41 +16,38 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.core.util.Consumer
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.henry.dalapp.feature.remote.RemoteConnectionStore
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.io.IOException
 
 private const val OPEN_DEVICES = "com.henry.dalapp.OPEN_DEVICES"
 
-private fun Intent.opensDevices() = action == OPEN_DEVICES ||
-    (BuildConfig.DEBUG && component?.className == "com.henry.dalapp.RemoteWebCheckActivity")
+private fun Intent.opensDevices() = action == OPEN_DEVICES
 
 internal data class DshEntry(val label: Int, val open: () -> Unit)
 
-internal fun DeviceBook.dshEntry(imports: List<WebDevice>, login: () -> Unit, switch: () -> Unit): DshEntry =
-    if (devices.isEmpty() && imports.isEmpty()) DshEntry(R.string.web_sign_in_dsh, login)
+internal fun DeviceBook.dshEntry(login: () -> Unit, switch: () -> Unit): DshEntry =
+    if (devices.isEmpty()) DshEntry(R.string.web_sign_in_dsh, login)
     else DshEntry(R.string.web_switch_dsh, switch)
 
 @Composable
-internal fun MainActivity.DeviceHost(onRemoteOpened: () -> Unit, content: @Composable (DshEntry?) -> Unit) {
+internal fun MainActivity.DeviceHost(onRemoteOpened: () -> Unit, content: @Composable (DshEntry) -> Unit) {
     val store = remember { WebDeviceStore(applicationContext) }
     androidx.lifecycle.compose.LifecycleResumeEffect(taskNotifications) {
         taskNotifications.refreshPermission()
         onPauseOrDispose { }
     }
-    val legacy = remember { RemoteConnectionStore(applicationContext).connections }
     val shortcuts = remember { getSystemService(ShortcutManager::class.java) }
     var attempt by remember { mutableIntStateOf(0) }
-    var failed by remember { mutableStateOf(false) }
-    val books = remember(attempt) {
-        store.book.catch { cause ->
+    val books = remember(store) {
+        store.book.map { Result.success(it) }.catch { cause ->
             if (cause !is IOException) throw cause
-            failed = true
+            emit(Result.failure(cause))
         }
     }
-    val book by books.collectAsStateWithLifecycle(initialValue = null)
-    val loaded = book
+    val result by key(attempt) { books.collectAsStateWithLifecycle(initialValue = null) }
+    val loaded = result?.getOrNull()
     var requested by remember { mutableStateOf(intent.opensDevices()) }
     DisposableEffect(this) {
         val listener = Consumer<Intent> { if (it.opensDevices()) requested = true }
@@ -60,28 +57,56 @@ internal fun MainActivity.DeviceHost(onRemoteOpened: () -> Unit, content: @Compo
     Surface(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize()) {
             when {
-                failed -> Button(onClick = { failed = false; attempt++ }, Modifier.align(Alignment.Center)) {
-                    Text(stringResource(R.string.web_load_failed))
+                result?.isFailure == true -> {
+                    // Never pass an unreadable book to the editor as an empty list.
+                    content(DshEntry(R.string.web_switch_dsh) { requested = true })
+                    val remote = notificationTarget as? TaskNotificationTarget.Remote
+                    if (requested || remote != null) {
+                        fun dismiss() {
+                            requested = false
+                            if (remote != null && notificationTarget == remote) notificationTarget = null
+                        }
+                        AlertDialog(
+                            onDismissRequest = ::dismiss,
+                            text = { Text(stringResource(R.string.web_load_failed)) },
+                            confirmButton = { TextButton(onClick = { attempt++ }) {
+                                Text(stringResource(R.string.web_reload_devices))
+                            } },
+                            dismissButton = { TextButton(onClick = ::dismiss) {
+                                Text(stringResource(R.string.web_cancel))
+                            } },
+                        )
+                    }
                 }
                 loaded == null -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                 else -> {
-                    val previous by legacy.collectAsStateWithLifecycle(initialValue = emptyList())
-                    val imports = remember(previous, loaded.devices) {
-                        previous.mapNotNull { connection ->
-                            val link = WebLaunch.parse(connection.endpoint.root) ?: return@mapNotNull null
-                            if (loaded.devices.any { it.root == link.root }) null
-                            else WebDevice(connection.name.takeIf(::validDeviceName) ?: link.label, link.root)
-                        }.distinctBy { it.root }
-                    }
-                    DeviceHome(store, loaded, imports,
+                    DeviceHome(store, loaded,
                         pin = if (shortcuts?.isRequestPinShortcutSupported == true) ({ pinShortcut(shortcuts) }) else null,
                         requested = requested, consume = { requested = false }, notifications = taskNotifications,
                         target = notificationTarget, consumedTarget = { if (notificationTarget == it) notificationTarget = null },
                         onRemoteOpened = onRemoteOpened, local = content)
                 }
             }
+            ForegroundTaskReminders(taskNotifications) { notificationTarget = it }
         }
     }
+}
+
+/** Scheduled reminders have no chat bubble. Keep them actionable without posting an Android alert. */
+@Composable
+private fun BoxScope.ForegroundTaskReminders(notifications: TaskNotifications, open: (TaskNotificationTarget.Local) -> Unit) {
+    val host = remember { SnackbarHostState() }
+    val visible by notifications.appVisible.collectAsState()
+    if (!visible) return
+    val reminders by notifications.reminders.collectAsStateWithLifecycle()
+    val item = reminders.firstOrNull() ?: return
+    val action = stringResource(R.string.task_notice_view)
+    LaunchedEffect(item) {
+        val result = host.showSnackbar(item.title, actionLabel = action, withDismissAction = true, duration = SnackbarDuration.Long)
+        notifications.dismissReminder(item)
+        if (result == SnackbarResult.ActionPerformed) open(item.target)
+    }
+    SnackbarHost(host, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().imePadding())
 }
 
 private fun MainActivity.pinShortcut(manager: ShortcutManager) {
@@ -106,11 +131,11 @@ private const val RETAINED_DEVICE_LIMIT = 2
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DeviceHome(
-    store: WebDeviceStore, book: DeviceBook, imports: List<WebDevice>, pin: (() -> Unit)?,
+    store: WebDeviceStore, book: DeviceBook, pin: (() -> Unit)?,
     requested: Boolean, consume: () -> Unit, notifications: TaskNotifications,
     target: TaskNotificationTarget?, consumedTarget: (TaskNotificationTarget) -> Unit,
     onRemoteOpened: () -> Unit,
-    local: @Composable (DshEntry?) -> Unit,
+    local: @Composable (DshEntry) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
@@ -121,12 +146,12 @@ private fun DeviceHome(
     }
     var activeRoot by remember { mutableStateOf(pages.firstOrNull()?.root) }
     val atHome = activeRoot == null
-    var showingList by remember { mutableStateOf(requested && atHome) }
+    var showingList by remember { mutableStateOf(requested) }
     var dialog by remember { mutableStateOf<DeviceDialog?>(null) }
     var busy by remember { mutableStateOf(false) }
     LaunchedEffect(requested) {
         if (requested) {
-            if (atHome) showingList = true
+            showingList = true
             consume()
         }
     }
@@ -166,9 +191,13 @@ private fun DeviceHome(
         showingList = true
     }
     fun home() = save {
-        store.leave()
         activeRoot = null
         showingList = false
+        try {
+            store.leave()
+        } catch (_: IOException) {
+            Toast.makeText(context, R.string.web_leave_failed, Toast.LENGTH_LONG).show()
+        }
     }
     var routedTarget by remember { mutableStateOf<TaskNotificationTarget.Remote?>(null) }
     LaunchedEffect(target, busy, book.devices) {
@@ -219,7 +248,7 @@ private fun DeviceHome(
         }
     }
     if (atHome && !showingList) {
-        local(book.dshEntry(imports, login = {
+        local(book.dshEntry(login = {
             keyboard?.hide()
             focus.clearFocus(force = true)
             dialog = DeviceDialog.Add
@@ -228,7 +257,7 @@ private fun DeviceHome(
     if (showingList) {
         BackHandler { showingList = false }
         Box(Modifier.fillMaxSize()) {
-            DeviceList(book.devices, imports, activeRoot, pages.mapTo(mutableSetOf()) { it.root }, pin, onLocal = ::home,
+            DeviceList(book.devices, activeRoot, pages.mapTo(mutableSetOf()) { it.root }, pin, onLocal = ::home,
                 onOpen = { device -> WebLaunch.parse(device.root)?.let { open(device, it) } },
                 onDialog = { dialog = it })
         }

@@ -221,7 +221,7 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
                 usage = TokenUsage(
                     promptTokens = u["promptTokenCount"].int() ?: 0,
                     completionTokens = u["candidatesTokenCount"].int() ?: 0,
-                    cachedPromptTokens = u["cachedContentTokenCount"].int() ?: 0,
+                    cachedPromptTokens = u["cachedContentTokenCount"].int(),
                     reasoningTokens = u["thoughtsTokenCount"].int() ?: 0,
                 )
             }

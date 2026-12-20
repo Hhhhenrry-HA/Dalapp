@@ -12,6 +12,7 @@ import com.henry.dalapp.session.SettingsState
 import com.henry.dalapp.session.SkillCatalog
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.AppSettings
+import com.henry.dalapp.storage.BackupFormatException
 import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.RestoreIncompleteException
 import com.henry.dalapp.storage.UsageOverview
@@ -109,11 +110,13 @@ class BackupViewModel(
                     val out = contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入所选位置")
                     out.use { repo.backupManager.export(it, includeSecrets) }
                 }
-                messages.toast("备份完成：${summary.conversations} 个对话、${summary.attachments} 个附件")
+                messages.toast("备份完成：${summary.conversations} 位助手、${summary.profiles} 个模型服务、${summary.attachments} 份附件")
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                messages.error("备份失败：${e.message ?: "未知错误"}")
+            } catch (e: BackupFormatException) {
+                messages.toast("备份失败：${e.message}")
+            } catch (_: Exception) {
+                messages.toast("备份未完成。请检查设备空间和所选位置，不要使用未完成的文件。")
             } finally {
                 _busy.value = false
             }
@@ -130,18 +133,28 @@ class BackupViewModel(
         viewModelScope.launch {
             try {
                 val summary = withContext(Dispatchers.IO) {
-                    val input = contentResolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")
-                    input.use { repo.backupManager.import(it) }
+                    val input = contentResolver.openInputStream(uri) ?: throw java.io.IOException("无法读取所选文件")
+                    // The codec closes the input before the repository begins the restore.
+                    repo.backupManager.import(input)
                 }
-                skills.refresh()
-                val secretNote = if (summary.includeSecrets) "" else "（仅保留服务地址未变的凭据）"
-                messages.toast("已恢复 ${summary.conversations} 个对话$secretNote")
+                try {
+                    withContext(Dispatchers.IO) { skills.refresh() }
+                    messages.toast("已恢复 ${summary.conversations} 位助手、${summary.profiles} 个模型服务")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    messages.toast("备份已恢复，但未能刷新技能列表。请重新打开应用。")
+                }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: RestoreIncompleteException) {
-                messages.error("恢复中断且未能完全撤回，部分附件、记忆、技能或设置可能已被备份内容替换：${e.message ?: "未知错误"}")
-            } catch (e: Exception) {
-                messages.error("恢复失败，现有数据未改动：${e.message ?: "未知错误"}")
+            } catch (_: RestoreIncompleteException) {
+                messages.toast("恢复失败，未能撤回所有改动。请保留备份，先核对本机数据。")
+            } catch (e: BackupFormatException) {
+                messages.toast("无法恢复：${e.message}")
+            } catch (e: com.henry.dalapp.storage.BackupRestoreBusyException) {
+                messages.toast(checkNotNull(e.message))
+            } catch (_: Exception) {
+                messages.toast("未能完成恢复。请检查备份文件和设备空间后重试。")
             }
         }.invokeOnCompletion {
             release()

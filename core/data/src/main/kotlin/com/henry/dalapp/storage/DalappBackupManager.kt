@@ -5,12 +5,16 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.MessageRole
-import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.env.SshEnvironmentConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -19,9 +23,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-const val DALAPP_BACKUP_FORMAT = "dalapp-backup-v4"
-private const val BACKUP_FORMAT_WITHOUT_ASSISTANTS = "dalapp-backup-v3"
-private const val BACKUP_FORMAT_WITHOUT_VERSIONS = "dalapp-backup-v2"
+const val DALAPP_BACKUP_FORMAT = "dalapp-backup-v5"
 
 private const val MAX_ENTRY_BYTES = 64L * 1024 * 1024
 private const val MAX_TOTAL_BYTES = 512L * 1024 * 1024
@@ -35,7 +37,7 @@ data class BackupManifest(
 )
 
 @Serializable
-data class AssistantBackupHome(val legacyDefaultId: String? = null)
+data class AssistantBackupHome(val user: String)
 
 @Serializable
 data class AssistantBackupProfile(
@@ -51,34 +53,31 @@ data class ConversationBackupItem(
     val presetId: String? = null,
     val reasoningLevel: String,
     val approvalMode: String,
-    val workspacePath: String = "",
     val pinned: Boolean = false,
     val createdAt: Long,
     val updatedAt: Long,
     val messages: List<AgentMessage> = emptyList(),
     val replyVersions: Map<String, List<ReplyVersion>> = emptyMap(),
-    val assistant: AssistantBackupProfile? = null,
+    val assistant: AssistantBackupProfile,
 )
 
 /** 备份内容的内存表示。附件以文件名 → 字节保存，消息中的 localPath 在恢复时重写到本机附件目录。 */
 data class DalappBackupPayload(
     val conversations: List<ConversationBackupItem> = emptyList(),
-    val presets: List<ModelPreset> = emptyList(),
+    val profiles: List<ProviderProfile> = emptyList(),
     val mcpServers: List<McpServerConfig> = emptyList(),
     val sshEnvironments: List<SshEnvironmentConfig> = emptyList(),
-    val memories: Map<String, String> = emptyMap(),
     val skills: Map<String, String> = emptyMap(),
     val attachments: Map<String, ByteArray> = emptyMap(),
     val settings: AppSettings = AppSettings(),
     val includeSecrets: Boolean = false,
     val assistantMemories: Map<String, Map<String, String>> = emptyMap(),
-    val assistantHome: AssistantBackupHome? = null,
-    internal val legacyAssistantBackup: Boolean = false,
+    val assistantHome: AssistantBackupHome = AssistantBackupHome(""),
 )
 
 data class BackupSummary(
     val conversations: Int,
-    val presets: Int,
+    val profiles: Int,
     val memories: Int,
     val skills: Int,
     val mcpServers: Int,
@@ -89,8 +88,8 @@ data class BackupSummary(
 
 private fun DalappBackupPayload.summary() = BackupSummary(
     conversations = conversations.size,
-    presets = presets.size,
-    memories = memories.size + assistantMemories.values.sumOf { it.size },
+    profiles = profiles.size,
+    memories = assistantMemories.values.sumOf { it.size },
     skills = skills.size,
     mcpServers = mcpServers.size,
     sshEnvironments = sshEnvironments.size,
@@ -99,6 +98,7 @@ private fun DalappBackupPayload.summary() = BackupSummary(
 )
 
 class BackupFormatException(message: String) : IllegalArgumentException(message)
+class BackupRestoreBusyException(message: String) : IllegalStateException(message)
 
 /** 备份中的应用设置：凭据按 includeSecrets 剔除；本机界面指针（上次打开的对话）不属于备份。 */
 internal fun AppSettings.forBackup(): AppSettings = copy(lastConversationId = null)
@@ -106,33 +106,34 @@ internal fun AppSettings.forBackup(): AppSettings = copy(lastConversationId = nu
 internal fun AppSettings.withoutSecrets(): AppSettings =
     copy(webSearch = webSearch.withoutSecrets(), imageGen = imageGen.withoutSecrets())
 
-/**
- * V4 adds explicit assistant ownership and separately scoped Markdown. V3 and V2 remain readable.
- * The codec is pure and verifies every entry before restore.
- */
+internal fun ConversationBackupItem.backupMessages(): Sequence<AgentMessage> =
+    messages.asSequence() + replyVersions.values.asSequence().flatten().flatMap { it.messages.asSequence() }
+
+private fun ConversationBackupItem.backupAttachmentNames(): Sequence<String> =
+    (backupMessages().flatMap { it.attachments.asSequence() } + assistant.delegations.asSequence().flatMap { it.images.asSequence() })
+        .map { it.localPath }.filter(String::isNotEmpty)
+
+/** The codec accepts only the current archive format and verifies every entry before restore. */
 object DalappBackupCodec {
+    private val json = Json(AgentJson) { ignoreUnknownKeys = false }
 
     fun write(payload: DalappBackupPayload, output: OutputStream): BackupSummary {
-        validateAssistants(payload)
-        val presets = if (payload.includeSecrets) payload.presets else payload.presets.map { it.copy(apiKey = "") }
+        validate(payload)
+        val profiles = if (payload.includeSecrets) payload.profiles else payload.profiles.map { it.copy(apiKey = "") }
         val mcps = if (payload.includeSecrets) payload.mcpServers else payload.mcpServers.map { it.copy(headers = emptyMap()) }
-        val sshes = if (payload.includeSecrets) {
-            payload.sshEnvironments
-        } else {
-            payload.sshEnvironments.map { it.copy(password = "", privateKeyPem = "", passphrase = "") }
+        val sshes = payload.sshEnvironments.map { ssh ->
+            (if (payload.includeSecrets) ssh else ssh.copy(password = "", privateKeyPem = "", passphrase = ""))
+                .copy(assistantHostKey = null, assistantIds = emptySet())
         }
-        val settings = if (payload.includeSecrets) payload.settings else payload.settings.withoutSecrets()
+        val settings = (if (payload.includeSecrets) payload.settings else payload.settings.withoutSecrets()).forBackup()
 
         val entries = LinkedHashMap<String, ByteArray>()
-        entries[ENTRY_CONVERSATIONS] = AgentJson.encodeToString(payload.conversations).toByteArray(Charsets.UTF_8)
-        entries[ENTRY_PRESETS] = AgentJson.encodeToString(presets).toByteArray(Charsets.UTF_8)
-        entries[ENTRY_MCP] = AgentJson.encodeToString(mcps).toByteArray(Charsets.UTF_8)
-        entries[ENTRY_SSH] = AgentJson.encodeToString(sshes).toByteArray(Charsets.UTF_8)
-        entries[ENTRY_SETTINGS] = AgentJson.encodeToString(settings).toByteArray(Charsets.UTF_8)
-        payload.assistantHome?.let { entries[ENTRY_ASSISTANT_HOME] = AgentJson.encodeToString(it).encodeToByteArray() }
-        for ((path, content) in payload.memories) {
-            entries[DIR_MEMORIES + requireSafeRelPath(path)] = content.toByteArray(Charsets.UTF_8)
-        }
+        entries[ENTRY_CONVERSATIONS] = json.encodeToString(payload.conversations).encodeToByteArray()
+        entries[ENTRY_PROFILES] = json.encodeToString(profiles).encodeToByteArray()
+        entries[ENTRY_MCP] = json.encodeToString(mcps).encodeToByteArray()
+        entries[ENTRY_SSH] = json.encodeToString(sshes).encodeToByteArray()
+        entries[ENTRY_SETTINGS] = json.encodeToString(settings).encodeToByteArray()
+        entries[ENTRY_ASSISTANT_HOME] = json.encodeToString(payload.assistantHome).encodeToByteArray()
         for ((owner, documents) in payload.assistantMemories) {
             val folder = DIR_ASSISTANT_MEMORIES + requireSafeFileName(owner) + "/"
             for ((path, content) in documents) {
@@ -153,9 +154,14 @@ object DalappBackupCodec {
             checksums = entries.mapValues { (_, bytes) -> sha256Hex(bytes) },
         )
 
+        val manifestBytes = json.encodeToString(manifest).encodeToByteArray()
+        val totalBytes = manifestBytes.size.toLong() + entries.values.sumOf { it.size.toLong() }
+        if (manifestBytes.size > MAX_ENTRY_BYTES || entries.values.any { it.size > MAX_ENTRY_BYTES } || totalBytes > MAX_TOTAL_BYTES) {
+            throw BackupFormatException("备份文件过大")
+        }
         ZipOutputStream(output).use { zos ->
             zos.putNextEntry(ZipEntry(ENTRY_MANIFEST))
-            zos.write(AgentJson.encodeToString(manifest).toByteArray(Charsets.UTF_8))
+            zos.write(manifestBytes)
             zos.closeEntry()
             for ((name, bytes) in entries) {
                 zos.putNextEntry(ZipEntry(name))
@@ -163,7 +169,7 @@ object DalappBackupCodec {
                 zos.closeEntry()
             }
         }
-        return payload.copy(presets = presets, mcpServers = mcps, sshEnvironments = sshes, settings = settings).summary()
+        return payload.summary()
     }
 
     fun read(input: InputStream): DalappBackupPayload {
@@ -171,9 +177,9 @@ object DalappBackupCodec {
 
         val manifestBytes = files.remove(ENTRY_MANIFEST)
             ?: throw BackupFormatException("不是 Dalapp 备份文件（缺少清单）")
-        val manifest = runCatching { AgentJson.decodeFromString<BackupManifest>(String(manifestBytes, Charsets.UTF_8)) }
+        val manifest = runCatching { json.decodeFromString<BackupManifest>(String(manifestBytes, Charsets.UTF_8)) }
             .getOrElse { throw BackupFormatException("备份清单无法解析") }
-        if (manifest.format !in setOf(DALAPP_BACKUP_FORMAT, BACKUP_FORMAT_WITHOUT_ASSISTANTS, BACKUP_FORMAT_WITHOUT_VERSIONS)) {
+        if (manifest.format != DALAPP_BACKUP_FORMAT) {
             throw BackupFormatException("不支持的备份格式：${manifest.format}")
         }
         if (files.keys != manifest.checksums.keys) {
@@ -188,15 +194,13 @@ object DalappBackupCodec {
         fun text(name: String) = files[name]?.let { String(it, Charsets.UTF_8) }
             ?: throw BackupFormatException("备份缺少 $name")
 
-        val memories = LinkedHashMap<String, String>()
         val assistantMemories = LinkedHashMap<String, MutableMap<String, String>>()
         val skills = LinkedHashMap<String, String>()
         val attachments = LinkedHashMap<String, ByteArray>()
         for ((name, bytes) in files) {
             when {
-                name.startsWith(DIR_MEMORIES) -> memories[requireSafeRelPath(name.removePrefix(DIR_MEMORIES))] = String(bytes, Charsets.UTF_8)
+                name in REQUIRED_ENTRIES -> Unit
                 name.startsWith(DIR_ASSISTANT_MEMORIES) -> {
-                    if (manifest.format != DALAPP_BACKUP_FORMAT) throw BackupFormatException("Unexpected assistant memory entry")
                     val relative = name.removePrefix(DIR_ASSISTANT_MEMORIES)
                     val owner = requireSafeFileName(relative.substringBefore('/'))
                     val path = requireSafeRelPath(relative.substringAfter('/', missingDelimiterValue = ""))
@@ -208,54 +212,82 @@ object DalappBackupCodec {
                     skills[file.removeSuffix(".md")] = String(bytes, Charsets.UTF_8)
                 }
                 name.startsWith(DIR_ATTACHMENTS) -> attachments[requireSafeFileName(name.removePrefix(DIR_ATTACHMENTS))] = bytes
+                else -> throw BackupFormatException("不支持的备份条目：$name")
             }
         }
 
         return try {
             DalappBackupPayload(
-                conversations = AgentJson.decodeFromString<List<ConversationBackupItem>>(text(ENTRY_CONVERSATIONS))
-                    .map {
-                        when (manifest.format) {
-                            BACKUP_FORMAT_WITHOUT_VERSIONS -> it.copy(replyVersions = emptyMap(), assistant = null)
-                            BACKUP_FORMAT_WITHOUT_ASSISTANTS -> it.copy(assistant = null)
-                            else -> it
-                        }
+                conversations = decodeIdentified(text(ENTRY_CONVERSATIONS)) { conversation ->
+                    requireIds(conversation["messages"])
+                    (conversation["replyVersions"] as? JsonObject)?.values.orEmpty().forEach { versions ->
+                        requireIds(versions).forEach { requireIds(it["messages"]) }
                     }
-                    .also(::validateReplyVersions),
-                presets = AgentJson.decodeFromString(text(ENTRY_PRESETS)),
-                mcpServers = AgentJson.decodeFromString(text(ENTRY_MCP)),
-                sshEnvironments = AgentJson.decodeFromString(text(ENTRY_SSH)),
-                settings = AgentJson.decodeFromString(text(ENTRY_SETTINGS)),
-                memories = memories,
+                },
+                profiles = decodeIdentified(text(ENTRY_PROFILES)) { requireIds(it["models"]) },
+                mcpServers = decodeIdentified(text(ENTRY_MCP)),
+                sshEnvironments = decodeIdentified(text(ENTRY_SSH)),
+                settings = json.decodeFromString(text(ENTRY_SETTINGS)),
                 skills = skills,
                 attachments = attachments,
                 includeSecrets = manifest.includeSecrets,
                 assistantMemories = assistantMemories,
-                assistantHome = if (manifest.format == DALAPP_BACKUP_FORMAT) files[ENTRY_ASSISTANT_HOME]
-                    ?.let { AgentJson.decodeFromString<AssistantBackupHome>(it.decodeToString()) } else null,
-                legacyAssistantBackup = manifest.format != DALAPP_BACKUP_FORMAT,
-            ).also(::validateAssistants)
-        } catch (e: kotlinx.serialization.SerializationException) {
-            throw BackupFormatException("备份数据无法解析：${e.message}")
+                assistantHome = json.decodeFromString(text(ENTRY_ASSISTANT_HOME)),
+            ).also(::validate)
+        } catch (_: kotlinx.serialization.SerializationException) {
+            throw BackupFormatException("备份数据无法解析")
         }
     }
 
-    internal fun validateAssistants(payload: DalappBackupPayload) {
-        val ids = HashSet<String>()
-        val owners = HashSet<String>()
-        for (conversation in payload.conversations) {
-            if (conversation.id.isBlank() || !ids.add(conversation.id)) throw BackupFormatException("Invalid conversation identity")
-            if (conversation.assistant != null) {
-                requireSafeFileName(conversation.id)
-                try { validateAssistantName(conversation.title) }
-                catch (_: IllegalArgumentException) { throw BackupFormatException("Invalid assistant name") }
-                owners += conversation.id
+    private inline fun <reified T> decodeIdentified(text: String, children: (JsonObject) -> Unit = {}): T {
+        val element = json.parseToJsonElement(text)
+        requireIds(element).forEach(children)
+        return json.decodeFromJsonElement(element)
+    }
+
+    private fun requireIds(element: kotlinx.serialization.json.JsonElement?): List<JsonObject> {
+        if (element == null) return emptyList()
+        val records = element as? JsonArray ?: throw BackupFormatException("备份中的记录列表无效")
+        return records.map { row ->
+            (row as? JsonObject)?.takeIf { "id" in it } ?: throw BackupFormatException("备份中的记录缺少编号")
+        }
+    }
+
+    internal fun validate(payload: DalappBackupPayload) {
+        fun uniqueIds(ids: List<String>) = ids.none(String::isBlank) && ids.size == ids.toSet().size
+        if (!uniqueIds(payload.mcpServers.map { it.id }) || !uniqueIds(payload.sshEnvironments.map { it.id }) ||
+            payload.sshEnvironments.any { it.id == com.henry.dalapp.env.LOCAL_WORKSPACE_ID }) {
+            throw BackupFormatException("备份中的 MCP 或 SSH 设备编号无效")
+        }
+        val attachmentNames = payload.conversations.asSequence().flatMap { it.backupAttachmentNames() }
+            .map(::requireSafeFileName).toSet()
+        if (attachmentNames != payload.attachments.keys) {
+            throw BackupFormatException("备份中的附件与消息记录不匹配")
+        }
+        val profileIds = HashSet<String>()
+        val modelIds = HashSet<String>()
+        for (profile in payload.profiles) {
+            if (profile.id.isBlank() || !profileIds.add(profile.id) ||
+                profile.models.any { it.id.isBlank() || !modelIds.add(it.id) }) {
+                throw BackupFormatException("备份中的模型服务或模型编号无效")
             }
         }
-        if (!owners.containsAll(payload.assistantMemories.keys)) throw BackupFormatException("Assistant memory has no owner")
-        val handoffs = HashSet<String>()
+        val owners = HashSet<String>()
         for (conversation in payload.conversations) {
-            val cards = conversation.assistant?.delegations.orEmpty()
+            requireSafeFileName(conversation.id)
+            if (!owners.add(conversation.id)) throw BackupFormatException("备份包含重复的助手编号")
+            try {
+                validateAssistantName(conversation.title)
+                com.henry.dalapp.agent.ReasoningLevel.valueOf(conversation.reasoningLevel)
+                com.henry.dalapp.agent.ApprovalMode.valueOf(conversation.approvalMode)
+            } catch (_: IllegalArgumentException) { throw BackupFormatException("备份中的助手配置无效") }
+        }
+        if (!owners.containsAll(payload.assistantMemories.keys)) throw BackupFormatException("备份中的私有记忆没有对应助手")
+        validateReplyVersions(payload.conversations)
+        val handoffs = HashSet<String>()
+        val receiptIds = HashSet<String>()
+        for (conversation in payload.conversations) {
+            val cards = conversation.assistant.delegations
             if (cards.isEmpty()) continue
             val receipts = (DelegationReceipt.paired(conversation.messages) +
                 conversation.replyVersions.values.asSequence().flatten().flatMap { DelegationReceipt.paired(it.messages) })
@@ -264,7 +296,7 @@ object DalappBackupCodec {
                 // Returned work belongs to its issuer, even if the recipient has since been deleted.
                 if (item.id.isBlank() || !handoffs.add(item.id) || item.ownerId != conversation.id ||
                     item.targetId.isBlank() || item.targetId == conversation.id || item.detail.length > DelegationStore.MAX_DETAIL ||
-                    receipts[item.receiptId]?.matches(item) != true ||
+                    !receiptIds.add(item.receiptId) || receipts[item.receiptId]?.matches(item) != true ||
                     item.images.any { it.kind != AttachmentKind.IMAGE || item.status != DelegationStatus.SUCCEEDED }) {
                     throw BackupFormatException("备份中的委托记录与助手不匹配")
                 }
@@ -277,12 +309,14 @@ object DalappBackupCodec {
         val versionIds = HashSet<String>()
         for (conversation in conversations) {
             val questions = conversation.messages.filter { it.role == MessageRole.USER }.mapTo(HashSet()) { it.id }
-            if (conversation.messages.any { !messageIds.add(it.id) }) throw BackupFormatException("备份包含重复的消息编号")
+            if (conversation.messages.any { it.id.isBlank() || !messageIds.add(it.id) }) {
+                throw BackupFormatException("备份包含无效或重复的消息编号")
+            }
             for ((questionId, versions) in conversation.replyVersions) {
                 if (questionId !in questions || versions.isEmpty()) throw BackupFormatException("备份中的回复版本缺少原提问")
                 for (version in versions) {
-                    if (!versionIds.add(version.id) || version.messages.isEmpty() ||
-                        version.messages.any { it.role == MessageRole.USER || !messageIds.add(it.id) }) {
+                    if (version.id.isBlank() || !versionIds.add(version.id) || version.messages.isEmpty() ||
+                        version.messages.any { it.id.isBlank() || it.role == MessageRole.USER || !messageIds.add(it.id) }) {
                         throw BackupFormatException("备份中的回复版本无效")
                     }
                 }
@@ -297,7 +331,7 @@ object DalappBackupCodec {
             val buf = ByteArray(8192)
             while (true) {
                 val entry = zis.nextEntry ?: break
-                if (entry.isDirectory) continue
+                if (entry.isDirectory) throw BackupFormatException("备份包含不支持的目录条目")
                 val name = entry.name
                 if (name.startsWith("/") || name.contains('\\') || name.split('/').any { it == ".." || it.isEmpty() }) {
                     throw BackupFormatException("非法备份路径：$name")
@@ -321,8 +355,8 @@ object DalappBackupCodec {
 
     private fun requireSafeRelPath(raw: String): String {
         val parts = raw.split('/')
-        if (raw.isBlank() || raw.contains('\\') || parts.any { it.isBlank() || it == "." || it == ".." }) {
-            throw BackupFormatException("非法路径：$raw")
+        if (raw.isBlank() || raw.any { it == '\\' || it.isISOControl() } || parts.any { it.isBlank() || it == "." || it == ".." }) {
+            throw BackupFormatException("备份包含非法路径")
         }
         return raw
     }
@@ -332,17 +366,17 @@ object DalappBackupCodec {
         return requireSafeRelPath(raw)
     }
 
-    private fun sha256Hex(bytes: ByteArray): String =
+    internal fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private const val ENTRY_MANIFEST = "manifest.json"
     private const val ENTRY_CONVERSATIONS = "conversations.json"
-    private const val ENTRY_PRESETS = "presets.json"
+    private const val ENTRY_PROFILES = "profiles.json"
     private const val ENTRY_MCP = "mcp_servers.json"
     private const val ENTRY_SSH = "ssh_environments.json"
     private const val ENTRY_SETTINGS = "settings.json"
     private const val ENTRY_ASSISTANT_HOME = "assistant_home.json"
-    private const val DIR_MEMORIES = "memories/"
+    private val REQUIRED_ENTRIES = setOf(ENTRY_CONVERSATIONS, ENTRY_PROFILES, ENTRY_MCP, ENTRY_SSH, ENTRY_SETTINGS, ENTRY_ASSISTANT_HOME)
     private const val DIR_ASSISTANT_MEMORIES = "assistant_memories/"
     private const val DIR_SKILLS = "skills/"
     private const val DIR_ATTACHMENTS = "attachments/"
@@ -355,7 +389,7 @@ class DalappBackupManager internal constructor(
         DalappBackupCodec.write(repo.snapshotForBackup(includeSecrets), output)
     }
 
-    /** 先完整读取并校验，校验通过后才写入；文件、设置与数据库任一步失败都整体回滚。 */
+    /** Verify the archive before restore. A failed compensation is reported separately. */
     suspend fun import(input: InputStream): BackupSummary = withContext(Dispatchers.IO) {
         val payload = DalappBackupCodec.read(input)
         repo.restoreFromBackup(payload)

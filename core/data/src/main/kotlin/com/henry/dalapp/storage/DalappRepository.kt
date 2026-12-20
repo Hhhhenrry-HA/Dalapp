@@ -5,8 +5,6 @@ import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MarkdownSkillRepository
 import com.henry.dalapp.agent.McpServerConfig
-import com.henry.dalapp.agent.ModelPreset
-import com.henry.dalapp.agent.ProviderModel
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.RequestLogEntry
@@ -40,11 +38,14 @@ data class ConversationSummary(
     val presetId: String?,
     val reasoningLevel: ReasoningLevel,
     val approvalMode: ApprovalMode,
-    val workspacePath: String,
     val pinned: Boolean,
     val createdAt: Long,
     val updatedAt: Long,
-    val isAssistant: Boolean = false,
+    val isAssistant: Boolean,
+    val hostSshId: String? = null,
+    internal val journalHomeKey: String? = null,
+    val hostCommands: com.henry.dalapp.host.HostCommands? = null,
+    internal val hostModelGrant: com.henry.dalapp.host.HostModelGrant? = null,
 )
 
 data class UsageOverview(
@@ -58,13 +59,13 @@ data class UsageOverview(
         get() = if (totalPromptTokens > 0L) (totalCachedTokens.toFloat() / totalPromptTokens.toFloat()).coerceIn(0f, 1f) else 0f
 }
 
-private fun ConversationEntity.toSummary(isAssistant: Boolean = false): ConversationSummary = ConversationSummary(
+private fun ConversationEntity.toSummary(isAssistant: Boolean): ConversationSummary = ConversationSummary(
     id = id,
     title = title,
     presetId = presetId,
     reasoningLevel = runCatching { ReasoningLevel.valueOf(reasoningLevel) }.getOrDefault(ReasoningLevel.AUTO),
     approvalMode = runCatching { ApprovalMode.valueOf(approvalMode) }.getOrDefault(ApprovalMode.ASK),
-    workspacePath = workspacePath,
+    journalHomeKey = journalHomeKey,
     pinned = pinned,
     createdAt = createdAt,
     updatedAt = updatedAt,
@@ -77,11 +78,12 @@ private fun ConversationEntity.toSummary(isAssistant: Boolean = false): Conversa
  */
 class DalappRepository(
     private val db: DalappDatabase,
-    internal val memoryRepo: MarkdownMemoryRepository,
-    val skillRepo: MarkdownSkillRepository,
+    private val memoryRepo: AssistantDirectories,
+    skillsRoot: java.io.File,
     val preferences: AppPreferencesStore,
     val attachmentStore: AttachmentStore,
 ) {
+    val skillRepo by lazy { MarkdownSkillRepository(skillsRoot) }
     private val writeMutex = Mutex()
 
     /** Skill edits and backup snapshots/restores share the same exclusion boundary. */
@@ -100,107 +102,88 @@ class DalappRepository(
     private val memoryDao = db.memoryDao()
     private val assistantMemory = java.util.concurrent.ConcurrentHashMap<String, MarkdownMemoryRepository>()
     private var assistantStorageOpened = false
-    val taskStore: TaskStore = TaskStore(db, writeMutex)
+    val taskStore: TaskStore = TaskStore(db, writeMutex, ::removeJournalsLocked)
     val delegations = DelegationStore(db, writeMutex)
 
     companion object {
         fun create(
             context: android.content.Context,
-            memoryRoot: java.io.File,
+            assistantsRoot: java.io.File,
             skillsRoot: java.io.File,
             attachmentsRoot: java.io.File,
         ): DalappRepository {
             val db = DalappDatabase.build(context)
-            val memoryRepo = MarkdownMemoryRepository(memoryRoot, db.memoryDao())
-            val skillRepo = MarkdownSkillRepository(skillsRoot)
+            val memoryRepo = AssistantDirectories(assistantsRoot, db.memoryDao())
             val prefs = AppPreferencesStore(context)
-            return DalappRepository(db, memoryRepo, skillRepo, prefs, AttachmentStore(attachmentsRoot))
+            return DalappRepository(db, memoryRepo, skillsRoot, prefs, AttachmentStore(attachmentsRoot))
+        }
+    }
+
+    private var storageOpened = false
+
+    /** Validate before eager flows, synchronization or workers can publish partial credentials. */
+    suspend fun openStorage() = withContext(Dispatchers.IO) {
+        writeMutex.withLock {
+            if (storageOpened) return@withLock
+            assistants.home()
+            getProviderProfiles()
+            mcpDao.getAll().forEach { it.toDomain() }
+            sshDao.getAll().forEach { it.toDomain() }
+            preferences.settings.first()
+            // Install bundled skills only after the persisted configuration has opened successfully.
+            skillRepo
+            storageOpened = true
         }
     }
 
     fun observeConversations(): Flow<List<ConversationSummary>> =
-        assistants.observeConversations().map { list -> list.map { it.conversation.toSummary(it.isAssistant) } }
+        assistants.observeConversations().map { list -> list.map { it.toSummary(isAssistant = true) } }
 
-    /** Bootstrap without claiming a historical conversation. Only a once-per-install copy of legacy data. */
+    fun observeTaskJournal(id: String): Flow<ConversationSummary?> =
+        assistants.observeJournal(id).map { it?.toSummary(isAssistant = false) }
+
     suspend fun ensureAssistant(): String = withContext(Dispatchers.IO) {
         writeMutex.withLock {
             openAssistantMemory()
-            assistants.all().firstOrNull()?.conversationId ?: run {
-                val legacySettings = preferences.settings.first()
-                if (assistants.home() != null) {
-                    createAssistantLocked(ResidentProfile(), legacySettings.defaultPresetId)
-                } else {
-                    val old = legacySettings.residentProfile
-                    memoryRepo.files.exclusive {
-                        createAssistantLocked(old.copy(name = legacyAssistantName(old.name)), legacySettings.defaultPresetId,
-                            seed = old.user to memoryRepo.snapshotLocked()).also { cleanLegacyAssistant() }
-                    }
-                }
-            }
+            assistants.all().firstOrNull()?.conversationId ?: createAssistantLocked(ResidentProfile())
         }
     }
 
     suspend fun createAssistant(name: String, identity: String = "", soul: String = ""): String = withContext(Dispatchers.IO) {
         val profile = ResidentProfile(validateAssistantName(name), identity, soul)
-        // Complete the legacy transition even when a caller uses create before app bootstrap.
-        ensureAssistant()
-        writeMutex.withLock { createAssistantLocked(profile, preferences.settings.first().defaultPresetId) }
+        writeMutex.withLock {
+            openAssistantMemory()
+            createAssistantLocked(profile)
+        }
     }
 
     private suspend fun openAssistantMemory() {
-        if (!assistantStorageOpened) {
-            val rows = assistants.all()
-            memoryRepo.cleanUnusedRoots(rows.mapTo(HashSet()) { it.memoryKey })
-            for (row in rows) assistantMemory[row.conversationId] = memoryRepo.forAssistant(row.memoryKey)
-            assistantStorageOpened = true
-        }
-        if (assistants.home()?.legacyCleanupPending == true) memoryRepo.files.exclusive { cleanLegacyAssistant() }
+        if (assistantStorageOpened) return
+        val rows = assistants.all()
+        memoryRepo.cleanUnusedRoots(rows.mapTo(HashSet()) { it.memoryKey })
+        for (row in rows) assistantMemory[row.conversationId] = memoryRepo.forAssistant(row.memoryKey)
+        assistantStorageOpened = true
     }
 
-    /** Clear only after the default assistant and its full copy are durable; retry on next startup. */
-    private suspend fun cleanLegacyAssistant() {
-        val home = assistants.home()?.takeIf { it.legacyCleanupPending } ?: return
-        memoryRepo.clearLegacyDocuments()
-        preferences.update { it.withoutLegacyAssistant() }
-        db.withTransaction {
-            memoryDao.deleteScope("")
-            assistants.saveHome(home.copy(legacyCleanupPending = false))
-        }
-    }
-
-    private fun AppSettings.withoutLegacyAssistant(): AppSettings =
-        copy(assistantName = ResidentProfile.DEFAULT_NAME, assistantIdentity = "", personaPrompt = "", userProfile = "")
-
-    private suspend fun createAssistantLocked(profile: ResidentProfile, presetId: String?,
-                                              seed: Pair<String, Map<String, String>>? = null): String {
+    private suspend fun createAssistantLocked(profile: ResidentProfile): String {
+        val presetId = preferences.settings.first().defaultPresetId
         val id = UUID.randomUUID().toString()
         val row = AssistantRow(id, profile.identity, profile.soul, UUID.randomUUID().toString())
-        val workspace = memoryRepo.forAssistant(row.memoryKey)
-        val files = StagedFileWrites()
-        val memoryRows = stageMemory(files, workspace, seed?.second.orEmpty())
-        // Do not lose the mapping if cancellation arrives just after the Room commit.
+        val home = memoryRepo.forAssistant(row.memoryKey)
         withContext(NonCancellable) {
-            val applied = files.apply()
+            // Publish the files before Room can notify the new assistant's subscribers.
+            assistantMemory[id] = home
             try {
                 db.withTransaction {
+                    if (assistants.home() == null) assistants.saveHome(AssistantHomeRow(user = ""))
                     convDao.upsert(ConversationEntity(id = id, title = profile.name, presetId = presetId))
                     assistants.insert(row)
-                    if (seed != null) {
-                        assistants.saveHome(AssistantHomeRow(user = seed.first, seededId = id, legacyCleanupPending = true))
-                        local.draft("")?.let { draft ->
-                            local.save(draft.copy(owner = id))
-                            local.clearDraft("")
-                        }
-                    }
-                    memoryDao.applyDocumentChanges(memoryRows.map { it.path }, memoryRows, workspace.scope)
                 }
             } catch (error: Throwable) {
-                applied.rollback(error)
-                workspace.retire()
+                assistantMemory.remove(id)
+                home.retire()
                 throw error
             }
-            assistantMemory[id] = workspace
-            applied.finish()
         }
         return id
     }
@@ -228,6 +211,17 @@ class DalappRepository(
         }
     }
 
+    fun workspaceFor(owner: String) = checkNotNull(assistantMemory[owner]?.workspace) {
+        "Assistant workspace is unavailable"
+    }
+
+    /** A journal may outlive its owner. Never carry file access across deletion and re-import. */
+    fun workspaceStatusFor(record: ConversationSummary?) = when {
+        record == null -> null
+        record.isAssistant -> assistantMemory[record.id]?.workspace?.status
+        else -> assistantMemory.values.firstOrNull { it.scope == record.journalHomeKey }?.workspace?.status
+    }
+
     fun memoryFor(owner: String): MarkdownMemoryRepository =
         checkNotNull(assistantMemory[owner]) { "Assistant workspace is unavailable" }
 
@@ -237,9 +231,6 @@ class DalappRepository(
             if (key == null) flowOf(emptyList()) else memoryDao.observeAll(key)
         }
 
-    private fun legacyAssistantName(name: String) = name.filterNot(Char::isISOControl).trim().take(ResidentProfile.MAX_NAME_LENGTH)
-        .ifBlank { ResidentProfile.DEFAULT_NAME }
-
     private suspend fun stageMemory(files: StagedFileWrites, workspace: MarkdownMemoryRepository,
                                     documents: Map<String, String>): List<MemoryDocEntity> = documents.map { (path, body) ->
         val (file, row) = workspace.prepareRestore(path, body)
@@ -247,14 +238,18 @@ class DalappRepository(
         row
     }
 
+    // Room runs queries off Main; decoding the full transcript is separate CPU work.
+    private suspend fun decodeHistory(rows: List<MessageEntity>): List<AgentMessage> =
+        withContext(Dispatchers.Default) { rows.map { it.toDomain() } }
+
     fun observeMessages(conversationId: String): Flow<List<AgentMessage>> =
-        convDao.observeMessages(conversationId).map { list -> list.map { it.toDomain() } }
+        convDao.observeMessages(conversationId).map(::decodeHistory)
 
     fun observeReplyVersions(conversationId: String): Flow<Map<String, List<ReplyVersion>>> =
-        versions.observe(conversationId).map { it.historyByQuestion() }
+        versions.observe(conversationId, draft = false).map { rows -> withContext(Dispatchers.Default) { rows.historyByQuestion() } }
 
     fun observeRegenerationDraft(conversationId: String): Flow<RegenerationDraft?> =
-        versions.observe(conversationId).map { it.asDraft() }
+        versions.observe(conversationId, draft = true).map { rows -> withContext(Dispatchers.Default) { rows.asDraft() } }
 
     fun observeProviderProfiles(): Flow<List<ProviderProfile>> =
         combine(providerDao.observeProfiles(), providerDao.observeModels()) { profiles, models ->
@@ -263,9 +258,6 @@ class DalappRepository(
                 entity.toDomain(modelsByProfile[entity.id].orEmpty().map { it.toDomain() })
             }
         }
-
-    fun observePresets(): Flow<List<ModelPreset>> =
-        observeProviderProfiles().map { profiles -> profiles.flatMap { it.toPresets() } }
 
     suspend fun getProviderProfiles(): List<ProviderProfile> {
         val profiles = providerDao.getProfiles()
@@ -277,9 +269,6 @@ class DalappRepository(
 
     fun observeRequestLogs(): Flow<List<RequestLogEntry>> =
         logDao.observeRecent().map { list -> list.map { it.toDomain() } }
-
-    internal fun observeMemories(): Flow<List<MemoryDocEntity>> =
-        db.memoryDao().observeAll()
 
     fun observeUsageOverview(): Flow<UsageOverview> =
         logDao.observeRecent().map { rows ->
@@ -296,7 +285,7 @@ class DalappRepository(
         assistants.conversation(id)?.let { it.conversation.toSummary(it.isAssistant) }
 
     suspend fun getMessages(conversationId: String): List<AgentMessage> =
-        convDao.getMessages(conversationId).map { it.toDomain() }
+        decodeHistory(convDao.getMessages(conversationId))
 
     suspend fun loadDrafts() = local.drafts().map { it.decode() }
     suspend fun loadReadingMarks() = local.positions()
@@ -306,9 +295,10 @@ class DalappRepository(
     }
 
     suspend fun saveDraft(draft: LocalDraft) = writeMutex.withLock {
-        if (draft.owner != null && convDao.findById(draft.owner) == null) return@withLock
-        val old = local.draft(draft.owner.orEmpty())?.decode()
-        if (draft.text.isEmpty() && draft.attachments.isEmpty()) local.clearDraft(draft.owner.orEmpty())
+        val owner = draft.owner ?: return@withLock
+        if (assistants.find(owner) == null) return@withLock
+        val old = local.draft(owner)?.decode()
+        if (draft.text.isEmpty() && draft.attachments.isEmpty()) local.clearDraft(owner)
         else local.save(draft.row())
         deleteUnreferencedAttachments(old?.attachments.orEmpty() - draft.attachments.toSet())
     }
@@ -356,33 +346,21 @@ class DalappRepository(
 
     /** Saving a question transfers its files from the editor to history in the same transaction. */
     suspend fun saveQuestion(
-        conversationId: String?,
+        conversationId: String,
         question: AgentMessage,
-        title: String,
         presetId: String,
-        reasoning: ReasoningLevel,
-        approval: ApprovalMode,
-        workspacePath: String,
         checkpoint: PendingSummary? = null,
     ): String = writeMutex.withLock {
-        require(checkpoint == null || conversationId != null)
+        require(question.role == MessageRole.USER)
         db.withTransaction {
-            val id = conversationId ?: UUID.randomUUID().toString()
-            if (conversationId != null) {
-                check(!local.isRunning(id) && versions.draft(id) == null) { "Conversation already running" }
-                if (assistants.find(id) != null) bindAssistantPreset(id, presetId)
-                if (checkpoint != null) appendSummary(id, checkpoint)
-                convDao.appendToHistory(id, question.toEntity(id, 0))
-            } else {
-                val parent = ConversationEntity(
-                    id = id, title = title, presetId = presetId, reasoningLevel = reasoning.name,
-                    approvalMode = approval.name, workspacePath = workspacePath,
-                )
-                convDao.startConversation(parent, listOf(question.toEntity(id, 0)))
-            }
-            local.clearDraft(conversationId.orEmpty())
-            local.start(InflightRow(id))
-            id
+            check(assistants.find(conversationId) != null) { "No such assistant" }
+            check(!local.isRunning(conversationId) && versions.draft(conversationId) == null) { "Assistant already running" }
+            bindAssistantPreset(conversationId, presetId)
+            if (checkpoint != null) appendSummary(conversationId, checkpoint)
+            convDao.appendToHistory(conversationId, question.toEntity(conversationId, 0))
+            local.clearDraft(conversationId)
+            local.start(InflightRow(conversationId))
+            conversationId
         }
     }
 
@@ -395,7 +373,7 @@ class DalappRepository(
             check(current != null && current.isAssistant &&
                 current.createdAt == expected.createdAt && current.title == expected.title &&
                 current.presetId == expected.presetId && current.reasoningLevel == expected.reasoningLevel &&
-                current.approvalMode == expected.approvalMode && current.workspacePath == expected.workspacePath) {
+                current.approvalMode == expected.approvalMode) {
                 "Assistant or configured execution settings changed"
             }
             check(!local.isRunning(id) && versions.draft(id) == null) { "Assistant already running" }
@@ -411,7 +389,6 @@ class DalappRepository(
         runId: String,
         question: AgentMessage,
         reasoning: ReasoningLevel,
-        workspacePath: String,
     ): String = writeMutex.withLock {
         require(question.role == MessageRole.USER)
         db.withTransaction {
@@ -420,17 +397,19 @@ class DalappRepository(
             check(plan.revision == task.revision && run.taskId == task.id &&
                 run.status == RunStatus.RUNNING && run.conversationId == null) { "Task occurrence cannot start a result conversation" }
             val spec = plan.task().spec
-            check(spec.usesModel)
+            check(spec.usesModel && spec == task.spec)
+            val owner = checkNotNull(spec.assistantId)
+            val assistant = checkNotNull(assistants.find(owner))
             val id = plan.conversationId ?: UUID.randomUUID().toString()
             if (plan.conversationId == null) {
                 val parent = ConversationEntity(
                     id = id, title = spec.title, presetId = spec.presetId, reasoningLevel = reasoning.name,
-                    approvalMode = spec.approval.name, workspacePath = workspacePath,
+                    approvalMode = spec.approval.name, journalHomeKey = assistant.memoryKey,
                 )
                 convDao.startConversation(parent, listOf(question.toEntity(id, 0)))
                 taskDao.linkTask(task.id, id)
             } else {
-                check(!local.isRunning(id) && versions.draft(id) == null)
+                check(convDao.findById(id)?.journalHomeKey == assistant.memoryKey && !local.isRunning(id))
                 convDao.appendToHistory(id, question.toEntity(id, 0))
             }
             local.start(InflightRow(id))
@@ -483,22 +462,6 @@ class DalappRepository(
             java.security.MessageDigest.getInstance("SHA-256").digest(identity.encodeToByteArray()))
     }
 
-    suspend fun branchConversation(
-        sourceId: String,
-        questionId: String,
-        editedText: String?,
-        title: String,
-    ): String = writeMutex.withLock {
-        db.withTransaction {
-            check(assistants.find(sourceId) == null) { "An assistant cannot branch into another conversation" }
-            val source = checkNotNull(convDao.findById(sourceId))
-            val branch = source.branchThrough(convDao.getMessages(sourceId), questionId, editedText, title)
-            convDao.startConversation(branch.first, branch.second)
-            local.start(InflightRow(branch.first.id))
-            branch.first.id
-        }
-    }
-
     /** Reserve the latest turn and return the exact input history for its replacement run. */
     suspend fun beginRegeneration(
         conversationId: String,
@@ -506,7 +469,7 @@ class DalappRepository(
         expectedReplyTailId: String,
     ): List<AgentMessage>? = writeMutex.withLock {
         db.withTransaction {
-            if (local.isRunning(conversationId)) return@withTransaction null
+            if (assistants.find(conversationId) == null || local.isRunning(conversationId)) return@withTransaction null
             val history = convDao.getMessages(conversationId).map { it.toDomain() }
             val index = history.latestReplaceableQuestionIndex(AgentMessage::role) ?: return@withTransaction null
             if (history[index].id != questionId || history.last().id != expectedReplyTailId) return@withTransaction null
@@ -640,13 +603,13 @@ class DalappRepository(
         id: String,
         transform: (ConversationSummary) -> ConversationSummary,
     ): ConversationSummary? = writeMutex.withLock {
-        val existing = getConversation(id) ?: return@withLock null
+        val existing = getConversation(id)?.takeIf { it.isAssistant } ?: return@withLock null
         val next = transform(existing)
         require(next.id == existing.id && next.isAssistant == existing.isAssistant)
-        val title = if (existing.isAssistant) validateAssistantName(next.title) else next.title
-        if (existing.isAssistant && local.isRunning(id)) {
+        val title = validateAssistantName(next.title)
+        if (local.isRunning(id)) {
             check(next.presetId == existing.presetId && next.approvalMode == existing.approvalMode &&
-                next.reasoningLevel == existing.reasoningLevel && next.workspacePath == existing.workspacePath) { "Assistant already running" }
+                next.reasoningLevel == existing.reasoningLevel) { "Assistant already running" }
         }
         convDao.upsert(
             ConversationEntity(
@@ -655,7 +618,6 @@ class DalappRepository(
                 presetId = next.presetId,
                 reasoningLevel = next.reasoningLevel.name,
                 approvalMode = next.approvalMode.name,
-                workspacePath = next.workspacePath,
                 pinned = next.pinned,
                 createdAt = existing.createdAt,
                 updatedAt = System.currentTimeMillis(),
@@ -666,19 +628,16 @@ class DalappRepository(
 
     suspend fun deleteConversation(id: String) = withContext(Dispatchers.IO) {
         writeMutex.withLock {
-            val assistant = assistants.find(id)
-            if (assistant != null) {
-                if (delegations.involves(id)) throw HandoffInProgress()
-                check(!local.isRunning(id)) { "Assistant already running" }
-            }
-            val remove: suspend () -> List<com.henry.dalapp.agent.MessageAttachment> = { deleteConversationLocked(id, assistant) }
-            val dropped = if (assistant == null) remove() else {
-                openAssistantMemory()
-                val memory = memoryFor(id)
+            val assistant = checkNotNull(assistants.find(id)) { "Not a local assistant" }
+            if (delegations.involves(id)) throw HandoffInProgress()
+            check(!local.isRunning(id)) { "Assistant already running" }
+            openAssistantMemory()
+            val memory = memoryFor(id)
+            val dropped = memory.workspace.files.exclusive {
                 memory.files.exclusive {
                     withContext(NonCancellable) {
                         memory.quarantine()
-                        val files = try { remove() }
+                        val files = try { deleteConversationLocked(id, assistant) }
                         catch (error: Throwable) {
                             try { memory.undoQuarantine() }
                             catch (rollback: Exception) { throw RestoreIncompleteException(error).apply { addSuppressed(rollback) } }
@@ -694,6 +653,23 @@ class DalappRepository(
         }
     }
 
+    suspend fun deleteTaskJournal(id: String) = withContext(Dispatchers.IO) {
+        writeMutex.withLock {
+            val cleanup = db.withTransaction { removeJournalsLocked(listOf(id)) }
+            cleanup()
+        }
+    }
+
+    /** Validate while the task links and the transaction still exist. Only delete files after commit. */
+    private suspend fun removeJournalsLocked(ids: List<String>): suspend () -> Unit {
+        val dropped = ids.distinct().flatMap { id ->
+            check(assistants.find(id) == null && taskDao.hasJournal(id)) { "Not a task journal" }
+            check(!local.isRunning(id) && !taskDao.hasActiveJournal(id)) { "Task is still running" }
+            deleteConversationLocked(id, null)
+        }
+        return { deleteUnreferencedAttachments(dropped) }
+    }
+
     private suspend fun deleteConversationLocked(id: String, assistant: AssistantRow?): List<com.henry.dalapp.agent.MessageAttachment> {
         val archived = versions.get(id).mapNotNull { it.decode() }
         val dropped = convDao.getMessages(id).flatMap { it.toDomain().attachments } + archived.flatMap { it.attachments }
@@ -705,7 +681,10 @@ class DalappRepository(
             local.finish(id)
             if (assistant != null) {
                 taskStore.retireAssistant(id)
-                assistants.home()?.takeIf { it.seededId == id }?.let { assistants.saveHome(it.copy(seededId = null)) }
+                for (device in sshDao.getAll()) {
+                    val updated = device.withoutAssistantGrant(id)
+                    if (updated != device) sshDao.upsert(updated)
+                }
                 memoryDao.deleteScope(assistant.memoryKey)
             }
             convDao.deleteById(id)
@@ -739,7 +718,7 @@ class DalappRepository(
     class HandoffInProgress : IllegalStateException()
 
     suspend fun deleteMessage(conversationId: String, messageId: String) = writeMutex.withLock {
-        if (assistants.find(conversationId) != null) check(!local.isRunning(conversationId)) { "Assistant already running" }
+        check(assistants.find(conversationId) != null && !local.isRunning(conversationId)) { "Not an idle assistant" }
         val history = convDao.getMessages(conversationId)
         val targetIndex = history.indexOfFirst { it.id == messageId }
         if (targetIndex < 0) return@withLock
@@ -855,9 +834,10 @@ class DalappRepository(
         return try { block() } finally { releaseAssistantSsh(expected.id) }
     }
 
-    internal suspend fun reserveAssistantSsh(expected: SshEnvironmentConfig): Mutex? = writeMutex.withLock {
-        if (!expected.assistantAllowed || sshDao.findById(expected.id)?.toDomain() != expected) return@withLock null
-        checkNotNull(sshInUse.compute(expected.id) { _, old -> (old ?: SshUsers()).also { it.count++ } }).files
+    internal suspend fun reserveAssistantSsh(expected: SshEnvironmentConfig, assistantId: String): Mutex? = writeMutex.withLock {
+        val current = sshDao.findById(expected.id)?.toDomain() ?: return@withLock null
+        if (current != expected || !current.allowsAssistant(assistantId) || assistants.find(assistantId) == null) return@withLock null
+        checkNotNull(sshInUse.compute(current.id) { _, old -> (old ?: SshUsers()).also { it.count++ } }).files
     }
 
     internal fun releaseAssistantSsh(id: String) {
@@ -875,14 +855,16 @@ class DalappRepository(
         require(config.id.isNotBlank() && config.id != com.henry.dalapp.env.LOCAL_WORKSPACE_ID)
         // A draft opened before a restore, deletion or revocation cannot resurrect consent.
         if (sshDao.findById(config.id)?.toDomain() != original) throw SshEditConflict()
-        sshDao.upsert(config.copy(updatedAt = System.currentTimeMillis()).toEntity())
+        val next = config.copy(assistantIds = config.assistantIds.toSet(), updatedAt = System.currentTimeMillis())
+        require((next.assistantHostKey == null && next.assistantIds.isEmpty()) || next.assistantAllowed)
+        for (assistantId in next.assistantIds) require(assistants.find(assistantId) != null)
+        sshDao.upsert(next.toEntity())
         true
     }
 
     suspend fun deleteSshEnvironment(id: String): Boolean = writeMutex.withLock {
         if (sshInUse.containsKey(id)) return@withLock false
         sshDao.deleteById(id)
-        preferences.update { if (it.activeEnvironmentId == id) it.copy(activeEnvironmentId = null) else it }
         true
     }
 
@@ -898,7 +880,7 @@ class DalappRepository(
         val assistantRows = assistants.all().associateBy { it.conversationId }
         val handoffs = handoffDao.all().groupBy({ it.ownerId }, { it.model().archived() })
         val running = local.unfinished().associateBy { it.owner }
-        val convs = convDao.getAll().map { c ->
+        val convs = convDao.getAll().filter { it.id in assistantRows }.map { c ->
             val entries = versions.get(c.id)
             val archive = entries.historyByQuestion().toMutableMap()
             val candidate = entries.asDraft()
@@ -920,83 +902,110 @@ class DalappRepository(
                 presetId = c.presetId,
                 reasoningLevel = c.reasoningLevel,
                 approvalMode = c.approvalMode,
-                workspacePath = c.workspacePath,
                 pinned = c.pinned,
                 createdAt = c.createdAt,
                 updatedAt = c.updatedAt,
                 messages = convDao.getMessages(c.id).map { it.toDomain() },
                 replyVersions = archive,
-                assistant = assistantRows[c.id]?.let { AssistantBackupProfile(it.identity, it.soul, handoffs[c.id].orEmpty()) },
+                assistant = assistantRows.getValue(c.id).let { AssistantBackupProfile(it.identity, it.soul, handoffs[c.id].orEmpty()) },
             )
         }
         val attachments = LinkedHashMap<String, ByteArray>()
-        for (conversation in convs) {
-            val allMessages = conversation.messages.asSequence() +
-                conversation.replyVersions.values.asSequence().flatten().flatMap { it.messages.asSequence() }
-            val images = conversation.assistant?.delegations.orEmpty().asSequence().flatMap { it.images.asSequence() }
-            for (att in allMessages.flatMap { it.attachments.asSequence() } + images) {
-                val file = attachmentStore.resolveOwned(att.localPath) ?: continue
-                attachments.getOrPut(file.name) { file.readBytes() }
+        val attachmentIds = HashMap<java.io.File, String>()
+        val portableConversations = convs.map { item ->
+            item.mapBackupAttachments { attachment ->
+                val file = attachmentStore.resolveOwned(attachment.localPath)
+                val id = file?.let { attachmentIds.getOrPut(it) {
+                    val bytes = it.readBytes()
+                    val digest = DalappBackupCodec.sha256Hex(bytes)
+                    val prior = attachments.putIfAbsent(digest, bytes)
+                    check(prior == null || prior.contentEquals(bytes)) { "备份包含冲突的附件" }
+                    digest
+                } }
+                attachment.copy(localPath = id.orEmpty())
             }
         }
-        val memories = memoryRepo.snapshot()
-        val privateMemories = assistantRows.keys.associateWith { memoryFor(it).snapshot() }
-        val home = assistants.home()
-        val settings = preferences.current().forBackup().let { if (home == null) it else it.withoutLegacyAssistant() }
+        val profiles = db.withTransaction {
+            val models = providerDao.getModels().groupBy { it.profileId }
+            providerDao.getProfiles().map { row ->
+                (if (includeSecrets) row else row.copy(apiKey = ""))
+                    .toDomain(models[row.id].orEmpty().map { it.toDomain() })
+            }
+        }
         DalappBackupPayload(
-            conversations = convs,
-            presets = getProviderProfiles().flatMap { it.toPresets() },
-            mcpServers = mcpDao.getAll().map { it.toDomain() },
-            sshEnvironments = sshDao.getAll().map { it.toDomain() },
-            memories = memories,
+            conversations = portableConversations,
+            profiles = profiles,
+            mcpServers = mcpDao.getAll().map { (if (includeSecrets) it else it.copy(encryptedHeadersJson = "")).toDomain() },
+            sshEnvironments = sshDao.getAll().map {
+                val row = if (includeSecrets) it else it.copy(encryptedPassword = "", encryptedPrivateKeyPem = "", encryptedPassphrase = "")
+                row.copy(assistantGrant = null).toDomain()
+            },
             skills = skillRepo.listSkills().associate { it.id to SkillMarkdownCodec.format(it) },
             attachments = attachments,
-            settings = settings.copy(userProfile = home?.user ?: settings.userProfile),
+            settings = preferences.current().forBackup().let { if (includeSecrets) it else it.withoutSecrets() },
             includeSecrets = includeSecrets,
-            assistantMemories = privateMemories,
-            assistantHome = home?.let { AssistantBackupHome(it.seededId) },
+            assistantMemories = assistantRows.keys.associateWith { memoryFor(it).snapshot() }.filterValues { it.isNotEmpty() },
+            assistantHome = AssistantBackupHome(assistants.home()?.user.orEmpty()),
         )
       }
     }
 
-    /**
-     * 合并式恢复：同 id 覆盖，本机多出的数据保留。
-     * 备份不含密钥时，仅为目的地址未变的条目保留本机凭据。
-     *
-     * 原子性：附件/记忆/技能文件先整体暂存再替换，随后写设置，最后在单个 Room 事务中写数据库。
-     * 任一步失败时，已替换的文件与设置都回滚到恢复前；回滚本身失败抛 [RestoreIncompleteException]。
-     */
+    /** 同 ID 覆盖同一所有者的数据；文件/设置失败须回退，进程被终止时不保证跨存储原子性。 */
     internal suspend fun restoreFromBackup(payload: DalappBackupPayload): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
-            check(payload.sshEnvironments.none { sshInUse.containsKey(it.id) }) { "有正在使用的 SSH 工作区，请先停止相关任务。" }
-            DalappBackupCodec.validateAssistants(payload)
+            if (payload.sshEnvironments.any { sshInUse.containsKey(it.id) }) {
+                throw BackupRestoreBusyException("有正在使用的 SSH 设备，请先关闭相关连接或停止任务。")
+            }
+            DalappBackupCodec.validate(payload)
+            validateLocalBackupOwners(payload)
+            validateBackupModelOwners(payload.profiles)
             openAssistantMemory()
-            val home = assistants.home()
-            // Old archives hold only the former singleton's data. Never infer its owner from a title.
-            val legacyDefault = if (payload.legacyAssistantBackup && home != null) {
-                home.seededId?.let { assistants.find(it) } ?: AssistantRow(
-                    UUID.randomUUID().toString(), "", "", UUID.randomUUID().toString(),
-                )
-            } else null
-            val workspaces = LinkedHashMap<String, MarkdownMemoryRepository>()
-            for (item in payload.conversations) {
-                check(!local.isRunning(item.id)) { "Conversation already running" }
-                val current = getConversation(item.id)
-                if (current != null && current.isAssistant != (item.assistant != null)) {
-                    throw BackupFormatException("Assistant ownership conflicts with local conversation")
+            val workspaces = payload.conversations.associate { item ->
+                item.id to (assistantMemory[item.id] ?: memoryRepo.forAssistant(UUID.randomUUID().toString()))
+            }
+            withMemoryLocks(workspaces.values.iterator()) {
+                withContext(NonCancellable) { restoreLocked(payload, workspaces) }
+            }
+        }
+    }
+
+    private suspend fun validateLocalBackupOwners(payload: DalappBackupPayload) {
+        val handoffs = handoffDao.all()
+        val byId = handoffs.associateBy { it.id }
+        val byReceipt = handoffs.associateBy { it.receiptId }
+        for (item in payload.conversations) {
+            val existing = convDao.findById(item.id)
+            if (existing != null && (existing.journalHomeKey != null || assistants.find(item.id) == null)) {
+                throw BackupFormatException("备份中的助手编号与本机任务日志冲突")
+            }
+            if (local.isRunning(item.id) || delegations.involves(item.id)) {
+                throw BackupRestoreBusyException("请等待相关助手结束运行或委托后再恢复。")
+            }
+            // The message query binds the list twice; keep it below SQLite's smallest supported limit.
+            for (ids in item.backupMessages().map { it.id }.chunked(400)) {
+                if (convDao.hasForeignMessageIds(item.id, ids)) {
+                    throw BackupFormatException("备份中的消息属于本机其他助手或任务日志")
                 }
-                if (item.assistant != null) {
-                    workspaces[item.id] = assistantMemory[item.id] ?: memoryRepo.forAssistant(UUID.randomUUID().toString())
+            }
+            for (ids in item.replyVersions.values.asSequence().flatten().map { it.id }.chunked(400)) {
+                if (versions.hasForeignVersionIds(item.id, ids)) {
+                    throw BackupFormatException("备份中的回复版本属于本机其他助手或任务日志")
                 }
             }
-            if (legacyDefault != null) {
-                check(!local.isRunning(legacyDefault.conversationId)) { "Assistant already running" }
-                workspaces[legacyDefault.conversationId] = assistantMemory[legacyDefault.conversationId]
-                    ?: memoryRepo.forAssistant(legacyDefault.memoryKey)
+            if (item.assistant.delegations.any { card ->
+                    byId[card.id]?.ownerId?.let { it != item.id } == true ||
+                        byReceipt[card.receiptId]?.ownerId?.let { it != item.id } == true
+                }) {
+                throw BackupFormatException("备份中的委托属于本机其他助手")
             }
-            withMemoryLocks((listOf(memoryRepo) + workspaces.values).iterator()) {
-                withContext(NonCancellable) { restoreLocked(payload, workspaces, home, legacyDefault) }
-            }
+        }
+    }
+
+    private suspend fun validateBackupModelOwners(profiles: List<ProviderProfile>) {
+        if (profiles.isEmpty()) return
+        val owners = providerDao.getModels().associate { it.id to it.profileId }
+        if (profiles.any { profile -> profile.models.any { owners[it.id]?.let { owner -> owner != profile.id } == true } }) {
+            throw BackupFormatException("备份中的模型编号已属于本机其他模型服务")
         }
     }
 
@@ -1004,67 +1013,91 @@ class DalappRepository(
         if (!spaces.hasNext()) action() else spaces.next().files.exclusive { withMemoryLocks(spaces, action) }
     }
 
-    private suspend fun restoreLocked(payload: DalappBackupPayload,
-                                      workspaces: Map<String, MarkdownMemoryRepository>,
-                                      home: AssistantHomeRow?, legacyDefault: AssistantRow?) {
+    private fun ConversationBackupItem.mapBackupAttachments(transform: (MessageAttachment) -> MessageAttachment): ConversationBackupItem {
+        fun mapMessage(message: AgentMessage) = message.copy(attachments = message.attachments.map(transform), isStreaming = false)
+        return copy(
+            messages = messages.map(::mapMessage),
+            replyVersions = replyVersions.mapValues { (_, versions) -> versions.map { it.copy(messages = it.messages.map(::mapMessage)) } },
+            assistant = assistant.copy(delegations = assistant.delegations.map { it.copy(images = it.images.map(transform)) }),
+        )
+    }
+
+    private suspend fun restoreLocked(payload: DalappBackupPayload, workspaces: Map<String, MarkdownMemoryRepository>) {
         val files = StagedFileWrites()
-        for ((name, bytes) in payload.attachments) files.put(attachmentStore.fileFor(name), bytes)
-        val hasAssistantHome = home != null || payload.assistantHome != null || workspaces.isNotEmpty()
-        val memoryRows = stageMemory(files, memoryRepo, if (home != null && payload.legacyAssistantBackup) emptyMap() else payload.memories)
+        val stagedAttachments = HashMap<java.io.File, ByteArray>()
+        val attachmentPaths = payload.attachments.mapValues { (_, bytes) ->
+            // Archive names are only references, never paths on this installation.
+            val target = java.io.File(attachmentStore.root.canonicalFile, "restored-${DalappBackupCodec.sha256Hex(bytes)}")
+            if (java.nio.file.Files.isSymbolicLink(target.toPath())) throw BackupFormatException("备份附件与本机文件冲突")
+            if (target.exists()) {
+                if (!target.isFile || target.length() != bytes.size.toLong() || !target.readBytes().contentEquals(bytes)) {
+                    throw BackupFormatException("备份附件与本机文件冲突")
+                }
+            } else {
+                val prior = stagedAttachments.putIfAbsent(target, bytes)
+                if (prior == null) files.put(target, bytes)
+                else if (!prior.contentEquals(bytes)) throw BackupFormatException("备份包含冲突的附件")
+            }
+            target.path
+        }
+        val restored = payload.copy(conversations = payload.conversations.map { item ->
+            item.mapBackupAttachments { attachment ->
+                if (attachment.localPath.isEmpty()) attachment else attachment.copy(localPath = attachmentPaths.getValue(attachment.localPath))
+            }
+        })
         val privateRows = workspaces.mapValues { (id, memory) ->
-            stageMemory(files, memory, if (legacyDefault?.conversationId == id) payload.memories
-                else payload.assistantMemories[id].orEmpty())
+            stageMemory(files, memory, payload.assistantMemories[id].orEmpty())
         }
         for ((id, raw) in payload.skills) {
             val (file, text) = skillRepo.prepareSave(SkillMarkdownCodec.parse(id, raw))
             files.put(file, text.toByteArray(Charsets.UTF_8))
         }
 
-        val settingsBefore = preferences.current()
         val applied = files.apply()
+        var settingsBefore: AppSettings? = null
+        var settingsAfter: AppSettings? = null
         var settingsWritten = false
+        val newOwners = workspaces.keys.filterNot(assistantMemory::containsKey)
         try {
             preferences.update { current ->
-                mergeRestoredSettings(current, payload).let { if (hasAssistantHome) it.withoutLegacyAssistant() else it }
+                check(!current.webSearchUnavailable && !current.imageGenUnavailable) { "无法读取本机服务设置" }
+                settingsBefore = current
+                mergeRestoredSettings(current, restored).also { settingsAfter = it }
             }
             settingsWritten = true
+            // A Room update can expose new assistants to readers before the transaction returns.
+            assistantMemory.putAll(workspaces)
             db.withTransaction {
-                restoreRows(payload, memoryRows, workspaces)
+                // Provider editors don't share the backup mutex: check again in the writing transaction.
+                validateBackupModelOwners(restored.profiles)
+                restoreRows(restored, workspaces)
                 for ((id, rows) in privateRows) {
                     memoryDao.applyDocumentChanges(rows.map { it.path }, rows, workspaces.getValue(id).scope)
                 }
-                if (legacyDefault != null) {
-                    val old = payload.settings.residentProfile
-                    val id = legacyDefault.conversationId
-                    val conversation = convDao.findById(id) ?: ConversationEntity(id, legacyAssistantName(old.name))
-                    convDao.upsert(conversation.copy(title = legacyAssistantName(old.name), presetId = payload.settings.defaultPresetId))
-                    assistants.update(legacyDefault.copy(identity = old.identity, soul = old.soul))
-                }
-                if (hasAssistantHome) {
-                    val seededId = if (home != null) legacyDefault?.conversationId ?: home.seededId
-                        else payload.assistantHome?.legacyDefaultId?.takeIf { it in workspaces }
-                    assistants.saveHome(AssistantHomeRow(user = payload.settings.userProfile, seededId = seededId))
-                }
+                assistants.saveHome(AssistantHomeRow(user = restored.assistantHome.user))
             }
         } catch (e: Throwable) {
-            // 取消也要回滚完；回滚不可再被取消打断。
-            withContext(NonCancellable) {
-                var settingsRollbackFailure: Throwable? = null
-                if (settingsWritten) {
-                    try {
-                        preferences.update { settingsBefore }
-                    } catch (rollbackError: Throwable) {
-                        settingsRollbackFailure = rollbackError
+            newOwners.forEach { assistantMemory.remove(it) }
+            // The caller already runs this region in NonCancellable.
+            val rollbackFailures = mutableListOf<Throwable>()
+            if (settingsWritten) {
+                try {
+                    preferences.update { current ->
+                        check(current == settingsAfter) { "Settings changed before rollback" }
+                        checkNotNull(settingsBefore)
                     }
+                } catch (failure: Throwable) {
+                    rollbackFailures.add(failure)
                 }
-                applied.rollback(e)
-                if (settingsRollbackFailure != null) {
-                    throw RestoreIncompleteException(e).apply { addSuppressed(settingsRollbackFailure) }
-                }
+            }
+            try { applied.rollback(e) } catch (failure: RestoreIncompleteException) {
+                rollbackFailures.addAll(failure.suppressed)
+            }
+            if (rollbackFailures.isNotEmpty()) {
+                throw RestoreIncompleteException(e).apply { rollbackFailures.forEach { addSuppressed(it) } }
             }
             throw e
         }
-        assistantMemory.putAll(workspaces)
         applied.finish()
     }
 
@@ -1077,13 +1110,9 @@ class DalappRepository(
         )
     }
 
-    private suspend fun restoreRows(payload: DalappBackupPayload, memoryRows: List<MemoryDocEntity>,
-                                    workspaces: Map<String, MarkdownMemoryRepository>) {
+    private suspend fun restoreRows(payload: DalappBackupPayload, workspaces: Map<String, MarkdownMemoryRepository>) {
         val readingMarks = local.positions().associateBy { it.owner }
         for (item in payload.conversations) {
-            // An imported transcript is not the locally owned task inbox, even if its id matches.
-            taskDao.detachTaskConversation(item.id)
-            taskDao.detachRunConversation(item.id)
             handoffDao.forget(item.id)
             convDao.upsert(
                 ConversationEntity(
@@ -1092,34 +1121,22 @@ class DalappRepository(
                     presetId = item.presetId,
                     reasoningLevel = item.reasoningLevel,
                     approvalMode = item.approvalMode,
-                    workspacePath = item.workspacePath,
                     pinned = item.pinned,
                     createdAt = item.createdAt,
                     updatedAt = item.updatedAt,
                 ),
             )
-            item.assistant?.let {
-                assistants.update(AssistantRow(item.id, it.identity, it.soul, workspaces.getValue(item.id).scope))
-            }
-            fun remap(att: MessageAttachment) = att.copy(localPath = attachmentStore.fileFor(java.io.File(att.localPath).name).path)
-            for (handoff in item.assistant?.delegations.orEmpty()) {
-                handoffDao.insert(handoff.archived().copy(images = handoff.images.map(::remap)).row())
-            }
-            fun remapAttachments(msg: AgentMessage) = msg.copy(
-                attachments = msg.attachments.map(::remap),
-                isStreaming = false,
-            )
-            val entities = item.messages.mapIndexed { idx, msg -> remapAttachments(msg).toEntity(item.id, idx) }
+            assistants.update(AssistantRow(item.id, item.assistant.identity, item.assistant.soul, workspaces.getValue(item.id).scope))
+            for (handoff in item.assistant.delegations) handoffDao.insert(handoff.archived().row())
+            val entities = item.messages.mapIndexed { idx, msg -> msg.toEntity(item.id, idx) }
             convDao.replaceMessages(item.id, entities, item.updatedAt)
-            val questionIds = item.messages.filter { it.role == MessageRole.USER }.mapTo(HashSet()) { it.id }
             for ((questionId, archived) in item.replyVersions) {
-                check(questionId in questionIds)
                 // Insert oldest first so the read order is preserved after a backup round trip.
                 for (version in archived.asReversed()) {
                     val state = if (version.interrupted) ReplyVersionRow.INTERRUPTED else ReplyVersionRow.SUPERSEDED
                     versions.insert(ReplyVersionRow(version.id, questionId, state))
                     versions.insertMessages(version.messages.mapIndexed { index, message ->
-                        remapAttachments(message).versionRow(version.id, index)
+                        message.versionRow(version.id, index)
                     })
                 }
             }
@@ -1136,79 +1153,35 @@ class DalappRepository(
             local.finish(item.id)
         }
 
-        val groupedProfiles = groupPresetsIntoProfiles(payload.presets)
-        for (profile in groupedProfiles) {
-            val existingProfile = providerDao.findProfileById(profile.id)
-            val resolvedKey = when {
-                payload.includeSecrets -> profile.apiKey
-                existingProfile?.provider == profile.provider.name && existingProfile.baseUrl == profile.baseUrl ->
-                    SecretCipher.decrypt(existingProfile.apiKey)
-                else -> ""
+        for (profile in payload.profiles) {
+            val entity = (if (payload.includeSecrets) profile else profile.copy(apiKey = "")).toEntity()
+            val restored = if (payload.includeSecrets) entity else {
+                val existing = providerDao.findProfileById(profile.id)?.takeIf {
+                    it.provider == entity.provider && it.baseUrl == entity.baseUrl
+                }
+                entity.copy(apiKey = existing?.apiKey.orEmpty())
             }
-            val mergedProfile = profile.copy(apiKey = resolvedKey)
-            providerDao.upsertProfile(mergedProfile.toEntity())
-            val existingModels = providerDao.getModelsForProfile(mergedProfile.id)
-            var nextSort = existingModels.maxOfOrNull { it.sortOrder }?.plus(1) ?: 0
-            for (model in mergedProfile.models) {
-                val existingModel = existingModels.firstOrNull { it.id == model.id }
-                val order = existingModel?.sortOrder ?: nextSort++
-                providerDao.upsertModel(model.toEntity(mergedProfile.id, order))
-            }
+            providerDao.saveProfileWithModels(restored, profile.models.mapIndexed { index, model -> model.toEntity(profile.id, index) })
         }
         for (mcp in payload.mcpServers) {
-            val restored = if (payload.includeSecrets) mcp else {
-                val keep = mcpDao.findById(mcp.id)?.toDomain()?.takeIf { it.url == mcp.url }
-                mcp.copy(headers = keep?.headers.orEmpty())
+            val entity = (if (payload.includeSecrets) mcp else mcp.copy(headers = emptyMap())).toEntity()
+            val restored = if (payload.includeSecrets) entity else {
+                val existing = mcpDao.findById(mcp.id)?.takeIf { it.url == entity.url }
+                entity.copy(encryptedHeadersJson = existing?.encryptedHeadersJson.orEmpty())
             }
-            mcpDao.upsert(restored.toEntity())
+            mcpDao.upsert(restored)
         }
         for (ssh in payload.sshEnvironments) {
-            val restored = if (payload.includeSecrets) ssh else {
-                val keep = sshDao.findById(ssh.id)?.toDomain()?.takeIf {
-                    it.host == ssh.host && it.port == ssh.port && it.username == ssh.username && it.authType == ssh.authType
+            val credentials = if (payload.includeSecrets) ssh else ssh.copy(password = "", privateKeyPem = "", passphrase = "")
+            val entity = credentials.copy(assistantHostKey = null, assistantIds = emptySet()).toEntity()
+            val restored = if (payload.includeSecrets) entity else {
+                val existing = sshDao.findById(ssh.id)?.takeIf {
+                    it.host == entity.host && it.port == entity.port && it.username == entity.username && it.authType == entity.authType
                 }
-                ssh.copy(password = keep?.password.orEmpty(), privateKeyPem = keep?.privateKeyPem.orEmpty(),
-                    passphrase = keep?.passphrase.orEmpty())
+                entity.copy(encryptedPassword = existing?.encryptedPassword.orEmpty(),
+                    encryptedPrivateKeyPem = existing?.encryptedPrivateKeyPem.orEmpty(), encryptedPassphrase = existing?.encryptedPassphrase.orEmpty())
             }
-            sshDao.upsert(restored.copy(assistantHostKey = null).toEntity())
-        }
-        db.memoryDao().applyDocumentChanges(memoryRows.map { it.path }, memoryRows)
-    }
-
-    internal fun groupPresetsIntoProfiles(presets: List<ModelPreset>): List<ProviderProfile> {
-        val grouped = LinkedHashMap<String, MutableList<ModelPreset>>()
-        for (preset in presets) {
-            val key = preset.providerProfileId?.takeIf { it.isNotBlank() }
-                ?: "${preset.provider.name}\u0000${preset.baseUrl.trim().trimEnd('/')}\u0000${preset.apiKey}"
-            grouped.getOrPut(key) { ArrayList() }.add(preset)
-        }
-        return grouped.map { (_, items) ->
-            val first = items.first()
-            val profileId = first.providerProfileId?.takeIf { it.isNotBlank() }
-                ?: UUID.nameUUIDFromBytes("${first.provider.name}|${first.baseUrl.trim().trimEnd('/')}".toByteArray()).toString()
-            ProviderProfile(
-                id = profileId,
-                name = first.providerName.ifBlank { first.name.ifBlank { first.provider.label } },
-                provider = first.provider,
-                baseUrl = first.baseUrl,
-                apiKey = first.apiKey,
-                modelListAuth = first.modelListAuth,
-                models = items.map { p ->
-                    ProviderModel(
-                        id = p.id,
-                        modelId = p.model,
-                        displayName = p.name.ifBlank { p.model },
-                        contextLength = p.contextLength,
-                        maxOutputTokens = p.maxOutputTokens,
-                        supportsVision = p.supportsVision,
-                        supportsReasoning = p.supportsReasoning,
-                        supportsTools = p.supportsTools,
-                        reasoningLevel = p.reasoningLevel,
-                        temperature = p.temperature,
-                    )
-                },
-                updatedAt = items.maxOfOrNull { it.updatedAt } ?: System.currentTimeMillis(),
-            )
+            sshDao.upsert(restored)
         }
     }
 }

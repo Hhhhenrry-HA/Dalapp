@@ -59,13 +59,14 @@ class ScheduledTaskWorker(context: Context, params: WorkerParameters) : Coroutin
             inputData.getString("run"), inputData.getString("cursor"))
         return try {
             val graph = (applicationContext as DalappApplication).graph
+            graph.storage.openStorage()
             val done = (graph.taskController as AndroidTasks).wake(ticket) { SystemClock.elapsedRealtime() >= yieldAt }
             if (done) Result.success() else Result.retry()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             // Redelivering a consumed ticket can only repair queue registration, never replay the turn.
-            android.util.Log.e("DalappTasks", "Could not settle scheduled work", e)
+            android.util.Log.e("DalappTasks", "Could not settle scheduled work (${e.javaClass.simpleName})")
             Result.retry()
         }
     }
@@ -208,9 +209,8 @@ internal class AndroidTasks(
             return true
         }
         if (ticket.due > System.currentTimeMillis()) return false
-        val release = if (task.spec.usesModel) {
-            generation.tryAcquireChatOperation(task.spec.assistantId ?: "task:${task.id}") ?: return false
-        } else null
+        val modelOwner = task.spec.assistantId?.takeIf(String::isNotBlank).takeIf { task.spec.usesModel }
+        val release = modelOwner?.let { owner -> generation.tryAcquireChatOperation(owner) ?: return false }
         try {
             return supervisorScope {
                 val (run, work) = gate.withLock {

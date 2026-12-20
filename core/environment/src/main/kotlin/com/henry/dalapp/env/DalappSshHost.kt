@@ -9,7 +9,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
-import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipFile
@@ -17,7 +16,7 @@ import java.util.zip.ZipFile
 /** Fixed installer prerequisites, not restrictions on manual SSH or assistant authorization. */
 enum class DalappHostBlocker {
     UNSUPPORTED_OS, UNSUPPORTED_ARCHITECTURE, JAVA_17_REQUIRED, USER_SYSTEMD_UNAVAILABLE,
-    LINGER_REQUIRED, REQUIRED_TOOLS_MISSING, INSTALL_PATH_CONFLICT, DEPLOYMENT_PENDING,
+    LINGER_REQUIRED, REQUIRED_TOOLS_MISSING, INSTALL_PATH_CONFLICT, DEPLOYMENT_PENDING, UNSUPPORTED_DATA,
 }
 
 data class DalappHostInspection(
@@ -43,8 +42,10 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
     init { require(Regex("SHA256:[A-Za-z0-9+/]{43}").matches(expectedHostKey)) }
 
     suspend fun inspect(): DalappHostInspection = connect { inspect(it) }
-    suspend fun install(archive: File, sha256: String) = deploy(archive, sha256, upgrading = false)
-    suspend fun upgrade(archive: File, sha256: String) = deploy(archive, sha256, upgrading = true)
+    suspend fun install(archive: File, sha256: String, validatePing: (JsonObject) -> Unit) =
+        deploy(archive, sha256, upgrading = false, validatePing)
+    suspend fun upgrade(archive: File, sha256: String, validatePing: (JsonObject) -> Unit) =
+        deploy(archive, sha256, upgrading = true, validatePing)
 
     /** Removes this managed service and release only. Assistant data and credential files are retained. */
     suspend fun uninstall(): Unit = connect { host ->
@@ -60,10 +61,22 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
 
     suspend fun ping(): JsonObject = connect { ping(it) }
 
-    /** Pairing and subsequent calls use stdin/stdout, without a PTY, shell arguments or diagnostic logging. */
-    suspend fun rpc(request: JsonObject): JsonObject = connect { rpc(it, DalappHostScripts.rpc, request) }
+    /** Pairing uses a one-shot pinned connection. The fleet owns the lifetime of its RPC-only sessions. */
+    suspend fun rpc(request: JsonObject): JsonObject = openRpc().use { it.rpc(request) }
 
-    private suspend fun deploy(archive: File, sha256: String, upgrading: Boolean) {
+    fun openRpc(): RpcConnection = RpcConnection(workspace())
+
+    class RpcConnection internal constructor(private val host: SshRemoteWorkspace) : java.io.Closeable {
+        suspend fun rpc(
+            request: JsonObject,
+            responseTimeoutMs: Long = 120_000L,
+            admit: suspend (suspend () -> Unit) -> Unit = { it() },
+        ): JsonObject = executeDalappRpc(host, DalappHostScripts.rpc, request, responseTimeoutMs, admit)
+
+        override fun close() = host.retireDalappConnection()
+    }
+
+    private suspend fun deploy(archive: File, sha256: String, upgrading: Boolean, validatePing: (JsonObject) -> Unit) {
         withContext(Dispatchers.IO) { validateDalappArchive(archive, sha256) }
         connect { host ->
             val inspection = inspect(host)
@@ -78,7 +91,7 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
                 host.dalappUpload(archive, destination)
                 host.dalappExec(DalappHostScripts.activate(stage, sha256.lowercase(), token, upgrading), null, 120_000)
                 try {
-                    ping(host, token)
+                    validatePing(ping(host, token))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: DalappHostOperationUnconfirmed) {
@@ -114,50 +127,80 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
         parseDalappInspection(host.dalappExec(DalappHostScripts.inspect, null, 30_000))
 
     private suspend fun ping(host: SshRemoteWorkspace, token: String? = null): JsonObject {
-        val reply = rpc(host, token?.let(DalappHostScripts::pendingRpc) ?: DalappHostScripts.rpc,
-            JsonObject(mapOf("action" to JsonPrimitive("ping"))))
-        if (reply["ok"] != JsonPrimitive(true)) throw IOException("Dalapp health check failed")
-        return reply
-    }
-
-    private suspend fun rpc(host: SshRemoteWorkspace, command: String, request: JsonObject): JsonObject {
-        val input = (request.toString() + "\n").encodeToByteArray()
-        try {
-            require(input.size <= DALAPP_RPC_LIMIT) { "Dalapp RPC request is too large" }
-            return parseDalappRpc(host.dalappExec(command, input, 120_000))
-        } finally {
-            input.fill(0)
+        val command = token?.let(DalappHostScripts::pendingRpc) ?: DalappHostScripts.rpc
+        val request = JsonObject(mapOf("action" to JsonPrimitive("ping")))
+        // systemd may report active before the new daemon has opened SQLite and bound its socket.
+        // This is a public readiness probe, not an activation, pairing or execution retry.
+        val deadline = System.nanoTime() + 15_000_000_000L
+        while (true) {
+            val reply = executeDalappRpc(host, command, request, 120_000L)
+            if (reply["ok"] == JsonPrimitive(true)) return reply
+            if (token == null || reply["error"] != JsonPrimitive("UNAVAILABLE") || System.nanoTime() - deadline >= 0) {
+                throw IOException("Dalapp health check failed")
+            }
+            kotlinx.coroutines.delay(350L)
         }
     }
 
-    private suspend fun <T> connect(action: suspend (SshRemoteWorkspace) -> T): T =
-        SshRemoteWorkspace(config.copy(assistantHostKey = expectedHostKey), sftpRequestTimeoutMs = 180_000)
-            .use { action(it) }
+    private fun workspace() =
+        SshRemoteWorkspace(config.copy(assistantHostKey = expectedHostKey, assistantIds = emptySet(), remoteRootDir = ""),
+            sftpRequestTimeoutMs = 180_000)
+
+    private suspend fun <T> connect(action: suspend (SshRemoteWorkspace) -> T): T = workspace().use { action(it) }
 }
 
-internal const val DALAPP_RPC_LIMIT = 8 * 1024 * 1024
+private suspend fun executeDalappRpc(
+    host: SshRemoteWorkspace, command: String, request: JsonObject, timeoutMs: Long,
+    admit: suspend (suspend () -> Unit) -> Unit = { it() },
+): JsonObject {
+    val input = encodeDalappRpc(request)
+    try {
+        return parseDalappRpc(host.dalappExec(command, input, timeoutMs, admit))
+    } finally {
+        input.fill(0)
+    }
+}
+
+/** The payload limits exclude LF. SSH stdout must also fit the final byte. */
+object DalappRpcLimits {
+    const val MAX_REQUEST_BYTES = 4 * 1024 * 1024
+    internal const val MAX_STDOUT_BYTES = 8 * 1024 * 1024
+    const val MAX_REPLY_BYTES = MAX_STDOUT_BYTES - 1
+}
+
+class DalappRequestTooLarge : IOException("Dalapp request is too large")
+
+internal fun encodeDalappRpc(request: JsonObject): ByteArray {
+    val text = request.toString()
+    if (text.length > DalappRpcLimits.MAX_REQUEST_BYTES) throw DalappRequestTooLarge()
+    val frame = (text + "\n").encodeToByteArray()
+    if (frame.size - 1 > DalappRpcLimits.MAX_REQUEST_BYTES) {
+        frame.fill(0)
+        throw DalappRequestTooLarge()
+    }
+    return frame
+}
 
 /** JSch drains output on its receiver thread; never throw there or retain remote stderr. */
-internal class DalappOutput(private val discard: Boolean = false) : OutputStream() {
-    private val bytes = ByteArrayOutputStream()
+internal class DalappOutput(private val discard: Boolean = false) : ByteArrayOutputStream() {
     private var overflow = false
 
     @Synchronized override fun write(b: Int) {
         if (!discard) {
-            if (bytes.size() < DALAPP_RPC_LIMIT) bytes.write(b) else overflow = true
+            if (count < DalappRpcLimits.MAX_STDOUT_BYTES) super.write(b) else overflow = true
         }
     }
 
     @Synchronized override fun write(b: ByteArray, off: Int, len: Int) {
         if (!discard) {
-            if (len <= DALAPP_RPC_LIMIT - bytes.size()) bytes.write(b, off, len) else overflow = true
+            if (len <= DalappRpcLimits.MAX_STDOUT_BYTES - count) super.write(b, off, len) else overflow = true
         }
     }
 
     @Synchronized fun text(): String {
         if (overflow) throw IOException("Dalapp response is too large")
         return try {
-            bytes.toByteArray().decodeToString(throwOnInvalidSequence = true)
+            buf.decodeToString(0, count, throwOnInvalidSequence = true)
         } catch (_: java.nio.charset.CharacterCodingException) {
             throw IOException("Invalid Dalapp response encoding")
         }
@@ -165,7 +208,8 @@ internal class DalappOutput(private val discard: Boolean = false) : OutputStream
 }
 
 internal fun parseDalappRpc(output: String): JsonObject {
-    val line = output.removeSuffix("\n").removeSuffix("\r")
+    if (!output.endsWith('\n')) throw IOException("Incomplete Dalapp response")
+    val line = output.dropLast(1).removeSuffix("\r")
     if ('\n' in line || '\r' in line) throw IOException("Expected one Dalapp response line")
     // Do not chain parsing exceptions: serialization errors may include private input fragments.
     return try { Json.parseToJsonElement(line) as? JsonObject } catch (_: IllegalArgumentException) { null }
@@ -174,7 +218,7 @@ internal fun parseDalappRpc(output: String): JsonObject {
 
 internal fun parseDalappInspection(output: String): DalappHostInspection {
     val rows = output.trimEnd('\r', '\n').lines()
-    val keys = listOf("os", "arch", "java", "systemd", "linger", "installed", "running", "bytes", "tools", "conflict", "pending")
+    val keys = listOf("os", "arch", "java", "systemd", "linger", "installed", "running", "bytes", "tools", "conflict", "pending", "unsupported_data")
     if (rows.size != keys.size || rows.zip(keys).any { (value, key) -> !value.startsWith("$key=") }) {
         throw IOException("Invalid Dalapp host inspection")
     }
@@ -199,6 +243,7 @@ internal fun parseDalappInspection(output: String): DalappHostInspection {
             if (!flag(8)) add(DalappHostBlocker.REQUIRED_TOOLS_MISSING)
             if (flag(9)) add(DalappHostBlocker.INSTALL_PATH_CONFLICT)
             if (flag(10)) add(DalappHostBlocker.DEPLOYMENT_PENDING)
+            if (flag(11)) add(DalappHostBlocker.UNSUPPORTED_DATA)
         })
 }
 

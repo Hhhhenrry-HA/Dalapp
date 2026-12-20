@@ -87,7 +87,7 @@ internal fun CreateAssistantDialog(
                     if (hostId != null) {
                         Text(stringResource(if (host?.online != true) R.string.host_offline else if (models.isEmpty()) R.string.host_no_model else R.string.host_pick_model))
                         for (model in models) androidx.compose.material3.FilterChip(selected = modelId == model.id,
-                            enabled = !submitted && !unknown, onClick = { modelId = model.id }, label = { Text(model.effectiveDisplayName()) })
+                            enabled = !submitted && !unknown, onClick = { modelId = model.id }, label = { Text("${model.name} · ${model.service}") })
                     }
                 }
                 if (error || unknown) Text(stringResource(if (unknown) R.string.host_check_creation else R.string.assistant_create_failed), color = MaterialTheme.colorScheme.error)

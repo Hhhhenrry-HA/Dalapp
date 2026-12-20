@@ -179,7 +179,8 @@ enum class ToolOutcomeStatus {
 data class TokenUsage(
     val promptTokens: Int = 0,
     val completionTokens: Int = 0,
-    val cachedPromptTokens: Int = 0,
+    /** Null means no cache-read count was reported. A reported zero is a measured miss. */
+    val cachedPromptTokens: Int? = null,
     val reasoningTokens: Int = 0,
 ) {
     val totalTokens: Int get() = promptTokens + completionTokens

@@ -4,12 +4,10 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
-import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.HistoryProjector
-import com.henry.dalapp.agent.MarkdownSkillRepository
+import com.henry.dalapp.agent.CompactionRecord
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
-import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import kotlinx.coroutines.flow.first
@@ -48,15 +46,17 @@ class ReplyVersionRepositoryTest {
     @Test
     fun replacementPromotesOnlyTheCompletedAttemptAndRetainsToolsAndBothCompressionBoundaries() = runTest {
         val prior = user("prior")
-        val id = saveQuestion(null, prior)
+        val id = saveQuestion(repo.ensureAssistant(), prior)
         val first = answer("first")
         repo.commitReply(id, first)
-        val priorCheckpoint = AgentMessage(role = MessageRole.CHECKPOINT, content = "earlier summary")
+        val priorCheckpoint = AgentMessage(role = MessageRole.CHECKPOINT, content = "earlier summary",
+            compaction = CompactionRecord(100, 30, 2))
         val latest = user("latest")
         saveQuestion(id, latest, priorCheckpoint)
         val previousReply = answer("previous reply")
         repo.commitReply(id, previousReply)
-        val afterQuestion = AgentMessage(role = MessageRole.CHECKPOINT, content = "includes previous reply")
+        val afterQuestion = AgentMessage(role = MessageRole.CHECKPOINT, content = "includes previous reply",
+            compaction = CompactionRecord(150, 40, 4))
         repo.appendMessage(id, afterQuestion)
 
         assertNull(repo.beginRegeneration(id, prior.id, afterQuestion.id))
@@ -82,13 +82,19 @@ class ReplyVersionRepositoryTest {
         assertEquals(listOf(previousReply, afterQuestion), archive.messages)
         assertFalse(archive.interrupted)
         assertEquals(listOf(id), db.conversationDao().getAll().map { it.id })
+
+        checkNotNull(repo.beginRegeneration(id, latest.id, newReply.id))
+        val emptyDraft = checkNotNull(repo.observeRegenerationDraft(id).first())
+        assertEquals(latest.id, emptyDraft.questionId)
+        assertTrue(emptyDraft.messages.isEmpty())
+        assertEquals(listOf(archive), repo.observeReplyVersions(id).first().getValue(latest.id))
     }
 
     @Test
     fun interruptedCandidateRetainsReceiptsAndRecoversThePartialAtMostOnce() = runTest {
         val question = user("question")
         val current = answer("complete")
-        val id = saveQuestion(null, question)
+        val id = saveQuestion(repo.ensureAssistant(), question)
         repo.commitReply(id, current)
         checkNotNull(repo.beginRegeneration(id, question.id, current.id))
         val toolRequest = answer("").copy(toolCalls = listOf(ToolCall("call", "test_tool", "{}")))
@@ -113,7 +119,7 @@ class ReplyVersionRepositoryTest {
     @Test
     fun archivedAttachmentSurvivesBackupAndUnrelatedDeleteThenFollowsItsQuestion() = runTest {
         val first = user("older question")
-        val id = saveQuestion(null, first)
+        val id = saveQuestion(repo.ensureAssistant(), first)
         val oldReply = answer("earlier answer")
         repo.commitReply(id, oldReply)
         val question = user("latest")
@@ -148,13 +154,13 @@ class ReplyVersionRepositoryTest {
     }
 
     private fun repository(database: DalappDatabase, root: File) = DalappRepository(
-        database, MarkdownMemoryRepository(root.resolve("memory"), database.memoryDao()),
-        MarkdownSkillRepository(root.resolve("skills")), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")),
+        database, AssistantDirectories(root.resolve("assistants"), database.memoryDao()),
+        root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")),
     )
 
     @Test
     fun staleSummaryCannotReplaceHistoryOrConsumeDraftEvenWhenLastIdMatches() = runTest {
-        val id = saveQuestion(null, user("first"))
+        val id = saveQuestion(repo.ensureAssistant(), user("first"))
         val removed = answer("out of date")
         repo.commitReply(id, removed)
         saveQuestion(id, user("second"))
@@ -162,12 +168,13 @@ class ReplyVersionRepositoryTest {
         val draft = LocalDraft(id, "not sent", emptyList())
         repo.saveDraft(draft)
         val source = repo.getMessages(id)
-        val summary = DalappRepository.PendingSummary(AgentMessage(role = MessageRole.CHECKPOINT, content = "old"), source)
+        val summary = DalappRepository.PendingSummary(AgentMessage(role = MessageRole.CHECKPOINT, content = "old",
+            compaction = CompactionRecord(100, 30, 2)), source)
         repo.deleteMessage(id, removed.id)
         val expected = repo.getMessages(id)
         assertEquals(source.last(), expected.last())
         val attempt = runCatching {
-            repo.saveQuestion(id, user(draft.text), "title", "model", ReasoningLevel.AUTO, ApprovalMode.ASK, "workspace", summary)
+            repo.saveQuestion(id, user(draft.text), "model", summary)
         }
         assertTrue(attempt.exceptionOrNull() is DalappRepository.HistoryChanged)
         assertTrue(runCatching { repo.saveSummary(id, summary) }.exceptionOrNull() is DalappRepository.HistoryChanged)
@@ -179,13 +186,13 @@ class ReplyVersionRepositoryTest {
     @Test
     fun liveAndRegeneratedCheckpointsStayOnTheirOwnBranchAndRewindBeforeTheQuestion() = runTest {
         val prior = user("prior")
-        val id = saveQuestion(null, prior)
+        val id = saveQuestion(repo.ensureAssistant(), prior)
         repo.commitReply(id, answer("old answer"))
         val latest = user("latest")
         saveQuestion(id, latest)
         val prefix = com.henry.dalapp.agent.PrefixSummary("before", 2)
         val marker = AgentMessage(role = MessageRole.CHECKPOINT, content = "includes latest",
-            compaction = com.henry.dalapp.agent.CompactionRecord(100, 30, 2, turnStart = prefix))
+            compaction = CompactionRecord(100, 30, 2, turnStart = prefix))
         val source = repo.getMessages(id)
         val pending = DalappRepository.PendingSummary(marker, source)
         repo.saveRunSummary(id, pending)
@@ -194,9 +201,6 @@ class ReplyVersionRepositoryTest {
         repo.commitReply(id, original)
         val committed = source + marker + original
         assertEquals(committed, repo.getMessages(id))
-        val branch = repo.branchConversation(id, latest.id, "edit", "branch")
-        val edited = HistoryProjector.activeSlice(repo.getMessages(branch))
-        assertEquals(listOf("before", "edit"), edited.map { it.content })
         val candidate = checkNotNull(repo.beginRegeneration(id, latest.id, original.id))
         assertEquals(listOf("before", "latest"), HistoryProjector.activeSlice(candidate).map { it.content })
         val update = marker.copy(id = "second", content = "replacement")
@@ -206,12 +210,11 @@ class ReplyVersionRepositoryTest {
         assertEquals(update, HistoryProjector.currentCheckpoint(repo.getMessages(id)))
         repo.deleteMessage(id, prior.id)
         assertNull(HistoryProjector.currentCheckpoint(repo.getMessages(id)))
-        assertEquals(edited, HistoryProjector.activeSlice(repo.getMessages(branch)))
     }
 
-    private suspend fun saveQuestion(id: String?, question: AgentMessage, checkpoint: AgentMessage? = null) =
-        repo.saveQuestion(id, question, "title", "model", ReasoningLevel.AUTO, ApprovalMode.ASK, "workspace",
-            checkpoint?.let { DalappRepository.PendingSummary(it, repo.getMessages(checkNotNull(id))) })
+    private suspend fun saveQuestion(id: String, question: AgentMessage, checkpoint: AgentMessage? = null) =
+        repo.saveQuestion(id, question, "model",
+            checkpoint?.let { DalappRepository.PendingSummary(it, repo.getMessages(id)) })
 
     private fun answer(text: String) = AgentMessage(role = MessageRole.ASSISTANT, content = text)
     private fun user(text: String) = AgentMessage(role = MessageRole.USER, content = text)

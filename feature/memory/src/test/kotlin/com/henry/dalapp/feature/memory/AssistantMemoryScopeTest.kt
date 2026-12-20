@@ -47,7 +47,7 @@ class AssistantMemoryScopeTest {
 
     private fun conversation(id: String, isAssistant: Boolean) = ConversationSummary(
         id = id, title = "Same display name", presetId = null, reasoningLevel = ReasoningLevel.AUTO,
-        approvalMode = ApprovalMode.ASK, workspacePath = "", pinned = false, createdAt = 0, updatedAt = 0,
+        approvalMode = ApprovalMode.ASK, pinned = false, createdAt = 0, updatedAt = 0,
         isAssistant = isAssistant,
     )
 }

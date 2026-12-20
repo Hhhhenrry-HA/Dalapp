@@ -27,7 +27,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -127,7 +126,7 @@ internal fun ContextUsageSheet(
     activePreset: ModelPreset?,
     separatePreset: ModelPreset?,
     followsChatModel: Boolean,
-    summaryActive: Boolean,
+    cache: ConversationCache?,
     canCompact: Boolean,
     autoPercent: Int,
     onChooseThreshold: (Int) -> Unit,
@@ -143,10 +142,24 @@ internal fun ContextUsageSheet(
     }
     var confirm by rememberSaveable { mutableStateOf(false) }
     Column(
-        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(stringResource(R.string.context_title), style = MaterialTheme.typography.titleLarge)
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+            itemVerticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.context_title), style = MaterialTheme.typography.titleLarge)
+            if (isCompacting || isGenerating) {
+                FilledTonalButton(onClick = onStop) {
+                    Text(stringResource(if (isCompacting) R.string.context_stop_compacting else R.string.context_stop_generating))
+                }
+            } else {
+                FilledTonalButton(onClick = { confirm = true }, enabled = canCompact && model != null) {
+                    Icon(Icons.Rounded.Compress, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.context_compact_now))
+                }
+            }
+        }
         if (activePreset != null && contextUsage is ContextUsage.Ready) {
             val estimatedTokens = contextUsage.estimate
             val tokens = contextUsage.lastInput ?: estimatedTokens
@@ -157,25 +170,15 @@ internal fun ContextUsageSheet(
             LinearProgressIndicator(progress = { used }, modifier = Modifier.fillMaxWidth().height(6.dp),
                 color = contextColor(estimatedTokens, inputLimit, trigger), trackColor = contextTrackColor(), gapSize = 0.dp,
                 drawStopIndicator = {})
-            ContextHint(stringResource(R.string.context_remaining, number((inputLimit - estimatedTokens).coerceAtLeast(0)),
-                number((activePreset.contextLength - inputLimit).coerceAtLeast(0))))
         } else if (activePreset != null) {
             ContextHint(contextUsageLabel(contextUsage, inputLimit, processing = false))
         }
-        if (summaryActive) ContextHint(stringResource(R.string.context_summary_active))
+        if (cache != null) CacheUsageRows(cache)
         if (isCompacting || isGenerating) {
             val label = stringResource(if (isCompacting) R.string.context_compacting else R.string.context_generating)
             Text(label, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
-            FilledTonalButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(if (isCompacting) R.string.context_stop_compacting else R.string.context_stop_generating))
-            }
-        } else {
-            FilledTonalButton(onClick = { confirm = true }, enabled = canCompact && model != null, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Rounded.Compress, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.context_compact_now))
-            }
-            if (!canCompact && model != null) ContextHint(stringResource(R.string.context_compact_unavailable))
+        } else if (!canCompact && model != null) {
+            ContextHint(stringResource(R.string.context_compact_unavailable))
         }
         Surface(
             onClick = onChooseModel,
@@ -184,8 +187,9 @@ internal fun ContextUsageSheet(
             shape = MaterialTheme.shapes.medium,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
-            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(R.string.context_model_title), style = MaterialTheme.typography.titleSmall)
                     ContextHint(when {
                         modelLabel == null -> stringResource(if (followsChatModel) R.string.context_no_chat_model else R.string.context_model_missing)
@@ -196,21 +200,20 @@ internal fun ContextUsageSheet(
                 Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, stringResource(R.string.context_choose_model))
             }
         }
-        if (!followsChatModel && modelLabel != null) ContextHint(stringResource(R.string.context_model_privacy))
-        HorizontalDivider()
-        Text(stringResource(R.string.context_auto_title), style = MaterialTheme.typography.titleSmall)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            (ContextBudget.thresholds + ContextBudget.OFF).forEach { threshold ->
-                val label = when (threshold) {
-                    ContextBudget.DEFAULT_THRESHOLD -> stringResource(R.string.context_auto_default)
-                    ContextBudget.OFF -> stringResource(R.string.context_auto_off)
-                    else -> stringResource(R.string.context_percent, threshold)
+        Column {
+            Text(stringResource(R.string.context_auto_title), style = MaterialTheme.typography.titleSmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                (ContextBudget.thresholds + ContextBudget.OFF).forEach { threshold ->
+                    val label = when (threshold) {
+                        ContextBudget.DEFAULT_THRESHOLD -> stringResource(R.string.context_auto_default)
+                        ContextBudget.OFF -> stringResource(R.string.context_auto_off)
+                        else -> stringResource(R.string.context_percent, threshold)
+                    }
+                    FilterChip(selected = autoPercent == threshold, onClick = { onChooseThreshold(threshold) },
+                        enabled = !isCompacting && !isGenerating, label = { Text(label) })
                 }
-                FilterChip(selected = autoPercent == threshold, onClick = { onChooseThreshold(threshold) },
-                    enabled = !isCompacting && !isGenerating, label = { Text(label) })
             }
         }
-        if (trigger != null) ContextHint(stringResource(R.string.context_trigger, number(trigger)))
     }
     if (confirm && modelLabel != null) {
         AlertDialog(
@@ -230,6 +233,36 @@ internal fun ContextUsageSheet(
             },
         )
     }
+}
+
+@Composable
+private fun CacheUsageRows(cache: ConversationCache) {
+    val locale = LocalConfiguration.current.locales[0]
+    val counts = remember(locale) { NumberFormat.getNumberInstance(locale).apply { maximumFractionDigits = 1 } }
+    val percent = remember(locale) { NumberFormat.getPercentInstance(locale).apply { maximumFractionDigits = 1 } }
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        cache.last?.let { CacheUsageRow(stringResource(R.string.context_cache_last), it, counts, percent) }
+        CacheUsageRow(stringResource(R.string.context_cache_total), cache.total, counts, percent)
+    }
+}
+
+@Composable
+private fun CacheUsageRow(label: String, sample: CacheHits, counts: NumberFormat, percent: NumberFormat) {
+    val amounts = stringResource(R.string.context_cache_counts, counts.compactTokens(sample.hits), counts.compactTokens(sample.input))
+    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(Modifier.weight(1f).padding(end = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(amounts, style = MaterialTheme.typography.bodyMedium)
+        }
+        Text(percent.format(sample.fraction), style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+private fun NumberFormat.compactTokens(tokens: Long): String = when {
+    tokens < 1_000 -> format(tokens)
+    tokens < 1_000_000 -> format(tokens / 1_000.0) + "k"
+    tokens < 1_000_000_000 -> format(tokens / 1_000_000.0) + "M"
+    else -> format(tokens / 1_000_000_000.0) + "B"
 }
 
 @Composable

@@ -262,7 +262,7 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
                 TokenUsage(
                     promptTokens = u["input_tokens"].int() ?: 0,
                     completionTokens = u["output_tokens"].int() ?: 0,
-                    cachedPromptTokens = u["input_tokens_details"].obj()?.get("cached_tokens").int() ?: 0,
+                    cachedPromptTokens = u["input_tokens_details"].obj()?.get("cached_tokens").int(),
                     reasoningTokens = u["output_tokens_details"].obj()?.get("reasoning_tokens").int() ?: 0,
                 )
             }

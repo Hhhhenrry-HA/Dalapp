@@ -69,7 +69,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.henry.dalapp.env.EnvironmentKind
+import com.henry.dalapp.env.SshRemoteWorkspace
+import kotlinx.coroutines.CancellationException
 import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.storage.MemoryDocEntity
 import com.henry.dalapp.ui.components.*
@@ -105,46 +106,70 @@ private sealed interface WorkspaceRemoval {
 private enum class EditorExit { LIST, QUOTE }
 
 @Composable
-fun WorkspaceScreen(vm: WorkspaceViewModel, onQuoteToChat: (String) -> Unit, onBack: () -> Unit) {
-    val status by vm.status.collectAsStateWithLifecycle()
-    val assistant by vm.assistant.collectAsStateWithLifecycle()
-    val memory by vm.memories.collectAsStateWithLifecycle()
-    var activeTab by remember(status.id) { mutableStateOf(WorkspaceTab.FILES) }
-    var currentDir by remember(status.id) { mutableStateOf("") }
-    val owner = assistant
-    val scope = memory.scope?.takeIf { it.ownerId == owner?.id && vm.isCurrent(it) }
-    val memoryReady = scope != null && memory.docs != null
-    if (status.kind == EnvironmentKind.SSH_REMOTE && activeTab == WorkspaceTab.FILES) {
-        key(status) {
-            SshWorkspaceScreen(status, vm::listRemoteEntries, currentDir, { currentDir = it }, onBack) {
-                activeTab = WorkspaceTab.MEMORIES
-            }
+fun WorkspaceScreen(
+    vm: WorkspaceViewModel,
+    assistantId: String?,
+    sshId: String?,
+    onQuoteToChat: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    require((assistantId == null) != (sshId == null))
+    if (sshId != null) {
+        val servers by vm.servers.collectAsStateWithLifecycle()
+        val config = servers.singleOrNull { it.id == sshId } ?: return UnavailableWorkspace(onBack)
+        key(config) {
+            val ssh = remember { SshRemoteWorkspace(config) }
+            androidx.compose.runtime.DisposableEffect(ssh) { onDispose { ssh.close() } }
+            var dir by remember { mutableStateOf("") }
+            SshWorkspaceScreen(ssh.status, ssh::listDir, dir, { dir = it }, onBack)
         }
         return
     }
-    key(if (activeTab == WorkspaceTab.MEMORIES) scope else null) {
+    val assistants by vm.assistants.collectAsStateWithLifecycle()
+    val owner = assistants.singleOrNull { it.id == assistantId && it.isAssistant }
+        ?: return UnavailableWorkspace(onBack)
+    val files = remember(owner.id) { vm.open(owner.id) }
+    key(files) {
+        var activeTab by remember { mutableStateOf(WorkspaceTab.FILES) }
+        var currentDir by remember { mutableStateOf("") }
+        var retry by remember { mutableIntStateOf(0) }
+        var memories by remember { mutableStateOf<List<MemoryDocEntity>?>(null) }
+        var failed by remember { mutableStateOf(false) }
+        LaunchedEffect(retry) {
+            failed = false
+            try { files.memories().collect { memories = it } }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { memories = null; failed = true }
+        }
         WorkspaceContent(
-            status = status,
+            status = files.status,
             activeTab = activeTab,
             onTabChange = { activeTab = it },
             currentDir = currentDir,
             onDirectoryChange = { currentDir = it },
-            memoryAssistantName = owner?.title,
-            memories = memory.docs.takeIf { memoryReady },
-            memoryReadFailed = scope != null && memory.readFailed,
-            retryMemories = { if (scope != null) vm.retryMemories(scope) },
-            listEntries = vm::listEntries,
-            searchFiles = vm::searchFiles,
-            readFile = vm::readFile,
-            saveFile = vm::saveFile,
-            createDirectory = vm::createDirectory,
-            renameEntry = vm::renameEntry,
-            deleteEntry = vm::deleteEntry,
-            saveMemory = { path, content, original -> scope != null && vm.saveMemory(scope, path, content, original) },
-            deleteMemory = { expected -> scope != null && vm.deleteMemory(scope, expected) },
+            memoryAssistantName = owner.title,
+            memories = memories,
+            memoryReadFailed = failed,
+            retryMemories = { retry++ },
+            listEntries = files::listEntries,
+            searchFiles = files::searchFiles,
+            readFile = files::readFile,
+            saveFile = files::saveFile,
+            createDirectory = files::createDirectory,
+            renameEntry = files::renameEntry,
+            deleteEntry = files::deleteEntry,
+            saveMemory = files::saveMemory,
+            deleteMemory = files::deleteMemory,
             onQuoteToChat = onQuoteToChat,
             onBack = onBack,
         )
+    }
+}
+
+@Composable
+private fun UnavailableWorkspace(onBack: () -> Unit) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        TextButton(onClick = onBack) { Text(stringResource(R.string.workspace_missing_back)) }
     }
 }
 
@@ -156,7 +181,7 @@ private fun WorkspaceContent(
     onTabChange: (WorkspaceTab) -> Unit,
     currentDir: String,
     onDirectoryChange: (String) -> Unit,
-    memoryAssistantName: String?,
+    memoryAssistantName: String,
     memories: List<MemoryDocEntity>?,
     memoryReadFailed: Boolean,
     retryMemories: () -> Unit,
@@ -475,7 +500,7 @@ private fun WorkspaceContent(
         snackbarHost = { SnackbarHost(snackbar, Modifier.imePadding()) },
         topBar = {
             TopAppBar(
-                title = { Text("工作区") },
+                title = { Text(stringResource(R.string.workspace_title_for_assistant, memoryAssistantName), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     DalappIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", if (canGoUp) goUp else ::leaveWorkspace)
                 },
@@ -509,16 +534,12 @@ private fun WorkspaceContent(
             }
             if (activeTab == WorkspaceTab.MEMORIES) {
                 item {
-                    if (memoryAssistantName == null) {
-                        Text("请先从侧栏选择一位助手，再查看它的记忆。")
-                    } else {
-                        Text("$memoryAssistantName 的记忆", style = MaterialTheme.typography.titleMedium)
-                        if (memoryReadFailed) {
-                            Text("无法读取这位助手的记忆。", color = MaterialTheme.colorScheme.error)
-                            TextButton(onClick = retryMemories) { Text("重试") }
-                        } else if (memories == null) {
-                            Text("正在读取记忆…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                    Text("$memoryAssistantName 的记忆", style = MaterialTheme.typography.titleMedium)
+                    if (memoryReadFailed) {
+                        Text("无法读取这位助手的记忆。", color = MaterialTheme.colorScheme.error)
+                        TextButton(onClick = retryMemories) { Text("重试") }
+                    } else if (memories == null) {
+                        Text("正在读取记忆…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }

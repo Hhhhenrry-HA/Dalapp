@@ -17,7 +17,6 @@ import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.agent.LlmAdapter
 import com.henry.dalapp.agent.LlmChatRequest
 import com.henry.dalapp.agent.LlmChatResult
-import com.henry.dalapp.agent.MarkdownSkillRepository
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.RequestLogEntry
@@ -72,8 +71,9 @@ class MarkdownMemoryToolsTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         db = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build()
         dao = db.memoryDao()
-        root = temporary.newFolder("memory")
-        repo = MarkdownMemoryRepository(root, dao)
+        val homes = temporary.newFolder("assistants")
+        repo = AssistantDirectories(homes, dao).forAssistant(java.util.UUID.randomUUID().toString())
+        root = homes.resolve(repo.scope).resolve("memory")
         val local = LocalDirectoryWorkspace(temporary.newFolder("workspace"))
         tools = local.createTools(memory = repo.files).associateBy { it.definition.name }
     }
@@ -90,7 +90,10 @@ class MarkdownMemoryToolsTest {
         val oldBody = "# Original memory"
         val newBody = "# Revised memory"
         val readArgs = buildJsonObject { put("scope", "memory"); put("path", path) }
-        assertTrue(repo.saveIfCurrent(path, oldBody, null))
+        val chat = applicationRepository()
+        val owner = chat.ensureAssistant()
+        val memory = chat.memoryFor(owner)
+        assertTrue(memory.saveIfCurrent(path, oldBody, null))
         val firstRead = ToolCall("read-before-edit", ToolNames.READ, readArgs.toString(), providerId = "provider-read-1")
         val nextRead = ToolCall("read-after-edit", ToolNames.READ, readArgs.toString())
         val replies = listOf(firstRead, null, nextRead, null).iterator()
@@ -113,13 +116,12 @@ class MarkdownMemoryToolsTest {
         val approval = object : ApprovalRequester {
             override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean = error("Unexpected approval")
         }
-        val chat = applicationRepository()
-        suspend fun runTurn(owner: String?, question: AgentMessage): String {
-            val id = chat.saveQuestion(owner, question, "memory", preset.id, preset.reasoningLevel, ApprovalMode.AUTO, local.status.rootPath)
+        suspend fun runTurn(question: AgentMessage): String {
+            val id = chat.saveQuestion(owner, question, preset.id)
             runner.run(
-                preset, DalappPrompts.buildSystemPrompt(directory = repo.directory()),
+                preset, DalappPrompts.buildSystemPrompt(directory = memory.directory()),
                 HistoryProjector.projectForModel(chat.getMessages(id), preset),
-                ToolRegistry(local.createTools(memory = repo.files)), ApprovalMode.AUTO, approval, id,
+                ToolRegistry(local.createTools(memory = memory.files)), ApprovalMode.AUTO, approval, id,
                 onEvent = { event ->
                     when (event) {
                         is AgentRunEvent.AssistantCommitted -> chat.commitReply(id, event.message)
@@ -153,13 +155,13 @@ class MarkdownMemoryToolsTest {
         fun readBody(receipt: JsonObject) = receipt.getValue("content").jsonPrimitive.content.substringAfter('\t')
 
         val firstQuestion = AgentMessage(role = MessageRole.USER, content = "turn-1")
-        val id = runTurn(null, firstQuestion)
+        val id = runTurn(firstQuestion)
         assertEquals(listOf(firstQuestion), requests.first().messages)
         val originalRead = receipts(chat.getMessages(id), firstRead).single()
         assertEquals(oldBody, readBody(originalRead))
 
-        assertTrue(repo.saveIfCurrent(path, newBody, oldBody))
-        runTurn(id, AgentMessage(role = MessageRole.USER, content = "turn-2"))
+        assertTrue(memory.saveIfCurrent(path, newBody, oldBody))
+        runTurn(AgentMessage(role = MessageRole.USER, content = "turn-2"))
 
         assertEquals(4, requests.size)
         assertTrue(requests.all { it.systemPrompt == requests.first().systemPrompt })
@@ -292,10 +294,9 @@ class MarkdownMemoryToolsTest {
         root.resolve("atlas/.dalapp-txn-preview.md").writeText("hidden")
         root.resolve("atlas/notes.txt").writeText("hidden")
 
-        val backupRepo = applicationRepository()
         assertEquals(
             mapOf("atlas/overview.md" to "publishedword", "atlas/places.MD" to "ridgeword"),
-            backupRepo.snapshotForBackup(includeSecrets = false).memories,
+            repo.snapshot(),
         )
     }
 
@@ -303,7 +304,7 @@ class MarkdownMemoryToolsTest {
         val appRoot = temporary.newFolder("application")
         val store = PreferenceDataStoreFactory.create(scope = preferenceScope) { appRoot.resolve("test.preferences_pb") }
         val preferences = AppPreferencesStore(store, ProviderPreferences({ it }, { it }))
-        return DalappRepository(db, repo, MarkdownSkillRepository(appRoot.resolve("skills")),
+        return DalappRepository(db, AssistantDirectories(appRoot.resolve("assistants"), dao), appRoot.resolve("skills"),
             preferences, AttachmentStore(appRoot.resolve("attachments")))
     }
 
@@ -322,7 +323,7 @@ class MarkdownMemoryToolsTest {
     fun staleEditorSaveCannotOverwriteTheToolWriteOrItsIndex() = runTest {
         write("note.md", "editororiginal")
         assertSearch("editororiginal", "note.md")
-        val original = checkNotNull(dao.findByPath("note.md"))
+        val original = checkNotNull(dao.findByPath("note.md", repo.scope))
         write("note.md", "latestword")
 
         assertFalse(repo.saveIfCurrent("note.md", "staledraft", original.body))
@@ -341,15 +342,15 @@ class MarkdownMemoryToolsTest {
         val title = "x界🛰 ".repeat(250_000) + "lastheadingword"
         val original = "# $title\n\nbody before lastbodyword"
         root.resolve(path).writeText(original)
-        dao.upsert(MemoryDocEntity(path = path, title = title, body = original, updatedAt = 1L))
+        dao.upsert(MemoryDocEntity(path = path, title = title, body = original, updatedAt = 1L, scope = repo.scope))
 
-        val updates = dao.observeAll().produceIn(backgroundScope)
+        val updates = dao.observeAll(repo.scope).produceIn(backgroundScope)
         try {
             val listed = updates.receive().single()
             assertEquals(title, listed.title)
             assertEquals(original, listed.body)
-            assertEquals(listed, dao.searchFts("\"lastheadingword\"").single())
-            assertEquals(listed, dao.searchLike("stbodywo").single())
+            assertEquals(listed, dao.searchFts("\"lastheadingword\"", repo.scope).single())
+            assertEquals(listed, dao.searchLike("stbodywo", repo.scope).single())
             assertEquals(listOf(listed), repo.search("lastbodyword"))
 
             val edited = original.replace("lastbodyword", "newbodyword")
@@ -385,17 +386,17 @@ class MarkdownMemoryToolsTest {
 
     private suspend fun assertDocument(path: String, body: String) {
         assertEquals("Markdown $path", body, repo.readMemory(path))
-        assertEquals("Room $path", body, dao.findByPath(path)?.body)
+        assertEquals("Room $path", body, dao.findByPath(path, repo.scope)?.body)
     }
 
     private suspend fun assertMissing(path: String) {
         assertNull("Markdown $path", repo.readMemory(path))
-        assertNull("Room $path", dao.findByPath(path))
+        assertNull("Room $path", dao.findByPath(path, repo.scope))
     }
 
     private suspend fun assertSearch(term: String, vararg paths: String) {
         // Query both DAO methods separately: the repository merges the two and could mask a broken FTS index.
-        assertEquals("FTS $term", paths.toList(), dao.searchFts("\"$term\"").map { it.path })
-        assertEquals("LIKE $term", paths.toList(), dao.searchLike(term).map { it.path })
+        assertEquals("FTS $term", paths.toList(), dao.searchFts("\"$term\"", repo.scope).map { it.path })
+        assertEquals("LIKE $term", paths.toList(), dao.searchLike(term, repo.scope).map { it.path })
     }
 }

@@ -7,7 +7,6 @@ import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.PrimaryKey
 import androidx.room.Query
-import androidx.sqlite.db.SupportSQLiteDatabase
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
@@ -74,7 +73,7 @@ data class Delegation(
     val images: List<MessageAttachment> = emptyList(),
     val receiptId: String = "",
 ) {
-    companion object { const val TOOL_NAME = "delegate_task" }
+    companion object { const val TOOL_NAME = com.henry.dalapp.agent.DELEGATE_TASK_TOOL }
 
     internal fun archived(): Delegation = if (!status.active) this else
         copy(status = DelegationStatus.INTERRUPTED, detail = INTERRUPTED_DETAIL)
@@ -106,17 +105,6 @@ internal data class DelegationRow(
 ) {
     fun model() = Delegation(id, ownerId, targetId, targetName, title, status, detail,
         AgentJson.decodeFromString<List<MessageAttachment>>(imagesJson), receiptId)
-}
-
-internal fun createDelegations(db: SupportSQLiteDatabase) {
-    db.execSQL("""CREATE TABLE delegations (
-        id TEXT NOT NULL PRIMARY KEY, ownerId TEXT NOT NULL, targetId TEXT NOT NULL,
-        targetName TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL,
-        imagesJson TEXT NOT NULL, receiptId TEXT NOT NULL,
-        FOREIGN KEY(ownerId) REFERENCES local_assistants(conversationId) ON UPDATE NO ACTION ON DELETE CASCADE)
-    """)
-    db.execSQL("CREATE INDEX index_delegations_ownerId ON delegations(ownerId)")
-    db.execSQL("CREATE UNIQUE INDEX index_delegations_receiptId ON delegations(receiptId)")
 }
 
 @Dao
@@ -216,5 +204,5 @@ class DelegationStore internal constructor(db: DalappDatabase, private val mutex
         dao.transition(id, active, status, detail.take(MAX_DETAIL), AgentJson.encodeToString(images)) == 1
     }
 
-    companion object { const val MAX_DETAIL = 8_000 }
+    companion object { const val MAX_DETAIL = com.henry.dalapp.agent.MAX_DELEGATION_DETAIL }
 }

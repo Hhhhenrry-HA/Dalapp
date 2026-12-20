@@ -1,7 +1,6 @@
 <resources>
     <string name="tool_read">读取文件</string>
     <string name="tool_write">写入文件</string>
-    <string name="tool_edit">修改文件</string>
     <string name="tool_list_dir">浏览目录</string>
     <string name="tool_glob">查找文件</string>
     <string name="tool_grep">搜索文件内容</string>
@@ -11,7 +10,6 @@
     <string name="tool_shell_timeout">超时时间：%1$d 毫秒</string>
     <string name="tool_shell_timed_out">命令运行超时。</string>
     <string name="tool_shell_unconfirmed">命令结果未确认。请先在对应设备上核对，再决定是否重试。</string>
-    <string name="chat_next_default_workspace">下轮默认：%1$s</string>
     <string name="tool_shell_exit_code">退出码</string>
     <string name="tool_workspace_target">工作区：%1$s</string>
     <string name="tool_workspace_requested">请求的工作区（编号）：%1$s</string>
@@ -22,14 +20,8 @@
     <string name="tool_workspace_unavailable">此工作区不可用或未授权给助手。</string>
     <string name="tool_workspace_operation_failed">未能在此工作区完成操作。</string>
     <string name="tool_workspace_invalid_scope">此操作不支持指定的文件范围。</string>
-    <string name="tool_memory_has_no_workspace">记忆保存在手机上，无需指定工作区。</string>
+    <string name="tool_memory_has_no_workspace">记忆归当前助手所有，无需指定工作区。</string>
     <string name="tool_action_workspace">%1$s · %2$s</string>
-    <string name="chat_default_workspace">默认：%1$s</string>
-    <string name="chat_manual_workspace">仅手动：%1$s</string>
-    <string name="tool_memory_list">查看记忆列表</string>
-    <string name="tool_memory_read">读取记忆</string>
-    <string name="tool_memory_write">写入记忆</string>
-    <string name="tool_memory_search">搜索记忆</string>
     <string name="tool_update_profile">修改资料与人设</string>
     <string name="tool_profile_confirm">允许替换以下内容？保存后，从下一轮起会随本机对话发给所选模型。</string>
     <string name="tool_profile_name">助手名称</string>

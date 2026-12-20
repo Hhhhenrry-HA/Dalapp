@@ -36,7 +36,7 @@ class Milestone2ContractTest {
     }
 
     @Test
-    fun `skill activation requires paired succeeded skill_read receipt after active checkpoint`() {
+    fun `skill activation survives compaction and requires a paired successful receipt`() {
         val history = listOf(
             AgentMessage(role = MessageRole.USER, content = "先用 old-skill"),
             AgentMessage(
@@ -50,7 +50,7 @@ class Milestone2ContractTest {
                 toolStatus = ToolOutcomeStatus.SUCCEEDED,
                 content = """{"ok":true,"id":"old-skill"}""",
             ),
-            AgentMessage(role = MessageRole.CHECKPOINT, content = "压缩摘要"),
+            AgentMessage(role = MessageRole.CHECKPOINT, content = "压缩摘要", compaction = CompactionRecord(100, 30, 3)),
             AgentMessage(role = MessageRole.USER, content = "现在开始新任务"),
             // 助手仅口头提及或失败调用不应算激活
             AgentMessage(
@@ -78,7 +78,7 @@ class Milestone2ContractTest {
         )
 
         val active = SkillActivationProjector.activeSkillIds(history)
-        assertEquals(setOf("shell-ops"), active)
+        assertEquals(setOf("old-skill", "shell-ops"), active)
     }
 
     @Test

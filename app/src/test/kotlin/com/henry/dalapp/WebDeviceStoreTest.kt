@@ -3,7 +3,9 @@ package com.henry.dalapp
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.stringPreferencesKey
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
@@ -147,20 +149,32 @@ class WebDeviceStoreTest {
         }
     }
 
-    @Test fun oldPromptDoesNotGrantOrDeclineMaintenance() {
-        val legacy = """{"devices":[{"name":"旧设备","root":"https://office.example.org/","offered":true,"pendingInstall":"active"}],"activeRoot":"https://office.example.org/"}"""
-        val book = readDeviceBook(legacy)
-        assertEquals(DeviceBook(listOf(WebDevice("旧设备", "https://office.example.org/", pendingInstall = "active")), "https://office.example.org/"), book)
+    @Test fun rejectsUnsupportedBookWithoutReplacingSavedBytes() = runBlocking {
+        val file = bookFile()
+        val root = "https://office.example.org/"
+        val unsupported = """{"devices":[{"name":"旧设备","root":"$root","offered":true}],"activeRoot":"$root"}"""
+        withPreferences(file) { preferences ->
+            preferences.edit { it[stringPreferencesKey("book")] = unsupported }
+        }
+        val original = file.readBytes()
+        withStore(file) { store ->
+            assertTrue(runCatching { store.book.first() }.exceptionOrNull() is IOException)
+            assertTrue(runCatching { store.open(WebDevice("新设备", "https://example.org/")) }.exceptionOrNull() is IOException)
+        }
+        assertTrue(original.contentEquals(file.readBytes()))
     }
 
     private fun bookFile(): File = temporaryFolder.root.resolve("devices.preferences_pb")
 
-    private suspend fun withStore(file: File, block: suspend (WebDeviceStore) -> Unit) {
+    private suspend fun withStore(file: File, block: suspend (WebDeviceStore) -> Unit) =
+        withPreferences(file) { block(WebDeviceStore(it)) }
+
+    private suspend fun withPreferences(file: File, block: suspend (DataStore<Preferences>) -> Unit) {
         val job = SupervisorJob()
         val scope = CoroutineScope(Dispatchers.IO + job)
         val preferences = PreferenceDataStoreFactory.create(scope = scope) { file }
         try {
-            block(WebDeviceStore(preferences))
+            block(preferences)
         } finally {
             job.cancelAndJoin()
         }

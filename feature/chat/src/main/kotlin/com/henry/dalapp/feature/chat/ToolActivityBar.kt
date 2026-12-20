@@ -59,9 +59,10 @@ internal fun ToolActivityBar(
     activity: ToolActivity,
     onInspect: () -> Unit,
     onSaveImage: (MessageAttachment) -> Unit,
+    workspaceRoot: String?,
 ) {
     ToolHistory(activity, onInspect)
-    WorkspaceFileDeliveries(activity.steps)
+    if (workspaceRoot != null) WorkspaceFileDeliveries(activity.steps, workspaceRoot)
     for (step in activity.steps) {
         val files = step.receipt?.attachments.orEmpty()
         if (files.isNotEmpty()) MessageAttachmentsView(files, alignEnd = false, onSaveImage = onSaveImage)

@@ -12,6 +12,9 @@ import androidx.room.withTransaction
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.storage.ConversationEntity
 import com.henry.dalapp.storage.DalappDatabase
+import com.henry.dalapp.storage.toDomain
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -81,6 +84,15 @@ internal interface TaskDao {
     @Query("SELECT * FROM task_runs WHERE id = :id")
     suspend fun getRun(id: String): TaskRunRow?
 
+    @Query("SELECT EXISTS(SELECT 1 FROM task_runs WHERE conversationId = :id) OR EXISTS(SELECT 1 FROM scheduled_tasks WHERE conversationId = :id)")
+    suspend fun hasJournal(id: String): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM task_runs WHERE conversationId = :id AND status IN (:active))")
+    suspend fun hasActiveJournal(id: String, active: List<RunStatus> = RunStatus.entries.filter(RunStatus::active)): Boolean
+
+    @Query("SELECT DISTINCT conversationId FROM task_runs WHERE taskId = :taskId AND conversationId IS NOT NULL")
+    suspend fun runJournals(taskId: String): List<String>
+
     @Query("SELECT EXISTS(SELECT 1 FROM task_runs WHERE taskId = :taskId AND status IN (:active))")
     suspend fun isActive(taskId: String, active: List<RunStatus>): Boolean
 
@@ -98,12 +110,6 @@ internal interface TaskDao {
     @Query("UPDATE task_runs SET conversationId = :conversationId WHERE id = :runId")
     suspend fun linkRun(runId: String, conversationId: String)
 
-    @Query("UPDATE scheduled_tasks SET conversationId = NULL WHERE conversationId = :conversationId")
-    suspend fun detachTaskConversation(conversationId: String)
-
-    @Query("UPDATE task_runs SET conversationId = NULL WHERE conversationId = :conversationId")
-    suspend fun detachRunConversation(conversationId: String)
-
     @Query("SELECT * FROM task_runs WHERE pendingNotice IS NOT NULL ORDER BY startedAt, id")
     suspend fun pendingNotices(): List<TaskRunRow>
 
@@ -113,9 +119,27 @@ internal interface TaskDao {
     @Query("SELECT * FROM task_runs WHERE status IN (:statuses)")
     suspend fun executing(statuses: List<RunStatus>): List<TaskRunRow>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM task_runs WHERE conversationId = :id)")
+    suspend fun hasRunJournal(id: String): Boolean
+
+    @Query("""
+        WITH old_runs AS (
+            SELECT id, conversationId FROM task_runs WHERE status NOT IN (:active)
+              AND NOT EXISTS (SELECT 1 FROM chat_inflight WHERE owner = task_runs.conversationId)
+            ORDER BY startedAt DESC, id DESC LIMIT -1 OFFSET :keep
+        )
+        SELECT DISTINCT old.conversationId FROM old_runs old
+        WHERE old.conversationId IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM scheduled_tasks t WHERE t.conversationId = old.conversationId)
+          AND NOT EXISTS (SELECT 1 FROM task_runs r WHERE r.conversationId = old.conversationId
+                          AND r.id NOT IN (SELECT id FROM old_runs))
+    """)
+    suspend fun orphanedByTrim(active: List<RunStatus>, keep: Int): List<String>
+
     @Query("""
         DELETE FROM task_runs WHERE id IN (
             SELECT id FROM task_runs WHERE status NOT IN (:active)
+              AND NOT EXISTS (SELECT 1 FROM chat_inflight WHERE owner = task_runs.conversationId)
             ORDER BY startedAt DESC, id DESC LIMIT -1 OFFSET :keep
         )
     """)
@@ -123,7 +147,12 @@ internal interface TaskDao {
 }
 
 /** The plan and its consumed occurrence are persisted before the caller can start a task. */
-class TaskStore internal constructor(private val db: DalappDatabase, private val writeMutex: Mutex) {
+class TaskStore internal constructor(
+    private val db: DalappDatabase,
+    private val writeMutex: Mutex,
+    // The repo drops database references inside our transaction and returns post-commit file cleanup.
+    private val removeJournals: suspend (List<String>) -> (suspend () -> Unit),
+) {
     private val dao = db.taskDao()
     private var recovered = false
 
@@ -160,17 +189,40 @@ class TaskStore internal constructor(private val db: DalappDatabase, private val
             current.copy(revision = newId(), manualAt = now)
         }
 
+    private suspend fun validateExecutionTarget(spec: TaskSpec) {
+        if (!spec.usesModel) return
+        val owner = spec.assistantId?.takeIf(String::isNotBlank)
+        if (owner == null || db.assistantDao().find(owner) == null) {
+            throw TaskTargetUnavailable(TaskTargetIssue.ASSISTANT_MISSING)
+        }
+        val id = spec.workspaceId ?: return
+        val ssh = db.sshEnvironmentDao().findById(id)?.toDomain()
+            ?: throw TaskTargetUnavailable(TaskTargetIssue.DEVICE_MISSING)
+        if (!ssh.allowsAssistant(owner)) throw TaskTargetUnavailable(TaskTargetIssue.DEVICE_NOT_AUTHORIZED)
+    }
+
     // The worker passes through recover() on this same mutex before looking up its ticket.
     // Publish the revision only after registration; an orphaned ticket can never match a different revision.
     private suspend fun replace(original: ScheduledTask?, register: suspend (ScheduledTask) -> Unit,
                                 prepare: (TaskRow?) -> TaskRow): ScheduledTask = writeMutex.withLock {
-        val row = prepare(original?.let { editable(it) })
+        val current = original?.let { editable(it) }
+        val row = prepare(current)
         val saved = row.task()
         if (saved.dueAt != null) {
-            if (saved.spec.usesModel) saved.spec.assistantId?.let { check(db.assistantDao().find(it) != null) }
+            validateExecutionTarget(saved.spec)
             register(saved)
         }
-        if (original == null) dao.insert(row) else dao.update(row)
+        val previousJournal = current?.conversationId?.takeIf { it != row.conversationId }
+        if (previousJournal == null) {
+            if (current == null) dao.insert(row) else dao.update(row)
+        } else withContext(NonCancellable) {
+            val cleanup = db.withTransaction {
+                val cleanupFiles = if (dao.hasRunJournal(previousJournal)) null else removeJournals(listOf(previousJournal))
+                dao.update(row)
+                cleanupFiles
+            }
+            cleanup?.invoke()
+        }
         saved
     }
 
@@ -187,11 +239,21 @@ class TaskStore internal constructor(private val db: DalappDatabase, private val
             dao.update(run.ended(RunStatus.STOPPED, "原助手已删除，任务已停止。", System.currentTimeMillis(), false))
         }
         for (row in plans) dao.update(row.copy(revision = newId(), nextAt = null, manualAt = null))
-        dao.trim(active, RECENT_RUNS)
+        // The caller owns the deleting-assistant transaction. Trim its stopped records on
+        // the next finish/recover, where attachment cleanup can run after commit.
     }
 
-    suspend fun delete(original: ScheduledTask): Unit = write {
-        dao.delete(editable(original).id)
+    suspend fun delete(original: ScheduledTask): Unit = writeMutex.withLock {
+        withContext(NonCancellable) {
+            val cleanup = db.withTransaction {
+                val row = editable(original)
+                val journals = (dao.runJournals(row.id) + listOfNotNull(row.conversationId)).distinct()
+                val cleanupFiles = removeJournals(journals)
+                dao.delete(row.id)
+                cleanupFiles
+            }
+            cleanup()
+        }
     }
 
     suspend fun claim(original: ScheduledTask, now: Long): TaskRun? = write {
@@ -239,34 +301,50 @@ class TaskStore internal constructor(private val db: DalappDatabase, private val
         return copy(status = status, detail = detail, finishedAt = maxOf(now, startedAt), cursor = null, pendingNotice = pending)
     }
 
+    /** Remove orphaned logs before trimming their last FK, and clean files only after commit. */
+    private suspend fun trimHistory(): suspend () -> Unit {
+        val cleanup = removeJournals(dao.orphanedByTrim(active, RECENT_RUNS))
+        dao.trim(active, RECENT_RUNS)
+        return cleanup
+    }
+
     suspend fun finish(runId: String, status: RunStatus, detail: String, now: Long, baseline: String? = null,
-                       notificationsEnabled: Boolean = false): Boolean = write {
+                       notificationsEnabled: Boolean = false): Boolean = writeMutex.withLock {
         require(!status.active)
         requireTime(now)
-        val row = dao.getRun(runId) ?: return@write false
-        if (!row.status.executing && !(row.status == RunStatus.CONTINUING && status == RunStatus.STOPPED)) return@write false
-        dao.update(row.ended(status, detail, now, notificationsEnabled))
-        if (baseline != null) {
-            val plan = checkNotNull(dao.getTask(row.taskId))
-            dao.update(plan.copy(baseline = baseline))
+        withContext(NonCancellable) {
+            val cleanup = db.withTransaction {
+                val row = dao.getRun(runId) ?: return@withTransaction null
+                if (!row.status.executing && !(row.status == RunStatus.CONTINUING && status == RunStatus.STOPPED)) {
+                    return@withTransaction null
+                }
+                dao.update(row.ended(status, detail, now, notificationsEnabled))
+                if (baseline != null) {
+                    val plan = checkNotNull(dao.getTask(row.taskId))
+                    dao.update(plan.copy(baseline = baseline))
+                }
+                trimHistory()
+            } ?: return@withContext false
+            cleanup()
+            true
         }
-        dao.trim(active, RECENT_RUNS)
-        true
     }
 
     /** Cold-start recovery and admission share the same lock. Safe boundaries survive process death. */
     suspend fun recover(now: Long, notificationsEnabled: Boolean = false): List<TaskRun> = writeMutex.withLock {
         if (recovered) return@withLock emptyList()
         requireTime(now)
-        val interrupted = db.withTransaction {
-            val rows = dao.executing(RunStatus.entries.filter { it.executing })
-            val ended = rows.map { it.ended(RunStatus.INTERRUPTED, "", now, notificationsEnabled) }
-            ended.forEach { dao.update(it) }
-            dao.trim(active, RECENT_RUNS)
-            ended.map { it.run() }
+        withContext(NonCancellable) {
+            val (interrupted, cleanup) = db.withTransaction {
+                val rows = dao.executing(RunStatus.entries.filter { it.executing })
+                val ended = rows.map { it.ended(RunStatus.INTERRUPTED, "", now, notificationsEnabled) }
+                ended.forEach { dao.update(it) }
+                ended.map { it.run() } to trimHistory()
+            }
+            recovered = true
+            cleanup()
+            interrupted
         }
-        recovered = true
-        interrupted
     }
 
     private suspend fun editable(original: ScheduledTask): TaskRow {

@@ -56,6 +56,8 @@ import com.henry.dalapp.tasks.TaskController
 import com.henry.dalapp.tasks.TaskQueueUnavailable
 import com.henry.dalapp.tasks.TaskRepeat
 import com.henry.dalapp.tasks.TaskRun
+import com.henry.dalapp.tasks.TaskTargetIssue
+import com.henry.dalapp.tasks.TaskTargetUnavailable
 import com.henry.dalapp.ui.components.DalappSpacing
 import com.henry.dalapp.ui.components.SubPageScaffold
 import com.henry.dalapp.ui.components.dalappPageWidth
@@ -82,7 +84,6 @@ fun TaskCenterScreen(
     models: List<ModelPreset>,
     workspaces: List<SshEnvironmentConfig>,
     currentModelId: String?,
-    currentWorkspaceId: String?,
     currentApproval: ApprovalMode,
     currentAssistantId: String?,
     assistantNames: Map<String, String>,
@@ -91,6 +92,7 @@ fun TaskCenterScreen(
     notificationsAvailable: Boolean,
     onOpenNotifications: () -> Unit,
     onOpenConversation: suspend (String) -> Boolean,
+    onDeleteTaskJournal: suspend (String) -> Unit,
     onStopChat: (String) -> Boolean,
     onBack: () -> Unit,
 ) {
@@ -102,6 +104,7 @@ fun TaskCenterScreen(
     val historyScroll = rememberLazyListState()
     var editor by remember(focusedRunId) { mutableStateOf<TaskEdit?>(null) }
     var deleteRequest by remember(focusedRunId) { mutableStateOf<ScheduledTask?>(null) }
+    var deleteJournal by remember(focusedRunId) { mutableStateOf<String?>(null) }
     var mutating by remember { mutableStateOf(false) }
     var editorFailure by remember { mutableStateOf<Int?>(null) }
     val context = LocalContext.current
@@ -110,7 +113,7 @@ fun TaskCenterScreen(
     val activeRuns = runs.orEmpty().filter(TaskRun::active)
     val activeTasks = activeRuns.mapTo(HashSet(), TaskRun::taskId)
     val queuedTasks = tasks.orEmpty().filter { it.manualAt != null && it.id !in activeTasks }
-    val authorizedWorkspaces = workspaces.filter(SshEnvironmentConfig::assistantAllowed)
+    val activeJournals = activeRuns.mapNotNullTo(HashSet(), TaskRun::conversationId)
 
     fun feedback(resource: Int) {
         scope.launch {
@@ -131,6 +134,13 @@ fun TaskCenterScreen(
             } catch (_: TaskQueueUnavailable) {
                 if (inEditor) editorFailure = R.string.local_tasks_queue_unavailable
                 else feedback(R.string.local_tasks_queue_unavailable)
+            } catch (e: TaskTargetUnavailable) {
+                val resource = when (e.issue) {
+                    TaskTargetIssue.ASSISTANT_MISSING -> R.string.local_tasks_assistant_unavailable
+                    TaskTargetIssue.DEVICE_MISSING -> R.string.local_tasks_workspace_missing
+                    TaskTargetIssue.DEVICE_NOT_AUTHORIZED -> R.string.local_tasks_workspace_revoked
+                }
+                if (inEditor) editorFailure = resource else feedback(resource)
             } catch (_: IllegalArgumentException) {
                 if (inEditor) editorFailure = R.string.local_tasks_invalid_spec else feedback(R.string.local_tasks_mutation_failed)
             } catch (_: Exception) {
@@ -140,7 +150,7 @@ fun TaskCenterScreen(
             }
         }
     }
-    fun openConversation(id: String) {
+    fun openConversation(id: String, journal: Boolean = false) {
         scope.launch {
             val opened = try {
                 onOpenConversation(id)
@@ -149,9 +159,13 @@ fun TaskCenterScreen(
             } catch (_: Exception) {
                 false
             }
-            if (!opened) feedback(R.string.local_tasks_missing_conversation)
+            if (!opened) feedback(if (journal) R.string.local_tasks_journal_missing else R.string.local_tasks_missing_conversation)
         }
     }
+    val openJournal: (String) -> Unit = { openConversation(it, journal = true) }
+    fun journalDeleteAction(run: TaskRun): (() -> Unit)? = run.conversationId
+        ?.takeIf { !mutating && it !in activeJournals }
+        ?.let { id -> { deleteJournal = id } }
 
     Box(Modifier.fillMaxSize()) {
         val editing = editor
@@ -168,9 +182,8 @@ fun TaskCenterScreen(
             TaskEditorScreen(
                 original = original,
                 models = models,
-                workspaces = authorizedWorkspaces,
+                workspaces = workspaces,
                 defaultModelId = currentModelId,
-                defaultWorkspaceId = currentWorkspaceId,
                 defaultApproval = currentApproval,
                 currentAssistantId = currentAssistantId,
                 assistantNames = assistantNames,
@@ -250,7 +263,7 @@ fun TaskCenterScreen(
                             }
                         }
                         items(activeRuns, key = TaskRun::id) { run ->
-                            TaskRunCard(run, false, ::openConversation) {
+                            TaskRunCard(run, false, openJournal) {
                                 controller.stop(run.id)
                                 feedback(R.string.local_tasks_stop_requested)
                             }
@@ -270,16 +283,22 @@ fun TaskCenterScreen(
                         }
                         items(plans.orEmpty(), key = ScheduledTask::id) { task ->
                             val modelMissing = task.spec.usesModel && models.none { it.id == task.spec.presetId }
-                            val workspaceMissing = task.spec.usesModel && task.spec.workspaceId?.let { id ->
-                                authorizedWorkspaces.none { it.id == id }
-                            } == true
+                            val assistant = task.spec.assistantId?.takeIf(assistantNames::containsKey)
+                            val workspaceIssue = if (task.spec.usesModel && assistant != null) task.spec.workspaceId?.let { id ->
+                                val device = workspaces.firstOrNull { it.id == id }
+                                when {
+                                    device == null -> R.string.local_tasks_workspace_missing
+                                    !device.allowsAssistant(assistant) -> R.string.local_tasks_workspace_revoked
+                                    else -> null
+                                }
+                            } else null
                             TaskPlanCard(
                                 task = task,
                                 running = task.id in activeTasks,
                                 mutating = mutating,
                                 assistantName = task.spec.assistantId?.let(assistantNames::get),
                                 modelMissing = modelMissing,
-                                workspaceMissing = workspaceMissing,
+                                workspaceIssue = workspaceIssue,
                                 onEdit = { editorFailure = null; editor = TaskEdit(task) },
                                 onActive = { tab = TasksTab.ACTIVE },
                                 onRun = { mutate(R.string.local_tasks_enqueued) { controller.runNow(task) } },
@@ -301,7 +320,7 @@ fun TaskCenterScreen(
                                 TaskSurface { TaskCaption(stringResource(R.string.local_tasks_missing_run)) }
                             }
                             if (focused != null) item(key = focused.id) {
-                                TaskRunCard(focused, true, ::openConversation) {
+                                TaskRunCard(focused, true, openJournal, journalDeleteAction(focused)) {
                                     controller.stop(focused.id)
                                     feedback(R.string.local_tasks_stop_requested)
                                 }
@@ -310,7 +329,7 @@ fun TaskCenterScreen(
                                 TaskCaption(stringResource(R.string.local_tasks_no_history))
                             }
                             items(records.filterNot { it.id == focused?.id }, key = TaskRun::id) { run ->
-                                TaskRunCard(run, false, ::openConversation) {
+                                TaskRunCard(run, false, openJournal, journalDeleteAction(run)) {
                                     controller.stop(run.id)
                                     feedback(R.string.local_tasks_stop_requested)
                                 }
@@ -323,6 +342,21 @@ fun TaskCenterScreen(
         SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
     }
 
+    deleteJournal?.let { id ->
+        val blocked = id in activeJournals
+        AlertDialog(
+            onDismissRequest = { deleteJournal = null },
+            title = { Text(stringResource(R.string.local_tasks_journal_delete)) },
+            text = { Text(stringResource(if (blocked) R.string.local_tasks_running_block else R.string.local_tasks_journal_delete_prompt)) },
+            confirmButton = {
+                TextButton(enabled = !blocked && !mutating, onClick = {
+                    deleteJournal = null
+                    mutate(R.string.local_tasks_journal_deleted) { onDeleteTaskJournal(id) }
+                }) { Text(stringResource(R.string.local_tasks_journal_delete)) }
+            },
+            dismissButton = { TextButton(onClick = { deleteJournal = null }) { Text(stringResource(R.string.local_tasks_cancel)) } },
+        )
+    }
     deleteRequest?.let { task ->
         val blocked = task.id in activeTasks
         AlertDialog(
@@ -348,7 +382,7 @@ private fun TaskPlanCard(
     mutating: Boolean,
     assistantName: String?,
     modelMissing: Boolean,
-    workspaceMissing: Boolean,
+    workspaceIssue: Int?,
     onEdit: () -> Unit,
     onActive: () -> Unit,
     onRun: () -> Unit,
@@ -358,7 +392,7 @@ private fun TaskPlanCard(
     var menu by remember { mutableStateOf(false) }
     val now = System.currentTimeMillis()
     val canResume = task.nextAt == null && task.spec.timing.nextAfter(now) != null
-    val ownerMissing = task.spec.usesModel && task.spec.assistantId != null && assistantName == null
+    val ownerMissing = task.spec.usesModel && assistantName == null
     val next = task.nextAt
     TaskSurface {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -369,11 +403,8 @@ private fun TaskPlanCard(
                     if (timing.repeat == TaskRepeat.INTERVAL) stringResource(R.string.local_tasks_repeat_minutes, timing.minutes)
                     else stringResource(timing.repeat.label())))
                 if (task.spec.usesModel) {
-                    TaskCaption(when {
-                        assistantName != null -> stringResource(R.string.local_tasks_assigned_assistant, assistantName)
-                        ownerMissing -> stringResource(R.string.local_tasks_assistant_unavailable)
-                        else -> stringResource(R.string.task_owner_legacy)
-                    })
+                    TaskCaption(if (assistantName == null) stringResource(R.string.local_tasks_assistant_unavailable)
+                    else stringResource(R.string.local_tasks_assigned_assistant, assistantName))
                 }
             }
             if (!running) Box {
@@ -383,14 +414,14 @@ private fun TaskPlanCard(
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.local_tasks_run_now)) },
-                        enabled = !mutating && task.manualAt == null && !modelMissing && !workspaceMissing && !ownerMissing,
+                        enabled = !mutating && task.manualAt == null && !modelMissing && workspaceIssue == null && !ownerMissing,
                         onClick = { menu = false; onRun() },
                     )
                     if (next != null || task.manualAt != null || canResume) {
                         val enabling = next == null && task.manualAt == null
                         DropdownMenuItem(
                             text = { Text(stringResource(if (enabling) R.string.local_tasks_resume else R.string.local_tasks_pause)) },
-                            enabled = !mutating && (!enabling || !ownerMissing),
+                            enabled = !mutating && (!enabling || (!ownerMissing && workspaceIssue == null && !modelMissing)),
                             onClick = { menu = false; onToggle(enabling) },
                         )
                     }
@@ -411,7 +442,7 @@ private fun TaskPlanCard(
             else -> stringResource(R.string.local_tasks_no_next)
         })
         if (modelMissing) TaskError(R.string.local_tasks_model_missing)
-        if (workspaceMissing) TaskError(R.string.local_tasks_workspace_missing)
+        if (workspaceIssue != null) TaskError(workspaceIssue)
         if (running) {
             TaskCaption(stringResource(R.string.local_tasks_running_block))
             TextButton(onClick = onActive) { Text(stringResource(R.string.local_tasks_active)) }
@@ -420,7 +451,13 @@ private fun TaskPlanCard(
 }
 
 @Composable
-private fun TaskRunCard(run: TaskRun, focused: Boolean, onOpen: (String) -> Unit, onStop: () -> Unit) {
+private fun TaskRunCard(
+    run: TaskRun,
+    focused: Boolean,
+    onOpen: (String) -> Unit,
+    onDeleteJournal: (() -> Unit)? = null,
+    onStop: () -> Unit,
+) {
     var expanded by rememberSaveable(run.id, focused) { mutableStateOf(focused) }
     TaskSurface(focused) {
         TaskHeading(run.title)
@@ -441,7 +478,11 @@ private fun TaskRunCard(run: TaskRun, focused: Boolean, onOpen: (String) -> Unit
             onStop = onStop.takeIf { run.active },
             onDetails = { expanded = !expanded }.takeIf { run.finishedAt != null || run.detail.isNotBlank() },
             expanded = expanded,
+            openLabel = R.string.local_tasks_open_result,
         )
+        if (expanded && onDeleteJournal != null) {
+            TextButton(onClick = onDeleteJournal) { Text(stringResource(R.string.local_tasks_journal_delete)) }
+        }
     }
 }
 
@@ -452,11 +493,12 @@ private fun RunActions(
     onStop: (() -> Unit)?,
     onDetails: (() -> Unit)? = null,
     expanded: Boolean = false,
+    openLabel: Int = R.string.local_tasks_open_chat,
 ) {
     if (onOpen == null && onStop == null && onDetails == null) return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         if (onOpen != null) TextButton(onClick = onOpen) {
-            Text(stringResource(if (awaitingApproval) R.string.local_tasks_open_approval else R.string.local_tasks_open_chat))
+            Text(stringResource(if (awaitingApproval) R.string.local_tasks_open_approval else openLabel))
         }
         if (onStop != null) TextButton(onClick = onStop) { Text(stringResource(R.string.local_tasks_stop)) }
         if (onDetails != null) TextButton(onClick = onDetails) {

@@ -28,6 +28,30 @@ internal object DalappHostScripts {
                 [ "§(head -n 1 "§unit")" = "# §owner" ]
         }
         exists() { [ -e "§1" ] || [ -L "§1" ]; }
+        supported_data() {
+            [ ! -L "§data" ] || return 1
+            # A previous successful activation was confirmed by a running daemon, never an empty tree.
+            if managed_unit && ! exists "§data/server.sqlite"; then return 1; fi
+            if ! exists "§data"; then return 0; fi
+            [ -d "§data" ] && ! exists "§data/config.json" || return 1
+            if exists "§data/server.lock"; then
+                [ -f "§data/server.lock" ] && [ ! -L "§data/server.lock" ] && [ ! -s "§data/server.lock" ] || return 1
+            fi
+            if exists "§data/server.sqlite"; then
+                [ -f "§data/server.sqlite" ] && [ ! -L "§data/server.sqlite" ] && [ -s "§data/server.sqlite" ] || return 1
+                if exists "§data/api.sock"; then
+                    [ -S "§data/api.sock" ] && [ ! -L "§data/api.sock" ] || return 1
+                fi
+                for suffix in -wal -shm -journal; do
+                    sidecar="§data/server.sqlite§suffix"
+                    if exists "§sidecar"; then [ -f "§sidecar" ] && [ ! -L "§sidecar" ] || return 1; fi
+                done
+            else
+                # The daemon creates its lock before the database and binds its socket only afterwards.
+                unexpected=§(find "§data" -mindepth 1 -maxdepth 1 ! -name server.lock -print -quit) || return 1
+                [ -z "§unexpected" ]
+            fi
+        }
         user_bus() {
             XDG_RUNTIME_DIR="/run/user/§(id -u)"
             DBUS_SESSION_BUS_ADDRESS="unix:path=§XDG_RUNTIME_DIR/bus"
@@ -61,8 +85,9 @@ internal object DalappHostScripts {
         if exists "§root" && ! managed_root; then conflict=1; fi
         if exists "§unit" && ! managed_unit; then conflict=1; fi
         if [ "§systemd" = 1 ] && service_conflict; then conflict=1; fi
-        pending=0
+        pending=0; unsupported_data=0
         if managed_root; then
+            supported_data || unsupported_data=1
             if exists "§root/pending" || exists "§root/committed"; then pending=1; fi
             if [ -L "§current" ] || [ -L "§data" ] || { [ "§pending" = 0 ] && exists "§root/previous"; }; then conflict=1; fi
             if [ -x "§current/bin/dalapp-server" ] && managed_unit; then installed=1
@@ -71,8 +96,8 @@ internal object DalappHostScripts {
         fi
         if [ "§installed" = 1 ] && systemctl --user is-active --quiet "§name"; then running=1; fi
         bytes=§(df -Pk "§HOME" | awk 'NR == 2 && §4 ~ /^[0-9]+§/ { printf "%.0f", §4 * 1024 }')
-        printf 'os=%s\narch=%s\njava=%s\nsystemd=%s\nlinger=%s\ninstalled=%s\nrunning=%s\nbytes=%s\ntools=%s\nconflict=%s\npending=%s\n' \
-            "§os" "§arch" "§java" "§systemd" "§linger" "§installed" "§running" "§bytes" "§tools" "§conflict" "§pending"
+        printf 'os=%s\narch=%s\njava=%s\nsystemd=%s\nlinger=%s\ninstalled=%s\nrunning=%s\nbytes=%s\ntools=%s\nconflict=%s\npending=%s\nunsupported_data=%s\n' \
+            "§os" "§arch" "§java" "§systemd" "§linger" "§installed" "§running" "§bytes" "§tools" "§conflict" "§pending" "§unsupported_data"
     """.trimIndent())
 
     val stage: String = script("""
@@ -141,6 +166,8 @@ internal object DalappHostScripts {
             else
                 ! exists "§unit" && ! exists "§current" || exit 72
             fi
+            # Do not stop or replace a working service if the retained data belongs to another format.
+            supported_data || exit 72
             mkdir -p "§units" "§data"
             printf '%s %s\n' ${quote(token)} "§mode" > "§root/pending"
             on_exit() {
@@ -189,7 +216,7 @@ internal object DalappHostScripts {
     fun finish(expected: String, commit: Boolean): String {
         require(UUID_PATTERN.matches(expected))
         val action = if (commit) """
-            systemctl --user is-active --quiet "§name" || exit 75
+            managed_unit && supported_data && systemctl --user is-active --quiet "§name" || exit 75
             mv -- "§root/pending" "§root/committed" || exit 75
             rm -rf -- "§root/previous" && rm -- "§root/committed" || exit 75
         """.trimIndent() else "rollback || exit 75"

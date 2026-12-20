@@ -90,14 +90,11 @@ object SkillMarkdownCodec {
 object SkillActivationProjector {
 
     fun activeSkillIds(messages: List<AgentMessage>): Set<String> {
-        // Full receipts are still available locally. A new range checkpoint keeps their activation;
-        // a legacy checkpoint had no record of archived skills and remains a reset boundary.
-        val reset = messages.indexOfLast { it.role == MessageRole.CHECKPOINT && it.compaction == null }
-        val slice = messages.subList(reset + 1, messages.size)
+        // Compaction keeps the original receipts in the transcript.
         val pendingReadCallIds = LinkedHashMap<String, String>()
         val unlocked = LinkedHashSet<String>()
 
-        for (msg in slice) {
+        for (msg in messages) {
             when (msg.role) {
                 MessageRole.ASSISTANT -> {
                     pendingReadCallIds.clear()

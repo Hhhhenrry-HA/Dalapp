@@ -5,8 +5,6 @@ import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ToolOutcomeStatus
-import com.henry.dalapp.env.EnvironmentKind
-import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.tasks.RunStatus
 import com.henry.dalapp.tasks.ScheduledTask
 import com.henry.dalapp.tasks.TaskKind
@@ -23,9 +21,8 @@ class ScheduledTurnTest {
     private val preset = ModelPreset(id = "model", name = "Test", model = "test")
     private val spec = TaskSpec("Monitor", TaskKind.CHECK, "Check deployment", TaskTiming("2026-12-20T08:00", "UTC"),
         preset.id, "server", ApprovalMode.AUTO)
-    private val target = EnvironmentStatus("server", "Server", EnvironmentKind.SSH_REMOTE, "app", true)
     private fun turn(previous: String? = null, kind: TaskKind = TaskKind.CHECK) = ScheduledTurn(
-        ScheduledTask("id", "version", spec.copy(kind = kind), null, baseline = previous), "run", preset, target,
+        ScheduledTask("id", "version", spec.copy(kind = kind), null, baseline = previous), "run", preset,
         windowEnding = { true },
     )
     private suspend fun ScheduledTurn.signal(status: String, key: String? = null) = checkNotNull(report).execute(buildJsonObject {

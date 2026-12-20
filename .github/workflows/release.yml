@@ -105,6 +105,9 @@ jobs:
           printf '%s' "$KEY_BASE64" | base64 -d > app/app.key
           printf '%s\n' "$SIGNING_CONFIG" > local.properties
 
+      - name: Verify WebView notification events
+        run: node --test app/src/test/js/dsh-task-notifications.test.mjs
+
       - name: Run unit tests and assemble signed Release APK
         env:
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
@@ -120,8 +123,8 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk "dist/dalapp-${TAG_NAME}.apk"
           ls -lh dist
 
-      - name: Upload failed test reports
-        if: failure()
+      - name: Upload test reports including skips
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: failed-test-reports

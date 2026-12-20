@@ -5,20 +5,18 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Upsert
-import androidx.room.migration.Migration
-import androidx.sqlite.db.SupportSQLiteDatabase
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.MessageAttachment
 import kotlinx.serialization.encodeToString
 
-/** Local editor state is excluded from backup and model history. The empty key is the new chat. */
+/** Local editor state is excluded from backup and model history. */
 @Entity(tableName = "chat_drafts")
 internal data class DraftRow(@PrimaryKey val owner: String, val body: String, val files: String) {
-    fun decode() = LocalDraft(owner.ifEmpty { null }, body, AgentJson.decodeFromString<List<MessageAttachment>>(files))
+    fun decode() = LocalDraft(owner, body, AgentJson.decodeFromString<List<MessageAttachment>>(files))
 }
 
 data class LocalDraft(val owner: String?, val text: String, val attachments: List<MessageAttachment>) {
-    internal fun row() = DraftRow(owner.orEmpty(), text, AgentJson.encodeToString(attachments))
+    internal fun row() = DraftRow(checkNotNull(owner), text, AgentJson.encodeToString(attachments))
 }
 
 @Entity(tableName = "chat_positions")
@@ -58,12 +56,4 @@ internal interface LocalChatDao {
     @Query("SELECT EXISTS(SELECT 1 FROM chat_inflight WHERE owner=:id)") suspend fun isRunning(id: String): Boolean
     @Query("SELECT * FROM chat_inflight") suspend fun unfinished(): List<InflightRow>
     @Query("DELETE FROM chat_inflight WHERE owner=:id") suspend fun finish(id: String): Int
-}
-
-internal val localChatMigration = object : Migration(4, 5) {
-    override fun migrate(db: SupportSQLiteDatabase) {
-        db.execSQL("CREATE TABLE chat_drafts (owner TEXT NOT NULL PRIMARY KEY, body TEXT NOT NULL, files TEXT NOT NULL)")
-        db.execSQL("CREATE TABLE chat_positions (owner TEXT NOT NULL PRIMARY KEY, messageId TEXT NOT NULL, itemIndex INTEGER NOT NULL, offset INTEGER NOT NULL, atEnd INTEGER NOT NULL, seenId TEXT, seenLength INTEGER NOT NULL)")
-        db.execSQL("CREATE TABLE chat_inflight (owner TEXT NOT NULL PRIMARY KEY, replyId TEXT, body TEXT NOT NULL)")
-    }
 }

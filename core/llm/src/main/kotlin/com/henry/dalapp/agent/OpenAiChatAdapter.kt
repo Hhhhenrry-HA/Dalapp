@@ -369,7 +369,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
                     promptTokens = u["prompt_tokens"].int() ?: 0,
                     completionTokens = u["completion_tokens"].int() ?: 0,
                     cachedPromptTokens = u["prompt_tokens_details"].obj()?.get("cached_tokens").int()
-                        ?: u["prompt_cache_hit_tokens"].int() ?: 0,
+                        ?: u["prompt_cache_hit_tokens"].int(),
                     reasoningTokens = u["completion_tokens_details"].obj()?.get("reasoning_tokens").int() ?: 0,
                 )
             }

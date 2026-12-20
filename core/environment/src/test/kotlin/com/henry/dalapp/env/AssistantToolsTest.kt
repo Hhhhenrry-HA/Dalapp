@@ -1,0 +1,67 @@
+package com.henry.dalapp.env
+
+import com.henry.dalapp.agent.DeliverResponseConfig
+import com.henry.dalapp.agent.DeliverResponseProtocol
+import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.SKILL_READ_TOOL_NAME
+import com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class AssistantToolsTest {
+    @get:Rule val temporary = TemporaryFolder()
+
+    @Test fun textOnlyModelsDoNotRegisterOrLoadTools() {
+        val workspace = LocalDirectoryWorkspace(temporary.newFolder())
+        val registry = assembleAssistantTools(
+            preset = ModelPreset(name = "plain", supportsTools = false),
+            workspace = AssistantToolWorkspace.FilesOnly(workspace),
+            delivery = DeliverResponseConfig(enabled = true),
+            assistantTools = { error("Assistant tools must not be loaded") },
+            serviceTools = { error("Service tools must not be loaded") },
+            mcp = { error("MCP tools must not be loaded") },
+        )
+        assertTrue(registry.definitions().isEmpty())
+    }
+
+    @Test fun filesOnlyAndRoutedShareCoreToolsWithoutGivingTheModelAnAppShell() {
+        val root = temporary.newFolder()
+        val workspace = LocalDirectoryWorkspace(root)
+        val memory = FileSpace.markdown(temporary.newFolder()) {}
+        val preset = ModelPreset(name = "agent")
+        val skills = AssistantSkillTools(read = { null })
+        val routed = TurnWorkspaces(workspace, LOCAL_WORKSPACE_ID, emptyList())
+        val server = assembleAssistantTools(preset, AssistantToolWorkspace.FilesOnly(workspace), memory, skills = skills)
+        val phone = assembleAssistantTools(preset, AssistantToolWorkspace.Routed(routed), memory, skills = skills)
+        val shared = setOf(ToolNames.READ, ToolNames.WRITE, TASK_PLAN_TOOL_NAME, SKILL_READ_TOOL_NAME)
+        val serverNames = server.definitions().map { it.name }.toSet()
+        val phoneNames = phone.definitions().map { it.name }.toSet()
+        assertTrue(serverNames.containsAll(shared))
+        assertEquals(serverNames, phoneNames)
+        assertFalse(ToolNames.SHELL in phoneNames)
+        val serverRead = server.find(ToolNames.READ)!!.definition.parametersSchema.getValue("properties").jsonObject
+        val phoneRead = phone.find(ToolNames.READ)!!.definition.parametersSchema.getValue("properties").jsonObject
+        assertTrue("scope" in serverRead && "scope" in phoneRead)
+        assertFalse("workspace" in serverRead)
+        assertTrue("workspace" in phoneRead)
+    }
+
+    @Test fun deliveryNeedsExplicitEnabledConfigAndImagesNeedVisionAndSnapshot() {
+        val workspace = AssistantToolWorkspace.FilesOnly(LocalDirectoryWorkspace(temporary.newFolder()))
+        val snapshot = ImageSnapshot { _, _, _ -> error("Registration must not snapshot a file") }
+        fun names(delivery: DeliverResponseConfig?, vision: Boolean, images: ImageSnapshot?) = assembleAssistantTools(
+            ModelPreset(name = "agent", supportsVision = vision), workspace, images = images, delivery = delivery,
+        ).definitions().map { it.name }.toSet()
+        val inactive = names(null, vision = true, images = null)
+        assertEquals(inactive, names(DeliverResponseConfig(enabled = false), vision = false, images = snapshot))
+        assertFalse(ToolNames.READ_IMAGE in inactive)
+        assertFalse(DeliverResponseProtocol.DELIVER_RESPONSE_TOOL in inactive)
+        val active = names(DeliverResponseConfig(enabled = true), vision = true, images = snapshot)
+        assertTrue(ToolNames.READ_IMAGE in active)
+        assertTrue(DeliverResponseProtocol.DELIVER_RESPONSE_TOOL in active)
+        assertTrue(SKILL_READ_TOOL_NAME !in inactive && SKILL_READ_TOOL_NAME !in active)
+    }
+}

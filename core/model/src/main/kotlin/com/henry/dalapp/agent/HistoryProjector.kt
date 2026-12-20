@@ -14,8 +14,7 @@ object HistoryProjector {
     }.toString()
 
     fun currentCheckpoint(messages: List<AgentMessage>): AgentMessage? = messages.lastOrNull {
-        it.role == MessageRole.CHECKPOINT && it.compaction?.applied != false &&
-            (it.content.isNotBlank() || it.compaction != null)
+        it.role == MessageRole.CHECKPOINT && it.compaction?.applied == true
     }
 
     fun isRecord(message: AgentMessage) =
@@ -26,12 +25,12 @@ object HistoryProjector {
         val checkpoint = currentCheckpoint(messages) ?: return messages.filter(::isRecord)
         val index = messages.indexOfLast { it === checkpoint }
         val prior = messages.subList(0, index).filter(::isRecord)
-        val record = checkpoint.compaction
-        val end = record?.archivedThrough ?: prior.size
+        val record = checkNotNull(checkpoint.compaction)
+        val end = record.archivedThrough
         if (end !in 0..prior.size) return messages.filter(::isRecord)
         return buildList {
             add(checkpoint)
-            if (record?.pinnedUser == true) prior.take(end).lastOrNull { it.role == MessageRole.USER }?.let(::add)
+            if (record.pinnedUser) prior.take(end).lastOrNull { it.role == MessageRole.USER }?.let(::add)
             for (i in end until prior.size) add(afterPrefixChange(prior[i], preset))
             for (i in index + 1 until messages.size) if (isRecord(messages[i])) add(messages[i])
         }

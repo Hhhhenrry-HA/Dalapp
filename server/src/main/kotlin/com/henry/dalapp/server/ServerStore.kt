@@ -6,142 +6,351 @@ import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.SkillDocument
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostRun
+import com.henry.dalapp.host.HostTask
 import com.henry.dalapp.host.HostWire
-import kotlinx.serialization.Serializable
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
-import java.nio.file.StandardOpenOption.READ
-import java.nio.file.StandardOpenOption.WRITE
-import java.nio.file.attribute.PosixFilePermissions
+import java.sql.Connection
+import java.sql.DriverManager
+import java.sql.ResultSet
 import java.util.UUID
 
-@Serializable
-internal class ProviderRevision(val revision: Long, val provider: ProviderProfile? = null)
+private const val PAGE_BYTES = 3 * 1024 * 1024
+private const val SCHEMA = 3
+private const val APPLICATION_ID = 0x44414c50 // DALP
 
-@Serializable
-internal class ItemRevision<T>(val revision: Long, val item: T? = null)
-
-@Serializable
+internal data class Revision<T>(val revision: Long, val item: T?)
 internal data class ServerConfig(
-    val serverId: String = UUID.randomUUID().toString(),
-    val token: String = "",
-    val user: String = "",
-    val userRevision: Long = 0,
-    val providers: Map<String, ProviderRevision> = emptyMap(),
-    val skills: Map<String, ItemRevision<SkillDocument>> = emptyMap(),
-    val mcps: Map<String, ItemRevision<McpServerConfig>> = emptyMap(),
+    val serverId: String,
+    val token: String,
+    val user: String,
+    val userRevision: Long,
+    val providers: Map<String, Revision<ProviderProfile>>,
+    val skills: Map<String, Revision<SkillDocument>>,
+    val mcps: Map<String, Revision<McpServerConfig>>,
+) {
+    fun preset(id: String) = providers.values.mapNotNull { row ->
+        row.item?.let { profile -> profile.models.singleOrNull { it.id == id }?.let(profile::toPreset) }
+    }.singleOrNull()
+
+    fun grant(modelId: String): com.henry.dalapp.host.HostModelGrant? {
+        val service = preset(modelId)?.providerProfileId ?: return null
+        return com.henry.dalapp.host.HostModelGrant(service, providers.getValue(service).revision)
+    }
+}
+
+internal data class StoredRun(val state: HostRun, val question: AgentMessage)
+internal data class MessagePage(
+    val rows: List<AgentMessage>, val first: Long, val last: Long, val earlier: Boolean, val later: Boolean,
 )
 
-@Serializable
-internal data class StoredRun(val state: HostRun, val questionId: String)
-
-@Serializable
-internal data class AssistantRecord(
-    val assistant: HostAssistant,
-    val history: List<AgentMessage> = emptyList(),
-    val runs: Map<String, StoredRun> = emptyMap(),
-    val activeId: String? = null,
-    val deleted: Boolean = false,
-) {
-    val active get() = activeId?.let { runs.getValue(it).state }
+/** A process lock is never used to store content. Check it before opening it for writing. */
+internal fun serverLock(root: Path): Path = root.resolve("server.lock").also { file ->
+    check(Files.notExists(file, NOFOLLOW_LINKS) || (Files.isRegularFile(file, NOFOLLOW_LINKS) && Files.size(file) == 0L))
 }
 
-/** Each commit replaces one snapshot. The owning server holds the exclusive process lock. */
-internal class ServerStore(private val root: Path) {
-    private val configs = root.resolve("config.json")
-    private val assistants = privateDirectory(root.resolve("assistants"))
+/** A single writer under the daemon's process lock. No SQL transaction spans a model, SSH or approval wait. */
+internal class ServerStore(root: Path) : AutoCloseable {
+    val files = AssistantFiles(root)
+    private val file = privateDirectory(root).resolve("server.sqlite")
+    private val url = "jdbc:sqlite:${file.toUri().toASCIIString()}"
+    private val db: Connection
 
     init {
-        // An interrupted pre-rename write did not commit. Remove any stage carrying old secrets.
-        for (directory in listOf(root, assistants)) {
-            Files.newDirectoryStream(directory, ".dalapp-*.tmp").use { entries ->
-                for (entry in entries) Files.deleteIfExists(entry)
+        val fresh = Files.notExists(file, NOFOLLOW_LINKS)
+        if (fresh) {
+            val lock = serverLock(root)
+            Files.newDirectoryStream(root).use { entries ->
+                // The socket is bound only after opening SQLite. Even a stale one rules out a first boot.
+                check(entries.all { it == lock }) { "Unsupported server storage" }
+            }
+        } else {
+            check(Files.isRegularFile(file, NOFOLLOW_LINKS) && Files.size(file) > 0 &&
+                Files.notExists(root.resolve("config.json"), NOFOLLOW_LINKS)) { "Unsupported server storage" }
+        }
+        for (suffix in listOf("-wal", "-shm", "-journal")) {
+            val sidecar = root.resolve("${file.fileName}$suffix")
+            check(Files.notExists(sidecar, NOFOLLOW_LINKS) || Files.isRegularFile(sidecar, NOFOLLOW_LINKS))
+        }
+        db = DriverManager.getConnection(url)
+        try {
+            if (fresh) initialize() else {
+                check(db.query("PRAGMA application_id") { it.getInt(1) }.single() == APPLICATION_ID &&
+                    db.query("PRAGMA user_version") { it.getInt(1) }.single() == SCHEMA) { "Unsupported server storage" }
+            }
+            restrict(file, "rw-------")
+            check(db.query("PRAGMA journal_mode=WAL") { it.getString(1) }.single().equals("wal", ignoreCase = true))
+            db.createStatement().use {
+                it.execute("PRAGMA foreign_keys=ON")
+                it.execute("PRAGMA synchronous=FULL")
+                it.execute("PRAGMA secure_delete=ON")
+            }
+            check(db.query("PRAGMA foreign_key_check") { true }.isEmpty()) { "Broken server storage" }
+        } catch (e: Throwable) {
+            db.close()
+            throw e
+        }
+    }
+
+    private fun initialize() = transaction {
+        createStatement().use { sql ->
+            sql.execute("PRAGMA application_id=$APPLICATION_ID")
+            sql.execute("PRAGMA user_version=$SCHEMA")
+            sql.execute("""CREATE TABLE device(singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL,
+                token TEXT NOT NULL, user TEXT NOT NULL, user_revision INTEGER NOT NULL)""")
+            sql.execute("""CREATE TABLE sharing(kind TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
+                payload TEXT, PRIMARY KEY(kind,id)) WITHOUT ROWID""")
+            // Null profile = deleted identity. Old create/send retries must never recreate its home.
+            sql.execute("CREATE TABLE assistants(id TEXT PRIMARY KEY NOT NULL, profile TEXT)")
+            sql.execute("""CREATE TABLE messages(owner TEXT NOT NULL REFERENCES assistants(id), journal TEXT NOT NULL,
+                seq INTEGER NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, handoff TEXT, returned TEXT,
+                PRIMARY KEY(owner,journal,seq), UNIQUE(owner,id)) WITHOUT ROWID""")
+            sql.execute("CREATE UNIQUE INDEX handoff_receipt ON messages(owner,handoff) WHERE handoff IS NOT NULL")
+            sql.execute("""CREATE TABLE tasks(owner TEXT NOT NULL REFERENCES assistants(id), id TEXT NOT NULL,
+                spec TEXT, next_at INTEGER GENERATED ALWAYS AS (json_extract(spec, '$.nextAt')) STORED,
+                PRIMARY KEY(owner,id)) WITHOUT ROWID""")
+            sql.execute("CREATE INDEX due_tasks ON tasks(next_at) WHERE next_at IS NOT NULL")
+            sql.execute("""CREATE TABLE runs(owner TEXT NOT NULL, id TEXT NOT NULL, question TEXT NOT NULL,
+                state TEXT NOT NULL, active INTEGER NOT NULL CHECK(active IN (0,1)), sender TEXT,
+                PRIMARY KEY(owner,id),
+                FOREIGN KEY(owner,question) REFERENCES messages(owner,id) ON DELETE CASCADE) WITHOUT ROWID""")
+            sql.execute("CREATE UNIQUE INDEX active_run ON runs(owner) WHERE active=1")
+            sql.execute("CREATE INDEX task_runs ON runs(owner,json_extract(state,'$.startedAt') DESC) WHERE json_extract(state,'$.taskId')<>''")
+        }
+        change("INSERT INTO device VALUES (1,?,'','',0)", UUID.randomUUID().toString())
+    }
+
+    @Synchronized fun config(): ServerConfig = db.query("SELECT * FROM device WHERE singleton=1") { row ->
+        ServerConfig(row.getString("id"), row.getString("token"), row.getString("user"), row.getLong("user_revision"),
+            revisions("sync"), revisions("skill"), revisions("mcp"))
+    }.single().also { check(validUuid(it.serverId) && (it.token.isEmpty() || validUuid(it.token))) }
+
+    private inline fun <reified T : Any> revisions(kind: String) = db.query(
+        "SELECT id,revision,payload FROM sharing WHERE kind=? ORDER BY id", kind,
+    ) { row -> row.getString(1) to Revision(row.getLong(2), row.getString(3)?.let { HostWire.json.decodeFromString<T>(it) }) }.toMap()
+
+    @Synchronized fun pair(token: String) = db.change("UPDATE device SET token=? WHERE singleton=1 AND token=''", token)
+    @Synchronized fun user(text: String, revision: Long) = db.change(
+        "UPDATE device SET user=?,user_revision=? WHERE singleton=1 AND user_revision<?", text, revision, revision)
+
+    fun share(kind: String, id: String, revision: Long, payload: String?, changedModels: Set<String>) = transaction {
+        change("""INSERT INTO sharing VALUES (?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET
+            revision=excluded.revision,payload=excluded.payload WHERE sharing.revision<excluded.revision""", kind, id, revision, payload)
+        if (changedModels.isNotEmpty()) for (assistant in assistants()) {
+            if (assistant.modelId in changedModels) for (task in tasks(assistant.id)) {
+                if (task.nextAt != null) replaceTask(assistant.id, task, task.pause())
             }
         }
     }
 
-    fun config(): ServerConfig = read<ServerConfig>(configs) ?: ServerConfig().also(::save)
-    fun save(config: ServerConfig) = write(configs, config)
-
-    fun all(): List<AssistantRecord> = Files.newDirectoryStream(assistants, "*.json").use { entries ->
-        entries.sorted().map { path ->
-            val record = checkNotNull(read<AssistantRecord>(path))
-            check(path == recordPath(record.assistant.id)) { "Invalid assistant snapshot" }
-            if (record.deleted) cleanFiles(record.assistant.id)
-            record
-        }.filterNot { it.deleted }
+    @Synchronized fun assistants() = db.query("SELECT id,profile FROM assistants WHERE profile IS NOT NULL ORDER BY id") { row ->
+        HostWire.json.decodeFromString<HostAssistant>(row.getString(2)).also { profile ->
+            check(validUuid(profile.id) && profile.id == row.getString(1) && profile.active == null)
+        }
     }
 
-    fun hasRecord(id: String): Boolean = Files.exists(recordPath(id), NOFOLLOW_LINKS)
-    fun save(record: AssistantRecord) = write(recordPath(record.assistant.id), record)
-
-    fun files(id: String, scope: String): Path {
-        require(scope == "workspace" || scope == "memory")
-        return privateDirectory(privateDirectory(fileRoot(id)).resolve(scope))
+    @Synchronized fun retired() = db.query("SELECT id FROM assistants WHERE profile IS NULL") { it.getString(1) }
+    @Synchronized fun create(profile: HostAssistant): Boolean = db.update(
+        "INSERT INTO assistants VALUES (?,?) ON CONFLICT(id) DO NOTHING", profile.id, HostWire.json.encodeToString(profile)) == 1
+    fun edit(profile: HostAssistant) = transaction {
+        change("UPDATE assistants SET profile=? WHERE id=? AND profile IS NOT NULL", HostWire.json.encodeToString(profile), profile.id)
+        for (task in tasks(profile.id)) {
+            if (task.nextAt != null && !task.matches(profile)) replaceTask(profile.id, task, task.pause())
+        }
     }
 
-    fun cleanFiles(id: String) {
-        val path = fileRoot(id)
-        if (!Files.exists(path, NOFOLLOW_LINKS)) return
-        Files.walk(path).use { entries -> entries.sorted(Comparator.reverseOrder()).forEach(Files::delete) }
+    @Synchronized fun delegatedWorkActive(owner: String) = db.query(
+        "SELECT 1 FROM runs WHERE sender=? AND active=1 LIMIT 1", owner,
+    ) { true }.isNotEmpty()
+
+    fun retire(id: String) = transaction {
+        change("""UPDATE assistants SET profile=NULL WHERE id=? AND profile IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM runs WHERE owner=? AND active=1)""", id, id)
+        update("DELETE FROM tasks WHERE owner=?", id)
+        update("DELETE FROM messages WHERE owner=?", id)
     }
 
-    private fun fileRoot(id: String) = assistants.resolve(requireUuid(id))
-    private fun recordPath(id: String) = assistants.resolve("${requireUuid(id)}.json")
-
-    private inline fun <reified T> read(path: Path): T? {
-        if (!Files.exists(path, NOFOLLOW_LINKS)) return null
-        check(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "Invalid stored record" }
-        restrict(path, "rw-------")
-        return HostWire.json.decodeFromString<T>(Files.readString(path))
+    @Synchronized fun activeRuns() = db.query("SELECT owner,state FROM runs WHERE active=1") {
+        it.getString(1) to HostWire.json.decodeFromString<HostRun>(it.getString(2))
     }
 
-    private inline fun <reified T> write(path: Path, value: T) {
-        val bytes = HostWire.json.encodeToString(value).toByteArray(Charsets.UTF_8)
-        val attributes = if (posix(path.parent)) arrayOf(mode("rw-------")) else emptyArray()
-        val stage = Files.createTempFile(path.parent, ".dalapp-", ".tmp", *attributes)
-        try {
-            FileChannel.open(stage, WRITE).use { channel ->
-                val buffer = ByteBuffer.wrap(bytes)
-                while (buffer.hasRemaining()) channel.write(buffer)
-                channel.force(true)
+    @Synchronized fun runState(owner: String, id: String) = db.query(
+        "SELECT state FROM runs WHERE owner=? AND id=?", owner, id,
+    ) { HostWire.json.decodeFromString<HostRun>(it.getString(1)) }.singleOrNull()
+
+    // Only send retries need the original question for idempotency checks.
+    @Synchronized fun run(owner: String, id: String) = db.query("""SELECT r.state,m.body FROM runs r JOIN messages m
+        ON m.owner=r.owner AND m.id=r.question WHERE r.owner=? AND r.id=?""", owner, id) {
+        StoredRun(HostWire.json.decodeFromString(it.getString(1)), HostWire.json.decodeFromString(it.getString(2)))
+    }.singleOrNull()
+
+    @Synchronized fun message(owner: String, id: String, journal: String) = db.query(
+        "SELECT body FROM messages WHERE owner=? AND id=? AND journal=?", owner, id, journal,
+    ) { HostWire.json.decodeFromString<AgentMessage>(it.getString(1)) }.singleOrNull()
+
+    fun begin(owner: String, question: AgentMessage, run: HostRun, task: HostTask? = null, sender: String? = null) = transaction {
+        check((task?.id ?: "") == run.taskId)
+        if (task != null) {
+            val due = checkNotNull(task.nextAt)
+            check(run.startedAt >= due)
+            replaceTask(owner, task, task.copy(nextAt = task.timing.nextAfter(run.startedAt), revision = task.revision + 1))
+        }
+        append(owner, question, run.journal)
+        change("INSERT INTO runs VALUES (?,?,?,?,1,?)", owner, run.id, question.id, HostWire.json.encodeToString(run), sender)
+    }
+
+    /** Keep an approval's preview and capability ID in memory only. A restart invalidates both. */
+    fun publish(owner: String, run: HostRun, messages: List<AgentMessage> = emptyList(), finished: Boolean = false,
+        handoffId: String? = null) = transaction {
+        check(handoffId == null || messages.size == 1 && run.journal.isEmpty())
+        val state = run.withoutApproval()
+        change("UPDATE runs SET state=?, active=? WHERE owner=? AND id=? AND active=1",
+            HostWire.json.encodeToString(state), if (finished) 0 else 1, owner, run.id)
+        for (row in messages) append(owner, row, run.journal, handoffId)
+        if (finished) {
+            // Only a peer admission records a sender. A phone-provided display name is never an owner.
+            val sender = query("SELECT sender FROM runs WHERE owner=? AND id=?", owner, run.id) { it.getString(1) }.single()
+            if (sender != null) {
+                val result = HostRun(run.id, run.status, run.detail.take(com.henry.dalapp.agent.MAX_DELEGATION_DETAIL))
+                change("UPDATE messages SET returned=? WHERE owner=? AND handoff=?", HostWire.json.encodeToString(result), sender, run.id)
             }
-            Files.move(stage, path, ATOMIC_MOVE, REPLACE_EXISTING)
-            if (posix(path.parent)) FileChannel.open(path.parent, READ).use { it.force(true) }
+        }
+    }
+
+    private fun Connection.append(owner: String, message: AgentMessage, journal: String, handoff: String? = null) = change(
+        """INSERT INTO messages(owner,journal,seq,id,body,handoff) SELECT id,?,
+            (SELECT coalesce(max(seq),0)+1 FROM messages WHERE owner=? AND journal=?), ?, ?, ?
+            FROM assistants WHERE id=? AND profile IS NOT NULL""", journal, owner, journal, message.id,
+        HostWire.json.encodeToString(message), handoff, owner)
+
+    @Synchronized fun handoffState(owner: String, target: String, id: String) = db.query(
+        """SELECT coalesce(returned, (SELECT state FROM runs WHERE sender=? AND owner=? AND id=?))
+            FROM messages WHERE owner=? AND handoff=?""", owner, target, id, owner, id,
+    ) { row -> row.getString(1)?.let { HostWire.json.decodeFromString<HostRun>(it) } }.singleOrNull()
+
+    @Synchronized fun handoffReceipt(owner: String, id: String) = db.query(
+        "SELECT body FROM messages WHERE owner=? AND handoff=? AND journal=''", owner, id,
+    ) { HostWire.json.decodeFromString<AgentMessage>(it.getString(1)) }.singleOrNull()
+
+    // The model needs the full transcript only on admission. A long read must not block other assistants' writes.
+    fun history(owner: String, journal: String = ""): List<AgentMessage> = DriverManager.getConnection(url).use { read ->
+        read.query("SELECT body FROM messages WHERE owner=? AND journal=? ORDER BY seq", owner, journal) {
+            HostWire.json.decodeFromString<AgentMessage>(it.getString(1))
+        }
+    }
+
+    @Synchronized fun tail(owner: String, journal: String = ""): Long = db.query(
+        "SELECT coalesce(max(seq),0) FROM messages WHERE owner=? AND journal=?", owner, journal,
+    ) {
+        it.getLong(1)
+    }.single()
+
+    /** Caller owns the assistant lane so the tail and its page refer to one committed state. */
+    fun page(owner: String, after: Long?, before: Long?, tail: Long, journal: String = ""): MessagePage {
+        val forward = after != null
+        val condition = if (forward) "seq>? ORDER BY seq" else "seq<? ORDER BY seq DESC"
+        val messages = ArrayList<AgentMessage>()
+        var used = 0
+        var first = 0L
+        var last = 0L
+        DriverManager.getConnection(url).use { read ->
+            read.prepareStatement("SELECT seq,body FROM messages WHERE owner=? AND journal=? AND $condition LIMIT 64").use { query ->
+                query.setString(1, owner)
+                query.setString(2, journal)
+                query.setLong(3, after ?: before ?: Long.MAX_VALUE)
+                query.executeQuery().use { rows ->
+                    while (rows.next()) {
+                        val message = HostWire.json.decodeFromString<AgentMessage>(rows.getString(2)).forDisplay()
+                        val size = HostWire.json.encodeToString(message).encodeToByteArray().size
+                        if (messages.isNotEmpty() && used + size > PAGE_BYTES) break
+                        used += size
+                        val seq = rows.getLong(1)
+                        if (messages.isEmpty() || !forward) first = seq
+                        if (messages.isEmpty() || forward) last = seq
+                        // One enormous tool output must not trap the cursor on the same page forever.
+                        messages.add(if (size <= PAGE_BYTES) message else AgentMessage(id = message.id,
+                            role = com.henry.dalapp.agent.MessageRole.NOTICE, createdAt = message.createdAt,
+                            content = "这条消息太大，无法在手机上显示。原文仍保存在服务器。"))
+                    }
+                }
+            }
+        }
+        if (!forward) messages.reverse()
+        return MessagePage(messages, first, last, first > 1, last > 0 && last < tail)
+    }
+
+    @Synchronized fun tasks(owner: String) = db.query(
+        "SELECT spec FROM tasks WHERE owner=? AND spec IS NOT NULL ORDER BY next_at IS NULL,next_at,id", owner,
+    ) { HostWire.json.decodeFromString<HostTask>(it.getString(1)) }
+
+    @Synchronized fun task(owner: String, id: String) = db.query(
+        "SELECT spec FROM tasks WHERE owner=? AND id=? AND spec IS NOT NULL", owner, id,
+    ) { HostWire.json.decodeFromString<HostTask>(it.getString(1)) }.singleOrNull()
+
+    @Synchronized fun due(now: Long) = db.query(
+        "SELECT owner,id FROM tasks WHERE next_at<=? ORDER BY next_at,owner,id", now,
+    ) { it.getString(1) to it.getString(2) }
+
+    @Synchronized fun recentTasks(owner: String) = db.query(
+        """SELECT state FROM runs WHERE owner=? AND json_extract(state,'$.taskId')<>''
+            ORDER BY json_extract(state,'$.startedAt') DESC LIMIT 30""", owner,
+    ) { HostWire.json.decodeFromString<HostRun>(it.getString(1)).let { run -> run.copy(detail = run.detail.take(512)) } }
+
+    @Synchronized fun createTask(owner: String, task: HostTask) = db.update(
+        "INSERT INTO tasks(owner,id,spec) VALUES (?,?,?) ON CONFLICT(owner,id) DO NOTHING",
+        owner, task.id, HostWire.json.encodeToString(task),
+    ) == 1
+
+    fun updateTask(owner: String, task: HostTask, next: HostTask?) = transaction {
+        if (next == null) {
+            // Leave only an ID tombstone. Deleting each journal's question cascades to its run.
+            update("""DELETE FROM messages WHERE owner=? AND journal IN
+                (SELECT id FROM runs WHERE owner=? AND json_extract(state,'$.taskId')=?)""", owner, owner, task.id)
+        }
+        replaceTask(owner, task, next)
+    }
+
+    private fun Connection.replaceTask(owner: String, old: HostTask, next: HostTask?) = change(
+        "UPDATE tasks SET spec=? WHERE owner=? AND id=? AND json_extract(spec,'$.revision')=?",
+        next?.let { HostWire.json.encodeToString(it) }, owner, old.id, old.revision,
+    )
+
+    @Synchronized private fun transaction(block: Connection.() -> Unit) {
+        db.autoCommit = false
+        try {
+            db.block()
+            db.commit()
+        } catch (failure: Throwable) {
+            try { db.rollback() } catch (rollback: Throwable) {
+                failure.addSuppressed(rollback)
+                db.close()
+            }
+            throw failure
         } finally {
-            Files.deleteIfExists(stage)
+            if (!db.isClosed) db.autoCommit = true
         }
     }
+
+    @Synchronized override fun close() = db.close()
 }
 
-/** The same account may operate the daemon through its existing SSH login. Other accounts cannot. */
-internal fun privateDirectory(path: Path): Path {
-    path.parent?.let { Files.createDirectories(it) }
-    if (!Files.exists(path, NOFOLLOW_LINKS)) {
-        try {
-            if (posix(path.parent)) Files.createDirectory(path, mode("rwx------")) else Files.createDirectory(path)
-        } catch (_: java.nio.file.FileAlreadyExistsException) {
-            // Another command made the directory between the check and creation.
-        }
+internal fun AgentMessage.forDisplay() = copy(providerPayloadJson = null,
+    attachments = attachments.map { it.copy(localPath = "") })
+
+internal fun AgentMessage.displayDraft(): AgentMessage? = forDisplay().takeIf {
+    HostWire.json.encodeToString(it).encodeToByteArray().size <= PAGE_BYTES
+}
+
+private fun Connection.update(sql: String, vararg args: Any?) = prepareStatement(sql).use { statement ->
+    args.forEachIndexed { index, value -> statement.setObject(index + 1, value) }
+    statement.executeUpdate()
+}
+
+private fun Connection.change(sql: String, vararg args: Any?) = check(update(sql, *args) == 1) { "Lost database ownership" }
+
+private fun <T> Connection.query(sql: String, vararg args: Any?, decode: (ResultSet) -> T): List<T> =
+    prepareStatement(sql).use { statement ->
+        args.forEachIndexed { index, value -> statement.setObject(index + 1, value) }
+        statement.executeQuery().use { rows -> buildList { while (rows.next()) add(decode(rows)) } }
     }
-    check(Files.isDirectory(path, NOFOLLOW_LINKS)) { "Invalid private directory" }
-    restrict(path, "rwx------")
-    return path
-}
-
-internal fun mode(value: String) = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(value))
-private fun posix(path: Path): Boolean = Files.getFileStore(path).supportsFileAttributeView("posix")
-internal fun restrict(path: Path, permissions: String) {
-    if (posix(path.parent)) Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(permissions))
-}
-
-internal fun validUuid(value: String): Boolean = try {
-    UUID.fromString(value).toString() == value
-} catch (_: IllegalArgumentException) { false }
-
-private fun requireUuid(value: String): String = value.also { require(validUuid(it)) }

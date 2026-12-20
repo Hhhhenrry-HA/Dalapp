@@ -2,7 +2,7 @@
   <img src="docs/icon.png" alt="Dalapp 图标" width="100" />
   <h1>Dalapp</h1>
 
-  私人单 Agent 原生 Android AI 工作台（Kotlin · Jetpack Compose · Material 3）
+  私人 AI 工作台：手机独立运行，也可使用自己服务器上的助手（Kotlin · Jetpack Compose · Material 3）
 </div>
 
 <div align="center">
@@ -13,14 +13,17 @@
 
 🔗 [前往 GitHub Releases 下载最新签名 APK](https://github.com/Hhhhenrry-HA/Dalapp/releases/latest)
 
-安装后，应用内侧边栏底部支持自动检测 GitHub Release、弹窗查看更新内容并一键下载覆盖升级。
+安装后可在应用内检查和下载更新。开发版的当前数据格式及不支持旧版时的处理见[存储与便携备份](docs/dev/ARCHITECTURE.md#存储与便携备份)；遇到本机数据无法打开的提示，不要清除应用数据或卸载。
 
 ## 主要能力
 
-- **多协议对话模型**：原生支持 OpenAI 兼容、OpenAI Responses、Anthropic Claude、Google Gemini 与 Vertex 中转，支持自定义网关、流式输出、思考块、多模态图片/文档与上下文压缩。
-- **多后端绘图与改图**：原生支持 GPT Responses 绘图（含透明图与 GIF 动图）、Gemini 原生绘图、NovelAI V5、Comfly / ComfyUI 工作流与 OpenAI Images；支持在对话中直接引用历史图片改图并一键保存到相册。
-- **单 Agent 工作流**：内置持久化记忆（Markdown）、可扩展 Skills、本地工作区与 Shell、SSH 远程环境与交互终端、联网搜索与网页抓取、MCP HTTP 工具、语音输入与朗读。
-- **完整数据掌控**：全文消息搜索、加密密钥存储，以及支持原子回滚的完整 ZIP 备份与恢复。
+以下按当前开发工作区说明；已发布 APK 的范围见[更新说明](docs/releases/)。
+
+- **模型对话**：本机支持 OpenAI 兼容、OpenAI Responses、Anthropic Claude、Google Gemini 与 Vertex 中转，可使用自定义网关、流式输出、多模态输入和上下文压缩。
+- **本机助手**：点名字继续对话。每位助手有自己的设定、Markdown 记忆和工作区；可使用技能、MCP、联网工具、语音和绘图与改图服务。手机调度的实现及验收情况见[本机定时任务](docs/dev/ARCHITECTURE.md#本机定时任务2026-12-19)。
+- **自己的设备**：从「设备管理」手动浏览 SSH 文件或打开终端；要让本机助手使用该服务器，需核对指纹并单独授权。也可在已配对、安装 Dalapp 的 Linux 设备上创建助手；其现行能力和限制见[服务器架构](docs/dev/ARCHITECTURE.md#dalapp-服务器上的助手2026-12-19)。
+- **独立的 DSH 网页入口**：登录 DeepSeek Harness，继续该设备上的 DSH 会话。不把 DSH 会话导入 Dalapp 聊天。
+- **本机数据**：可搜索本机助手对话、使用 ZIP 便携备份。任务日志、工作区文件和授权不随备份带走；详见[备份范围](docs/dev/ARCHITECTURE.md#存储与便携备份)。
 
 ## 本地构建
 

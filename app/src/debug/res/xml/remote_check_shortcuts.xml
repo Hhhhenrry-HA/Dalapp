@@ -3,8 +3,8 @@
     <shortcut android:shortcutId="remote_check"
         android:icon="@mipmap/ic_launcher"
         android:shortcutShortLabel="@string/web_title">
-        <intent android:action="android.intent.action.VIEW"
+        <intent android:action="com.henry.dalapp.OPEN_DEVICES"
             android:targetPackage="com.henry.dalapp.debug"
-            android:targetClass="com.henry.dalapp.RemoteWebCheckActivity" />
+            android:targetClass="com.henry.dalapp.MainActivity" />
     </shortcut>
 </shortcuts>

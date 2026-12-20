@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -182,37 +183,70 @@ internal fun ChatComposer(
                         onOpenModelPicker = onOpenModelPicker,
                         onSetReasoning = onSetReasoning,
                     )
-                    Surface(
-                        onClick = if (running) onStop else onSend,
+                    ComposerSendButton(
+                        running = running,
                         enabled = running || canSend,
-                        shape = CircleShape,
-                        color = when {
-                            running -> colors.error
-                            canSend -> colors.primary
-                            else -> colors.surfaceContainerHigh
-                        },
-                        contentColor = when {
-                            running -> colors.onError
-                            canSend -> colors.onPrimary
-                            else -> colors.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(target, DalappSpacing.TouchTarget),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                if (running) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
-                                contentDescription = when {
-                                    isCompacting -> stringResource(R.string.context_stop_compacting)
-                                    isGenerating -> stringResource(R.string.context_stop_generating)
-                                    else -> stringResource(R.string.composer_send)
-                                },
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
+                        onClick = if (running) onStop else onSend,
+                        compacting = isCompacting,
+                        target = target,
+                    )
                 }
             }
         }
+    }
+}
+
+// The tappable area is independent of the painted circle, including when switching to Stop.
+@Composable
+private fun ComposerCircleButton(
+    target: Dp,
+    onClick: () -> Unit,
+    color: Color,
+    contentColor: Color,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    icon: @Composable (Modifier) -> Unit,
+) {
+    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.size(target, DalappSpacing.TouchTarget)) {
+        Surface(shape = CircleShape, color = color, contentColor = contentColor) {
+            Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) { icon(Modifier.size(20.dp)) }
+        }
+    }
+}
+
+@Composable
+internal fun ComposerSendButton(
+    running: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    compacting: Boolean = false,
+    target: Dp = DalappSpacing.TouchTarget,
+) {
+    val colors = MaterialTheme.colorScheme
+    ComposerCircleButton(
+        target = target,
+        onClick = onClick,
+        enabled = enabled,
+        color = when {
+            !enabled -> colors.surfaceContainerHigh
+            running -> colors.error
+            else -> colors.primary
+        },
+        contentColor = when {
+            !enabled -> colors.onSurfaceVariant
+            running -> colors.onError
+            else -> colors.onPrimary
+        },
+    ) { size ->
+        Icon(
+            if (running) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
+            contentDescription = stringResource(when {
+                compacting -> R.string.context_stop_compacting
+                running -> R.string.context_stop_generating
+                else -> R.string.composer_send
+            }),
+            modifier = size,
+        )
     }
 }
 
@@ -233,16 +267,13 @@ private fun ComposerModelControl(
         else modelLabel
     Box {
         // The full model name lives in the menu and the accessibility label; the bar shows only its protocol.
-        IconButton(
+        ComposerCircleButton(
+            target = target,
             onClick = { if (supportsReasoning) expanded = true else onOpenModelPicker() },
-            modifier = Modifier.size(target, DalappSpacing.TouchTarget).semantics { contentDescription = description },
-        ) {
-            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
-                    ProtocolIcon(preset?.provider, Modifier.size(20.dp))
-                }
-            }
-        }
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.semantics { contentDescription = description },
+        ) { size -> ProtocolIcon(preset?.provider, size) }
         if (supportsReasoning) {
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, shape = RoundedCornerShape(20.dp)) {
                 ComposerReasoningSlider(reasoningLevel, onSetReasoning)
@@ -278,20 +309,13 @@ private fun ComposerPermission(mode: ApprovalMode, target: Dp, onClick: () -> Un
     val automatic = mode == ApprovalMode.AUTO
     val label = stringResource(R.string.composer_permission)
     val colors = MaterialTheme.colorScheme
-    IconButton(
+    ComposerCircleButton(
+        target = target,
         onClick = onClick,
-        modifier = Modifier.size(target, DalappSpacing.TouchTarget).semantics { stateDescription = mode.labelZh },
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = if (automatic) colors.tertiaryContainer else colors.surfaceContainerHigh,
-            contentColor = if (automatic) colors.onTertiaryContainer else colors.onSurfaceVariant,
-        ) {
-            Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
-                Icon(if (automatic) Icons.Rounded.Bolt else Icons.Rounded.Shield, label, Modifier.size(20.dp))
-            }
-        }
-    }
+        color = if (automatic) colors.tertiaryContainer else colors.surfaceContainerHigh,
+        contentColor = if (automatic) colors.onTertiaryContainer else colors.onSurfaceVariant,
+        modifier = Modifier.semantics { stateDescription = mode.labelZh },
+    ) { size -> Icon(if (automatic) Icons.Rounded.Bolt else Icons.Rounded.Shield, label, size) }
 }
 
 @Composable

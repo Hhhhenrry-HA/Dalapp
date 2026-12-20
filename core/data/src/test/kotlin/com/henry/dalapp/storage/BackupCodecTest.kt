@@ -8,8 +8,10 @@ import com.henry.dalapp.agent.ImageGenProvider
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
-import com.henry.dalapp.agent.ModelPreset
-import com.henry.dalapp.agent.ResidentProfile
+import com.henry.dalapp.agent.ProviderModel
+import com.henry.dalapp.agent.ProviderProfile
+import com.henry.dalapp.agent.ProviderType
+import com.henry.dalapp.agent.ModelListAuth
 import com.henry.dalapp.agent.WebSearchConfig
 import com.henry.dalapp.agent.WebSearchProvider
 import com.henry.dalapp.env.SshEnvironmentConfig
@@ -19,7 +21,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -38,22 +39,30 @@ class BackupCodecTest {
                 approvalMode = "ASK",
                 createdAt = 1,
                 updatedAt = 2,
+                assistant = AssistantBackupProfile(identity = "Travel assistant", soul = "Concise"),
                 messages = listOf(
                     AgentMessage(
                         id = "m1",
                         role = MessageRole.USER,
                         content = "hi",
                         attachments = listOf(
-                            MessageAttachment(name = "a.png", mimeType = "image/png", localPath = "/x/att_1.png", kind = AttachmentKind.IMAGE),
+                            MessageAttachment(name = "a.png", mimeType = "image/png", localPath = "att_1.png", kind = AttachmentKind.IMAGE),
                         ),
                     ),
                 ),
             ),
         ),
-        presets = listOf(ModelPreset(id = "p1", name = "P", apiKey = "sk-secret")),
+        profiles = listOf(
+            ProviderProfile(id = "p1", name = "P", provider = ProviderType.ANTHROPIC,
+                baseUrl = "https://models.example.invalid", apiKey = "sk-secret", modelListAuth = ModelListAuth.NATIVE,
+                models = listOf(ProviderModel(id = "m-z", modelId = "z", supportsVision = false),
+                    ProviderModel(id = "m-a", modelId = "a", temperature = 0.3)), updatedAt = 3),
+            ProviderProfile(id = "p2", name = "Empty service", updatedAt = 4),
+        ),
         mcpServers = listOf(McpServerConfig(id = "s1", name = "M", url = "https://m", headers = mapOf("Authorization" to "Bearer t"))),
         sshEnvironments = listOf(SshEnvironmentConfig(id = "e1", name = "E", host = "h", username = "u", password = "pw")),
-        memories = mapOf("people/me.md" to "# me"),
+        assistantMemories = mapOf("c1" to mapOf("people/me.md" to "# me")),
+        assistantHome = AssistantBackupHome(user = "Shared profile"),
         skills = mapOf("demo" to "---\nname: demo\n---\nbody"),
         attachments = mapOf("att_1.png" to attachmentBytes),
         settings = AppSettings(
@@ -71,20 +80,25 @@ class BackupCodecTest {
     fun assistantConsentNeverTravelsWithTheBackup() {
         for (secrets in listOf(true, false)) {
             val payload = samplePayload(secrets)
-            val ssh = payload.sshEnvironments.single().copy(assistantHostKey = "SHA256:fixture")
+            val ssh = payload.sshEnvironments.single().copy(
+                assistantHostKey = "SHA256:${"A".repeat(43)}", assistantIds = setOf("assistant-a", "assistant-b"),
+            )
             val bytes = encode(payload.copy(sshEnvironments = listOf(ssh)))
             val restored = DalappBackupCodec.read(ByteArrayInputStream(bytes)).sshEnvironments.single()
-            assertEquals(ssh.copy(assistantHostKey = null, password = if (secrets) ssh.password else ""), restored)
+            assertEquals(ssh.copy(assistantHostKey = null, assistantIds = emptySet(), password = if (secrets) ssh.password else ""), restored)
         }
     }
 
     @Test
     fun roundTripPreservesAllContentIncludingAttachments() {
-        val decoded = DalappBackupCodec.read(ByteArrayInputStream(encode(samplePayload(includeSecrets = true))))
+        val original = samplePayload(includeSecrets = true)
+        val decoded = DalappBackupCodec.read(ByteArrayInputStream(encode(original)))
         assertEquals("hi", decoded.conversations.single().messages.single().content)
         assertEquals("a.png", decoded.conversations.single().messages.single().attachments.single().name)
-        assertEquals("sk-secret", decoded.presets.single().apiKey)
-        assertEquals("# me", decoded.memories["people/me.md"])
+        assertEquals(original.profiles, decoded.profiles)
+        assertEquals(AssistantBackupProfile("Travel assistant", "Concise"), decoded.conversations.single().assistant)
+        assertEquals("# me", decoded.assistantMemories.getValue("c1")["people/me.md"])
+        assertEquals("Shared profile", decoded.assistantHome.user)
         assertEquals(setOf("demo"), decoded.skills.keys)
         assertArrayEquals(attachmentBytes, decoded.attachments["att_1.png"])
         assertEquals(ThemeMode.DARK, decoded.settings.themeMode)
@@ -95,51 +109,40 @@ class BackupCodecTest {
 
     @Test
     fun secretsAreStrippedWhenNotIncluded() {
-        val decoded = DalappBackupCodec.read(ByteArrayInputStream(encode(samplePayload(includeSecrets = false))))
-        assertEquals("", decoded.presets.single().apiKey)
+        val original = samplePayload(includeSecrets = false)
+        val decoded = DalappBackupCodec.read(ByteArrayInputStream(encode(original)))
+        assertEquals(original.profiles.map { it.copy(apiKey = "") }, decoded.profiles)
         assertTrue(decoded.mcpServers.single().headers.isEmpty())
         assertEquals("", decoded.sshEnvironments.single().password)
         assertEquals("", decoded.settings.webSearch.apiKey)
         assertEquals("", decoded.settings.imageGen.apiKey)
         assertEquals(ImageGenProvider.OPENAI, decoded.settings.imageGen.provider)
-        val raw = String(encode(samplePayload(includeSecrets = false)), Charsets.ISO_8859_1)
-        assertTrue(listOf("sk-secret", "Bearer t", "tvly-secret", "img-secret").none { raw.contains(it) })
+        assertEquals(false, decoded.includeSecrets)
+    }
+
+    @Test(expected = BackupFormatException::class)
+    fun backupCannotReferenceMissingAttachment() {
+        encode(samplePayload(false).copy(attachments = emptyMap()))
+    }
+
+    @Test(expected = BackupFormatException::class)
+    fun backupCannotPlaceTheSameModelInTwoServices() {
+        val payload = samplePayload(false)
+        val a = payload.profiles.first()
+        val b = payload.profiles.last().copy(models = listOf(a.models.first()))
+        encode(payload.copy(profiles = listOf(a, b)))
     }
 
     @Test
-    fun oldBackupsPreserveNameAndStyleWithoutPromotingOrdinaryUserMemory() {
-        val expected = ResidentProfile(name = "旧助手", soul = "  原有风格\n")
-        for (format in listOf("dalapp-backup-v2", "dalapp-backup-v3")) {
-            val decoded = DalappBackupCodec.read(legacyBackup(format).inputStream())
-            assertEquals(expected, decoded.settings.residentProfile)
-            assertEquals(mapOf("user.md" to "普通记忆"), decoded.memories)
-        }
-    }
-
-    // Frozen legacy archive entries, independent of today's AppSettings serializer.
-    internal fun legacyBackup(format: String): ByteArray {
-        val entries = linkedMapOf(
-            "conversations.json" to "[]",
-            "presets.json" to "[]",
-            "mcp_servers.json" to "[]",
-            "ssh_environments.json" to "[]",
-            "settings.json" to """{"assistantName":"旧助手","personaPrompt":"  原有风格\n"}""",
-            "memories/user.md" to "普通记忆",
-        ).mapValues { (_, content) -> content.encodeToByteArray() }
-        val checksums = entries.entries.joinToString(",") { (name, bytes) ->
-            val sha256 = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-            "\"$name\":\"$sha256\""
-        }
-        val manifest = """{"format":"$format","createdAt":1,"includeSecrets":false,"checksums":{$checksums}}"""
-        return ByteArrayOutputStream().also { output ->
-            ZipOutputStream(output).use { zip ->
-                for ((name, bytes) in mapOf("manifest.json" to manifest.encodeToByteArray()) + entries) {
-                    zip.putNextEntry(ZipEntry(name))
-                    zip.write(bytes)
-                    zip.closeEntry()
-                }
+    fun rejectsEarlierFormatsEvenWhenTheChecksumsMatch() {
+        val current = encode(samplePayload(includeSecrets = false))
+        for (format in listOf("dalapp-backup-v2", "dalapp-backup-v3", "dalapp-backup-v4")) {
+            val earlier = rewrite(current) { name, bytes ->
+                if (name == "manifest.json") bytes.decodeToString().replace(DALAPP_BACKUP_FORMAT, format).encodeToByteArray()
+                else bytes
             }
-        }.toByteArray()
+            assertTrue(runCatching { DalappBackupCodec.read(earlier.inputStream()) }.exceptionOrNull() is BackupFormatException)
+        }
     }
 
     @Test(expected = BackupFormatException::class)

@@ -123,7 +123,6 @@ dependencies {
     implementation(project(":feature:extensions"))
     implementation(project(":feature:environment"))
     implementation(project(":feature:settings"))
-    implementation(project(":feature:remote"))
     implementation(project(":dsh-client"))
 
     implementation(libs.androidx.core.ktx)

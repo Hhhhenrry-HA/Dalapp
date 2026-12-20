@@ -5,27 +5,26 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.ImageGenProvider
-import com.henry.dalapp.agent.MarkdownSkillRepository
+import com.henry.dalapp.agent.ModelListAuth
+import com.henry.dalapp.agent.ProviderModel
+import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.MemoryDescription
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
-import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.agent.WebSearchConfig
 import com.henry.dalapp.agent.WebSearchProvider
 import com.henry.dalapp.env.LocalDirectoryWorkspace
-import com.henry.dalapp.env.LocalShellPort
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.env.ToolNames
-import com.henry.dalapp.env.WorkspaceEndpoint
 import com.henry.dalapp.session.AssistantWorkspaces
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -79,9 +78,9 @@ class BackupRestoreTest {
         val preferences = AppPreferencesStore(store, ProviderPreferences(::seal, ::open))
         db = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build()
         memoryRoot = root.resolve("memory-${UUID.randomUUID()}")
-        repo = DalappRepository(db, MarkdownMemoryRepository(memoryRoot, db.memoryDao()),
-            MarkdownSkillRepository(root.resolve("skills")), preferences,
-            AttachmentStore(root.resolve("attachments")))
+        repo = DalappRepository(db, AssistantDirectories(memoryRoot, db.memoryDao()),
+            root.resolve("skills-${UUID.randomUUID()}"), preferences,
+            AttachmentStore(root.resolve("attachments-${UUID.randomUUID()}")))
     }
 
     @After
@@ -113,21 +112,14 @@ class BackupRestoreTest {
     }
 
     @Test
-    fun residentProfileSavesCompareAgainstLegacyValuesAndPreserveOtherPreferences() = runTest {
+    fun residentProfileUpdatesUseCompareAndSetAndPreserveOtherPreferences() = runTest {
         val unrelated = stringPreferencesKey("unrelated_fixture")
-        store.edit {
-            it[stringPreferencesKey("assistant_name")] = "旧助手"
-            it[stringPreferencesKey("persona_prompt")] = "  保留风格\n"
-            it[unrelated] = "unchanged"
-        }
-        val preferences = repo.preferences
-        val legacy = ResidentProfile(name = "旧助手", soul = "  保留风格\n")
-        assertEquals(legacy, preferences.current().residentProfile)
-        val owner = repo.ensureAssistant()
-        assertEquals(legacy, repo.profileFor(owner))
-        val candidates = listOf(legacy.copy(user = "更新后的用户资料"), legacy.copy(identity = "更新后的助手身份"))
+        store.edit { it[unrelated] = "unchanged" }
+        val owner = repo.createAssistant("助手", "当前身份", "  保留风格\n")
+        val current = repo.profileFor(owner)
+        val candidates = listOf(current.copy(user = "更新后的用户资料"), current.copy(identity = "更新后的助手身份"))
 
-        val accepted = candidates.map { candidate -> async { repo.replaceProfile(owner, legacy, candidate) } }.awaitAll()
+        val accepted = candidates.map { candidate -> async { repo.replaceProfile(owner, current, candidate) } }.awaitAll()
 
         assertEquals(1, accepted.count { it })
         assertEquals(candidates[accepted.indexOf(true)], repo.profileFor(owner))
@@ -162,36 +154,20 @@ class BackupRestoreTest {
     }
 
     @Test
-    fun v7SshProfilesSurviveUpgradeWithoutGrantingDeviceAccess() {
-        // The v7 table as created by migration 1→2; no later migration touched it until 7→8.
-        val sql = db.openHelper.writableDatabase
-        sql.execSQL("DROP TABLE ssh_environments")
-        sql.execSQL("""CREATE TABLE ssh_environments (
-            id TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
-            username TEXT NOT NULL, authType TEXT NOT NULL, encryptedPassword TEXT NOT NULL,
-            encryptedPrivateKeyPem TEXT NOT NULL, encryptedPassphrase TEXT NOT NULL, remoteRootDir TEXT NOT NULL,
-            updatedAt INTEGER NOT NULL, PRIMARY KEY(id))""")
-        sql.execSQL("""INSERT INTO ssh_environments VALUES
-            ('home','Home','home.invalid',2222,'user','PASSWORD','existing','','','/data',42)""")
-        DalappDatabase.sshApprovalMigration.migrate(sql)
-        sql.query("SELECT id, port, encryptedPassword, remoteRootDir, assistantHostKey FROM ssh_environments").use { rows ->
-            assertTrue(rows.moveToFirst())
-            assertEquals("home", rows.getString(0))
-            assertEquals(2222, rows.getInt(1))
-            assertEquals("existing", rows.getString(2))
-            assertEquals("/data", rows.getString(3))
-            assertTrue(rows.isNull(4))
-        }
-    }
-
-    @Test
     fun manualOnlySelectionHasNoImplicitTargetAndEstimatesDoNotReserveSsh() = runTest {
+        val owner = repo.ensureAssistant()
+        val other = repo.createAssistant("另一位助手")
         val manual = SshEnvironmentConfig(id = "manual", name = "Private", host = "hidden.invalid", username = "user")
-        val allowed = manual.copy(id = "home", name = "Home", assistantHostKey = "SHA256:fixture")
+        val allowed = manual.copy(id = "home", name = "Home", assistantHostKey = "SHA256:${"A".repeat(43)}", assistantIds = setOf(owner))
         db.sshEnvironmentDao().upsert(allowed.toEntity())
-        val phone = WorkspaceEndpoint(LocalDirectoryWorkspace(memoryRoot), LocalShellPort(memoryRoot))
+        val phone = LocalDirectoryWorkspace(memoryRoot)
+        AssistantWorkspaces(repo, phone, other, allowed.id, listOf(allowed, manual)).use { turn ->
+            assertFalse(turn.selectedStatus.ready)
+            val catalog = Json.parseToJsonElement(turn.tools.description).jsonObject
+            assertEquals(listOf(JsonPrimitive("local")), catalog.getValue("workspaces").jsonArray.map { it.jsonObject["workspace"] })
+        }
         for (selected in listOf(manual.id, "missing")) {
-            AssistantWorkspaces(repo, phone, selected, listOf(allowed, manual)).use { turn ->
+            AssistantWorkspaces(repo, phone, owner, selected, listOf(allowed, manual)).use { turn ->
                 assertFalse(turn.selectedStatus.ready)
                 val catalog = Json.parseToJsonElement(turn.tools.description).jsonObject
                 assertEquals(JsonNull, catalog["defaultWorkspace"])
@@ -200,7 +176,7 @@ class BackupRestoreTest {
                 assertFalse(turn.tools.description.contains(manual.host))
                 assertFalse(turn.tools.description.contains(checkNotNull(allowed.assistantHostKey)))
                 val read = turn.tools.createTools().single { it.definition.name == ToolNames.READ }
-                checkNotNull(repo.reserveAssistantSsh(allowed))
+                checkNotNull(repo.reserveAssistantSsh(allowed, owner))
                 repo.releaseAssistantSsh(allowed.id)
                 assertTrue(read.prepare(Json.parseToJsonElement("""{"path":"file"}""").jsonObject).failure != null)
                 // Preparation reserves the SSH profile, but a read does not touch the network until invoked.
@@ -208,23 +184,28 @@ class BackupRestoreTest {
                 assertNull(pending.failure)
                 assertFalse(repo.deleteSshEnvironment(allowed.id))
             }
-            checkNotNull(repo.reserveAssistantSsh(allowed))
+            checkNotNull(repo.reserveAssistantSsh(allowed, owner))
             repo.releaseAssistantSsh(allowed.id)
         }
     }
 
     @Test
     fun aTurnChecksCurrentConsentAndProtectsOnlyTheDeviceInUse() = runTest {
+        val owner = repo.ensureAssistant()
+        val other = repo.createAssistant("另一位助手")
         val manual = SshEnvironmentConfig(id = "one", name = "Home", host = "one.invalid", username = "user")
         db.sshEnvironmentDao().upsert(manual.toEntity())
-        assertNull(repo.reserveAssistantSsh(manual))
-        val allowed = manual.copy(assistantHostKey = "SHA256:fixture")
+        assertNull(repo.reserveAssistantSsh(manual, owner))
+        val allowed = manual.copy(assistantHostKey = "SHA256:${"A".repeat(43)}", assistantIds = setOf(owner))
         assertTrue(repo.saveSshEnvironment(allowed, manual))
         val original = repo.observeSshEnvironments().first().single()
         assertTrue(original.assistantAllowed)
-        assertNull(repo.reserveAssistantSsh(original.copy(host = "elsewhere.invalid")))
-        val first = checkNotNull(repo.reserveAssistantSsh(original))
-        val second = checkNotNull(repo.reserveAssistantSsh(original))
+        assertTrue(original.allowsAssistant(owner))
+        assertFalse(original.allowsAssistant(other))
+        assertNull(repo.reserveAssistantSsh(original, other))
+        assertNull(repo.reserveAssistantSsh(original.copy(host = "elsewhere.invalid"), owner))
+        val first = checkNotNull(repo.reserveAssistantSsh(original, owner))
+        val second = checkNotNull(repo.reserveAssistantSsh(original, owner))
         first.lock()
         try { assertFalse(second.tryLock()) } finally { first.unlock() }
         repo.releaseAssistantSsh(original.id)
@@ -238,17 +219,67 @@ class BackupRestoreTest {
             repo.releaseAssistantSsh(original.id)
         }
         repo.restoreFromBackup(backup)
-        assertNull(checkNotNull(db.sshEnvironmentDao().findById(original.id)).assistantHostKey)
-        assertNull(repo.reserveAssistantSsh(original))
+        assertNull(checkNotNull(db.sshEnvironmentDao().findById(original.id)).assistantGrant)
+        val restored = repo.observeSshEnvironments().first().single { it.id == original.id }
+        assertFalse(restored.assistantAllowed)
+        assertTrue(restored.assistantIds.isEmpty())
+        assertNull(repo.reserveAssistantSsh(original, owner))
         val stale = runCatching { repo.saveSshEnvironment(original.copy(name = "stale"), original) }
         assertTrue(stale.exceptionOrNull() is DalappRepository.SshEditConflict)
         assertTrue(repo.deleteSshEnvironment(original.id))
-        assertNull(repo.reserveAssistantSsh(original))
+        assertNull(repo.reserveAssistantSsh(original, owner))
+    }
+
+    @Test
+    fun onlyCurrentExplicitGrantsCanReserveAnSshDevice() = runTest {
+        val owner = repo.ensureAssistant()
+        val manual = SshEnvironmentConfig(id = "srv", name = "Home", host = "home.invalid", username = "user")
+        val hostKey = "SHA256:${"A".repeat(43)}"
+        val row = manual.toEntity()
+        for (invalid in listOf(hostKey, "{}", """{"version":2,"hostKey":"$hostKey","assistantIds":["$owner"]}""")) {
+            db.sshEnvironmentDao().upsert(row.copy(assistantGrant = invalid))
+            val stored = repo.observeSshEnvironments().first().single()
+            assertEquals(manual, stored)
+            assertNull(repo.reserveAssistantSsh(stored, owner))
+        }
+        assertTrue(runCatching { repo.saveSshEnvironment(manual.copy(assistantHostKey = hostKey), manual) }
+            .exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { repo.saveSshEnvironment(manual.copy(assistantHostKey = "invalid", assistantIds = setOf(owner)), manual) }
+            .exceptionOrNull() is IllegalArgumentException)
+
+        val missing = UUID.randomUUID().toString()
+        val dangling = manual.copy(assistantHostKey = hostKey, assistantIds = setOf(missing))
+        assertTrue(runCatching { repo.saveSshEnvironment(dangling, manual) }.exceptionOrNull() is IllegalArgumentException)
+        db.sshEnvironmentDao().upsert(dangling.toEntity())
+        assertNull(repo.reserveAssistantSsh(dangling, missing))
+    }
+
+    @Test
+    fun deletingAnAssistantRemovesOnlyItsDeviceGrantsAndStaleDraftCannotRegrant() = runTest {
+        val owner = repo.ensureAssistant()
+        val other = repo.createAssistant("另一位助手")
+        val config = SshEnvironmentConfig(id = "shared", name = "Home", host = "home.invalid", username = "user",
+            assistantHostKey = "SHA256:${"A".repeat(43)}", assistantIds = setOf(owner, other))
+        assertTrue(repo.saveSshEnvironment(config, null))
+        val before = repo.observeSshEnvironments().first().single()
+        repo.deleteConversation(owner)
+        val remaining = repo.observeSshEnvironments().first().single()
+        assertEquals(setOf(other), remaining.assistantIds)
+        assertEquals(before.assistantHostKey, remaining.assistantHostKey)
+        assertNull(repo.reserveAssistantSsh(remaining, owner))
+        assertNull(repo.reserveAssistantSsh(before, other))
+        checkNotNull(repo.reserveAssistantSsh(remaining, other))
+        repo.releaseAssistantSsh(remaining.id)
+        assertTrue(runCatching { repo.saveSshEnvironment(before, before) }.exceptionOrNull() is DalappRepository.SshEditConflict)
+
+        repo.deleteConversation(other)
+        val manual = repo.observeSshEnvironments().first().single()
+        assertEquals(remaining.copy(assistantHostKey = null, assistantIds = emptySet()), manual)
     }
 
     @Test
     fun noSecretBackupCannotReuseCredentialsAtChangedDestinations() = runTest {
-        val preset = ModelPreset(id = "model", name = "Test model", providerProfileId = "provider", baseUrl = "https://old.example.invalid")
+        val profile = ProviderProfile(id = "provider", name = "Test provider", baseUrl = "https://old.example.invalid")
         val mcp = McpServerConfig(id = "mcp", name = "MCP", url = "https://old.example.invalid/mcp")
         val ssh = SshEnvironmentConfig(id = "ssh", name = "SSH", host = "ssh.example.invalid", username = "old-account")
         val settings = AppSettings(
@@ -256,18 +287,32 @@ class BackupRestoreTest {
             imageGen = ImageGenConfig(provider = ImageGenProvider.OPENAI, baseUrl = "https://old.example.invalid"),
         )
         val seed = "fixture-only"
-        db.providerProfileDao().upsertProfile(ProviderProfileEntity("provider", "Provider", preset.provider.name,
-            "https://current.example.invalid", seed, "BEARER", 1))
-        db.mcpServerDao().upsert(mcp.copy(url = "https://current.example.invalid/mcp").toEntity()
-            .copy(encryptedHeadersJson = "{\"Authorization\":\"$seed\"}"))
-        db.sshEnvironmentDao().upsert(ssh.copy(username = "current-account").toEntity()
+        val currentBase = "https://current.example.invalid"
+        val currentMcp = mcp.copy(url = "$currentBase/mcp")
+        val currentSsh = ssh.copy(username = "current-account")
+        val encryptedHeaders = "fixture:$seed"
+        val dao = db.providerProfileDao()
+        dao.upsertProfile(ProviderProfileEntity("provider", "Provider", profile.provider.name,
+            currentBase, seed, "BEARER", 1))
+        db.mcpServerDao().upsert(currentMcp.toEntity().copy(encryptedHeadersJson = encryptedHeaders))
+        db.sshEnvironmentDao().upsert(currentSsh.toEntity()
             .copy(encryptedPassword = seed, encryptedPrivateKeyPem = seed, encryptedPassphrase = seed))
 
-        repo.restoreFromBackup(DalappBackupPayload(presets = listOf(preset), mcpServers = listOf(mcp),
+        // Check ciphertext, not plaintext: the scope uses the real Android Keystore outside this test fixture.
+        val noSecrets = repo.snapshotForBackup(false)
+        assertEquals("", noSecrets.profiles.single().apiKey)
+        assertTrue(noSecrets.mcpServers.single().headers.isEmpty())
+        assertEquals("", noSecrets.sshEnvironments.single().password)
+        repo.restoreFromBackup(noSecrets)
+        assertEquals(seed, dao.findProfileById(profile.id)?.apiKey)
+        assertEquals(encryptedHeaders, db.mcpServerDao().findById(mcp.id)?.encryptedHeadersJson)
+        assertEquals(seed, db.sshEnvironmentDao().findById(ssh.id)?.encryptedPassword)
+
+        repo.restoreFromBackup(DalappBackupPayload(profiles = listOf(profile), mcpServers = listOf(mcp),
             sshEnvironments = listOf(ssh), settings = settings))
 
         val restoredProfile = checkNotNull(db.providerProfileDao().findProfileById("provider"))
-        assertEquals(preset.baseUrl, restoredProfile.baseUrl)
+        assertEquals(profile.baseUrl, restoredProfile.baseUrl)
         assertEquals("", restoredProfile.apiKey)
         val restoredMcp = checkNotNull(db.mcpServerDao().findById(mcp.id)).toDomain()
         assertEquals(mcp.url, restoredMcp.url)
@@ -275,6 +320,136 @@ class BackupRestoreTest {
         val restoredSsh = checkNotNull(db.sshEnvironmentDao().findById(ssh.id)).toDomain()
         assertEquals(ssh.username, restoredSsh.username)
         assertEquals(listOf("", "", ""), listOf(restoredSsh.password, restoredSsh.privateKeyPem, restoredSsh.passphrase))
+    }
+
+    @Test
+    fun restoreReplacesTheWholeModelListAndKeepsUnrelatedServices() = runTest {
+        val first = ProviderModel(id = "z", modelId = "z-model", supportsVision = false, temperature = 0.2)
+        val second = ProviderModel(id = "a", modelId = "a-model", supportsTools = false)
+        val service = ProviderProfile(id = "service", name = "Models", provider = ProviderType.ANTHROPIC,
+            baseUrl = "https://models.example.invalid", modelListAuth = ModelListAuth.NATIVE,
+            models = listOf(first, second), updatedAt = 3)
+        val empty = ProviderProfile(id = "empty", name = "No models", updatedAt = 2)
+        repo.restoreFromBackup(DalappBackupPayload(profiles = listOf(service, empty)))
+        val archive = ByteArrayOutputStream().also { repo.backupManager.export(it, false) }.toByteArray()
+
+        val extraModel = ProviderModel(id = "extra", modelId = "local-only-model")
+        repo.saveProviderProfile(service.copy(models = listOf(extraModel, second, first)))
+        repo.saveProviderProfile(empty.copy(models = listOf(extraModel.copy(id = "another-extra"))))
+        val other = ProviderProfile(id = "local-only", name = "Local service")
+        repo.saveProviderProfile(other)
+        repo.backupManager.import(archive.inputStream())
+
+        val restored = repo.getProviderProfiles().associateBy { it.id }
+        assertEquals(setOf(service.id, empty.id, other.id), restored.keys)
+        assertEquals(service, restored[service.id])
+        assertEquals(empty, restored[empty.id])
+    }
+
+    @Test
+    fun restoreCannotMoveAModelOutOfItsLocalService() = runTest {
+        val model = ProviderModel(id = "owned-model", modelId = "model")
+        val owner = ProviderProfile(id = "original", name = "Original", models = listOf(model))
+        repo.saveProviderProfile(owner)
+        val before = repo.getProviderProfiles()
+        val incoming = owner.copy(id = "incoming", name = "Incoming")
+
+        val failure = runCatching { repo.restoreFromBackup(DalappBackupPayload(profiles = listOf(incoming))) }.exceptionOrNull()
+
+        assertTrue(failure is BackupFormatException)
+        assertEquals(before, repo.getProviderProfiles())
+    }
+
+    @Test
+    fun restoreRejectsMessageAndReplyVersionIdsOwnedByOtherAssistantsOrTaskLogs() = runTest {
+        val owner = repo.ensureAssistant()
+        val other = repo.createAssistant("Local owner")
+        val question = AgentMessage(id = "other-question", role = MessageRole.USER, content = "Other assistant")
+        val archived = AgentMessage(id = "archived-answer", role = MessageRole.ASSISTANT, content = "Earlier answer")
+        assertTrue(repo.appendMessage(other, question))
+        val version = ReplyVersion("other-version", listOf(archived), interrupted = false)
+        db.replyVersionDao().insert(ReplyVersionRow(version.id, question.id, ReplyVersionRow.SUPERSEDED))
+        db.replyVersionDao().insertMessages(listOf(archived.versionRow(version.id, 0)))
+        val journalId = "task-journal"
+        val taskMessage = question.copy(id = "task-message", content = "Task result")
+        db.conversationDao().startConversation(ConversationEntity(journalId, "Task journal",
+            journalHomeKey = repo.memoryFor(other).scope), listOf(taskMessage.toEntity(journalId, 0)))
+        val item = repo.snapshotForBackup(false).conversations.single { it.id == owner }
+        val ownQuestion = question.copy(id = "own-question")
+
+        for (incoming in listOf(
+            item.copy(id = journalId),
+            item.copy(messages = listOf(taskMessage)),
+            item.copy(messages = listOf(archived)),
+            item.copy(messages = listOf(ownQuestion), replyVersions = mapOf(ownQuestion.id to
+                listOf(version.copy(messages = listOf(archived.copy(id = "new-answer")))))),
+        )) {
+            assertTrue(runCatching { repo.restoreFromBackup(DalappBackupPayload(conversations = listOf(incoming))) }
+                .exceptionOrNull() is BackupFormatException)
+        }
+        assertEquals(listOf(taskMessage), repo.getMessages(journalId))
+        assertEquals(listOf(question), repo.getMessages(other))
+        assertEquals(listOf(archived), db.replyVersionDao().messages(version.id).map { it.decode() })
+        assertTrue(repo.getMessages(owner).isEmpty())
+    }
+
+    @Test
+    fun attachmentsDeduplicateByContentAndReimportNeverOverwritesUnrelatedFiles() = runTest {
+        val owner = repo.ensureAssistant()
+        val first = repo.attachmentStore.fileFor("one.txt").apply { writeText("same") }
+        val second = repo.attachmentStore.fileFor("two.txt").apply { writeText("same") }
+        val input = AgentMessage(id = "files", role = MessageRole.USER, content = "import",
+            attachments = listOf(first, second).map { MessageAttachment(name = it.name, mimeType = "text/plain", localPath = it.path) })
+        assertTrue(repo.appendMessage(owner, input))
+        val snapshot = repo.snapshotForBackup(false)
+        val archivedFiles = snapshot.conversations.single().messages.single().attachments
+        assertEquals(1, snapshot.attachments.size)
+        assertEquals(listOf(snapshot.attachments.keys.single(), snapshot.attachments.keys.single()), archivedFiles.map { it.localPath })
+        val incoming = snapshot.copy(attachments = mapOf("one.txt" to "same".encodeToByteArray(), "two.txt" to "same".encodeToByteArray()),
+            conversations = listOf(snapshot.conversations.single().copy(messages =
+                listOf(input.copy(attachments = input.attachments.map { it.copy(localPath = it.name) })))))
+        first.writeText("unrelated contents")
+
+        repo.restoreFromBackup(incoming)
+        val restored = repo.getMessages(owner).single().attachments
+        val filesAfterOneImport = repo.attachmentStore.root.list().orEmpty().toSet()
+        repo.restoreFromBackup(incoming)
+
+        assertEquals(1, restored.map { it.localPath }.toSet().size)
+        assertEquals("same", File(restored.first().localPath).readText())
+        assertEquals("unrelated contents", first.readText())
+        assertEquals(restored, repo.getMessages(owner).single().attachments)
+        assertEquals(filesAfterOneImport, repo.attachmentStore.root.list().orEmpty().toSet())
+    }
+
+    @Test
+    fun roomFailureAfterFileAndSettingsWritesRollsBackNewAttachmentsAndMemory() = runTest {
+        val owner = repo.ensureAssistant()
+        val memory = repo.memoryFor(owner)
+        assertTrue(memory.saveIfCurrent("note.md", "local memory", null))
+        val local = AgentMessage(id = "keep", role = MessageRole.USER, content = "local history")
+        assertTrue(repo.appendMessage(owner, local))
+        val snapshot = repo.snapshotForBackup(false)
+        val attachment = MessageAttachment(name = "backup.txt", mimeType = "text/plain", localPath = "backup.txt")
+        val incoming = local.copy(id = "reject-restore", attachments = listOf(attachment))
+        val before = repo.preferences.current()
+        val filesBefore = repo.attachmentStore.root.list().orEmpty().toSet()
+        // Fail in the Room commit path, after the repository has applied the file writes and settings.
+        db.openHelper.writableDatabase.execSQL("""CREATE TRIGGER backup_test_reject BEFORE INSERT ON messages
+            WHEN NEW.id = 'reject-restore' BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
+
+        val failure = runCatching { repo.restoreFromBackup(snapshot.copy(
+            conversations = listOf(snapshot.conversations.single().copy(messages = listOf(incoming))),
+            attachments = mapOf(attachment.localPath to "backup attachment".encodeToByteArray()),
+            assistantMemories = mapOf(owner to mapOf("note.md" to "backup memory")),
+            settings = before.copy(sendOnEnter = !before.sendOnEnter),
+        )) }.exceptionOrNull()
+
+        assertTrue(failure != null && failure !is RestoreIncompleteException)
+        assertEquals(listOf(local), repo.getMessages(owner))
+        assertEquals("local memory", memory.readMemory("note.md"))
+        assertEquals(before, repo.preferences.current())
+        assertEquals(filesBefore, repo.attachmentStore.root.list().orEmpty().toSet())
     }
 
     @Test
@@ -336,7 +511,7 @@ class BackupRestoreTest {
             encrypt = { throw AssertionError("Unchanged profiles must not be encrypted") },
             decrypt = { "" },
         ))
-        noKeys.update { it.copy(assistantName = "before", imageGen = it.imageGen.copy(quality = "medium")) }
+        noKeys.update { it.copy(imageGen = it.imageGen.copy(quality = "medium")) }
         assertEquals("medium", noKeys.current().imageGen.quality)
         val web = WebSearchConfig(WebSearchProvider.EXA, "original-key", maxResults = 8)
             .selectProvider(WebSearchProvider.TAVILY)
@@ -347,7 +522,7 @@ class BackupRestoreTest {
         val locked = noKeys.settings.first()
         assertTrue(locked.webSearchUnavailable && locked.imageGenUnavailable)
         assertTrue(runCatching { noKeys.current() }.exceptionOrNull() is ProviderSettingsUnavailable)
-        noKeys.update { it.copy(assistantName = "after") }
+        noKeys.update { it.copy(sendOnEnter = true) }
         assertTrue(runCatching {
             noKeys.update { it.copy(webSearch = it.webSearch.selectProvider(WebSearchProvider.EXA)) }
         }.exceptionOrNull() is ProviderSettingsUnavailable)
@@ -356,7 +531,7 @@ class BackupRestoreTest {
             broken.update { it.copy(imageGen = it.imageGen.selectProvider(ImageGenProvider.OPENAI)) }
         }.exceptionOrNull() is ProviderSettingsUnavailable)
         val restored = repo.preferences.current()
-        assertEquals("after", restored.assistantName)
+        assertTrue(restored.sendOnEnter)
         assertEquals("original-key", restored.webSearch.selectProvider(WebSearchProvider.EXA).apiKey)
         assertEquals("original-image-key", restored.imageGen.apiKey)
     }
@@ -386,39 +561,6 @@ class BackupRestoreTest {
     }
 
     @Test
-    fun singleProviderPreferencesMoveToTheirOwnProfilesOnFirstSwitch() = runTest {
-        val webKey = stringPreferencesKey("web_search_api_key_enc")
-        val imageKey = stringPreferencesKey("image_gen_api_key_enc")
-        val count = intPreferencesKey("web_search_max_results")
-        store.edit {
-            it[stringPreferencesKey("web_search_provider")] = "TAVILY"
-            it[webKey] = seal("legacy-search")
-            it[count] = 3
-            it[stringPreferencesKey("image_gen_provider")] = "GEMINI"
-            it[imageKey] = seal("legacy-image")
-            it[stringPreferencesKey("image_gen_model")] = "custom-model"
-        }
-        repo.preferences.update { it.copy(
-            webSearch = it.webSearch.selectProvider(WebSearchProvider.EXA),
-            imageGen = it.imageGen.selectProvider(ImageGenProvider.NONE),
-        ) }
-        val saved = repo.preferences.current()
-        assertEquals("", saved.webSearch.apiKey)
-        assertEquals(WebSearchConfig().maxResults, saved.webSearch.maxResults)
-        assertEquals("", saved.imageGen.apiKey)
-        val original = saved.webSearch.selectProvider(WebSearchProvider.TAVILY)
-        assertEquals("legacy-search", original.apiKey)
-        assertEquals(3, original.maxResults)
-        val gemini = saved.imageGen.selectProvider(ImageGenProvider.GEMINI)
-        assertEquals("legacy-image", gemini.apiKey)
-        assertEquals("custom-model", gemini.model)
-        val migrated = store.data.first()
-        assertNull(migrated[webKey])
-        assertNull(migrated[imageKey])
-        assertNull(migrated[count])
-    }
-
-    @Test
     fun validBackupCannotReplaceADirectoryOfLocalMemoriesWithAFile() = runTest {
         assertRejectedMemoryRestoreLeavesLocalStateUnchanged("topic.md" to "backup-topicword")
     }
@@ -434,16 +576,19 @@ class BackupRestoreTest {
     }
 
     private suspend fun assertRejectedMemoryRestoreLeavesLocalStateUnchanged(conflict: Pair<String, String>) {
+        val owner = repo.ensureAssistant()
+        val memory = repo.memoryFor(owner)
         val local = mapOf("note.md" to "localnoteword", "topic.md/child.md" to "localchildword")
-        for ((path, text) in local) assertTrue(repo.memoryRepo.saveIfCurrent(path, text, null))
-        val before = repo.observeMemories().first()
+        for ((path, text) in local) assertTrue(memory.saveIfCurrent(path, text, null))
+        val before = repo.observeMemories(owner).first()
         val pathsBefore = memoryPaths()
         val settingsBefore = repo.preferences.current()
+        val backup = repo.snapshotForBackup(includeSecrets = false)
         val bytes = ByteArrayOutputStream()
         DalappBackupCodec.write(
-            DalappBackupPayload(
-                memories = linkedMapOf("new/fresh.md" to "newnoteword", "note" to "firsttopicword", conflict),
-                settings = settingsBefore.copy(assistantName = "Restored assistant"),
+            backup.copy(
+                assistantMemories = mapOf(owner to linkedMapOf("new/fresh.md" to "newnoteword", "note" to "firsttopicword", conflict)),
+                settings = settingsBefore.copy(sendOnEnter = !settingsBefore.sendOnEnter),
             ),
             bytes,
         )
@@ -451,16 +596,16 @@ class BackupRestoreTest {
 
         assertTrue(runCatching { repo.restoreFromBackup(payload) }.exceptionOrNull() is IOException)
         assertEquals(pathsBefore, memoryPaths())
-        assertEquals(local, repo.snapshotForBackup(includeSecrets = false).memories)
+        assertEquals(local, repo.snapshotForBackup(includeSecrets = false).assistantMemories.getValue(owner))
         assertEquals(settingsBefore, repo.preferences.current())
-        assertEquals(before, repo.observeMemories().first())
+        assertEquals(before, repo.observeMemories(owner).first())
         val dao = db.memoryDao()
         for ((path, word) in local) {
-            assertEquals(listOf(path), dao.searchFts("\"$word\"").map { it.path })
-            assertEquals(listOf(path), dao.searchLike(word).map { it.path })
+            assertEquals(listOf(path), dao.searchFts("\"$word\"", memory.scope).map { it.path })
+            assertEquals(listOf(path), dao.searchLike(word, memory.scope).map { it.path })
         }
-        assertTrue(dao.searchFts("\"firsttopicword\"").isEmpty())
-        assertTrue(dao.searchLike("newnoteword").isEmpty())
+        assertTrue(dao.searchFts("\"firsttopicword\"", memory.scope).isEmpty())
+        assertTrue(dao.searchLike("newnoteword", memory.scope).isEmpty())
     }
 
     private fun memoryPaths(): Set<String> = memoryRoot.walkTopDown()
@@ -468,20 +613,21 @@ class BackupRestoreTest {
 
     @Test
     fun replacingHistoryKeepsDraftAndDropsReadingMarkForRemovedMessage() = runTest {
+        val owner = repo.ensureAssistant()
         val old = AgentMessage(id = "old-message", role = MessageRole.USER, content = "before restore")
-        db.conversationDao().startConversation(ConversationEntity("conversation", "Old"),
-            listOf(old.toEntity("conversation", 0)))
+        repo.saveQuestion(owner, old, "model")
+        repo.completeRun(owner)
+        val backup = repo.snapshotForBackup(includeSecrets = false)
         val file = repo.attachmentStore.fileFor("draft.txt").apply { writeText("unsent") }
-        val draft = LocalDraft("conversation", "next question", listOf(
+        val draft = LocalDraft(owner, "next question", listOf(
             MessageAttachment(name = file.name, mimeType = "text/plain", localPath = file.path),
         ))
         repo.saveDraft(draft)
-        repo.saveReadingMark(ReadingMark("conversation", old.id, 0, 42, false, null, 0))
-        val replacement = ConversationBackupItem("conversation", "Restored", reasoningLevel = "AUTO",
-            approvalMode = "ASK", createdAt = 1, updatedAt = 1,
+        repo.saveReadingMark(ReadingMark(owner, old.id, 0, 42, false, null, 0))
+        val replacement = backup.conversations.single().copy(title = "Restored",
             messages = listOf(old.copy(id = "archived-message", content = "older transcript")))
 
-        repo.restoreFromBackup(DalappBackupPayload(conversations = listOf(replacement)))
+        repo.restoreFromBackup(backup.copy(conversations = listOf(replacement)))
 
         assertEquals(replacement.messages, repo.getMessages(replacement.id))
         assertEquals(listOf(draft), repo.loadDrafts())

@@ -102,9 +102,11 @@ internal fun HostManagementDialog(
                 notice = R.string.host_fingerprint_changed to true
             } catch (e: DalappHostNotReady) {
                 onRequireInspection()
-                notice = (if (DalappHostBlocker.DEPLOYMENT_PENDING in e.inspection.blockers) {
-                    R.string.host_block_deployment
-                } else R.string.host_upgrade_blocked) to true
+                notice = when {
+                    DalappHostBlocker.DEPLOYMENT_PENDING in e.inspection.blockers -> R.string.host_block_deployment
+                    DalappHostBlocker.UNSUPPORTED_DATA in e.inspection.blockers -> R.string.host_block_data
+                    else -> R.string.host_upgrade_blocked
+                } to true
             } catch (_: DalappHostOperationUnconfirmed) {
                 onRequireInspection()
                 notice = R.string.host_operation_unconfirmed to true

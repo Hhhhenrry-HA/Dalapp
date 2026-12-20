@@ -14,13 +14,12 @@ import org.junit.Test
 class FileToolPresentationTest {
     private fun args(json: String) = requireNotNull(json.toolJson())
 
-    @Test fun memoryRoutingUsesTheFileContractAndRecognizesLegacyAndOrphanHistory() {
+    @Test fun memoryRoutingUsesExplicitScopeOnTheCallOrReceipt() {
         val memory = args("""{"scope":"memory","path":"user.md"}""")
         val workspace = args("""{"scope":"workspace","path":"memory/user.md"}""")
         val receipt = args("""{"ok":true,"scope":"memory","path":"user.md"}""")
         assertTrue(isLocalMemoryTool(ToolNames.WRITE, memory))
-        assertTrue(isLocalMemoryTool(ToolNames.MEMORY_WRITE, null))
-        assertFalse(isLocalMemoryTool(ToolNames.EDIT, null))
+        assertFalse(isLocalMemoryTool(ToolNames.WRITE, null))
         assertTrue(isLocalMemoryTool(ToolNames.READ, null, receipt))
         assertFalse(isLocalMemoryTool(ToolNames.WRITE, workspace))
         assertFalse(isLocalMemoryTool(ToolNames.SHELL, memory))

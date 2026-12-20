@@ -4,9 +4,6 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
-import com.henry.dalapp.agent.ApprovalMode
-import com.henry.dalapp.agent.ReasoningLevel
-import com.henry.dalapp.agent.MarkdownSkillRepository
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolCall
@@ -45,92 +42,81 @@ class ParentUpdateKeepsChildrenTest {
     @Test
     fun updatingConversationKeepsMessages() = runTest {
         val dao = db.conversationDao()
-        val conv = ConversationEntity(id = "c1", title = "你好啊", presetId = "m1")
-        dao.upsert(conv)
-        dao.upsertMessage(MessageEntity(id = "u1", conversationId = "c1", position = 0, role = "USER", content = "你好啊"))
-        dao.upsertMessage(MessageEntity(id = "a1", conversationId = "c1", position = 1, role = "ASSISTANT", content = "你好"))
-
+        val repo = localRepo()
+        val owner = repo.ensureAssistant()
+        val question = AgentMessage(id = "u1", role = MessageRole.USER, content = "你好啊")
+        repo.submit(owner, question)
+        repo.commitReply(owner, AgentMessage(id = "a1", role = MessageRole.ASSISTANT, content = "你好"))
+        repo.completeRun(owner)
+        val conv = checkNotNull(dao.findById(owner))
         dao.upsert(conv.copy(presetId = "m2"))
 
-        assertEquals("m2", dao.findById("c1")?.presetId)
-        assertEquals(listOf("u1", "a1"), dao.getMessages("c1").map { it.id })
+        assertEquals("m2", dao.findById(owner)?.presetId)
+        assertEquals(listOf("u1", "a1"), dao.getMessages(owner).map { it.id })
+        assertEquals(true, repo.getConversation(owner)?.isAssistant)
     }
 
     @Test
-    fun editedBranchKeepsOriginalTranscriptAndSharedFiles() = runTest {
+    fun failedTaskLogWriteDoesNotLeaveAnEmptyLogOrOverwriteAssistantHistory() = runTest {
+        val repo = localRepo()
+        val owner = repo.ensureAssistant()
+        val question = AgentMessage(id = "shared-id", role = MessageRole.USER, content = "original")
+        repo.submit(owner, question)
+        repo.completeRun(owner)
         val dao = db.conversationDao()
-        val parent = ConversationEntity(id = "c1", title = "origin")
-        val first = MessageEntity("q", parent.id, 0, "USER", "before", attachmentsJson = "[{}]", translation = "old")
-        val original = listOf(first, MessageEntity("a", parent.id, 1, "ASSISTANT", "answer"),
-            MessageEntity("next", parent.id, 2, "USER", "later"))
-        dao.startConversation(parent, original)
-        val (branch, history) = parent.branchThrough(dao.getMessages(parent.id), first.id, "edited", "branch")
-        dao.startConversation(branch, history)
-        assertEquals(original, dao.getMessages(parent.id))
-        val edited = dao.getMessages(branch.id).single()
-        assertEquals("edited", edited.content)
-        assertEquals(null, edited.translation)
-        assertEquals(first.attachmentsJson, edited.attachmentsJson)
-        dao.deleteById(parent.id)
-        assertEquals(edited, dao.getMessages(branch.id).single())
-    }
-
-    @Test
-    fun failedFirstWriteLeavesNoEmptyConversationOrOverwrittenMessage() = runTest {
-        val dao = db.conversationDao()
-        val original = ConversationEntity("c1", "origin")
-        val message = MessageEntity("q", original.id, 0, "USER", "original")
-        dao.startConversation(original, listOf(message))
-        val next = ConversationEntity("c2", "next")
-        val failed = runCatching { dao.startConversation(next, listOf(message.copy(conversationId = next.id))) }
+        val log = ConversationEntity("run-log", "Task run", journalHomeKey = java.util.UUID.randomUUID().toString())
+        val failed = runCatching { dao.startConversation(log, listOf(question.toEntity(log.id, 0))) }
         assertEquals(true, failed.isFailure)
-        assertEquals(null, dao.findById(next.id))
-        assertEquals(listOf(message), dao.getMessages(original.id))
+        assertEquals(null, dao.findById(log.id))
+        assertEquals(listOf(question), repo.getMessages(owner))
     }
 
     @Test
-    fun translationAndBranchDeletionKeepOriginalConversationWritable() = runTest {
+    fun translationAndSharedAttachmentSurviveDeletingAnotherAssistant() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val root = context.cacheDir
         val files = AttachmentStore(root.resolve("attachments"))
-        val repo = DalappRepository(db, MarkdownMemoryRepository(root.resolve("memory"), db.memoryDao()),
-            MarkdownSkillRepository(root.resolve("skills")), AppPreferencesStore(context), files)
+        val repo = DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.memoryDao()),
+            root.resolve("skills"), AppPreferencesStore(context), files)
         val file = files.fileFor("att_shared.txt").apply { writeText("sample") }
         val attachment = MessageAttachment(name = file.name, mimeType = "text/plain", localPath = file.path)
         val question = AgentMessage(role = MessageRole.USER, content = "q", attachments = listOf(attachment))
-        val parent = ConversationEntity("source", "original")
-        db.conversationDao().startConversation(parent, listOf(question.toEntity(parent.id, 0)))
+        val owner = repo.ensureAssistant()
+        val other = repo.createAssistant("Other")
+        repo.submit(owner, question)
+        repo.completeRun(owner)
+        repo.submit(other, AgentMessage(role = MessageRole.USER, content = "shared", attachments = listOf(attachment)))
+        repo.completeRun(other)
         repo.updateMessageTranslation(question.id, "translation")
-        val branch = repo.branchConversation(parent.id, question.id, null, "copy")
-        repo.deleteConversation(branch)
+        repo.deleteConversation(other)
         assertEquals(true, file.exists())
-        repo.appendMessage(parent.id, AgentMessage(role = MessageRole.ASSISTANT, content = "answer"))
-        assertEquals(listOf("translation", null), repo.getMessages(parent.id).map { it.translation })
-        repo.deleteMessage(parent.id, question.id)
+        repo.appendMessage(owner, AgentMessage(role = MessageRole.ASSISTANT, content = "answer"))
+        assertEquals(listOf("translation", null), repo.getMessages(owner).map { it.translation })
+        repo.deleteMessage(owner, question.id)
         assertEquals(false, file.exists())
-        assertEquals("answer", repo.getMessages(parent.id).single().content)
+        assertEquals("answer", repo.getMessages(owner).single().content)
     }
 
     @Test
     fun deletingToolBatchLeavesLaterReceiptWithReusedId() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val root = context.cacheDir
-        val repo = DalappRepository(db, MarkdownMemoryRepository(root.resolve("memory"), db.memoryDao()),
-            MarkdownSkillRepository(root.resolve("skills")), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
-        val parent = ConversationEntity("source", "original")
+        val repo = DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.memoryDao()),
+            root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
+        val owner = repo.ensureAssistant()
         val call = ToolCall("local", "write", "{}", providerId = "reused")
         val first = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call))
         val firstResult = AgentMessage(role = MessageRole.TOOL, toolCallId = "reused", content = "declined")
         val second = first.copy(id = "second")
         val laterResult = firstResult.copy(id = "later", content = "done")
         val rows = listOf(first, firstResult, second, laterResult)
-        db.conversationDao().startConversation(parent, rows.mapIndexed { i, row -> row.toEntity(parent.id, i) })
+        rows.forEach { assertEquals(true, repo.appendMessage(owner, it)) }
         val pending = ToolReceipts(rows.dropLast(1))
         assertEquals(second.id, pending.latestBatchId)
         assertEquals(firstResult, pending[first.id][call.id])
         assertEquals(emptyMap<String, AgentMessage>(), pending[second.id])
-        repo.deleteMessage(parent.id, first.id)
-        assertEquals(listOf(second, laterResult), repo.getMessages(parent.id))
+        repo.deleteMessage(owner, first.id)
+        assertEquals(listOf(second, laterResult), repo.getMessages(owner))
     }
 
     @Test
@@ -140,15 +126,14 @@ class ParentUpdateKeepsChildrenTest {
             id = "p1", name = "中转", provider = "ANTHROPIC", baseUrl = "https://example.invalid",
             apiKey = "", modelListAuth = "BEARER", updatedAt = 1,
         )
-        dao.upsertProfile(profile)
-        dao.upsertModel(
+        dao.saveProfileWithModels(profile, listOf(
             ProviderModelEntity(
                 id = "m1", profileId = "p1", modelId = "claude", displayName = "claude",
                 contextLength = 200_000, maxOutputTokens = 32_000, supportsVision = true,
                 supportsReasoning = true, supportsTools = true, reasoningLevel = "AUTO",
                 temperature = null, sortOrder = 0,
             ),
-        )
+        ))
 
         dao.upsertProfile(profile.copy(name = "改名", updatedAt = 2))
 
@@ -158,18 +143,19 @@ class ParentUpdateKeepsChildrenTest {
     private fun localRepo(): DalappRepository {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val root = context.cacheDir
-        return DalappRepository(db, MarkdownMemoryRepository(root.resolve("memory"), db.memoryDao()),
-            MarkdownSkillRepository(root.resolve("skills")), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
+        return DalappRepository(db, AssistantDirectories(root.resolve("assistants"), db.memoryDao()),
+            root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
     }
 
-    private suspend fun DalappRepository.submit(owner: String?, message: AgentMessage) =
-        saveQuestion(owner, message, "title", "preset", ReasoningLevel.AUTO, ApprovalMode.ASK, "workspace")
+    private suspend fun DalappRepository.submit(owner: String, message: AgentMessage) =
+        saveQuestion(owner, message, "preset")
 
     @Test fun interruptedReplyIsRecoveredOnceAndNeverReplaysToolCalls() = runTest {
         val repo = localRepo()
         val question = AgentMessage(role = MessageRole.USER, content = "q")
-        repo.saveDraft(LocalDraft(null, "q", emptyList()))
-        val id = repo.submit(null, question)
+        val owner = repo.ensureAssistant()
+        repo.saveDraft(LocalDraft(owner, "q", emptyList()))
+        val id = repo.submit(owner, question)
         assertEquals(emptyList<LocalDraft>(), repo.loadDrafts())
         val fragment = AgentMessage(role = MessageRole.ASSISTANT, content = "partial", isStreaming = true,
             toolCalls = listOf(ToolCall("1", "write", "{}")))
@@ -189,7 +175,7 @@ class ParentUpdateKeepsChildrenTest {
 
     @Test fun lateStreamDuringApprovalCannotDuplicateACommittedReplyOnRestart() = runTest {
         val repo = localRepo()
-        val id = repo.submit(null, AgentMessage(role = MessageRole.USER, content = "q"))
+        val id = repo.submit(repo.ensureAssistant(), AgentMessage(role = MessageRole.USER, content = "q"))
         val answer = AgentMessage(role = MessageRole.ASSISTANT, content = "completed",
             toolCalls = listOf(ToolCall("a", "write", "{}")))
         repo.commitReply(id, answer)
@@ -208,15 +194,19 @@ class ParentUpdateKeepsChildrenTest {
         val file = repo.attachmentStore.fileFor("att_retain.txt").apply { writeText("sample") }
         val files = listOf(MessageAttachment(name = file.name, mimeType = "text/plain", localPath = file.path))
         val question = AgentMessage(role = MessageRole.USER, content = "q", attachments = files)
-        val draft = LocalDraft(null, question.content, files)
+        val owner = repo.ensureAssistant()
+        val draft = LocalDraft(owner, question.content, files)
         repo.saveDraft(draft)
-        val parent = ConversationEntity("previous", "first")
-        db.conversationDao().startConversation(parent, listOf(question.toEntity(parent.id, 0)))
-        assertEquals(true, runCatching { repo.submit(null, question) }.isFailure)
+        val previous = repo.createAssistant("Previous")
+        repo.submit(previous, question)
+        repo.completeRun(previous)
+        assertEquals(true, runCatching { repo.submit(owner, question) }.isFailure)
         assertEquals(listOf(draft), repo.loadDrafts())
-        repo.deleteConversation(parent.id)
+        assertEquals(emptyList<AgentMessage>(), repo.getMessages(owner))
+        assertEquals(listOf(question), repo.getMessages(previous))
+        repo.deleteConversation(previous)
         assertEquals(true, file.exists())
-        val id = repo.submit(null, question)
+        val id = repo.submit(owner, question)
         val mark = ReadingMark(id, question.id, 0, 42, false, null, 0)
         repo.saveReadingMark(mark)
         val answer = AgentMessage(role = MessageRole.ASSISTANT, content = "a")

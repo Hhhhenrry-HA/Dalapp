@@ -26,7 +26,9 @@ import java.util.Date
 import java.util.Locale
 
 
-// ---------- 备份与恢复 ----------
+private const val BACKUP_SCOPE = "备份本机助手的对话、现存附件和私有记忆，以及用户资料、模型服务、技能、MCP、SSH 设备和应用设置。"
+private const val BACKUP_EXCLUSIONS = "不含任务日志、工作区、SSH 助手授权、语音服务配置或音频缓存。"
+private const val RESTORE_SCOPE = "同一助手的对话和同一模型服务的完整模型列表会被替换。同一条记忆、技能、MCP 和 SSH 设备资料会被覆盖；其他条目保留。应用设置和用户资料会更新。已恢复的 SSH 设备须重新授权给助手。"
 
 @Composable
 fun BackupScreen(
@@ -57,11 +59,11 @@ fun BackupScreen(
             item {
                 SectionCard(
                     title = "导出备份",
-                    subtitle = "ZIP 包含对话、附件、模型预设、记忆、技能、MCP、SSH 及外观、联网、生图和系统语速；不含语音服务配置和音频缓存。",
+                    subtitle = "$BACKUP_SCOPE $BACKUP_EXCLUSIONS",
                 ) {
                     DalappSwitchRow(
                         title = "包含 API Key 与登录凭据",
-                        subtitle = if (includeSecrets) "备份文件将以明文保存这些密钥，请妥善保管。" else "不包含时，恢复后需要重新填写密钥。",
+                        subtitle = if (includeSecrets) "备份文件不加密，请妥善保管。" else "恢复时，只保留同一条目、连接目标未变的本机凭据。",
                         checked = includeSecrets,
                         onCheckedChange = { includeSecrets = it },
                         subtitleColor = if (includeSecrets) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -76,7 +78,7 @@ fun BackupScreen(
             item {
                 SectionCard(
                     title = "从备份恢复",
-                    subtitle = "备份条目覆盖相同条目，设置整体替换，其他本机数据保留。文件校验失败或恢复出错时，现有数据不变。",
+                    subtitle = "只支持当前格式的 Dalapp 备份。文件校验不通过或条目归属冲突时拒绝恢复。",
                 ) {
                     FilledTonalButton(
                         onClick = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream")) },
@@ -92,7 +94,7 @@ fun BackupScreen(
         AlertDialog(
             onDismissRequest = { pendingImport = null },
             title = { Text("用此备份恢复？") },
-            text = { Text("备份中的对话、附件、模型预设、记忆、技能、MCP、SSH 会覆盖本机相同条目；外观、联网、生图和系统语速设置将整体替换为备份内容。其他本机数据保留。") },
+            text = { Text(RESTORE_SCOPE) },
             confirmButton = {
                 TextButton(onClick = { pendingImport = null; onImport(uri) }) {
                     Text("恢复", color = MaterialTheme.colorScheme.error)

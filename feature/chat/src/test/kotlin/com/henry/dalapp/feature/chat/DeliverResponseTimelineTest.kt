@@ -39,6 +39,9 @@ class DeliverResponseTimelineTest {
             assertEquals(prelude[0].id, timeline.anchor(id))
         }
         assertEquals("## Result\n\nSeparated main reply.", timeline.deliveredBody(assistant))
+        assertNull(timeline.completedReply(turnFinished = false))
+        assertEquals(ReplyMarker(assistant.id, checkNotNull(timeline.deliveredBody(assistant)).length),
+            timeline.completedReply(turnFinished = true))
         assertNull(timeline.activity(assistant, generating = false, runningId = null, waitingId = null))
     }
 
@@ -91,6 +94,7 @@ class DeliverResponseTimelineTest {
 
         val failedTimeline = ToolTimeline(listOf(assistant, failedReceipt))
         assertNull(failedTimeline.deliveredBody(assistant))
+        assertNull(failedTimeline.completedReply(turnFinished = true))
         val failedActivity = failedTimeline.activity(assistant, generating = false, runningId = null, waitingId = null)
         assertNotNull(failedActivity)
         assertEquals(listOf(ToolOutcomeStatus.FAILED), failedActivity!!.steps.map { it.status })

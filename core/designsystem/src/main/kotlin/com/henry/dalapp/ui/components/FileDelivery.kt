@@ -23,7 +23,7 @@ class FileDeliveryLimit : IOException()
 object FileDelivery {
     // Only successfully staged copies live in the FileProvider subtree.
     private const val DIRECTORY = "file-delivery"
-    const val MAX_BYTES = 32L * 1024 * 1024
+    const val MAX_BYTES = com.henry.dalapp.model.WorkspacePath.MAX_DELIVERY_BYTES
     private const val MAX_COPIES = 8
     private const val MAX_CACHE_BYTES = 4 * MAX_BYTES
     private const val RETENTION_MILLIS = 60 * 60 * 1000L

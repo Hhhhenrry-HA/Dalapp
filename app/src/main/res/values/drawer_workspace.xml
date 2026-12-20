@@ -1,5 +1,0 @@
-<resources>
-    <string name="drawer_workspace_default">默认工作区</string>
-    <string name="drawer_workspace_open">打开工作区设置</string>
-    <string name="drawer_workspace_assistant_unavailable">助手无可用默认工作区 · 点此设置</string>
-</resources>

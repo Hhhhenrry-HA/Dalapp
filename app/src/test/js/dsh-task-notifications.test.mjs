@@ -11,6 +11,7 @@ function harness(boot = true) {
   const sockets = [];
   const requests = [];
   const received = [];
+  const items = [{sessionId: 'working', running: true}, {sessionId: 'idle', running: false}];
   let nextTimer = 0;
   const port = {postMessage: value => received.push(JSON.parse(value)), close() { this.closed = true; }};
   class Socket {
@@ -32,12 +33,16 @@ function harness(boot = true) {
     fetch: async (url, options) => {
       requests.push({url, options});
       const {rpcId} = JSON.parse(options.body);
-      return {ok: true, json: async () => ({type: 'server-response', rpcId, result: {ok: true, value: {items: [
-        {sessionId: 'working', running: true}, {sessionId: 'idle', running: false},
-      ]}}})};
+      return {ok: true, json: async () => ({type: 'server-response', rpcId, result: {ok: true, value: {items}}})};
     },
   };
-  return {started: vm.runInNewContext(script, context), sockets, requests, received, timers, port,
+  return {started: vm.runInNewContext(script, context), sockets, requests, received, timers, port, items,
+    fire(delay) {
+      const timer = [...timers.entries()].find(([, entry]) => entry.delay === delay);
+      assert.ok(timer);
+      timers.delete(timer[0]);
+      timer[1].handler();
+    },
     connect: () => handlers.get('message')?.({data: '__DALAPP_TASK_PORT__', ports: [port]}),
     exit: () => handlers.get('pagehide')?.(),
   };
@@ -66,6 +71,71 @@ test('paired DSH document uses only same-origin passive interfaces and only obse
     {type: 'pending', sessionId: 'working', cursor: 7, pending: []},
   ]);
   assert.deepEqual(s.sent.at(-1), {type: 'cancel', streamId: observation.streamId});
+});
+
+test('only changes in pending kinds cross the port, including the initial empty state and re-arming', async () => {
+  const h = harness();
+  h.connect();
+  const s = h.sockets[0];
+  s.open();
+  await settle();
+  const {streamId} = s.sent[1];
+  const states = [[], ['other'], ['approval', 'question'], ['question', 'approval'], [], ['question'], []];
+  states.forEach((pendingInput, cursor) => s.deliver(streamId, {cursor, pendingInput, running: true}));
+  s.deliver(streamId, {cursor: states.length, pendingInput: [], running: false});
+  assert.deepEqual(h.received.map(p => p.cursor), [0, 2, 4, 5, 6]);
+  assert.deepEqual(s.sent.at(-1), {type: 'cancel', streamId});
+  h.exit();
+});
+
+test('reconnect rechecks an outstanding session even after it goes idle, without replaying the old request', async () => {
+  const h = harness();
+  h.connect();
+  const old = h.sockets[0];
+  old.open();
+  await settle();
+  const stream = old.sent[1].streamId;
+  old.deliver(stream, {cursor: 1, running: true, pendingInput: ['approval']});
+  old.deliver(stream, {cursor: 2, running: true, pendingInput: [null]});
+  old.close();
+  assert.deepEqual(h.received, [
+    {type: 'pending', sessionId: 'working', cursor: 1, pending: ['approval']},
+    {type: 'disconnected'},
+  ]);
+  h.items[0].running = false;
+  h.fire(1000);
+  const fresh = h.sockets[1];
+  fresh.open();
+  await settle();
+  assert.deepEqual(fresh.sent.map(f => f.endpoint), ['sessionStatus/follow', 'session/observeState']);
+  assert.equal(fresh.sent[1].payload.args.request.sessionId, 'working');
+  old.deliver('completion', {type: 'changed', state: {sessionId: 'working', completedTurn: 2, failed: false}});
+  assert.equal(h.received.length, 2);
+  fresh.deliver(fresh.sent[1].streamId, {cursor: 3, running: false, pendingInput: []});
+  assert.deepEqual(h.received.at(-1), {type: 'pending', sessionId: 'working', cursor: 3, pending: []});
+  h.fire(8000);
+  await settle();
+  assert.equal(fresh.sent.filter(f => f.endpoint === 'session/observeState').length, 1);
+  h.exit();
+});
+
+test('an interrupted observer needs a new snapshot even if its pending kind is unchanged', async () => {
+  const h = harness();
+  h.connect();
+  const socket = h.sockets[0];
+  socket.open();
+  await settle();
+  const first = socket.sent[1].streamId;
+  const state = {cursor: 7, running: true, pendingInput: ['question']};
+  socket.deliver(first, state);
+  socket.onmessage({data: JSON.stringify({type: 'error', streamId: first})});
+  socket.deliver(first, {cursor: 8, running: false, pendingInput: []});
+  h.fire(8000);
+  await settle();
+  socket.deliver(socket.sent.at(-1).streamId, state);
+  assert.deepEqual(h.received.map(event => event.type), ['pending', 'unobserved', 'pending']);
+  assert.deepEqual(h.received[0], h.received[2]);
+  h.exit();
 });
 
 test('baseline and live completion remain distinct, and page exit stops reconnects', async () => {

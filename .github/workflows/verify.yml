@@ -41,12 +41,15 @@ jobs:
           path: ~/.m2/repository/org/robolectric
           key: robolectric-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml') }}
           restore-keys: robolectric-${{ runner.os }}-
+      - name: Verify WebView notification events
+        run: node --test app/src/test/js/dsh-task-notifications.test.mjs
       - name: Run unit tests and build both APK variants
         run: |
           ./gradlew test :app:assembleRelease :app:assembleDebug -PverifyUnsigned=true --console=plain --stacktrace
           test -s app/build/outputs/apk/release/app-release-unsigned.apk
-      - name: Upload test reports on failure
-        if: failure()
+      # A successful Gradle run can still skip Linux isolation tests. Preserve the JUnit outcomes either way.
+      - name: Upload test reports including skips
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: test-reports-${{ github.sha }}

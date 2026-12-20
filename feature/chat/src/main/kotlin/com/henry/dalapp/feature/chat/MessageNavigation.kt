@@ -93,21 +93,41 @@ private fun LazyListState.endOverflow(lastId: String): Int? {
     return (last.offset + last.size + layout.afterContentPadding - layout.viewportEndOffset).coerceAtLeast(0)
 }
 
-private fun List<AgentMessage>.latestReply(timeline: ToolTimeline) =
-    lastOrNull { it.role == MessageRole.ASSISTANT && timeline.prelude(it) == null }
-        ?.let { ReplyMarker(it.id, it.content.length) }
+// A draft may temporarily overlap the matching committed row. Only its id matters here,
+// not the text that continues to change while the model is streaming.
+@Composable
+internal fun rememberDraftCommitted(history: List<AgentMessage>, id: String?): Boolean =
+    remember(history, id) { id != null && history.any { it.id == id } }
+
+@Composable
+internal fun rememberTranscript(history: List<AgentMessage>, draft: AgentMessage?): ToolTimeline {
+    val committed = remember(history) { ToolTimeline(history) }
+    return remember(committed, draft) { if (draft == null) committed else committed.withDraft(draft) }
+}
+
+// A committed assistant row can still be a progress update before a tool or an approval.
+// Inspect only the tail: never look past a new question or a stop/error notice to an older answer.
+internal fun ToolTimeline.completedReply(turnFinished: Boolean): ReplyMarker? {
+    if (!turnFinished) return null
+    val last = rows.lastOrNull() ?: return null
+    if (last.role != MessageRole.ASSISTANT || last.isStreaming || last.isError) return null
+    val body = deliveredBody(last) ?: last.content.takeIf { last.toolCalls.isEmpty() } ?: return null
+    if (body.isBlank() && last.attachments.isEmpty()) return null
+    return ReplyMarker(last.id, body.length)
+}
 
 /** Use stable message IDs as LazyColumn item keys, and apply [LocalMessageNavigation.gestureModifier] to the list. */
 @Composable
 internal fun rememberMessageNavigation(
     conversationId: String?,
-    messages: List<AgentMessage>,
     timeline: ToolTimeline,
     positions: ChatReadingPositions,
+    turnFinished: Boolean,
     autoScroll: Boolean,
     searchMessageId: String?,
     onSearchLanded: () -> Unit,
 ): LocalMessageNavigation = key(positions, conversationId) {
+    val messages = timeline.rows
     val saved = remember(positions, conversationId) { positions[conversationId] }
     val explicitOpen = conversationId != null && positions.openLatest == conversationId
     val navigation = remember(positions, conversationId) {
@@ -118,7 +138,7 @@ internal fun rememberMessageNavigation(
     val list = navigation.listState
     val currentMessages by rememberUpdatedState(messages)
     val currentTimeline by rememberUpdatedState(timeline)
-    val reply by rememberUpdatedState(remember(messages, timeline) { messages.latestReply(timeline) })
+    val reply by rememberUpdatedState(remember(timeline, turnFinished) { timeline.completedReply(turnFinished) })
     val currentSearch by rememberUpdatedState(searchMessageId)
     val searchLanded by rememberUpdatedState(onSearchLanded)
     LaunchedEffect(navigation, explicitOpen) {
@@ -205,12 +225,13 @@ internal fun rememberMessageNavigation(
                     list.isScrollInProgress || navigation.returning || currentSearch != null, reply)
             } else null
         }.collect { viewport ->
-            if (viewport == null) return@collect
-            if (viewport.atEnd && !viewport.moving) {
+            if (viewport != null && viewport.atEnd && !viewport.moving) {
                 navigation.followEnd = true
-                navigation.seenReply = viewport.reply
+                // Retain the last seen answer during a retry, cancellation or reconnect.
+                viewport.reply?.let { navigation.seenReply = it }
             }
-            navigation.unread = !viewport.atEnd && viewport.reply != null && viewport.reply != navigation.seenReply
+            navigation.unread = viewport != null && !viewport.atEnd && viewport.reply != null &&
+                viewport.reply != navigation.seenReply
         }
     }
 

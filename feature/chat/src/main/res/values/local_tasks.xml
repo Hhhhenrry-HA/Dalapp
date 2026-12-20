@@ -16,6 +16,11 @@
     <string name="local_tasks_chat">手动对话</string>
     <string name="local_tasks_untitled_chat">正在处理对话</string>
     <string name="local_tasks_open_chat">查看对话</string>
+    <string name="local_tasks_open_result">查看结果</string>
+    <string name="local_tasks_journal_missing">结果日志已不可用。</string>
+    <string name="local_tasks_journal_delete">删除结果日志</string>
+    <string name="local_tasks_journal_delete_prompt">删除这份任务日志？使用这份日志的执行记录将保留状态和摘要，但不再能打开日志。</string>
+    <string name="local_tasks_journal_deleted">结果日志已删除。</string>
     <string name="local_tasks_open_approval">查看审批</string>
     <string name="local_tasks_stop">停止本次</string>
     <string name="local_tasks_stop_requested">已请求停止。</string>
@@ -33,7 +38,7 @@
     <string name="local_tasks_no_next">无后续安排</string>
     <string name="local_tasks_next">下次计划：%1$s</string>
     <string name="local_tasks_delete">删除任务</string>
-    <string name="local_tasks_delete_prompt">删除「%1$s」及其执行记录？已生成的对话不会删除。</string>
+    <string name="local_tasks_delete_prompt">删除「%1$s」及其执行记录和结果日志？</string>
     <string name="local_tasks_deleted">任务及记录已删除。</string>
     <string name="local_tasks_running_block">执行中暂不能调整或删除计划。请先停止本次，或待运行结束。</string>
     <string name="local_tasks_save">保存</string>
@@ -100,10 +105,12 @@
     <string name="local_tasks_model_missing">所选模型不可用，请重新选择。</string>
     <string name="local_tasks_model_empty">尚未配置可用模型，请到模型设置添加后再创建此类任务。</string>
     <string name="local_tasks_option_qualified">%1$s · %2$s</string>
-    <string name="local_tasks_workspace">工作区</string>
-    <string name="local_tasks_workspace_unavailable">原工作区不可用</string>
-    <string name="local_tasks_phone">手机</string>
-    <string name="local_tasks_workspace_missing">所选工作区已删除或未授权。请重新授权或明确选择其他工作区。</string>
+    <string name="local_tasks_workspace">操作目标</string>
+    <string name="local_tasks_workspace_unavailable">原设备不可用</string>
+    <string name="local_tasks_phone">助手自己的手机工作区</string>
+    <string name="local_tasks_workspace_missing">所选设备已删除，请明确选择其他操作目标。</string>
+    <string name="local_tasks_workspace_revoked">这位助手没有所选设备的操作权限。请重新授权或明确选择其他操作目标。</string>
+    <string name="local_tasks_workspace_confirm">已更换执行助手，请重新选择操作目标。</string>
     <string name="local_tasks_approval">审批模式</string>
     <string name="local_tasks_approval_ask">需要时询问</string>
     <string name="local_tasks_approval_auto">自动执行</string>

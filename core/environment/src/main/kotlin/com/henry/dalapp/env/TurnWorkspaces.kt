@@ -27,13 +27,13 @@ class RemoteTarget(
 
 /** Immutable choice of default and visible targets for one turn. Null means no implicit target. */
 class TurnWorkspaces(
-    private val phone: WorkspaceEndpoint,
+    private val phone: WorkspacePort,
     private val defaultId: String?,
     remotes: List<RemoteTarget>,
 ) {
     private val targets = remotes.sortedBy { it.id }.associateBy { it.id }
     private val names = buildMap {
-        put(LOCAL_WORKSPACE_ID, phone.workspace.status.name)
+        put(LOCAL_WORKSPACE_ID, phone.status.name)
         val duplicates = targets.values.groupingBy { it.name }.eachCount()
         for ((id, target) in targets) {
             val suffix = if (duplicates.getValue(target.name) > 1) " · $id" else ""
@@ -42,7 +42,7 @@ class TurnWorkspaces(
     }
 
     init {
-        require(phone.workspace.status.kind == EnvironmentKind.LOCAL_WORKSPACE && phone.workspace.status.id == LOCAL_WORKSPACE_ID)
+        require(phone.status.kind == EnvironmentKind.LOCAL_WORKSPACE && phone.status.id == LOCAL_WORKSPACE_ID)
         require(targets.size == remotes.size && targets.keys.none { it.isBlank() || it == LOCAL_WORKSPACE_ID })
         require(defaultId == null || defaultId in names)
     }
@@ -59,9 +59,8 @@ class TurnWorkspaces(
     }.toString()
 
     fun createTools(memory: FileSpace? = null, images: ImageSnapshot? = null): List<AgentTool> {
-        fun WorkspaceEndpoint.tools(documents: FileSpace?) =
-            (workspace.createTools(documents, images) + createShellAgentTool(shell)).associateBy { it.definition.name }
-        val local = phone.tools(memory)
+        // The Android application UID can see every assistant. A working directory is not a sandbox.
+        val local = phone.createTools(memory, images).associateBy { it.definition.name }
         // Each target has exactly one set of read observations for this registry, including read_image.
         val opened = mutableMapOf(LOCAL_WORKSPACE_ID to local)
         suspend fun resolve(id: String): Map<String, AgentTool>? {
@@ -69,19 +68,21 @@ class TurnWorkspaces(
             val endpoint = targets[id]?.open?.invoke() ?: return null
             val status = endpoint.workspace.status
             if (status.id != id || status.kind != EnvironmentKind.SSH_REMOTE) return null
-            return endpoint.tools(null).also { opened[id] = it }
+            return (endpoint.workspace.createTools(null, images) + createShellAgentTool(endpoint.shell))
+                .associateBy { it.definition.name }.also { opened[id] = it }
         }
-        return local.values.map { base ->
+        val catalog = local.values.map { it.definition } + listOfNotNull(shellDefinition.takeIf { targets.isNotEmpty() })
+        return catalog.map { source ->
             object : AgentTool {
-                override val definition = base.definition.withWorkspace(memory != null)
-                override fun requiresApproval(mode: com.henry.dalapp.agent.ApprovalMode) = base.requiresApproval(mode)
+                override val definition = source.withWorkspace(memory != null)
                 override suspend fun execute(arguments: JsonObject) = prepare(arguments).invoke()
 
-                private val fileScope = "scope" in base.definition.parametersSchema.getValue("properties").jsonObject
+                private val fileScope = "scope" in source.parametersSchema.getValue("properties").jsonObject
 
                 override fun workspaceFor(arguments: JsonObject): ToolWorkspace? {
                     if ("scope" in arguments && (!fileScope || arguments["scope"].patchString() != WORKSPACE_SCOPE)) return null
                     val id = (if ("workspace" in arguments) arguments["workspace"].patchString() else defaultId) ?: return null
+                    if (source.name == ToolNames.SHELL && id !in targets) return null
                     return publicTarget(id)
                 }
 
@@ -90,7 +91,7 @@ class TurnWorkspaces(
                         if (!fileScope) return invalid("invalid_scope")
                         when (arguments["scope"].patchString()) {
                             MEMORY_SCOPE -> return if ("workspace" in arguments) invalid("memory_has_no_workspace")
-                                else base.prepare(arguments)
+                                else local.getValue(source.name).prepare(arguments)
                             WORKSPACE_SCOPE -> Unit
                             else -> return invalid("invalid_scope")
                         }
@@ -127,16 +128,21 @@ class TurnWorkspaces(
 
     private fun ToolDefinition.withWorkspace(memory: Boolean): ToolDefinition {
         val properties = parametersSchema.getValue("properties").jsonObject
+        val shell = name == ToolNames.SHELL
+        val needsTarget = shell && (defaultId == null || defaultId !in targets)
         val parameter = buildJsonObject {
+            if (shell) put("enum", JsonArray(targets.keys.map(::JsonPrimitive)))
             put("type", "string")
             put("description", buildString {
                 append("Device ID from workspaces. ")
-                append(if (defaultId == null) "No default is available; ask which device to use if unspecified." else "Omit for defaultWorkspace.")
+                append(if (defaultId == null || needsTarget) "No default is available; ask which device to use if unspecified." else "Omit for defaultWorkspace.")
                 if (memory && "scope" in properties) append(" Omit for memory.")
             })
         }
         val fields = JsonObject(properties + ("workspace" to parameter))
-        return copy(parametersSchema = JsonObject(parametersSchema + ("properties" to fields)))
+        val schema = parametersSchema + ("properties" to fields)
+        return copy(parametersSchema = JsonObject(if (needsTarget) schema + ("required" to
+            JsonArray(parametersSchema.getValue("required").jsonArray + JsonPrimitive("workspace"))) else schema))
     }
 
     private fun ToolExecutionResult.atTarget(target: JsonObject): ToolExecutionResult {

@@ -41,6 +41,30 @@ class ProviderAdapterProtocolTest {
 
     private fun objs(arr: JsonArray?) = arr!!.map { it.jsonObject }
 
+    @Test
+    fun cacheUsageKeepsMeasuredMissesDistinctFromOmittedCounts() {
+        fun chat(fields: String) = feed(OpenAiChatAdapter.Accumulator(),
+            """{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}""",
+            """{"choices":[],"usage":{"prompt_tokens":100$fields}}""").usage
+        fun responses(fields: String) = feed(OpenAiResponsesAdapter.Accumulator(),
+            """{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":100$fields}}}""").usage
+        fun gemini(fields: String) = feed(GoogleGeminiAdapter.Accumulator(),
+            """{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100$fields}}""").usage
+        fun claude(fields: String) = feed(AnthropicAdapter.Accumulator(),
+            """{"type":"message_start","message":{"usage":{"input_tokens":90,"cache_creation_input_tokens":10$fields}}}""",
+            """{"type":"message_delta","delta":{"stop_reason":"end_turn"}}""").usage
+
+        for (usage in listOf(chat(""), responses(""), gemini(""), claude(""))) {
+            assertEquals(100, usage?.promptTokens)
+            assertNull(usage?.cachedPromptTokens)
+        }
+        assertEquals(0, chat(""", "prompt_tokens_details":{"cached_tokens":0}""")?.cachedPromptTokens)
+        assertEquals(73, chat(""", "prompt_cache_hit_tokens":73""")?.cachedPromptTokens)
+        assertEquals(75, responses(""", "input_tokens_details":{"cached_tokens":75}""")?.cachedPromptTokens)
+        assertEquals(64, gemini(""", "cachedContentTokenCount":64""")?.cachedPromptTokens)
+        assertEquals(0, claude(""", "cache_read_input_tokens":0""")?.cachedPromptTokens)
+    }
+
     // ---- OpenAI Chat Completions ----
 
     @Test

@@ -27,11 +27,11 @@
     <string name="composer_skills">技能</string>
     <string name="composer_voice_input">语音输入</string>
     <string name="composer_voice_settings">语音设置</string>
-    <string name="context_usage">估算已用 %1$s / %2$s（%3$d%%）</string>
-    <string name="context_last_input_usage">上次请求输入 %1$s / %2$s（%3$d%%，实测）</string>
-    <string name="context_remaining">下次请求预计还可输入 %1$s · 回复预留 %2$s</string>
-    <string name="context_trigger">压缩阈值约 %1$s tokens</string>
-    <string name="context_summary_active">已启用对话摘要</string>
+    <string name="context_usage">预计输入 %1$s / %2$s（%3$d%%）</string>
+    <string name="context_last_input_usage">上次输入 %1$s / %2$s（%3$d%%，实测）</string>
+    <string name="context_cache_last">上次缓存命中</string>
+    <string name="context_cache_total">累计缓存命中</string>
+    <string name="context_cache_counts">%1$s / %2$s</string>
     <string name="context_generating">正在生成回复…</string>
     <string name="context_compacting">正在压缩对话…</string>
     <string name="context_stop_compacting">取消压缩</string>
@@ -44,7 +44,6 @@
     <string name="context_no_chat_model">未选择聊天模型</string>
     <string name="context_model_missing">模型不可用，请重新选择</string>
     <string name="context_no_separate_models">暂无其他模型</string>
-    <string name="context_model_privacy">压缩时将向此模型发送历史消息，不含草稿。</string>
     <string name="context_choose_model">更改模型</string>
     <string name="context_model_picker_title">选择压缩模型</string>
     <string name="context_manage_models">管理模型服务</string>

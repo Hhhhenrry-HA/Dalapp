@@ -90,6 +90,7 @@ internal suspend fun LlmAdapter.requestWithRetry(
             if (failure != null) throw failure
             throw InterruptedReply(requireNotNull(result).completionState, requireNotNull(issue))
         }
+        val previous = current
         if (fixCalls) {
             corrected = true
             current = request.recover(prefix, ReplyIssue.TOOL_ARGUMENTS)
@@ -99,6 +100,7 @@ internal suspend fun LlmAdapter.requestWithRetry(
             current = request.recover(prefix, issue ?: ReplyIssue.DISCONNECTED)
         }
         onDraft(StreamDraft(text = prefix))
+        if (current !== previous) requireContextFits(current)
         onEvent(AgentRunEvent.ModelRetry(failure?.failureStatus, ++retries, MAX_RETRIES, waitMs,
             issue = issue, continuing = prefix.isNotEmpty()))
         delay(waitMs)

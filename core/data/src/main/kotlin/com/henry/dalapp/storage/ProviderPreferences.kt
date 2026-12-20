@@ -35,22 +35,10 @@ internal class ProviderPreferences(
     private val workflow = stringPreferencesKey("image_gen_comfly_workflow")
     private val nodeMap = stringPreferencesKey("image_gen_comfly_node_map")
 
-    // Single-provider installs: import the active fields on read and retire them atomically on first edit.
-    private val oldWebKey = stringPreferencesKey("web_search_api_key_enc")
-    private val oldEndpoint = stringPreferencesKey("web_search_endpoint")
-    private val oldCount = intPreferencesKey("web_search_max_results")
-    private val oldImageKey = stringPreferencesKey("image_gen_api_key_enc")
-    private val oldBaseUrl = stringPreferencesKey("image_gen_base_url")
-    private val oldModel = stringPreferencesKey("image_gen_model")
-    private val oldSize = stringPreferencesKey("image_gen_size")
-
     fun readWeb(p: Preferences): WebSearchConfig? = read {
         val active = p[webProvider]?.let(WebSearchProvider::valueOf) ?: WebSearchProvider.NONE
         val saved = p[webProfiles]?.let { decode<Map<WebSearchProvider, WebSearchProviderProfile>>(it) }
-            ?: if (active == WebSearchProvider.NONE) emptyMap() else mapOf(active to WebSearchProviderProfile(
-                apiKey = legacyKey(p[oldWebKey]), endpointOverride = p[oldEndpoint].orEmpty(),
-                maxResults = p[oldCount] ?: WebSearchProviderProfile().maxResults,
-            ))
+            ?: emptyMap()
         require(active == WebSearchProvider.NONE || active in saved)
         WebSearchConfig(profiles = saved).selectProvider(active)
     }
@@ -59,10 +47,7 @@ internal class ProviderPreferences(
         val defaults = ImageGenConfig()
         val active = p[imageProvider]?.let(ImageGenProvider::valueOf) ?: ImageGenProvider.NONE
         val saved = p[imageProfiles]?.let { decode<Map<ImageGenProvider, ImageGenProviderProfile>>(it) }
-            ?: if (active == ImageGenProvider.NONE) emptyMap() else mapOf(active to ImageGenProviderProfile(
-                baseUrl = p[oldBaseUrl].orEmpty(), apiKey = legacyKey(p[oldImageKey]),
-                model = p[oldModel].orEmpty(), size = p[oldSize]?.takeIf(String::isNotBlank) ?: defaults.size,
-            ))
+            ?: emptyMap()
         require(active == ImageGenProvider.NONE || active in saved)
         defaults.copy(
             profiles = saved,
@@ -83,19 +68,12 @@ internal class ProviderPreferences(
             val web = next.webSearch
             p[webProvider] = web.provider.name
             store(p, webProfiles, web.syncedProfiles())
-            p.remove(oldWebKey)
-            p.remove(oldEndpoint)
-            p.remove(oldCount)
         }
         if (current.imageGen != next.imageGen) {
             if (current.imageGenUnavailable) throw ProviderSettingsUnavailable()
             val image = next.imageGen
             p[imageProvider] = image.provider.name
             store(p, imageProfiles, image.syncedProfiles())
-            p.remove(oldImageKey)
-            p.remove(oldBaseUrl)
-            p.remove(oldModel)
-            p.remove(oldSize)
             p[mainModel] = image.mainModel
             p[quality] = image.quality
             p[steps] = image.novelAiSteps.coerceIn(1, 50)
@@ -123,9 +101,6 @@ internal class ProviderPreferences(
         require(json.isNotBlank() && json != ciphertext)
         return AgentJson.decodeFromString<T>(json)
     }
-
-    private fun legacyKey(raw: String?): String =
-        if (raw.isNullOrEmpty()) "" else decrypt(raw).also { require(it.isNotEmpty()) }
 
     // null means unavailable, not an empty profile. Keep unrelated settings usable without rewriting this group.
     private inline fun <T> read(block: () -> T): T? = try {

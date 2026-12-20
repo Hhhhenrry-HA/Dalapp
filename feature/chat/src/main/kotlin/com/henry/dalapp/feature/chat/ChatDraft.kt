@@ -6,7 +6,7 @@ import androidx.compose.runtime.setValue
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.storage.LocalDraft
 
-/** One editor per local conversation. A null owner denotes the unsent new conversation. */
+/** One editor per local assistant. The initial empty UI state has no editor owner. */
 class ChatDraft internal constructor(
     val owner: String? = null,
     restored: LocalDraft? = null,

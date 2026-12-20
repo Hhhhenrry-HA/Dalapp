@@ -15,6 +15,8 @@ class RemoteTaskEventsTest {
         assertEquals(listOf(post("a", TaskNoticeKind.REMOTE_ENDED, "8")), events.receive(completion("changed", "a", 8)))
         assertEquals(listOf(post("b", TaskNoticeKind.REMOTE_ERROR, "1")), events.receive(completion("changed", "b", 1, failed = true)))
         assertTrue(events.receive(completion("changed", "a", 8)).isEmpty())
+        assertEquals(listOf(RemoteTaskNoticeChange.Unobserved(null)), events.receive("""{"type":"disconnected"}"""))
+        assertTrue(events.receive(completion("changed", "a", 9)).isEmpty())
         events.receive("""{"type":"baseline"}""")
         assertTrue(events.receive(completion("baseline-record", "a", 9)).isEmpty())
         assertTrue(events.receive(completion("changed", "a", 9)).isEmpty())
@@ -30,6 +32,15 @@ class RemoteTaskEventsTest {
             events.receive("""{"type":"pending","sessionId":"a","pending":["question"]}"""))
         assertEquals(listOf(RemoteTaskNoticeChange.Dismiss(approval.notice), RemoteTaskNoticeChange.Dismiss(input.notice)),
             events.receive("""{"type":"pending","sessionId":"a","pending":[]}"""))
+    }
+
+    @Test fun losingObservationDoesNotConfirmAnAnswerOrClearDeduplication() {
+        val events = RemoteTaskEvents()
+        assertEquals(listOf(RemoteTaskNoticeChange.Unobserved("a")),
+            events.receive("""{"type":"unobserved","sessionId":"a"}"""))
+        assertTrue(events.receive("""{"type":"unobserved","sessionId":""}""").isEmpty())
+        assertTrue(events.receive("""{"type":"pending","sessionId":"a","pending":[null]}""").isEmpty())
+        assertTrue(events.receive("""{"type":"pending","sessionId":"a","pending":["approval",true]}""").isEmpty())
     }
 
     @Test fun rejectsMissingAndMisTypedProtocolFacts() {

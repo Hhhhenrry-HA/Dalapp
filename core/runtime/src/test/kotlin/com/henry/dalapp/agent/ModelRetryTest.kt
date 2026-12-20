@@ -182,6 +182,21 @@ class ModelRetryTest {
         assertEquals(1, prepared)
     }
 
+    @Test fun recoveryThatCannotFitKeepsPartialDraftWithoutSendingAgain() = runTest {
+        val model = preset.copy(contextLength = 4_096, maxOutputTokens = 512)
+        val partial = "文".repeat(8_000)
+        var sent = 0
+        val error = runCatching { run(adapter { _, _ ->
+            sent++
+            LlmChatResult(partial, completionState = CompletionState.TRUNCATED, requestLog = log(200))
+        }, model) }.exceptionOrNull()
+        assertTrue(error is CompactionFailure)
+        assertEquals(1, sent)
+        assertEquals(partial, drafts.last().content)
+        assertEquals(1, prepared)
+        assertTrue(events.none { it is AgentRunEvent.AssistantCommitted })
+    }
+
     @Test fun missingFinishMarkerWithProvisionalCallNeverDispatchesIt() = runTest {
         var calls = 0
         val result = run(adapter { _, emit ->

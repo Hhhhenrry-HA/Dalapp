@@ -6,163 +6,118 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.ui.components.DalappSpacing
 
-/** 远程助手自行管理会话。宿主负责登录和设备选择，不经过本机工作区的切换逻辑。 */
-data class RemoteAssistantEntry(val action: String, val name: String, val open: () -> Unit)
+/** DSH 网页连接由宿主管理，不参与 Dalapp 助手或 SSH 设备的选择。 */
+data class DshWebEntry(val action: String, val open: () -> Unit)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun EnvironmentChoices(
-    phoneSelected: Boolean,
-    selectedServer: String?,
-    serverCount: Int,
-    remoteAssistants: List<RemoteAssistantEntry>,
-    onPhone: () -> Unit,
-    onSsh: () -> Unit,
-    onOpenTerminal: () -> Unit,
-    onOpenFiles: () -> Unit,
+    localAssistants: Map<String, String>,
+    dsh: DshWebEntry,
+    onAddServer: () -> Unit,
+    onOpenLocalTerminal: (String) -> Unit,
+    onOpenLocalFiles: (String) -> Unit,
     modifier: Modifier = Modifier,
+    servers: LazyListScope.() -> Unit,
 ) {
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(DalappSpacing.Page),
         verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
     ) {
-        item {
-            SectionTitle(stringResource(R.string.workspace_default_title), stringResource(R.string.workspace_default_note))
+        item("local_devices") { DeviceSectionTitle(stringResource(R.string.devices_local)) }
+        if (localAssistants.isEmpty()) item("no_local_assistants") {
+            Text(stringResource(R.string.devices_local_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        item {
-            WorkspaceChoice(
-                title = "本机工作区", icon = Icons.Rounded.Smartphone, active = phoneSelected,
-                onClick = onPhone, onOpenTerminal = onOpenTerminal, onOpenFiles = onOpenFiles,
-            )
-        }
-        item {
-            WorkspaceChoice(
-                title = "SSH 工作区", icon = Icons.Rounded.Dns, active = selectedServer != null,
-                detail = selectedServer ?: if (serverCount == 0) "添加 SSH 服务器" else "选择服务器（$serverCount 台）",
-                trailing = if (serverCount == 0) Icons.Rounded.Add else Icons.Rounded.ChevronRight,
-                onClick = onSsh, onOpenTerminal = onOpenTerminal, onOpenFiles = onOpenFiles,
-            )
-        }
-        if (remoteAssistants.isNotEmpty()) {
-            item {
-                Column(Modifier.padding(top = 12.dp)) {
-                    SectionTitle("远程助手", "打开远程对话和任务。")
+        items(localAssistants.orderedEntries(), key = { "local:${it.key}" }) { (id, _) ->
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(assistantDeviceName(id, localAssistants), style = MaterialTheme.typography.titleMedium)
+                    DeviceFileTerminalActions(
+                        onOpenFiles = { onOpenLocalFiles(id) },
+                        onOpenTerminal = { onOpenLocalTerminal(id) },
+                    )
                 }
             }
-            for (entry in remoteAssistants) {
-                item {
-                    Surface(
-                        onClick = entry.open,
-                        shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    ) {
-                        ChoiceLabel(Icons.Rounded.Computer, entry.action, entry.name, Icons.Rounded.ChevronRight)
-                    }
+        }
+        item("ssh_devices") {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                itemVerticalAlignment = Alignment.CenterVertically) {
+                DeviceSectionTitle(stringResource(R.string.devices_ssh))
+                TextButton(onClick = onAddServer) {
+                    Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
+                    Text(stringResource(R.string.devices_add_ssh))
                 }
+            }
+        }
+        servers()
+        item("dsh_web") {
+            DeviceSectionTitle(stringResource(R.string.devices_dsh))
+            TextButton(onClick = dsh.open) {
+                Icon(Icons.Rounded.Computer, null, Modifier.padding(end = 8.dp).size(20.dp))
+                Text(dsh.action)
             }
         }
     }
 }
 
 @Composable
-private fun SectionTitle(title: String, detail: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.primary)
-        Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
+private fun DeviceSectionTitle(title: String) {
+    Text(title, modifier = Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun WorkspaceChoice(
-    title: String, icon: ImageVector, active: Boolean, detail: String? = null, trailing: ImageVector? = null,
-    onClick: () -> Unit, onOpenTerminal: () -> Unit, onOpenFiles: () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth().semantics { selected = active },
-        shape = RoundedCornerShape(20.dp),
-        color = if (active) colors.secondaryContainer else colors.surfaceContainerLow,
-    ) {
-        Column {
-            ChoiceLabel(icon, title, detail, trailing, active)
-            if (active) {
-                val actionColors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = colors.surface, contentColor = colors.primary,
-                )
-                FlowRow(
-                    modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilledTonalButton(onClick = onOpenTerminal, colors = actionColors) {
-                        Icon(Icons.Rounded.Terminal, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("打开终端")
-                    }
-                    FilledTonalButton(onClick = onOpenFiles, colors = actionColors) {
-                        Icon(Icons.Rounded.FolderOpen, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("浏览文件")
-                    }
-                }
-            }
+internal fun DeviceFileTerminalActions(onOpenFiles: () -> Unit, onOpenTerminal: () -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+        FilledTonalButton(onClick = onOpenFiles) {
+            Icon(Icons.Rounded.FolderOpen, null, Modifier.padding(end = 6.dp).size(20.dp))
+            Text(stringResource(R.string.devices_files))
+        }
+        FilledTonalButton(onClick = onOpenTerminal) {
+            Icon(Icons.Rounded.Terminal, null, Modifier.padding(end = 6.dp).size(20.dp))
+            Text(stringResource(R.string.devices_terminal))
         }
     }
 }
 
+internal fun Map<String, String>.orderedEntries() = entries.sortedWith(compareBy({ it.value }, { it.key }))
+
 @Composable
-private fun ChoiceLabel(icon: ImageVector, title: String, detail: String?, trailing: ImageVector?, active: Boolean = false) {
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Icon(icon, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            if (detail != null) {
-                Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        if (active) Icon(Icons.Rounded.CheckCircle, stringResource(R.string.workspace_default_title), tint = MaterialTheme.colorScheme.primary)
-        if (trailing != null) Icon(trailing, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
+internal fun assistantDeviceName(id: String, localAssistants: Map<String, String>): String {
+    val name = localAssistants.getValue(id)
+    return if (localAssistants.values.count { it == name } > 1) {
+        stringResource(R.string.devices_assistant_same_name, name, id)
+    } else name
 }

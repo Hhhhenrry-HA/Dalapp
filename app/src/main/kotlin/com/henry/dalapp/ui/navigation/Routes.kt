@@ -16,9 +16,13 @@ sealed interface Route : NavKey {
     @Serializable data object MemoryPersona : Route
     @Serializable data object Skills : Route
     @Serializable data object Mcp : Route
-    @Serializable data object Workspace : Route
+    @Serializable data class Workspace(val assistantId: String?, val sshId: String?) : Route {
+        init { require((assistantId == null) != (sshId == null)) }
+    }
     @Serializable data object Environments : Route
-    @Serializable data object Terminal : Route
+    @Serializable data class Terminal(val assistantId: String?, val sshId: String?) : Route {
+        init { require((assistantId == null) != (sshId == null)) }
+    }
     @Serializable data object Diagnostics : Route
     @Serializable data object Settings : Route
     @Serializable data object Appearance : Route
@@ -26,11 +30,11 @@ sealed interface Route : NavKey {
     @Serializable data object Speech : Route
     @Serializable data object TaskAlerts : Route
     @Serializable data class Tasks(val runId: String? = null) : Route
+    @Serializable data class TaskJournal(val id: String) : Route
     @Serializable data object WebSearch : Route
     @Serializable data object ImageGeneration : Route
     @Serializable data object DeliverResponse : Route
     @Serializable data object Backup : Route
-    @Serializable data object RemoteConnect : Route
 }
 
 /**

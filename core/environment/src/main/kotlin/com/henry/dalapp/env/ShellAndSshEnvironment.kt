@@ -100,8 +100,18 @@ data class SshEnvironmentConfig(
     val updatedAt: Long = System.currentTimeMillis(),
     // Device-local consent lives on the SSH row, never in a portable backup.
     @kotlinx.serialization.Transient val assistantHostKey: String? = null,
+    @kotlinx.serialization.Transient val assistantIds: Set<String> = emptySet(),
 ) {
-    val assistantAllowed: Boolean get() = id.isNotBlank() && id != LOCAL_WORKSPACE_ID && !assistantHostKey.isNullOrBlank()
+    val assistantAllowed: Boolean
+        get() = id.isNotBlank() && id != LOCAL_WORKSPACE_ID &&
+            assistantHostKey?.matches(assistantFingerprint) == true &&
+            assistantIds.isNotEmpty() && assistantIds.none { it.isBlank() }
+
+    fun allowsAssistant(id: String): Boolean = assistantAllowed && id in assistantIds
+
+    private companion object {
+        val assistantFingerprint = Regex("SHA256:[A-Za-z0-9+/]{43}")
+    }
 }
 
 /**
@@ -293,6 +303,8 @@ class SshRemoteWorkspace(
     }
 
     private val sessionLock = ReentrantLock()
+    private val sessionState = Any()
+    @Volatile private var dalappClosed = false
     private val sftpLock = ReentrantLock()
     @Volatile private var session: Session? = null
     @Volatile private var sftpChannel: ChannelSftp? = null
@@ -316,6 +328,7 @@ class SshRemoteWorkspace(
     private fun ensureSession(): Session {
         sessionLock.lockInterruptibly()
         try {
+            check(!dalappClosed)
             val existing = session
             if (existing != null && existing.isConnected) return existing
 
@@ -350,7 +363,13 @@ class SshRemoteWorkspace(
                 if (keys != null) throw java.io.IOException("SSH connection failed", error)
                 throw error
             }
-            session = newSession
+            val accepted = synchronized(sessionState) {
+                if (dalappClosed) false else { session = newSession; true }
+            }
+            if (!accepted) {
+                newSession.disconnect()
+                throw java.io.IOException("Dalapp SSH connection was retired")
+            }
             return newSession
         } finally {
             sessionLock.unlock()
@@ -471,29 +490,49 @@ class SshRemoteWorkspace(
         withSftp { channel -> archive.inputStream().use { channel.put(it, path) } }
     }
 
-    internal suspend fun dalappExec(command: String, input: ByteArray?, timeoutMs: Long): String =
-        runInterruptible(Dispatchers.IO) {
-            val channel = ensureSession().openChannel("exec") as ChannelExec
-            val stdout = DalappOutput()
-            try {
-                channel.setCommand(command)
-                channel.setInputStream(input?.inputStream())
-                channel.setOutputStream(stdout)
-                channel.setErrStream(DalappOutput(discard = true))
-                try {
-                    channel.connect(connectTimeoutMs)
-                } catch (_: com.jcraft.jsch.JSchException) {
-                    throw DalappHostOperationUnconfirmed()
+    internal suspend fun dalappExec(
+        command: String, input: ByteArray?, timeoutMs: Long,
+        admit: suspend (suspend () -> Unit) -> Unit = { it() },
+    ): String {
+        var opened: ChannelExec? = null
+        val stdout = DalappOutput()
+        try {
+            admit {
+                runInterruptible(Dispatchers.IO) {
+                    val channel = ensureSession().openChannel("exec") as ChannelExec
+                    opened = channel
+                    channel.setCommand(command)
+                    channel.setInputStream(input?.inputStream())
+                    channel.setOutputStream(stdout)
+                    channel.setErrStream(DalappOutput(discard = true))
+                    try {
+                        channel.connect(connectTimeoutMs)
+                    } catch (_: com.jcraft.jsch.JSchException) {
+                        throw DalappHostOperationUnconfirmed()
+                    }
                 }
+            }
+            val channel = checkNotNull(opened)
+            return runInterruptible(Dispatchers.IO) {
                 val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
                 while (!channel.isClosed && System.nanoTime() - deadline < 0L) Thread.sleep(25L)
                 if (!channel.isClosed || channel.exitStatus == -1) throw DalappHostOperationUnconfirmed()
                 if (channel.exitStatus != 0) throw DalappHostCommandFailed(channel.exitStatus)
                 stdout.text()
-            } finally {
-                channel.disconnect()
             }
+        } finally {
+            opened?.disconnect()
         }
+    }
+
+    /** An invalidated RPC lease must not reconnect, even if its handshake was already in progress. */
+    internal fun retireDalappConnection() {
+        val previous = synchronized(sessionState) {
+            dalappClosed = true
+            session.also { session = null }
+        }
+        previous?.disconnect()
+    }
 
     override suspend fun openInteractiveTerminal(cols: Int, rows: Int): InteractiveTerminalSession = withContext(Dispatchers.IO) {
         val s = ensureSession()
@@ -574,29 +613,28 @@ private class SshInteractiveSession(
     }
 }
 
-/**
- * 统一的 `shell` Agent 工具：无论当前绑定的是本机工作区还是远程 SSH，都走同一套参数契约与审批机制。
- */
-fun createShellAgentTool(shellPort: ShellExecutionPort): AgentTool = object : AgentTool {
-    override val definition = ToolDefinition(
-        name = ToolNames.SHELL,
-        description = "Run a command on the selected device. Returns ok, exitCode, timedOut, stdout and any stderr.",
-        parametersSchema = buildJsonObject {
-            put("type", JsonPrimitive("object"))
-            put(
-                "properties",
-                buildJsonObject {
-                    put("command", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Shell command to execute")) })
-                    put("working_dir", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Optional relative working directory")) })
-                    put("timeout_ms", buildJsonObject { put("type", JsonPrimitive("integer")); put("description", JsonPrimitive("Timeout in milliseconds (default 30000)")) })
-                },
-            )
-            put("required", buildJsonArray { add(JsonPrimitive("command")) })
-            put("additionalProperties", JsonPrimitive(false))
-        },
-        readOnly = false,
-    )
+/** The same command contract is used by authorized SSH targets and isolated server commands. */
+internal val shellDefinition = ToolDefinition(
+    name = ToolNames.SHELL,
+    description = "Run a command on the selected device. Returns ok, exitCode, timedOut, stdout and any stderr.",
+    parametersSchema = buildJsonObject {
+        put("type", JsonPrimitive("object"))
+        put(
+            "properties",
+            buildJsonObject {
+                put("command", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Shell command to execute")) })
+                put("working_dir", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Optional relative working directory")) })
+                put("timeout_ms", buildJsonObject { put("type", JsonPrimitive("integer")); put("description", JsonPrimitive("Timeout in milliseconds (default 30000)")) })
+            },
+        )
+        put("required", buildJsonArray { add(JsonPrimitive("command")) })
+        put("additionalProperties", JsonPrimitive(false))
+    },
+    readOnly = false,
+)
 
+fun createShellAgentTool(shellPort: ShellExecutionPort): AgentTool = object : AgentTool {
+    override val definition = shellDefinition
     override suspend fun execute(arguments: JsonObject): ToolExecutionResult = prepare(arguments).invoke()
 
     override suspend fun prepare(arguments: JsonObject): PreparedTool {

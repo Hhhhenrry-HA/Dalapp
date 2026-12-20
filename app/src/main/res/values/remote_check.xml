@@ -2,7 +2,7 @@
     <string name="web_local">本机</string>
     <string name="web_title">我的设备</string>
     <string name="web_sign_in_dsh">登录 DSH</string>
-    <string name="web_switch_dsh">切换 DSH 设备</string>
+    <string name="web_switch_dsh">打开 DSH 设备列表</string>
     <string name="web_add">添加 DSH 设备</string>
     <string name="web_remote_section">DSH 设备</string>
     <string name="web_current">当前设备</string>
@@ -46,11 +46,12 @@
     <string name="web_redirect">页面跳转到了其他地址，请确认使用了正确的设备地址。</string>
     <string name="web_http">服务暂时不可用（%1$d），请稍后重试。</string>
     <string name="web_store_failed">无法保存设备，请检查存储空间后重试。</string>
-    <string name="web_load_failed">无法读取设备列表，请重试。</string>
+    <string name="web_load_failed">无法读取 DSH 设备列表。没有重置设备记录，你可以稍后再试。</string>
+    <string name="web_reload_devices">重新读取</string>
+    <string name="web_leave_failed">已返回本机，但没能保存这次切换。下次打开应用时可能仍会进入 DSH。</string>
     <string name="web_pin">添加远程入口到桌面</string>
     <string name="web_pinned_label">远程会话</string>
     <string name="web_pin_error">当前桌面无法添加快捷方式</string>
-    <string name="web_import">其他连接</string>
     <string name="web_more">更多操作</string>
     <string name="web_connecting_device">正在连接「%1$s」</string>
     <string name="web_slow_note">连接较慢，请检查电脑和 DSH 服务。</string>

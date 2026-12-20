@@ -12,6 +12,8 @@ internal data class RemoteTaskNotice(val sessionId: String, val kind: TaskNotice
 internal sealed interface RemoteTaskNoticeChange {
     data class Post(val notice: RemoteTaskNotice) : RemoteTaskNoticeChange
     data class Dismiss(val notice: RemoteTaskNotice) : RemoteTaskNoticeChange
+    /** A null session means the whole connection was lost, not that any request was answered. */
+    data class Unobserved(val sessionId: String?) : RemoteTaskNoticeChange
 }
 
 /** The port supplies only identifiers and typed state. No request or transcript content crosses it. */
@@ -23,6 +25,11 @@ internal class RemoteTaskEvents {
         if (raw.length > 4_096) return emptyList()
         val packet = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return emptyList()
         val type = packet.string("type")
+        if (type == "disconnected") {
+            hasBaseline = false
+            completed.clear()
+            return listOf(RemoteTaskNoticeChange.Unobserved(null))
+        }
         if (type == "baseline") {
             hasBaseline = true
             completed.clear()
@@ -40,9 +47,12 @@ internal class RemoteTaskEvents {
                 val kind = if (failed) TaskNoticeKind.REMOTE_ERROR else TaskNoticeKind.REMOTE_ENDED
                 listOf(RemoteTaskNoticeChange.Post(RemoteTaskNotice(session, kind, turn.toString())))
             }
+            "unobserved" -> listOf(RemoteTaskNoticeChange.Unobserved(session))
             "pending" -> {
                 val values = packet["pending"] as? JsonArray ?: return emptyList()
-                val pending = values.mapNotNull { (it as? JsonPrimitive)?.takeIf { value -> value.isString }?.content }.toSet()
+                val pending = values.map { value ->
+                    (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return emptyList()
+                }.toSet()
                 listOf("approval" to TaskNoticeKind.APPROVAL, "question" to TaskNoticeKind.INPUT).map { (name, kind) ->
                     // observeState publishes current kinds only. Keep one slot per kind and session.
                     val notice = RemoteTaskNotice(session, kind, "current")

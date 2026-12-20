@@ -51,7 +51,7 @@ class TurnWorkspacesTest {
             RemoteTarget("b", "work", "private endpoint B") { opened += "b"; endpoint(b, "b") },
         )
         var selected = LOCAL_WORKSPACE_ID
-        fun snapshot() = TurnWorkspaces(endpoint(phone), selected, targets)
+        fun snapshot() = TurnWorkspaces(LocalDirectoryWorkspace(phone), selected, targets)
         val turn = snapshot()
         assertFalse(turn.description.contains("private endpoint"))
         val tools = turn.createTools(FileSpace.markdown(memory) {}).associateBy { it.definition.name }
@@ -65,7 +65,10 @@ class TurnWorkspacesTest {
         val read = tools.getValue(ToolNames.READ)
         assertEquals(JsonPrimitive("1\tbefore"), read.execute(args("""{"workspace":"a","path":"same.md"}""")).body()["content"])
         val pending = write.prepare(args("""{"path":"same.md","content":"report"}"""))
-        val shell = tools.getValue(ToolNames.SHELL).prepare(args("""{"workspace":"a","command":"  report  ","working_dir":"src/","timeout_ms":1}"""))
+        val command = tools.getValue(ToolNames.SHELL)
+        assertEquals(ToolOutcomeStatus.FAILED, command.execute(args("""{"command":"report"}""")).status)
+        assertTrue(commands.isEmpty())
+        val shell = command.prepare(args("""{"workspace":"a","command":"  report  ","working_dir":"src/","timeout_ms":1}"""))
         assertEquals(JsonPrimitive(LOCAL_WORKSPACE_ID), pending.preview?.get("workspace"))
         assertEquals(JsonPrimitive("private endpoint A"), shell.preview?.get("workspaceName"))
         assertEquals(JsonPrimitive(1000), shell.preview?.get("timeout_ms"))
@@ -76,6 +79,9 @@ class TurnWorkspacesTest {
         assertEquals(JsonPrimitive("a"), receipt.body()["workspace"])
         assertFalse(receipt.contentJson.contains("private endpoint"))
         assertEquals(listOf(listOf("a", "report", "src", 1000L)), commands)
+        val timeout = command.execute(args("""{"workspace":"a","command":"timeout"}"""))
+        assertEquals(ToolOutcomeStatus.UNCONFIRMED, timeout.status)
+        assertEquals(JsonPrimitive("a"), timeout.body()["workspace"])
         assertEquals(listOf("same.md"), pending().outputs())
         assertEquals("report", phone.resolve("same.md").readText())
         assertEquals(JsonPrimitive(LOCAL_WORKSPACE_ID), read.execute(args("""{"path":"same.md"}""")).body()["workspace"])
@@ -100,7 +106,7 @@ class TurnWorkspacesTest {
 
     @Test fun noDefaultRevocationAndFailuresNeverSelectAnotherDevice() = runTest {
         val phone = temporary.newFolder()
-        val turn = TurnWorkspaces(endpoint(phone), null, listOf(
+        val turn = TurnWorkspaces(LocalDirectoryWorkspace(phone), null, listOf(
             RemoteTarget("removed", "server") { null },
             RemoteTarget("offline", "other") { endpoint(temporary.newFolder(), "offline") },
         ))
@@ -117,9 +123,9 @@ class TurnWorkspacesTest {
         assertEquals(ToolOutcomeStatus.FAILED, failure.status)
         assertEquals(JsonPrimitive("offline"), failure.body()["workspace"])
         assertEquals("offline", commands.single().first())
-        val timeout = tools.getValue(ToolNames.SHELL).execute(args("""{"workspace":"local","command":"timeout"}"""))
-        assertEquals(ToolOutcomeStatus.UNCONFIRMED, timeout.status)
-        assertEquals(JsonPrimitive(LOCAL_WORKSPACE_ID), timeout.body()["workspace"])
+        val rejected = tools.getValue(ToolNames.SHELL).execute(args("""{"workspace":"local","command":"timeout"}"""))
+        assertEquals(ToolOutcomeStatus.FAILED, rejected.status)
+        assertEquals(1, commands.size)
         val local = write.execute(args("""{"workspace":"local","path":"x.md","content":"ok"}"""))
         assertEquals(listOf("x.md"), local.outputs())
     }

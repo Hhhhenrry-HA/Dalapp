@@ -11,6 +11,7 @@ export async function runNavigation({ adb, until, link, regression, addons, oldA
   const shell = (...args) => adb('shell', ...args)
   const key = code => shell('input', 'keyevent', String(code))
   const launch = () => shell('am','start','-W','-a','android.intent.action.MAIN','-c','android.intent.category.LAUNCHER','-n',component('MainActivity'))
+  const openDevices = () => shell('am','start','-W','-a','com.henry.dalapp.OPEN_DEVICES','-n',component('MainActivity'))
   const install = path => assert.match(adb('install','-r',resolve(path)), /Success/)
   const apk = currentApk ?? 'app/build/outputs/apk/debug/app-debug.apk'
   const target = 'tcp:47811'
@@ -53,26 +54,21 @@ export async function runNavigation({ adb, until, link, regression, addons, oldA
     }
   }
   const remote = () => wait('original session', nodes => find('MyVPS')(nodes) && find('MobileFixture')(nodes) && find('Send message')(nodes))
-  const local = () => wait('local chat', nodes => find('打开菜单')(nodes) && find('本机工作区')(nodes))
+  const local = () => wait('local chat', nodes => find('打开菜单')(nodes) && nodes.some(n => n['content-desc']?.startsWith('打开') && n['content-desc'].endsWith('的工作区')))
   const switchToLocal = async () => { await tap('更多操作'); await tap('本机'); await local() }
   const choose = async () => {
     await tap('打开菜单')
-    // The upgrade fixture also drives older APKs with the previous device selector.
-    const dsh = nodes => find('登录 DSH')(nodes) || find('切换 DSH 设备')(nodes)
-    const entry = await wait('environment or device entry', nodes => dsh(nodes) || find('我的设备')(nodes) || find('执行环境')(nodes))
-    click(entry)
-    if (entry.text === '执行环境') {
-      click(await wait('DSH in remote assistants', nodes => {
-        const target = dsh(nodes)
-        if (target && target.bottom > target.top) return target
-        const page = nodes.find(n => n.scrollable === 'true' && n.bottom > n.top)
-        if (page && find('本机助手')(nodes)) {
-          const dy = Math.floor((page.bottom - page.top) * 0.3)
-          shell('input','swipe',String(page.x),String(page.y + dy),String(page.x),String(page.y - dy),'350')
-        }
-        return false
-      }))
-    }
+    await tap('设备管理')
+    click(await wait('DSH device entry', nodes => {
+      const entry = find('登录 DSH')(nodes) || find('打开 DSH 设备列表')(nodes)
+      if (entry && entry.bottom > entry.top) return entry
+      const list = nodes.find(n => n.scrollable === 'true' && n.bottom > n.top)
+      if (list) {
+        const dy = Math.floor((list.bottom - list.top) * 0.3)
+        shell('input','swipe',String(list.x),String(list.y + dy),String(list.x),String(list.y - dy),'350')
+      }
+      return false
+    }))
   }
   assert.match(link, /^http:\/\/127\.0\.0\.1:47811\/\?token=[\w.-]+$/)
   assert.ok(!adb('reverse','--list').includes(target), 'Dedicated reverse already occupied')
@@ -83,18 +79,17 @@ export async function runNavigation({ adb, until, link, regression, addons, oldA
       assert.equal(shell('pm','list','packages',pkg).trim(), '', 'Use a fresh read-only emulator')
       install(oldApk ?? apk)
     }
-    if ((oldApk && !addons) || !regression) shell('am','start','-W','-n',component('RemoteWebCheckActivity'))
+    if (oldApk || !regression) openDevices()
     else {
       if (process.env.DALAPP_ZH) shell('cmd','locale','set-app-locales',pkg,'--user','0','--locales','zh-CN')
       launch()
       await local()
       if (exercise && screenshot) {
         screenshot('native-chat')
-        await tap('聊天工具')
-        await wait('选择模型')
-        screenshot('native-options')
+        await tap('选择模型')
+        await wait('管理模型服务')
         const ime = () => shell('dumpsys','input_method').includes('mInputShown=true')
-        assert.equal(ime(), false, 'Idle tools must not open keyboard')
+        assert.equal(ime(), false, 'Idle model browsing must not open keyboard')
         key(4)
         const editor = nodes => nodes.find(n => n.class === 'android.widget.EditText' && n.enabled === 'true')
         click(await wait('local composer',editor))
@@ -102,17 +97,15 @@ export async function runNavigation({ adb, until, link, regression, addons, oldA
         await input('localdraft')
         const draftVisible = nodes => editor(nodes)?.text === 'localdraft'
         await wait('local draft',draftVisible)
-        await tap('聊天工具')
-        await wait('选择模型')
-        await until(() => !ime(),'opening local tools ends typing')
         await tap('选择模型')
-        await wait('管理供应商')
+        await until(() => !ime(),'opening model picker ends typing')
+        await wait('管理模型服务')
         assert.equal(ime(), false, 'Local model browsing must not summon IME')
         screenshot('native-models')
         key(4)
         await wait('original local draft after closing models',draftVisible)
         assert.equal(ime(),false,'Local draft retained without reopening keyboard')
-        console.log('PASS: native composer → tools → models → Back retains draft without IME')
+        console.log('PASS: native composer → model picker → Back retains draft without IME')
       }
       await choose()
     }

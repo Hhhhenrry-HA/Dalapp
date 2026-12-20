@@ -10,75 +10,70 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
-/** Markdown is authoritative. The local editor, backup and tool runs share this space, including during SSH runs. */
-class MarkdownMemoryRepository private constructor(
-    private val memoryRoot: File,
-    private val memoryDao: MemoryDao,
-    internal val scope: String,
-) {
-    constructor(memoryRoot: File, memoryDao: MemoryDao) : this(memoryRoot, memoryDao, "")
+private const val RETIRED_PREFIX = ".retired-"
 
-    private val assistantRoots get() = memoryRoot.absoluteFile.resolveSibling("${memoryRoot.name}-assistants")
-
+/** Only installation-local keys may select a home; never use an imported ID or an assistant's name. */
+class AssistantDirectories(private val root: File, private val memoryDao: MemoryDao) {
     internal fun forAssistant(key: String): MarkdownMemoryRepository {
         require(key == java.util.UUID.fromString(key).toString())
-        val root = assistantRoots.resolve(key)
-        require(!Files.isSymbolicLink(assistantRoots.toPath()) && !Files.isSymbolicLink(root.toPath())) { "Invalid assistant storage" }
-        return MarkdownMemoryRepository(root, memoryDao, key)
+        val home = root.resolve(key)
+        require(!Files.isSymbolicLink(root.toPath()) && !Files.isSymbolicLink(home.toPath())) { "Invalid assistant storage" }
+        return MarkdownMemoryRepository(home, memoryDao, key)
     }
 
+    // A live key after a crash means the deletion transaction never committed.
     internal fun cleanUnusedRoots(live: Set<String>) {
-        val root = assistantRoots
         if (!Files.exists(root.toPath(), NOFOLLOW_LINKS)) return
         check(!Files.isSymbolicLink(root.toPath()) && root.isDirectory) { "Invalid assistant storage" }
         Files.newDirectoryStream(root.toPath()).use { children ->
             for (child in children) {
-                val key = child.fileName.toString()
-                val original = key.removePrefix(RETIRED_PREFIX)
-                if (runCatching { java.util.UUID.fromString(original).toString() == original }.getOrDefault(false)) {
-                    if (original !in live) deleteTree(child)
-                    else if (key != original) {
-                        val target = root.resolve(original).toPath()
-                        check(!Files.exists(target, NOFOLLOW_LINKS) && !Files.isSymbolicLink(child)) { "Invalid retired assistant storage" }
-                        Files.move(child, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-                    }
+                val name = child.fileName.toString()
+                val key = name.removePrefix(RETIRED_PREFIX)
+                if (runCatching { java.util.UUID.fromString(key).toString() }.getOrNull() != key) continue
+                if (key !in live) deleteTree(child)
+                else if (key != name) {
+                    val target = root.resolve(key).toPath()
+                    check(!Files.exists(target, NOFOLLOW_LINKS) && !Files.isSymbolicLink(child)) { "Invalid retired assistant storage" }
+                    Files.move(child, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
                 }
             }
         }
     }
+}
 
+private fun deleteTree(root: java.nio.file.Path) {
+    if (!Files.exists(root, NOFOLLOW_LINKS)) return
+    Files.walk(root).use { paths ->
+        paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
+    }
+}
+
+/** Working files and private Markdown have separate file roots but one deletion boundary. */
+class MarkdownMemoryRepository internal constructor(
+    private val home: File,
+    private val memoryDao: MemoryDao,
+    internal val scope: String,
+) {
+    private val memoryRoot = home.resolve("memory")
+    internal val workspace = com.henry.dalapp.env.LocalDirectoryWorkspace(home.resolve("workspace"))
+    private val quarantined = home.resolveSibling(RETIRED_PREFIX + scope).toPath()
     @Volatile private var retired = false
 
-    // Rename first to revoke even retained FileSpace handles. At cold start the live Room key
-    // distinguishes an interrupted deletion (restore) from post-commit cleanup (discard).
     internal fun quarantine() {
-        check(scope.isNotEmpty() && !retired)
-        check(!Files.exists(quarantined, NOFOLLOW_LINKS))
-        check(!Files.isSymbolicLink(memoryRoot.toPath()))
-        Files.move(memoryRoot.toPath(), quarantined, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        check(!retired && !Files.exists(quarantined, NOFOLLOW_LINKS))
+        check(!Files.isSymbolicLink(home.toPath()))
+        Files.move(home.toPath(), quarantined, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
     }
 
     internal fun undoQuarantine() {
-        check(!Files.exists(memoryRoot.toPath(), NOFOLLOW_LINKS))
-        Files.move(quarantined, memoryRoot.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        check(!Files.exists(home.toPath(), NOFOLLOW_LINKS))
+        Files.move(quarantined, home.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
     }
 
     internal fun retire() {
-        check(scope.isNotEmpty())
         retired = true
         deleteTree(quarantined)
-        deleteTree(memoryRoot.toPath())
-    }
-
-    private val quarantined get() = memoryRoot.resolveSibling(RETIRED_PREFIX + memoryRoot.name).toPath()
-
-    private companion object { const val RETIRED_PREFIX = ".retired-" }
-
-    private fun deleteTree(root: java.nio.file.Path) {
-        if (!Files.exists(root, NOFOLLOW_LINKS)) return
-        Files.walk(root).use { paths ->
-            paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
-        }
+        deleteTree(home.toPath())
     }
 
     val files = FileSpace.markdown(memoryRoot) { updates ->
@@ -122,6 +117,7 @@ class MarkdownMemoryRepository private constructor(
         val title = content.lineSequence().firstOrNull { it.trim().startsWith("#") }
             ?.trim()?.trimStart('#')?.trim()?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension
         return MemoryDocEntity(
+            scope = scope,
             rowid = memoryDao.findRowIdByPath(rel, scope) ?: 0L,
             path = rel,
             title = title,
@@ -155,12 +151,6 @@ class MarkdownMemoryRepository private constructor(
 
     internal fun snapshotLocked(): Map<String, String> =
         documents().associate { it.relativeTo(memoryRoot).invariantSeparatorsPath to it.readText() }
-
-    /** Legacy content has already been durably copied; the caller owns the file lock. */
-    internal fun clearLegacyDocuments() {
-        check(scope.isEmpty())
-        documents().toList().forEach { Files.deleteIfExists(it.toPath()) }
-    }
 
     // The chat estimate only needs a change signal, never the editor's full list of bodies.
     fun observeChanges() = memoryDao.observeInvalidations(scope)

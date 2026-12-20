@@ -7,8 +7,6 @@ import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.PrimaryKey
 import androidx.room.Query
-import androidx.room.migration.Migration
-import androidx.sqlite.db.SupportSQLiteDatabase
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
@@ -90,20 +88,26 @@ private const val VERSION_ENTRIES = """
       JOIN messages q ON q.id = v.questionId
       LEFT JOIN reply_version_messages r ON r.versionId = v.id
      WHERE q.conversationId = :conversationId
-     ORDER BY v.rowid DESC, r.position ASC
 """
+private const val VERSION_ORDER = " ORDER BY v.rowid DESC, r.position ASC"
 
 @Dao
 internal interface ReplyVersionDao {
-    @Query(VERSION_ENTRIES)
-    fun observe(conversationId: String): Flow<List<ReplyVersionEntry>>
+    @Query(VERSION_ENTRIES + " AND (v.state = '${ReplyVersionRow.DRAFT}') = :draft" + VERSION_ORDER)
+    fun observe(conversationId: String, draft: Boolean): Flow<List<ReplyVersionEntry>>
 
-    @Query(VERSION_ENTRIES)
+    @Query(VERSION_ENTRIES + VERSION_ORDER)
     suspend fun get(conversationId: String): List<ReplyVersionEntry>
 
     @Query("""SELECT v.* FROM reply_versions v JOIN messages q ON q.id = v.questionId
-        WHERE q.conversationId = :owner AND v.state = 'DRAFT' LIMIT 1""")
+        WHERE q.conversationId = :owner AND v.state = '${ReplyVersionRow.DRAFT}' LIMIT 1""")
     suspend fun draft(owner: String): ReplyVersionRow?
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM reply_versions v JOIN messages q ON q.id = v.questionId
+         WHERE v.id IN (:ids) AND q.conversationId != :owner)
+    """)
+    suspend fun hasForeignVersionIds(owner: String, ids: List<String>): Boolean
 
     @Insert suspend fun insert(row: ReplyVersionRow)
     @Insert suspend fun insertMessages(rows: List<ReplyVersionMessageRow>)
@@ -130,17 +134,4 @@ internal fun List<ReplyVersionEntry>.asDraft(): RegenerationDraft? {
     val rows = filter { it.state == ReplyVersionRow.DRAFT }
     val first = rows.firstOrNull() ?: return null
     return RegenerationDraft(first.questionId, rows.mapNotNull { row -> row.payload?.let { AgentJson.decodeFromString<AgentMessage>(it) } })
-}
-
-internal val replyVersionMigration = object : Migration(5, 6) {
-    override fun migrate(db: SupportSQLiteDatabase) {
-        db.execSQL("""CREATE TABLE `reply_versions` (`id` TEXT NOT NULL, `questionId` TEXT NOT NULL,
-            `state` TEXT NOT NULL, PRIMARY KEY(`id`), FOREIGN KEY(`questionId`) REFERENCES `messages`(`id`)
-            ON UPDATE NO ACTION ON DELETE CASCADE)""")
-        db.execSQL("CREATE INDEX `index_reply_versions_questionId` ON `reply_versions` (`questionId`)")
-        db.execSQL("""CREATE TABLE `reply_version_messages` (`id` TEXT NOT NULL, `versionId` TEXT NOT NULL,
-            `position` INTEGER NOT NULL, `payload` TEXT NOT NULL, PRIMARY KEY(`id`),
-            FOREIGN KEY(`versionId`) REFERENCES `reply_versions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)""")
-        db.execSQL("CREATE INDEX `index_reply_version_messages_versionId_position` ON `reply_version_messages` (`versionId`, `position`)")
-    }
 }

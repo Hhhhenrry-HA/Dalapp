@@ -13,6 +13,11 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -29,6 +34,8 @@ internal data class Pairing(
     override fun toString() = "Pairing($sshId)"
 }
 
+data class HostedModel(val id: String, val name: String, val service: String, val grant: HostModelGrant)
+
 data class HostDevice(
     val sshId: String, val name: String, val serverId: String,
     val paired: Boolean, val grants: Map<String, ServiceGrant>, val user: ServiceGrant?,
@@ -36,24 +43,70 @@ data class HostDevice(
     val unsupported: Set<String> = emptySet(),
     val extensions: Map<String, ServiceGrant> = emptyMap(),
 ) {
-    fun models(profiles: List<ProviderProfile>) = profiles.filter { profile ->
+    /** Only an unambiguous model in a confirmed service can be selected or delegated to. */
+    fun models(profiles: List<ProviderProfile>): List<HostedModel> = profiles.flatMap { profile ->
         val grant = grants[profile.id]
-        grant != null && grant.shared && !grant.pending && grant.digest == providerDigest(profile)
-    }.flatMap { it.models }
+        if (grant == null || !grant.shared || grant.pending || grant.digest != providerDigest(profile)) emptyList()
+        else profile.models.map { model ->
+            HostedModel(model.id, model.effectiveDisplayName(), profile.effectiveName(), HostModelGrant(profile.id, grant.applied))
+        }
+    }.groupBy { it.id }.values.mapNotNull { it.singleOrNull() }
 }
 
 class HostFailure(val code: String) : Exception(code)
 class HostAlreadyPaired(val deviceName: String) : Exception()
 
-private fun SshEnvironmentConfig.binding() = contentDigest(HostWire.json.encodeToString(
-    copy(name = "", remoteRootDir = "", updatedAt = 0L),
+// Keep the persisted endpoint digest format; presentation and assistant consent are not this pairing.
+internal fun SshEnvironmentConfig.dalappBinding() = contentDigest(HostWire.json.encodeToString(
+    copy(name = "", remoteRootDir = "", updatedAt = 0L, assistantHostKey = null, assistantIds = emptySet()),
 ))
-private suspend fun DalappSshHost.exchange(req: HostRequest): HostReply {
-    val raw = rpc(HostWire.json.encodeToJsonElement(req).jsonObject)
-    val result = HostWire.json.decodeFromJsonElement<HostReply>(raw)
-    if (!result.ok) throw HostFailure(result.error)
-    check(result.serverId == req.serverId)
-    return result
+
+internal fun decodeDalappReply(raw: JsonObject): HostReply {
+    if (raw["version"] != JsonPrimitive(HostWire.VERSION)) throw IOException("Incompatible Dalapp server protocol")
+    return try { HostWire.json.decodeFromJsonElement<HostReply>(raw) }
+    catch (_: IllegalArgumentException) { throw IOException("Invalid Dalapp server reply") }
+}
+
+private fun verifiedPing(raw: JsonObject): HostReply = decodeDalappReply(raw).also {
+    if (!it.ok || it.serverId.isBlank()) throw IOException("Invalid Dalapp server identity")
+}
+
+private fun HostReply.checkedFor(req: HostRequest): HostReply {
+    if (!ok) throw HostFailure(error)
+    check(serverId == req.serverId)
+    return this
+}
+
+/** Verify the service before a newly opened transport receives a pairing token or a configuration. */
+private class PairedTransport(private val connection: DalappSshHost.RpcConnection) : java.io.Closeable {
+    private val start = Mutex()
+    private var verified = false
+
+    suspend fun verified(serverId: String, admit: suspend (suspend () -> Unit) -> Unit): DalappSshHost.RpcConnection {
+        start.withLock {
+            if (!verified) {
+                val raw = connection.rpc(buildJsonObject { put("action", "ping") }, 30_000L, admit)
+                if (raw["version"] != JsonPrimitive(HostWire.VERSION)) throw HostFailure("UNSUPPORTED")
+                if (verifiedPing(raw).serverId != serverId) throw HostFailure("AUTH")
+                verified = true
+            }
+        }
+        return connection
+    }
+
+    override fun close() = connection.close()
+}
+
+private fun Pairing.binding() = DalappConnectionPool.Binding(sshId, endpoint, key, serverId, token)
+
+internal fun pairingFileAbsent(file: File): Boolean {
+    fun absent(path: File): Boolean = try {
+        Files.readAttributes(path.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        false
+    } catch (_: NoSuchFileException) { true }
+    // A directory/access failure, unfinished first write, or unreadable legacy backup is not an empty store.
+    check(Files.readAttributes(checkNotNull(file.parentFile).toPath(), BasicFileAttributes::class.java).isDirectory)
+    return absent(file) && absent(File("${file.path}.bak")) && absent(File("${file.path}.new"))
 }
 
 data class HostExtension(val key: String, val name: String, val kind: String)
@@ -75,32 +128,49 @@ class HostFleet(
             for (item in mcp) put("mcp:${item.id}", HostWire.json.encodeToString(item))
         }
     }
-    private val storage = AtomicFile(File(context.noBackupFilesDir, "dalapp-pairings.json"))
+    private val pairingFile = File(context.noBackupFilesDir, "dalapp-pairings.json")
+    private val storage = AtomicFile(pairingFile)
     private val disk = Mutex()
+    private val connections = DalappConnectionPool<PairedTransport>(scope)
     private val lanes = ConcurrentHashMap<String, Mutex>()
     private val saved = MutableStateFlow<Map<String, Pairing>>(emptyMap())
     private val live = MutableStateFlow<Map<String, HostDevice>>(emptyMap())
     val devices = live.asStateFlow()
     val profiles = repo.observeProviderProfiles().stateIn(scope, SharingStarted.Eagerly, emptyList())
-    val servers = repo.observeSshEnvironments().stateIn(scope, SharingStarted.Eagerly, emptyList())
+    private val sshConfigs = repo.observeSshEnvironments().retryWhen { error, _ ->
+        if (error !is Exception || error is CancellationException) throw error
+        connections.invalidate { true }
+        live.update { map -> map.mapValues { (_, device) -> device.copy(online = false) } }
+        emit(emptyList())
+        delay(5_000)
+        true
+    }.shareIn(scope, SharingStarted.Eagerly, replay = 1)
+    val servers = sshConfigs.stateIn(scope, SharingStarted.Eagerly, emptyList())
     val storageFailed = MutableStateFlow(false)
     private val initialized = MutableStateFlow(false)
     val storageReady = initialized.asStateFlow()
     private val loaded = scope.async(Dispatchers.IO) {
         try {
-            val rows = try { HostWire.json.decodeFromString<List<Pairing>>(storage.readFully().decodeToString()) }
-                catch (_: java.io.FileNotFoundException) { emptyList() }
-            saved.value = rows.associateBy { it.sshId }
+            val rows = if (pairingFileAbsent(pairingFile)) emptyList() else
+                HostWire.json.decodeFromString<List<Pairing>>(storage.readFully().decodeToString(throwOnInvalidSequence = true))
+            val indexed = rows.associateBy { it.sshId }
+            check(indexed.size == rows.size && rows.filter { it.paired }.groupBy { it.serverId }.values.none { it.size > 1 })
+            saved.value = indexed
             live.value = rows.associate { it.sshId to it.view() }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { storageFailed.value = true }
         finally { initialized.value = true }
     }
 
+    private val sshBindings = sshConfigs.map { configs -> configs.associate { it.id to it.dalappBinding() } }
+        .distinctUntilChanged()
+        .onEach { bindings -> connections.invalidate { bindings[it.sshId] != it.endpoint } }
+        .shareIn(scope, SharingStarted.Eagerly, replay = 1)
+
     init {
         scope.launch(Dispatchers.IO) {
             loaded.await()
-            combine(repo.observeProviderProfiles(), repo.hostUser(), repo.observeSshEnvironments(),
+            combine(repo.observeProviderProfiles(), repo.hostUser(), sshBindings,
                 catalog.skills, repo.observeMcpServers()) { _, _, _, _, _ -> Unit }
                 .conflate().collect { refreshAll() }
         }
@@ -109,43 +179,120 @@ class HostFleet(
     private fun Pairing.view(previous: HostDevice? = null) = HostDevice(sshId, name, serverId, paired, grants, user,
         previous?.assistants ?: roster, previous?.online == true, previous?.unsupported.orEmpty(), extensions)
 
-    private suspend fun persist(row: Pairing) = disk.withLock {
+    private fun writePairing(row: Pairing) {
+        check(!storageFailed.value)
         val next = saved.value + (row.sshId to row)
         val bytes = HostWire.json.encodeToString(next.values.toList()).encodeToByteArray()
-        val stream = storage.startWrite()
-        try { stream.write(bytes); storage.finishWrite(stream) }
-        catch (e: Throwable) { storage.failWrite(stream); throw e }
+        try {
+            val stream = storage.startWrite()
+            try {
+                stream.write(bytes)
+                stream.fd.sync()
+                storage.finishWrite(stream)
+            } catch (e: Throwable) { storage.failWrite(stream); throw e }
+            // AtomicFile may log a failed rename without throwing. Do not publish an uncommitted token.
+            check(storage.readFully().contentEquals(bytes))
+        } catch (e: Exception) {
+            storageFailed.value = true
+            connections.invalidate { true }
+            throw e
+        }
         saved.value = next
         live.update { it + (row.sshId to row.view(it[row.sshId])) }
     }
 
+    private suspend fun persist(row: Pairing) = disk.withLock { writePairing(row) }
+
     private suspend fun <T> serial(id: String, action: suspend () -> T): T = withContext(Dispatchers.IO) {
         loaded.await()
-        check(!storageFailed.value)
-        lanes.computeIfAbsent(id) { Mutex() }.withLock { action() }
-    }
-
-    private suspend fun <T> connected(row: Pairing, action: suspend (DalappSshHost) -> T): T {
-        try {
-            val config = repo.observeSshEnvironments().first().single { it.id == row.sshId }
-            check(config.binding() == row.endpoint)
-            return repo.useHostConnection(config) { action(DalappSshHost(config, row.key)) }
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) {
-            if (e !is HostFailure || e.code == "AUTH") live.update { it + (row.sshId to row.view()) }
-            throw e
+        lanes.computeIfAbsent(id) { Mutex() }.withLock {
+            check(!storageFailed.value)
+            action()
         }
     }
+
+    private suspend fun currentConfig(row: Pairing): SshEnvironmentConfig = try {
+        repo.observeSshEnvironments().first().single { it.id == row.sshId }.also {
+            check(it.dalappBinding() == row.endpoint)
+        }
+    } catch (e: CancellationException) { throw e }
+    catch (e: Exception) {
+        connections.invalidate { it == row.binding() }
+        throw e
+    }
+
+    private fun checkPairing(row: Pairing) {
+        check(!storageFailed.value)
+        val current = saved.value[row.sshId]
+        check(current?.paired == true && current.binding() == row.binding())
+    }
+
+    private suspend fun exchange(row: Pairing, req: HostRequest, readOnly: Boolean = false): HostReply {
+        checkPairing(row)
+        val config = currentConfig(row)
+        val binding = row.binding()
+        val wire = HostWire.json.encodeToJsonElement(req).jsonObject
+        val lane = when {
+            req.action in setOf("download", "handoff", "tasks", "taskLog") -> DalappConnectionPool.Lane.DOWNLOAD
+            readOnly -> DalappConnectionPool.Lane.CHAT
+            else -> DalappConnectionPool.Lane.RPC
+        }
+        suspend fun send(admit: suspend (suspend () -> Unit) -> Unit): HostReply = connections.use(binding, lane,
+            open = {
+                checkPairing(row)
+                PairedTransport(DalappSshHost(config, row.key).openRpc())
+            }) { transport, checkCurrent ->
+            val startChecked: suspend (suspend () -> Unit) -> Unit = { start ->
+                admit {
+                    checkPairing(row)
+                    checkCurrent()
+                    start()
+                }
+            }
+            val conn = transport.verified(row.serverId, startChecked)
+            val raw = try {
+                conn.rpc(wire, responseTimeoutMs = if (readOnly) 30_000L else 120_000L, admit = startChecked)
+            } catch (_: DalappRequestTooLarge) {
+                // No command was dispatched. Resolve as a definite rejection, not an unknown write.
+                return@use HostReply(ok = false, error = "INVALID")
+            }
+            if (readOnly) {
+                // The long poll holds no repo lease. A device edit can proceed, and its old result cannot escape.
+                repo.useHostConnection(currentConfig(row)) { checkPairing(row); checkCurrent() }
+            }
+            decodeDalappReply(raw).also { reply ->
+                if (reply.ok) check(reply.serverId == row.serverId)
+                else if (reply.error == "AUTH") throw HostFailure(reply.error)
+            }
+        }
+        val reply = if (readOnly) send { start -> repo.useHostConnection(config) { start() } }
+            else repo.useHostConnection(config) { send { it() } }
+        return reply.checkedFor(req)
+    }
+
+    private fun markOffline(id: String) = live.update { map ->
+        map[id]?.let { map + (id to it.copy(online = false)) } ?: map
+    }
+
+    private suspend fun <T> reportFailure(id: String, syncing: Boolean = false, action: suspend () -> T): T = try { action() }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            if (syncing || e !is HostFailure || e.code == "AUTH") markOffline(id)
+            throw e
+        }
 
     suspend fun inspect(config: SshEnvironmentConfig, key: String) = repo.useHostConnection(config) {
         DalappSshHost(config, key).inspect()
     }
 
     suspend fun recoverDeployment(config: SshEnvironmentConfig, key: String) = serial(config.id) {
-        repo.useHostConnection(config) { DalappSshHost(config, key).recoverDeployment() }
+        connections.exclusive(config.id) {
+            markOffline(config.id)
+            repo.useHostConnection(config) { DalappSshHost(config, key).recoverDeployment() }
+        }
     }
 
-    private suspend fun deploy(client: DalappSshHost, upgrade: Boolean) {
+    private suspend fun deploy(client: DalappSshHost, upgrade: Boolean, expectedServer: String?) {
         val zip = File.createTempFile("dalapp-server-", ".zip", context.cacheDir)
         try {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -153,45 +300,66 @@ class HostFleet(
                 java.security.DigestOutputStream(zip.outputStream(), digest).use { input.copyTo(it) }
             }
             val hash = digest.digest().joinToString("") { "%02x".format(it) }
-            if (upgrade) client.upgrade(zip, hash) else client.install(zip, hash)
+            val validate: (JsonObject) -> Unit = { raw ->
+                val ping = verifiedPing(raw)
+                if (expectedServer != null && ping.serverId != expectedServer) throw IOException("Dalapp server changed")
+            }
+            if (upgrade) client.upgrade(zip, hash, validate) else client.install(zip, hash, validate)
         } finally { zip.delete() }
     }
 
     suspend fun enroll(config: SshEnvironmentConfig, key: String, selected: ProviderProfile, installed: Boolean) = serial(config.id) {
         require(selected.models.isNotEmpty() && repo.hostProfiles().single { it.id == selected.id } == selected)
-        repo.useHostConnection(config) {
-            val client = DalappSshHost(config, key)
-            if (!installed) deploy(client, false)
-            val ping = HostWire.json.decodeFromJsonElement<HostReply>(client.ping())
-            check(ping.ok && ping.serverId.isNotBlank())
-            val old = saved.value[config.id]
-            check(old == null || old.serverId == ping.serverId)
-            // One Dalapp server has exactly one phone-side pairing; another saved SSH entry may reach the same machine.
-            saved.value.values.firstOrNull { it.sshId != config.id && it.paired && it.serverId == ping.serverId }
-                ?.let { throw HostAlreadyPaired(it.name) }
-            val row = old?.copy(endpoint = config.binding(), key = key, name = config.name)
-                ?: Pairing(config.id, config.binding(), key, ping.serverId, UUID.randomUUID().toString(), config.name)
-            // Persist the pairing secret before first contact: losing the ACK must not orphan the server.
-            if (old == null) persist(row)
-            client.exchange(HostRequest("pair", row.serverId, row.token))
-            val digest = providerDigest(selected)
-            val grant = row.grants[selected.id]?.change(digest) ?: ServiceGrant(1, digest)
-            persist(row.copy(paired = true, grants = row.grants + (selected.id to grant)))
+        connections.exclusive(config.id) {
+            markOffline(config.id)
+            repo.useHostConnection(config) {
+                val client = DalappSshHost(config, key)
+                val old = saved.value[config.id]
+                if (!installed) deploy(client, false, old?.serverId)
+                val ping = verifiedPing(client.ping())
+                val row = disk.withLock {
+                    check(old == null || old.serverId == ping.serverId)
+                    // A pending pairing still owns its server token if the ACK was lost. Reserve it before first contact.
+                    saved.value.values.firstOrNull {
+                        it.sshId != config.id && it.serverId == ping.serverId && (it.paired || old == null)
+                    }?.let { throw HostAlreadyPaired(it.name) }
+                    val next = old?.copy(endpoint = config.dalappBinding(), key = key, name = config.name)
+                        ?: Pairing(config.id, config.dalappBinding(), key, ping.serverId, UUID.randomUUID().toString(), config.name)
+                    if (old == null || next.binding() != old.binding()) writePairing(next.copy(paired = false))
+                    next
+                }
+                val request = HostRequest("pair", row.serverId, row.token)
+                decodeDalappReply(client.rpc(HostWire.json.encodeToJsonElement(request).jsonObject)).checkedFor(request)
+                val digest = providerDigest(selected)
+                val grant = row.grants[selected.id]?.change(digest) ?: ServiceGrant(1, digest)
+                persist(row.copy(paired = true, grants = row.grants + (selected.id to grant)))
+            }
         }
         syncLocked(config.id)
     }
 
     suspend fun upgrade(id: String) = serial(id) {
-        connected(saved.value.getValue(id)) { deploy(it, true) }
+        connections.exclusive(id) {
+            markOffline(id)
+            val row = saved.value.getValue(id)
+            val config = currentConfig(row)
+            repo.useHostConnection(config) { deploy(DalappSshHost(config, row.key), true, row.serverId) }
+        }
         syncLocked(id)
     }
 
     suspend fun uninstall(id: String) = serial(id) {
         val row = saved.value.getValue(id)
         check((row.grants.values + row.extensions.values + listOfNotNull(row.user)).none { it.shared || it.pending })
-        connected(row) { it.uninstall() }
-        persist(row.copy(paired = false))
-        live.update { it + (id to saved.value.getValue(id).view()) }
+        connections.exclusive(id) {
+            markOffline(id)
+            val config = currentConfig(row)
+            repo.useHostConnection(config) {
+                DalappSshHost(config, row.key).uninstall()
+                persist(row.copy(paired = false))
+                live.update { it + (id to saved.value.getValue(id).view()) }
+            }
+        }
     }
 
     suspend fun share(id: String, service: String, allow: Boolean) = serial(id) {
@@ -226,10 +394,12 @@ class HostFleet(
     }
 
     fun targets() = devices.value.values.filter { it.paired }.flatMap { host ->
+        val grants = host.models(profiles.value).associate { it.id to it.grant }
         host.assistants.map { assistant ->
             ConversationSummary(HostedId(host.serverId, assistant.id).key, "${assistant.name} · ${host.name}",
                 assistant.modelId, com.henry.dalapp.agent.ReasoningLevel.AUTO, assistant.mode,
-                host.sshId, false, 0, 0, isAssistant = true)
+                false, 0, 0, isAssistant = true, hostSshId = host.sshId, hostCommands = assistant.commands,
+                hostModelGrant = grants[assistant.modelId])
         }
     }
 
@@ -241,12 +411,13 @@ class HostFleet(
 
     suspend fun dispatch(item: Delegation, target: ConversationSummary, issuer: String, instruction: String) {
         val key = requireNotNull(HostedId.parse(item.targetId))
-        val row = devices.value.getValue(target.workspacePath)
+        val row = devices.value.getValue(checkNotNull(target.hostSshId))
         require(row.serverId == key.server && target.id == item.targetId)
         try {
             val reply = request(row.sshId, HostRequest("send", key.server, assistantId = key.assistant,
                 runId = item.id, issuer = issuer, text = "${item.title}\n\n$instruction", mode = target.approvalMode,
-                modelId = requireNotNull(target.presetId)))
+                modelId = requireNotNull(target.presetId), commands = checkNotNull(target.hostCommands),
+                modelGrant = checkNotNull(target.hostModelGrant)))
             repo.delegations.reconcile(item, checkNotNull(reply.run))
         } catch (error: HostFailure) {
             if (error.code !in setOf("BUSY", "MODEL_UNAVAILABLE", "NOT_FOUND", "INVALID", "STALE")) throw error
@@ -254,13 +425,13 @@ class HostFleet(
         }
     }
 
-    private suspend fun checkHandoffs(row: Pairing, client: DalappSshHost, roster: List<HostAssistant>) {
+    private suspend fun checkHandoffs(row: Pairing, roster: List<HostAssistant>) {
         for (item in repo.delegations.outstanding()) {
             val target = HostedId.parse(item.targetId) ?: continue
             if (target.server != row.serverId || item.id in dispatching) continue
             val active = roster.singleOrNull { it.id == target.assistant }?.active
             try {
-                val run = active?.takeIf { it.id == item.id } ?: client.exchange(HostRequest("run", row.serverId,
+                val run = active?.takeIf { it.id == item.id } ?: exchange(row, HostRequest("run", row.serverId,
                     row.token, assistantId = target.assistant, runId = item.id)).run ?: continue
                 repo.delegations.reconcile(item, run)
             } catch (e: HostFailure) {
@@ -274,13 +445,13 @@ class HostFleet(
         loaded.await()
         for (row in saved.value.values.filter { it.paired }) launch {
             try { refresh(row.sshId) } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { live.update { map -> map[row.sshId]?.let { map + (row.sshId to it.copy(online = false)) } ?: map } }
+            catch (_: Exception) { /* syncLocked publishes failures while holding the current device's write lane. */ }
         }
     }
 
     suspend fun refresh(id: String) = serial(id) { syncLocked(id) }
 
-    private suspend fun syncLocked(id: String) {
+    private suspend fun syncLocked(id: String) = reportFailure(id, syncing = true) {
         var row = saved.value.getValue(id)
         check(row.paired)
         val profiles = repo.hostProfiles().associateBy { it.id }
@@ -290,51 +461,64 @@ class HostFleet(
             extensions = row.extensions.mapValues { (key, grant) -> if (grant.shared) grant.change(values[key]?.let(::contentDigest)) else grant },
             user = row.user?.let { if (it.shared) it.change(contentDigest(user)) else it })
         if (desired != row) { persist(desired); row = desired }
-        connected(row) { client ->
-            val unsupported = mutableSetOf<String>()
-            val base = HostRequest("list", row.serverId, row.token)
-            val list = client.exchange(base)
-            checkHandoffs(row, client, list.assistants)
-            for (sharing in listOf(false, true)) {
-                for ((key, grant) in row.grants) {
-                    if (!grant.pending || grant.shared != sharing) continue
-                    val profile = if (sharing) profiles.getValue(key) else null
-                    if (profile != null && profile.provider.name !in list.protocols) { unsupported += key; continue }
-                    val reply = client.exchange(base.copy(action = "sync", itemId = key, revision = grant.revision, provider = profile))
-                    check(reply.revision == grant.revision)
-                    row = row.copy(grants = row.grants + (key to grant.confirmed(reply.revision)))
-                    persist(row)
-                }
-                row.user?.takeIf { it.pending && it.shared == sharing }?.let { grant ->
-                    val reply = client.exchange(base.copy(action = "user", text = if (sharing) user else "", revision = grant.revision))
-                    check(reply.revision == grant.revision)
-                    row = row.copy(user = grant.confirmed(reply.revision)); persist(row)
-                }
-                for ((key, grant) in row.extensions) {
-                    if (!grant.pending || grant.shared != sharing) continue
-                    val reply = try {
-                        client.exchange(base.copy(action = key.substringBefore(':'), itemId = key.substringAfter(':'),
-                            text = if (sharing) values.getValue(key) else "", revision = grant.revision))
-                    } catch (e: HostFailure) {
-                        if (e.code !in setOf("UNSUPPORTED", "INVALID")) throw e
-                        unsupported += key
-                        continue
-                    }
-                    check(reply.revision == grant.revision)
-                    row = row.copy(extensions = row.extensions + (key to grant.confirmed(reply.revision)))
-                    persist(row)
-                }
+        val unsupported = mutableSetOf<String>()
+        val base = HostRequest("list", row.serverId, row.token)
+        val list = exchange(row, base)
+        checkHandoffs(row, list.assistants)
+        for (sharing in listOf(false, true)) {
+            for ((key, grant) in row.grants) {
+                if (!grant.pending || grant.shared != sharing) continue
+                val profile = if (sharing) profiles.getValue(key) else null
+                if (profile != null && profile.provider.name !in list.protocols) { unsupported += key; continue }
+                val reply = exchange(row, base.copy(action = "sync", itemId = key, revision = grant.revision, provider = profile))
+                check(reply.revision == grant.revision)
+                row = row.copy(grants = row.grants + (key to grant.confirmed(reply.revision)))
+                persist(row)
             }
+            row.user?.takeIf { it.pending && it.shared == sharing }?.let { grant ->
+                val reply = exchange(row, base.copy(action = "user", text = if (sharing) user else "", revision = grant.revision))
+                check(reply.revision == grant.revision)
+                row = row.copy(user = grant.confirmed(reply.revision)); persist(row)
+            }
+            for ((key, grant) in row.extensions) {
+                if (!grant.pending || grant.shared != sharing) continue
+                val reply = try {
+                    exchange(row, base.copy(action = key.substringBefore(':'), itemId = key.substringAfter(':'),
+                        text = if (sharing) values.getValue(key) else "", revision = grant.revision))
+                } catch (e: HostFailure) {
+                    if (e.code !in setOf("UNSUPPORTED", "INVALID")) throw e
+                    unsupported += key
+                    continue
+                }
+                check(reply.revision == grant.revision)
+                row = row.copy(extensions = row.extensions + (key to grant.confirmed(reply.revision)))
+                persist(row)
+            }
+        }
+        repo.useHostConnection(currentConfig(row)) {
+            checkPairing(row)
             val roster = list.assistants.map { HostAssistant(it.id, it.name, it.modelId, it.mode) }
             if (roster != row.roster) { row = row.copy(roster = roster); persist(row) }
             live.update { it + (id to row.view().copy(assistants = list.assistants, online = true, unsupported = unsupported)) }
         }
     }
 
-    suspend fun request(id: String, request: HostRequest): HostReply = serial(id) {
-        val row = saved.value.getValue(id)
-        require(row.paired && request.serverId == row.serverId)
-        require(request.action in setOf("create", "update", "delete", "chat", "send", "approve", "stop", "run"))
-        connected(row) { it.exchange(request.copy(token = row.token)) }
+    suspend fun request(id: String, request: HostRequest): HostReply {
+        suspend fun send(readOnly: Boolean): HostReply {
+            val row = saved.value.getValue(id)
+            require(row.paired && request.serverId == row.serverId)
+            return exchange(row, request.copy(token = row.token), readOnly)
+        }
+        if (request.action in setOf("chat", "download", "handoff", "tasks", "taskLog")) {
+            require(request.waitMillis in 0..HostWire.MAX_WAIT_MILLIS)
+            return withContext(Dispatchers.IO) {
+                loaded.await()
+                check(!storageFailed.value)
+                send(readOnly = true)
+            }
+        }
+        require(request.action in setOf("create", "update", "commands", "delete", "send", "approve", "stop", "run",
+            "schedule", "pauseTask", "resumeTask", "deleteTask"))
+        return serial(id) { reportFailure(id) { send(readOnly = false) } }
     }
 }

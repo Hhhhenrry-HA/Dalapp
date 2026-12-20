@@ -287,7 +287,7 @@ internal object AnthropicAdapter : ProviderAdapter {
     internal class Accumulator : StreamAccumulator {
         private val blocks = sortedMapOf<Int, BlockState>()
         private var inputTokens = 0
-        private var cacheReadTokens = 0
+        private var cacheReadTokens: Int? = null
         private var cacheWriteTokens = 0
         private var outputTokens = 0
         private var sawUsage = false
@@ -396,7 +396,7 @@ internal object AnthropicAdapter : ProviderAdapter {
             }
             val usage = if (sawUsage) {
                 TokenUsage(
-                    promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens,
+                    promptTokens = inputTokens + (cacheReadTokens ?: 0) + cacheWriteTokens,
                     completionTokens = outputTokens,
                     cachedPromptTokens = cacheReadTokens,
                 )

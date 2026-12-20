@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="assistant_drawer_title">本机助手</string>
+    <string name="local_storage_unavailable">无法打开本机数据，原数据已保留。如果刚升级过应用，当前版本可能不支持原来的数据格式。请不要清除应用数据或卸载应用。</string>
+    <string name="local_storage_retry">重新打开</string>
+    <string name="assistant_drawer_title">助手</string>
     <string name="assistant_drawer_empty">还没有助手。创建一位，开始你们的对话。</string>
-    <string name="assistant_drawer_history">历史对话</string>
-    <string name="assistant_drawer_history_expand">展开历史对话</string>
-    <string name="assistant_drawer_history_collapse">收起历史对话</string>
+    <string name="assistant_drawer_devices">设备管理</string>
+    <string name="assistant_drawer_settings">设置</string>
+    <string name="assistant_drawer_search">搜索</string>
     <string name="assistant_drawer_delete_title">删除这位助手？</string>
-    <string name="assistant_drawer_delete_body">将删除「%1$s」及其对话和独有的资料。该助手的模型任务将暂停，普通提醒、版本关注、已有任务记录和交给其他助手的结果会保留。已执行的外部操作不会撤销。</string>
+    <string name="assistant_drawer_delete_body">将删除「%1$s」及其对话、私有记忆和工作区文件。该助手的模型任务将暂停，普通提醒、版本关注、已有任务记录和交给其他助手的结果会保留。已执行的外部操作不会撤销。</string>
     <string name="assistant_drawer_delete">删除助手</string>
     <string name="assistant_drawer_delete_busy">请先完成或停止这位助手正在处理或委托出去的工作。</string>
     <string name="assistant_create_summary">设置名字就能开始聊天，也可以告诉助手它是谁、该怎么与你交流。</string>

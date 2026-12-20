@@ -9,8 +9,6 @@ import com.henry.dalapp.agent.DirectLlmClient
 import com.henry.dalapp.agent.ImageGenClient
 import com.henry.dalapp.agent.McpHttpClient
 import com.henry.dalapp.agent.WebToolsClient
-import com.henry.dalapp.env.LocalDirectoryWorkspace
-import com.henry.dalapp.env.LocalShellPort
 import com.henry.dalapp.session.ChatSession
 import com.henry.dalapp.session.ExecutionEnvironments
 import com.henry.dalapp.session.GenerationState
@@ -36,11 +34,7 @@ import dev.zacsweers.metrox.viewmodel.MetroViewModelFactory
 import dev.zacsweers.metrox.viewmodel.ViewModelAssistedFactory
 import dev.zacsweers.metrox.viewmodel.ViewModelGraph
 import java.io.File
-import java.util.concurrent.TimeUnit
 import kotlin.reflect.KClass
-import com.henry.dalapp.feature.remote.RemoteConnectionStore
-import com.henry.dalapp.feature.remote.RemoteHub
-import okhttp3.OkHttpClient
 
 @DependencyGraph(AppScope::class)
 interface AppGraph : ViewModelGraph {
@@ -55,7 +49,7 @@ interface AppGraph : ViewModelGraph {
     @Provides @SingleIn(AppScope::class)
     fun repository(app: Application): DalappRepository = DalappRepository.create(
         app,
-        File(app.filesDir, "memories"),
+        File(app.filesDir, "assistants"),
         File(app.filesDir, "skills"),
         File(app.filesDir, "attachments"),
     )
@@ -89,6 +83,7 @@ interface AppGraph : ViewModelGraph {
     fun fleet(app: Application, repo: DalappRepository, scope: CoroutineScope, catalog: SkillCatalog): com.henry.dalapp.storage.HostFleet =
         com.henry.dalapp.storage.HostFleet(app, repo, scope, catalog)
 
+    val storage: DalappRepository
     val localChat: com.henry.dalapp.feature.chat.LocalChat
     val executionEnvironments: ExecutionEnvironments
     val taskController: com.henry.dalapp.tasks.TaskController
@@ -103,9 +98,6 @@ interface AppGraph : ViewModelGraph {
     fun generationHost(app: Application): com.henry.dalapp.session.GenerationHost = com.henry.dalapp.GenerationServiceHost(app)
 
     @Provides @SingleIn(AppScope::class) fun speechOutput(app: Application): SpeechOutput = SpeechOutput(app)
-
-    @Provides @SingleIn(AppScope::class)
-    fun workspace(app: Application): LocalDirectoryWorkspace = LocalDirectoryWorkspace(com.henry.dalapp.env.localWorkspaceRoot(app.filesDir))
 
     /** 进程级协程作用域：共享状态的热流挂在这里，不随页面销毁。 */
     @Provides @SingleIn(AppScope::class)
@@ -122,13 +114,8 @@ interface AppGraph : ViewModelGraph {
         ChatSession(repo, settings, generation, scope)
 
     @Provides @SingleIn(AppScope::class)
-    fun executionEnvironments(
-        repo: DalappRepository,
-        settings: SettingsState,
-        workspace: LocalDirectoryWorkspace,
-        shell: LocalShellPort,
-        scope: CoroutineScope,
-    ): ExecutionEnvironments = ExecutionEnvironments(repo, settings, workspace, shell, scope)
+    fun executionEnvironments(repo: DalappRepository, scope: CoroutineScope): ExecutionEnvironments =
+        ExecutionEnvironments(repo, scope)
 
     @Provides @SingleIn(AppScope::class) fun skillCatalog(repo: DalappRepository): SkillCatalog = SkillCatalog(repo)
 
@@ -136,18 +123,6 @@ interface AppGraph : ViewModelGraph {
     fun mcpToolbox(repo: DalappRepository, client: McpHttpClient, scope: CoroutineScope): McpToolbox =
         McpToolbox(repo, client, scope)
 
-    @Provides @SingleIn(AppScope::class)
-    fun localShell(app: Application, workspace: LocalDirectoryWorkspace): LocalShellPort =
-        LocalShellPort(com.henry.dalapp.env.localWorkspaceRoot(app.filesDir), displayName = workspace.status.name)
-
-    // 远程模式（:feature:remote）。删除该功能时删掉这两项与模块即可。
-    @Provides @SingleIn(AppScope::class)
-    fun remoteConnectionStore(app: Application): RemoteConnectionStore = RemoteConnectionStore(app)
-
-    // 客户端也发 ping：手机换网络时旧连接可能无声地断掉，没有 pong 就判定断线并重连。
-    @Provides @SingleIn(AppScope::class)
-    fun remoteHub(store: RemoteConnectionStore, messages: UiMessages, scope: CoroutineScope): RemoteHub =
-        RemoteHub(store, OkHttpClient.Builder().pingInterval(15, TimeUnit.SECONDS).build(), messages, scope)
 }
 
 @Inject

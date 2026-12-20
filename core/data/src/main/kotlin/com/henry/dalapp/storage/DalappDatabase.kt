@@ -11,20 +11,14 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.Upsert
-import androidx.room.migration.Migration
-import com.henry.dalapp.agent.ModelListAuth
 import com.henry.dalapp.tasks.TaskDao
 import com.henry.dalapp.tasks.TaskRow
 import com.henry.dalapp.tasks.TaskRunRow
-import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 @Dao
 interface ConversationDao {
-    @Query("SELECT * FROM conversations ORDER BY pinned DESC, updatedAt DESC")
-    fun observeAll(): Flow<List<ConversationEntity>>
-
     @Query("SELECT * FROM conversations WHERE id = :id LIMIT 1")
     suspend fun findById(id: String): ConversationEntity?
 
@@ -38,6 +32,7 @@ interface ConversationDao {
                m.position, m.role, m.content, m.createdAt, m.toolCallsJson
         FROM messages m
         JOIN conversations c ON c.id = m.conversationId
+        JOIN local_assistants owner ON owner.conversationId = c.id
         WHERE m.role IN ('USER', 'ASSISTANT')
           AND (:beforeTime IS NULL OR m.createdAt < :beforeTime OR
                (m.createdAt = :beforeTime AND m.id < :beforeId))
@@ -73,9 +68,6 @@ interface ConversationDao {
     @Query("SELECT COUNT(*) FROM messages WHERE attachmentsJson LIKE '%' || :fileName || '%'")
     suspend fun countAttachmentReferences(fileName: String): Int
 
-    @Query("SELECT * FROM conversations WHERE title LIKE '%' || :query || '%' ORDER BY updatedAt DESC LIMIT 50")
-    suspend fun searchByTitle(query: String): List<ConversationEntity>
-
     @Upsert
     suspend fun upsert(entity: ConversationEntity)
 
@@ -94,6 +86,17 @@ interface ConversationDao {
         ) ORDER BY position
     """)
     suspend fun latestTurn(id: String): List<MessageEntity>
+
+    @Query("""
+        SELECT EXISTS(
+            SELECT 1 FROM messages WHERE id IN (:ids) AND conversationId != :owner
+            UNION ALL
+            SELECT 1 FROM reply_version_messages r
+            JOIN reply_versions v ON v.id = r.versionId JOIN messages q ON q.id = v.questionId
+            WHERE r.id IN (:ids) AND q.conversationId != :owner
+        )
+    """)
+    suspend fun hasForeignMessageIds(owner: String, ids: List<String>): Boolean
 
     @Query("SELECT COALESCE(MAX(position), -1) FROM messages WHERE conversationId = :conversationId")
     suspend fun maxPosition(conversationId: String): Int
@@ -167,11 +170,8 @@ interface ProviderProfileDao {
     @Upsert
     suspend fun upsertProfile(entity: ProviderProfileEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertModel(entity: ProviderModelEntity)
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertModels(entities: List<ProviderModelEntity>)
+    @Insert
+    suspend fun insertModels(entities: List<ProviderModelEntity>)
 
     @Query("DELETE FROM provider_models WHERE profileId = :profileId")
     suspend fun deleteModelsForProfile(profileId: String)
@@ -184,10 +184,11 @@ interface ProviderProfileDao {
 
     @Transaction
     suspend fun saveProfileWithModels(profile: ProviderProfileEntity, models: List<ProviderModelEntity>) {
+        require(models.all { it.profileId == profile.id })
         upsertProfile(profile)
         deleteModelsForProfile(profile.id)
         if (models.isNotEmpty()) {
-            upsertModels(models)
+            insertModels(models)
         }
     }
 }
@@ -233,41 +234,41 @@ data class MemoryReadChunks(val title: ByteArray, val body: ByteArray)
 @Dao
 interface MemoryDao {
     @Query("SELECT EXISTS(SELECT 1 FROM memory_docs WHERE scope = :scope)")
-    fun observeInvalidations(scope: String = ""): Flow<Boolean>
+    fun observeInvalidations(scope: String): Flow<Boolean>
 
     // Room's query Flow emits on table invalidation even when the flag's value is unchanged.
-    fun observeAll(scope: String = ""): Flow<List<MemoryDocEntity>> = observeInvalidations(scope).map { getAll(scope) }
+    fun observeAll(scope: String): Flow<List<MemoryDocEntity>> = observeInvalidations(scope).map { getAll(scope) }
 
     @Query("SELECT $MEMORY_READ_COLUMNS FROM memory_docs d WHERE d.scope = :scope ORDER BY d.updatedAt DESC")
-    suspend fun getReadRows(scope: String = ""): List<MemoryReadRow>
+    suspend fun getReadRows(scope: String): List<MemoryReadRow>
 
     @Transaction
-    suspend fun getAll(scope: String = ""): List<MemoryDocEntity> = getReadRows(scope).map { readDocument(it) }
+    suspend fun getAll(scope: String): List<MemoryDocEntity> = getReadRows(scope).map { readDocument(it) }
 
     @Query("SELECT $MEMORY_READ_COLUMNS FROM memory_docs d WHERE d.scope = :scope AND d.path = :path LIMIT 1")
-    suspend fun findReadRow(path: String, scope: String = ""): MemoryReadRow?
+    suspend fun findReadRow(path: String, scope: String): MemoryReadRow?
 
     @Transaction
-    suspend fun findByPath(path: String, scope: String = ""): MemoryDocEntity? = findReadRow(path, scope)?.let { readDocument(it) }
+    suspend fun findByPath(path: String, scope: String): MemoryDocEntity? = findReadRow(path, scope)?.let { readDocument(it) }
 
     @Query("SELECT rowid FROM memory_docs WHERE scope = :scope AND path = :path LIMIT 1")
-    suspend fun findRowIdByPath(path: String, scope: String = ""): Long?
+    suspend fun findRowIdByPath(path: String, scope: String): Long?
 
     @Query(
         """
         SELECT ifnull(substr($MEMORY_TITLE_BYTES, :start, $MEMORY_CHUNK_BYTES), x'') AS title,
                ifnull(substr($MEMORY_BODY_BYTES, :start, $MEMORY_CHUNK_BYTES), x'') AS body
-        FROM memory_docs d WHERE d.rowid = :rowid
+        FROM memory_docs d WHERE d.rowid = :rowid AND d.scope = :scope
         """,
     )
-    suspend fun readChunks(rowid: Long, start: Int): MemoryReadChunks
+    suspend fun readChunks(rowid: Long, start: Int, scope: String): MemoryReadChunks
 
     // Called inside the read transaction so all chunks describe the same row version.
     private suspend fun readDocument(row: MemoryReadRow): MemoryDocEntity {
         val title = if (row.title.size == row.titleSize) row.title else row.title.copyOf(row.titleSize)
         val body = if (row.body.size == row.bodySize) row.body else row.body.copyOf(row.bodySize)
         for (offset in MEMORY_CHUNK_BYTES until maxOf(title.size, body.size) step MEMORY_CHUNK_BYTES) {
-            val chunks = readChunks(row.rowid, offset + 1) // SQLite substr uses a one-based byte offset for blobs.
+            val chunks = readChunks(row.rowid, offset + 1, row.scope) // SQLite substr uses a one-based byte offset for blobs.
             if (offset < title.size) chunks.title.copyInto(title, offset)
             if (offset < body.size) chunks.body.copyInto(body, offset)
         }
@@ -278,15 +279,16 @@ interface MemoryDao {
     suspend fun upsert(doc: MemoryDocEntity)
 
     @Query("DELETE FROM memory_docs WHERE scope = :scope AND path = :path")
-    suspend fun deleteByPath(path: String, scope: String = "")
+    suspend fun deleteByPath(path: String, scope: String)
 
     @Query("DELETE FROM memory_docs WHERE scope = :scope")
     suspend fun deleteScope(scope: String)
 
     @Transaction
-    suspend fun applyDocumentChanges(removed: List<String>, documents: List<MemoryDocEntity>, scope: String = "") {
+    suspend fun applyDocumentChanges(removed: List<String>, documents: List<MemoryDocEntity>, scope: String) {
+        require(scope.isNotBlank() && documents.all { it.scope == scope })
         for (path in removed) deleteByPath(path, scope)
-        for (document in documents) upsert(document.copy(scope = scope))
+        for (document in documents) upsert(document)
     }
 
     @Query(
@@ -298,10 +300,10 @@ interface MemoryDao {
         LIMIT 20
         """,
     )
-    suspend fun searchFtsRows(ftsQuery: String, scope: String = ""): List<MemoryReadRow>
+    suspend fun searchFtsRows(ftsQuery: String, scope: String): List<MemoryReadRow>
 
     @Transaction
-    suspend fun searchFts(ftsQuery: String, scope: String = ""): List<MemoryDocEntity> = searchFtsRows(ftsQuery, scope).map { readDocument(it) }
+    suspend fun searchFts(ftsQuery: String, scope: String): List<MemoryDocEntity> = searchFtsRows(ftsQuery, scope).map { readDocument(it) }
 
     @Query(
         """
@@ -311,13 +313,13 @@ interface MemoryDao {
         LIMIT 20
         """,
     )
-    suspend fun searchLikeRows(query: String, scope: String = ""): List<MemoryReadRow>
+    suspend fun searchLikeRows(query: String, scope: String): List<MemoryReadRow>
 
     @Transaction
-    suspend fun searchLike(query: String, scope: String = ""): List<MemoryDocEntity> = searchLikeRows(query, scope).map { readDocument(it) }
+    suspend fun searchLike(query: String, scope: String): List<MemoryDocEntity> = searchLikeRows(query, scope).map { readDocument(it) }
 
     @Transaction
-    suspend fun search(ftsQuery: String?, query: String, scope: String = ""): List<MemoryDocEntity> {
+    suspend fun search(ftsQuery: String?, query: String, scope: String): List<MemoryDocEntity> {
         val ftsHits = try {
             if (ftsQuery == null) emptyList() else searchFtsRows(ftsQuery, scope)
         } catch (_: SQLiteException) {
@@ -379,7 +381,7 @@ interface SshEnvironmentDao {
         TaskRow::class, TaskRunRow::class,
         AssistantRow::class, AssistantHomeRow::class, DelegationRow::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = false,
 )
 abstract class DalappDatabase : RoomDatabase() {
@@ -396,175 +398,11 @@ abstract class DalappDatabase : RoomDatabase() {
     abstract fun sshEnvironmentDao(): SshEnvironmentDao
 
     companion object {
-        /** Milestone 1 → 2：新增 MCP 与 SSH 表；把明文落库的模型 API Key 一次性改为 Keystore 加密。 */
-        private val MIGRATION_1_2 = object : Migration(1, 2) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS `mcp_servers` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `url` TEXT NOT NULL, " +
-                        "`encryptedHeadersJson` TEXT NOT NULL, `enabled` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
-                )
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS `ssh_environments` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `host` TEXT NOT NULL, " +
-                        "`port` INTEGER NOT NULL, `username` TEXT NOT NULL, `authType` TEXT NOT NULL, `encryptedPassword` TEXT NOT NULL, " +
-                        "`encryptedPrivateKeyPem` TEXT NOT NULL, `encryptedPassphrase` TEXT NOT NULL, `remoteRootDir` TEXT NOT NULL, " +
-                        "`updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
-                )
-                val plainKeys = ArrayList<Pair<String, String>>()
-                db.query("SELECT id, apiKey FROM model_presets").use { c ->
-                    while (c.moveToNext()) plainKeys.add(c.getString(0) to c.getString(1))
-                }
-                for ((id, key) in plainKeys) {
-                    db.execSQL("UPDATE model_presets SET apiKey = ? WHERE id = ?", arrayOf<Any>(SecretCipher.encrypt(key), id))
-                }
-            }
-        }
-
-        /** Milestone 2 → 3：消息新增附件列。 */
-        private val MIGRATION_2_3 = object : Migration(2, 3) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE `messages` ADD COLUMN `attachmentsJson` TEXT NOT NULL DEFAULT '[]'")
-            }
-        }
-
-        /**
-         * 3 → 4：由平级 `model_presets` 升级为「供应商预设（协议 + URL）→ 多模型元数据」两级结构。
-         * 按 (provider, baseUrl, apiKey) 归组，保留原 model_presets.id 作为 provider_models.id，
-         * 确保已有对话的 presetId 与默认活跃模型无缝衔接。
-         */
-        private val MIGRATION_3_4 = object : Migration(3, 4) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS `provider_profiles` (" +
-                        "`id` TEXT NOT NULL, `name` TEXT NOT NULL, `provider` TEXT NOT NULL, " +
-                        "`baseUrl` TEXT NOT NULL, `apiKey` TEXT NOT NULL, `modelListAuth` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, " +
-                        "PRIMARY KEY(`id`))",
-                )
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS `provider_models` (" +
-                        "`id` TEXT NOT NULL, `profileId` TEXT NOT NULL, `modelId` TEXT NOT NULL, " +
-                        "`displayName` TEXT NOT NULL, `contextLength` INTEGER NOT NULL, `maxOutputTokens` INTEGER NOT NULL, " +
-                        "`supportsVision` INTEGER NOT NULL, `supportsReasoning` INTEGER NOT NULL, `supportsTools` INTEGER NOT NULL, " +
-                        "`reasoningLevel` TEXT NOT NULL, `temperature` REAL, `sortOrder` INTEGER NOT NULL, " +
-                        "PRIMARY KEY(`id`), " +
-                        "FOREIGN KEY(`profileId`) REFERENCES `provider_profiles`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
-                )
-                db.execSQL(
-                    "CREATE INDEX IF NOT EXISTS `index_provider_models_profileId_sortOrder` " +
-                        "ON `provider_models` (`profileId`, `sortOrder`)",
-                )
-
-                val profileByGroupKey = LinkedHashMap<String, String>()
-                val orderByProfile = HashMap<String, Int>()
-                db.query(
-                    "SELECT id, name, provider, baseUrl, apiKey, model, contextLength, maxOutputTokens, " +
-                        "supportsReasoning, reasoningLevel, temperature, updatedAt FROM model_presets ORDER BY updatedAt DESC",
-                ).use { c ->
-                    while (c.moveToNext()) {
-                        val oldId = c.getString(0)
-                        val oldName = c.getString(1)
-                        val provider = c.getString(2)
-                        val baseUrl = c.getString(3)
-                        val apiKeyEnc = c.getString(4)
-                        val modelId = c.getString(5)
-                        val contextLength = c.getInt(6)
-                        val maxOutputTokens = c.getInt(7)
-                        val supportsReasoning = c.getInt(8)
-                        val reasoningLevel = c.getString(9)
-                        val temperature: Any? = if (c.isNull(10)) null else c.getDouble(10)
-                        val updatedAt = c.getLong(11)
-
-                        // AES-GCM 每次加密都会生成随机 IV，必须按解密后的明文做归组键（落库仍保留原密文 apiKeyEnc）
-                        val plainApiKey = SecretCipher.decrypt(apiKeyEnc)
-                        val groupKey = "$provider\u0000${baseUrl.trim().trimEnd('/')}\u0000$plainApiKey"
-                        val profileId = profileByGroupKey.getOrPut(groupKey) {
-                            val newProfileId = java.util.UUID.randomUUID().toString()
-                            val profileName = oldName.trim().ifBlank { provider }
-                            db.execSQL(
-                                "INSERT INTO `provider_profiles` (`id`, `name`, `provider`, `baseUrl`, `apiKey`, `modelListAuth`, `updatedAt`) " +
-                                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                arrayOf<Any>(newProfileId, profileName, provider, baseUrl, apiKeyEnc, ModelListAuth.BEARER.name, updatedAt),
-                            )
-                            newProfileId
-                        }
-                        val sortOrder = orderByProfile.getOrDefault(profileId, 0)
-                        orderByProfile[profileId] = sortOrder + 1
-                        val visionInt = if (com.henry.dalapp.agent.ModelCapabilitiesInference.inferVision(modelId.lowercase())) 1 else 0
-                        db.execSQL(
-                            "INSERT INTO `provider_models` (" +
-                                "`id`, `profileId`, `modelId`, `displayName`, `contextLength`, `maxOutputTokens`, " +
-                                "`supportsVision`, `supportsReasoning`, `supportsTools`, `reasoningLevel`, `temperature`, `sortOrder`" +
-                                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
-                            arrayOf<Any?>(
-                                oldId,
-                                profileId,
-                                modelId,
-                                oldName.ifBlank { modelId },
-                                contextLength,
-                                maxOutputTokens,
-                                visionInt,
-                                supportsReasoning,
-                                reasoningLevel,
-                                temperature,
-                                sortOrder,
-                            ),
-                        )
-                    }
-                }
-                db.execSQL("DROP TABLE IF EXISTS `model_presets`")
-            }
-        }
-
-        private val compactionMigration = object : Migration(6, 7) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE messages ADD COLUMN compactionJson TEXT")
-            }
-        }
-
-        internal val sshApprovalMigration = object : Migration(7, 8) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE ssh_environments ADD COLUMN assistantHostKey TEXT")
-            }
-        }
-
-        internal val scheduledTaskMigration = object : Migration(8, 9) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("""CREATE TABLE scheduled_tasks (
-                    id TEXT NOT NULL PRIMARY KEY, revision TEXT NOT NULL, specJson TEXT NOT NULL,
-                    nextAt INTEGER, manualAt INTEGER, baseline TEXT, conversationId TEXT,
-                    FOREIGN KEY(conversationId) REFERENCES conversations(id) ON UPDATE NO ACTION ON DELETE SET NULL)
-                """)
-                db.execSQL("CREATE UNIQUE INDEX index_scheduled_tasks_conversationId ON scheduled_tasks (conversationId)")
-                db.execSQL("""CREATE TABLE task_runs (
-                    id TEXT NOT NULL PRIMARY KEY, taskId TEXT NOT NULL, title TEXT NOT NULL, startedAt INTEGER NOT NULL,
-                    status TEXT NOT NULL, conversationId TEXT, detail TEXT NOT NULL, finishedAt INTEGER, cursor TEXT, pendingNotice TEXT,
-                    FOREIGN KEY(taskId) REFERENCES scheduled_tasks(id) ON UPDATE NO ACTION ON DELETE CASCADE,
-                    FOREIGN KEY(conversationId) REFERENCES conversations(id) ON UPDATE NO ACTION ON DELETE SET NULL)
-                """)
-                db.execSQL("CREATE INDEX index_task_runs_taskId_status ON task_runs (taskId, status)")
-                db.execSQL("CREATE INDEX index_task_runs_conversationId ON task_runs (conversationId)")
-                db.execSQL("CREATE INDEX index_task_runs_startedAt_id ON task_runs (startedAt, id)")
-            }
-        }
-
-        internal val assistantMigration = object : Migration(9, 10) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("""CREATE TABLE local_assistants (
-                    conversationId TEXT NOT NULL PRIMARY KEY, identity TEXT NOT NULL, soul TEXT NOT NULL, memoryKey TEXT NOT NULL,
-                    FOREIGN KEY(conversationId) REFERENCES conversations(id) ON UPDATE NO ACTION ON DELETE CASCADE)
-                """)
-                db.execSQL("CREATE UNIQUE INDEX index_local_assistants_memoryKey ON local_assistants(memoryKey)")
-                db.execSQL("CREATE TABLE assistant_home (singleton INTEGER NOT NULL PRIMARY KEY, user TEXT NOT NULL, seededId TEXT, legacyCleanupPending INTEGER NOT NULL)")
-                db.execSQL("ALTER TABLE memory_docs ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
-                db.execSQL("CREATE INDEX index_memory_docs_scope_path ON memory_docs(scope, path)")
-                createDelegations(db)
-            }
-        }
-
+        // Keep the database name and Room's default strict version check; never reset a device's data here.
         fun build(context: Context): DalappDatabase = Room.databaseBuilder(
             context.applicationContext,
             DalappDatabase::class.java,
             "dalapp.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, localChatMigration, replyVersionMigration,
-            compactionMigration, sshApprovalMigration, scheduledTaskMigration, assistantMigration).build()
+        ).build()
     }
 }

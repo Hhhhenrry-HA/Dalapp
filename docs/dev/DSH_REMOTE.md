@@ -1,10 +1,18 @@
-# 远程模式：接入 DSH
+# DeepSeek Harness 网页接入
 
-最后更新：2026-12-17。本文件记录远程模式第一版（原生协议直连）的实测事实、协议笔记与边界；2026-12-13 确定的长期产品与技术蓝图（远程改以复用官方 DSH Web + Dalapp Mobile UI 插件 + Android 原生外壳为主）见 [BLUEPRINT.md](BLUEPRINT.md) 与 [DECISIONS.md](DECISIONS.md) #16。旧决定的摘要在 [DECISIONS.md](DECISIONS.md) #9、#10、#15。
+## 现行入口与边界
+
+Dalapp 通过 Android WebView 打开设备上的官方 DSH 网页，按需使用移动端插件。入口在「设备管理」的「DSH 网页连接」：首次点「登录 DSH」，以后从已保存的设备列表打开。登录由官方网页与 WebView 的 Cookie 管理；手机保存设备名和根地址，不把启动令牌写进设备记录。设备列表无法读取时，不将其当作空列表或重置；本机助手仍可用，进入 DSH 时可重试。更详细的页面流程见[移动交互规范](MOBILE_UX.md#dsh-网页主路径)。
+
+DSH 设备的会话、执行、审批和模型配置归 DSH 宿主，不进入 Dalapp 的助手列表、聊天记录或便携备份。DSH 登录、手动维护 SSH 和在设备上安装 [Dalapp 服务](ARCHITECTURE.md#dalapp-服务器上的助手2026-12-19)不是同一种连接，也不互授权限。原生 DSH 聊天不再提供；Android 仍保留网页外壳所需的设备管理、登录、通知、下载和插件管理 RPC。
+
+Dalapp 是独立产品，对外称「兼容 DeepSeek Harness」，不把 DSH 当作自己的技术，不要求安装私人 Fork。上游为 [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)（MIT），另有维护者的 [Fork](https://github.com/Hhhhenrry-HA/deepseek-harness)。
+
+现行任务提醒遵循[前后台规则](DECISIONS.md#97-业务通知只在离开应用后发送2026-12-20)和[断线重查规则](DECISIONS.md#100-审批提醒随请求结束断线不算答复2026-12-20)。下列带日期的实验、原生协议调研与发布记录保留作为历史依据；它们不代表当前开发工作区重新测试过，也不是启用已删除入口的教程。
 
 ## 登录与设备切换（2026-12-17）
 
-当前入口见[移动交互规范](MOBILE_UX.md#功能入口与返回)。Android 35 只读模拟器通过临时回环网页验证了新建本机草稿、添加设备、返回本机、重开设备和切回本机的路径。新装调试版在「执行环境」页可直接添加 SSH 服务器或登录 DSH。带有 SSH 配置的签名预览实测取消登录回到执行环境，从远程切回本机后原 SSH 选择和未发送草稿均保留。只验证了入口和设备留存，未用真实令牌或执行配对。下文第一版的模式切换属于早期原生协议界面。
+历史验证：Android 35 只读模拟器通过临时回环网页验证了原入口的新建本机草稿、添加设备、返回本机、重开设备和切回本机。新装调试版当时从「执行环境」进入 SSH 与 DSH。带 SSH 配置的签名预览从远程切回本机后，原草稿和当时的 SSH 选择都保留。只验证了入口和设备留存，未用真实令牌或执行配对；当前路径以上文为准。
 
 ## 任务提醒与文件交付（2026-12-17）
 
@@ -42,13 +50,13 @@ API 35 只读模拟器、Android WebView 124.0.6367.219、Dalapp Debug。页面�
 
 ## 首次连接与增强功能
 
-本地修订（尚未发布）在成功读取目录与设备清单、但所有核心项均未列出当前版本时，首次进入会自动说明当前版本和目录所列版本。可返回对话或重新检查，不显示无效的授权按钮。已装项保留启停和异常信息。关闭说明不会改变维护授权。网络失败时先检查来源和远程连接。
+当设备的 DSH 版本不在插件目录列出的范围内，Dalapp 说明版本差异并允许继续聊天或重新检查，不显示无效的授权按钮。关闭说明不会改变维护授权。网络失败时先检查来源和远程连接。
 
-首次登录或从已有设备升级后，兼容的远程设备会询问是否允许 Dalapp 维护服务。无需删除旧设备或重新配对。点「准备并进入」后，自动安装缺失的移动端体验、工作区、编辑重发与重新生成、上下文压缩模型。选择「稍后再说」仍能聊天；需要时从右上角「更多操作」→「Dalapp 服务」→「授权维护」。Exa 和回复交付在「可选功能」里单独选择。服务设置中可更换来源或停止维护，停止维护不卸载组件。
+首次连接的设备可选择是否授权 Dalapp 维护服务。点「准备并进入」后安装匹配且缺失的推荐组件；选择「稍后再说」仍能聊天，需要时可在「更多操作」→「Dalapp 服务」再授权。Exa 和回复交付在「可选功能」里单独选择。服务设置中可更换来源或停止维护，停止维护不卸载组件。
 
 连接、重新加载页面和切回设备时以真实清单为准。已停用项只在管理菜单中手动启用；主动从 Dalapp 卸载的核心项可以用「修复服务」补回。仅对授权来源中启用且可管理的归档按更高兼容版本更新，其他安装来源不自动接管。服务需处理时，点设备名旁独立的「Dalapp 服务」按钮可直接检查。安装工作区后若原页面尚未读到新配置，先保存草稿，再刷新页面即可在「添加工作区」中创建项目或打开已有目录。详见 [决策 #30](DECISIONS.md#30-远程服务按设备持续维护2026-12-15)。
 
-应用已预置 [dsh-plugins 公开目录](https://raw.githubusercontent.com/Hhhhenrry-HA/dsh-plugins/main/catalog.json)，手机与远程 DSH 都需要能直接访问该来源。需要镜像时可按设备设置来源，构建时也可用 `-PdalappCatalog` 覆盖。新版在同一目录优先读取 `catalog-v2.json`，仅 404 回退 `catalog.json`。授权地址仍为原地址。旧版只读取 `catalog.json`，仅识别列出的版本。两个目录共用归档，部署时先放新归档，保留历史包，再同步两份目录。随包快照来自 v2，下载失败时不依据快照安装。
+应用已预置 [dsh-plugins 公开目录](https://raw.githubusercontent.com/Hhhhenrry-HA/dsh-plugins/main/catalog.json)，手机与远程 DSH 都需要能直接访问该来源。需要镜像时可按设备设置来源，构建时也可用 `-PdalappCatalog` 覆盖。客户端在同一目录优先读取 `catalog-v2.json`，仅 404 回退 `catalog.json`。授权地址仍为原地址。旧版只读取 `catalog.json`，仅识别列出的版本。这是 DSH 插件分发目录的外部格式，不是旧 Dalapp 数据迁移。两个目录共用归档，部署时先放新归档，保留历史包，再同步两份目录。随包快照来自 v2，下载失败时不依据快照安装。
 
 本次从线上原始 v1 目录及所引用的六份归档构建，运行 `python tools/dsh-verify/build-range-feed.py <原始目录> build/range-feed`。脚本核对原包摘要及清单，对三项锁定 rc.1 的插件递增版本并修改引擎范围，其他三包保持原样。后续从插件源码重新构建时须在源清单保留对应引擎范围。
 
@@ -56,9 +64,9 @@ API 35 只读模拟器、Android WebView 124.0.6367.219、Dalapp Debug。页面�
 
 ## Android 体验版与尺寸验证
 
-安装 Debug 后从左上角菜单进入「本机 · 切换设备」→「添加设备」，粘贴手机可访问的 DSH 根地址或登录链接，点「保存并连接」。根地址首次连接时在电脑上核对配对码并批准。连接已有 DSH 无需配置本机模型。基础样式与可选插件职责见 [决策 #26](DECISIONS.md#26-调试包自带远程触控样式2026-12-15)。
+以下是当时 Android 体验版的历史验证结果，不是当前版本的上手步骤。
 
-底部操作与返回规则见 [决策 #27](DECISIONS.md#27-手机输入栏按需展开系统返回不切设备2026-12-15)。要回本机，点设备名所在行右侧的「更多操作」→「本机」。
+当时的体验版从「本机 · 切换设备」→「添加设备」保存根地址或登录链接；根地址首次登录由电脑核对并批准配对。连接 DSH 不需要本机模型。这条旧入口已替换为[现行入口](#现行入口与边界)。当时的基础样式、插件和手势规则见[决策 #26](DECISIONS.md#26-调试包自带远程触控样式2026-12-15)、[决策 #27](DECISIONS.md#27-手机输入栏按需展开系统返回不切设备2026-12-15)。
 
 在下述隔离环境中启用 Android 手势导航，设置 `DALAPP_ZH=1`，不设置 `DALAPP_MOBILE_PLUGIN`，单独运行 `--regression --layout --landscape-ime`。Android 35、WebView 124、浅色中文界面使用长模型名和推理选项。360、701、960、800 CSS px 宽度下，从单行输入卡上沿到 WebView 底部均为 60 CSS px，页面没有横向溢出。360 × 800 的手机占整屏 7.5%，系统手势栏另计。系统键盘弹出后，竖屏和横屏的可视高度分别约 396 和 82 px，编辑器和发送键均可点。手机进入工作区文件列表后，左边缘右划回原会话，再划一次保留远程页面与草稿。测试结束还原窗口尺寸。折叠屏只模拟展开宽度。
 
@@ -148,64 +156,9 @@ rAF 在绘制前触发，长帧峰值有波动。任务期间按相反顺序测�
   - `--dual` 让桌面与 WebView 打开同一预置会话。手机允许一次后标记文件只增加一行，电脑拒绝第二次请求后不再写入。两端审批卡同步关闭，宿主记录两次请求、两次决定和两次工具结果。手机发送流式任务后仅切断其回环转发，电脑收全 40 段，恢复后手机自动补齐，宿主只收到一次该请求。
   - `--files` 通过系统文件选择器多选两份临时 TXT。返回后保留文字且没有自动发送。点一次发送后原会话新增一条用户消息，文字和两份附件的文件名、字节数及 SHA-256 均匹配。合并运行最终只有原会话，含预置消息共五条用户消息。实现依据见 [决策 #24](DECISIONS.md#24-android-远程附件选择2026-12-15)。
 
-## 1. 设定
+## 1. 早期原生实现（已移除）
 
-### 两种运行位置
-
-| | 本机模式 | 远程模式 |
-|---|---|---|
-| 运行在 | 手机 | VPS 或电脑上的 DSH |
-| Agent | Dalapp 自研的轻量 Kotlin Agent（`:core:runtime`） | DSH 本身 |
-| 用途 | 日常聊天、轻量任务（产品形态参照 RikkaHub） | 长任务、开发、自动化、定时任务、子 Agent |
-| 手机离开后 | 停止 | DSH 继续执行，手机回来后恢复结果 |
-
-- **不自研远程 Harness / Agent Server。** 远程能力全部由 DSH 提供。
-- **本机不跑完整 DSH**（即 DSH Go 的路线：PRoot Ubuntu + Node + DSH）。原因：体积几百 MB、启动慢、常驻耗电耗内存、Android 12+ 会清理派生子进程、每次 DSH 升级都要在手机环境里重新验证。手机上本来也跑不稳长任务，这类任务交给 VPS。以后真有需要，可作为第三种运行位置加入，仍走同一个 `DshClient`，地址换成 `127.0.0.1`。
-- 两种模式**统一的是展示和用户操作，不是 Agent 内部实现**。不把 DSH 的消息塞进本地 Room 消息表，也不让 DSH 的工具调用走本地 Agent。
-
-### 身份与署名
-
-- DSH = DeepSeek Harness，MIT。主人维护的 Fork：[Hhhhenrry-HA/deepseek-harness](https://github.com/Hhhhenrry-HA/deepseek-harness)，上游 [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)。
-- Dalapp 是主人的独立产品（Koma-BY-NC-1.0），不把 DSH 说成自己的技术。对外表述用「兼容 DeepSeek Harness」，符合 DSH 的 `BRAND_GUIDELINES.zh.md`；不把 “DeepSeek Harness” 用作产品名。
-- **目标：Dalapp 能连官方 DSH，不强制装主人的 Fork**；Fork 只提供额外增强。
-
-### 接入方式
-
-- 走 DSH Web 使用的 **Remote API**：HTTP RPC + WebSocket 多路复用流。
-- **不用 DSH SDK**（`packages/sdk`）：它通过 stdio JSON-RPC 启动并持有一个 DSH 子进程，连不上已在运行的 VPS 实例。
-- **不用 WebView。**
-- 优先级：① 官方已有能力直接用 → ② 官方缺、确实值得做的移动端能力，写**可选**增强插件 → ③ 插件解决不了才改 Fork 核心。
-- 不依赖社区移动 App 的私有后端插件，不移植它们的 UI 或代码。
-
-### 目标工程结构
-
-```text
-app              组装：依赖图注册、导航、侧栏
-feature/remote   远程模式：连接保存、运行时（RemoteHub）、页面
-core/designsystem  两种模式共用的聊天展示组件（ui/chat）
-dsh-client       DSH 协议：DshRpc（HTTP RPC）、DshLink（自动重连的多路复用流）、
-                 DshTranscript（会话记录归并）、DshInteractions（审批/提问归并）
-```
-
-- 所有 DSH 协议差异只在 `dsh-client` 里处理，页面不直接依赖 DSH 的原始帧。
-- 实例之间协议版本可能不同（App、Fork、官方各自升级），`dsh-client` 要做能力识别和版本判断，不支持的功能明确提示。
-- 远程会话身份 = **运行位置 + sessionId**，不能只用 `sessionId`。切换运行位置后，旧实例迟到的响应（例如审批结果）不能作用到新实例上。
-
-### 已实现：第一版（2026-12-12，`:feature:remote`）
-
-- **用户叫法**：侧栏顶部的模式切换只有「本机」和各台远程 AI（用户起的名字）。「本机」= AI 在手机上运行；它在哪执行命令（本机 / SSH 服务器）是侧栏底部「执行环境」卡片的事，只在本机模式显示。远程模式里 SSH 不出现。产品名 DeepSeek Harness 只出现在「连接远程 AI」页的说明里。
-- **添加连接**：粘贴 `dsh web` 显示的登录地址（带 `?token=`）+ 起名 → 登录换 Cookie → 保存并切换过去。同一地址再次粘贴视为重新登录（更新 Cookie 与名字，不新增）。登录失效时聊天页顶部提示「重新登录」，进同一页粘贴新地址即可。
-- **持久化**（`RemoteConnectionStore`，独立 DataStore 文件 `remote_connections`）：连接列表（名字、地址、Cookie 名、Cookie 值用 Android Keystore 加密）、当前模式、每台上次打开的会话。理由：连接是用户手动添加的长期事实，模式与上次会话是用户选择，重启须恢复。**不存远程会话内容**，它们的唯一事实来源是远程电脑。删除路径：删连接只删本机登录信息；删功能 = 删模块 + `AppGraph` 两项注册 + 该 DataStore 文件。Keystore 被清导致解密失败时服务端会拒绝，按登录失效处理。
-- **运行时所有者**（`RemoteHub`，进程级单例）：只连当前选中的一台；连接期间常驻订阅 `$events`（审批、提问、会话运行状态），只跟随当前打开的会话。切换会话或离开 App 只停止跟随，**只有「停止」按钮会 `session/cancel`**。
-- **发送**：本地先显示「发送中」，`requestId` 在重试时不变，所以网络抖动重发不会让 DSH 执行两次；失败显示原因，可重试或放弃。
-- **重连**：链路断开自动重连；重连后重新 follow（以服务端快照为准，按 `seq` 去重，恢复进行中的流）。`$events` 的运行状态在新 `ready` 时清空，以重新拉取的 `session/list` 为准——断线期间的状态变化不会补发（实测发现：沿用旧值会让「停止」按钮残留）。
-- **界面**：聊天元素（用户气泡、思考卡片、工具胶囊、审批卡片、提示条、生成中指示）抽到 `:core:designsystem` 的 `ui/chat`，本机和远程各自把自己的领域数据适配进去，不共用消息模型。
-- **版本兼容（DSH 0.2.20 与 0.3.0-alpha.1）**：历史翻页统一走两版都有的 `session/page`（`throughSeq = beforeSeq - 1`）；模型目录优先调 `models/catalog`，404 时回退到 0.2.x 的 `session/modelCatalog`。两个版本上 8 项真实实例测试均全通过。
-- **暂不做**：扫码登录、附件、远程文件浏览与终端、后台通知、远程会话改名/删除。
-
-### 连接状态要分清
-
-正在连接 / 正在同步 / 已连接 / 连接中断 / 需要重新配对 / 版本不兼容。「已连接」以第一次成功读到已授权的会话列表为准，不以 socket 连上为准（参考 DSH Mobile）。
+2026-12-12 的原型曾用 Kotlin 直连 DSH Remote API，验证 HTTP RPC、WebSocket 多路复用、对话流和两端审批。它帮助确定服务端会话归属、失联不重复提交以及不依赖私人 Fork 的设计；后来被官方 WebView 路线取代，原生模块、连接存储和测试已从当前代码移除。以下协议记录是当时对 DSH 的观察，不是 Dalapp 当前接口契约或 Android 支持清单。
 
 ## 2. 已验证
 
@@ -221,7 +174,7 @@ dsh-client       DSH 协议：DshRpc（HTTP RPC）、DshLink（自动重连的�
   - Desktop 窗口隐藏此入口，只在 `dsh web` 下可用。
 - 没找到官方原生 Android / iOS 客户端。
 
-### Remote API 能力（读 Fork 源码确认，Android 侧均未接入）
+### 当时从 Fork 源码读到的 Remote API
 
 | 领域 | 已有 | 源码 |
 |---|---|---|
@@ -255,12 +208,7 @@ pnpm exec vitest run packages/api/gateway/tests/gateway-stream.host.spec.ts pack
 
 **环境**：本机单独起一个上游 `@deepseek-ai/dsh@0.3.0-alpha.1` 的 `dsh web`（Node 24.24，`DSH_HOME=E:\dalapp-dshtest\home`，与日常 DSH 数据隔离），监听局域网 IP `192.168.1.6:47811`，模拟手机从非回环地址访问。模型用本地假模型 [mock-llm.mjs](../../tools/dsh-verify/mock-llm.mjs)（OpenAI Chat Completions 流式，关键词触发慢速输出 / 提权审批 / 提问）。没有装任何插件。启动脚本 [start-dsh.ps1](../../tools/dsh-verify/start-dsh.ps1)。
 
-**验证代码**：`dsh-client` 模块的 [LiveDshVerificationTest.kt](../../dsh-client/src/test/kotlin/com/henry/dalapp/dsh/LiveDshVerificationTest.kt)，纯 Kotlin + OkHttp，不经浏览器。默认跳过；设置 `DSH_VERIFY_URL`（`dsh web` 打印的登录地址）后运行：
-
-```powershell
-$env:DSH_VERIFY_URL='http://192.168.1.6:47811/?token=...'; $env:DSH_VERIFY_MODEL='mock/mock-1'
-.\gradlew.bat :dsh-client:test --tests '*LiveDshVerificationTest*'
-```
+**历史验证方式**：当时用 `:dsh-client` 中的原生 JVM 测试探测协议，不经浏览器。该测试已随原生客户端移除；这里仅保留观测结果。
 
 协议细节（端点、帧格式、参数名、源码行号）见 [dsh-protocol-notes.md](dsh-protocol-notes.md)。
 
@@ -287,15 +235,15 @@ $env:DSH_VERIFY_URL='http://192.168.1.6:47811/?token=...'; $env:DSH_VERIFY_MODEL
 - DSH 重启后仍在的待处理审批：未测，按源码待处理请求只在内存（见第 2 节）。
 - 列出待审批：没有一元 `approval/list`；新连接打开 `$events` 时会补发仍在等待的请求，够用。
 
-**实测中发现的协议要点**（写 `dsh-client` 时必须遵守）：
+**当时实测中发现的宿主协议行为**：
 
 - 会话里系统提醒也是 `user/message` 事件，区分真实用户消息要看 `data.source.kind == "user"`。
 - 回合结束看 `turn/end` 事件；`session/state` 的 `running` 在回合间隙会短暂为 false，不能作为结束判断。
 - 审批只在需要时出现：`workspace-write` 下在工作区外写文件**不一定**触发审批（实测直接执行了）；带 `sandbox_permissions` 申请提权的工具调用一定走审批。
 
-**结论**：官方 Remote API 足够支撑远程模式，不需要 Fork，不需要插件。按官方协议继续开发 `dsh-client`；增强插件只考虑「推送通知」和「用户直接写文件」两项，等做到时再定。
+**当时结论**：官方 Remote API 足以验证原生原型，不依赖 Fork 或插件。此结论不作为继续维护原生聊天的依据；现有接入路线见本文开头。
 
-尚未做：Android 模拟器 / 真机上跑（本次在 JVM 上跑同一份 OkHttp 代码）；HTTPS / 反向代理；配对码与扫码登录的原生流程。
+该轮只在 JVM 上运行原生验证，未覆盖 Android、HTTPS／反向代理或原生配对和扫码。Android 官方网页登录和配对验证见上方带日期的记录。
 
 ## 4. 可参考项目
 

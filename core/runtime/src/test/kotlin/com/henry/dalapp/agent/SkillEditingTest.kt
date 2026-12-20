@@ -10,38 +10,19 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.File
 
 class SkillEditingTest {
     @get:Rule val temp = TemporaryFolder()
 
-    private fun oldDocument(directory: File, id: String): File {
-        val sample = checkNotNull(javaClass.getResourceAsStream("/skills-v1/$id.md"))
-        return directory.resolve("$id.md").apply { writeText(sample.bufferedReader().use { it.readText() }.replace("\r\n", "\n")) }
-    }
-
-    @Test fun upgradeReplacesOnlyStockSamplesAndDoesNotReviveRemovedSkills() {
+    @Test fun startersNeverOverwriteExistingDocumentsOrReviveDeletedSkills() {
         val dir = temp.newFolder()
-        oldDocument(dir, "shell-ops")
-        val custom = oldDocument(dir, "writing-polish").apply { appendText("\nMore instructions") }
+        val custom = dir.resolve("deploy-dsh.md").apply { writeText("# Original\n") }
         val prior = custom.readBytes()
         val repository = MarkdownSkillRepository(dir)
-        assertEquals(setOf("writing-polish", "deploy-dsh", "generate-skill"), repository.listSkills().map { it.id }.toSet())
+        assertEquals(setOf("deploy-dsh", "generate-skill"), repository.listSkills().map { it.id }.toSet())
         assertArrayEquals(prior, custom.readBytes())
         repository.listSkills().forEach(repository::deleteSkill)
         assertTrue(MarkdownSkillRepository(dir).listSkills().isEmpty())
-    }
-
-    @Test fun disabledLegacySampleAndUserOwnedStarterIdSurviveUpgrade() {
-        val dir = temp.newFolder()
-        oldDocument(dir, "writing-polish")
-        val existing = oldDocument(dir, "shell-ops")
-        existing.writeText(existing.readText().replace("enabled: true", "enabled: false"))
-        dir.resolve("deploy-dsh.md").writeText("# Original\n")
-        val repo = MarkdownSkillRepository(dir)
-        assertFalse(repo.readSkill("shell-ops")!!.enabled)
-        assertNull(repo.readSkill("writing-polish"))
-        assertEquals("Original", repo.readSkill("deploy-dsh")!!.name)
     }
 
     @Test fun renamePersistsMetadataAndBodyAndRejectsStaleEditorsAndConflicts() {

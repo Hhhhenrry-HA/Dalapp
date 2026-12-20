@@ -2,6 +2,7 @@ package com.henry.dalapp.model
 
 /** The same literal relative path crosses the tool, history receipt and file delivery boundaries. */
 object WorkspacePath {
+    const val MAX_DELIVERY_BYTES = 32L * 1024 * 1024
     const val STAGING_PREFIX = ".dalapp-txn-"
     private val drive = Regex("^[A-Za-z]:")
 

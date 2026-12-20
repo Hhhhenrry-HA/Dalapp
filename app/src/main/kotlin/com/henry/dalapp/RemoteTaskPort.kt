@@ -29,6 +29,7 @@ internal class RemoteTaskPort(
                 for (change in events.receive(message.data.orEmpty())) when (change) {
                     is RemoteTaskNoticeChange.Post -> notifications.post(change.notice.target(), change.notice.kind, change.notice.eventId)
                     is RemoteTaskNoticeChange.Dismiss -> dismiss(change.notice)
+                    is RemoteTaskNoticeChange.Unobserved -> notifications.forgetPendingDevice(deviceKey, change.sessionId)
                 }
             }
         })
@@ -43,6 +44,7 @@ internal class RemoteTaskPort(
     fun close() {
         if (closed) return
         closed = true
+        notifications.forgetPendingDevice(deviceKey)
         if (transferred) runCatching { local.postMessage(WebMessage("stop")) } else remote.close()
         local.close()
     }

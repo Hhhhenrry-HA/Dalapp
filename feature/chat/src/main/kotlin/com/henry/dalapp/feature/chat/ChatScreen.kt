@@ -140,6 +140,9 @@ private val ChatContentMaxWidth = DalappSpacing.ContentMaxWidth
 private val ChatPageGutter = DalappSpacing.Page
 private val ChatTouchTarget = DalappSpacing.TouchTarget
 
+private fun List<AgentMessage>.questionBefore(index: Int): AgentMessage? =
+    subList(0, index).lastOrNull { it.role == MessageRole.USER }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
@@ -161,7 +164,6 @@ fun ChatScreen(
     onOpenSkills: () -> Unit,
     onResubmit: (String, String, () -> Unit) -> Unit,
     onOpenConversation: (String) -> Unit,
-    onConnectComputer: (() -> Unit)?,
     readingPositions: ChatReadingPositions,
     onTranslateMessage: (AgentMessage) -> Unit,
     onDeleteMessage: (String) -> Unit,
@@ -214,15 +216,10 @@ fun ChatScreen(
             profile.models.firstOrNull { it.id == compactionPresetId }?.let(profile::toPreset)
         }
     }
-    val summaryActive = remember(state.messages) { HistoryProjector.currentCheckpoint(state.messages) != null }
-    val hasEarlierTurns = remember(state.messages) {
-        val history = HistoryProjector.activeSlice(state.messages).filter(HistoryProjector::isRecord)
-        history.indexOfLast { it.role == MessageRole.USER } > 0
-    }
-    val canDelete = !state.isGenerating && !state.saving && !state.isCompacting
-    val canSubmit = isAssistant && canDelete && !scheduledElsewhere && state.activePreset != null
+    val canDelete = isAssistant && !state.isGenerating && !state.saving && !state.isCompacting
+    val canSubmit = canDelete && !scheduledElsewhere && state.activePreset != null
     val latestReplaceable = remember(state.messages) { com.henry.dalapp.storage.latestReplaceableQuestion(state.messages)?.id }
-    val canTranslate = state.activePreset != null && state.translatingMessageId == null
+    val canTranslate = isAssistant && state.activePreset != null && state.translatingMessageId == null
     var regenerate by remember(draft) { mutableStateOf<AgentMessage?>(null) }
     var deleting by remember(draft) { mutableStateOf<AgentMessage?>(null) }
     val focusManager = LocalFocusManager.current
@@ -298,23 +295,18 @@ fun ChatScreen(
         if (state.draftInsertion != null && !draft.saving) onConsumeDraftInsertion(draft)
     }
 
-    // Ordinary text deltas don't invalidate receipt matching for the entire conversation.
-    val toolDraft = state.streamingMessage?.takeIf { it.toolCalls.isNotEmpty() }
-    val timeline = remember(state.messages, toolDraft) {
-        ToolTimeline(if (toolDraft == null) state.messages else state.messages + toolDraft)
-    }
+    val draftCommitted = rememberDraftCommitted(state.messages, state.streamingMessage?.id)
+    val timeline = rememberTranscript(state.messages, state.streamingMessage.takeUnless { draftCommitted })
+    val displayMessages = timeline.rows
     val delegationSnapshot = remember(conversation.id, state.delegations, state.activities) {
         DelegationSnapshot(conversation.id, state.delegations, state.activities)
-    }
-    val displayMessages = remember(timeline, state.streamingMessage) {
-        if (state.streamingMessage != null && toolDraft == null) timeline.rows + state.streamingMessage else timeline.rows
     }
 
     val navigation = rememberMessageNavigation(
         conversationId = state.currentConversation?.id,
-        messages = displayMessages,
         timeline = timeline,
         positions = readingPositions,
+        turnFinished = state.runId == null,
         autoScroll = state.settings.autoScroll,
         searchMessageId = state.media.jumpToMessageId,
         onSearchLanded = onConsumeJumpTarget,
@@ -347,14 +339,6 @@ fun ChatScreen(
                         onOpenActivity = currentActivity?.conversationId?.takeIf { it != conversation.id }?.let { id ->
                             { leaveEditing(); onOpenConversation(id) }
                         },
-                        workspaceLabel = stringResource(
-                            when {
-                                !state.workspaceStatus.ready -> R.string.chat_manual_workspace
-                                state.isGenerating || state.saving -> R.string.chat_next_default_workspace
-                                else -> R.string.chat_default_workspace
-                            },
-                            state.workspaceStatus.name,
-                        ),
                         compact = compactHeight,
                         onOpenDrawer = { leaveEditing(); onOpenDrawer() },
                         onWorkspaceClick = { leaveEditing(); onOpenWorkspace() },
@@ -390,7 +374,6 @@ fun ChatScreen(
                         if (displayMessages.isEmpty() && isAssistant) {
                             ChatWelcome(
                                 hasPreset = state.activePreset != null,
-                                onConnectComputer = onConnectComputer,
                                 onConfigureModel = { leaveEditing(); onOpenPresets() },
                                 onInsertSuggestion = draft::insert,
                             )
@@ -407,7 +390,7 @@ fun ChatScreen(
                                       label = "jumpHighlight",
                                   )
                                   Box(Modifier.background(highlightColor, RoundedCornerShape(16.dp))) {
-                                    val activity = remember(timeline, msg.id, state.isGenerating, state.runningToolCall, state.pendingApproval) {
+                                    val activity = remember(timeline.activityKey(msg.id), msg.id, state.isGenerating, state.runningToolCall, state.pendingApproval) {
                                         timeline.activity(msg, state.isGenerating, state.runningToolCall?.id, state.pendingApproval?.call?.id)
                                     }
                                     val prelude = timeline.prelude(msg)
@@ -453,7 +436,7 @@ fun ChatScreen(
                                             retry = state.retry.takeIf { msg.isStreaming },
                                             toolContent = {
                                                 val projected = remember(activity) { DelegationActivity(activity) }
-                                                projected.otherTools?.let { ToolActivityBar(it, { navigation.followEnd = false }, saveImage) }
+                                                projected.otherTools?.let { ToolActivityBar(it, { navigation.followEnd = false }, saveImage, state.workspaceStatus?.rootPath) }
                                                 if (projected.cards.isNotEmpty() && projected.otherTools != null) Spacer(Modifier.height(8.dp))
                                                 DelegationCards(projected.cards, delegationSnapshot,
                                                     onOpenRecipient = { id -> leaveEditing(); onOpenConversation(id) }, onSaveImage = saveImage)
@@ -462,7 +445,7 @@ fun ChatScreen(
                                                 }
                                             },
                                             canBranch = canSubmit && latestReplaceable != null &&
-                                                displayMessages.take(index).findLast { it.role == MessageRole.USER }?.id == latestReplaceable,
+                                                displayMessages.questionBefore(index)?.id == latestReplaceable,
                                             canDelete = canDelete,
                                             canTranslate = canTranslate,
                                             actionsExpanded = expandedActionMessageId == msg.id && !msg.isStreaming,
@@ -477,7 +460,7 @@ fun ChatScreen(
                                             onSpeak = { onToggleSpeak(msg) },
                                             onRegenerate = {
                                                 expandedActionMessageId = null
-                                                regenerate = displayMessages.take(index).lastOrNull { it.role == MessageRole.USER }
+                                                regenerate = displayMessages.questionBefore(index)
                                             },
                                             onTranslate = {
                                                 expandedActionMessageId = null
@@ -493,7 +476,7 @@ fun ChatScreen(
 
                                         MessageRole.NOTICE -> {
                                             val question = if (msg.isError && index == displayMessages.lastIndex) {
-                                                displayMessages.take(index).lastOrNull { it.role == MessageRole.USER }
+                                                displayMessages.questionBefore(index)
                                             } else null
                                             NoticeBanner(msg, if (canSubmit && question?.id == latestReplaceable) question else null,
                                                 onRetry = { regenerate = it },
@@ -502,6 +485,7 @@ fun ChatScreen(
 
                                         MessageRole.TOOL -> ToolActivityBar(
                                             activity = requireNotNull(activity),
+                                            workspaceRoot = state.workspaceStatus?.rootPath,
                                             onInspect = { navigation.followEnd = false },
                                             onSaveImage = saveImage,
                                         )
@@ -518,7 +502,7 @@ fun ChatScreen(
                 AnimatedVisibility(visible = state.pendingApproval != null) {
                     state.pendingApproval?.let { approval -> key(conversation.id) {
                         ToolApprovalInlineCard(
-                            approval = approval,
+                            approvalKey = approval, call = approval.call, preview = approval.preview,
                             compact = compactHeight,
                             onOpenDetails = leaveEditing,
                             onApprove = { leaveEditing(); onResolveApproval(approval, true) },
@@ -527,7 +511,9 @@ fun ChatScreen(
                     } }
                 }
 
-                if (!isAssistant) HistoryControls(draft, state.isGenerating || state.isCompacting, onStop)
+                if (!isAssistant && (state.isGenerating || state.isCompacting)) {
+                    TextButton(onClick = onStop) { Text(stringResource(R.string.local_tasks_stop)) }
+                }
                 draft.error?.let { error ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(error, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -640,14 +626,18 @@ fun ChatScreen(
                     onBack = { showCompactionModelPicker = false },
                 )
             } else {
+                val hasEarlierTurns = remember(state.messages) {
+                    val history = HistoryProjector.activeSlice(state.messages)
+                    history.indexOfLast { it.role == MessageRole.USER } > history.indexOfFirst(HistoryProjector::isRecord)
+                }
                 ContextUsageSheet(
                     contextUsage = contextUsage,
+                    cache = remember(state.messages) { conversationCache(state.messages) },
                     inputLimit = contextLimit,
                     trigger = contextTrigger,
                     activePreset = activePreset,
                     separatePreset = separatePreset,
                     followsChatModel = compactionPresetId == null,
-                    summaryActive = summaryActive,
                     canCompact = canSubmit && hasEarlierTurns,
                     autoPercent = autoPercent,
                     onChooseThreshold = onChooseThreshold,
@@ -746,7 +736,6 @@ private fun FloatingTopBar(
     assistant: Boolean,
     activity: AssistantActivity?,
     onOpenActivity: (() -> Unit)?,
-    workspaceLabel: String,
     compact: Boolean,
     onOpenDrawer: () -> Unit,
     onWorkspaceClick: () -> Unit,
@@ -757,7 +746,8 @@ private fun FloatingTopBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(onClick = onOpenDrawer, modifier = Modifier.size(ChatTouchTarget)) {
-            Icon(Icons.Rounded.Menu, contentDescription = "打开菜单")
+            if (assistant) Icon(Icons.Rounded.Menu, contentDescription = "打开菜单")
+            else Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.task_journal_back))
         }
 
         Column(
@@ -778,21 +768,21 @@ private fun FloatingTopBar(
             )
             val statusLine: @Composable () -> Unit = {
                 if (assistant || activity != null) AssistantWorkStatus(activity, maxLines = if (compact) 1 else 2)
-                else Text(stringResource(R.string.assistant_history_caption), style = MaterialTheme.typography.labelMedium,
+                else Text(stringResource(R.string.task_journal_caption), style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (onOpenActivity != null) {
                 Row(Modifier.clip(RoundedCornerShape(12.dp))
-                    .clickable(role = Role.Button, onClickLabel = stringResource(R.string.local_tasks_open_chat), onClick = onOpenActivity)
+                    .clickable(role = Role.Button, onClickLabel = stringResource(R.string.local_tasks_open_result), onClick = onOpenActivity)
                     .heightIn(min = ChatTouchTarget), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f, fill = false)) { statusLine() }
                     Icon(Icons.Rounded.ChevronRight, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             } else statusLine()
         }
-        IconButton(onClick = onWorkspaceClick, modifier = Modifier.size(ChatTouchTarget)) {
-            Icon(Icons.Rounded.FolderOpen, contentDescription = workspaceLabel)
-        }
+        if (assistant) IconButton(onClick = onWorkspaceClick, modifier = Modifier.size(ChatTouchTarget)) {
+            Icon(Icons.Rounded.FolderOpen, contentDescription = stringResource(R.string.assistant_open_files, title))
+        } else Spacer(Modifier.size(ChatTouchTarget))
     }
 }
 
@@ -1033,27 +1023,29 @@ private fun NoticeBanner(
     }
 }
 
-/** 本机工具审批 → 共用审批卡。 */
+/** Both hosts present the exact prepared action; only the host owns the approval response. */
 @Composable
-private fun ToolApprovalInlineCard(
-    approval: PendingApproval,
+internal fun ToolApprovalInlineCard(
+    approvalKey: Any,
+    call: com.henry.dalapp.agent.ToolCall,
+    preview: kotlinx.serialization.json.JsonObject?,
+    hostedTarget: String? = null,
     compact: Boolean,
     onOpenDetails: () -> Unit,
     onApprove: () -> Unit,
     onDecline: () -> Unit,
 ) {
-    val call = approval.call
     val args = remember(call) { call.argumentsJson.toolJson() }
-    val preview = approval.preview
     val localMemory = isLocalMemoryTool(call.name, args, preview)
     val target = remember(call.name, args, preview) { workspaceToolTarget(call.name, args, preview) }
-    val workspaceLabel = target?.label() ?: if (isWorkspaceTool(call.name) && !localMemory) {
+    val workspaceLabel = hostedTarget ?: target?.label() ?: if (isWorkspaceTool(call.name) && !localMemory) {
         stringResource(R.string.tool_workspace_unrecorded)
     } else null
     val action = toolAction(call.name, localMemory)
     val proposal = remember(call) { skillProposal(call) }
     val profile = preview?.takeIf { call.name == UpdateProfileTool.TOOL_NAME }
     val delegation = (preview ?: args)?.takeIf { call.name == DELEGATE_TASK_TOOL }
+    val commandScope = com.henry.dalapp.host.CommandScope.entries.firstOrNull { it.name == delegation?.text("commandScope") }
     val file = remember(call, args, preview) { args?.let { fileApprovalPreview(call.name, it, preview) } }
     val shell = call.name == ToolNames.SHELL
     val title = when {
@@ -1066,10 +1058,17 @@ private fun ToolApprovalInlineCard(
         call.name == com.henry.dalapp.tasks.SCHEDULE_TASK && preview != null -> taskChangePreview(preview)
         delegation != null -> listOfNotNull(
             when (delegation.text("approval")) {
-                ApprovalMode.AUTO.name.lowercase() -> stringResource(R.string.assistant_delegate_confirm_auto)
+                ApprovalMode.AUTO.name.lowercase() -> stringResource(if (commandScope == null) R.string.assistant_delegate_confirm_auto
+                    else R.string.assistant_delegate_host_auto)
                 ApprovalMode.ASK.name.lowercase() -> stringResource(R.string.assistant_delegate_confirm_ask)
                 else -> null
             },
+            commandScope?.let { stringResource(R.string.hosted_tasks_command_scope, stringResource(it.label)) },
+            if (commandScope != null && commandScope != com.henry.dalapp.host.CommandScope.OFF) {
+                stringResource(if (delegation.text("commandApproval") == ApprovalMode.AUTO.name) R.string.hosted_commands_auto
+                    else R.string.hosted_commands_ask)
+            } else null,
+            if (commandScope == com.henry.dalapp.host.CommandScope.ACCOUNT) stringResource(R.string.hosted_commands_account_detail) else null,
             delegation.text("title")?.let { stringResource(R.string.assistant_delegate_confirm_task, it) },
             delegation.text("task"),
         ).joinToString("\n\n")
@@ -1104,10 +1103,10 @@ private fun ToolApprovalInlineCard(
         else -> call.argumentsJson
     }
     val hasFullRequest = file != null || (shell && args != null)
-    val remoteReview = target != null && target.id != LOCAL_WORKSPACE_ID
+    val remoteReview = hostedTarget != null || target != null && target.id != LOCAL_WORKSPACE_ID
     val reviewInDialog = delegation != null || proposal != null || profile != null || remoteReview || call.name == com.henry.dalapp.tasks.SCHEDULE_TASK
-    var showDetails by remember(approval) { mutableStateOf(reviewInDialog) }
-    var rawRequest by remember(approval, showDetails) { mutableStateOf(false) }
+    var showDetails by remember(approvalKey) { mutableStateOf(reviewInDialog) }
+    var rawRequest by remember(approvalKey, showDetails) { mutableStateOf(false) }
     if (compact || reviewInDialog) {
         FilledTonalButton(onClick = { onOpenDetails(); showDetails = true }, modifier = Modifier.heightIn(min = ChatTouchTarget)) {
             Text(stringResource(R.string.tool_file_waiting, title), maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1123,7 +1122,7 @@ private fun ToolApprovalInlineCard(
     if (showDetails) {
         AlertDialog(
             onDismissRequest = { showDetails = false },
-            title = { Text(if (remoteReview) action else title) },
+            title = { Text(if (remoteReview && delegation == null) action else title) },
             text = {
                 if (!hasFullRequest || args == null) {
                     Column(Modifier.verticalScroll(rememberScrollState())) {

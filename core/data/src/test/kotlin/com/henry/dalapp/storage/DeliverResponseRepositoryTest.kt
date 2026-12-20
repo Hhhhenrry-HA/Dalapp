@@ -5,12 +5,9 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
-import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.DeliverResponseConfig
 import com.henry.dalapp.agent.DeliverResponseProtocol
-import com.henry.dalapp.agent.MarkdownSkillRepository
 import com.henry.dalapp.agent.MessageRole
-import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.ToolReceipts
@@ -43,8 +40,8 @@ class DeliverResponseRepositoryTest {
         val root = context.cacheDir.resolve("deliver-response-test")
         repo = DalappRepository(
             db,
-            MarkdownMemoryRepository(root.resolve("memory"), db.memoryDao()),
-            MarkdownSkillRepository(root.resolve("skills")),
+            AssistantDirectories(root.resolve("assistants"), db.memoryDao()),
+            root.resolve("skills"),
             AppPreferencesStore(context),
             AttachmentStore(root.resolve("attachments")),
         )
@@ -71,7 +68,7 @@ class DeliverResponseRepositoryTest {
     @Test
     fun regenerationConcludedByDeliverResponsePromotesDraftAndArchivesPriorReply() = runTest {
         val question = AgentMessage(role = MessageRole.USER, content = "Write a brief")
-        val id = repo.saveQuestion(null, question, "title", "model", ReasoningLevel.AUTO, ApprovalMode.ASK, "workspace")
+        val id = repo.saveQuestion(repo.ensureAssistant(), question, "model")
         val oldReply = AgentMessage(role = MessageRole.ASSISTANT, content = "Old plain reply")
         repo.commitReply(id, oldReply)
 
@@ -113,7 +110,7 @@ class DeliverResponseRepositoryTest {
     @Test
     fun searchFindsDeliveredBodyIgnoresPreludeAndDeleteCleansPairedPrelude() = runTest {
         val question = AgentMessage(role = MessageRole.USER, content = "Question")
-        val id = repo.saveQuestion(null, question, "title", "model", ReasoningLevel.AUTO, ApprovalMode.ASK, "workspace")
+        val id = repo.saveQuestion(repo.ensureAssistant(), question, "model")
         val prelude = DeliverResponseProtocol.buildPreludeMessages(random = Random(4), callPrefix = "srch1234", now = 3000L)
         repo.appendPrelude(id, prelude)
         val deliverCall = ToolCall(
@@ -154,7 +151,7 @@ class DeliverResponseRepositoryTest {
         val plain = AgentMessage(role = MessageRole.ASSISTANT, content = "普通答复 $body", createdAt = 4)
         val user = AgentMessage(role = MessageRole.USER, content = "用户原文 $body", createdAt = 5)
         val misleading = AgentMessage(role = MessageRole.USER, content = "100XXdone", createdAt = 6)
-        insertSearchHistory("search-escapes", listOf(
+        val owner = insertSearchHistory("Search escapes", listOf(
             older, failed, deliverySearchReceipt(ToolOutcomeStatus.FAILED), deliverySearchReceipt(),
             current, AgentMessage(role = MessageRole.NOTICE, content = "not a batch boundary"), deliverySearchReceipt(),
             plain, user, misleading,
@@ -170,9 +167,9 @@ class DeliverResponseRepositoryTest {
 
         // A previously missing receipt must become visible on the next search, not be cached across reads.
         val newDelivery = deliverySearchMessage("new", "fresh delivery", createdAt = 7)
-        repo.appendMessage("search-escapes", newDelivery)
+        repo.appendMessage(owner, newDelivery)
         assertTrue(repo.searchMessages("fresh delivery").isEmpty())
-        repo.appendMessage("search-escapes", deliverySearchReceipt())
+        repo.appendMessage(owner, deliverySearchReceipt())
         assertEquals(listOf(newDelivery.id), repo.searchMessages("fresh delivery").map { it.messageId })
     }
 
@@ -195,9 +192,10 @@ class DeliverResponseRepositoryTest {
         assertEquals(matching.asReversed().take(40).map { it.id }, hits.map { it.messageId })
     }
 
-    private suspend fun insertSearchHistory(id: String, messages: List<AgentMessage>) {
-        db.conversationDao().startConversation(ConversationEntity(id = id, title = id),
-            messages.mapIndexed { index, message -> message.toEntity(id, index * 2) })
+    private suspend fun insertSearchHistory(name: String, messages: List<AgentMessage>): String {
+        val owner = repo.createAssistant(name)
+        messages.forEachIndexed { index, message -> db.conversationDao().upsertMessage(message.toEntity(owner, index * 2)) }
+        return owner
     }
 
     private fun deliverySearchMessage(id: String, body: String, createdAt: Long) = AgentMessage(

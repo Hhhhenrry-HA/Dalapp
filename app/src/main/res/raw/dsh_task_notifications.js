@@ -32,13 +32,19 @@
     function observe(carrier, sessionId) {
       const streamId = 'session-' + ++streamSerial;
       sessions.set(sessionId, streamId);
-      observers.set(streamId, sessionId);
+      observers.set(streamId, {sessionId});
       control(carrier, 'open', streamId, 'session/observeState', {request: {sessionId}});
     }
-    function forget(streamId) {
-      const sessionId = observers.get(streamId);
+    // Keep only the IDs we need to recheck after losing a live observation, not its old decisions.
+    const recheck = new Set();
+    function forget(streamId, disconnected = false) {
+      const {sessionId, kinds} = observers.get(streamId);
       observers.delete(streamId);
       sessions.delete(sessionId);
+      if (kinds) {
+        recheck.add(sessionId);
+        if (!disconnected) send({type: 'unobserved', sessionId});
+      }
     }
     // This RPC discovers running sessions without joining the approval waterfall.
     async function discover(carrier) {
@@ -58,7 +64,8 @@
             frame.type !== 'server-response' || frame.rpcId !== rpcId || frame.result?.ok !== true ||
             !Array.isArray(frame.result.value?.items)) return;
         for (const item of frame.result.value.items) {
-          if (item?.running === true && typeof item.sessionId === 'string' && !sessions.has(item.sessionId)) {
+          if (typeof item?.sessionId === 'string' && !sessions.has(item.sessionId) &&
+              (item.running === true || recheck.has(item.sessionId))) {
             observe(carrier, item.sessionId);
           }
         }
@@ -82,17 +89,25 @@
         discover(carrier);
       };
       carrier.onmessage = message => {
-        if (stopped || typeof message.data !== 'string') return;
+        if (stopped || carrier !== socket || carrier.readyState !== WebSocket.OPEN || typeof message.data !== 'string') return;
         let frame;
         try { frame = JSON.parse(message.data); } catch { return; }
         if (!frame) return;
         const {streamId, value: item} = frame;
-        const sessionId = observers.get(streamId);
-        if (sessionId !== undefined) {
+        const observer = observers.get(streamId);
+        if (observer) {
           if (frame.type === 'end' || frame.type === 'error') forget(streamId);
-          if (frame.type === 'item' && Array.isArray(item?.pendingInput) && Number.isSafeInteger(item.cursor)) {
-            const pending = item.pendingInput.filter(kind => kind === 'approval' || kind === 'question');
-            send({type: 'pending', sessionId, cursor: item.cursor, pending});
+          if (frame.type === 'item' && Array.isArray(item?.pendingInput) &&
+              item.pendingInput.every(kind => typeof kind === 'string') && Number.isSafeInteger(item.cursor)) {
+            recheck.delete(observer.sessionId);
+            // The first snapshot must also clear stale requests after reconnect. Token updates
+            // with the same pending kinds need no WebView message or Android notification work.
+            const pending = ['approval', 'question'].filter(kind => item.pendingInput.includes(kind));
+            const kinds = pending.join(',');
+            if (observer.kinds !== kinds) {
+              send({type: 'pending', sessionId: observer.sessionId, cursor: item.cursor, pending});
+              observer.kinds = kinds;
+            }
             if (item.running === false && pending.length === 0) {
               control(carrier, 'cancel', streamId);
               forget(streamId);
@@ -108,11 +123,11 @@
         } else if (item.type === 'changed') sendCompletion('changed', item.state);
       };
       carrier.onclose = () => {
+        if (stopped || carrier !== socket) return;
         clearTimeout(discovery);
         request?.abort();
-        sessions.clear();
-        observers.clear();
-        if (stopped) return;
+        for (const streamId of observers.keys()) forget(streamId, true);
+        send({type: 'disconnected'});
         reconnect = setTimeout(connect, retry);
         retry = Math.min(retry * 2, 30000);
       };

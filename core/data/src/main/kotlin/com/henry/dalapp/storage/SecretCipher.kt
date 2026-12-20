@@ -21,10 +21,12 @@ object SecretCipher {
     private const val IV_LENGTH = 12
     private const val TAG_BITS = 128
 
-    private fun getOrCreateKey(): SecretKey {
+    @Synchronized
+    private fun key(create: Boolean): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
         if (existing != null) return existing
+        check(create) { "Stored credential key is unavailable" }
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         val spec = KeyGenParameterSpec.Builder(
@@ -40,9 +42,9 @@ object SecretCipher {
     }
 
     fun encrypt(plainText: String): String {
-        if (plainText.isEmpty() || plainText.startsWith(PREFIX)) return plainText
+        if (plainText.isEmpty()) return plainText
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        cipher.init(Cipher.ENCRYPT_MODE, key(create = true))
         val iv = cipher.iv
         val ciphertext = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
         val combined = ByteArray(iv.size + ciphertext.size)
@@ -52,15 +54,12 @@ object SecretCipher {
     }
 
     fun decrypt(stored: String): String {
-        if (stored.isEmpty() || !stored.startsWith(PREFIX)) return stored
-        return runCatching {
-            val combined = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
-            if (combined.size <= IV_LENGTH) return ""
-            val iv = combined.copyOfRange(0, IV_LENGTH)
-            val ciphertext = combined.copyOfRange(IV_LENGTH, combined.size)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(TAG_BITS, iv))
-            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
-        }.getOrDefault("")
+        if (stored.isEmpty()) return stored
+        require(stored.startsWith(PREFIX)) { "Invalid stored credential format" }
+        val combined = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
+        require(combined.size > IV_LENGTH + TAG_BITS / 8) { "Truncated stored credential" }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key(create = false), GCMParameterSpec(TAG_BITS, combined, 0, IV_LENGTH))
+        return String(cipher.doFinal(combined, IV_LENGTH, combined.size - IV_LENGTH), Charsets.UTF_8)
     }
 }

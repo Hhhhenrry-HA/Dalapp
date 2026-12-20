@@ -24,19 +24,11 @@ object ToolNames {
     const val MOVE = "move"
     const val DELETE = "delete"
     const val SHELL = "shell"
-
-    // Stored tool calls still need labels and output links. These are never registered for execution.
-    const val EDIT = "edit"
-    const val LIST_DIR = "list_dir"
-    const val MEMORY_LIST = "memory_list"
-    const val MEMORY_READ = "memory_read"
-    const val MEMORY_WRITE = "memory_write"
-    const val MEMORY_SEARCH = "memory_search"
 }
 
 enum class EnvironmentKind(val labelZh: String) {
     LOCAL_WORKSPACE("本机工作区"),
-    LOCAL_LINUX("本机 Ubuntu"),
+    SERVER_WORKSPACE("服务器工作区"),
     SSH_REMOTE("远程 SSH"),
 }
 
@@ -61,7 +53,7 @@ interface WorkspacePort {
         val workspace = RunFiles(files)
         val documents = memory?.let(::RunFiles)
         return fileDefinitions(memory != null, images != null).map {
-            FileTool(it, workspace, documents, images, status.kind == EnvironmentKind.LOCAL_WORKSPACE)
+            FileTool(it, workspace, documents, images, status.kind.outputField)
         }
     }
 }
@@ -85,7 +77,7 @@ private class FileTool(
     private val workspace: RunFiles,
     private val memory: RunFiles?,
     private val images: ImageSnapshot?,
-    private val local: Boolean,
+    private val outputField: String?,
 ) : AgentTool {
     private val name get() = definition.name
     private val fields = definition.parametersSchema.getValue("properties").jsonObject.keys
@@ -112,8 +104,8 @@ private class FileTool(
                                 result(scope, buildJsonObject {
                                     for ((key, value) in mutation.receipt) put(key, value)
                                     if (warning != null) put("warning", warning)
-                                    if (local && scope == WORKSPACE_SCOPE && mutation.outputs.isNotEmpty()) {
-                                        put(LOCAL_WORKSPACE_OUTPUTS, JsonArray(mutation.outputs.map(::JsonPrimitive)))
+                                    if (outputField != null && scope == WORKSPACE_SCOPE && mutation.outputs.isNotEmpty()) {
+                                        put(outputField, JsonArray(mutation.outputs.map(::JsonPrimitive)))
                                     }
                                 })
                             }

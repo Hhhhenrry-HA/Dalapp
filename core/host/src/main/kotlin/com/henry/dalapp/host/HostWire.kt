@@ -8,7 +8,9 @@ import kotlinx.serialization.json.Json
 
 /** One request and one response per authenticated SSH exec. Only ping is public. */
 object HostWire {
-    val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
+    const val VERSION = 3
+    const val MAX_WAIT_MILLIS = 12_000
+    val json = Json { encodeDefaults = true }
 }
 
 @Serializable
@@ -30,19 +32,42 @@ data class HostRequest(
     val revision: Long = 0,
     val provider: ProviderProfile? = null,
     val issuer: String = "",
+    val version: Int = HostWire.VERSION,
+    // Exclusive message cursors; neither means the most recent page.
+    val after: Long? = null,
+    val before: Long? = null,
+    val changeToken: String = "",
+    val waitMillis: Int = 0,
+    val download: HostFileRequest? = null,
+    val task: HostTask? = null,
+    val commands: HostCommands? = null,
+    val modelGrant: HostModelGrant? = null,
 ) {
     override fun toString() = "HostRequest(action=$action)"
 }
+
+/** Bind a new admission to the shared service shown at confirmation, even if a model ID is reused. */
+@Serializable
+data class HostModelGrant(val serviceId: String, val revision: Long)
 
 @Serializable
 data class HostReply(
     val ok: Boolean,
     val error: String = "",
     val serverId: String = "",
-    val version: Int = 1,
+    val version: Int = HostWire.VERSION,
     val protocols: List<String> = emptyList(),
     val assistants: List<HostAssistant> = emptyList(),
     val messages: List<AgentMessage> = emptyList(),
+    val firstSequence: Long = 0,
+    val lastSequence: Long = 0,
+    val hasEarlier: Boolean = false,
+    val hasLater: Boolean = false,
+    val changeToken: String = "",
+    val draft: AgentMessage? = null,
+    val file: HostFileChunk? = null,
+    val tasks: List<HostTask> = emptyList(),
+    val taskRuns: List<HostRun> = emptyList(),
     val run: HostRun? = null,
     val revision: Long = 0,
 )
@@ -56,6 +81,19 @@ data class HostAssistant(
     val active: HostRun? = null,
     val identity: String = "",
     val soul: String = "",
+    val commands: HostCommands = HostCommands(),
+    val revision: Long = 0,
+)
+
+@Serializable
+enum class CommandScope { OFF, WORKSPACE, ACCOUNT }
+
+/** A grant belongs to one assistant. Neither its model nor general tool mode can grant command execution. */
+@Serializable
+data class HostCommands(
+    val scope: CommandScope = CommandScope.OFF,
+    val approval: ApprovalMode = ApprovalMode.ASK,
+    val revision: Long = 0,
 )
 
 @Serializable
@@ -65,7 +103,11 @@ data class HostRun(
     val detail: String = "",
     val approvalId: String = "",
     val preview: String = "",
+    val approvalCall: com.henry.dalapp.agent.ToolCall? = null,
     val issuer: String = "",
     val done: Int = 0,
     val total: Int = 0,
+    val taskId: String = "",
+    val taskTitle: String = "",
+    val startedAt: Long = 0,
 )

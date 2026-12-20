@@ -8,7 +8,9 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 
 @Serializable
@@ -77,10 +79,15 @@ internal class WebDeviceStore(private val preferences: DataStore<Preferences>) {
     }
 }
 
-// The old `offered` bit was written even without a visible prompt. It is not a user decision.
-private val bookReader = Json { ignoreUnknownKeys = true }
-internal fun readDeviceBook(value: String): DeviceBook = bookReader.decodeFromString(value)
-private fun Preferences.deviceBook(): DeviceBook = this[deviceBookKey]?.let(::readDeviceBook) ?: DeviceBook()
+private fun Preferences.deviceBook(): DeviceBook {
+    val stored = this[deviceBookKey] ?: return DeviceBook()
+    return try {
+        Json.decodeFromString<DeviceBook>(stored)
+    } catch (_: SerializationException) {
+        // Both opening and editing stop here; an unreadable file is not an empty device list.
+        throw IOException("Cannot read the DSH device list")
+    }
+}
 
 private fun normalizedDeviceRoot(root: String): String {
     require('?' !in root) { "Device addresses must not contain a query" }

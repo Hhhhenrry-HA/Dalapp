@@ -14,24 +14,37 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import com.henry.dalapp.session.GenerationPhase
-import com.henry.dalapp.session.GenerationProgress
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class GenerationService : Service() {
     private val host get() = (application as DalappApplication).graph.generationHost as GenerationServiceHost
     private val notices get() = (application as DalappApplication).graph.taskAlerts as TaskNotifications
     private val manager get() = getSystemService(NotificationManager::class.java)
+    private val serviceScope = CoroutineScope(Dispatchers.Main.immediate)
     private var wakeLock: PowerManager.WakeLock? = null
     private var latestStartId = 0
     private var primary: OperationNotice? = null
     private var secondary = emptyMap<String, OperationNotice>()
 
-    private data class OperationNotice(val id: String, val progress: GenerationProgress)
+    private data class OperationNotice(val id: String, val conversationId: String, val phase: GenerationPhase?)
+
+    // While the UI is visible, Android still requires the service notice. No per-phase updates.
+    private fun noticeFor(work: GenerationServiceHost.Work) = OperationNotice(work.id, work.progress.conversationId,
+        work.progress.phase.takeUnless { notices.appVisible.value })
 
     override fun onCreate() {
         super.onCreate()
         manager.createNotificationChannel(NotificationChannel(
             CHANNEL, getString(R.string.generation_channel), NotificationManager.IMPORTANCE_LOW,
-        ))
+        ).apply {
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        })
+        serviceScope.launch { notices.appVisible.collect { operationsChanged() } }
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:local-generation")
             .apply { setReferenceCounted(false) }
@@ -45,7 +58,7 @@ class GenerationService : Service() {
         } else if (id != null && id == host.pendingStart) {
             val work = host.activeWork().first()
             val promoted = try {
-                val operation = OperationNotice(work.id, work.progress)
+                val operation = noticeFor(work)
                 val notice = notification(operation)
                 if (Build.VERSION.SDK_INT >= 29) startForeground(NOTICE_ID, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
                 else startForeground(NOTICE_ID, notice)
@@ -74,13 +87,12 @@ class GenerationService : Service() {
         }
         // Waiting for a person must not keep the CPU awake, but another active operation can.
         setAwake(works.any { it.progress.phase != GenerationPhase.APPROVAL })
-        val remaining = works.map { OperationNotice(it.id, it.progress) }
-        val first = remaining.first()
+        val first = noticeFor(works.first())
         if (primary != first) {
             primary = first
             post(first, tag = null)
         }
-        val extra = remaining.drop(1).associateBy { it.id }
+        val extra = if (notices.appVisible.value) emptyMap() else works.drop(1).map(::noticeFor).associateBy { it.id }
         (secondary.keys - extra.keys).forEach { manager.cancel(operationTag(it), NOTICE_ID) }
         for ((id, operation) in extra) if (secondary[id] != operation) post(operation, operationTag(id))
         secondary = extra
@@ -96,14 +108,14 @@ class GenerationService : Service() {
     }
 
     private fun notification(operation: OperationNotice): Notification {
-        val progress = operation.progress
-        val text = when (progress.phase) {
+        val text = when (operation.phase) {
+            null -> R.string.generation_in_app
             GenerationPhase.PREPARING -> R.string.generation_preparing
             GenerationPhase.GENERATING -> R.string.generation_running
             GenerationPhase.COMPACTING -> R.string.generation_compacting
             GenerationPhase.APPROVAL -> R.string.generation_approval_body
         }
-        val title = if (progress.phase == GenerationPhase.APPROVAL) R.string.generation_approval_title else R.string.generation_title
+        val title = if (operation.phase == GenerationPhase.APPROVAL) R.string.generation_approval_title else R.string.generation_title
         val stop = Intent(this, GenerationService::class.java).setAction(STOP)
             .setData(Uri.fromParts("dalapp-generation", operation.id, null)).putExtra(WORK_ID, operation.id)
         val stopAction = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -111,7 +123,10 @@ class GenerationService : Service() {
             .setSmallIcon(android.R.drawable.ic_popup_sync)
             .setContentTitle(getString(title))
             .setContentText(getString(text))
-            .setContentIntent(notices.localGenerationIntent(progress.conversationId))
+            .setContentIntent(notices.localGenerationIntent(operation.conversationId))
+            .apply {
+                if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED)
+            }
             .addAction(Notification.Action.Builder(null, getString(R.string.generation_stop), stopAction).build())
             .setCategory(Notification.CATEGORY_SERVICE)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
@@ -143,6 +158,7 @@ class GenerationService : Service() {
     }
 
     override fun onDestroy() {
+        serviceScope.cancel()
         releaseProjection()
         host.detach(this, "Foreground service stopped")
         super.onDestroy()

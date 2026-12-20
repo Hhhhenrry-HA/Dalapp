@@ -7,7 +7,6 @@ import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ToolDefinition
 import com.henry.dalapp.agent.ToolExecutionResult
 import com.henry.dalapp.agent.ToolOutcomeStatus
-import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.tasks.RunStatus
 import com.henry.dalapp.tasks.ScheduledTask
 import com.henry.dalapp.tasks.TaskKind
@@ -23,8 +22,7 @@ import kotlinx.serialization.json.put
 internal class ScheduledTurn(
     val plan: ScheduledTask,
     val runId: String,
-    val preset: ModelPreset,
-    val workspace: EnvironmentStatus,
+    preset: ModelPreset,
     val history: List<AgentMessage> = listOf(AgentMessage(role = MessageRole.USER, content = plan.spec.instruction)),
     private val windowEnding: () -> Boolean = { false },
 ) {
@@ -49,14 +47,14 @@ internal class ScheduledTurn(
     fun complete(messages: List<AgentMessage>, answer: String) {
         val receipts = (history + messages).filter { it.role == MessageRole.TOOL }
         val outcome = report?.outcome
-        val summary = answer.ifBlank { "请查看任务对话。" }.take(512)
+        val summary = answer.ifBlank { "请查看任务执行记录。" }.take(512)
         result = when {
             receipts.any { it.toolStatus == ToolOutcomeStatus.UNCONFIRMED } ->
                 TaskResult(RunStatus.INTERRUPTED, "有操作没有确认结果，请到原工作区核对。")
             outcome == "failed" -> TaskResult.failure(summary)
-            check && outcome == null -> TaskResult.failure("没有收到明确的检查结果，请查看任务对话。")
+            check && outcome == null -> TaskResult.failure("没有收到明确的检查结果，请查看任务执行记录。")
             outcome == null && receipts.any { it.toolStatus != ToolOutcomeStatus.SUCCEEDED } ->
-                TaskResult.failure("有操作未完成，请查看任务对话。")
+                TaskResult.failure("有操作未完成，请查看任务执行记录。")
             check -> TaskResult.check(plan.baseline, report?.event, summary)
             else -> TaskResult(RunStatus.SUCCEEDED, summary)
         }

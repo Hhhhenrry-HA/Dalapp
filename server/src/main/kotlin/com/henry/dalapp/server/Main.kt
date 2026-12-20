@@ -2,6 +2,8 @@ package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.DirectLlmClient
 import com.henry.dalapp.agent.ProviderType
+import com.henry.dalapp.env.DalappRpcLimits.MAX_REPLY_BYTES
+import com.henry.dalapp.env.DalappRpcLimits.MAX_REQUEST_BYTES
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostWire
@@ -9,7 +11,6 @@ import kotlinx.coroutines.*
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
-import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -24,16 +25,10 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.WRITE
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.Semaphore
 import kotlin.system.exitProcess
 
 private const val SOCKET_FILE = "api.sock"
-private const val MAX_REQUEST_BYTES = 4 * 1024 * 1024
-// The SSH bridge caps stdout at 8 MiB, including the trailing newline.
-private const val MAX_REPLY_BYTES = 8 * 1024 * 1024 - 1
 
 fun main(args: Array<String>) {
     val command = args.singleOrNull()
@@ -59,66 +54,91 @@ fun main(args: Array<String>) {
 }
 
 private fun rpc(socket: Path) {
-    val input = readLine(System.`in`, MAX_REQUEST_BYTES)
+    val input = readFrame(System.`in`, MAX_REQUEST_BYTES)
     if (input == null) { respond(System.out, ServerEngine.error("INVALID")); return }
     SocketChannel.open(UNIX).use { channel ->
         channel.connect(UnixDomainSocketAddress.of(socket))
-        Channels.newOutputStream(channel).line(input)
-        val reply = readLine(Channels.newInputStream(channel), MAX_REPLY_BYTES)
-        if (reply != null) System.out.line(reply) else respond(System.out, ServerEngine.error("UNAVAILABLE"))
+        Channels.newOutputStream(channel).forward(input)
+        val reply = readFrame(Channels.newInputStream(channel), MAX_REPLY_BYTES)
+        if (reply != null) System.out.forward(reply) else respond(System.out, ServerEngine.error("UNAVAILABLE"))
     }
 }
 
 private fun serve(root: Path) {
-    val lockFile = root.resolve("server.lock")
+    val lockFile = serverLock(root)
     FileChannel.open(lockFile, setOf(CREATE, WRITE, NOFOLLOW_LINKS), mode("rw-------")).use { file ->
         restrict(lockFile, "rw-------")
         val lock = checkNotNull(file.tryLock()) { "Another server is already running" }
         lock.use {
             val socket = root.resolve(SOCKET_FILE)
-            Files.deleteIfExists(socket)
-            val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-            val pool = ThreadPoolExecutor(8, 8, 0, TimeUnit.SECONDS, ArrayBlockingQueue(32)) { work ->
-                Thread(work, "dalapp-rpc").apply { isDaemon = true }
-            }
-            try {
-                val engine = ServerEngine(ServerStore(root), scope, DirectLlmClient())
-                ServerSocketChannel.open(UNIX).use { server ->
-                    server.bind(UnixDomainSocketAddress.of(socket))
-                    restrict(socket, "rw-------")
-                    while (true) {
-                        val client = server.accept()
-                        try {
-                            pool.execute {
-                                client.use {
-                                    try { serveRequest(it, engine) }
-                                    catch (_: java.io.IOException) { /* Client disconnected; accepted runs remain owned by the daemon. */ }
-                                }
+            ServerStore(root).use { store ->
+                removeSocket(socket)
+                val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+                val slots = Semaphore(40)
+                try {
+                    val engine = ServerEngine(store, scope, DirectLlmClient())
+                    ServerSocketChannel.open(UNIX).use { server ->
+                        server.bind(UnixDomainSocketAddress.of(socket))
+                        restrict(socket, "rw-------")
+                        scope.launch {
+                            while (isActive) {
+                                try { engine.runDue(System.currentTimeMillis()) }
+                                catch (e: CancellationException) { throw e }
+                                catch (e: Exception) { System.err.println("Task scheduling failed (${e.javaClass.simpleName}).") }
+                                delay(5_000L)
                             }
-                        } catch (_: RejectedExecutionException) {
-                            client.close()
+                        }
+                        while (true) {
+                            val client = server.accept()
+                            if (!slots.tryAcquire()) {
+                                client.close()
+                                continue
+                            }
+                            scope.launch {
+                                try { serveRequest(client, engine) }
+                                catch (_: java.io.IOException) { /* A disconnect cannot cancel an accepted run. */ }
+                            }.invokeOnCompletion {
+                                try { client.close() } finally { slots.release() }
+                            }
                         }
                     }
+                } finally {
+                    runBlocking { scope.coroutineContext[Job]?.cancelAndJoin() }
+                    removeSocket(socket)
                 }
-            } finally {
-                pool.shutdownNow()
-                runBlocking { scope.coroutineContext[Job]?.cancelAndJoin() }
-                Files.deleteIfExists(socket)
             }
         }
     }
 }
 
-private fun serveRequest(socket: SocketChannel, engine: ServerEngine) {
-    val line = readLine(Channels.newInputStream(socket), MAX_REQUEST_BYTES)
-    val reply = if (line == null) ServerEngine.error("INVALID") else dispatch(engine, line)
-    respond(Channels.newOutputStream(socket), reply)
+/** Never unlink an unrelated file at the reserved socket path, including during startup recovery. */
+private fun removeSocket(socket: Path) {
+    if (Files.notExists(socket, NOFOLLOW_LINKS)) return
+    val mode = Files.getAttribute(socket, "unix:mode", NOFOLLOW_LINKS) as Int
+    check((mode and 0xf000) == 0xc000) { "Unexpected object at Dalapp socket path" }
+    Files.delete(socket)
 }
 
-internal fun dispatch(engine: ServerEngine, line: ByteArray): HostReply {
+private suspend fun serveRequest(socket: SocketChannel, engine: ServerEngine) {
+    val line = withTimeoutOrNull(15_000) {
+        runInterruptible { readFrame(Channels.newInputStream(socket), MAX_REQUEST_BYTES)?.toByteArray() }
+    }
+    val reply = if (line == null) ServerEngine.error("INVALID") else dispatch(engine, line)
+    withTimeoutOrNull(30_000) { runInterruptible { respond(Channels.newOutputStream(socket), reply) } }
+}
+
+internal suspend fun dispatch(engine: ServerEngine, line: ByteArray): HostReply {
     val request = try {
         val raw = HostWire.json.parseToJsonElement(line.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
             ?: return ServerEngine.error("INVALID")
+        if (raw["action"] != JsonPrimitive("ping") && raw["version"] != JsonPrimitive(HostWire.VERSION)) {
+            return ServerEngine.error("UNSUPPORTED")
+        }
+        // Revocation must arrive as an explicit null/empty item, never as a missing field.
+        when (raw["action"]) {
+            JsonPrimitive("sync") -> if ("provider" !in raw) return ServerEngine.error("INVALID")
+            JsonPrimitive("user"), JsonPrimitive("skill"), JsonPrimitive("mcp") -> if ("text" !in raw) return ServerEngine.error("INVALID")
+        }
         // A newer phone may send a provider type this executable cannot deserialize. Authenticate
         // the request without the payload, but never treat it as a null/tombstone update.
         val provider = raw["provider"] as? JsonObject
@@ -132,7 +152,8 @@ internal fun dispatch(engine: ServerEngine, line: ByteArray): HostReply {
     } catch (_: java.nio.charset.CharacterCodingException) {
         return ServerEngine.error("INVALID")
     }
-    return try { runBlocking { engine.request(request) } } catch (_: Exception) { ServerEngine.error("INTERNAL") }
+    return try { engine.request(request) } catch (cancel: CancellationException) { throw cancel }
+    catch (_: Exception) { ServerEngine.error("INTERNAL") }
 }
 
 private fun respond(output: OutputStream, reply: HostReply) {
@@ -147,14 +168,24 @@ private fun OutputStream.line(bytes: ByteArray) {
     flush()
 }
 
-private fun readLine(input: InputStream, maximum: Int): ByteArray? {
-    val stream = BufferedInputStream(input)
+// Each connection carries one frame. Read in blocks and keep the complete-frame check before
+// forwarding anything: a truncated request or reply must not look like a successful exchange.
+internal fun readFrame(input: InputStream, maximum: Int): ByteArrayOutputStream? {
+    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
     val bytes = ByteArrayOutputStream()
     while (true) {
-        when (val byte = stream.read()) {
-            -1 -> return null
-            '\n'.code -> return bytes.toByteArray().takeIf { it.isNotEmpty() }
-            else -> if (bytes.size() == maximum) return null else bytes.write(byte)
-        }
+        val count = input.read(buffer)
+        if (count < 0) return null
+        var length = 0
+        while (length < count && buffer[length] != '\n'.code.toByte()) length++
+        if (length > maximum - bytes.size()) return null
+        bytes.write(buffer, 0, length)
+        if (length < count) return bytes.takeIf { it.size() > 0 }
     }
+}
+
+private fun OutputStream.forward(frame: ByteArrayOutputStream) {
+    frame.writeTo(this)
+    write('\n'.code)
+    flush()
 }

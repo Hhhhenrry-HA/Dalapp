@@ -7,6 +7,20 @@ import org.junit.Test
 /** 返回栈规则与改版前的 enum 导航保持一致。 */
 class AppNavigatorTest {
     @Test
+    fun manualActionsHaveOneExplicitTarget() {
+        val nav = AppNavigator()
+        nav.navigate(Route.Workspace("a", null))
+        nav.navigate(Route.Workspace("b", null))
+        nav.navigate(Route.Terminal(null, "server"))
+        nav.back()
+        assertEquals(Route.Workspace("b", null), nav.current)
+        nav.back()
+        assertEquals(Route.Workspace("a", null), nav.current)
+        org.junit.Assert.assertTrue(runCatching { Route.Workspace(null, null) }.isFailure)
+        org.junit.Assert.assertTrue(runCatching { Route.Terminal("a", "server") }.isFailure)
+    }
+
+    @Test
     fun pushesSubPagesAndPopsBackToChat() {
         val nav = AppNavigator()
         nav.navigate(Route.Settings)
@@ -25,7 +39,7 @@ class AppNavigatorTest {
         nav.navigate(Route.Environments)
         nav.navigate(Route.Environments)
         assertEquals(2, nav.backStack.size)
-        nav.navigate(Route.Terminal)
+        nav.navigate(Route.Terminal(null, "server"))
         nav.navigate(Route.Chat)
         assertEquals(listOf(Route.Chat), nav.backStack.toList())
     }
@@ -35,7 +49,7 @@ class AppNavigatorTest {
         val nav = AppNavigator()
         val original = nav.chatReset
         nav.navigate(Route.Environments)
-        nav.navigate(Route.Terminal)
+        nav.navigate(Route.Terminal(null, "server"))
         nav.back()
         nav.back()
         assertEquals(Route.Chat, nav.current)
@@ -49,7 +63,7 @@ class AppNavigatorTest {
     fun returnToChatFromDeepStack() {
         val nav = AppNavigator()
         nav.navigate(Route.Search)
-        nav.navigate(Route.Workspace)
+        nav.navigate(Route.Workspace("assistant", null))
         nav.returnToChat()
         assertEquals(Route.Chat, nav.current)
         assertEquals(1, nav.backStack.size)
@@ -78,6 +92,10 @@ class AppNavigatorTest {
         nav.openTaskRun("run-1")
         assertEquals(listOf(Route.Chat, Route.Tasks("run-1")), nav.backStack.toList())
         nav.openTaskRun("run-1")
+        nav.navigate(Route.TaskJournal("log"))
+        nav.back()
+        assertEquals(Route.Tasks("run-1"), nav.current)
+        nav.navigate(Route.TaskJournal("log"))
         nav.openTaskRun("run-2")
         assertEquals(listOf(Route.Chat, Route.Tasks("run-2")), nav.backStack.toList())
         nav.back()
@@ -104,13 +122,13 @@ class AppNavigatorTest {
             assertEquals(Route.Settings, nav.current)
         }
         nav.back()
-        listOf(Route.Speech, Route.Skills, Route.Presets, Route.Workspace).forEach { route ->
+        listOf(Route.Speech, Route.Skills, Route.Presets, Route.Workspace("assistant", null)).forEach { route ->
             nav.navigate(route)
             nav.back()
             assertEquals(Route.Chat, nav.current)
         }
         nav.navigate(Route.Environments)
-        nav.navigate(Route.Workspace)
+        nav.navigate(Route.Workspace("assistant", null))
         nav.back()
         assertEquals(Route.Environments, nav.current)
         nav.back()

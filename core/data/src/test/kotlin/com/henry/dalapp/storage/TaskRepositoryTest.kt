@@ -10,6 +10,9 @@ import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.ToolWorkspace
+import com.henry.dalapp.env.SshEnvironmentConfig
+import com.henry.dalapp.tasks.TaskTargetIssue
+import com.henry.dalapp.tasks.TaskTargetUnavailable
 import com.henry.dalapp.tasks.LIST_TASKS
 import com.henry.dalapp.tasks.SCHEDULE_TASK
 import com.henry.dalapp.tasks.ScheduledTask
@@ -21,7 +24,6 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import com.henry.dalapp.agent.MarkdownSkillRepository
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.tasks.RunStatus
@@ -55,18 +57,55 @@ class TaskRepositoryTest {
     private val now = Instant.parse("2026-12-19T00:00:00Z").toEpochMilli()
     private val first = now + 60_000
     private val step = 900_000L
-    private val spec = TaskSpec(
+    private lateinit var ownerId: String
+    private val spec get() = TaskSpec(
         title = "Report", kind = TaskKind.ASSISTANT, instruction = "Summarize notes", presetId = "test-model",
         timing = TaskTiming("2026-12-19T00:01:00", "UTC", TaskRepeat.INTERVAL, minutes = 15),
+        assistantId = ownerId,
     )
 
-    @Before fun setUp() {
+    @Before fun setUp() = runTest {
         context = ApplicationProvider.getApplicationContext()
         db = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build()
         repo = repository(db)
+        ownerId = repo.ensureAssistant()
     }
 
     @After fun tearDown() = db.close()
+
+    private fun taskDevice(owners: Set<String>) = SshEnvironmentConfig(
+        id = "vps", name = "VPS", host = "server.invalid", username = "user",
+        assistantHostKey = "SHA256:${"A".repeat(43)}", assistantIds = owners,
+    )
+
+    @Test fun modelPlansNeedALocalOwnerAndItsOwnDeviceGrant() = runTest {
+        val store = repo.taskStore
+        val dbSsh = db.sshEnvironmentDao()
+        val other = repo.createAssistant("Other")
+        val remote = spec.copy(workspaceId = "vps")
+        suspend fun reject(issue: TaskTargetIssue, action: suspend () -> Unit) {
+            assertEquals(issue, (runCatching { action() }.exceptionOrNull() as? TaskTargetUnavailable)?.issue)
+        }
+        reject(TaskTargetIssue.ASSISTANT_MISSING) { store.save(null, spec.copy(assistantId = null), now) }
+        reject(TaskTargetIssue.ASSISTANT_MISSING) { store.save(null, spec.copy(assistantId = "missing"), now) }
+        reject(TaskTargetIssue.DEVICE_MISSING) { store.save(null, remote, now) }
+        dbSsh.upsert(taskDevice(setOf(other)).toEntity())
+        reject(TaskTargetIssue.DEVICE_NOT_AUTHORIZED) { store.save(null, remote, now) }
+        assertTrue(store.tasks.first().isEmpty())
+
+        dbSsh.upsert(taskDevice(setOf(ownerId)).toEntity())
+        val plan = store.save(null, remote, now)
+        reject(TaskTargetIssue.DEVICE_NOT_AUTHORIZED) { store.save(plan, remote.copy(assistantId = other), now) }
+        assertEquals(plan, store.get(plan.id))
+
+        dbSsh.upsert(taskDevice(setOf(other)).toEntity())
+        reject(TaskTargetIssue.DEVICE_NOT_AUTHORIZED) { store.runNow(plan, now) }
+        val paused = store.setEnabled(plan, false, now)
+        reject(TaskTargetIssue.DEVICE_NOT_AUTHORIZED) { store.setEnabled(paused, true, now) }
+        assertEquals(paused, store.get(plan.id))
+        val reminder = store.save(null, spec.copy(kind = TaskKind.REMINDER, presetId = null, assistantId = null), now)
+        assertNull(reminder.spec.assistantId)
+    }
 
     @Test fun earlyManualPreservesScheduleAndLateManualCoalescesMissedOccurrences() = runTest {
         val store = repo.taskStore
@@ -192,6 +231,15 @@ class TaskRepositoryTest {
 
     @Test fun recentHistoryKeepsOlderActiveRunsOutsideTheTerminalLimit() = runTest {
         val store = repo.taskStore
+        val ownerHistory = store.runNow(store.save(null, spec, now), now)
+        val originalRun = checkNotNull(store.claim(ownerHistory, now))
+        val oldJournal = repo.startTaskQuestion(ownerHistory, originalRun.id, question("Previous owner"), ReasoningLevel.AUTO)
+        repo.completeRun(oldJournal)
+        store.finish(originalRun.id, RunStatus.SUCCEEDED, "", now)
+        val reassigned = checkNotNull(store.get(ownerHistory.id))
+        store.save(reassigned, spec.copy(assistantId = repo.createAssistant("Successor")), now)
+        assertEquals(oldJournal, store.run(originalRun.id)?.conversationId)
+
         val longRunPlan = store.save(null, spec, now)
         val oldestActive = checkNotNull(store.claim(longRunPlan, first))
         store.approval(oldestActive.id, waiting = true)
@@ -207,24 +255,33 @@ class TaskRepositoryTest {
         val history = store.runs.first()
         assertEquals(oldestActive.id, history.single { it.active }.id)
         assertEquals(terminalIds.drop(1).asReversed(), history.filterNot { it.active }.map { it.id })
+        assertNull(store.run(originalRun.id))
+        assertNull(repo.getConversation(oldJournal))
     }
 
     @Test fun taskJournalUsesItsOwnConversationAndDoesNotTouchDraftsOrSelection() = runTest {
         val store = repo.taskStore
-        val draft = LocalDraft(null, "unsent personal draft", emptyList())
-        val personal = repo.saveQuestion(null, question("Personal"), "Personal", "separate-model", ReasoningLevel.AUTO,
-            com.henry.dalapp.agent.ApprovalMode.ASK, "phone")
+        val personal = repo.createAssistant("Personal")
+        val draft = LocalDraft(personal, "unsent personal draft", emptyList())
+        repo.saveQuestion(personal, question("Personal"), "separate-model")
         repo.completeRun(personal)
         repo.preferences.update { it.copy(lastConversationId = personal) }
         repo.saveDraft(draft)
         val task = store.save(null, spec, now)
         val firstRun = checkNotNull(store.claim(task, first))
         val firstQuestion = question("Scheduled input")
-        val result = repo.startTaskQuestion(task, firstRun.id, firstQuestion, ReasoningLevel.AUTO, "task-space")
+        val result = repo.startTaskQuestion(task, firstRun.id, firstQuestion, ReasoningLevel.AUTO)
         assertNotEquals(personal, result)
         assertEquals(result, store.get(task.id)?.conversationId)
         assertEquals(result, store.runs.first().single().conversationId)
-        assertRejected { repo.startTaskQuestion(task, firstRun.id, question("Duplicate"), ReasoningLevel.AUTO, "task-space") }
+        assertTrue(repo.observeConversations().first().none { it.id == result })
+        assertEquals(false, repo.observeTaskJournal(result).first()?.isAssistant)
+        assertNull(repo.observeTaskJournal(personal).first())
+        assertTrue(repo.searchMessages(firstQuestion.content).isEmpty())
+        assertRejected { repo.deleteConversation(result) }
+        assertRejected { repo.deleteTaskJournal(result) }
+        assertRejected { repo.deleteTaskJournal(personal) }
+        assertRejected { repo.startTaskQuestion(task, firstRun.id, question("Duplicate"), ReasoningLevel.AUTO) }
         val reply = AgentMessage(role = MessageRole.ASSISTANT, content = "Partial reply")
         repo.checkpointReply(result, reply)
         assertEquals(listOf(result), repo.recoverInterruptedRuns("interrupted"))
@@ -232,29 +289,28 @@ class TaskRepositoryTest {
         assertEquals(listOf(firstQuestion.id, reply.id), repo.getMessages(result).take(2).map { it.id })
 
         val current = checkNotNull(store.get(task.id))
-        val resultDraft = LocalDraft(result, "result chat draft", emptyList())
-        repo.saveDraft(resultDraft)
+        repo.saveDraft(LocalDraft(result, "not an editable chat", emptyList()))
         val secondRun = checkNotNull(store.claim(current, first + step))
-        assertEquals(result, repo.startTaskQuestion(current, secondRun.id, question("Next input"), ReasoningLevel.AUTO, "task-space"))
-        assertEquals(setOf(draft, resultDraft), repo.loadDrafts().toSet())
+        assertEquals(result, repo.startTaskQuestion(current, secondRun.id, question("Next input"), ReasoningLevel.AUTO))
+        assertEquals(listOf(draft), repo.loadDrafts())
         assertEquals(personal, repo.preferences.current().lastConversationId)
         repo.completeRun(result)
         store.finish(secondRun.id, RunStatus.SUCCEEDED, "", first + step)
         assertEquals(listOf("Scheduled input", "Next input"), repo.getMessages(result).filter { it.role == MessageRole.USER }.map { it.content })
 
-        repo.deleteConversation(result)
+        repo.deleteTaskJournal(result)
         val detached = checkNotNull(store.get(task.id))
         assertNull(detached.conversationId)
         assertTrue(store.runs.first().all { it.conversationId == null })
         val thirdRun = checkNotNull(store.claim(detached, first + 2 * step))
-        val replacement = repo.startTaskQuestion(detached, thirdRun.id, question("New inbox"), ReasoningLevel.AUTO, "task-space")
+        val replacement = repo.startTaskQuestion(detached, thirdRun.id, question("New inbox"), ReasoningLevel.AUTO)
         assertNotEquals(result, replacement)
         repo.completeRun(replacement)
         store.finish(thirdRun.id, RunStatus.SUCCEEDED, "", first + 2 * step)
         store.delete(checkNotNull(store.get(task.id)))
         assertTrue(store.tasks.first().isEmpty())
         assertTrue(store.runs.first().isEmpty())
-        assertEquals("New inbox", repo.getMessages(replacement).single().content)
+        assertTrue(repo.getMessages(replacement).isEmpty())
     }
 
     @Test fun scheduleToolsInheritTheTurnAndShareTheSameApprovalAndMutationRules() = runTest {
@@ -270,9 +326,10 @@ class TaskRepositoryTest {
             override fun stop(runId: String) = error("not a scheduling action")
         }
         val model = ModelPreset(id = "chosen", name = "Test", model = "model")
+        db.sshEnvironmentDao().upsert(taskDevice(setOf(ownerId)).toEntity())
         fun tools(selected: String, mode: ApprovalMode) = scheduleTools(controller, model, mode, { id ->
             (id ?: selected).takeIf { it in setOf("local", "vps") }?.let { ToolWorkspace(it, it) }
-        }) { Instant.ofEpochMilli(now) }.associateBy { it.definition.name }
+        }, ownerId) { Instant.ofEpochMilli(now) }.associateBy { it.definition.name }
         val auto = tools("vps", ApprovalMode.AUTO)
         val changes = auto.getValue(SCHEDULE_TASK)
         assertTrue(changes.requiresApproval(ApprovalMode.ASK))
@@ -323,7 +380,7 @@ class TaskRepositoryTest {
         val task = store.save(null, spec, now)
         val run = checkNotNull(store.claim(task, first))
         val input = question(spec.instruction)
-        val inbox = repo.startTaskQuestion(task, run.id, input, ReasoningLevel.AUTO, "phone")
+        val inbox = repo.startTaskQuestion(task, run.id, input, ReasoningLevel.AUTO)
         val command = ToolCall("cmd", "shell", "{}")
         val calls = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(command))
         repo.commitReply(inbox, calls)
@@ -364,7 +421,7 @@ class TaskRepositoryTest {
         val task = repo.taskStore.save(null, spec, now)
         val run = checkNotNull(repo.taskStore.claim(task, first))
         val input = question(spec.instruction)
-        val inbox = repo.startTaskQuestion(task, run.id, input, ReasoningLevel.AUTO, "phone")
+        val inbox = repo.startTaskQuestion(task, run.id, input, ReasoningLevel.AUTO)
         val call = ToolCall("cmd", "shell", "{}")
         val request = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call))
         val receipt = AgentMessage(role = MessageRole.TOOL, toolName = call.name, toolCallId = call.id,
@@ -379,32 +436,29 @@ class TaskRepositoryTest {
         assertNull(afterRestart.taskStore.claim(task, first + step))
     }
 
-    @Test fun backupTransfersTranscriptButDoesNotRestoreItsTaskLink() = runTest {
+    @Test fun backupDoesNotExportPlansRunsOrTheirJournals() = runTest {
         val store = repo.taskStore
         val task = store.save(null, spec, now)
         val run = checkNotNull(store.claim(task, first))
-        val result = repo.startTaskQuestion(task, run.id, question("Task transcript"), ReasoningLevel.AUTO, "task-space")
+        val result = repo.startTaskQuestion(task, run.id, question("Task transcript"), ReasoningLevel.AUTO)
         repo.completeRun(result)
         store.finish(run.id, RunStatus.SUCCEEDED, "", first)
         val exported = repo.snapshotForBackup(includeSecrets = false)
+        assertEquals(listOf(ownerId), exported.conversations.map { it.id })
         val otherDb = Room.inMemoryDatabaseBuilder(context, DalappDatabase::class.java).build()
         try {
             val other = repository(otherDb)
             other.restoreFromBackup(exported)
-            assertEquals("Task transcript", other.getMessages(result).single().content)
+            assertTrue(other.getMessages(result).isEmpty())
             assertTrue(other.taskStore.tasks.first().isEmpty())
             assertTrue(other.taskStore.runs.first().isEmpty())
         } finally {
             otherDb.close()
         }
-        val replacement = exported.conversations.single().copy(messages = listOf(question("Imported conversation")))
-        repo.restoreFromBackup(exported.copy(conversations = listOf(replacement)))
-        val detached = checkNotNull(store.get(task.id))
-        assertNull(detached.conversationId)
-        assertNull(store.runs.first().single().conversationId)
-        val rerun = checkNotNull(store.claim(detached, first + step))
-        assertNotEquals(result, repo.startTaskQuestion(detached, rerun.id, question("Next task"), ReasoningLevel.AUTO, "task-space"))
-        assertEquals("Imported conversation", repo.getMessages(result).single().content)
+        repo.restoreFromBackup(exported)
+        assertEquals(result, store.get(task.id)?.conversationId)
+        assertEquals(result, store.runs.first().single().conversationId)
+        assertEquals("Task transcript", repo.getMessages(result).single().content)
     }
 
     @Test fun retiringAnAssistantStopsItsContinuationButKeepsRemindersAndPastResults() = runTest {
@@ -417,7 +471,7 @@ class TaskRepositoryTest {
         val queued = store.runNow(store.save(null, task.spec, now), now)
         val run = checkNotNull(store.claim(task, first))
         val input = question(spec.instruction)
-        val inbox = repo.startTaskQuestion(task, run.id, input, ReasoningLevel.AUTO, "phone")
+        val inbox = repo.startTaskQuestion(task, run.id, input, ReasoningLevel.AUTO)
         val call = ToolCall("read", "read", "{}")
         val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call))
         val receipt = AgentMessage(role = MessageRole.TOOL, toolName = call.name, toolCallId = call.id,
@@ -505,39 +559,12 @@ class TaskRepositoryTest {
         assertEquals("done", store.find(owner, item.id)?.detail)
     }
 
-    @Test fun taskMigrationPreservesV8ConversationAndCreatesUsableTaskTables() = runTest {
-        // Only the v8 conversations parent is touched by the new foreign keys. Exercise the
-        // migration against that fixed SQL boundary, not a current database relabelled as v8.
-        val sql = db.openHelper.writableDatabase
-        sql.execSQL("DROP TABLE task_runs")
-        sql.execSQL("DROP TABLE scheduled_tasks")
-        sql.execSQL("DROP TABLE conversations")
-        sql.execSQL("""CREATE TABLE conversations (
-            id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, presetId TEXT, reasoningLevel TEXT NOT NULL,
-            approvalMode TEXT NOT NULL, workspacePath TEXT NOT NULL, pinned INTEGER NOT NULL,
-            createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL)""")
-        sql.execSQL("""INSERT INTO conversations
-            (id,title,presetId,reasoningLevel,approvalMode,workspacePath,pinned,createdAt,updatedAt)
-            VALUES ('legacy','Legacy title',NULL,'AUTO','ASK','phone',0,12,34)""")
-        DalappDatabase.scheduledTaskMigration.migrate(sql)
-        assertEquals("Legacy title", repo.getConversation("legacy")?.title)
-        assertTrue(repo.taskStore.tasks.first().isEmpty())
-        val plan = repo.taskStore.save(null, spec, now)
-        val run = checkNotNull(repo.taskStore.claim(plan, first))
-        val inbox = repo.startTaskQuestion(plan, run.id, question("First scheduled turn"), ReasoningLevel.AUTO, "phone")
-        repo.completeRun(inbox)
-        repo.taskStore.finish(run.id, RunStatus.SUCCEEDED, "", first)
-        repo.taskStore.delete(checkNotNull(repo.taskStore.get(plan.id)))
-        assertTrue(repo.taskStore.runs.first().isEmpty())
-        assertEquals("First scheduled turn", repo.getMessages(inbox).single().content)
-    }
-
     private fun question(text: String) = AgentMessage(role = MessageRole.USER, content = text)
 
     private fun repository(database: DalappDatabase): DalappRepository {
         val root = context.cacheDir.resolve("tasks-${UUID.randomUUID()}")
-        return DalappRepository(database, MarkdownMemoryRepository(root.resolve("memory"), database.memoryDao()),
-            MarkdownSkillRepository(root.resolve("skills")), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
+        return DalappRepository(database, AssistantDirectories(root.resolve("assistants"), database.memoryDao()),
+            root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
     }
 
     private suspend fun assertRejected(action: suspend () -> Any?) {

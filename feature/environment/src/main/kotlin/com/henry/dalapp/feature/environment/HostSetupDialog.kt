@@ -3,6 +3,7 @@ package com.henry.dalapp.feature.environment
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -36,7 +37,6 @@ import com.henry.dalapp.env.DalappHostOperationUnconfirmed
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.env.SshHostChanged
 import com.henry.dalapp.env.SshRemoteWorkspace
-import com.henry.dalapp.host.providerDigest
 import com.henry.dalapp.storage.HostAlreadyPaired
 import com.henry.dalapp.storage.HostFleet
 import kotlinx.coroutines.CancellationException
@@ -145,10 +145,7 @@ private fun EnrollmentDialog(
     val result = inspection
     val device = devices[config.id]
     val needsRecovery = result?.blockers?.contains(DalappHostBlocker.DEPLOYMENT_PENDING) == true
-    val confirmedModel = usableProfiles.any { profile ->
-        device?.grants?.get(profile.id)?.let { it.shared && !it.pending && it.digest == providerDigest(profile) } == true
-    }
-    val ready = enrollmentReturned && device?.paired == true && device.online && confirmedModel
+    val ready = enrollmentReturned && device?.paired == true && device.online && device.models(profiles).isNotEmpty()
     val incompatible = device?.paired == true && device.needsUpgrade && (enrollmentReturned || result?.running == true)
     val insufficientSpace = result != null && !result.installed &&
         hasInsufficientInstallSpace(result.availableBytes, neededBytes)

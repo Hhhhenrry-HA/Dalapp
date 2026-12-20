@@ -218,7 +218,7 @@ internal fun FileChange.label(): String = if (effect == FileEffect.MOVE && desti
 /** Only historical/established display names, never a full path or arbitrary argument. */
 internal fun ToolStep.target(): String? {
     val field = when (name) {
-        ToolNames.READ, ToolNames.WRITE, ToolNames.LS -> "path"
+        ToolNames.READ, ToolNames.WRITE -> "path"
         SKILL_READ_TOOL_NAME, com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME -> "id"
         else -> return null
     }

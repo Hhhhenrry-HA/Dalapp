@@ -85,6 +85,8 @@ enum class SshAuthType {
     PRIVATE_KEY,
 }
 
+private val assistantHostKeyPattern = Regex("SHA256:[A-Za-z0-9+/]{43}")
+
 @Serializable
 data class SshEnvironmentConfig(
     val id: String = UUID.randomUUID().toString(),
@@ -104,14 +106,10 @@ data class SshEnvironmentConfig(
 ) {
     val assistantAllowed: Boolean
         get() = id.isNotBlank() && id != LOCAL_WORKSPACE_ID &&
-            assistantHostKey?.matches(assistantFingerprint) == true &&
+            assistantHostKey?.matches(assistantHostKeyPattern) == true &&
             assistantIds.isNotEmpty() && assistantIds.none { it.isBlank() }
 
     fun allowsAssistant(id: String): Boolean = assistantAllowed && id in assistantIds
-
-    private companion object {
-        val assistantFingerprint = Regex("SHA256:[A-Za-z0-9+/]{43}")
-    }
 }
 
 /**

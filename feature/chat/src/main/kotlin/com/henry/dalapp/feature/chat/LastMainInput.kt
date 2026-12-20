@@ -27,7 +27,7 @@ internal data class ContextFingerprint private constructor(private val digest: S
             append(AgentJson.encodeToString(request.conversationId))
             // The model sees names and IDs, not credential or host-key changes on authorized devices.
             for (device in ssh) {
-                append(AgentJson.encodeToString(device.copy(updatedAt = 0L)))
+                append(AgentJson.encodeToString(SshEnvironmentConfig.serializer(), device.copy(updatedAt = 0L)))
                 append(device.assistantHostKey.orEmpty())
             }
             append(AgentJson.encodeToString(request.preset.copy(reasoningLevel = request.reasoningLevel)))

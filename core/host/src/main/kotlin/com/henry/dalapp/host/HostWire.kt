@@ -11,7 +11,7 @@ import kotlinx.serialization.json.Json
 
 /** Sequential request/reply frames per SSH exec. Only ping is public. */
 object HostWire {
-    const val VERSION = 6
+    const val VERSION = 7
     // Reserve room in the SSH frame for admission metadata and credentials.
     const val MAX_GROUP_INPUT_BYTES = 3 * 1024 * 1024
     const val MAX_WAIT_MILLIS = 12_000
@@ -46,7 +46,6 @@ data class HostRequest(
     val waitMillis: Int = 0,
     val download: HostFileRequest? = null,
     val task: HostTask? = null,
-    val commands: HostCommands? = null,
     val modelGrant: HostModelGrant? = null,
     val memory: MemoryPage? = null,
     val group: GroupInput? = null,
@@ -91,20 +90,8 @@ data class HostAssistant(
     val active: HostRun? = null,
     val identity: String = "",
     val soul: String = "",
-    val commands: HostCommands = HostCommands(),
     val revision: Long = 0,
     val pendingContinuations: Int = 0,
-)
-
-@Serializable
-enum class CommandScope { OFF, WORKSPACE, ACCOUNT }
-
-/** A grant belongs to one assistant. Neither its model nor general tool mode can grant command execution. */
-@Serializable
-data class HostCommands(
-    val scope: CommandScope = CommandScope.OFF,
-    val approval: ApprovalMode = ApprovalMode.ASK,
-    val revision: Long = 0,
 )
 
 @Serializable

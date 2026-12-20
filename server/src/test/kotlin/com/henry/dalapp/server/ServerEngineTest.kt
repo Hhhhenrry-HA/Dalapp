@@ -5,8 +5,6 @@ import com.henry.dalapp.env.ToolNames
 import com.henry.dalapp.env.ShellExecutionPort
 import com.henry.dalapp.env.ShellExecResult
 import com.henry.dalapp.env.PreparedCommand
-import com.henry.dalapp.host.CommandScope
-import com.henry.dalapp.host.HostCommands
 import com.henry.dalapp.host.HostFileRequest
 import com.henry.dalapp.host.copyTo
 import com.henry.dalapp.host.HostAssistant
@@ -68,7 +66,7 @@ class ServerEngineTest {
         val reopened = ServerEngine(store, backgroundScope, fake { error("No generation during boot") })
         assertEquals("STALE", reopened.request(upload.copy(revision = 2)).error)
         assertEquals(3L, reopened.request(upload.copy(revision = 3, provider = null)).revision)
-        assertEquals("MODEL_UNAVAILABLE", reopened.request(create.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Start")).error)
+        assertEquals("MODEL_UNAVAILABLE", reopened.request(create.copy(action = "send", runId = uuid(), text = "Start")).error)
         assertEquals(listOf(create.assistantId), reopened.request(create.copy(action = "list")).assistants.map { it.id })
         assertNull(store.config().providers.getValue(provider.id).item)
     }
@@ -88,7 +86,7 @@ class ServerEngineTest {
         assertEquals("AUTH", engine.request(read.copy(token = uuid())).error)
         val assistant = base.copy(action = "create", assistantId = uuid(), name = "A", modelId = model.id)
         assertTrue(engine.request(assistant).ok)
-        val ask = assistant.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "before")
+        val ask = assistant.copy(action = "send", runId = uuid(), text = "before")
         assertTrue(engine.request(ask).ok)
         awaitRun(engine, ask, "SUCCEEDED")
         val token = engine.request(read).changeToken
@@ -122,8 +120,8 @@ class ServerEngineTest {
         val b = a.copy(assistantId = uuid())
         engine.request(a)
         engine.request(b)
-        val ra = a.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "research")
-        val rb = b.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "artwork")
+        val ra = a.copy(action = "send", runId = uuid(), text = "research")
+        val rb = b.copy(action = "send", runId = uuid(), text = "artwork")
         val phone = uuid()
         fun delegated(req: HostRequest) = req.copy(delegationSource = DelegationSource(req.runId, phone, "小白", DelegationDevice.PHONE))
         assertEquals("RUNNING", engine.request(delegated(ra)).run?.status)
@@ -159,7 +157,7 @@ class ServerEngineTest {
         val engine = ServerEngine(store, worker, adapter)
         val target = setup(engine).copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
         assertTrue(engine.request(target).ok)
-        val run = target.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Check the report")
+        val run = target.copy(action = "send", runId = uuid(), text = "Check the report")
         val from = DelegationSource(run.runId, uuid(), "Sender", DelegationDevice.PHONE)
         val delegated = run.copy(delegationSource = from, delegationTitle = "Report review")
         suspend fun send(req: HostRequest) = dispatch(engine, HostWire.json.encodeToString(req).encodeToByteArray())
@@ -205,7 +203,7 @@ class ServerEngineTest {
         val base = setup(engine)
         val create = base.copy(action = "create", assistantId = uuid(), name = "老陈", modelId = model.id)
         assertTrue(engine.request(create).ok)
-        val run = create.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Work independently")
+        val run = create.copy(action = "send", runId = uuid(), text = "Work independently")
         val source = DelegationSource(run.runId, uuid(), "小白", DelegationDevice.PHONE)
         assertEquals("RUNNING", engine.request(run.copy(delegationSource = source)).run?.status)
         runCurrent()
@@ -235,7 +233,7 @@ class ServerEngineTest {
         assertEquals("", recovered.approvalId)
         assertEquals("", recovered.preview)
         assertEquals("STALE", engine.request(request.copy(action = "approve", approvalId = run.approvalId, approved = true)).error)
-        assertEquals(recovered, engine.request(request.copy(action = "send", commands = HostCommands(), text = question.content)).run)
+        assertEquals(recovered, engine.request(request.copy(action = "send", text = question.content)).run)
         runCurrent()
         assertEquals(0, calls)
     }
@@ -271,12 +269,12 @@ class ServerEngineTest {
 
         val create = base.copy(action = "create", assistantId = uuid(), name = "老陈", modelId = model.id)
         assertTrue(engine.request(create).ok)
-        val run = create.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Look it up")
+        val run = create.copy(action = "send", runId = uuid(), text = "Look it up")
         assertEquals("RUNNING", engine.request(run).run?.status)
         withContext(Dispatchers.Default) { withTimeout(5_000) { while (seen.isEmpty()) delay(10) } }
         val tools = seen.single().tools.map { it.name }
-        assertTrue(tools.containsAll(listOf(ToolNames.READ, ToolNames.WRITE, TASK_PLAN_TOOL_NAME, SKILL_READ_TOOL_NAME, "mcp__search__find")))
-        assertTrue(tools.none { it in setOf(ToolNames.SHELL, SKILL_SAVE_TOOL_NAME, DeliverResponseProtocol.DELIVER_RESPONSE_TOOL) })
+        assertTrue(tools.containsAll(listOf(ToolNames.READ, ToolNames.WRITE, ToolNames.SHELL, TASK_PLAN_TOOL_NAME, SKILL_READ_TOOL_NAME, "mcp__search__find")))
+        assertTrue(tools.none { it in setOf(SKILL_SAVE_TOOL_NAME, DeliverResponseProtocol.DELIVER_RESPONSE_TOOL) })
         assertTrue(skill.id in seen.single().systemPrompt)
         assertEquals(listOf(mcp), opened)
 
@@ -305,7 +303,7 @@ class ServerEngineTest {
             text = HostWire.json.encodeToString(mcp))).ok)
         val create = base.copy(action = "create", assistantId = uuid(), name = "老陈", modelId = model.id)
         assertTrue(engine.request(create).ok)
-        val run = create.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Hello",
+        val run = create.copy(action = "send", runId = uuid(), text = "Hello",
             modelGrant = HostModelGrant(provider.id, 2))
         assertEquals("RUNNING", engine.request(run).run?.status)
         val request = seen.await()
@@ -325,7 +323,7 @@ class ServerEngineTest {
             engine.request(read.copy(after = 0, changeToken = initial.changeToken, waitMillis = HostWire.MAX_WAIT_MILLIS))
         }
         assertFalse(waiting.isCompleted)
-        val send = create.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "hello")
+        val send = create.copy(action = "send", runId = uuid(), text = "hello")
         assertTrue(engine.request(send).ok)
         runCurrent()
         val accepted = waiting.await()
@@ -427,7 +425,7 @@ class ServerEngineTest {
         assertTrue(engine.request(base.copy(action = "create", assistantId = owner, name = "Assistant", modelId = shared.id)).ok)
         val longReply = appendLargeHistory(store, owner)
 
-        val first = base.copy(action = "send", commands = HostCommands(), modelId = shared.id,
+        val first = base.copy(action = "send", modelId = shared.id,
             modelGrant = HostModelGrant(provider.id, 2), assistantId = owner, runId = uuid(), text = "first follow-up")
         assertTrue(engine.request(first).ok)
         runCurrent()
@@ -457,7 +455,7 @@ class ServerEngineTest {
             provider = provider.copy(models = listOf(shared)))).ok)
         val owner = uuid()
         assertTrue(engine.request(base.copy(action = "create", assistantId = owner, name = "Assistant", modelId = shared.id)).ok)
-        val run = base.copy(action = "send", commands = HostCommands(), modelId = shared.id,
+        val run = base.copy(action = "send", modelId = shared.id,
             modelGrant = HostModelGrant(provider.id, 2), assistantId = owner, runId = uuid(), text = "文".repeat(40_000))
         assertTrue(engine.request(run).ok)
         runCurrent()
@@ -482,7 +480,7 @@ class ServerEngineTest {
         val owner = uuid()
         assertTrue(engine.request(base.copy(action = "create", assistantId = owner, name = "Assistant", modelId = shared.id)).ok)
         val originalReply = appendLargeHistory(store, owner)
-        val run = base.copy(action = "send", commands = HostCommands(), modelId = shared.id,
+        val run = base.copy(action = "send", modelId = shared.id,
             modelGrant = HostModelGrant(provider.id, 2), assistantId = owner, runId = uuid(), text = "next question")
         assertTrue(engine.request(run).ok)
         val outcome = awaitRun(engine, run, "FAILED")
@@ -497,67 +495,40 @@ class ServerEngineTest {
         assertEquals(1, summaryCalls.get())
     }
 
-    @Test fun `commands require an independent current grant and revoking cancels a pending approval`() = runTest {
+    @Test fun `commands follow the assistant permission mode`() = runTest {
         val store = open()
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
-        val executions = java.util.concurrent.CopyOnWriteArrayList<CommandScope>()
-        val factory = ServerCommandFactory { scope, _ ->
+        val executions = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val factory = ServerCommandFactory { _ ->
             object : ShellExecutionPort {
                 override suspend fun prepareCommand(command: String, relativeWorkingDir: String, timeoutMs: Long) = PreparedCommand(".") {
-                    if (command != ":") executions.add(scope)
+                    executions.add(command)
                     ShellExecResult(0, "", "")
                 }
                 override suspend fun openInteractiveTerminal(cols: Int, rows: Int) = error("Not interactive")
             }
         }
         val engine = ServerEngine(store, worker, fake { request ->
-            if (request.messages.last().role == MessageRole.TOOL || request.tools.none { it.name == ToolNames.SHELL }) response(request, "Done")
+            if (request.messages.last().role == MessageRole.TOOL) response(request, "Done")
             else response(request, "", listOf(ToolCall("git", ToolNames.SHELL, """{"command":"git status"}""")))
         }, shell = factory)
-        val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "Assistant", modelId = model.id, mode = ApprovalMode.AUTO)
-        assertTrue(engine.request(create).ok)
-        val initial = create.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Inspect")
-        assertTrue(engine.request(initial).ok)
-        awaitRun(engine, initial, "SUCCEEDED")
-        assertTrue(executions.isEmpty())
-        val grant = HostCommands(CommandScope.WORKSPACE, ApprovalMode.ASK, 1)
-        val change = create.copy(action = "commands", commands = grant)
-        assertTrue(engine.request(change).ok)
-        assertEquals("STALE", engine.request(initial.copy(runId = uuid())).error)
-        val run = initial.copy(runId = uuid(), commands = grant)
-        assertTrue(engine.request(run).ok)
-        val approval = awaitRun(engine, run, "APPROVAL")
-        assertEquals(ToolNames.SHELL, approval.approvalCall?.name)
-        assertNull(store.run(create.assistantId, run.runId)?.state?.approvalCall)
-        assertEquals("BUSY", engine.request(change.copy(commands = HostCommands(CommandScope.ACCOUNT, revision = 2))).error)
-        val off = HostCommands(revision = 2)
-        assertTrue(engine.request(change.copy(commands = off)).ok)
-        awaitRun(engine, run, "STOPPED")
-        assertEquals("STALE", engine.request(run.copy(action = "approve", approvalId = approval.approvalId, approved = true)).error)
-        assertEquals("STALE", engine.request(change).error)
-        assertEquals(off, store.assistants().single().commands)
-        assertEquals(off, engine.request(run.copy(action = "chat")).assistants.single().commands)
-        assertTrue(executions.isEmpty())
-        val auto = HostCommands(CommandScope.WORKSPACE, ApprovalMode.AUTO, 3)
-        assertTrue(engine.request(change.copy(commands = auto)).ok)
-        val last = initial.copy(runId = uuid(), commands = auto)
-        assertTrue(engine.request(last).ok)
-        awaitRun(engine, last, "SUCCEEDED")
-        assertEquals(listOf(CommandScope.WORKSPACE), executions.toList())
-    }
-
-    @Test fun `failed isolation never grants commands or falls back to a different scope`() = runTest {
-        val store = open()
-        val engine = ServerEngine(store, backgroundScope, fake { error("Unexpected model call") },
-            shell = ServerCommandFactory { scope, _ ->
-                assertEquals(CommandScope.WORKSPACE, scope)
-                throw java.io.IOException()
-            })
         val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "Assistant", modelId = model.id)
         assertTrue(engine.request(create).ok)
-        val request = create.copy(action = "commands", commands = HostCommands(CommandScope.WORKSPACE, revision = 1))
-        assertEquals("ISOLATION_UNAVAILABLE", engine.request(request).error)
-        assertEquals(HostCommands(), store.assistants().single().commands)
+        val asked = create.copy(action = "send", runId = uuid(), text = "Inspect")
+        assertTrue(engine.request(asked).ok)
+        val approval = awaitRun(engine, asked, "APPROVAL")
+        assertEquals(ToolNames.SHELL, approval.approvalCall?.name)
+        assertTrue(executions.isEmpty())
+        assertTrue(engine.request(asked.copy(action = "approve", approvalId = approval.approvalId, approved = false)).ok)
+        awaitRun(engine, asked, "SUCCEEDED")
+        assertTrue(executions.isEmpty())
+
+        val automatic = create.copy(action = "update", mode = ApprovalMode.AUTO, revision = 1)
+        assertTrue(engine.request(automatic).ok)
+        val direct = automatic.copy(action = "send", runId = uuid(), text = "Inspect again")
+        assertTrue(engine.request(direct).ok)
+        awaitRun(engine, direct, "SUCCEEDED")
+        assertEquals(listOf("git status"), executions.toList())
     }
 
     @Test fun `a file is fetched only by its owners output receipt and never via an alias`() = runTest {
@@ -571,7 +542,7 @@ class ServerEngineTest {
         val a = setup(engine).copy(action = "create", assistantId = uuid(), name = "Assistant", modelId = model.id, mode = ApprovalMode.AUTO)
         val b = a.copy(assistantId = uuid())
         assertTrue(engine.request(a).ok && engine.request(b).ok)
-        val run = a.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Write a report")
+        val run = a.copy(action = "send", runId = uuid(), text = "Write a report")
         assertTrue(engine.request(run).ok)
         awaitRun(engine, run, "SUCCEEDED")
         val receipt = store.history(a.assistantId).single { it.role == MessageRole.TOOL }
@@ -658,9 +629,9 @@ class ServerEngineTest {
         val automatic = a.copy(action = "update", mode = ApprovalMode.AUTO, revision = 1)
         assertTrue(engine.request(automatic).ok)
         assertEquals("STALE", engine.request(automatic.copy(mode = ApprovalMode.ASK)).error)
-        val incomplete = automatic.copy(action = "send", runId = uuid(), text = "No grant snapshot")
-        assertEquals("STALE", engine.request(incomplete).error)
-        assertEquals("STALE", engine.request(incomplete.copy(modelId = "", commands = HostCommands())).error)
+        val incomplete = automatic.copy(action = "send", runId = uuid(), text = "Old permission snapshot")
+        assertEquals("STALE", engine.request(incomplete.copy(mode = ApprovalMode.ASK)).error)
+        assertEquals("STALE", engine.request(incomplete.copy(modelId = "")).error)
         val paused = engine.request(a.copy(action = "tasks")).tasks.single()
         assertTrue(paused.paused)
         assertEquals("STALE", engine.request(a.copy(action = "resumeTask", task = paused)).error)
@@ -672,7 +643,7 @@ class ServerEngineTest {
         assertEquals("STALE", engine.request(resume).error)
         val latePlan = automatic.copy(action = "schedule", task = plan(automatic))
         assertEquals("STALE", engine.request(latePlan).error)
-        assertEquals("STALE", engine.request(incomplete.copy(commands = HostCommands())).error)
+        assertEquals("STALE", engine.request(incomplete).error)
         assertTrue(store.history(a.assistantId).isEmpty())
         engine.runDue(checkNotNull(original.nextAt))
         val listing = engine.request(a.copy(action = "tasks"))
@@ -686,7 +657,7 @@ class ServerEngineTest {
         val owner = setup(engine).copy(action = "create", assistantId = uuid(), name = "A", modelId = model.id)
         assertTrue(engine.request(owner).ok)
         val initial = engine.request(owner.copy(action = "schedule", task = plan(owner))).tasks.single()
-        val send = owner.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Start")
+        val send = owner.copy(action = "send", runId = uuid(), text = "Start")
         assertEquals("STALE", engine.request(send.copy(modelGrant = null)).error)
         assertTrue(engine.request(send).ok)
         // The phone was offline for revision 2; only its final desired state reaches the server.
@@ -728,7 +699,7 @@ class ServerEngineTest {
         val a = setup(engine).copy(action = "create", assistantId = sender, name = "Same", modelId = model.id, mode = ApprovalMode.AUTO)
         val b = a.copy(assistantId = target, mode = ApprovalMode.ASK)
         assertTrue(engine.request(a).ok && engine.request(b).ok)
-        val start = a.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Delegate")
+        val start = a.copy(action = "send", runId = uuid(), text = "Delegate")
         assertTrue(engine.request(start).ok)
         awaitRun(engine, start, "SUCCEEDED")
         val id = store.activeRuns().single { it.first == target }.second.id
@@ -803,7 +774,7 @@ class ServerEngineTest {
         })
         val a = setup(engine).copy(action = "create", assistantId = issuer, name = "Issuer", modelId = model.id, mode = ApprovalMode.AUTO)
         for (id in peers + issuer) assertTrue(engine.request(a.copy(assistantId = id)).ok)
-        val start = a.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Parallel checks")
+        val start = a.copy(action = "send", runId = uuid(), text = "Parallel checks")
         assertTrue(engine.request(start).ok)
         awaitRun(engine, start, "SUCCEEDED")
         val peerRuns = store.activeRuns().toMap()
@@ -877,7 +848,7 @@ class ServerEngineTest {
         })
         val a = setup(engine).copy(action = "create", assistantId = issuer, name = "A", modelId = model.id, mode = ApprovalMode.AUTO)
         assertTrue(engine.request(a).ok && engine.request(a.copy(assistantId = recipient)).ok)
-        val start = a.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Dispatch")
+        val start = a.copy(action = "send", runId = uuid(), text = "Dispatch")
         assertTrue(engine.request(start).ok)
         withContext(Dispatchers.Default) { withTimeout(5_000) { sent.await() } }
         val peerId = store.activeRuns().single { it.first == recipient }.second.id
@@ -915,7 +886,7 @@ class ServerEngineTest {
         })
         val a = setup(engine).copy(action = "create", assistantId = issuer, name = "A", modelId = model.id, mode = ApprovalMode.AUTO)
         assertTrue(engine.request(a).ok && engine.request(a.copy(assistantId = recipient)).ok)
-        val start = a.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Find something")
+        val start = a.copy(action = "send", runId = uuid(), text = "Find something")
         assertTrue(engine.request(start).ok)
         awaitRun(engine, start, "SUCCEEDED")
         val receipt = store.history(issuer).single { it.toolName == DELEGATE_TASK_TOOL }
@@ -1170,13 +1141,13 @@ class ServerEngineTest {
         val initial = prior ?: GroupThread(uuid(), listOf(GroupEvent(profile = GroupProfile("Test group title", listOf(
             GroupMember(member, "Reviewer", "VPS"), GroupMember(uuid(), "Peer", "phone"))))))
         val trigger = GroupEvent(text = "A distinct public question ${uuid()}", mentions = listOf(member))
-        return assistant.copy(action = "groupSend", runId = uuid(), groupId = initial.id, commands = HostCommands(),
+        return assistant.copy(action = "groupSend", runId = uuid(), groupId = initial.id,
             group = GroupInput(initial.copy(events = initial.events + trigger), member, trigger.id))
     }
 
     private fun plan(assistant: HostRequest) = HostTask(uuid(), "Report", "Scheduled instruction",
         TaskTiming(java.time.LocalDateTime.now(java.time.ZoneOffset.UTC).plusHours(1).toString(), "UTC", TaskRepeat.INTERVAL),
-        assistant.modelId, assistant.mode, HostCommands())
+        assistant.modelId, assistant.mode)
 
     private fun appendLargeHistory(store: ServerStore, owner: String): AgentMessage {
         val prior = HostRun(uuid(), "RUNNING")

@@ -24,7 +24,7 @@ import java.sql.ResultSet
 import java.util.UUID
 
 private const val PAGE_BYTES = 3 * 1024 * 1024
-private const val SCHEMA = 4
+private const val SCHEMA = 5
 private const val APPLICATION_ID = 0x44414c50 // DALP
 
 internal data class Revision<T>(val revision: Long, val item: T?)
@@ -86,7 +86,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
             if (fresh) initialize() else {
                 check(db.query("PRAGMA application_id") { it.getInt(1) }.single() == APPLICATION_ID) { "Unsupported server storage" }
                 when (db.query("PRAGMA user_version") { it.getInt(1) }.single()) {
-                    3 -> transaction { createGroupWork() }
+                    3 -> transaction { createGroupWork(); dropCommandGrants() }
+                    4 -> transaction { dropCommandGrants() }
                     SCHEMA -> Unit
                     else -> error("Unsupported server storage")
                 }
@@ -140,6 +141,13 @@ internal class ServerStore(root: Path) : AutoCloseable {
             CHECK((group_id IS NULL AND anchor IS NULL AND digest IS NULL) OR
                 (group_id IS NOT NULL AND anchor IS NOT NULL AND digest IS NOT NULL)))""")
         sql.execute("CREATE INDEX group_work_route ON group_work(owner,group_id)")
+        sql.execute("PRAGMA user_version=$SCHEMA")
+    }
+
+    /** Upgrade from schemas 3 and 4 only: per-assistant command grants were folded into the approval mode. */
+    private fun Connection.dropCommandGrants() = createStatement().use { sql ->
+        sql.execute("UPDATE assistants SET profile=json_remove(profile,'$.commands') WHERE profile IS NOT NULL")
+        sql.execute("UPDATE tasks SET spec=json_remove(spec,'$.commands') WHERE spec IS NOT NULL")
         sql.execute("PRAGMA user_version=$SCHEMA")
     }
 

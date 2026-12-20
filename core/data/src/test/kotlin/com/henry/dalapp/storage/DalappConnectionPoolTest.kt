@@ -137,4 +137,15 @@ class DalappConnectionPoolTest {
         assertFalse(pairingFileAbsent(file))
         assertThrows(IOException::class.java) { pairingFileAbsent(File(directory, "missing/pairings.json")) }
     }
+
+    @Test fun protocolSixPairingRosterStillOpens() {
+        // Frozen protocol-6 pairing: the cached roster carried a command grant that no longer exists.
+        val saved = """[{"sshId":"ssh","endpoint":"e","key":"k","serverId":"s","token":"t","name":"VPS","paired":true,
+            "grants":{},"user":null,"roster":[{"id":"a","name":"A","modelId":"m","mode":"ASK","active":null,
+            "identity":"","soul":"","commands":{"scope":"OFF","approval":"ASK","revision":0},"revision":0,
+            "pendingContinuations":0}],"extensions":{},"memory":null}]"""
+        val pairing = decodePairings(saved).single()
+        assertTrue(pairing.paired)
+        assertEquals(listOf("a"), pairing.roster.map { it.id })
+    }
 }

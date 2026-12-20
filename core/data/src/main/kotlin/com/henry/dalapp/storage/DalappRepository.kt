@@ -49,7 +49,6 @@ data class ConversationSummary(
     val isAssistant: Boolean,
     val hostSshId: String? = null,
     internal val journalHomeKey: String? = null,
-    val hostCommands: com.henry.dalapp.host.HostCommands? = null,
     internal val hostModelGrant: com.henry.dalapp.host.HostModelGrant? = null,
 )
 

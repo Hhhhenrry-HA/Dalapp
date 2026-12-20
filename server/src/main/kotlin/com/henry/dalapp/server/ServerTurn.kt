@@ -76,7 +76,7 @@ internal class ServerTurn(
                 shared = shared?.files,
                 skills = if (skills.isEmpty()) null else AssistantSkillTools(read = { key -> skills.singleOrNull { it.id == key } }),
                 assistantTools = { buildList {
-                    commands.tool(assistant.commands, workspace)?.let { add(it) }
+                    add(commands.tool(workspace))
                     if (group != null) add(group.tool())
                     if (run.journal.isEmpty()) {
                         addAll(handoffs.tools())

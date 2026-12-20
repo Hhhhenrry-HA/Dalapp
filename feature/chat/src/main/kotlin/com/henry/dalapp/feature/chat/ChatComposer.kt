@@ -308,13 +308,14 @@ private fun ProtocolIcon(provider: ProviderType?, modifier: Modifier) {
 }
 
 @Composable
-private fun ComposerPermission(mode: ApprovalMode, target: Dp, onClick: () -> Unit) {
+internal fun ComposerPermission(mode: ApprovalMode, target: Dp, onClick: () -> Unit, enabled: Boolean = true) {
     val automatic = mode == ApprovalMode.AUTO
     val label = stringResource(R.string.composer_permission)
     val colors = MaterialTheme.colorScheme
     ComposerCircleButton(
         target = target,
         onClick = onClick,
+        enabled = enabled,
         color = if (automatic) colors.tertiaryContainer else colors.surfaceContainerHigh,
         contentColor = if (automatic) colors.onTertiaryContainer else colors.onSurfaceVariant,
         modifier = Modifier.semantics { stateDescription = mode.labelZh },

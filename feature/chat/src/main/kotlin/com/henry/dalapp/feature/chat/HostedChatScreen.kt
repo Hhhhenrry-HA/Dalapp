@@ -34,9 +34,6 @@ import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.storage.HostedModel
 import com.henry.dalapp.agent.ResidentProfile
-import com.henry.dalapp.env.ToolNames
-import com.henry.dalapp.host.CommandScope
-import com.henry.dalapp.host.HostCommands
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
@@ -127,13 +124,13 @@ private class HostedSessions : ViewModel() {
 
 private data class HostedTranscript(val rows: List<AgentMessage>, val attachments: Set<String>)
 
-private enum class HostedDialog { MODEL, EDIT, COMMANDS, TASKS, DELETE, RELEASE }
+private enum class HostedDialog { MODEL, EDIT, TASKS, DELETE, RELEASE }
 private enum class HostedCommand(val wire: String) {
-    CANCEL("cancelContinuations"), SEND("send"), APPROVE("approve"), STOP("stop"), UPDATE("update"), COMMANDS("commands"), DELETE("delete")
+    CANCEL("cancelContinuations"), SEND("send"), APPROVE("approve"), STOP("stop"), UPDATE("update"), DELETE("delete")
 }
 
-private data class HostedPersona(val name: String, val identity: String, val soul: String, val mode: ApprovalMode)
-private fun HostAssistant.persona() = HostedPersona(name, identity, soul, mode)
+private data class HostedPersona(val name: String, val identity: String, val soul: String)
+private fun HostAssistant.persona() = HostedPersona(name, identity, soul)
 private data class HostedPending(val command: HostedCommand, val req: HostRequest, val stopping: Boolean = false, val releasable: Boolean = false)
 
 /** Chat writes are user actions. The subscription reads state; device refresh delegates authorized sync to HostFleet. */
@@ -145,7 +142,6 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
     private var rosterNeeded = true
     private var dialogBeforeRelease: HostedDialog? = null
     val positions = ChatReadingPositions()
-    val servers get() = fleet.servers
     var pages by mutableStateOf(HostedChatPages())
         private set
     val assistant get() = pages.head?.assistant
@@ -259,8 +255,7 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
                 val previous = assistant
                 val confirmed = checkNotNull(next.head).assistant
                 if (!verified || previous?.active?.id != confirmed.active?.id || previous?.active?.status != confirmed.active?.status ||
-                    previous?.revision != confirmed.revision ||
-                    previous?.commands != confirmed.commands) {
+                    previous?.revision != confirmed.revision) {
                     rosterNeeded = true
                 }
                 pages = next
@@ -317,7 +312,6 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
             HostedCommand.APPROVE -> current == null || (current.status != APPROVAL || current.approvalId != item.req.approvalId)
             HostedCommand.STOP -> current == null || exactRun?.let { it.status in finishedStatuses } == true
             HostedCommand.UPDATE -> matches(assistant, item.req)
-            HostedCommand.COMMANDS -> assistant.commands == item.req.commands
             HostedCommand.DELETE -> false // Absence is confirmed by NOT_FOUND on chat, not by a cached roster.
         }
         if (resolved) accept(item)
@@ -325,7 +319,7 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
             val checked = when (item.command) {
                 HostedCommand.SEND -> outcome?.missing == true
                 HostedCommand.APPROVE, HostedCommand.STOP -> exactRun != null || outcome?.missing == true
-                HostedCommand.CANCEL, HostedCommand.UPDATE, HostedCommand.COMMANDS, HostedCommand.DELETE -> true
+                HostedCommand.CANCEL, HostedCommand.UPDATE, HostedCommand.DELETE -> true
             }
             pending = item.copy(releasable = checked && !item.stopping)
         }
@@ -352,7 +346,7 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
                 editBase = base
                 edit = base
             }
-            HostedDialog.TASKS, HostedDialog.COMMANDS -> if (!actionable) return
+            HostedDialog.TASKS -> if (!actionable) return
             HostedDialog.DELETE -> if (!manageable) return
             HostedDialog.RELEASE -> {
                 if (!verified || pending?.releasable != true) return
@@ -386,10 +380,10 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
         val assistant = this.assistant ?: return
         if (!manageable || draft.isBlank() || model.id != assistant.modelId) return
         val req = rpc(HostedCommand.SEND.wire).copy(runId = UUID.randomUUID().toString(), text = draft,
-            modelId = assistant.modelId, mode = assistant.mode, commands = assistant.commands, modelGrant = model.grant)
+            modelId = assistant.modelId, mode = assistant.mode, modelGrant = model.grant)
         submit(HostedCommand.SEND, req) {
             it.active == null && it.modelId == assistant.modelId && it.mode == assistant.mode &&
-                it.commands == assistant.commands && currentModel(it.modelId) == model
+                currentModel(it.modelId) == model
         }
     }
 
@@ -406,7 +400,14 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
         val assistant = this.assistant ?: return
         if (!manageable || currentModel(modelId) == null) return
         if (assistant.modelId == modelId) { close(); return }
-        update(assistant, assistant.persona(), modelId)
+        update(assistant, assistant.persona(), modelId, assistant.mode)
+    }
+
+    /** The composer shield: ask before writes and commands, or run them directly. Same switch as a phone chat. */
+    fun setMode(mode: ApprovalMode) {
+        val assistant = this.assistant ?: return
+        if (!manageable || assistant.mode == mode) return
+        update(assistant, assistant.persona(), assistant.modelId, mode)
     }
 
     fun saveEdits() {
@@ -414,20 +415,14 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
         val value = edit ?: return
         if (!manageable || !ResidentProfile.validName(value.name)) return
         if (assistant.persona() != editBase) { actionIssue = R.string.hosted_chat_edit_changed; return }
-        update(assistant, value, assistant.modelId)
+        update(assistant, value, assistant.modelId, assistant.mode)
     }
 
-    private fun update(assistant: HostAssistant, persona: HostedPersona, modelId: String) {
+    private fun update(assistant: HostAssistant, persona: HostedPersona, modelId: String, mode: ApprovalMode) {
         submit(HostedCommand.UPDATE, rpc(HostedCommand.UPDATE.wire).copy(
             name = persona.name.trim(), identity = persona.identity, soul = persona.soul, modelId = modelId,
-            mode = persona.mode, revision = assistant.revision + 1,
+            mode = mode, revision = assistant.revision + 1,
         )) { it == assistant && it.active == null && (it.modelId == modelId || currentModel(modelId) != null) }
-    }
-
-    fun commands(value: HostCommands) {
-        submit(HostedCommand.COMMANDS, rpc(HostedCommand.COMMANDS.wire).copy(commands = value)) {
-            value.revision == it.commands.revision + 1 && (it.active == null || value.scope == CommandScope.OFF)
-        }
     }
 
     fun cancelContinuations() = submit(HostedCommand.CANCEL, rpc(HostedCommand.CANCEL.wire)) { it.pendingContinuations > 0 }
@@ -490,10 +485,6 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
                         check(matches(reply.assistants.single { it.id == key.assistantId }, req))
                         accept(item)
                     }
-                    HostedCommand.COMMANDS -> {
-                        check(reply.assistants.single { it.id == key.assistantId }.commands == req.commands)
-                        accept(item)
-                    }
                     HostedCommand.CANCEL -> accept(item)
                     HostedCommand.DELETE -> markDeleted()
                 }
@@ -522,14 +513,14 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
         }
         when (item.command) {
             HostedCommand.SEND -> if (draft == item.req.text) draft = ""
-            HostedCommand.UPDATE, HostedCommand.COMMANDS -> { closeAfterUpdate(); rosterNeeded = true }
+            HostedCommand.UPDATE -> { closeAfterUpdate(); rosterNeeded = true }
             else -> Unit
         }
     }
 
     private fun closeAfterUpdate() {
         if (dialog == HostedDialog.EDIT) { edit = null; editBase = null }
-        if (dialog == HostedDialog.EDIT || dialog == HostedDialog.MODEL || dialog == HostedDialog.COMMANDS) dialog = null
+        if (dialog == HostedDialog.EDIT || dialog == HostedDialog.MODEL) dialog = null
     }
 
     private fun disconnected(issue: Int) {
@@ -564,7 +555,6 @@ private fun actionFailure(code: String) = when (code) {
     "AUTH", "UNSUPPORTED" -> readIssue(code)
     "BUSY" -> R.string.hosted_chat_busy
     "INVALID" -> R.string.hosted_chat_invalid
-    "ISOLATION_UNAVAILABLE" -> R.string.hosted_commands_unavailable
     "MODEL_UNAVAILABLE" -> R.string.hosted_chat_model_missing
     "STALE", "NOT_FOUND" -> R.string.hosted_chat_changed
     else -> null
@@ -644,9 +634,6 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                     DropdownMenuItem(text = { Text(stringResource(R.string.hosted_chat_tasks)) }, enabled = session.actionable, onClick = {
                         menu = false; session.show(HostedDialog.TASKS)
                     })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.hosted_commands_menu)) }, enabled = session.actionable, onClick = {
-                        menu = false; session.show(HostedDialog.COMMANDS)
-                    })
                     DropdownMenuItem(text = { Text(stringResource(R.string.hosted_chat_delete)) }, enabled = session.manageable, onClick = {
                         menu = false; session.show(HostedDialog.DELETE)
                     })
@@ -682,8 +669,6 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                     val owner = stringResource(R.string.hosted_chat_status, device.name, assistant.name)
                     val target = listOfNotNull(owner,
                         if (run.taskId.isNotBlank()) stringResource(R.string.hosted_chat_task_running, run.taskTitle) else null,
-                        if (call.name == ToolNames.SHELL) stringResource(R.string.hosted_commands_confirm,
-                            stringResource(assistant.commands.scope.label)) else null,
                     ).joinToString("\n")
                     ToolApprovalInlineCard(approvalKey = run.approvalId, call = call, preview = run.preview.toolJson(),
                         hostedTarget = target, compact = true, onOpenDetails = { focus.clearFocus(); keyboard?.hide() },
@@ -838,7 +823,13 @@ private fun HostedComposer(session: HostedSession, model: HostedModel?, run: Hos
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val canSend = session.manageable && model != null && session.draft.isNotBlank()
+    val mode = session.assistant?.mode ?: ApprovalMode.ASK
+    var confirmAutomatic by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Server writes the mode on the assistant, so it only changes while idle — same rule as switching model.
+        ComposerPermission(mode, DalappSpacing.TouchTarget, enabled = session.manageable && run == null, onClick = {
+            if (mode == ApprovalMode.ASK) confirmAutomatic = true else session.setMode(ApprovalMode.ASK)
+        })
         OutlinedTextField(value = session.draft, onValueChange = session::updateDraft, modifier = Modifier.weight(1f),
             label = { Text(stringResource(R.string.hosted_chat_input)) }, minLines = 1, maxLines = 4,
             readOnly = session.working || session.pending?.command == HostedCommand.SEND, enabled = !session.deleted)
@@ -853,6 +844,17 @@ private fun HostedComposer(session: HostedSession, model: HostedModel?, run: Hos
     }
     TextButton(onClick = { session.show(HostedDialog.MODEL) }) {
         Text(model?.name ?: stringResource(R.string.hosted_chat_model), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    if (confirmAutomatic && mode == ApprovalMode.ASK) {
+        AlertDialog(
+            onDismissRequest = { confirmAutomatic = false },
+            title = { Text(stringResource(R.string.composer_permission_confirm_title, ApprovalMode.AUTO.labelZh)) },
+            text = { Text(stringResource(R.string.hosted_permission_confirm_text)) },
+            confirmButton = { TextButton(onClick = { confirmAutomatic = false; session.setMode(ApprovalMode.AUTO) }) {
+                Text(stringResource(R.string.composer_permission_confirm))
+            } },
+            dismissButton = { TextButton(onClick = { confirmAutomatic = false }) { Text(stringResource(R.string.hosted_chat_cancel)) } },
+        )
     }
 }
 
@@ -899,13 +901,6 @@ private fun HostedDialogs(session: HostedSession, device: HostDevice, models: Li
                         enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_identity)) })
                     OutlinedTextField(edit.soul, { session.updateEdit(edit.copy(soul = it)) }, Modifier.fillMaxWidth(), maxLines = 5,
                         enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_soul)) })
-                    Text(stringResource(R.string.hosted_tool_approval), style = MaterialTheme.typography.titleSmall)
-                    for (mode in ApprovalMode.entries) {
-                        ApprovalChoice(if (mode == ApprovalMode.ASK) R.string.local_tasks_approval_ask else R.string.local_tasks_approval_auto,
-                            mode == edit.mode, enabled) { session.updateEdit(edit.copy(mode = mode)) }
-                    }
-                    Text(stringResource(R.string.hosted_tool_approval_detail))
-                    if (edit.mode != assistant?.mode) Text(stringResource(R.string.hosted_schedule_grant_change))
                 }
             }, confirmButton = { TextButton(onClick = session::saveEdits,
                 enabled = session.manageable && ResidentProfile.validName(edit.name)) { Text(stringResource(R.string.hosted_chat_save)) } },
@@ -915,14 +910,6 @@ private fun HostedDialogs(session: HostedSession, device: HostDevice, models: Li
             val model = models.singleOrNull { it.id == assistant.modelId }
             HostedTasksDialog(assistant, device.name, model, session.actionable,
                 session.tasks, session::download, session::close)
-        }
-        HostedDialog.COMMANDS -> if (assistant != null) {
-            val servers by session.servers.collectAsStateWithLifecycle()
-            val account = servers.singleOrNull { it.id == device.sshId }?.let { "${it.username}@${it.host}:${it.port}" }
-            HostedCommandDialog(assistant, account, session.actionable, session.working, session::commands, session::close) {
-                (session.actionIssue ?: session.connectionIssue)?.let { ChatNotice(stringResource(it), true) }
-                if (session.pending != null || session.working) HostedPendingNotice(session)
-            }
         }
         HostedDialog.DELETE -> if (assistant != null) AlertDialog(
             onDismissRequest = session::close, title = { Text(stringResource(R.string.hosted_chat_delete)) },

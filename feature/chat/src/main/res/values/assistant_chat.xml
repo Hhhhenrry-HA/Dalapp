@@ -54,7 +54,6 @@
     <string name="assistant_delegate_collect">结果会交回发起助手，不会因此自动调用模型。</string>
     <string name="assistant_delegate_confirm_task">任务：%1$s</string>
     <string name="assistant_delegate_confirm_auto">接手助手使用自动模式。允许委托后，它可以直接在已授权设备上执行命令或修改文件。</string>
-    <string name="assistant_delegate_host_auto">接手助手可以直接修改文件和记忆。命令按下面的权限执行。</string>
     <string name="assistant_delegate_confirm_ask">接手助手使用询问模式。需要确认的操作会在它的对话中等你处理。</string>
     <string name="local_tasks_assigned_assistant">执行助手：%1$s</string>
     <string name="local_tasks_assistant_unavailable">执行助手不可用</string>

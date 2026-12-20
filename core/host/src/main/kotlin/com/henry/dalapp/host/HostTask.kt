@@ -13,12 +13,11 @@ data class HostTask(
     val timing: TaskTiming,
     val modelId: String,
     val mode: ApprovalMode,
-    val commands: HostCommands,
     val nextAt: Long? = null,
     val paused: Boolean = false,
     val revision: Long = 1,
 ) {
-    fun matches(assistant: HostAssistant) = modelId == assistant.modelId && mode == assistant.mode && commands == assistant.commands
+    fun matches(assistant: HostAssistant) = modelId == assistant.modelId && mode == assistant.mode
     fun pause() = copy(nextAt = null, paused = true, revision = revision + 1)
     override fun toString() = "HostTask(id=$id, revision=$revision)"
 

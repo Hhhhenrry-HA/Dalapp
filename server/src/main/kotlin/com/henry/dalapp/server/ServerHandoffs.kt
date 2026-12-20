@@ -36,8 +36,7 @@ internal class ServerHandoffs(
     fun tools() = delegationTools<Target>(
         owner = sender.id,
         assistants = { lanes.values.mapNotNull { it.view }.sortedBy { it.id }.map {
-            DelegationTarget(it.id, it.name, it.mode, Target(it, sharing.config.grant(it.modelId)),
-                it.commands.scope.name, it.commands.approval)
+            DelegationTarget(it.id, it.name, it.mode, Target(it, sharing.config.grant(it.modelId)))
         } },
         busy = { id -> lanes[id]?.view?.let { it.active != null || sharing.config.grant(it.modelId) == null } ?: true },
         find = { store.handoff(sender.id, it) },

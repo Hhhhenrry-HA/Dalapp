@@ -37,6 +37,17 @@ internal data class Pairing(
 
 data class HostedModel(val id: String, val name: String, val service: String, val grant: HostModelGrant)
 
+/** Pairings saved before protocol 7 cached each assistant's separate command grant in the roster.
+ * That grant no longer exists; drop it here once. Remove with the next pairing format change. */
+internal fun decodePairings(text: String): List<Pairing> {
+    val rows = HostWire.json.parseToJsonElement(text).jsonArray.map { row ->
+        val pairing = row.jsonObject
+        val roster = pairing["roster"]?.jsonArray ?: return@map pairing
+        JsonObject(pairing + ("roster" to JsonArray(roster.map { JsonObject(it.jsonObject - "commands") })))
+    }
+    return HostWire.json.decodeFromJsonElement<List<Pairing>>(JsonArray(rows))
+}
+
 data class HostDevice(
     val sshId: String, val name: String, val serverId: String,
     val paired: Boolean, val grants: Map<String, ServiceGrant>, val user: ServiceGrant?,
@@ -155,7 +166,7 @@ class HostFleet(
     private val loaded = scope.async(Dispatchers.IO) {
         try {
             val rows = if (pairingFileAbsent(pairingFile)) emptyList() else
-                HostWire.json.decodeFromString<List<Pairing>>(storage.readFully().decodeToString(throwOnInvalidSequence = true))
+                decodePairings(storage.readFully().decodeToString(throwOnInvalidSequence = true))
             val indexed = rows.associateBy { it.sshId }
             check(indexed.size == rows.size && rows.filter { it.paired }.groupBy { it.serverId }.values.none { it.size > 1 })
             saved.value = indexed
@@ -432,7 +443,7 @@ class HostFleet(
         host.assistants.map { assistant ->
             ConversationSummary(HostedId(host.serverId, assistant.id).key, "${assistant.name} · ${host.name}",
                 assistant.modelId, com.henry.dalapp.agent.ReasoningLevel.AUTO, assistant.mode,
-                false, 0, 0, isAssistant = true, hostSshId = host.sshId, hostCommands = assistant.commands,
+                false, 0, 0, isAssistant = true, hostSshId = host.sshId,
                 hostModelGrant = grants[assistant.modelId])
         }
     }
@@ -451,7 +462,7 @@ class HostFleet(
             val reply = request(row.sshId, HostRequest("send", key.server, assistantId = key.assistant,
                 runId = item.id, delegationSource = item.phoneSource(issuer), delegationTitle = item.title,
                 text = com.henry.dalapp.agent.delegationText(item.title, instruction), mode = target.approvalMode,
-                modelId = requireNotNull(target.presetId), commands = checkNotNull(target.hostCommands),
+                modelId = requireNotNull(target.presetId),
                 modelGrant = checkNotNull(target.hostModelGrant)))
             repo.delegations.reconcile(item, checkNotNull(reply.run))
         } catch (error: HostFailure) {
@@ -573,7 +584,7 @@ class HostFleet(
                 send(readOnly = true)
             }
         }
-        require(request.action in setOf("create", "update", "commands", "delete", "send", "approve", "stop", "run",
+        require(request.action in setOf("create", "update", "delete", "send", "approve", "stop", "run",
             "schedule", "pauseTask", "resumeTask", "deleteTask", "cancelContinuations", "groupSend", "groupDelete"))
         return serial(id) { reportFailure(id) { send(readOnly = false) } }
     }

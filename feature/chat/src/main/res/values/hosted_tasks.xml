@@ -11,10 +11,8 @@
     <string name="hosted_tasks_delete_confirm">确认删除任务</string>
     <string name="hosted_tasks_delete_detail">删除「%1$s」以及它的执行记录和日志？删除后无法恢复。</string>
     <string name="hosted_tasks_confirm_permissions">「%1$s」将使用这位助手当前的模型和以下权限执行。</string>
-    <string name="hosted_tasks_tool_approval">工具审批：%1$s</string>
-    <string name="hosted_tasks_command_scope">命令范围：%1$s</string>
-    <string name="hosted_tasks_accept_account_auto">我同意此任务无需逐次确认，即可在整个服务器账户内执行命令。</string>
-    <string name="hosted_tasks_command_approval">命令审批：%1$s</string>
+    <string name="hosted_tasks_tool_approval">权限模式：%1$s</string>
+    <string name="hosted_tasks_accept_auto">我同意此任务无需逐次确认，即可在服务器账户内执行命令、修改文件。</string>
     <string name="hosted_tasks_no_push">服务器任务不会推送通知；请在这里查看执行结果。</string>
     <string name="hosted_tasks_settings_changed">助手的模型或权限已改变。请返回，再确认新的执行设置。</string>
     <string name="hosted_tasks_unverified">助手尚未连上服务器，暂时不能更改计划。</string>

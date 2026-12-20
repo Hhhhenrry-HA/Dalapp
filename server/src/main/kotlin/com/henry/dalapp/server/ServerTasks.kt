@@ -34,7 +34,7 @@ internal class ServerTasks(private val owner: String, private val store: ServerS
                 if (!input.matches(current)) return error("STALE")
                 if (saved != null && !saved.paused) return error("STALE")
                 // Only the confirmed model/permissions may change when resuming a paused schedule.
-                val spec = saved?.copy(mode = current.mode, modelId = current.modelId, commands = current.commands,
+                val spec = saved?.copy(mode = current.mode, modelId = current.modelId,
                     paused = false, revision = saved.revision + 1) ?: input
                 val next = try { spec.timing.nextAfter(now) }
                     catch (_: IllegalArgumentException) { null }

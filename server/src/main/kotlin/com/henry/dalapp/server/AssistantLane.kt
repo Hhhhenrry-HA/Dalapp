@@ -1,8 +1,6 @@
 package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.*
-import com.henry.dalapp.host.CommandScope
-import com.henry.dalapp.host.HostCommands
 import com.henry.dalapp.host.HostModelGrant
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostReply
@@ -88,7 +86,6 @@ internal class AssistantLane(
     suspend fun request(req: HostRequest): HostReply {
         if (req.action == "chat" || req.action == "delegationLog") return chat(req)
         if (req.action == "groupRun") return groupRun(req)
-        if (req.action == "commands") return changeCommands(req.commands ?: return error("INVALID"))
         return mutex.withLock {
             val current = currentView() ?: return error("NOT_FOUND")
             when (req.action) {
@@ -154,40 +151,6 @@ internal class AssistantLane(
             current.active?.takeIf { it.id == run.id }?.withoutApproval() ?: run
         }, firstSequence = runs.firstOrNull()?.startedAt ?: 0, lastSequence = runs.lastOrNull()?.startedAt ?: 0,
             hasEarlier = earlier, hasLater = later)
-    }
-
-    private suspend fun changeCommands(grant: HostCommands): HostReply {
-        val revoke = grant.scope == CommandScope.OFF
-        if (grant.revision <= 0 || revoke && grant.approval != ApprovalMode.ASK) return error("INVALID")
-        fun reject(current: HostAssistant): HostReply? = when {
-            current.commands == grant -> HostReply(true, assistants = listOf(clientView(current)))
-            current.commands.revision + 1 != grant.revision -> error("STALE")
-            current.active != null && !revoke -> error("BUSY")
-            else -> null
-        }
-        if (!revoke) {
-            val root = mutex.withLock {
-                val current = currentView() ?: return error("NOT_FOUND")
-                reject(current)?.let { return it }
-                store.files.directory(id, "workspace")
-            }
-            // A probe uses the requested namespace and a fixed no-op. It cannot act on model input.
-            if (!turn.commands.available(grant.scope, root)) return error("ISOLATION_UNAVAILABLE")
-        }
-        return mutex.withLock {
-            val current = currentView() ?: return error("NOT_FOUND")
-            reject(current)?.let { return it }
-            val profile = current.copy(commands = grant, active = null)
-            store.edit(profile)
-            val active = current.active?.let {
-                stopRequested = true
-                job?.cancel()
-                it.withoutApproval().copy(status = RUNNING)
-            }
-            val next = profile.copy(active = active)
-            publish(next)
-            HostReply(true, assistants = listOf(clientView(next)))
-        }
     }
 
     suspend fun delete(): HostReply {
@@ -263,7 +226,7 @@ internal class AssistantLane(
             return HostReply(true, run = current.active?.takeIf { it.id == req.runId } ?: previous.state)
         }
         if (current.active != null) return error("BUSY")
-        if (current.modelId != req.modelId || current.mode != req.mode || current.commands != req.commands) return error("STALE")
+        if (current.modelId != req.modelId || current.mode != req.mode) return error("STALE")
         return start(current, HostRun(req.runId, RUNNING, delegationTitle = req.delegationTitle),
             req.text, req.modelGrant, source = source)
     }
@@ -282,7 +245,7 @@ internal class AssistantLane(
         }
         if (store.runState(id, req.runId) != null) return error("INVALID")
         if (current.active != null) return error("BUSY")
-        if (current.modelId != req.modelId || current.mode != req.mode || current.commands != req.commands) return error("STALE")
+        if (current.modelId != req.modelId || current.mode != req.mode) return error("STALE")
         val indices = input.thread.events.withIndex().associate { (index, event) -> event.id to index }
         var index = 0
         for (anchor in store.groupAnchors(id, group)) {

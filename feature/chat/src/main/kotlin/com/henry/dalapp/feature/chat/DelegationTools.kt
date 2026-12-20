@@ -63,9 +63,7 @@ internal fun delegationTools(
     accept: suspend (Delegation, ConversationSummary, String) -> Boolean,
 ): List<AgentTool> = sharedDelegationTools(
     owner = owner,
-    assistants = { assistants().filter { it.isAssistant }.map {
-        DelegationTarget(it.id, it.title, it.approvalMode, it, it.hostCommands?.scope?.name, it.hostCommands?.approval)
-    } },
+    assistants = { assistants().filter { it.isAssistant }.map { DelegationTarget(it.id, it.title, it.approvalMode, it) } },
     busy = busy,
     find = { id -> find(id)?.handoff() },
     accept = { item, target, task ->

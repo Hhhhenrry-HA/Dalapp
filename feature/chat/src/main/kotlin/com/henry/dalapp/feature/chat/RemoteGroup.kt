@@ -40,7 +40,7 @@ internal class RemoteGroup(private val fleet: HostFleet, private val store: Grou
         }
         val req = HostRequest("groupSend", key.server, assistantId = key.assistant, groupId = pending.groupId,
             runId = pending.runId, group = snapshot, modelId = model.id, modelGrant = model.grant,
-            mode = member.mode, commands = member.commands)
+            mode = member.mode)
         store.track(pending)
         try {
             fleet.request(host.sshId, req)

@@ -79,4 +79,27 @@ class ServerStoreTest {
             assertFalse(db.create(assistant))
         }
     }
+
+    @Test fun `schema 4 command grants are dropped on upgrade, keeping assistants and schedules`() {
+        val root = folder.newFolder().toPath()
+        val task = com.henry.dalapp.host.HostTask(UUID.randomUUID().toString(), "Report", "Run it",
+            com.henry.dalapp.tasks.TaskTiming("2030-01-01T09:00", "UTC", com.henry.dalapp.tasks.TaskRepeat.INTERVAL),
+            assistant.modelId, com.henry.dalapp.agent.ApprovalMode.ASK, nextAt = 1)
+        ServerStore(root).use { db ->
+            assertTrue(db.create(assistant))
+            assertTrue(db.createTask(owner, task))
+        }
+        // Frozen schema-4 shape: the profile and the task each carried a separate command grant.
+        val grant = """{"scope":"WORKSPACE","approval":"AUTO","revision":2}"""
+        val url = "jdbc:sqlite:${root.resolve("server.sqlite").toUri().toASCIIString()}"
+        DriverManager.getConnection(url).use { it.createStatement().use { s ->
+            s.execute("UPDATE assistants SET profile=json_set(profile,'$.commands',json('$grant'))")
+            s.execute("UPDATE tasks SET spec=json_set(spec,'$.commands',json('$grant'))")
+            s.execute("PRAGMA user_version=4")
+        } }
+        ServerStore(root).use { db ->
+            assertEquals(listOf(assistant), db.assistants())
+            assertEquals(listOf(task), db.tasks(owner))
+        }
+    }
 }

@@ -67,7 +67,7 @@ internal class ServerEngine(
             }.sortedBy { it.id })
             "create" -> create(req)
             "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask",
-            "chat", "download", "commands", "handoff", "run", "update", "delete", "send", "approve", "stop",
+            "chat", "download", "handoff", "run", "update", "delete", "send", "approve", "stop",
             "delegationLog", "delegationRuns", "cancelContinuations", "groupSend", "groupRun", "groupDelete" -> {
                 val lane = assistants[req.assistantId] ?: return error("NOT_FOUND")
                 if (req.action == "delete") {

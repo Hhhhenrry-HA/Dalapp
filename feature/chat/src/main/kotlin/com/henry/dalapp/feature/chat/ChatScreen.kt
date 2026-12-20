@@ -1085,7 +1085,6 @@ internal fun ToolApprovalInlineCard(
     val proposal = remember(call) { skillProposal(call) }
     val profile = preview?.takeIf { call.name == UpdateProfileTool.TOOL_NAME }
     val delegation = (preview ?: args)?.takeIf { call.name == DELEGATE_TASK_TOOL }
-    val commandScope = com.henry.dalapp.host.CommandScope.entries.firstOrNull { it.name == delegation?.text("commandScope") }
     val file = remember(call, args, preview) { args?.let { fileApprovalPreview(call.name, it, preview) } }
     val shell = call.name == ToolNames.SHELL
     val title = when {
@@ -1098,17 +1097,10 @@ internal fun ToolApprovalInlineCard(
         call.name == com.henry.dalapp.tasks.SCHEDULE_TASK && preview != null -> taskChangePreview(preview)
         delegation != null -> listOfNotNull(
             when (delegation.text("approval")) {
-                ApprovalMode.AUTO.name.lowercase() -> stringResource(if (commandScope == null) R.string.assistant_delegate_confirm_auto
-                    else R.string.assistant_delegate_host_auto)
+                ApprovalMode.AUTO.name.lowercase() -> stringResource(R.string.assistant_delegate_confirm_auto)
                 ApprovalMode.ASK.name.lowercase() -> stringResource(R.string.assistant_delegate_confirm_ask)
                 else -> null
             },
-            commandScope?.let { stringResource(R.string.hosted_tasks_command_scope, stringResource(it.label)) },
-            if (commandScope != null && commandScope != com.henry.dalapp.host.CommandScope.OFF) {
-                stringResource(if (delegation.text("commandApproval") == ApprovalMode.AUTO.name) R.string.hosted_commands_auto
-                    else R.string.hosted_commands_ask)
-            } else null,
-            if (commandScope == com.henry.dalapp.host.CommandScope.ACCOUNT) stringResource(R.string.hosted_commands_account_detail) else null,
             stringResource(if (delegation.flag(com.henry.dalapp.agent.RESUME_ON_COMPLETION))
                 R.string.assistant_delegate_resume else R.string.assistant_delegate_collect),
             delegation.text("title")?.let { stringResource(R.string.assistant_delegate_confirm_task, it) },

@@ -23,7 +23,6 @@ import androidx.compose.ui.window.DialogProperties
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageRole
-import com.henry.dalapp.host.CommandScope
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostFileChunk
 import com.henry.dalapp.host.HostFileRequest
@@ -252,7 +251,7 @@ internal class HostedTaskEditor {
         if (!titleValid || !instructionValid || !intervalValid || pastOnce || !dateValid) return null
         return HostTask(id, title.trim(), instruction.trim(),
             TaskTiming(start.toString(), zone.id, repeat, if (repeat == TaskRepeat.INTERVAL) interval.toInt() else 60),
-            assistant.modelId, assistant.mode, assistant.commands)
+            assistant.modelId, assistant.mode)
     }
 }
 
@@ -280,9 +279,7 @@ internal fun HostedTasksDialog(
     val hasModel = model != null
     val needsGrant = confirm?.change == TaskChange.CREATE || confirm?.change == TaskChange.RESUME
     val permissionsMatch = !needsGrant || confirm != null && model != null && confirm.model == model && confirm.task.matches(assistant)
-    val broadGrant = needsGrant && confirm?.task?.commands?.let {
-        it.scope == CommandScope.ACCOUNT && it.approval == ApprovalMode.AUTO
-    } == true
+    val broadGrant = needsGrant && confirm?.task?.mode == ApprovalMode.AUTO
     var acknowledged by remember(confirm) { mutableStateOf(false) }
     fun back() { if (!state.back()) onClose() }
 
@@ -333,7 +330,7 @@ internal fun HostedTasksDialog(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Checkbox(checked = acknowledged, onCheckedChange = null, modifier = Modifier.padding(8.dp))
-                                    Text(stringResource(R.string.hosted_tasks_accept_account_auto))
+                                    Text(stringResource(R.string.hosted_tasks_accept_auto))
                                 }
                                 if (!permissionsMatch) TaskError(R.string.hosted_tasks_settings_changed)
                             }
@@ -361,7 +358,7 @@ internal fun HostedTasksDialog(
                                 items(listing.tasks, key = { "task/${it.id}" }) { task ->
                                     HostedTaskListRow(task, canWrite, hasModel) { change ->
                                         val write = TaskWrite(change, if (change == TaskChange.RESUME) task.copy(
-                                            modelId = assistant.modelId, mode = assistant.mode, commands = assistant.commands,
+                                            modelId = assistant.modelId, mode = assistant.mode,
                                         ) else task, model.takeIf { change == TaskChange.RESUME })
                                         if (change == TaskChange.PAUSE) state.mutate(write) else state.propose(write)
                                     }
@@ -474,13 +471,6 @@ private fun HostedTiming(task: HostTask) {
 private fun TaskPermissions(task: HostTask) {
     HostedTaskCaption(stringResource(R.string.hosted_tasks_tool_approval,
         stringResource(if (task.mode == ApprovalMode.ASK) R.string.local_tasks_approval_ask else R.string.local_tasks_approval_auto)))
-    HostedTaskCaption(stringResource(R.string.hosted_tasks_command_scope, stringResource(task.commands.scope.label)))
-    if (task.commands.scope != CommandScope.OFF) {
-        HostedTaskCaption(stringResource(R.string.hosted_tasks_command_approval, stringResource(
-            if (task.commands.approval == ApprovalMode.ASK) R.string.hosted_commands_ask else R.string.hosted_commands_auto)))
-        if (task.commands.scope == CommandScope.ACCOUNT) TaskError(R.string.hosted_commands_account_detail)
-        if (task.commands.approval == ApprovalMode.AUTO) TaskError(R.string.hosted_commands_warning)
-    }
     HostedTaskCaption(stringResource(R.string.hosted_tasks_no_push))
 }
 

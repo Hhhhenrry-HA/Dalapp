@@ -12,10 +12,7 @@ const val LIST_ASSISTANTS_TOOL = "list_assistants"
 const val DELEGATION_STATUS_TOOL = "delegation_status"
 const val MAX_DELEGATION_DETAIL = 8_000
 
-data class DelegationTarget<T>(
-    val id: String, val title: String, val approvalMode: ApprovalMode, val stamp: T,
-    val commandScope: String? = null, val commandApproval: ApprovalMode? = null,
-)
+data class DelegationTarget<T>(val id: String, val title: String, val approvalMode: ApprovalMode, val stamp: T)
 data class DelegationHandoff(
     val id: String, val ownerId: String, val targetId: String, val targetName: String,
     val title: String, val status: String, val detail: String = "",
@@ -108,8 +105,6 @@ fun <T> delegationTools(
                 put("targetName", target.title); put("targetId", id); put("title", title); put("task", task)
                 put(RESUME_ON_COMPLETION, resume)
                 put("approval", target.approvalMode.name.lowercase())
-                target.commandScope?.let { put("commandScope", it) }
-                target.commandApproval?.let { put("commandApproval", it.name) }
             }
             // Provider call ids may repeat in different batches. Only this accepted action is single-use.
             val claimed = java.util.concurrent.atomic.AtomicBoolean()

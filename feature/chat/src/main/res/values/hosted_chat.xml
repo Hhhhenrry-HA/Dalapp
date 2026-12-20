@@ -43,9 +43,8 @@
     <string name="hosted_chat_assistant_name">名字</string>
     <string name="hosted_chat_identity">身份与职责</string>
     <string name="hosted_chat_soul">性格与工作要求</string>
-    <string name="hosted_tool_approval">文件写入、委托等操作</string>
-    <string name="hosted_tool_approval_detail">自动执行时，助手可以不再询问就修改文件、记忆或委托其他助手。执行命令仍按单独的命令权限处理。</string>
-    <string name="hosted_schedule_grant_change">更换模型或修改权限会暂停待执行的计划。请在「定时任务」里重新确认后恢复。</string>
+    <string name="hosted_permission_confirm_text">这位助手可直接在服务器上执行命令、修改文件和委托其他助手，包括定时任务和收到的委托。命令以服务器登录账户的权限运行。</string>
+    <string name="hosted_schedule_grant_change">更换模型或权限模式会暂停待执行的计划。请在「定时任务」里重新确认后恢复。</string>
     <string name="hosted_chat_delete">删除助手</string>
     <string name="hosted_chat_tasks">定时任务</string>
     <string name="hosted_chat_task_running">定时任务：%1$s</string>
@@ -54,23 +53,4 @@
     <string name="hosted_chat_cancel">取消</string>
     <string name="hosted_chat_close">关闭</string>
     <string name="hosted_chat_save">保存</string>
-    <string name="hosted_commands_menu">命令权限</string>
-    <string name="hosted_commands_title">%1$s 的命令权限</string>
-    <string name="hosted_commands_scope">允许在哪里执行命令？</string>
-    <string name="hosted_commands_off">不允许执行命令</string>
-    <string name="hosted_commands_workspace">仅自己的工作区</string>
-    <string name="hosted_commands_account">整个服务器账户</string>
-    <string name="hosted_commands_workspace_detail">可以在自己的目录里用服务器已有的工具改项目、运行 Git 或测试。命令不能联网，也不能访问其他助手的目录。</string>
-    <string name="hosted_commands_account_detail">可以联网、改动这个账户能访问的文件和服务，也能读取密钥、配对凭据和其他助手的资料。只给你完全信任的助手开放。</string>
-    <string name="hosted_commands_approval">执行命令时</string>
-    <string name="hosted_commands_ask">每次先问我</string>
-    <string name="hosted_commands_auto">允许助手自主执行</string>
-    <string name="hosted_commands_warning">即使手机离线或任务由其他助手委托，也不会再询问。撤销权限不能撤回已经执行的操作。</string>
-    <string name="hosted_commands_busy">工作期间只能撤销权限。撤销会同时请求停止当前工作，已执行的操作不会撤回。</string>
-    <string name="hosted_commands_stop_revoke">停止并撤销</string>
-    <string name="hosted_commands_revoke">撤销命令权限</string>
-    <string name="hosted_commands_grant_account">授权整个账户</string>
-    <string name="hosted_commands_grant_workspace">授权工作区</string>
-    <string name="hosted_commands_confirm">执行命令 · %1$s</string>
-    <string name="hosted_commands_unavailable">服务器无法隔离命令，权限没有改变。请让管理员检查 Bubblewrap 和用户命名空间，或继续使用文件工具。</string>
 </resources>

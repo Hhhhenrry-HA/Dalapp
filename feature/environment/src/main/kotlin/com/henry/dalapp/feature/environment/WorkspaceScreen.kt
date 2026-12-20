@@ -1,6 +1,9 @@
 package com.henry.dalapp.feature.environment
 
+import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +34,7 @@ import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Save
@@ -83,7 +87,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.attribute.BasicFileAttributes
@@ -157,6 +163,7 @@ fun WorkspaceScreen(
             saveFile = files::saveFile,
             createDirectory = files::createDirectory,
             renameEntry = files::renameEntry,
+            importFile = files::importFile,
             deleteEntry = files::deleteEntry,
             saveMemory = files::saveMemory,
             deleteMemory = files::deleteMemory,
@@ -191,6 +198,7 @@ private fun WorkspaceContent(
     saveFile: suspend (String, String, String?) -> Boolean,
     createDirectory: suspend (String) -> Boolean,
     renameEntry: suspend (String, String) -> Boolean,
+    importFile: suspend (String, String, () -> java.io.InputStream?) -> String?,
     deleteEntry: suspend (String, BasicFileAttributes) -> Boolean,
     saveMemory: suspend (String, String, String?) -> Boolean,
     deleteMemory: suspend (MemoryDocEntity) -> Boolean,
@@ -227,6 +235,20 @@ private fun WorkspaceContent(
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val importContext = androidx.compose.ui.platform.LocalContext.current
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val dir = currentDir
+        scope.launch {
+            val resolver = importContext.contentResolver
+            val name = withContext(Dispatchers.IO) {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "imported"
+            if (importFile(dir, name) { resolver.openInputStream(uri) } != null) refreshTick++
+        }
+    }
     val modalIsOpen = showNewFileDialog || showNewDirDialog || renamingPath != null ||
         deletingTarget != null || requestedExit != null || errorMessage != null
 
@@ -506,6 +528,7 @@ private fun WorkspaceContent(
                 },
                 actions = {
                     if (activeTab == WorkspaceTab.FILES) {
+                        DalappIconButton(Icons.Rounded.FileUpload, "从手机导入文件", { importLauncher.launch(arrayOf("*/*")) })
                         DalappIconButton(Icons.Rounded.CreateNewFolder, "新建文件夹", { showNewDirDialog = true })
                     }
                     if (activeTab == WorkspaceTab.FILES || memories != null) {
@@ -727,8 +750,10 @@ private fun WorkspaceContent(
 
     // 新建文件弹窗
     if (showNewFileDialog) {
-        val prefix = if (activeTab == WorkspaceTab.FILES && currentDir.isNotBlank()) "$currentDir/" else ""
-        var pathDraft by remember { mutableStateOf(if (activeTab == WorkspaceTab.FILES) "${prefix}note.md" else "notes/memo.md") }
+        val inFiles = activeTab == WorkspaceTab.FILES
+        // 文件页只填名字，位置就是当前文件夹；记忆页没有当前文件夹，仍可写子目录。
+        var pathDraft by remember { mutableStateOf(if (inFiles) "note.md" else "notes/memo.md") }
+        val nameOk = if (inFiles) safeFileName(pathDraft) != null else pathDraft.isNotBlank()
         var bodyDraft by remember { mutableStateOf("# 笔记\n") }
         var isCreating by remember { mutableStateOf(false) }
         var creationFailed by remember { mutableStateOf(false) }
@@ -739,8 +764,18 @@ private fun WorkspaceContent(
                 DalappDialogBody {
                     OutlinedTextField(
                         value = pathDraft,
-                        onValueChange = { pathDraft = it },
-                        label = { Text("相对路径") },
+                        onValueChange = { pathDraft = it; creationFailed = false },
+                        label = { Text(if (inFiles) "文件名" else "路径") },
+                        supportingText = {
+                            Text(
+                                when {
+                                    inFiles && !nameOk -> "名字不能为空，也不能包含 / 或 \\"
+                                    inFiles -> "将建在 ${currentDir.ifBlank { "工作区根目录" }}"
+                                    else -> "可以包含子文件夹，例如 notes/memo.md"
+                                },
+                            )
+                        },
+                        isError = inFiles && !nameOk,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -753,16 +788,16 @@ private fun WorkspaceContent(
                         enabled = !isCreating,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (creationFailed) Text("创建失败。请检查路径，或换一个未使用的文件名。", color = MaterialTheme.colorScheme.error)
+                    if (creationFailed) Text("创建失败。可能已有同名文件，请换一个名字。", color = MaterialTheme.colorScheme.error)
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = pathDraft.isNotBlank() && !isCreating,
+                    enabled = nameOk && !isCreating,
                     onClick = {
                         if (!isCreating) {
                             isCreating = true
-                            val path = pathDraft
+                            val path = if (inFiles) childPath(currentDir, pathDraft.trim()) else pathDraft
                             val body = bodyDraft
                             scope.launch {
                                 val created = if (activeTab == WorkspaceTab.FILES) {
@@ -789,8 +824,8 @@ private fun WorkspaceContent(
 
     // 新建目录弹窗
     if (showNewDirDialog) {
-        val prefix = if (currentDir.isNotBlank()) "$currentDir/" else ""
-        var dirDraft by remember { mutableStateOf("${prefix}folder") }
+        var dirDraft by remember { mutableStateOf("") }
+        val dirName = safeFileName(dirDraft)
         AlertDialog(
             onDismissRequest = { showNewDirDialog = false },
             title = { Text("新建文件夹") },
@@ -798,16 +833,23 @@ private fun WorkspaceContent(
                 OutlinedTextField(
                     value = dirDraft,
                     onValueChange = { dirDraft = it },
-                    label = { Text("文件夹路径") },
+                    label = { Text("文件夹名") },
+                    supportingText = {
+                        Text(
+                            if (dirDraft.isNotEmpty() && dirName == null) "名字不能包含 / 或 \\"
+                            else "将建在 ${currentDir.ifBlank { "工作区根目录" }}",
+                        )
+                    },
+                    isError = dirDraft.isNotEmpty() && dirName == null,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
             },
             confirmButton = {
                 Button(
-                    enabled = dirDraft.isNotBlank(),
+                    enabled = dirName != null,
                     onClick = {
-                        val path = dirDraft
+                        val path = childPath(currentDir, dirName.orEmpty())
                         scope.launch {
                             if (createDirectory(path)) {
                                 showNewDirDialog = false
@@ -825,24 +867,29 @@ private fun WorkspaceContent(
 
     // 重命名弹窗
     renamingPath?.let { oldPath ->
-        var newPath by remember(oldPath) { mutableStateOf(oldPath) }
+        val parent = oldPath.substringBeforeLast('/', "")
+        val oldName = oldPath.substringAfterLast('/')
+        var newName by remember(oldPath) { mutableStateOf(oldName) }
+        val validName = safeFileName(newName)
         AlertDialog(
             onDismissRequest = { renamingPath = null },
             title = { Text("重命名") },
             text = {
                 OutlinedTextField(
-                    value = newPath,
-                    onValueChange = { newPath = it },
-                    label = { Text("新路径") },
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("新名字") },
+                    supportingText = { if (validName == null) Text("名字不能为空，也不能包含 / 或 \\") },
+                    isError = validName == null,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
             },
             confirmButton = {
                 Button(
-                    enabled = newPath.isNotBlank() && newPath != oldPath,
+                    enabled = validName != null && validName != oldName,
                     onClick = {
-                        val target = newPath
+                        val target = childPath(parent, validName.orEmpty())
                         scope.launch {
                             if (renameEntry(oldPath, target)) {
                                 renamingPath = null

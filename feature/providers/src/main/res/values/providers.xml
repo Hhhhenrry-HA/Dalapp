@@ -72,5 +72,9 @@
     <string name="providers_vision">支持识图</string>
     <string name="providers_reasoning">支持推理</string>
     <string name="providers_tools">支持调用工具</string>
+    <string name="providers_capabilities_inferred">下面的开关已按模型名称自动判断。不准时手动改正：开错会导致请求被服务拒绝，关错会让助手少用这项能力。</string>
+    <string name="providers_vision_help">打开后可以把图片发给这个模型；关闭时带图片的消息发不出去。</string>
+    <string name="providers_reasoning_help">打开后可以调节思考强度，模型会先思考再回答。</string>
+    <string name="providers_tools_help">打开后助手可以读写工作区、联网搜索、画图等；关闭时只能纯文字对话。</string>
     <string name="providers_reasoning_level">默认思考强度</string>
 </resources>

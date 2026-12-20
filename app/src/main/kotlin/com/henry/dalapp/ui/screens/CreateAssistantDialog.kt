@@ -61,6 +61,7 @@ internal fun CreateAssistantDialog(
     val submitted = sending || submission == Creation.SAVING || submission == Creation.COMPLETE
     val trimmedName = name.trim()
     val malformed = name.isNotEmpty() && !ResidentProfile.validName(name)
+    val templateNames = AssistantTemplate.entries.associateWith { stringResource(it.label) }
     if (!visible) return // Keep this composition (and the draft) across the installation detour.
     AlertDialog(
         onDismissRequest = { if (!submitted) onDismiss() },
@@ -103,6 +104,24 @@ internal fun CreateAssistantDialog(
                         label = { Text("${model.name} · ${model.service}") })
                 }
                 if (hostId == null) Text(stringResource(R.string.assistant_create_summary))
+                Text(stringResource(R.string.assistant_template_title), style = MaterialTheme.typography.titleSmall)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (template in AssistantTemplate.entries) {
+                        val templateName = stringResource(template.label)
+                        val templateIdentity = stringResource(template.identity)
+                        val templateSoul = stringResource(template.soul)
+                        FilterChip(
+                            selected = identity == templateIdentity && soul == templateSoul,
+                            enabled = !submitted,
+                            onClick = {
+                                if (name.isBlank() || AssistantTemplate.entries.any { name == templateNames[it] }) name = templateName
+                                identity = templateIdentity
+                                soul = templateSoul
+                            },
+                            label = { Text(templateName) },
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = name, onValueChange = { name = it }, enabled = !submitted, singleLine = true,
                     label = { Text(stringResource(R.string.assistant_create_name)) }, isError = malformed,
@@ -155,4 +174,12 @@ internal fun CreateAssistantDialog(
             TextButton(onClick = onDismiss, enabled = !submitted) { Text(stringResource(R.string.drawer_cancel)) }
         },
     )
+}
+
+/** 新建助手的起点：只预填名字、身份和性格，创建后与手写的助手没有区别。 */
+private enum class AssistantTemplate(val label: Int, val identity: Int, val soul: Int) {
+    GENERAL(R.string.assistant_template_general, R.string.assistant_template_general_identity, R.string.assistant_template_general_soul),
+    CODER(R.string.assistant_template_coder, R.string.assistant_template_coder_identity, R.string.assistant_template_coder_soul),
+    WRITER(R.string.assistant_template_writer, R.string.assistant_template_writer_identity, R.string.assistant_template_writer_soul),
+    TUTOR(R.string.assistant_template_tutor, R.string.assistant_template_tutor_identity, R.string.assistant_template_tutor_soul),
 }

@@ -28,7 +28,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -46,7 +45,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.DialogProperties
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.McpToolDescriptor
 import com.henry.dalapp.ui.components.*
@@ -59,6 +57,7 @@ fun McpServersScreen(
     onSaveServer: (McpServerConfig) -> Unit,
     onDeleteServer: (String) -> Unit,
     onRefreshServer: (McpServerConfig, (Result<List<McpToolDescriptor>>) -> Unit) -> Unit,
+    onTestServer: suspend (McpServerConfig) -> Result<List<McpToolDescriptor>>,
     onBack: () -> Unit,
 ) {
     var editingServer by remember { mutableStateOf<McpServerConfig?>(null) }
@@ -205,91 +204,7 @@ fun McpServersScreen(
     }
 
     editingServer?.let { initial ->
-        val initialHeadersText = remember(initial) {
-            initial.headers.entries.joinToString("\n") { "${it.key}: ${it.value}" }
-        }
-        var name by remember(initial) { mutableStateOf(initial.name) }
-        var url by remember(initial) { mutableStateOf(initial.url) }
-        var headersText by remember(initial) { mutableStateOf(initialHeadersText) }
-        var confirmDiscard by remember(initial) { mutableStateOf(false) }
-        val dirty = name != initial.name || url != initial.url || headersText != initialHeadersText
-
-        AlertDialog(
-            // 有改动时点外部不关闭（见 properties）；返回键走这里，先确认再放弃。
-            onDismissRequest = { if (dirty) confirmDiscard = true else editingServer = null },
-            properties = DialogProperties(dismissOnClickOutside = !dirty),
-            title = { Text("配置 MCP 服务") },
-            text = {
-                DalappDialogBody {
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text("名称") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = url,
-                        onValueChange = { url = it },
-                        label = { Text("端点 URL（Streamable HTTP / SSE）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = headersText,
-                        onValueChange = { headersText = it },
-                        label = { Text("请求头（每行 Key: Value，可选，将加密存储）") },
-                        placeholder = { Text("Authorization: Bearer ...") },
-                        minLines = 3,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    enabled = name.isNotBlank() && url.isNotBlank(),
-                    onClick = {
-                        val parsedHeaders = headersText.lineSequence()
-                            .mapNotNull { line ->
-                                val idx = line.indexOf(':')
-                                if (idx <= 0) null else line.substring(0, idx).trim() to line.substring(idx + 1).trim()
-                            }
-                            .filter { it.first.isNotEmpty() }
-                            .toMap()
-                        onSaveServer(
-                            initial.copy(
-                                name = name.trim(),
-                                url = url.trim(),
-                                headers = parsedHeaders,
-                            ),
-                        )
-                        editingServer = null
-                    },
-                ) { Text("保存") }
-            },
-            dismissButton = {
-                TextButton(onClick = { editingServer = null }) { Text("取消") }
-            },
-        )
-
-        if (confirmDiscard) {
-            AlertDialog(
-                onDismissRequest = { confirmDiscard = false },
-                title = { Text("放弃更改？") },
-                text = { Text("名称、URL 和请求头的修改不会保存。") },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            confirmDiscard = false
-                            editingServer = null
-                        },
-                    ) { Text("放弃", color = MaterialTheme.colorScheme.error) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { confirmDiscard = false }) { Text("继续编辑") }
-                },
-            )
-        }
+        McpServerEditor(initial, onSaveServer, onTestServer, onClose = { editingServer = null })
     }
 
     deletingServer?.let { server ->

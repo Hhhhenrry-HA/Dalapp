@@ -150,6 +150,16 @@ class McpToolbox(
         runCatching { client.discoverTools(server) }
             .onSuccess { list -> _discovered.value = _discovered.value + (server.id to list) }
 
+    /** 编辑中的配置试连：只返回结果，不写入已发现工具，避免未保存的配置进入聊天。 */
+    suspend fun probe(server: McpServerConfig): Result<List<McpToolDescriptor>> =
+        try {
+            Result.success(client.discoverTools(server))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+
     fun forget(serverId: String) {
         _discovered.value = _discovered.value - serverId
     }

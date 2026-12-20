@@ -121,6 +121,8 @@ class McpViewModel(
         }
     }
 
+    suspend fun test(server: McpServerConfig): Result<List<McpToolDescriptor>> = toolbox.probe(server)
+
     fun refreshTools(server: McpServerConfig, onResult: ((Result<List<McpToolDescriptor>>) -> Unit)? = null) {
         viewModelScope.launch {
             val res = toolbox.discover(server)

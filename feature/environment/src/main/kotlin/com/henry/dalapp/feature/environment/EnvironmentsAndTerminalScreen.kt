@@ -45,6 +45,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -335,8 +336,16 @@ fun EnvironmentsScreen(
             privateKey != initial.privateKeyPem || passphrase != initial.passphrase || rootDir != initial.remoteRootDir ||
             assistantKey != initial.assistantHostKey || selectedAssistants != initial.assistantIds
 
+        // 试连只针对弹窗里当前填写的内容；连接字段一变，旧结果即失效。
+        var draftTest by remember(initial) { mutableStateOf<Result<String>?>(null) }
+        var draftTesting by remember(initial) { mutableStateOf(false) }
+        var testRun by remember(initial) { mutableStateOf(0) }
+
         fun updateConnection(changed: Boolean, update: () -> Unit) {
             if (!changed || saving) return
+            testRun++
+            draftTesting = false
+            draftTest = null
             pendingAssistant = null
             update()
             reconnectAuthorization = reconnectAuthorization || selectedAssistants.isNotEmpty()
@@ -416,6 +425,39 @@ fun EnvironmentsScreen(
                                 },
                             )
                         }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            enabled = !saving && !draftTesting && validServer && credentialReady,
+                            onClick = {
+                                val run = ++testRun
+                                draftTesting = true
+                                draftTest = null
+                                onTestSsh(
+                                    initial.copy(
+                                        host = host.trim(), port = port ?: initial.port, username = username.trim(),
+                                        authType = authType, password = password, privateKeyPem = privateKey,
+                                        passphrase = passphrase, remoteRootDir = rootDir.trim(),
+                                    ),
+                                ) { res ->
+                                    if (run == testRun) {
+                                        draftTesting = false
+                                        draftTest = res
+                                    }
+                                }
+                            },
+                        ) { Text(stringResource(R.string.devices_ssh_test)) }
+                        if (draftTesting) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    }
+                    draftTest?.let { res ->
+                        Text(
+                            res.fold(
+                                onSuccess = { testSuccess.format(it) },
+                                onFailure = { testFailure.format(it.message ?: unknownError) },
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (res.isSuccess) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        )
                     }
                     Text(stringResource(R.string.devices_ssh_assistants), style = MaterialTheme.typography.titleSmall)
                     if (localAssistants.isEmpty()) {

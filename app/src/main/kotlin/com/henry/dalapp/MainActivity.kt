@@ -621,6 +621,7 @@ class MainActivity : ComponentActivity() {
                         onSaveServer = vm::save,
                         onDeleteServer = vm::delete,
                         onRefreshServer = vm::refreshTools,
+                        onTestServer = vm::test,
                         onBack = shell::navigateBack,
                     )
                 }

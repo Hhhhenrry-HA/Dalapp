@@ -489,40 +489,41 @@ class SshRemoteWorkspace(
     }
 
     internal suspend fun dalappExec(command: String, input: ByteArray?, timeoutMs: Long): String =
-        dalappExec(command, input, timeoutMs) { connect -> connect() }
-
-    internal suspend fun dalappExec(
-        command: String, input: ByteArray?, timeoutMs: Long,
-        admit: suspend (suspend () -> Unit) -> Unit,
-    ): String {
-        var opened: ChannelExec? = null
-        val stdout = DalappOutput()
-        try {
-            admit {
-                runInterruptible(Dispatchers.IO) {
-                    val channel = ensureSession().openChannel("exec") as ChannelExec
-                    opened = channel
-                    channel.setCommand(command)
-                    channel.setInputStream(input?.inputStream())
-                    channel.setOutputStream(stdout)
-                    channel.setErrStream(DalappOutput(discard = true))
-                    try {
-                        channel.connect(connectTimeoutMs)
-                    } catch (_: com.jcraft.jsch.JSchException) {
-                        throw DalappHostOperationUnconfirmed()
-                    }
+        runInterruptible(Dispatchers.IO) {
+            val channel = ensureSession().openChannel("exec") as ChannelExec
+            val stdout = DalappOutput()
+            try {
+                channel.setCommand(command)
+                channel.setInputStream(input?.inputStream())
+                channel.setOutputStream(stdout)
+                channel.setErrStream(DalappOutput(discard = true))
+                try {
+                    channel.connect(connectTimeoutMs)
+                } catch (_: com.jcraft.jsch.JSchException) {
+                    throw DalappHostOperationUnconfirmed()
                 }
-            }
-            val channel = checkNotNull(opened)
-            return runInterruptible(Dispatchers.IO) {
                 val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
                 while (!channel.isClosed && System.nanoTime() - deadline < 0L) Thread.sleep(25L)
                 if (!channel.isClosed || channel.exitStatus == -1) throw DalappHostOperationUnconfirmed()
                 if (channel.exitStatus != 0) throw DalappHostCommandFailed(channel.exitStatus)
                 stdout.text()
+            } finally {
+                channel.disconnect()
             }
-        } finally {
-            opened?.disconnect()
+        }
+
+    /** The fleet owns this channel until its SSH lease is retired. Never reconnect it implicitly. */
+    internal fun openDalappBridge(): DalappBridge {
+        val channel = ensureSession().openChannel("exec") as ChannelExec
+        try {
+            channel.setCommand(DalappHostScripts.rpc)
+            channel.setErrStream(DalappOutput(discard = true))
+            val bridge = DalappBridge(channel.inputStream, channel.outputStream)
+            channel.connect(connectTimeoutMs)
+            return bridge
+        } catch (failure: Throwable) {
+            channel.disconnect()
+            throw failure
         }
     }
 

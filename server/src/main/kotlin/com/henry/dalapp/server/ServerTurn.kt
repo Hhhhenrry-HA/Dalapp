@@ -24,13 +24,19 @@ internal class ServerTurn(
     private val adapter: LlmAdapter,
     private val mcpFactory: ServerMcpFactory,
     val commands: ServerCommandFactory,
+    private val replica: ServerReplica,
 ) {
+    data class Permissions(val memory: Long?, val tools: Map<String, Long>, val skills: Map<String, Long>)
+    fun permissions(config: ServerConfig) = Permissions(replica.accessGrant,
+        config.mcps.mapValues { it.value.revision }, config.skills.mapValues { it.value.revision })
+
     suspend fun run(
         assistant: HostAssistant,
         config: ServerConfig,
         model: ModelPreset,
         run: com.henry.dalapp.host.HostRun,
         handoffs: ServerHandoffs,
+        cancelContinuations: suspend () -> Boolean,
         approvals: ApprovalRequester,
         onToolStart: () -> Unit,
         onDraft: (AgentMessage) -> Unit,
@@ -39,10 +45,12 @@ internal class ServerTurn(
         val id = assistant.id
         val history = store.history(id, run.journal)
         val question = history.last()
-        check(question.role == MessageRole.USER)
+        check(question.role == MessageRole.USER || (run.journal.isEmpty() && question.isDelegationEvent))
         currentCoroutineContext().ensureActive()
         val workspace = store.files.directory(id, "workspace")
         val memory = store.files.directory(id, "memory")
+        val shared = replica.access()
+        currentCoroutineContext().ensureActive()
         val kind = EnvironmentKind.SERVER_WORKSPACE
         val workspacePort = LocalDirectoryWorkspace(workspace.toFile(), EnvironmentStatus(
             LOCAL_WORKSPACE_ID, kind.labelZh, kind, workspace.toString(), true,
@@ -63,19 +71,25 @@ internal class ServerTurn(
                 preset = model,
                 workspace = AssistantToolWorkspace.FilesOnly(workspacePort),
                 memory = FileSpace.markdown(memory.toFile(), kind) {},
+                shared = shared?.files,
                 skills = if (skills.isEmpty()) null else AssistantSkillTools(read = { key -> skills.singleOrNull { it.id == key } }),
                 assistantTools = { buildList {
                     commands.tool(assistant.commands, workspace)?.let { add(it) }
-                    if (run.taskId.isEmpty() && question.delegationSource == null) addAll(handoffs.tools())
+                    if (run.journal.isEmpty()) {
+                        addAll(handoffs.tools())
+                        add(cancelContinuationsTool(cancelContinuations))
+                    }
                 } },
                 mcp = { mcpTools },
             )
             // Reuse the admitted model so the same sharing lease also covers summary requests.
             val compression = ContextCompactor(adapter).newRun(ContextBudget.DEFAULT_THRESHOLD, model, {}, {})
-            return AgentRunner(adapter).run(model,
-                DalappPrompts.buildSystemPrompt(profile, memoryDirectory(memory), supportsTools = model.supportsTools,
-                    skillCatalog = if (model.supportsTools) SkillActivationProjector.buildCatalogPrompt(skills) else ""),
-                history, registry, assistant.mode, approvals, conversationId = run.journal.ifEmpty { id },
+            val base = DalappPrompts.buildSystemPrompt(profile, memoryDirectory(memory), supportsTools = model.supportsTools,
+                home = DalappPrompts.Home.Server(sharedPending = shared?.pending == true), sharedDirectory = shared?.directory,
+                skillCatalog = if (model.supportsTools) SkillActivationProjector.buildCatalogPrompt(skills) else "")
+
+            return AgentRunner(adapter).run(model, base, history, registry, assistant.mode, approvals,
+                conversationId = run.journal.ifEmpty { id },
                 beforeRequest = { request -> compression.prepareRequest(request, commit) },
                 onStreamDraft = onDraft, onEvent = { event ->
                     when (event) {

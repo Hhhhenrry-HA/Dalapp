@@ -14,6 +14,12 @@ private const val RETIRED_PREFIX = ".retired-"
 
 /** Only installation-local keys may select a home; never use an imported ID or an assistant's name. */
 class AssistantDirectories(private val root: File, private val memoryDao: MemoryDao) {
+    internal fun shared(): MarkdownMemoryRepository {
+        val home = root.resolve("shared")
+        require(!Files.isSymbolicLink(root.toPath()) && !Files.isSymbolicLink(home.toPath()))
+        return MarkdownMemoryRepository(home, memoryDao, "shared")
+    }
+
     internal fun forAssistant(key: String): MarkdownMemoryRepository {
         require(key == java.util.UUID.fromString(key).toString())
         val home = root.resolve(key)
@@ -146,6 +152,49 @@ class MarkdownMemoryRepository internal constructor(
             .onFail { _, error -> throw error }
             .filter { it.isFile && it.extension.equals("md", true) && !isFileStagingPath(it.name) && !Files.isSymbolicLink(it.toPath()) }
     }
+
+    suspend fun sharedSnapshot(): Map<String, String> = files.transformDocuments { current, _ -> current }
+
+    suspend fun mergeShared(base: Map<String, String>, incoming: Map<String, String>): Map<String, String> =
+        files.transformDocuments { current, directories ->
+            for (path in base.keys + incoming.keys) {
+                require(com.henry.dalapp.model.WorkspacePath.segments(path) != null && path.endsWith(".md", true) && path.none(Char::isISOControl))
+            }
+            for (body in base.values + incoming.values) {
+                require('\u0000' !in body && com.henry.dalapp.model.WorkspacePath.isUtf8(body))
+            }
+            val result = current.toMutableMap()
+            fun conflict(path: String, value: String?) {
+                val digest = DalappBackupCodec.sha256Hex((path + "\u0000" + (value ?: "\u0000")).encodeToByteArray())
+                val body = if (value == null) "# 同步冲突：删除请求\n\n$path\n" else value
+                val title = path.removeSuffix(".md").map { if (it.isLetterOrDigit()) it else '-' }.joinToString("").take(32).trim('-')
+                var n = 0
+                while (true) {
+                    val key = "共享冲突-$title-$digest${if (n == 0) "" else "-$n"}.md"
+                    if (result[key] == body) return
+                    if (key !in result && key !in directories && (current.keys + result.keys).none { it.startsWith("$key/") }) {
+                        result[key] = body
+                        return
+                    }
+                    n++
+                }
+            }
+            for (path in (base.keys + incoming.keys).sorted()) {
+                val old = base[path]
+                val next = incoming[path]
+                val local = current[path]
+                if (next == old || next == local) continue
+                val overlaps = next != null && (path in directories || (current.keys + result.keys).any {
+                    it != path && (it.startsWith("$path/") || path.startsWith("$it/"))
+                })
+                if (local != old || overlaps) conflict(path, next)
+                else if (next == null) result.remove(path)
+                else result[path] = next
+            }
+            result
+        }
+
+    fun observeAll() = memoryDao.observeAll(scope)
 
     internal suspend fun snapshot(): Map<String, String> = files.exclusive { snapshotLocked() }
 

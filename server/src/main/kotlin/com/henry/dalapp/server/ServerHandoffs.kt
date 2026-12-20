@@ -7,10 +7,13 @@ import com.henry.dalapp.agent.DelegationHandoff
 import com.henry.dalapp.agent.DelegationTarget
 import com.henry.dalapp.agent.MAX_DELEGATION_DETAIL
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.RESUME_ON_COMPLETION
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.delegationTools
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostReply
+import com.henry.dalapp.host.HostRun
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -52,6 +55,8 @@ internal class ServerHandoffs(
             message.toolStatus == ToolOutcomeStatus.SUCCEEDED && message.fields("id") == it.item.id)
     }
 
+
+
     fun release() {
         val reserved = pending ?: return
         pending = null
@@ -63,12 +68,22 @@ internal class ServerHandoffs(
 internal fun ServerStore.handoff(owner: String, id: String): DelegationHandoff? {
     if (!validUuid(id)) return null
     val receipt = handoffReceipt(owner, id) ?: return null
-    val fields = AgentJson.parseToJsonElement(receipt.content).jsonObject
-    val target = fields.getValue("targetId").jsonPrimitive.content
-    val state = handoffState(owner, target, id)
-    return DelegationHandoff(id, owner, target, fields.getValue("targetName").jsonPrimitive.content,
-        fields.getValue("title").jsonPrimitive.content,
-        state?.status ?: ServerEngine.INTERRUPTED, state?.detail?.take(MAX_DELEGATION_DETAIL) ?: ServerEngine.INTERRUPTED_DETAIL)
+    val target = receipt.fields("targetId")
+    return receipt.peerResult(owner, id, handoffState(owner, target, id))
 }
 
-private fun AgentMessage.fields(name: String) = AgentJson.parseToJsonElement(content).jsonObject.getValue(name).jsonPrimitive.content
+internal fun AgentMessage.peerResult(owner: String, id: String, state: HostRun?): DelegationHandoff {
+    val fields = receiptFields()
+    return DelegationHandoff(id, owner, fields.getValue("targetId").jsonPrimitive.content,
+        fields.getValue("targetName").jsonPrimitive.content, fields.getValue("title").jsonPrimitive.content,
+        state?.status ?: ServerEngine.INTERRUPTED, state?.detail?.take(MAX_DELEGATION_DETAIL) ?: ServerEngine.INTERRUPTED_DETAIL,
+        resumeOnCompletion = fields[RESUME_ON_COMPLETION]?.jsonPrimitive?.booleanOrNull == true)
+}
+
+internal val DelegationHandoff.terminal: Boolean get() = when (status) {
+    ServerEngine.SUCCEEDED, ServerEngine.FAILED, ServerEngine.STOPPED, ServerEngine.INTERRUPTED -> true
+    else -> false
+}
+
+private fun AgentMessage.receiptFields() = AgentJson.parseToJsonElement(content).jsonObject
+private fun AgentMessage.fields(name: String) = receiptFields().getValue(name).jsonPrimitive.content

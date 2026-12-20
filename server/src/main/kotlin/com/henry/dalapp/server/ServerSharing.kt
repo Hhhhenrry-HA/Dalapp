@@ -42,6 +42,8 @@ internal class ServerSharing(private val store: ServerStore) {
         return null
     }
 
+    @Synchronized fun revokeMemory() { leases.values.toList().forEach { it.job.cancel() } }
+
     @Synchronized fun release(owner: String) { leases.remove(owner) }
 
     @Synchronized fun sync(req: HostRequest): HostReply {

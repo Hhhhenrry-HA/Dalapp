@@ -2,13 +2,19 @@ package com.henry.dalapp.env
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipFile
@@ -37,13 +43,15 @@ class DalappHostOperationUnconfirmed : IOException("Dalapp operation not confirm
 class DalappHostCommandFailed(val exitCode: Int) : IOException("Dalapp host command exited with status $exitCode")
 class DalappHostNotReady(val inspection: DalappHostInspection) : IOException("Dalapp host prerequisites are not met")
 
+enum class BackendInstallStep { UPLOAD, ACTIVATE, VERIFY, PAIR, SYNC }
+
 /** Explicitly pinned device management. This is not a model tool and never uses the SSH workspace root. */
 class DalappSshHost(private val config: SshEnvironmentConfig, private val expectedHostKey: String) {
     init { require(Regex("SHA256:[A-Za-z0-9+/]{43}").matches(expectedHostKey)) }
 
     suspend fun inspect(): DalappHostInspection = connect { inspect(it) }
-    suspend fun install(archive: File, sha256: String, validatePing: (JsonObject) -> Unit) =
-        deploy(archive, sha256, upgrading = false, validatePing)
+    suspend fun install(archive: File, sha256: String, progress: (BackendInstallStep) -> Unit, validatePing: (JsonObject) -> Unit) =
+        deploy(archive, sha256, upgrading = false, validatePing, progress)
     suspend fun upgrade(archive: File, sha256: String, validatePing: (JsonObject) -> Unit) =
         deploy(archive, sha256, upgrading = true, validatePing)
 
@@ -64,9 +72,19 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
     /** Pairing uses a one-shot pinned connection. The fleet owns the lifetime of its RPC-only sessions. */
     suspend fun rpc(request: JsonObject): JsonObject = openRpc().use { it.rpc(request) }
 
-    fun openRpc(): RpcConnection = RpcConnection(workspace())
+    fun openRpc(): RpcConnection {
+        val host = workspace()
+        return RpcConnection(host::openDalappBridge, host::retireDalappConnection)
+    }
 
-    class RpcConnection internal constructor(private val host: SshRemoteWorkspace) : java.io.Closeable {
+    class RpcConnection internal constructor(
+        private val open: () -> DalappBridge,
+        private val retire: () -> Unit,
+    ) : java.io.Closeable {
+        private val exchange = Mutex()
+        private var bridge: DalappBridge? = null
+        private val closed = java.util.concurrent.atomic.AtomicBoolean()
+
         suspend fun rpc(request: JsonObject, responseTimeoutMs: Long = 120_000L): JsonObject =
             rpc(request, responseTimeoutMs) { connect -> connect() }
 
@@ -74,12 +92,37 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
             request: JsonObject,
             responseTimeoutMs: Long,
             admit: suspend (suspend () -> Unit) -> Unit,
-        ): JsonObject = executeDalappRpc(host, DalappHostScripts.rpc, request, responseTimeoutMs, admit)
+        ): JsonObject = exchange.withLock {
+            if (closed.get()) throw DalappHostOperationUnconfirmed()
+            val input = encodeDalappRpc(request)
+            try {
+                withTimeoutOrNull(responseTimeoutMs) {
+                    // Recheck the lease even on a warm bridge, immediately before writing.
+                    admit {
+                        runInterruptible(Dispatchers.IO) {
+                            val current = bridge ?: open().also { bridge = it }
+                            if (closed.get()) throw DalappHostOperationUnconfirmed()
+                            current.send(input)
+                        }
+                    }
+                    runInterruptible(Dispatchers.IO) { checkNotNull(bridge).receive() }
+                } ?: throw DalappHostOperationUnconfirmed()
+            } catch (failure: Throwable) {
+                // Never let a late reply become the next command's acknowledgment.
+                close()
+                throw failure
+            } finally {
+                input.fill(0)
+            }
+        }
 
-        override fun close() = host.retireDalappConnection()
+        override fun close() {
+            if (closed.compareAndSet(false, true)) retire()
+        }
     }
 
-    private suspend fun deploy(archive: File, sha256: String, upgrading: Boolean, validatePing: (JsonObject) -> Unit) {
+    private suspend fun deploy(archive: File, sha256: String, upgrading: Boolean, validatePing: (JsonObject) -> Unit,
+        progress: (BackendInstallStep) -> Unit = {}) {
         withContext(Dispatchers.IO) { validateDalappArchive(archive, sha256) }
         connect { host ->
             val inspection = inspect(host)
@@ -91,9 +134,12 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
             try {
                 // JSch SFTP destinations contain glob syntax. Quote metacharacters for its parser.
                 val destination = (stage + "/release.zip").replace(Regex("[\\\\*?]")) { "\\" + it.value }
+                progress(BackendInstallStep.UPLOAD)
                 host.dalappUpload(archive, destination)
+                progress(BackendInstallStep.ACTIVATE)
                 host.dalappExec(DalappHostScripts.activate(stage, sha256.lowercase(), token, upgrading), null, 120_000)
                 try {
+                    progress(BackendInstallStep.VERIFY)
                     validatePing(ping(host, token))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -136,7 +182,7 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
         // This is a public readiness probe, not an activation, pairing or execution retry.
         val deadline = System.nanoTime() + 15_000_000_000L
         while (true) {
-            val reply = executeDalappRpc(host, command, request, 120_000L) { connect -> connect() }
+            val reply = executeDalappRpc(host, command, request, 120_000L)
             if (reply["ok"] == JsonPrimitive(true)) return reply
             if (token == null || reply["error"] != JsonPrimitive("UNAVAILABLE") || System.nanoTime() - deadline >= 0) {
                 throw IOException("Dalapp health check failed")
@@ -154,13 +200,45 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
 
 private suspend fun executeDalappRpc(
     host: SshRemoteWorkspace, command: String, request: JsonObject, timeoutMs: Long,
-    admit: suspend (suspend () -> Unit) -> Unit,
 ): JsonObject {
     val input = encodeDalappRpc(request)
     try {
-        return parseDalappRpc(host.dalappExec(command, input, timeoutMs, admit))
+        return parseDalappRpc(host.dalappExec(command, input, timeoutMs))
     } finally {
         input.fill(0)
+    }
+}
+
+/** One in-flight request per bridge. Extra bytes in a frame are never a second request. */
+fun readDalappFrame(input: InputStream, maximum: Int): ByteArrayOutputStream? {
+    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+    val bytes = ByteArrayOutputStream()
+    while (true) {
+        val count = input.read(buffer)
+        if (count < 0) return null
+        var length = 0
+        while (length < count && buffer[length] != '\n'.code.toByte()) length++
+        if (length > maximum - bytes.size()) return null
+        bytes.write(buffer, 0, length)
+        if (length < count) return bytes.takeIf { length + 1 == count && it.size() > 0 }
+    }
+}
+
+internal class DalappBridge(private val replies: InputStream, private val requests: OutputStream) {
+    fun send(frame: ByteArray) {
+        if (replies.available() != 0) throw DalappHostOperationUnconfirmed()
+        requests.write(frame)
+        requests.flush()
+    }
+
+    fun receive(): JsonObject {
+        val frame = readDalappFrame(replies, DalappRpcLimits.MAX_REPLY_BYTES) ?: throw DalappHostOperationUnconfirmed()
+        val line = try {
+            frame.toByteArray().decodeToString(throwOnInvalidSequence = true)
+        } catch (_: java.nio.charset.CharacterCodingException) {
+            throw IOException("Invalid Dalapp response encoding")
+        }
+        return parseDalappLine(line)
     }
 }
 
@@ -212,7 +290,11 @@ internal class DalappOutput(private val discard: Boolean = false) : ByteArrayOut
 
 internal fun parseDalappRpc(output: String): JsonObject {
     if (!output.endsWith('\n')) throw IOException("Incomplete Dalapp response")
-    val line = output.dropLast(1).removeSuffix("\r")
+    return parseDalappLine(output.dropLast(1))
+}
+
+private fun parseDalappLine(raw: String): JsonObject {
+    val line = raw.removeSuffix("\r")
     if ('\n' in line || '\r' in line) throw IOException("Expected one Dalapp response line")
     // Do not chain parsing exceptions: serialization errors may include private input fragments.
     return try { Json.parseToJsonElement(line) as? JsonObject } catch (_: IllegalArgumentException) { null }

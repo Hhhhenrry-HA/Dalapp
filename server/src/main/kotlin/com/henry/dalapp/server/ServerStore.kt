@@ -1,6 +1,11 @@
 package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.delegationResultId
+import com.henry.dalapp.agent.delegationResultMessage
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.SkillDocument
@@ -130,6 +135,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
         "SELECT id,revision,payload FROM sharing WHERE kind=? ORDER BY id", kind,
     ) { row -> row.getString(1) to Revision(row.getLong(2), row.getString(3)?.let { HostWire.json.decodeFromString<T>(it) }) }.toMap()
 
+    @Synchronized fun replica() = revisions<ReplicaState>("memory")["shared"] ?: Revision<ReplicaState>(0, null)
+
     @Synchronized fun pair(token: String) = db.change("UPDATE device SET token=? WHERE singleton=1 AND token=''", token)
     @Synchronized fun user(text: String, revision: Long) = db.change(
         "UPDATE device SET user=?,user_revision=? WHERE singleton=1 AND user_revision<?", text, revision, revision)
@@ -201,6 +208,10 @@ internal class ServerStore(root: Path) : AutoCloseable {
             check(run.startedAt >= due)
             replaceTask(owner, task, task.copy(nextAt = task.timing.nextAfter(run.startedAt), revision = task.revision + 1))
         }
+        // Store outcome events and the new input atomically. The event ID is its delivery receipt.
+        if (run.journal.isEmpty()) {
+            for (result in undeliveredHandoffs(owner)) append(owner, delegationResultMessage(result), "")
+        }
         append(owner, question, run.journal)
         change("INSERT INTO runs VALUES (?,?,?,?,1,?)", owner, run.id, question.id, HostWire.json.encodeToString(run), sender)
     }
@@ -218,7 +229,9 @@ internal class ServerStore(root: Path) : AutoCloseable {
             val sender = query("SELECT sender FROM runs WHERE owner=? AND id=?", owner, run.id) { it.getString(1) }.single()
             if (sender != null) {
                 val result = HostRun(run.id, run.status, run.detail.take(com.henry.dalapp.agent.MAX_DELEGATION_DETAIL))
-                change("UPDATE messages SET returned=? WHERE owner=? AND handoff=?", HostWire.json.encodeToString(result), sender, run.id)
+                val returned = HostWire.json.encodeToJsonElement(HostRun.serializer(), result).jsonObject
+                val dated = JsonObject(returned + ("returnedAt" to JsonPrimitive(System.currentTimeMillis())))
+                change("UPDATE messages SET returned=? WHERE owner=? AND handoff=?", dated.toString(), sender, run.id)
             }
         }
     }
@@ -232,7 +245,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
     @Synchronized fun handoffState(owner: String, target: String, id: String) = db.query(
         """SELECT coalesce(returned, (SELECT state FROM runs WHERE sender=? AND owner=? AND id=?))
             FROM messages WHERE owner=? AND handoff=?""", owner, target, id, owner, id,
-    ) { row -> row.getString(1)?.let { HostWire.json.decodeFromString<HostRun>(it) } }.singleOrNull()
+    ) { row -> row.getString(1)?.let(::decodePeerState) }.singleOrNull()
 
     @Synchronized fun handoffReceipt(owner: String, id: String) = db.query(
         "SELECT body FROM messages WHERE owner=? AND handoff=? AND journal=''", owner, id,
@@ -243,6 +256,46 @@ internal class ServerStore(root: Path) : AutoCloseable {
         read.query("SELECT body FROM messages WHERE owner=? AND journal=? ORDER BY seq", owner, journal) {
             HostWire.json.decodeFromString<AgentMessage>(it.getString(1))
         }
+    }
+
+    /** Only the issuer's committed receipts can enter its transcript. No run means dispatch interrupted. */
+    private fun Connection.undeliveredHandoffs(owner: String) = query(
+        """SELECT m.body,m.handoff,coalesce(m.returned,r.state) FROM messages m
+            LEFT JOIN runs r ON r.sender=m.owner AND r.id=m.handoff
+                AND r.owner=CASE WHEN m.handoff IS NOT NULL THEN json_extract(json_extract(m.body,'$.content'),'$.targetId') END
+            WHERE m.owner=? AND m.journal='' AND m.handoff IS NOT NULL AND (m.returned IS NOT NULL OR r.active IS NOT 1)
+              AND NOT EXISTS(SELECT 1 FROM messages d WHERE d.owner=m.owner AND d.id=? || m.handoff)
+            ORDER BY coalesce(json_extract(m.returned,'$.returnedAt'),json_extract(m.body,'$.createdAt')),m.seq""",
+        owner, delegationResultId(""),
+    ) { row ->
+        HostWire.json.decodeFromString<AgentMessage>(row.getString(1)).peerResult(owner, row.getString(2),
+            row.getString(3)?.let(::decodePeerState))
+    }.filter { it.terminal }
+
+    private val delegationJournalFilter get() = """FROM runs r JOIN messages q
+        ON q.owner=r.owner AND q.id=r.question AND q.journal=r.id
+        WHERE r.owner=? AND json_extract(r.state,'$.issuer')<>''"""
+    private val delegationStart get() = "json_extract(r.state,'$.startedAt')"
+
+    /** While holding the assistant lane. The cursor is stable across clock changes and equal millisecond starts. */
+    @Synchronized fun nextDelegationStart(owner: String, now: Long): Long =
+        maxOf(now, db.query("SELECT max($delegationStart) $delegationJournalFilter", owner) { it.getLong(1) }.single() + 1)
+
+    @Synchronized fun delegationRunState(owner: String, id: String) = db.query(
+        "SELECT r.state $delegationJournalFilter AND r.id=?", owner, id,
+    ) { HostWire.json.decodeFromString<HostRun>(it.getString(1)) }.singleOrNull()
+
+    @Synchronized fun delegationRuns(owner: String, after: Long?, before: Long?): DelegationRunPage {
+        val (oldest, newest) = db.query("SELECT min($delegationStart),max($delegationStart) $delegationJournalFilter", owner) {
+            it.getLong(1) to it.getLong(2)
+        }.single()
+        val forward = after != null
+        val condition = if (forward) "$delegationStart>? ORDER BY $delegationStart" else "$delegationStart<? ORDER BY $delegationStart DESC"
+        val rows = db.query("SELECT r.state $delegationJournalFilter AND $condition LIMIT 30", owner, after ?: before ?: Long.MAX_VALUE) {
+            HostWire.json.decodeFromString<HostRun>(it.getString(1)).let { run -> run.copy(detail = run.detail.take(512)) }
+        }.let { if (forward) it else it.asReversed() }
+        return DelegationRunPage(rows, rows.firstOrNull()?.let { oldest < it.startedAt } == true,
+            rows.lastOrNull()?.let { newest > it.startedAt } == true)
     }
 
     @Synchronized fun tail(owner: String, journal: String = ""): Long = db.query(
@@ -339,6 +392,14 @@ internal class ServerStore(root: Path) : AutoCloseable {
 
     @Synchronized override fun close() = db.close()
 }
+
+/** Only owner questions and continuations share the main conversation. */
+internal val HostRun.journal: String get() = if (taskId.isEmpty() && issuer.isEmpty()) "" else id
+
+internal data class DelegationRunPage(val rows: List<HostRun>, val earlier: Boolean, val later: Boolean)
+
+private fun decodePeerState(json: String): HostRun = HostWire.json.decodeFromJsonElement(HostRun.serializer(),
+    JsonObject(HostWire.json.parseToJsonElement(json).jsonObject - "returnedAt"))
 
 internal fun AgentMessage.forDisplay() = copy(providerPayloadJson = null,
     attachments = attachments.map { it.copy(localPath = "") })

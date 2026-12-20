@@ -30,6 +30,7 @@ internal data class Pairing(
     val grants: Map<String, ServiceGrant> = emptyMap(), val user: ServiceGrant? = null,
     val roster: List<HostAssistant> = emptyList(),
     val extensions: Map<String, ServiceGrant> = emptyMap(),
+    val memory: ServiceGrant? = null,
 ) {
     override fun toString() = "Pairing($sshId)"
 }
@@ -41,7 +42,9 @@ data class HostDevice(
     val paired: Boolean, val grants: Map<String, ServiceGrant>, val user: ServiceGrant?,
     val assistants: List<HostAssistant>, val online: Boolean = false,
     val unsupported: Set<String> = emptySet(),
+    val memorySyncFailed: Boolean = false,
     val extensions: Map<String, ServiceGrant> = emptyMap(),
+    val memory: ServiceGrant? = null,
 ) {
     /** Only an unambiguous model in a confirmed service can be selected or delegated to. */
     fun models(profiles: List<ProviderProfile>): List<HostedModel> = profiles.flatMap { profile ->
@@ -174,10 +177,26 @@ class HostFleet(
                 catalog.skills, repo.observeMcpServers()) { _, _, _, _, _ -> Unit }
                 .conflate().collect { refreshAll() }
         }
+        scope.launch(Dispatchers.IO) {
+            loaded.await()
+            // No reader or retained copy of the global index until at least one replica is authorized.
+            saved.map { rows -> rows.values.any { it.paired && it.memory?.shared == true } }
+                .distinctUntilChanged().collectLatest { active ->
+                    if (!active) return@collectLatest
+                    repo.sharedChanges.drop(1).conflate().collect {
+                        supervisorScope {
+                            for (row in saved.value.values.filter { it.paired && it.memory?.shared == true }) launch {
+                                try { refresh(row.sshId) } catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { /* refresh exposes connectivity and replica status */ }
+                            }
+                        }
+                    }
+                }
+        }
     }
 
     private fun Pairing.view(previous: HostDevice? = null) = HostDevice(sshId, name, serverId, paired, grants, user,
-        previous?.assistants ?: roster, previous?.online == true, previous?.unsupported.orEmpty(), extensions)
+        previous?.assistants ?: roster, previous?.online == true, previous?.unsupported.orEmpty(), previous?.memorySyncFailed == true, extensions, memory)
 
     private fun writePairing(row: Pairing) {
         check(!storageFailed.value)
@@ -227,13 +246,15 @@ class HostFleet(
         check(current?.paired == true && current.binding() == row.binding())
     }
 
+    private val readActions = setOf("download", "handoff", "tasks", "taskLog", "delegationRuns", "delegationLog")
+
     private suspend fun exchange(row: Pairing, req: HostRequest, readOnly: Boolean = false): HostReply {
         checkPairing(row)
         val config = currentConfig(row)
         val binding = row.binding()
         val wire = HostWire.json.encodeToJsonElement(req).jsonObject
         val lane = when {
-            req.action in setOf("download", "handoff", "tasks", "taskLog") -> DalappConnectionPool.Lane.DOWNLOAD
+            req.action in readActions -> DalappConnectionPool.Lane.DOWNLOAD
             readOnly -> DalappConnectionPool.Lane.CHAT
             else -> DalappConnectionPool.Lane.RPC
         }
@@ -292,7 +313,8 @@ class HostFleet(
         }
     }
 
-    private suspend fun deploy(client: DalappSshHost, upgrade: Boolean, expectedServer: String?) {
+    private suspend fun deploy(client: DalappSshHost, upgrade: Boolean, expectedServer: String?,
+        progress: (BackendInstallStep) -> Unit = {}) {
         val zip = File.createTempFile("dalapp-server-", ".zip", context.cacheDir)
         try {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -304,18 +326,20 @@ class HostFleet(
                 val ping = verifiedPing(raw)
                 if (expectedServer != null && ping.serverId != expectedServer) throw IOException("Dalapp server changed")
             }
-            if (upgrade) client.upgrade(zip, hash, validate) else client.install(zip, hash, validate)
+            if (upgrade) client.upgrade(zip, hash, validate) else client.install(zip, hash, progress, validate)
         } finally { zip.delete() }
     }
 
-    suspend fun enroll(config: SshEnvironmentConfig, key: String, selected: ProviderProfile, installed: Boolean) = serial(config.id) {
+    suspend fun enroll(config: SshEnvironmentConfig, key: String, selected: ProviderProfile, installed: Boolean,
+        progress: (BackendInstallStep) -> Unit) = serial(config.id) {
         require(selected.models.isNotEmpty() && repo.getProviderProfiles().single { it.id == selected.id } == selected)
         connections.exclusive(config.id) {
             markOffline(config.id)
             repo.useHostConnection(config) {
                 val client = DalappSshHost(config, key)
                 val old = saved.value[config.id]
-                if (!installed) deploy(client, false, old?.serverId)
+                if (!installed) deploy(client, false, old?.serverId, progress)
+                progress(BackendInstallStep.VERIFY)
                 val ping = verifiedPing(client.ping())
                 val row = disk.withLock {
                     check(old == null || old.serverId == ping.serverId)
@@ -328,6 +352,7 @@ class HostFleet(
                     if (old == null || next.binding() != old.binding()) writePairing(next.copy(paired = false))
                     next
                 }
+                progress(BackendInstallStep.PAIR)
                 val request = HostRequest("pair", row.serverId, row.token)
                 decodeDalappReply(client.rpc(HostWire.json.encodeToJsonElement(request).jsonObject)).checkedFor(request)
                 val digest = providerDigest(selected)
@@ -335,6 +360,7 @@ class HostFleet(
                 persist(row.copy(paired = true, grants = row.grants + (selected.id to grant)))
             }
         }
+        progress(BackendInstallStep.SYNC)
         syncLocked(config.id)
     }
 
@@ -350,7 +376,7 @@ class HostFleet(
 
     suspend fun uninstall(id: String) = serial(id) {
         val row = saved.value.getValue(id)
-        check((row.grants.values + row.extensions.values + listOfNotNull(row.user)).none { it.shared || it.pending })
+        check((row.grants.values + row.extensions.values + listOfNotNull(row.user, row.memory)).none { it.shared || it.pending })
         connections.exclusive(id) {
             markOffline(id)
             val config = currentConfig(row)
@@ -376,6 +402,14 @@ class HostFleet(
         val digest = if (allow) contentDigest(extensionValues().getValue(key)) else null
         val grant = row.extensions[key]?.change(digest) ?: ServiceGrant(1, digest)
         persist(row.copy(extensions = row.extensions + (key to grant)))
+        syncLocked(id)
+    }
+
+    suspend fun shareMemory(id: String, allow: Boolean) = serial(id) {
+        val row = saved.value.getValue(id)
+        require(row.paired)
+        val marker = if (allow) contentDigest("shared") else null
+        persist(row.copy(memory = row.memory?.change(marker) ?: ServiceGrant(1L, marker)))
         syncLocked(id)
     }
 
@@ -415,7 +449,7 @@ class HostFleet(
         require(row.serverId == key.server && target.id == item.targetId)
         try {
             val reply = request(row.sshId, HostRequest("send", key.server, assistantId = key.assistant,
-                runId = item.id, delegationSource = item.phoneSource(issuer),
+                runId = item.id, delegationSource = item.phoneSource(issuer), delegationTitle = item.title,
                 text = com.henry.dalapp.agent.delegationText(item.title, instruction), mode = target.approvalMode,
                 modelId = requireNotNull(target.presetId), commands = checkNotNull(target.hostCommands),
                 modelGrant = checkNotNull(target.hostModelGrant)))
@@ -464,6 +498,26 @@ class HostFleet(
         if (desired != row) { persist(desired); row = desired }
         val unsupported = mutableSetOf<String>()
         val base = HostRequest("list", row.serverId, row.token)
+        var memoryFailed = false
+        suspend fun reconcileMemory(grant: ServiceGrant) {
+            val library = repo.sharedMemory
+            try {
+                synchronizeMemory(grant, library::sharedSnapshot, library::mergeShared) { req ->
+                    exchange(row, req.copy(serverId = row.serverId, token = row.token))
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (e is HostFailure && e.code == "AUTH") throw e
+                memoryFailed = true
+                live.update { hosts -> hosts[id]?.let { hosts + (id to it.copy(memorySyncFailed = true)) } ?: hosts }
+                return
+            }
+            if (grant.pending) {
+                row = row.copy(memory = grant.confirmed(grant.revision))
+                persist(row)
+            }
+        }
+        row.memory?.takeIf { !it.shared && it.pending }?.let { reconcileMemory(it) }
         val list = exchange(row, base)
         checkHandoffs(row, list.assistants)
         for (sharing in listOf(false, true)) {
@@ -496,11 +550,12 @@ class HostFleet(
                 persist(row)
             }
         }
+        row.memory?.takeIf { it.shared }?.let { reconcileMemory(it) }
         repo.useHostConnection(currentConfig(row)) {
             checkPairing(row)
             val roster = list.assistants.map { HostAssistant(it.id, it.name, it.modelId, it.mode) }
             if (roster != row.roster) { row = row.copy(roster = roster); persist(row) }
-            live.update { it + (id to row.view().copy(assistants = list.assistants, online = true, unsupported = unsupported)) }
+            live.update { it + (id to row.view().copy(assistants = list.assistants, online = true, unsupported = unsupported, memorySyncFailed = memoryFailed)) }
         }
     }
 
@@ -510,7 +565,7 @@ class HostFleet(
             require(row.paired && request.serverId == row.serverId)
             return exchange(row, request.copy(token = row.token), readOnly)
         }
-        if (request.action in setOf("chat", "download", "handoff", "tasks", "taskLog")) {
+        if (request.action == "chat" || request.action in readActions) {
             require(request.waitMillis in 0..HostWire.MAX_WAIT_MILLIS)
             return withContext(Dispatchers.IO) {
                 loaded.await()
@@ -519,7 +574,7 @@ class HostFleet(
             }
         }
         require(request.action in setOf("create", "update", "commands", "delete", "send", "approve", "stop", "run",
-            "schedule", "pauseTask", "resumeTask", "deleteTask"))
+            "schedule", "pauseTask", "resumeTask", "deleteTask", "cancelContinuations"))
         return serial(id) { reportFailure(id) { send(readOnly = false) } }
     }
 }

@@ -1,5 +1,6 @@
 package com.henry.dalapp.server
 
+import com.henry.dalapp.env.readDalappFrame
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostWire
@@ -22,8 +23,9 @@ class ServerDistributionTest {
 
     @Test fun `bridge forwards one complete bounded frame or nothing`() {
         val large = "x".repeat(DEFAULT_BUFFER_SIZE * 2)
-        fun frame(wire: String, max: Int = large.length) = readFrame(wire.byteInputStream(), max)?.toByteArray()
-        assertArrayEquals(large.encodeToByteArray(), frame("$large\nignored\n"))
+        fun frame(wire: String, max: Int = large.length) = readDalappFrame(wire.byteInputStream(), max)?.toByteArray()
+        assertArrayEquals(large.encodeToByteArray(), frame("$large\n"))
+        assertNull(frame("$large\nignored\n"))
         assertArrayEquals("你好".encodeToByteArray(), frame("你好\n", 6))
         assertNull(frame("你好\n", 5))
         assertNull(frame("${large}x\n"))
@@ -31,7 +33,7 @@ class ServerDistributionTest {
         assertNull(frame("\n"))
     }
 
-    @Test fun `packaged launcher admits only the paired client after a crash and restart`() {
+    @Test(timeout = 90_000L) fun `packaged launcher admits only the paired client after a crash and restart`() {
         assumeTrue(System.getProperty("os.name") == "Linux")
         val root = folder.root.toPath().toRealPath()
         val home = Files.createDirectory(root.resolve("home"))
@@ -86,7 +88,29 @@ class ServerDistributionTest {
                     assertEquals(identity, ping.serverId)
                     assertEquals("AUTH", rpc(request.copy(token = UUID.randomUUID().toString())).error)
                 }
-                assertTrue(rpc(request.copy(action = "list")).ok)
+                val bridge = launch("rpc")
+                try {
+                    val replies = bridge.inputStream.bufferedReader()
+                    val requests = bridge.outputStream.bufferedWriter()
+                    fun exchange(req: HostRequest): HostReply {
+                        requests.write(HostWire.json.encodeToString(req))
+                        requests.newLine()
+                        requests.flush()
+                        return HostWire.json.decodeFromString(checkNotNull(replies.readLine()))
+                    }
+                    val list = request.copy(action = "list")
+                    assertTrue(exchange(list).ok)
+                    assertEquals("AUTH", exchange(list.copy(token = "wrong")).error)
+                    assertEquals("UNSUPPORTED", exchange(list.copy(version = 4)).error)
+                    assertEquals(identity, exchange(list).serverId)
+                    // No terminator: the final request must not reach the daemon.
+                    requests.write(HostWire.json.encodeToString(list))
+                    requests.close()
+                    assertTrue(bridge.waitFor(10, TimeUnit.SECONDS))
+                    assertNull(replies.readLine())
+                } finally {
+                    if (bridge.isAlive) bridge.destroyForcibly()
+                }
                 assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(data)))
                 for (path in listOf(socket, data.resolve("server.sqlite"))) {
                     assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(path)))

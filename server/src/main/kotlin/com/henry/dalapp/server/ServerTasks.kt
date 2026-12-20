@@ -8,9 +8,6 @@ import com.henry.dalapp.host.HostTask
 import com.henry.dalapp.server.ServerEngine.Companion.error
 import java.time.DateTimeException
 
-/** Empty is the assistant's conversation. A scheduled run never reads or appends to that sequence. */
-internal val HostRun.journal: String get() = if (taskId.isEmpty()) "" else id
-
 /** Caller holds the owning assistant's admission lock. Only the daemon computes due times. */
 internal class ServerTasks(private val owner: String, private val store: ServerStore, private val sharing: ServerSharing) {
     fun request(current: HostAssistant, req: HostRequest, now: Long): HostReply {

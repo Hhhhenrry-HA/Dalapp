@@ -95,7 +95,8 @@
     <string name="tool_apply_patch">批量修改文件</string>
     <string name="tool_move">移动或重命名</string>
     <string name="tool_delete">删除文件或目录</string>
-    <string name="tool_file_memory">本机记忆</string>
+    <string name="tool_file_memory">私有记忆</string>
+    <string name="tool_file_shared">共享记忆</string>
     <string name="tool_file_scoped_action">%1$s · %2$s</string>
     <string name="tool_file_waiting">待确认 · %1$s</string>
     <string name="tool_file_full_request">查看完整操作</string>

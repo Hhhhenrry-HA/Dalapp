@@ -13,6 +13,11 @@ import com.henry.dalapp.agent.SkillMarkdownCodec
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolReceipts
 import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.agent.delegationContinuationMessage
+import com.henry.dalapp.agent.delegationResultId
+import com.henry.dalapp.agent.delegationResultMessage
+import com.henry.dalapp.agent.isDelegationEvent
+import com.henry.dalapp.agent.withoutDelegationQuestion
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.tasks.RunStatus
 import com.henry.dalapp.tasks.ScheduledTask
@@ -22,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -101,6 +107,9 @@ class DalappRepository internal constructor(
     private val assistants = db.assistantDao()
     private val handoffDao = db.delegationDao()
     private val memoryDao = db.memoryDao()
+    val sharedMemory: MarkdownMemoryRepository by lazy { memoryRepo.shared() }
+    val sharedChanges: Flow<Map<String, String>> get() = sharedMemory.observeAll()
+        .map { documents -> documents.associate { it.path to it.body } }.distinctUntilChanged()
     private val assistantMemory = java.util.concurrent.ConcurrentHashMap<String, MarkdownMemoryRepository>()
     private var assistantStorageOpened = false
     val taskStore: TaskStore = TaskStore(db, sshDao, writeMutex, ::removeJournalsLocked)
@@ -168,6 +177,7 @@ class DalappRepository internal constructor(
         val rows = assistants.all()
         memoryRepo.cleanUnusedRoots(rows.mapTo(HashSet()) { it.memoryKey })
         for (row in rows) assistantMemory[row.conversationId] = memoryRepo.forAssistant(row.memoryKey)
+        sharedMemory
         assistantStorageOpened = true
     }
 
@@ -348,6 +358,25 @@ class DalappRepository internal constructor(
         else check(row.presetId == presetId) { "Assistant model changed" }
     }
 
+    /** Called only inside an idle main-chat write transaction. A result retains its time position. */
+    private suspend fun appendDelegationResults(id: String) {
+        val results = delegations.undeliveredResults(id)
+        if (results.isEmpty()) return
+        val position = convDao.maxPosition(id) + 1
+        convDao.insertMessages(results.mapIndexed { offset, item ->
+            delegationResultMessage(item.handoff()).toEntity(id, position + offset)
+        })
+        convDao.touchConversation(id, System.currentTimeMillis())
+    }
+
+    /** Deliver before estimating/compressing a new ordinary question. No model call is implied. */
+    suspend fun deliverDelegationResults(id: String): Unit = writeMutex.withLock {
+        db.withTransaction {
+            check(assistants.find(id) != null && !local.isRunning(id) && versions.draft(id) == null)
+            appendDelegationResults(id)
+        }
+    }
+
     /** Saving a question transfers its files from the editor to history in the same transaction. */
     suspend fun saveQuestion(
         conversationId: String,
@@ -361,6 +390,7 @@ class DalappRepository internal constructor(
             check(!local.isRunning(conversationId) && versions.draft(conversationId) == null) { "Assistant already running" }
             bindAssistantPreset(conversationId, presetId)
             if (checkpoint != null) appendSummary(conversationId, checkpoint)
+            appendDelegationResults(conversationId)
             convDao.appendToHistory(conversationId, question.toEntity(conversationId, 0))
             local.clearDraft(conversationId)
             local.start(InflightRow(conversationId))
@@ -368,8 +398,17 @@ class DalappRepository internal constructor(
         }
     }
 
+    suspend fun receivedDelegations(owner: String): List<ConversationEntity> =
+        assistants.find(owner)?.let { convDao.received(it.memoryKey) }.orEmpty()
+
+    private fun journal(owner: String, question: AgentMessage): ConversationEntity {
+        val source = requireNotNull(question.delegationSource)
+        return ConversationEntity(id = "handoff:${source.delegationId}", journalHomeKey = owner,
+            title = "${source.assistantName} · ${question.content.lineSequence().first()}", createdAt = question.createdAt)
+    }
+
     /** Delegations and edited resubmissions leave the unsent composer draft and selection alone. */
-    suspend fun appendAssistantQuestion(expected: ConversationSummary, question: AgentMessage, presetId: String): Unit = writeMutex.withLock {
+    suspend fun appendAssistantQuestion(expected: ConversationSummary, question: AgentMessage, presetId: String): String = writeMutex.withLock {
         require(question.role == MessageRole.USER && expected.isAssistant)
         val id = expected.id
         db.withTransaction {
@@ -387,8 +426,46 @@ class DalappRepository internal constructor(
             }
             check(!local.isRunning(id) && versions.draft(id) == null) { "Assistant already running" }
             bindAssistantPreset(id, presetId)
-            convDao.appendToHistory(id, question.toEntity(id, 0))
+            val destination = if (question.delegationSource == null) {
+                appendDelegationResults(id)
+                id
+            } else {
+                val log = journal(checkNotNull(assistants.find(id)).memoryKey, question)
+                check(convDao.findById(log.id) == null)
+                convDao.upsert(log)
+                log.id
+            }
+            convDao.appendToHistory(destination, question.toEntity(destination, 0))
+            local.start(InflightRow(destination))
+            destination
+        }
+    }
+
+    /** Atomically publish waiting results and the separate continuation boundary. The marker is not replayable. */
+    suspend fun startDelegationContinuation(
+        expected: ConversationSummary, results: List<Delegation>, originalQuestionId: String,
+    ): Boolean = writeMutex.withLock {
+        val id = expected.id
+        db.withTransaction {
+            if (!expected.isAssistant || getConversation(id) != expected || local.isRunning(id) || versions.draft(id) != null) {
+                return@withTransaction false
+            }
+            val question = convDao.liveUserMessage(id, originalQuestionId)?.toDomain()
+                ?.takeIf { it.delegationSource == null } ?: return@withTransaction false
+            val receipts = results.associateBy { it.receiptId }
+            if (results.isEmpty() || receipts.size != results.size || results.any {
+                    it.ownerId != id || it.status.active || handoffDao.find(id, it.id)?.model() != it
+                }) return@withTransaction false
+            val live = receipts.keys.chunked(256).flatMap { convDao.liveToolMessages(id, it) }
+            if (live.size != receipts.size || live.any { message ->
+                    val receipt = DelegationReceipt.fromCommitted(message.toDomain())
+                    receipt?.resumeOnCompletion != true || !receipt.matches(receipts.getValue(message.id))
+                }) return@withTransaction false
+            appendDelegationResults(id)
+            val marker = delegationContinuationMessage(results.map { it.id }, question)
+            convDao.appendToHistory(id, marker.toEntity(id, 0))
             local.start(InflightRow(id))
+            true
         }
     }
 
@@ -684,11 +761,16 @@ class DalappRepository internal constructor(
         val dropped = convDao.getMessages(id).flatMap { it.toDomain().attachments } + archived.flatMap { it.attachments }
         val unsent = local.draft(id)?.decode()?.attachments.orEmpty()
         val delivered = handoffDao.owned(id).flatMap { it.model().images }
+        val received = mutableListOf<MessageAttachment>()
         suspend fun removeHistory() = db.withTransaction {
             local.clearDraft(id)
             local.clearPosition(id)
             local.finish(id)
             if (assistant != null) {
+                for (log in convDao.received(assistant.memoryKey)) {
+                    check(!local.isRunning(log.id))
+                    received += deleteConversationLocked(log.id, null)
+                }
                 taskStore.retireAssistant(id)
                 memoryDao.deleteScope(assistant.memoryKey)
             }
@@ -696,7 +778,7 @@ class DalappRepository internal constructor(
         }
         if (assistant == null) removeHistory()
         else services.withServiceChanges({ revokeAssistant(id) }, ::removeHistory)
-        return dropped + unsent + delivered
+        return dropped + unsent + delivered + received
     }
 
     suspend fun appendMessage(conversationId: String, message: AgentMessage, handoff: Delegation? = null): Boolean = writeMutex.withLock {
@@ -732,6 +814,7 @@ class DalappRepository internal constructor(
         if (targetIndex < 0) return@withLock
         val target = history[targetIndex]
         val domainHistory = history.map { it.toDomain() }
+        if (domainHistory[targetIndex].isDelegationEvent) return@withLock
         val pairedIds = mutableSetOf<String>()
         val targetPrelude = com.henry.dalapp.agent.DeliverResponseProtocol.findPreludeContaining(domainHistory, messageId)
         if (targetPrelude != null) {
@@ -761,9 +844,14 @@ class DalappRepository internal constructor(
         archived.mapTo(removedIds) { it.id }
         val cards = handoffDao.owned(conversationId).filter { it.receiptId in removedIds }
         if (cards.any { it.status.active }) throw HandoffInProgress()
+        val resultIds = cards.map { delegationResultId(it.id) }
         db.withTransaction {
+            if (target.role == MessageRole.USER.name) for (row in domainHistory) {
+                val redacted = row.withoutDelegationQuestion(messageId) ?: continue
+                convDao.redactContinuation(conversationId, row.id, redacted)
+            }
             for (card in cards) handoffDao.remove(conversationId, card.id)
-            convDao.deleteMessages(conversationId, removed.map { it.id })
+            (removed.map { it.id } + resultIds).chunked(256).forEach { convDao.deleteMessages(conversationId, it) }
             convDao.touchConversation(conversationId, System.currentTimeMillis())
         }
         deleteUnreferencedAttachments(removed.flatMap { it.toDomain().attachments } + archived.flatMap { it.attachments } +
@@ -833,7 +921,7 @@ class DalappRepository internal constructor(
 
     internal fun hostUser() = assistants.observeHomeUser()
 
-    internal suspend fun <T> useHostConnection(expected: SshEnvironmentConfig, block: suspend () -> T): T {
+    suspend fun <T> useHostConnection(expected: SshEnvironmentConfig, block: suspend () -> T): T {
         writeMutex.withLock {
             check(sshDao.findById(expected.id)?.toDomain() == expected)
             sshInUse.compute(expected.id) { _, old -> (old ?: SshUsers()).also { it.count++ } }
@@ -914,6 +1002,7 @@ class DalappRepository internal constructor(
                 updatedAt = c.updatedAt,
                 messages = convDao.getMessages(c.id).map { it.toDomain() },
                 replyVersions = archive,
+                received = receivedDelegations(c.id).map { log -> convDao.getMessages(log.id).map { it.toDomain() } },
                 assistant = assistantRows.getValue(c.id).let { AssistantBackupProfile(it.identity, it.soul, handoffs[c.id].orEmpty()) },
             )
         }
@@ -946,6 +1035,7 @@ class DalappRepository internal constructor(
             includeSecrets = includeSecrets,
             assistantMemories = assistantRows.keys.associateWith { memoryFor(it).snapshot() }.filterValues { it.isNotEmpty() },
             assistantHome = AssistantBackupHome(assistants.home()?.user.orEmpty()),
+            sharedMemories = sharedMemory.sharedSnapshot(),
         )
       }
     }
@@ -963,7 +1053,7 @@ class DalappRepository internal constructor(
             val workspaces = payload.conversations.associate { item ->
                 item.id to (assistantMemory[item.id] ?: memoryRepo.forAssistant(UUID.randomUUID().toString()))
             }
-            withMemoryLocks(workspaces.values.iterator()) {
+            withMemoryLocks((workspaces.values + sharedMemory).iterator()) {
                 withContext(NonCancellable) { restoreLocked(payload, workspaces) }
             }
         }
@@ -982,7 +1072,16 @@ class DalappRepository internal constructor(
                 throw BackupRestoreBusyException("请等待相关助手结束运行或委托后再恢复。")
             }
             // The message query binds the list twice; keep it below SQLite's smallest supported limit.
-            for (ids in item.backupMessages().map { it.id }.chunked(400)) {
+            for (history in item.received) {
+                val log = journal("", history.first())
+                val existingLog = convDao.findById(log.id)
+                if (existingLog != null && (existingLog.journalHomeKey == null ||
+                        existingLog.journalHomeKey != assistants.find(item.id)?.memoryKey || local.isRunning(log.id)) ||
+                    history.map { it.id }.chunked(400).any { convDao.hasForeignMessageIds(log.id, it) }) {
+                    throw BackupFormatException("备份中的助手通讯与本机记录冲突")
+                }
+            }
+            for (ids in item.copy(received = emptyList()).backupMessages().map { it.id }.chunked(400)) {
                 if (convDao.hasForeignMessageIds(item.id, ids)) {
                     throw BackupFormatException("备份中的消息属于本机其他助手或任务日志")
                 }
@@ -1017,6 +1116,7 @@ class DalappRepository internal constructor(
         fun mapMessage(message: AgentMessage) = message.copy(attachments = message.attachments.map(transform), isStreaming = false)
         return copy(
             messages = messages.map(::mapMessage),
+            received = received.map { it.map(::mapMessage) },
             replyVersions = replyVersions.mapValues { (_, versions) -> versions.map { it.copy(messages = it.messages.map(::mapMessage)) } },
             assistant = assistant.copy(delegations = assistant.delegations.map { it.copy(images = it.images.map(transform)) }),
         )
@@ -1045,6 +1145,7 @@ class DalappRepository internal constructor(
                 if (attachment.localPath.isEmpty()) attachment else attachment.copy(localPath = attachmentPaths.getValue(attachment.localPath))
             }
         })
+        val sharedRows = stageMemory(files, sharedMemory, payload.sharedMemories)
         val privateRows = workspaces.mapValues { (id, memory) ->
             stageMemory(files, memory, payload.assistantMemories[id].orEmpty())
         }
@@ -1073,6 +1174,7 @@ class DalappRepository internal constructor(
                     for ((id, rows) in privateRows) {
                         memoryDao.applyDocumentChanges(rows.map { it.path }, rows, workspaces.getValue(id).scope)
                     }
+                    memoryDao.applyDocumentChanges(sharedRows.map { it.path }, sharedRows, sharedMemory.scope)
                     assistants.saveHome(AssistantHomeRow(user = restored.assistantHome.user))
                 }
             }
@@ -1127,6 +1229,12 @@ class DalappRepository internal constructor(
                 ),
             )
             assistants.update(AssistantRow(item.id, item.assistant.identity, item.assistant.soul, workspaces.getValue(item.id).scope))
+            val home = workspaces.getValue(item.id).scope
+            for (old in convDao.received(home)) convDao.deleteById(old.id)
+            for (history in item.received) {
+                val log = journal(home, history.first())
+                convDao.startConversation(log, history.mapIndexed { index, msg -> msg.toEntity(log.id, index) })
+            }
             for (handoff in item.assistant.delegations) handoffDao.insert(handoff.archived().row())
             val entities = item.messages.mapIndexed { idx, msg -> msg.toEntity(item.id, idx) }
             convDao.replaceMessages(item.id, entities, item.updatedAt)

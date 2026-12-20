@@ -2,11 +2,13 @@ package com.henry.dalapp.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -36,11 +38,16 @@ internal fun CreateAssistantDialog(
     initialHost: String?,
     onHosted: (String) -> Unit,
     onCreate: (String, String, String) -> Unit,
+    onInstallBackend: () -> Unit,
+    visible: Boolean,
 ) {
     val devices by fleet.devices.collectAsStateWithLifecycle()
     val profiles by fleet.profiles.collectAsStateWithLifecycle()
-    var hostId by rememberSaveable { mutableStateOf(initialHost) }
-    val host = devices[hostId]?.takeIf { it.paired }
+    var hostId by rememberSaveable(initialHost) { mutableStateOf(initialHost) }
+    val ready by fleet.storageReady.collectAsStateWithLifecycle()
+    val storageFailed by fleet.storageFailed.collectAsStateWithLifecycle()
+    val paired = devices.values.filter { it.paired }
+    val host = paired.firstOrNull { it.sshId == hostId }
     var modelId by rememberSaveable(hostId) { mutableStateOf<String?>(null) }
     val models = host?.models(profiles).orEmpty()
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -54,12 +61,48 @@ internal fun CreateAssistantDialog(
     val submitted = sending || submission == Creation.SAVING || submission == Creation.COMPLETE
     val trimmedName = name.trim()
     val malformed = name.isNotEmpty() && !ResidentProfile.validName(name)
+    if (!visible) return // Keep this composition (and the draft) across the installation detour.
     AlertDialog(
         onDismissRequest = { if (!submitted) onDismiss() },
         title = { Text(stringResource(ChatR.string.assistant_create_action)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(stringResource(R.string.assistant_create_summary))
+                Text(stringResource(R.string.host_location), style = MaterialTheme.typography.titleSmall)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = hostId == null, onClick = { hostId = null },
+                        enabled = !submitted && !unknown, label = { Text(stringResource(R.string.host_phone)) })
+                    if (paired.isEmpty()) {
+                        FilterChip(selected = false, onClick = {}, enabled = false,
+                            label = { Text(stringResource(R.string.host_vps)) })
+                    }
+                    for (device in paired) {
+                        FilterChip(selected = device.sshId == hostId, enabled = !submitted && !unknown,
+                            onClick = { hostId = device.sshId },
+                            label = { Text(stringResource(R.string.host_vps_device, device.name)) })
+                    }
+                }
+                Text(stringResource(R.string.host_location_fixed), style = MaterialTheme.typography.bodySmall)
+                val hint = when {
+                    storageFailed -> R.string.host_storage_issue
+                    !ready -> R.string.host_vps_loading
+                    paired.isEmpty() -> R.string.host_setup_select
+                    hostId == null -> null
+                    host?.online != true -> R.string.host_offline
+                    models.isEmpty() -> R.string.host_no_model
+                    else -> R.string.host_pick_model
+                }
+                if (hint != null) Text(stringResource(hint), style = MaterialTheme.typography.bodySmall)
+                if (ready && !storageFailed) {
+                    TextButton(onClick = onInstallBackend, enabled = !submitted && !unknown) {
+                        Text(stringResource(com.henry.dalapp.feature.environment.R.string.host_setup))
+                    }
+                }
+                if (host?.online == true) {
+                    for (model in models) FilterChip(selected = modelId == model.id,
+                        enabled = !submitted && !unknown, onClick = { modelId = model.id },
+                        label = { Text("${model.name} · ${model.service}") })
+                }
+                if (hostId == null) Text(stringResource(R.string.assistant_create_summary))
                 OutlinedTextField(
                     value = name, onValueChange = { name = it }, enabled = !submitted, singleLine = true,
                     label = { Text(stringResource(R.string.assistant_create_name)) }, isError = malformed,
@@ -76,20 +119,6 @@ internal fun CreateAssistantDialog(
                     label = { Text(stringResource(R.string.assistant_create_soul)) },
                     minLines = 2, maxLines = 5, modifier = Modifier.fillMaxWidth(),
                 )
-                if (devices.values.any { it.paired } || hostId != null) {
-                    Text(stringResource(R.string.host_location))
-                    androidx.compose.material3.FilterChip(selected = hostId == null, onClick = { hostId = null },
-                        enabled = !submitted && !unknown, label = { Text(stringResource(R.string.host_phone)) })
-                    devices.values.filter { it.paired }.forEach { device ->
-                        androidx.compose.material3.FilterChip(selected = device.sshId == hostId,
-                            enabled = !submitted && !unknown, onClick = { hostId = device.sshId }, label = { Text(device.name) })
-                    }
-                    if (hostId != null) {
-                        Text(stringResource(if (host?.online != true) R.string.host_offline else if (models.isEmpty()) R.string.host_no_model else R.string.host_pick_model))
-                        for (model in models) androidx.compose.material3.FilterChip(selected = modelId == model.id,
-                            enabled = !submitted && !unknown, onClick = { modelId = model.id }, label = { Text("${model.name} · ${model.service}") })
-                    }
-                }
                 if (error || unknown) Text(stringResource(if (unknown) R.string.host_check_creation else R.string.assistant_create_failed), color = MaterialTheme.colorScheme.error)
                 if (submission == Creation.FAILED) {
                     Text(stringResource(R.string.assistant_create_failed), color = MaterialTheme.colorScheme.error)

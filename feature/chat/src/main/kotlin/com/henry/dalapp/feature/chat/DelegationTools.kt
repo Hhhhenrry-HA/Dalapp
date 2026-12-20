@@ -1,7 +1,6 @@
 package com.henry.dalapp.feature.chat
 
 import com.henry.dalapp.agent.AgentTool
-import com.henry.dalapp.agent.DelegationHandoff
 import com.henry.dalapp.agent.DelegationTarget
 import com.henry.dalapp.agent.delegationTools as sharedDelegationTools
 import com.henry.dalapp.agent.ToolDefinition
@@ -31,7 +30,7 @@ internal class PendingHandoff(
 
 internal fun setupHostTool(open: (String) -> Boolean) = object : AgentTool {
     override val definition = ToolDefinition("open_dalapp_setup",
-        "Open the phone's installation wizard when the user asks to install Dalapp on a server. The user chooses a saved SSH device, verifies its identity and confirms the installation and model sharing. Returns opened, not an installation result.",
+        "Open the phone's setup wizard when the user asks to install the Dalapp backend on a server. In the wizard the user chooses a saved SSH device, verifies its identity, resolves any environment problems and confirms the installation and the model service to share. Returns opened, not an installation result; opened is false when this chat is not on screen or a setup is already open.",
         schema("device" to "Device name as given by the user, or an empty string to let them choose."))
     override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
         val name = (arguments["device"] as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -68,9 +67,7 @@ internal fun delegationTools(
         DelegationTarget(it.id, it.title, it.approvalMode, it, it.hostCommands?.scope?.name, it.hostCommands?.approval)
     } },
     busy = busy,
-    find = { id -> find(id)?.let {
-        DelegationHandoff(it.id, it.ownerId, it.targetId, it.targetName, it.title, it.status.name, it.detail)
-    } },
+    find = { id -> find(id)?.handoff() },
     accept = { item, target, task ->
         accept(Delegation(item.id, item.ownerId, item.targetId, item.targetName, item.title,
             DelegationStatus.valueOf(item.status), item.detail), target.stamp, task)

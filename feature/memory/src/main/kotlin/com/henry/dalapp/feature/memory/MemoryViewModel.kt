@@ -66,8 +66,40 @@ class MemoryViewModel(
     internal val editor = _editor.asStateFlow()
     private var profileObserver: Job? = null
     private var memoryObserver: Job? = null
+    private var sharedObserver: Job? = null
+    private val _shared = MutableStateFlow<List<MemoryDocEntity>?>(null)
+    internal val shared = _shared.asStateFlow()
+    private val _sharedFailed = MutableStateFlow(false)
+    internal val sharedFailed = _sharedFailed.asStateFlow()
+
+    internal fun observeShared() {
+        sharedObserver?.cancel()
+        _sharedFailed.value = false
+        sharedObserver = viewModelScope.launch {
+            try {
+                repo.sharedMemory.observeAll().collect { _shared.value = it }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { _shared.value = null; _sharedFailed.value = true }
+        }
+    }
+
+    internal suspend fun searchShared(query: String) = repo.sharedMemory.search(query)
+    internal suspend fun saveShared(path: String, content: String, original: String?): Boolean = try {
+        repo.sharedMemory.saveIfCurrent(path, content, original).also { if (it) messages.toast("已保存共享记忆") }
+    } catch (e: CancellationException) { throw e }
+    catch (_: Exception) { false }
+
+    internal fun deleteShared(expected: MemoryDocEntity) {
+        viewModelScope.launch {
+            val deleted = try { repo.sharedMemory.deleteIfCurrent(expected) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { false }
+            messages.toast(if (deleted) "已删除共享记忆" else "未能删除，请核对最新内容后重试。")
+        }
+    }
 
     init {
+        observeShared()
         viewModelScope.launch {
             assistant.map { it?.id }.distinctUntilChanged().collect { ownerId ->
                 profileObserver?.cancel()

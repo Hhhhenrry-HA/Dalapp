@@ -7,9 +7,9 @@ import com.henry.dalapp.agent.ProviderProfile
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
-/** One request and one response per authenticated SSH exec. Only ping is public. */
+/** Sequential request/reply frames per SSH exec. Only ping is public. */
 object HostWire {
-    const val VERSION = 4
+    const val VERSION = 5
     const val MAX_WAIT_MILLIS = 12_000
     val json = Json { encodeDefaults = true }
 }
@@ -33,6 +33,7 @@ data class HostRequest(
     val revision: Long = 0,
     val provider: ProviderProfile? = null,
     val delegationSource: DelegationSource? = null,
+    val delegationTitle: String = "",
     val version: Int = HostWire.VERSION,
     // Exclusive message cursors; neither means the most recent page.
     val after: Long? = null,
@@ -43,6 +44,7 @@ data class HostRequest(
     val task: HostTask? = null,
     val commands: HostCommands? = null,
     val modelGrant: HostModelGrant? = null,
+    val memory: MemoryPage? = null,
 ) {
     override fun toString() = "HostRequest(action=$action)"
 }
@@ -70,6 +72,7 @@ data class HostReply(
     val tasks: List<HostTask> = emptyList(),
     val taskRuns: List<HostRun> = emptyList(),
     val run: HostRun? = null,
+    val memory: MemoryPage? = null,
     val revision: Long = 0,
 )
 
@@ -84,6 +87,7 @@ data class HostAssistant(
     val soul: String = "",
     val commands: HostCommands = HostCommands(),
     val revision: Long = 0,
+    val pendingContinuations: Int = 0,
 )
 
 @Serializable
@@ -111,4 +115,5 @@ data class HostRun(
     val taskId: String = "",
     val taskTitle: String = "",
     val startedAt: Long = 0,
+    val delegationTitle: String = "",
 )

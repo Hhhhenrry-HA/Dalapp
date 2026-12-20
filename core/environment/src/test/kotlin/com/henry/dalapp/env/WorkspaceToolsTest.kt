@@ -54,6 +54,24 @@ class WorkspaceToolsTest {
         }
     }
 
+    @Test fun sharedScopeIsIndependentAndPreparedWritesDetectConcurrentChanges() = runTest {
+        val root = tempFolder.newFolder("shared-test-workspace")
+        val shared = FileSpace.markdown(tempFolder.newFolder("shared-test-notes")) { }
+        val workspace = LocalDirectoryWorkspace(root)
+        val tools = workspace.createTools(shared = shared).associateBy { it.definition.name }
+        val write = tools.call("write", """{"scope":"shared","path":"note.md","content":"original"}""")
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, write.status)
+        assertTrue(localWorkspaceOutputs(write.receipt("write")).isEmpty())
+        assertEquals(ToolOutcomeStatus.FAILED, tools.call("read", """{"scope":"memory","path":"note.md"}""").status)
+        assertEquals(ToolOutcomeStatus.FAILED, workspace.registry().call("read", """{"scope":"shared","path":"note.md"}""").status)
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, tools.call("read", """{"scope":"shared","path":"note.md"}""").status)
+        val prepared = tools.getValue("write").prepare(args("""{"scope":"shared","path":"note.md","content":"stale"}"""))
+        assertTrue(shared.editDocument("note.md", "latest") { it == "original" })
+        assertEquals(ToolOutcomeStatus.FAILED, prepared().status)
+        assertEquals("latest", shared.readDocument("note.md"))
+        assertFalse(root.resolve("note.md").exists())
+    }
+
     @Test fun sshNeverReceivesMemoryPathsAndDoesNotPublishLocalFiles() = runTest {
         val remoteRoot = tempFolder.newFolder("remote")
         val local = tempFolder.newFolder("memory")

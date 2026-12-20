@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.agent.isDelegationEvent
+
 import com.henry.dalapp.ui.chat.ChatNotice
 import com.henry.dalapp.ui.chat.GeneratingIndicator
 import com.henry.dalapp.ui.components.DalappIconButton
@@ -147,6 +149,7 @@ private fun List<AgentMessage>.ownerQuestionBefore(index: Int): AgentMessage? =
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
+    communications: LocalChat,
     state: ChatUiState,
     onOpenDrawer: () -> Unit,
     onCreateAssistant: () -> Unit,
@@ -187,6 +190,12 @@ fun ChatScreen(
         return
     }
     val isAssistant = conversation.isAssistant
+    val pending by communications.pendingDelegationContinuations.collectAsStateWithLifecycle()
+    var showLogs by remember(conversation.id) { mutableStateOf(false) }
+    if (showLogs) key(conversation.id) {
+        CommunicationsDialog({ communications.received(conversation.id) },
+            { communications.communication(conversation.id, it) }) { showLogs = false }
+    }
     val currentActivity = state.activities[conversation.id]
     val scheduledElsewhere = isAssistant && currentActivity?.scheduled == true &&
         currentActivity.conversationId != conversation.id
@@ -308,7 +317,6 @@ fun ChatScreen(
         timeline = timeline,
         positions = readingPositions,
         turnFinished = state.runId == null,
-        autoScroll = state.settings.autoScroll,
         searchMessageId = state.media.jumpToMessageId,
         onSearchLanded = onConsumeJumpTarget,
     )
@@ -334,6 +342,7 @@ fun ChatScreen(
             ) {
                 if (showHeader) {
                     FloatingTopBar(
+                        onCommunications = { showLogs = true },
                         title = conversation.title,
                         assistant = isAssistant,
                         activity = currentActivity,
@@ -396,7 +405,7 @@ fun ChatScreen(
                                     }
                                     val prelude = timeline.prelude(msg)
                                     if (prelude != null) {
-                                        DeliveryPreludeBar(prelude = prelude, onInspect = { navigation.followEnd = false })
+                                        DeliveryPreludeBar(prelude)
                                     } else when (msg.role) {
                                         MessageRole.USER -> Column {
                                             UserBubble(
@@ -437,7 +446,7 @@ fun ChatScreen(
                                             retry = state.retry.takeIf { msg.isStreaming },
                                             toolContent = {
                                                 val projected = remember(activity) { DelegationActivity(activity) }
-                                                projected.otherTools?.let { ToolActivityBar(it, { navigation.followEnd = false }, saveImage, state.workspaceStatus?.rootPath) }
+                                                projected.otherTools?.let { ToolActivityBar(it, saveImage, state.workspaceStatus?.rootPath) }
                                                 if (projected.cards.isNotEmpty() && projected.otherTools != null) Spacer(Modifier.height(8.dp))
                                                 DelegationCards(projected.cards, delegationSnapshot,
                                                     onOpenRecipient = { id -> leaveEditing(); onOpenConversation(id) }, onSaveImage = saveImage)
@@ -475,7 +484,7 @@ fun ChatScreen(
 
                                         MessageRole.CHECKPOINT -> CheckpointDividerCard(message = msg)
 
-                                        MessageRole.NOTICE -> {
+                                        MessageRole.NOTICE -> if (msg.isDelegationEvent) DelegationDivider(msg) else {
                                             val question = if (msg.isError && index == displayMessages.lastIndex) {
                                                 displayMessages.ownerQuestionBefore(index)
                                             } else null
@@ -487,7 +496,6 @@ fun ChatScreen(
                                         MessageRole.TOOL -> ToolActivityBar(
                                             activity = requireNotNull(activity),
                                             workspaceRoot = state.workspaceStatus?.rootPath,
-                                            onInspect = { navigation.followEnd = false },
                                             onSaveImage = saveImage,
                                         )
                                     }
@@ -499,6 +507,9 @@ fun ChatScreen(
                     }
                 }
 
+                ContinuationBar(pending[conversation.id].orEmpty().size, true) {
+                    communications.cancelDelegationContinuations(conversation.id)
+                }
                 // 3. 非阻断工具审批条（挂起时贴在输入坞上方）
                 AnimatedVisibility(visible = state.pendingApproval != null) {
                     state.pendingApproval?.let { approval -> key(conversation.id) {
@@ -733,6 +744,7 @@ fun ChatScreen(
 
 @Composable
 private fun FloatingTopBar(
+    onCommunications: () -> Unit,
     title: String,
     assistant: Boolean,
     activity: AssistantActivity?,
@@ -781,6 +793,7 @@ private fun FloatingTopBar(
                 }
             } else statusLine()
         }
+        if (assistant) TextButton(onClick = onCommunications) { Text(stringResource(R.string.communication_title)) }
         if (assistant) IconButton(onClick = onWorkspaceClick, modifier = Modifier.size(ChatTouchTarget)) {
             Icon(Icons.Rounded.FolderOpen, contentDescription = stringResource(R.string.assistant_open_files, title))
         } else Spacer(Modifier.size(ChatTouchTarget))
@@ -1041,12 +1054,12 @@ internal fun ToolApprovalInlineCard(
     onDecline: () -> Unit,
 ) {
     val args = remember(call) { call.argumentsJson.toolJson() }
-    val localMemory = isLocalMemoryTool(call.name, args, preview)
+    val memory = memoryScope(call.name, args, preview)
     val target = remember(call.name, args, preview) { workspaceToolTarget(call.name, args, preview) }
-    val workspaceLabel = hostedTarget ?: target?.label() ?: if (isWorkspaceTool(call.name) && !localMemory) {
+    val workspaceLabel = hostedTarget ?: target?.label() ?: if (isWorkspaceTool(call.name) && memory == null) {
         stringResource(R.string.tool_workspace_unrecorded)
     } else null
-    val action = toolAction(call.name, localMemory)
+    val action = toolAction(call.name, memory)
     val proposal = remember(call) { skillProposal(call) }
     val profile = preview?.takeIf { call.name == UpdateProfileTool.TOOL_NAME }
     val delegation = (preview ?: args)?.takeIf { call.name == DELEGATE_TASK_TOOL }
@@ -1074,6 +1087,8 @@ internal fun ToolApprovalInlineCard(
                     else R.string.hosted_commands_ask)
             } else null,
             if (commandScope == com.henry.dalapp.host.CommandScope.ACCOUNT) stringResource(R.string.hosted_commands_account_detail) else null,
+            stringResource(if (delegation.flag(com.henry.dalapp.agent.RESUME_ON_COMPLETION))
+                R.string.assistant_delegate_resume else R.string.assistant_delegate_collect),
             delegation.text("title")?.let { stringResource(R.string.assistant_delegate_confirm_task, it) },
             delegation.text("task"),
         ).joinToString("\n\n")

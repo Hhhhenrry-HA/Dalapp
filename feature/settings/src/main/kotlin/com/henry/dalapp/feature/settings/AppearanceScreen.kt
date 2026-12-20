@@ -100,11 +100,6 @@ fun SettingsScreen(
             item {
                 SectionCard("对话交互") {
                     DalappSwitchRow(
-                        title = "生成时自动跟随底部",
-                        checked = settings.autoScroll,
-                        onCheckedChange = { v -> onUpdate { it.copy(autoScroll = v) } },
-                    )
-                    DalappSwitchRow(
                         title = "触感反馈",
                         checked = settings.hapticFeedback,
                         onCheckedChange = { v -> onUpdate { it.copy(hapticFeedback = v) } },

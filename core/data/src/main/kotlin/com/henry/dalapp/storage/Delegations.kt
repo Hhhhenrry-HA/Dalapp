@@ -9,6 +9,7 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.DelegationHandoff
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
@@ -16,6 +17,8 @@ import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.ToolReceipts
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -27,6 +30,7 @@ import kotlinx.serialization.json.JsonPrimitive
 /** The immutable receipt travels with the batch, even when that reply becomes an old version. */
 data class DelegationReceipt(
     val messageId: String, val id: String, val assistantId: String, val assistant: String, val title: String,
+    val resumeOnCompletion: Boolean = false,
 ) {
     fun matches(item: Delegation): Boolean = item.id == id && item.targetId == assistantId &&
         item.targetName == assistant && item.title == title
@@ -40,16 +44,19 @@ data class DelegationReceipt(
             }
         }
 
-        fun from(call: ToolCall?, message: AgentMessage?): DelegationReceipt? {
-            if (call?.name != Delegation.TOOL_NAME || message == null ||
-                message.role != MessageRole.TOOL || message.toolName != Delegation.TOOL_NAME ||
+        fun from(call: ToolCall?, message: AgentMessage?): DelegationReceipt? =
+            if (call?.name == Delegation.TOOL_NAME && message != null) fromCommitted(message) else null
+
+        /** Only call on a tool receipt already paired with its accepted handoff. */
+        fun fromCommitted(message: AgentMessage): DelegationReceipt? {
+            if (message.role != MessageRole.TOOL || message.toolName != Delegation.TOOL_NAME ||
                 message.toolStatus != ToolOutcomeStatus.SUCCEEDED) return null
             val fields = try { AgentJson.parseToJsonElement(message.content) as? JsonObject }
                 catch (_: IllegalArgumentException) { null } ?: return null
             if (fields["ok"] != JsonPrimitive(true)) return null
             fun required(name: String) = (fields[name] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(String::isNotBlank)
             return DelegationReceipt(message.id, required("id") ?: return null, required("targetId") ?: return null,
-                required("targetName") ?: return null, required("title") ?: return null)
+                required("targetName") ?: return null, required("title") ?: return null, fields[com.henry.dalapp.agent.RESUME_ON_COMPLETION] == JsonPrimitive(true))
         }
     }
 }
@@ -78,6 +85,8 @@ data class Delegation(
     fun phoneSource(issuer: String) = com.henry.dalapp.agent.DelegationSource(
         id, ownerId, issuer, com.henry.dalapp.agent.DelegationDevice.PHONE,
     )
+
+    fun handoff() = DelegationHandoff(id, ownerId, targetId, targetName, title, status.name, detail)
 
     internal fun archived(): Delegation = if (!status.active) this else
         copy(status = DelegationStatus.INTERRUPTED, detail = INTERRUPTED_DETAIL)
@@ -121,6 +130,9 @@ internal interface DelegationDao {
     @Query("SELECT * FROM delegations WHERE ownerId=:owner")
     fun observe(owner: String): Flow<List<DelegationRow>>
 
+    @Query("SELECT * FROM delegations WHERE ownerId=:owner AND id IN (:ids)")
+    fun observe(owner: String, ids: List<String>): Flow<List<DelegationRow>>
+
     @Query("SELECT * FROM delegations WHERE ownerId=:owner AND id=:id")
     suspend fun find(owner: String, id: String): DelegationRow?
 
@@ -132,6 +144,15 @@ internal interface DelegationDao {
 
     @Query("SELECT * FROM delegations WHERE ownerId=:owner")
     suspend fun owned(owner: String): List<DelegationRow>
+
+    @Query("""
+        SELECT d.* FROM delegations d JOIN messages m ON m.id=d.receiptId AND m.conversationId=d.ownerId
+        WHERE d.ownerId=:owner AND m.role='TOOL' AND d.status NOT IN (:active) AND NOT EXISTS (
+            SELECT 1 FROM messages delivered WHERE delivered.conversationId=d.ownerId
+                AND delivered.id=(:resultPrefix || d.id)
+        ) ORDER BY m.position, d.id
+    """)
+    suspend fun undeliveredResults(owner: String, active: List<DelegationStatus>, resultPrefix: String): List<DelegationRow>
 
     @Query("SELECT COUNT(*) FROM delegations WHERE imagesJson LIKE '%' || :fileName || '%'")
     suspend fun countImageReferences(fileName: String): Int
@@ -167,10 +188,19 @@ class DelegationStore internal constructor(db: DalappDatabase, private val mutex
         rows.associate { it.id to it.model() }
     }
 
+    fun observe(owner: String, ids: Set<String>): Flow<Map<String, Delegation>> =
+        if (ids.isEmpty()) flowOf(emptyMap()) else combine(ids.chunked(256).map { dao.observe(owner, it) }) { parts ->
+            parts.asSequence().flatten().associate { it.id to it.model() }
+        }
+
     /** The caller holds the repository write lock through removal. */
     internal suspend fun involves(assistant: String): Boolean = dao.involves(assistant, active)
 
     suspend fun find(owner: String, id: String): Delegation? = dao.find(owner, id)?.model()
+
+    /** Called under the history write transaction; the event itself is the delivery marker. */
+    internal suspend fun undeliveredResults(owner: String): List<Delegation> =
+        dao.undeliveredResults(owner, active, com.henry.dalapp.agent.delegationResultId("")).map { it.model() }
 
     /** Called by appendMessage inside the issuer's receipt transaction, under the repository lock. */
     internal suspend fun enqueue(item: Delegation, receiptId: String) {

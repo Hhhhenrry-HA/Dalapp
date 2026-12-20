@@ -1,6 +1,14 @@
 package com.henry.dalapp.env
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.io.ByteArrayOutputStream
+import java.io.ByteArrayInputStream
+import java.io.InputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -16,6 +24,60 @@ import java.util.zip.ZipOutputStream
 
 class DalappSshHostTest {
     @get:Rule val tmp = TemporaryFolder()
+
+    @Test fun warmBridgeChecksEveryAdmissionAndNeverReplaysAfterTruncation() = runBlocking {
+        var opens = 0
+        var admissions = 0
+        var retired = 0
+        var sent = 0
+        val replies = object : InputStream() {
+            var next = ByteArrayInputStream(byteArrayOf())
+            override fun available() = next.available()
+            override fun read() = next.read()
+            override fun read(b: ByteArray, off: Int, len: Int) = next.read(b, off, minOf(len, 2))
+        }
+        val requests = object : ByteArrayOutputStream() {
+            override fun flush() {
+                assertEquals("{}\n", toString("UTF-8"))
+                reset()
+                sent++
+                val end = if (sent == 3) "" else "\n"
+                replies.next = """{"seq":$sent,"value":"好"}$end""".byteInputStream()
+            }
+        }
+        val client = DalappSshHost.RpcConnection({ opens++; DalappBridge(replies, requests) }, { retired++ })
+        suspend fun send() = client.rpc(JsonObject(emptyMap()), 5_000L) { start -> admissions++; start() }
+        assertEquals(JsonPrimitive(1), send()["seq"])
+        assertEquals(JsonPrimitive(2), send()["seq"])
+        assertTrue(runCatching { send() }.exceptionOrNull() is DalappHostOperationUnconfirmed)
+        assertTrue(runCatching { send() }.isFailure)
+        client.close()
+        assertEquals(1, opens)
+        assertEquals(3, admissions)
+        assertEquals(3, sent)
+        assertEquals(1, retired)
+    }
+
+    @Test(timeout = 10_000L) fun cancellingAReadInvalidatesTheBridgeBeforeAnyNextWrite() = runBlocking {
+        val reading = CompletableDeferred<Unit>()
+        val replies = object : InputStream() {
+            override fun read(): Int {
+                reading.complete(Unit)
+                java.util.concurrent.CountDownLatch(1).await(5, java.util.concurrent.TimeUnit.SECONDS)
+                return -1
+            }
+        }
+        val sent = ByteArrayOutputStream()
+        var retired = false
+        val client = DalappSshHost.RpcConnection({ DalappBridge(replies, sent) }, { retired = true })
+        val request = JsonObject(emptyMap())
+        val active = launch { client.rpc(request) }
+        reading.await()
+        active.cancelAndJoin()
+        assertTrue(retired)
+        assertTrue(runCatching { client.rpc(request) }.isFailure)
+        assertEquals("{}\n", sent.toString("UTF-8"))
+    }
 
     @Test fun inspectionSeparatesReadinessFromExistingInstallation() {
         val ready = parseDalappInspection(inspection())

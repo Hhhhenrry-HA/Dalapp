@@ -58,9 +58,9 @@ class TurnWorkspaces(
         })
     }.toString()
 
-    fun createTools(memory: FileSpace? = null, images: ImageSnapshot? = null): List<AgentTool> {
+    fun createTools(memory: FileSpace? = null, images: ImageSnapshot? = null, shared: FileSpace? = null): List<AgentTool> {
         // The Android application UID can see every assistant. A working directory is not a sandbox.
-        val local = phone.createTools(memory, images).associateBy { it.definition.name }
+        val local = phone.createTools(memory, images, shared).associateBy { it.definition.name }
         // Each target has exactly one set of read observations for this registry, including read_image.
         val opened = mutableMapOf(LOCAL_WORKSPACE_ID to local)
         suspend fun resolve(id: String): Map<String, AgentTool>? {
@@ -74,7 +74,7 @@ class TurnWorkspaces(
         val catalog = local.values.map { it.definition } + listOfNotNull(shellDefinition.takeIf { targets.isNotEmpty() })
         return catalog.map { source ->
             object : AgentTool {
-                override val definition = source.withWorkspace(memory != null)
+                override val definition = source.withWorkspace(memory != null || shared != null)
                 override suspend fun execute(arguments: JsonObject) = prepare(arguments).invoke()
 
                 private val fileScope = "scope" in source.parametersSchema.getValue("properties").jsonObject
@@ -90,7 +90,7 @@ class TurnWorkspaces(
                     if ("scope" in arguments) {
                         if (!fileScope) return invalid("invalid_scope")
                         when (arguments["scope"].patchString()) {
-                            MEMORY_SCOPE -> return if ("workspace" in arguments) invalid("memory_has_no_workspace")
+                            MEMORY_SCOPE, SHARED_SCOPE -> return if ("workspace" in arguments) invalid("memory_has_no_workspace")
                                 else local.getValue(source.name).prepare(arguments)
                             WORKSPACE_SCOPE -> Unit
                             else -> return invalid("invalid_scope")
@@ -136,7 +136,7 @@ class TurnWorkspaces(
             put("description", buildString {
                 append("Device ID from workspaces. ")
                 append(if (defaultId == null || needsTarget) "No default is available; ask which device to use if unspecified." else "Omit for defaultWorkspace.")
-                if (memory && "scope" in properties) append(" Omit for memory.")
+                if (memory && "scope" in properties) append(" Omit for memory scopes.")
             })
         }
         val fields = JsonObject(properties + ("workspace" to parameter))

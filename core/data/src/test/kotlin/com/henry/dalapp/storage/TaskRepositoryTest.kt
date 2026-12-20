@@ -532,6 +532,27 @@ class TaskRepositoryTest {
         assertTrue(reopened.observe(caller).first().isEmpty())
     }
 
+    @Test fun continuationUsesTheSameAdmissionGateAndWaitsForBusyIssuer() = runTest {
+        val state = com.henry.dalapp.session.GenerationState()
+        val active = checkNotNull(state.tryAcquireChatOperation("issuer"))
+        val pending = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            state.acquireChatOperationWhenFree("issuer")
+        }
+        assertTrue(!pending.isCompleted)
+        active()
+        val continuation = pending.await()
+        active() // A stale release must not unlock the newly acquired continuation.
+        assertNull(state.tryAcquireChatOperation("issuer"))
+        continuation()
+        val restored = checkNotNull(state.tryAcquireBackupRestore())
+        val delayedByRestore = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            state.acquireChatOperationWhenFree("issuer")
+        }
+        assertTrue(!delayedByRestore.isCompleted)
+        restored()
+        delayedByRestore.await().invoke()
+    }
+
     @Test fun hostedHandoffSurvivesPhoneRestartAndOnlyItsOwnRunCanFinishItsCard() = runTest {
         val owner = repo.ensureAssistant()
         fun uuid() = java.util.UUID.randomUUID().toString()
@@ -543,7 +564,8 @@ class TaskRepositoryTest {
         assertTrue(repo.appendMessage(owner, question("Research")))
         assertTrue(repo.appendMessage(owner, delegationBatch(item)))
         assertTrue(repo.appendMessage(owner, item.testReceipt(), item))
-        val store = repository(db).delegations
+        val reopened = repository(db)
+        val store = reopened.delegations
         store.recover()
         val original = store.outstanding().single()
         assertEquals(first, com.henry.dalapp.host.HostedId.parse(original.targetId))
@@ -552,10 +574,18 @@ class TaskRepositoryTest {
         assertEquals(DelegationStatus.QUEUED, store.find(owner, item.id)?.status)
         store.reconcile(original, waiting)
         assertEquals(DelegationStatus.APPROVAL, store.find(owner, item.id)?.status)
+        reopened.deliverDelegationResults(owner)
+        assertTrue(reopened.getMessages(owner).none { it.id == com.henry.dalapp.agent.delegationResultId(item.id) })
         store.reconcile(original, waiting.copy(status = "SUCCEEDED", detail = "done"))
         store.reconcile(original, waiting)
         assertTrue(store.outstanding().isEmpty())
         assertEquals("done", store.find(owner, item.id)?.detail)
+        reopened.deliverDelegationResults(owner)
+        reopened.deliverDelegationResults(owner)
+        val resultId = com.henry.dalapp.agent.delegationResultId(item.id)
+        assertEquals(resultId, reopened.getMessages(owner).last().id)
+        assertEquals(1, reopened.getMessages(owner).count { it.id == resultId })
+        assertEquals(DelegationStatus.SUCCEEDED, store.observe(owner, setOf(item.id)).first()[item.id]?.status)
     }
 
     private fun question(text: String) = AgentMessage(role = MessageRole.USER, content = text)

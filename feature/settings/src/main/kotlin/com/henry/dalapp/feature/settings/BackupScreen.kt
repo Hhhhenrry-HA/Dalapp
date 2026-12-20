@@ -26,9 +26,9 @@ import java.util.Date
 import java.util.Locale
 
 
-private const val BACKUP_SCOPE = "备份本机助手的对话、现存附件和私有记忆，以及用户资料、模型服务、技能、MCP、SSH 设备和应用设置。"
-private const val BACKUP_EXCLUSIONS = "不含任务日志、工作区、SSH 助手授权、语音服务配置或音频缓存。"
-private const val RESTORE_SCOPE = "同一助手的对话和同一模型服务的完整模型列表会被替换。同一条记忆、技能、MCP 和 SSH 设备资料会被覆盖；其他条目保留。应用设置和用户资料会更新。已恢复的 SSH 设备须重新授权给助手。"
+private const val BACKUP_SCOPE = "备份本机助手的对话、现存附件和私有记忆，以及手机上的共享记忆、用户资料、模型服务、技能、MCP、SSH 设备和应用设置。"
+private const val BACKUP_EXCLUSIONS = "不含任务日志、工作区、SSH 助手授权、服务器配对与未同步回手机的记忆、语音服务配置或音频缓存。"
+private const val RESTORE_SCOPE = "同一助手的对话和同一模型服务的完整模型列表会被替换。同一条记忆、技能、MCP 和 SSH 设备资料会被覆盖；其他条目保留。应用设置和用户资料会更新。恢复的共享记忆也会同步给当前已授权的服务器。已恢复的 SSH 设备须重新授权给助手。"
 
 @Composable
 fun BackupScreen(

@@ -27,6 +27,9 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations ORDER BY pinned DESC, updatedAt DESC")
     suspend fun getAll(): List<ConversationEntity>
 
+    @Query("SELECT * FROM conversations WHERE journalHomeKey=:home AND instr(id, 'handoff:')=1 ORDER BY createdAt DESC")
+    suspend fun received(home: String): List<ConversationEntity>
+
     // The serialized tool name only widens the candidate set; search text is never matched against JSON.
     @Query(
         """
@@ -101,6 +104,12 @@ interface ConversationDao {
     """)
     suspend fun hasForeignMessageIds(owner: String, ids: List<String>): Boolean
 
+    @Query("SELECT * FROM messages WHERE conversationId=:owner AND role='USER' AND id=:id")
+    suspend fun liveUserMessage(owner: String, id: String): MessageEntity?
+
+    @Query("SELECT * FROM messages WHERE conversationId=:owner AND role='TOOL' AND id IN (:ids)")
+    suspend fun liveToolMessages(owner: String, ids: List<String>): List<MessageEntity>
+
     @Query("SELECT COALESCE(MAX(position), -1) FROM messages WHERE conversationId = :conversationId")
     suspend fun maxPosition(conversationId: String): Int
 
@@ -115,6 +124,9 @@ interface ConversationDao {
 
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun clearMessages(conversationId: String)
+
+    @Query("UPDATE messages SET content=:body WHERE conversationId=:owner AND id=:id AND role='NOTICE'")
+    suspend fun redactContinuation(owner: String, id: String, body: String)
 
     @Query("UPDATE messages SET translation = :translation WHERE id = :messageId")
     suspend fun updateTranslation(messageId: String, translation: String?)

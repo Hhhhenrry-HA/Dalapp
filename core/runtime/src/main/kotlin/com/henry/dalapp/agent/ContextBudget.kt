@@ -26,7 +26,7 @@ internal class CompactionRange(
     private val preset: ModelPreset,
     retainLatestWorkspaceImageBatch: Boolean = false,
 ) {
-    val user = records.indexOfLast { it.role == MessageRole.USER }
+    val user = records.indexOfLast { it.startsModelTurn }
     val priorEnd = if (user < 0) records.size else user
     val pinned = listOfNotNull(records.getOrNull(user))
     // The latest successful read_image batch has not been seen by the model yet. A text summary cannot carry it forward.

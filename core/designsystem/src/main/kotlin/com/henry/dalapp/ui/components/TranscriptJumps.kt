@@ -20,12 +20,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 
 /** Seek directly to the last item, then include the part of a long reply below the viewport. */
@@ -41,21 +37,13 @@ suspend fun LazyListState.jumpToTranscriptEnd(lastIndex: Int) {
 @Composable
 fun JumpToLatest(
     list: LazyListState,
+    readingHistory: Boolean,
     onBottom: () -> Unit,
     modifier: Modifier = Modifier,
     unread: Boolean = false,
 ) {
-    val margin = with(LocalDensity.current) { 96.dp.roundToPx() }
-    val away by remember(list, margin) {
-        derivedStateOf {
-            val layout = list.layoutInfo
-            val last = layout.visibleItemsInfo.lastOrNull()
-            list.canScrollForward && last != null && (last.index < layout.totalItemsCount - 1 ||
-                last.offset + last.size + layout.afterContentPadding - layout.viewportEndOffset > margin)
-        }
-    }
     AnimatedVisibility(
-        visible = away || (unread && list.canScrollForward),
+        visible = readingHistory && list.canScrollForward,
         modifier = modifier.padding(bottom = 6.dp),
         enter = fadeIn(tween(150, delayMillis = 100)) + slideInVertically(tween(180, delayMillis = 100)) { it / 4 },
         exit = fadeOut(tween(100)),

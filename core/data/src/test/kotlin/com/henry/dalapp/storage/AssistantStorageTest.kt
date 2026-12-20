@@ -12,6 +12,9 @@ import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ResidentProfile
+import com.henry.dalapp.agent.RESUME_ON_COMPLETION
+import com.henry.dalapp.agent.delegationResultId
+import com.henry.dalapp.agent.isDelegationEvent
 import com.henry.dalapp.session.resolvePreset
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +23,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
@@ -35,9 +40,9 @@ internal fun delegationBatch(vararg cards: Delegation) = AgentMessage(
     role = MessageRole.ASSISTANT, toolCalls = cards.map { ToolCall(it.id, Delegation.TOOL_NAME, "{}") },
 )
 
-internal fun Delegation.testReceipt() = AgentMessage(
+internal fun Delegation.testReceipt(resume: Boolean = false) = AgentMessage(
     role = MessageRole.TOOL, toolName = Delegation.TOOL_NAME, toolCallId = id, toolStatus = ToolOutcomeStatus.SUCCEEDED,
-    content = """{"ok":true,"id":"$id","targetId":"$targetId","targetName":"$targetName","title":"$title","status":"queued"}""",
+    content = """{"ok":true,"id":"$id","targetId":"$targetId","targetName":"$targetName","title":"$title","status":"queued","$RESUME_ON_COMPLETION":$resume}""",
 )
 
 @RunWith(RobolectricTestRunner::class)
@@ -203,6 +208,38 @@ class AssistantStorageTest {
         assertNull(repo.memoryFor(replacement).readMemory("first-only.md"))
     }
 
+    @Test fun sharedMemoryOutlivesAssistantsAndMergesConflictsExactlyOnce() = runTest {
+        val repo = newRepository()
+        val owner = repo.ensureAssistant()
+        val memory = repo.sharedMemory
+        assertTrue(memory.saveIfCurrent("project.md", "phone", null))
+        assertTrue(memory.saveIfCurrent("delete.md", "phone changed", null))
+        assertTrue(memory.saveIfCurrent("unchanged.md", "base", null))
+        val changes = Channel<Map<String, String>>(Channel.CONFLATED)
+        val collector = backgroundScope.launch { repo.sharedChanges.collect { changes.send(it) } }
+        assertEquals("phone", changes.receive()["project.md"])
+        assertTrue(memory.saveIfCurrent("project.md", "phone updated", "phone"))
+        assertEquals("phone updated", changes.receive()["project.md"])
+        collector.cancel()
+        val base = mapOf("project.md" to "base", "delete.md" to "base", "unchanged.md" to "base")
+        val incoming = mapOf("project.md" to "VPS", "new.md" to "new", "unchanged.md" to "updated")
+        val merged = memory.mergeShared(base, incoming)
+        assertEquals("phone updated", merged["project.md"])
+        assertEquals("phone changed", merged["delete.md"])
+        assertEquals("updated", merged["unchanged.md"])
+        assertEquals("new", merged["new.md"])
+        assertTrue("VPS" in merged.values)
+        assertEquals(6, merged.size)
+        assertEquals(merged, memory.mergeShared(base, incoming))
+        assertEquals(merged, memory.sharedSnapshot())
+        assertTrue(runCatching { memory.mergeShared(emptyMap(), mapOf("../escape.md" to "bad")) }.isFailure)
+        assertEquals(merged, memory.sharedSnapshot())
+        assertEquals(merged, memory.observeAll().first().associate { it.path to it.body })
+        assertNull(repo.memoryFor(owner).readMemory("project.md"))
+        repo.deleteConversation(owner)
+        assertEquals(merged, memory.sharedSnapshot())
+    }
+
     @Test fun firstQuestionsBindTheActualModelEvenWhenAssistantsPredateProviderSetup() = runTest {
         val repo = newRepository()
         val caller = repo.ensureAssistant()
@@ -245,6 +282,85 @@ class AssistantStorageTest {
         assertTrue(runCatching { repo.appendAssistantQuestion(current, question("deleted"), "model") }.isFailure)
     }
 
+    @Test fun delegationContinuationAppendsItsOwnBoundaryWithoutRedeliveringResults() = runTest {
+        val repo = newRepository()
+        val owner = repo.ensureAssistant()
+        val question = question("Ask B")
+        val target = repo.createAssistant("B")
+        val card = Delegation(UUID.randomUUID().toString(), owner, target, "B", "Check", DelegationStatus.QUEUED)
+        val unflagged = card.copy(id = UUID.randomUUID().toString(), title = "Background")
+        repo.delegations.recover()
+        repo.appendMessage(owner, question)
+        val batch = delegationBatch(card, unflagged)
+        repo.appendMessage(owner, batch)
+        repo.appendMessage(owner, card.testReceipt(resume = true), card)
+        repo.appendMessage(owner, unflagged.testReceipt(), unflagged)
+        repo.delegations.finish(card.id, DelegationStatus.SUCCEEDED, "finished")
+        repo.delegations.finish(unflagged.id, DelegationStatus.FAILED, "not finished")
+        val ordinary = question("Unrelated owner question")
+        repo.saveQuestion(owner, ordinary, "model")
+        assertTrue(runCatching { repo.deliverDelegationResults(owner) }.isFailure)
+        val answer = AgentMessage(role = MessageRole.ASSISTANT, content = "Unrelated answer")
+        repo.commitReply(owner, answer)
+        val history = repo.getMessages(owner)
+        assertEquals(listOf(delegationResultId(card.id), delegationResultId(unflagged.id)), history.filter { it.isDelegationEvent }.map { it.id })
+        assertEquals(listOf(ordinary, answer), history.takeLast(2))
+        val result = checkNotNull(repo.delegations.find(owner, card.id))
+        val other = checkNotNull(repo.delegations.find(owner, unflagged.id))
+        val expected = checkNotNull(repo.getConversation(owner))
+        assertFalse(repo.startDelegationContinuation(expected, listOf(other), question.id))
+        assertTrue(repo.startDelegationContinuation(expected, listOf(result), question.id))
+        assertFalse(repo.startDelegationContinuation(expected, listOf(result), question.id))
+        val withBoundary = repo.getMessages(owner)
+        val boundary = withBoundary.last()
+        assertEquals(history, withBoundary.dropLast(1))
+        assertEquals(MessageRole.NOTICE, boundary.role)
+        assertTrue(boundary.isDelegationEvent)
+        val resumed = AgentMessage(role = MessageRole.ASSISTANT, content = "Follow-up to the original question")
+        repo.commitReply(owner, resumed)
+        assertNull(repo.beginRegeneration(owner, ordinary.id, resumed.id))
+        repo.deleteMessage(owner, boundary.id)
+        repo.deleteMessage(owner, delegationResultId(card.id))
+        assertEquals(withBoundary + resumed, repo.getMessages(owner))
+        repo.deleteMessage(owner, question.id)
+        val retained = repo.getMessages(owner).single { it.id == boundary.id }
+        assertTrue(com.henry.dalapp.agent.AgentJson.parseToJsonElement(retained.content).let {
+            it is kotlinx.serialization.json.JsonObject && !it.containsKey("originalRequest")
+        })
+        assertFalse(repo.startDelegationContinuation(checkNotNull(repo.getConversation(owner)), listOf(result), question.id))
+        repo.deleteMessage(owner, batch.id)
+        repo.deliverDelegationResults(owner)
+        assertTrue(repo.getMessages(owner).none { it.id == delegationResultId(card.id) || it.id == delegationResultId(unflagged.id) })
+    }
+
+    @Test fun deliveredResultKeepsItsPositionAcrossReopenAndLaterSends() = runTest {
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        val (owner, delivered) = withFileRepository(root) { repo ->
+            repo.openStorage()
+            repo.delegations.recover()
+            val owner = repo.ensureAssistant()
+            val target = repo.createAssistant("B")
+            val card = Delegation(UUID.randomUUID().toString(), owner, target, "B", "Check", DelegationStatus.QUEUED)
+            val question = question("Ask B")
+            repo.appendMessage(owner, question)
+            repo.appendMessage(owner, delegationBatch(card))
+            repo.appendMessage(owner, card.testReceipt(), card)
+            repo.delegations.finish(card.id, DelegationStatus.SUCCEEDED, "finished")
+            assertTrue(repo.getMessages(target).isEmpty())
+            repo.deliverDelegationResults(owner)
+            val history = repo.getMessages(owner)
+            assertEquals(delegationResultId(card.id), history.last().id)
+            owner to history
+        }
+        withFileRepository(root) { repo ->
+            repo.openStorage()
+            repo.delegations.recover()
+            val next = question("Next")
+            repo.saveQuestion(owner, next, "model")
+            assertEquals(delivered + next, repo.getMessages(owner))
+        }
+    }
+
     @Test fun receivedDelegationKeepsItsOriginalAttributionAfterReopenRenameAndIssuerDeletion() = runTest {
         val root = context.cacheDir.resolve(UUID.randomUUID().toString())
         val (recipient, original) = withFileRepository(root) { repo ->
@@ -261,9 +377,10 @@ class AssistantStorageTest {
             repo.appendMessage(issuer, delegationBatch(card))
             repo.appendMessage(issuer, card.testReceipt(), card)
             assertTrue(repo.delegations.start(card.id))
-            repo.appendAssistantQuestion(recipient, incoming, "model")
+            val journal = repo.appendAssistantQuestion(recipient, incoming, "model")
             val reply = AgentMessage(role = MessageRole.ASSISTANT, content = "Reviewed")
-            repo.commitReply(target, reply)
+            repo.commitReply(journal, reply)
+            assertTrue(repo.getMessages(target).isEmpty())
             assertTrue(repo.delegations.finish(card.id, DelegationStatus.SUCCEEDED, reply.content))
             assertNull(repo.beginRegeneration(target, incoming.id, reply.id))
             val profile = repo.profileFor(issuer)
@@ -273,18 +390,19 @@ class AssistantStorageTest {
         val zip = ByteArrayOutputStream()
         withFileRepository(root) { repo ->
             repo.openStorage()
-            assertEquals(original, repo.getMessages(recipient).first())
+            assertEquals(original, repo.getMessages(repo.receivedDelegations(recipient).single().id).first())
             repo.deleteConversation(checkNotNull(original.delegationSource).assistantId)
-            assertEquals(original, repo.getMessages(recipient).first())
+            assertEquals(original, repo.getMessages(repo.receivedDelegations(recipient).single().id).first())
             repo.backupManager.export(zip, includeSecrets = false)
         }
         val restored = newRepository()
         restored.backupManager.import(zip.toByteArray().inputStream())
-        assertEquals(original, restored.getMessages(recipient).first())
-        assertTrue(restored.searchMessages("Review the draft").single().delegated)
-        assertNull(latestReplaceableQuestion(restored.getMessages(recipient)))
-        restored.deleteMessage(recipient, original.id)
-        assertTrue(restored.getMessages(recipient).none { it.delegationSource != null })
+        val log = restored.receivedDelegations(recipient).single().id
+        assertEquals(original, restored.getMessages(log).first())
+        assertTrue(restored.searchMessages("Review the draft").isEmpty())
+        assertTrue(restored.getMessages(recipient).isEmpty())
+        restored.deleteConversation(recipient)
+        assertTrue(restored.getMessages(log).isEmpty())
     }
 
     @Test fun portableBackupRoundTripsAssistantIdentitiesAndDoesNotExportNonAssistantRows() = runTest {
@@ -296,6 +414,7 @@ class AssistantStorageTest {
         assertTrue(src.replaceProfile(a, profile, profile.copy(user = "Portable user")))
         assertTrue(src.memoryFor(a).saveIfCurrent("same.md", "private A", null))
         assertTrue(src.memoryFor(b).saveIfCurrent("same.md", "private B", null))
+        assertTrue(src.sharedMemory.saveIfCurrent("same.md", "shared", null))
         val completed = Delegation("done", a, b, "Dalapp", "Research", DelegationStatus.QUEUED)
         val active = completed.copy(id = "active", ownerId = b, targetId = a)
         src.delegations.recover()
@@ -321,6 +440,7 @@ class AssistantStorageTest {
         assertEquals(src.profileFor(b), dest.profileFor(b))
         assertEquals("private A", dest.memoryFor(a).readMemory("same.md"))
         assertEquals("private B", dest.memoryFor(b).readMemory("same.md"))
+        assertEquals("shared", dest.sharedMemory.readMemory("same.md"))
         assertEquals("answer", dest.delegations.find(a, completed.id)?.detail)
         assertNull(dest.delegations.find(b, completed.id))
         assertEquals(DelegationStatus.INTERRUPTED, dest.delegations.find(b, active.id)?.status)

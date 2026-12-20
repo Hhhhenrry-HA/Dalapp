@@ -98,6 +98,8 @@ fun EnvironmentsScreen(
     fleet: HostFleet,
     onCreateHosted: (String) -> Unit,
     onOpenProviders: () -> Unit,
+    assistance: HostSetupAssistance? = null,
+    selectingBackendForCreation: Boolean = false,
 ) {
     val hostDevices by fleet.devices.collectAsStateWithLifecycle()
     val hostStorageFailed by fleet.storageFailed.collectAsStateWithLifecycle()
@@ -106,9 +108,11 @@ fun EnvironmentsScreen(
     var editingSsh by remember { mutableStateOf<SshEnvironmentConfig?>(null) }
     // Keep the baseline at dialog open: a deleted row must not be mistaken for a new server.
     var editingExisting by remember { mutableStateOf(false) }
+    var reopenSetupAfterEdit by remember { mutableStateOf(false) }
     val defaultServerName = stringResource(R.string.devices_default_server_name)
     fun addServer() {
         editingExisting = false
+        reopenSetupAfterEdit = selectingBackendForCreation
         editingSsh = SshEnvironmentConfig(name = defaultServerName, host = "", port = 22, username = "root")
     }
     var testingId by remember { mutableStateOf<String?>(null) }
@@ -136,6 +140,9 @@ fun EnvironmentsScreen(
             onOpenLocalFiles = { onOpenFiles(it, null) },
             modifier = Modifier.dalappPageWidth().fillMaxSize().padding(padding),
         ) {
+            if (selectingBackendForCreation) item("choose_backend_server") {
+                Text(stringResource(R.string.host_choose_server_for_install), style = MaterialTheme.typography.bodyMedium)
+            }
             if (sshEnvironments.isEmpty()) item("no_ssh_devices") {
                 Text(stringResource(R.string.devices_ssh_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -230,7 +237,7 @@ fun EnvironmentsScreen(
                                 Spacer(Modifier.width(4.dp))
                                 Text(stringResource(R.string.devices_ssh_test))
                             }
-                            IconButton(onClick = { editingExisting = true; editingSsh = ssh }) {
+                            IconButton(onClick = { editingExisting = true; reopenSetupAfterEdit = false; editingSsh = ssh }) {
                                 Icon(Icons.Rounded.Edit, contentDescription = stringResource(R.string.devices_ssh_edit), modifier = Modifier.size(18.dp))
                             }
                             IconButton(onClick = { deletingSsh = ssh }, enabled = canDeleteSsh) {
@@ -264,6 +271,14 @@ fun EnvironmentsScreen(
             onDismiss = { managingHostId = null },
             onCreateHosted = { id -> managingHostId = null; onCreateHosted(id) },
             onOpenProviders = onOpenProviders,
+            assistance = assistance,
+            onEditConnection = {
+                managingHostId = null
+                editingExisting = true
+                reopenSetupAfterEdit = true
+                editingSsh = target
+            },
+            onChooseAnotherServer = { managingHostId = null },
         )
     }
 
@@ -468,7 +483,11 @@ fun EnvironmentsScreen(
                                 initial.takeIf { editingExisting },
                             ) { saved ->
                                 saving = false
-                                if (saved) editingSsh = null
+                                if (saved) {
+                                    editingSsh = null
+                                    if (reopenSetupAfterEdit) managingHostId = initial.id
+                                    reopenSetupAfterEdit = false
+                                }
                             }
                         }
                     },

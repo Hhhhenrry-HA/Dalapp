@@ -2,6 +2,7 @@ package com.henry.dalapp.feature.chat
 
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
+import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
@@ -53,11 +54,14 @@ internal class ChatRun(
     val scheduled: ScheduledTurn? = null,
     val delegation: Delegation? = null,
     private val fromName: String? = null,
+    val continuation: DelegationContinuation? = null,
 ) {
     val runId = scheduled?.runId ?: java.util.UUID.randomUUID().toString()
     val assistantId = if (scheduled == null) id else checkNotNull(scheduled.plan.spec.assistantId)
     var job: Job? = null
     var handoff: PendingHandoff? = null
+    val awaitHandoffs = linkedSetOf<String>()
+    var summaryPreset: ModelPreset? = null
     val streaming = MutableStateFlow<AgentMessage?>(null)
     val retry = MutableStateFlow<ChatRetry?>(null)
     val tool = MutableStateFlow<ToolCall?>(null)
@@ -106,7 +110,7 @@ internal class ChatRun(
     val display = combine(
         combine(streaming, retry, ::Pair), tool, approval, combine(compacting, preparing, ::Pair), plan.state,
     ) { stream, tool, approval, flags, plan ->
-        Display(this, stream.first, stream.second, tool, approval, flags.first, flags.second, plan)
+        Display(this, stream.first.takeIf { delegation == null }, stream.second, tool, approval, flags.first, flags.second, plan)
     }
 
     data class Display(

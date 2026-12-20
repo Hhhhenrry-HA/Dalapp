@@ -21,7 +21,8 @@ internal class ServerEngine(
 ) {
     private val sharing = ServerSharing(store)
     private val subscriptions = java.util.concurrent.Semaphore(32)
-    private val turn = ServerTurn(store, adapter, mcpFactory, shell)
+    private val replica = ServerReplica(store, sharing::revokeMemory)
+    private val turn = ServerTurn(store, adapter, mcpFactory, shell, replica)
     private val assistants = ConcurrentHashMap<String, AssistantLane>()
 
     init {
@@ -37,6 +38,11 @@ internal class ServerEngine(
     private fun lane(profile: HostAssistant) = AssistantLane(profile, store, scope, sharing, turn, assistants)
 
     suspend fun runDue(now: Long) {
+        for (lane in assistants.values) {
+            try { lane.resumeDue() }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { System.err.println("Continuation admission failed (${e.javaClass.simpleName}).") }
+        }
         for ((owner, task) in store.due(now)) {
             try { assistants[owner]?.runDue(task, now) }
             catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -51,20 +57,22 @@ internal class ServerEngine(
         if (!sharing.authenticate(req)) return error("AUTH")
         val reply = when (req.action) {
             "pair" -> info()
+            "memoryPull", "memoryPush", "memoryAck" -> replica.request(req)
             "sync", "user", "skill", "mcp" -> sharing.sync(req)
             "list" -> info().copy(assistants = assistants.values.mapNotNull { lane ->
                 val current = lane.view ?: return@mapNotNull null
-                current.copy(identity = "", soul = "", active = current.active?.withoutApproval())
+                lane.clientView(current.copy(identity = "", soul = "", active = current.active?.withoutApproval()))
             }.sortedBy { it.id })
             "create" -> create(req)
             "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask",
-            "chat", "download", "commands", "handoff", "run", "update", "delete", "send", "approve", "stop" -> {
+            "chat", "download", "commands", "handoff", "run", "update", "delete", "send", "approve", "stop",
+            "delegationLog", "delegationRuns", "cancelContinuations" -> {
                 val lane = assistants[req.assistantId] ?: return error("NOT_FOUND")
                 if (req.action == "delete") {
                     try { lane.delete() } finally {
                         if (lane.view == null) assistants.remove(req.assistantId, lane)
                     }
-                } else if (req.action == "chat" && req.waitMillis > 0) {
+                } else if (req.action in setOf("chat", "delegationLog") && req.waitMillis > 0) {
                     if (!subscriptions.tryAcquire()) return error("BUSY")
                     try { lane.request(req) } finally { subscriptions.release() }
                 } else lane.request(req)
@@ -84,9 +92,10 @@ internal class ServerEngine(
         val lane = assistants.compute(id) { _, current ->
             current ?: if (store.create(profile)) lane(profile) else null
         }
-        val current = lane?.view ?: return error("NOT_FOUND")
+        lane ?: return error("NOT_FOUND")
+        val current = lane.view ?: return error("NOT_FOUND")
         if (current.copy(active = null) != profile) return error("STALE")
-        return HostReply(true, assistants = listOf(current))
+        return HostReply(true, assistants = listOf(lane.clientView(current)))
     }
 
     companion object {

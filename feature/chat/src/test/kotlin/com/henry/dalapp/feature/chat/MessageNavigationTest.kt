@@ -10,8 +10,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MessageNavigationTest {
-    private val saved = ReadingPosition("old", 0, 0, false, ReplyMarker("old", 42))
-
     @Test fun onlyTheCompletedTurnCanAnnounceAReplyEvenWhenItsLastRowDoesNotChange() {
         val answer = AgentMessage(role = MessageRole.ASSISTANT, content = "result")
         assertNull(ToolTimeline(listOf(answer.copy(isStreaming = true))).completedReply(turnFinished = true))
@@ -38,38 +36,40 @@ class MessageNavigationTest {
         }
     }
 
-    @Test fun openingFromDrawerOverridesEvenAnOldFirstMessageMark() {
-        assertNull(readingAnchor(saved, true, 0))
-        assertNull(readingAnchor(saved.copy(index = 5000), true, 5000))
+    @Test fun onlyUserScrollTowardHistoryOrSearchCanPauseFollowing() {
+        for (userInput in listOf(true, false)) for (delta in listOf(-20f, 0f, 20f)) {
+            val follow = TranscriptFollow()
+            follow.scrolled(userInput, delta, atEnd = false)
+            assertEquals(!(userInput && delta > 0f), follow.active)
+        }
+        val follow = TranscriptFollow()
+        follow.search()
+        assertNull(follow.target(25, canScrollForward = true, moving = false))
+        follow.scrolled(userInput = true, consumedY = -10f, atEnd = false)
+        assertFalse(follow.active)
+        follow.scrolled(userInput = false, consumedY = -10f, atEnd = true)
+        assertEquals(25, follow.target(26, canScrollForward = true, moving = false))
     }
 
-    @Test fun previouslyAtBottomStaysAtBottomWhenNewMessagesArrive() {
-        assertNull(readingAnchor(saved.copy(atEnd = true), false, 0))
+    @Test fun oneReturnToLatestSurvivesToolMergesAndRepeatedGrowthOfTheSameReply() {
+        val follow = TranscriptFollow()
+        follow.scrolled(userInput = true, consumedY = 40f, atEnd = false)
+        assertNull(follow.target(6, canScrollForward = true, moving = false))
+        follow.latest()
+        for (count in listOf(6, 7, 6, 6, 7, 7, 7, 8)) {
+            assertNull(follow.target(count, canScrollForward = true, moving = true))
+            assertEquals(count - 1, follow.target(count, canScrollForward = true, moving = false))
+            assertNull(follow.target(count, canScrollForward = false, moving = false))
+        }
     }
 
-    @Test fun missingAnchorDoesNotFallBackToAnUnrelatedIndex() {
-        assertNull(readingAnchor(saved, false, -1))
-        assertNull(readingAnchor(null, false, -1))
-    }
-
-    @Test fun returningFromSettingsPreservesDeliberateReadingPosition() {
-        assertEquals(37, readingAnchor(saved, false, 37))
-    }
-
-    @Test fun theSameReplyBecomingTallerNeedsFollowingAfterLayout() {
-        assertFalse(transcriptNeedsFollow(following = true, rowCount = 6, measuredRowCount = 6, canScrollForward = false))
-        assertTrue(transcriptNeedsFollow(following = true, rowCount = 6, measuredRowCount = 6, canScrollForward = true))
-        assertFalse(transcriptNeedsFollow(following = true, rowCount = 7, measuredRowCount = 6, canScrollForward = true))
-        assertTrue(transcriptNeedsFollow(following = true, rowCount = 7, measuredRowCount = 7, canScrollForward = true))
-    }
-
-    @Test fun readingHistoryPausesFollowingUntilTheUserReachesTheEnd() {
-        var following = followAfterTranscriptScroll(following = true, consumedY = 60f, canScrollForward = true)
-        assertFalse(transcriptNeedsFollow(following, rowCount = 6, measuredRowCount = 6, canScrollForward = true))
-        following = followAfterTranscriptScroll(following, consumedY = -30f, canScrollForward = true)
-        assertFalse(transcriptNeedsFollow(following, rowCount = 6, measuredRowCount = 6, canScrollForward = true))
-        following = followAfterTranscriptScroll(following, consumedY = -30f, canScrollForward = false)
-        // The tail can grow again before the list becomes idle.
-        assertTrue(transcriptNeedsFollow(following, rowCount = 6, measuredRowCount = 6, canScrollForward = true))
+    @Test fun freshEntryAndSendingDoNotInheritAHistoryPause() {
+        val previous = TranscriptFollow()
+        previous.search()
+        val next = TranscriptFollow()
+        assertNull(next.target(0, canScrollForward = false, moving = false))
+        assertEquals(11, next.target(12, canScrollForward = true, moving = false))
+        previous.latest()
+        assertEquals(12, previous.target(13, canScrollForward = true, moving = false))
     }
 }

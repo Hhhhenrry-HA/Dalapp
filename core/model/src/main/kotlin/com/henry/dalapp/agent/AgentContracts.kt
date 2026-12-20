@@ -234,7 +234,7 @@ data class AgentMessage(
     fun hasVisibleText(): Boolean = content.isNotBlank()
 }
 
-/** Counts user, assistant and tool records only. Stable across branches and backup ID remapping. */
+/** Counts model-visible history records, including communication events. Stable across branches and backup ID remapping. */
 @Serializable
 data class CompactionRecord(
     val before: Int,

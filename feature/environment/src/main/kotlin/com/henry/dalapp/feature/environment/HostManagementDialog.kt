@@ -48,6 +48,10 @@ private enum class HostChange(val title: Int, val body: Int, val confirm: Int, v
         R.string.host_upgrading, R.string.host_upgrade_failed),
     UNINSTALL(R.string.host_uninstall, R.string.host_uninstall_scope, R.string.host_uninstall,
         R.string.host_uninstalling, R.string.host_uninstall_failed),
+    SHARE_MEMORY(R.string.host_memory_allow, R.string.host_memory_allow_body, R.string.host_share,
+        R.string.host_syncing, R.string.host_sync_failed),
+    REMOVE_MEMORY(R.string.host_memory_revoke, R.string.host_memory_revoke_body, R.string.host_remove,
+        R.string.host_syncing, R.string.host_sync_failed),
     SHARE_USER(R.string.host_user_share, R.string.host_user_share_scope, R.string.host_share,
         R.string.host_syncing, R.string.host_sync_failed),
     REMOVE_USER(R.string.host_user_remove, R.string.host_user_remove_scope, R.string.host_remove,
@@ -83,7 +87,7 @@ internal fun HostManagementDialog(
     var notice by remember { mutableStateOf<Pair<Int, Boolean>?>(null) }
     val profilesById = profiles.associateBy { it.id }
     val userShare = device.user
-    val hasGrants = userShare.needsRemovalBeforeUninstall() ||
+    val hasGrants = userShare.needsRemovalBeforeUninstall() || device.memory.needsRemovalBeforeUninstall() ||
         device.grants.values.any { it.needsRemovalBeforeUninstall() } ||
         device.extensions.values.any { it.needsRemovalBeforeUninstall() }
     val canCreate = device.paired && device.online && device.models(profiles).isNotEmpty()
@@ -153,6 +157,10 @@ internal fun HostManagementDialog(
                     HostGrantToggle(stringResource(R.string.host_user_title), userShare, device.online, busy == null) { allow ->
                         change = if (allow) HostChange.SHARE_USER else HostChange.REMOVE_USER
                     }
+                    HostGrantToggle(stringResource(R.string.host_memory_title), device.memory, device.online, busy == null,
+                        syncError = device.memorySyncFailed) { allow ->
+                        change = if (allow) HostChange.SHARE_MEMORY else HostChange.REMOVE_MEMORY
+                    }
                     Text(stringResource(R.string.host_services), style = MaterialTheme.typography.titleSmall)
                     val unnamedRemoved = device.grants.count { (id, grant) -> id !in profilesById && !grant.shared && !grant.pending }
                     val unnamedPending = device.grants.count { (id, grant) -> id !in profilesById && !grant.shared && grant.pending }
@@ -214,11 +222,13 @@ internal fun HostManagementDialog(
                                 fleet.uninstall(config.id)
                                 notice = R.string.host_uninstalled to false
                             }
+                            HostChange.SHARE_MEMORY -> fleet.shareMemory(config.id, true)
+                            HostChange.REMOVE_MEMORY -> fleet.shareMemory(config.id, false)
                             HostChange.SHARE_USER -> fleet.shareUser(config.id, true)
                             HostChange.REMOVE_USER -> fleet.shareUser(config.id, false)
                         }
                     }
-                }, danger = request == HostChange.UNINSTALL || request == HostChange.REMOVE_USER)
+                }, danger = request in setOf(HostChange.UNINSTALL, HostChange.REMOVE_USER, HostChange.REMOVE_MEMORY))
             },
             dismissButton = { HostDialogButton(R.string.host_cancel, { change = null }) },
         )
@@ -294,6 +304,7 @@ private fun HostGrantToggle(
     grant: ServiceGrant?,
     online: Boolean,
     enabled: Boolean,
+    syncError: Boolean = false,
     onChange: (Boolean) -> Unit,
 ) {
     val shared = grant?.shared == true
@@ -306,7 +317,8 @@ private fun HostGrantToggle(
     ) {
         Column(Modifier.weight(1f)) {
             Text(name)
-            HostMessage(hostGrantState(grant, online))
+            if (syncError) HostMessage(R.string.host_memory_failed, error = true)
+            else HostMessage(hostGrantState(grant, online))
         }
         Switch(checked = shared, onCheckedChange = null, enabled = enabled)
     }

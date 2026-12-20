@@ -4,6 +4,7 @@ import com.henry.dalapp.agent.DirectLlmClient
 import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.env.DalappRpcLimits.MAX_REPLY_BYTES
 import com.henry.dalapp.env.DalappRpcLimits.MAX_REQUEST_BYTES
+import com.henry.dalapp.env.readDalappFrame
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostWire
@@ -12,7 +13,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.ByteArrayOutputStream
-import java.io.InputStream
 import java.io.OutputStream
 import java.net.StandardProtocolFamily.UNIX
 import java.net.UnixDomainSocketAddress
@@ -54,13 +54,33 @@ fun main(args: Array<String>) {
 }
 
 private fun rpc(socket: Path) {
-    val input = readFrame(System.`in`, MAX_REQUEST_BYTES)
-    if (input == null) { respond(System.out, ServerEngine.error("INVALID")); return }
-    SocketChannel.open(UNIX).use { channel ->
-        channel.connect(UnixDomainSocketAddress.of(socket))
-        Channels.newOutputStream(channel).forward(input)
-        val reply = readFrame(Channels.newInputStream(channel), MAX_REPLY_BYTES)
-        if (reply != null) System.out.forward(reply) else respond(System.out, ServerEngine.error("UNAVAILABLE"))
+    // An abandoned SSH channel must not keep the shared deployment lock forever.
+    val idle = java.util.Timer("rpc-idle", true)
+    try {
+        while (true) {
+            val expiry = object : java.util.TimerTask() {
+                override fun run() { exitProcess(1) }
+            }
+            idle.schedule(expiry, 60_000L)
+            val input = readDalappFrame(System.`in`, MAX_REQUEST_BYTES) ?: return
+            expiry.cancel()
+            idle.purge()
+            // Keep daemon admission and authentication per request. No socket slot while idle.
+            SocketChannel.open(UNIX).use { channel ->
+                channel.connect(UnixDomainSocketAddress.of(socket))
+                val reply = try {
+                    Channels.newOutputStream(channel).forward(input)
+                    readDalappFrame(Channels.newInputStream(channel), MAX_REPLY_BYTES)
+                } catch (_: java.io.IOException) {
+                    // A partial write or missing reply is not proof that a command failed.
+                    return
+                } ?: return
+                System.out.forward(reply)
+                if (System.out.checkError()) return
+            }
+        }
+    } finally {
+        idle.cancel()
     }
 }
 
@@ -121,7 +141,7 @@ private fun removeSocket(socket: Path) {
 
 private suspend fun serveRequest(socket: SocketChannel, engine: ServerEngine) {
     val line = withTimeoutOrNull(15_000) {
-        runInterruptible { readFrame(Channels.newInputStream(socket), MAX_REQUEST_BYTES)?.toByteArray() }
+        runInterruptible { readDalappFrame(Channels.newInputStream(socket), MAX_REQUEST_BYTES)?.toByteArray() }
     }
     val reply = if (line == null) ServerEngine.error("INVALID") else dispatch(engine, line)
     withTimeoutOrNull(30_000) { runInterruptible { respond(Channels.newOutputStream(socket), reply) } }
@@ -136,6 +156,7 @@ internal suspend fun dispatch(engine: ServerEngine, line: ByteArray): HostReply 
         }
         // Revocation must arrive as an explicit null/empty item, never as a missing field.
         when (raw["action"]) {
+            JsonPrimitive("memoryPull") -> if ("approved" !in raw) return ServerEngine.error("INVALID")
             JsonPrimitive("sync") -> if ("provider" !in raw) return ServerEngine.error("INVALID")
             JsonPrimitive("user"), JsonPrimitive("skill"), JsonPrimitive("mcp") -> if ("text" !in raw) return ServerEngine.error("INVALID")
             else -> Unit
@@ -167,22 +188,6 @@ private fun OutputStream.line(bytes: ByteArray) {
     write(bytes)
     write('\n'.code)
     flush()
-}
-
-// Each connection carries one frame. Read in blocks and keep the complete-frame check before
-// forwarding anything: a truncated request or reply must not look like a successful exchange.
-internal fun readFrame(input: InputStream, maximum: Int): ByteArrayOutputStream? {
-    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-    val bytes = ByteArrayOutputStream()
-    while (true) {
-        val count = input.read(buffer)
-        if (count < 0) return null
-        var length = 0
-        while (length < count && buffer[length] != '\n'.code.toByte()) length++
-        if (length > maximum - bytes.size()) return null
-        bytes.write(buffer, 0, length)
-        if (length < count) return bytes.takeIf { it.size() > 0 }
-    }
 }
 
 private fun OutputStream.forward(frame: ByteArrayOutputStream) {

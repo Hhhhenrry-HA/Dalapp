@@ -1,0 +1,26 @@
+<resources>
+    <string name="host_choose_server_for_install">选择一台已有的 SSH 服务器安装 Dalapp 后端，或先添加新服务器。创建助手的内容会保留。</string>
+    <string name="host_choose_other_server">换一台服务器</string>
+    <string name="host_edit_connection">修改 SSH 连接信息</string>
+    <string name="host_space_insufficient">可用空间不足以同时保存安装包和解包后的后端。请让管理员清理空间或选用另一台服务器，不会自动删除文件。</string>
+    <string name="host_request_analysis">请手机助手分析</string>
+    <string name="host_request_assistance">请手机助手帮我配置</string>
+    <string name="host_choose_phone_assistant">选择一位手机助手</string>
+    <string name="host_no_phone_assistant">没有可选的手机助手。你可以请服务器管理员处理后重新检查。</string>
+    <string name="host_assistance_review_scope">将对「%1$s」做一次只读检查。选中的手机助手只收到检查摘要，不会收到 SSH 凭据、服务器地址或聊天记录。</string>
+    <string name="host_ask_assistant">检查并请助手给出方案</string>
+    <string name="host_assistance_thinking">正在检查环境并请助手给出方案…</string>
+    <string name="host_assistance_failed">未能获得方案。请检查服务器连接和所选助手的模型，也可以请管理员处理后重新检查。</string>
+    <string name="host_assistance_approve_title">允许这些配置变更？</string>
+    <string name="host_assistance_execute_scope">只在当前账户和服务器执行下列变更。安装软件包可能安装或更新依赖；如果当前账户不是管理员，会尝试已有的免交互 sudo。此次确认不保存助手的 SSH 权限，也不会直接安装后端。</string>
+    <string name="host_assistance_install_java">• 用系统软件包管理器安装 Java 17 无界面运行环境。</string>
+    <string name="host_assistance_install_tools">• 用系统软件包管理器补齐 unzip、coreutils、findutils 和 util-linux。</string>
+    <string name="host_assistance_enable_linger">• 让当前 SSH 账户退出登录后仍可运行 systemd 用户服务。</string>
+    <string name="host_assistance_approve">允许并执行这些变更</string>
+    <string name="host_assistance_configuring">正在执行已确认的变更，完成后会重新检查…</string>
+    <string name="host_assistance_unconfirmed">未能确认所有变更均已完成。请以下面的复检结果为准；如还未通过，请让管理员确认软件源、系统工具和账户权限。</string>
+    <string name="host_step_upload">正在上传后端安装包…</string>
+    <string name="host_step_activate">正在校验安装包、安装并启动后端…</string>
+    <string name="host_step_verify">正在检查后端连接与设备身份…</string>
+    <string name="host_step_pair">正在与后端配对…</string>
+</resources>

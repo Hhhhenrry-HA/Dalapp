@@ -8,6 +8,7 @@ import com.henry.dalapp.agent.SKILL_READ_TOOL_NAME
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.UpdateProfileTool
 import com.henry.dalapp.env.MEMORY_SCOPE
+import com.henry.dalapp.env.SHARED_SCOPE
 import com.henry.dalapp.env.ToolNames
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -27,9 +28,14 @@ internal fun skillProposal(call: com.henry.dalapp.agent.ToolCall): SkillProposal
 }
 
 @Composable
-internal fun toolAction(name: String, localMemory: Boolean = false): String {
+internal fun toolAction(name: String, memory: String? = null): String {
     val action = toolActionName(name)
-    return if (localMemory) stringResource(R.string.tool_file_scoped_action, stringResource(R.string.tool_file_memory), action) else action
+    val label = when (memory) {
+        MEMORY_SCOPE -> R.string.tool_file_memory
+        SHARED_SCOPE -> R.string.tool_file_shared
+        else -> return action
+    }
+    return stringResource(R.string.tool_file_scoped_action, stringResource(label), action)
 }
 
 @Composable
@@ -55,6 +61,7 @@ private fun toolActionName(name: String): String = when (name) {
     com.henry.dalapp.tasks.SCHEDULE_TASK -> stringResource(R.string.local_tasks_manage)
     REPORT_TASK -> stringResource(R.string.local_tasks_report)
     DELEGATE_TASK_TOOL -> stringResource(R.string.assistant_delegate_action)
+    com.henry.dalapp.agent.CANCEL_CONTINUATIONS_TOOL -> stringResource(R.string.continuation_cancel)
     DELEGATION_STATUS_TOOL -> stringResource(R.string.assistant_delegate_status_action)
     LIST_ASSISTANTS_TOOL -> stringResource(R.string.assistant_list_action)
     UpdateProfileTool.TOOL_NAME -> stringResource(R.string.tool_update_profile)
@@ -134,14 +141,14 @@ internal fun isFileTool(name: String): Boolean = when (name) {
 
 internal fun isWorkspaceTool(name: String): Boolean = isFileTool(name) || name == ToolNames.SHELL
 
-internal fun isLocalMemoryTool(name: String, args: JsonObject?, receipt: JsonObject? = null): Boolean =
-    isFileTool(name) && (receipt?.text("scope") ?: args?.text("scope")) == MEMORY_SCOPE
+internal fun memoryScope(name: String, args: JsonObject?, receipt: JsonObject? = null): String? =
+    (receipt?.text("scope") ?: args?.text("scope"))?.takeIf { isFileTool(name) && (it == MEMORY_SCOPE || it == SHARED_SCOPE) }
 
 internal data class WorkspaceToolTarget(val id: String, val recordedName: String?)
 
 /** Use only the recorded route, prepared preview or receipt; never infer a past target from current settings. */
 internal fun workspaceToolTarget(name: String, args: JsonObject?, snapshot: JsonObject?): WorkspaceToolTarget? {
-    if (!isWorkspaceTool(name) || isLocalMemoryTool(name, args, snapshot)) return null
+    if (!isWorkspaceTool(name) || memoryScope(name, args, snapshot) != null) return null
     val id = snapshot?.text("workspace")?.takeIf(String::isNotBlank)
     val recordedName = snapshot?.text("workspaceName")?.takeIf(String::isNotBlank)
     if (id != null && recordedName != null) return WorkspaceToolTarget(id, recordedName)
@@ -152,7 +159,7 @@ internal fun workspaceToolTarget(name: String, args: JsonObject?, snapshot: Json
 internal fun WorkspaceToolTarget.label(): String = recordedName?.let { stringResource(R.string.tool_workspace_target, it) }
     ?: stringResource(R.string.tool_workspace_requested, id)
 
-internal data class ToolPlace(val memory: Boolean, val workspace: WorkspaceToolTarget?)
+internal data class ToolPlace(val memory: String?, val workspace: WorkspaceToolTarget?)
 
 @Composable
 internal fun rememberToolPlace(step: ToolStep): ToolPlace = remember(step.name, step.call, step.receipt) {
@@ -160,7 +167,7 @@ internal fun rememberToolPlace(step: ToolStep): ToolPlace = remember(step.name, 
     val snapshot = if (isWorkspaceTool(step.name)) {
         step.receipt?.content.toolJson() ?: step.call?.workspace?.receiptFields()
     } else null
-    ToolPlace(isLocalMemoryTool(step.name, args, snapshot), workspaceToolTarget(step.name, args, snapshot))
+    ToolPlace(memoryScope(step.name, args, snapshot), workspaceToolTarget(step.name, args, snapshot))
 }
 
 internal enum class FileEffect { CREATE, UPDATE, DELETE, MOVE, WRITE }
@@ -223,7 +230,7 @@ internal fun ToolStep.target(): String? {
         else -> return null
     }
     val args = call?.argumentsJson.toolJson()
-    if (isFileTool(name) && isLocalMemoryTool(name, args)) return null
+    if (memoryScope(name, args) != null) return null
     return args?.text(field)?.trim()?.trimEnd('/')
         ?.substringAfterLast('/')?.substringAfterLast('\\')?.takeUnless { it.isBlank() || it == "." }
 }

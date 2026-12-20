@@ -18,7 +18,7 @@ object HistoryProjector {
     }
 
     fun isRecord(message: AgentMessage) =
-        message.role != MessageRole.NOTICE && message.role != MessageRole.CHECKPOINT
+        message.role != MessageRole.CHECKPOINT && (message.role != MessageRole.NOTICE || message.isDelegationEvent)
 
     /** A user retained across an in-turn cut is replayed before the intact tool batches that follow the cut. */
     fun activeSlice(messages: List<AgentMessage>, preset: ModelPreset? = null): List<AgentMessage> {
@@ -30,7 +30,7 @@ object HistoryProjector {
         if (end !in 0..prior.size) return messages.filter(::isRecord)
         return buildList {
             add(checkpoint)
-            if (record.pinnedUser) prior.take(end).lastOrNull { it.role == MessageRole.USER }?.let(::add)
+            if (record.pinnedUser) prior.take(end).lastOrNull { it.startsModelTurn }?.let(::add)
             for (i in end until prior.size) add(afterPrefixChange(prior[i], preset))
             for (i in index + 1 until messages.size) if (isRecord(messages[i])) add(messages[i])
         }
@@ -68,7 +68,10 @@ object HistoryProjector {
             pendingCalls.clear()
         }
         for (message in slice) when (message.role) {
-            MessageRole.NOTICE -> Unit
+            MessageRole.NOTICE -> if (message.isDelegationEvent) {
+                closeOpenBatch()
+                result.add(message.projectDelegationEvent())
+            }
             MessageRole.CHECKPOINT -> {
                 val context = buildList {
                     if (message.content.isNotBlank()) add("[历史上下文摘要]\n${message.content}")

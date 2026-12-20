@@ -35,7 +35,6 @@ data class AppSettings(
     val staticPalette: StaticPalette = StaticPalette.SLATE_BLUE,
     val fontScale: Float = 1.0f,
     val sendOnEnter: Boolean = false,
-    val autoScroll: Boolean = true,
     val hapticFeedback: Boolean = true,
     val defaultPresetId: String? = null,
     val lastConversationId: String? = null,
@@ -62,7 +61,6 @@ class AppPreferencesStore internal constructor(
         val STATIC_PALETTE = stringPreferencesKey("static_palette")
         val FONT_SCALE = floatPreferencesKey("font_scale")
         val SEND_ON_ENTER = booleanPreferencesKey("send_on_enter")
-        val AUTO_SCROLL = booleanPreferencesKey("auto_scroll")
         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
         val DEFAULT_PRESET_ID = stringPreferencesKey("default_preset_id")
         val LAST_CONVERSATION_ID = stringPreferencesKey("last_conversation_id")
@@ -83,7 +81,6 @@ class AppPreferencesStore internal constructor(
             staticPalette = p[Keys.STATIC_PALETTE]?.let { runCatching { StaticPalette.valueOf(it) }.getOrNull() } ?: StaticPalette.SLATE_BLUE,
             fontScale = (p[Keys.FONT_SCALE] ?: 1.0f).coerceIn(0.85f, 1.3f),
             sendOnEnter = p[Keys.SEND_ON_ENTER] ?: false,
-            autoScroll = p[Keys.AUTO_SCROLL] ?: true,
             hapticFeedback = p[Keys.HAPTIC_FEEDBACK] ?: true,
             defaultPresetId = p[Keys.DEFAULT_PRESET_ID],
             lastConversationId = p[Keys.LAST_CONVERSATION_ID],
@@ -122,7 +119,6 @@ class AppPreferencesStore internal constructor(
             p[Keys.STATIC_PALETTE] = next.staticPalette.name
             p[Keys.FONT_SCALE] = next.fontScale.coerceIn(0.85f, 1.3f)
             p[Keys.SEND_ON_ENTER] = next.sendOnEnter
-            p[Keys.AUTO_SCROLL] = next.autoScroll
             p[Keys.HAPTIC_FEEDBACK] = next.hapticFeedback
             if (next.defaultPresetId != null) p[Keys.DEFAULT_PRESET_ID] = next.defaultPresetId else p.remove(Keys.DEFAULT_PRESET_ID)
             if (next.lastConversationId != null) p[Keys.LAST_CONVERSATION_ID] = next.lastConversationId else p.remove(Keys.LAST_CONVERSATION_ID)

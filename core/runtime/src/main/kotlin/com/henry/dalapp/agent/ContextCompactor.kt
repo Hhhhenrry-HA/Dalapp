@@ -183,7 +183,7 @@ class CompactionRun internal constructor(
 
     /** The plan belongs to the current run. Replay the last valid receipt only if it was archived. */
     private fun latestPlan(raw: List<AgentMessage>, end: Int): String? {
-        val question = raw.indexOfLast { it.role == MessageRole.USER }
+        val question = raw.indexOfLast { it.startsModelTurn }
         if (question < 0) return null
         val receipts = ToolReceipts(raw.subList(question, raw.size))
         val i = raw.indexOfLast { it.toolName == TASK_PLAN_TOOL_NAME && it.toolStatus == ToolOutcomeStatus.SUCCEEDED && receipts.isAttached(it) }

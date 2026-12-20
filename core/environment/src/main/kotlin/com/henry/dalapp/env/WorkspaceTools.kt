@@ -49,11 +49,12 @@ interface WorkspacePort {
     val status: EnvironmentStatus
     val files: FileSpace
 
-    fun createTools(memory: FileSpace? = null, images: ImageSnapshot? = null): List<AgentTool> {
+    fun createTools(memory: FileSpace? = null, images: ImageSnapshot? = null, shared: FileSpace? = null): List<AgentTool> {
         val workspace = RunFiles(files)
         val documents = memory?.let(::RunFiles)
-        return fileDefinitions(memory != null, images != null).map {
-            FileTool(it, workspace, documents, images, status.kind.outputField)
+        val common = shared?.let(::RunFiles)
+        return fileDefinitions(memory != null, images != null, shared != null).map {
+            FileTool(it, workspace, documents, common, images, status.kind.outputField)
         }
     }
 }
@@ -76,6 +77,7 @@ private class FileTool(
     override val definition: ToolDefinition,
     private val workspace: RunFiles,
     private val memory: RunFiles?,
+    private val shared: RunFiles?,
     private val images: ImageSnapshot?,
     private val outputField: String?,
 ) : AgentTool {
@@ -91,6 +93,7 @@ private class FileTool(
             val files = when (scope) {
                 WORKSPACE_SCOPE -> workspace
                 MEMORY_SCOPE -> requireNotNull(memory) { "Memory is not available." }
+                SHARED_SCOPE -> requireNotNull(shared) { "Shared memory is not available." }
                 else -> error("Unknown file scope.")
             }
             val mutation = if (definition.readOnly) null else files.space.exclusive { files.plan(name, arguments) }

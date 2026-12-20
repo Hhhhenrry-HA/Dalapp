@@ -24,6 +24,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -71,6 +73,40 @@ class ServerEngineTest {
         assertNull(store.config().providers.getValue(provider.id).item)
     }
 
+    @Test fun `sharing is separate from pairing and revocation stops a pending shared write`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val inputs = java.util.concurrent.ConcurrentLinkedQueue<LlmChatRequest>()
+        val engine = ServerEngine(store, worker, fake { request ->
+            inputs.add(request)
+            if (request.messages.last { it.role == MessageRole.USER }.content == "edit") response(request, "", listOf(ToolCall("write", "write",
+                """{"scope":"shared","path":"draft.md","content":"pending"}""")))
+            else response(request, "Done")
+        })
+        val base = setup(engine)
+        val read = base.copy(action = "memoryPull", revision = 1, approved = true)
+        assertEquals("AUTH", engine.request(read.copy(token = uuid())).error)
+        val assistant = base.copy(action = "create", assistantId = uuid(), name = "A", modelId = model.id)
+        assertTrue(engine.request(assistant).ok)
+        val ask = assistant.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "before")
+        assertTrue(engine.request(ask).ok)
+        awaitRun(engine, ask, "SUCCEEDED")
+        val token = engine.request(read).changeToken
+        val text = com.henry.dalapp.host.encodeSharedMemory(mapOf("topic-032.md" to "body-452"))
+        val page = com.henry.dalapp.host.MemoryPage.slice(text, 0, com.henry.dalapp.host.contentDigest(text))
+        assertTrue(engine.request(read.copy(action = "memoryPush", changeToken = token, memory = page)).ok)
+        val edit = ask.copy(runId = uuid(), text = "edit")
+        assertTrue(engine.request(edit).ok)
+        val waiting = awaitRun(engine, edit, "APPROVAL")
+        assertFalse("topic-032.md" in inputs.first().systemPrompt)
+        assertTrue("topic-032.md" in inputs.last().systemPrompt)
+        assertFalse("body-452" in inputs.last().systemPrompt)
+        assertTrue(engine.request(read.copy(revision = 2, approved = false)).ok)
+        awaitRun(engine, edit, "INTERRUPTED")
+        assertFalse(engine.request(edit.copy(action = "approve", approved = true, approvalId = waiting.approvalId)).ok)
+        assertTrue(store.replica().item!!.current().isEmpty())
+    }
+
     @Test fun `independent handoffs stop and approve only the exact active run`() = runTest {
         val store = open()
         val fake = fake { request ->
@@ -108,7 +144,10 @@ class ServerEngineTest {
         awaitRun(engine, rb, "STOPPED")
         assertEquals("research", Files.readString(store.files.directory(a.assistantId, "memory").resolve("private.md")))
         assertFalse(Files.exists(store.files.directory(b.assistantId, "memory").resolve("private.md")))
-        assertEquals(listOf("artwork"), engine.request(rb.copy(action = "chat")).messages.filter { it.role == MessageRole.USER }.map { it.content })
+        assertTrue(engine.request(rb.copy(action = "chat")).messages.isEmpty())
+        val journal = engine.request(rb.copy(action = "delegationLog"))
+        assertEquals("STOPPED", journal.run?.status)
+        assertEquals(listOf("artwork"), journal.messages.filter { it.role == MessageRole.USER }.map { it.content })
     }
 
     @Test fun `phone delegation is bound to the original question and cannot claim a peer return channel`() = runTest {
@@ -122,7 +161,7 @@ class ServerEngineTest {
         assertTrue(engine.request(target).ok)
         val run = target.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Check the report")
         val from = DelegationSource(run.runId, uuid(), "Sender", DelegationDevice.PHONE)
-        val delegated = run.copy(delegationSource = from)
+        val delegated = run.copy(delegationSource = from, delegationTitle = "Report review")
         suspend fun send(req: HostRequest) = dispatch(engine, HostWire.json.encodeToString(req).encodeToByteArray())
         assertEquals("UNSUPPORTED", send(delegated.copy(version = 3)).error)
         assertEquals("INVALID", send(delegated.copy(action = "schedule")).error)
@@ -133,14 +172,19 @@ class ServerEngineTest {
         assertTrue(store.history(target.assistantId).isEmpty())
         assertEquals(from.assistantName, send(delegated).run?.issuer)
         val result = awaitRun(engine, run, "SUCCEEDED")
-        assertFalse(requests.single().tools.any { it.name == DELEGATE_TASK_TOOL })
+        assertFalse(requests.single().tools.any { it.name == DELEGATE_TASK_TOOL || it.name == CANCEL_CONTINUATIONS_TOOL })
         assertEquals(from, requests.single().messages.single().delegationSource)
         assertEquals("INVALID", send(run.copy(delegationSource = from.copy(assistantId = uuid()))).error)
         assertEquals("INVALID", send(run.copy(delegationSource = from.copy(assistantName = "Changed"))).error)
+        assertEquals("INVALID", send(delegated.copy(delegationTitle = "Changed title")).error)
         store.close()
         val reopened = ServerEngine(open(root), worker, adapter)
         assertEquals(result, reopened.request(delegated).run)
-        val question = reopened.request(target.copy(action = "chat")).messages.first()
+        assertTrue(reopened.request(target.copy(action = "chat")).messages.isEmpty())
+        val indexed = reopened.request(target.copy(action = "delegationRuns")).taskRuns.single()
+        assertEquals(run.runId, indexed.id)
+        assertEquals(delegated.delegationTitle, indexed.delegationTitle)
+        val question = reopened.request(run.copy(action = "delegationLog")).messages.first()
         assertEquals(from, question.delegationSource)
         assertEquals(run.text, question.content)
         val followUp = run.copy(runId = uuid(), text = "Continue")
@@ -148,9 +192,10 @@ class ServerEngineTest {
         awaitRun(reopened, followUp, "SUCCEEDED")
         assertEquals(2, requests.size)
         assertEquals(requests.first().systemPrompt, requests.last().systemPrompt)
-        assertEquals(question, requests.last().messages.first())
+        assertEquals(followUp.text, requests.last().messages.single().content)
         assertNull(requests.last().messages.last().delegationSource)
         assertTrue(requests.last().tools.any { it.name == DELEGATE_TASK_TOOL })
+        assertTrue(requests.last().tools.any { it.name == CANCEL_CONTINUATIONS_TOOL })
         val plain = HostWire.json.encodeToJsonElement(AgentMessage.serializer(), requests.last().messages.last()) as JsonObject
         assertFalse("delegationSource" in plain)
     }
@@ -671,7 +716,7 @@ class ServerEngineTest {
                 else response(request, "", listOf(ToolCall("peer", DELEGATE_TASK_TOOL,
                     """{"targetId":"$target","title":"Report","task":"Check"}""")))
             } else {
-                assertEquals(target, request.conversationId)
+                assertEquals(request.messages.first().delegationSource?.delegationId, request.conversationId)
                 assertFalse(request.tools.any { it.name == DELEGATE_TASK_TOOL })
                 val active = store.activeRuns().single { it.first == target }.second
                 assertNotNull(store.handoffReceipt(sender, active.id))
@@ -693,6 +738,12 @@ class ServerEngineTest {
         assertEquals(delegationText("Report", "Check"), question.content)
         val targetRun = b.copy(action = "run", runId = id)
         val approval = awaitRun(engine, targetRun, "APPROVAL")
+        val log = engine.request(targetRun.copy(action = "delegationLog"))
+        assertEquals(approval.approvalId, log.run?.approvalId)
+        assertEquals("Report", log.run?.delegationTitle)
+        assertEquals(source, log.messages.first().delegationSource)
+        assertTrue(engine.request(b.copy(action = "chat")).messages.isEmpty())
+        assertEquals("NOT_FOUND", engine.request(targetRun.copy(action = "delegationLog", assistantId = sender)).error)
         val lookup = a.copy(action = "handoff", runId = id)
         val waiting = checkNotNull(engine.request(lookup).run)
         assertEquals("APPROVAL", waiting.status)
@@ -707,6 +758,257 @@ class ServerEngineTest {
         val reopened = ServerEngine(open(root), backgroundScope, fake { error("No replay") })
         assertEquals(HostRun(id, "SUCCEEDED", "Returned"), reopened.request(lookup).run)
         assertEquals("NOT_FOUND", reopened.request(targetRun).error)
+    }
+
+    @Test fun `flagged peers coalesce while issuer busy and outcome events never move or repeat`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val issuer = uuid()
+        val peers = List(3) { uuid() }
+        val b = CompletableDeferred<Unit>()
+        val c = CompletableDeferred<Unit>()
+        val d = CompletableDeferred<Unit>()
+        val busy = CompletableDeferred<Unit>()
+        val busyInput = CompletableDeferred<LlmChatRequest>()
+        val resumed = CompletableDeferred<LlmChatRequest>()
+        val finishResume = CompletableDeferred<Unit>()
+        val wakes = java.util.concurrent.atomic.AtomicInteger()
+        fun delegate(index: Int, resume: Boolean) = ToolCall("peer-$index", DELEGATE_TASK_TOOL,
+            """{"targetId":"${peers[index]}","title":"Item $index","task":"Check $index","resumeOnCompletion":$resume}""")
+        val engine = ServerEngine(store, worker, fake { request ->
+            val question = request.messages.lastOrNull { it.role == MessageRole.USER }?.content
+            when {
+                question == delegationText("Item 0", "Check 0") -> { b.await(); response(request, "first-result-271") }
+                question == delegationText("Item 1", "Check 1") -> { c.await(); response(request, "") }
+                question == delegationText("Item 2", "Check 2") -> { d.await(); response(request, "background-result-182") }
+                request.conversationId == issuer -> when {
+                    question == "Parallel checks" && request.messages.last().role == MessageRole.USER &&
+                        !request.messages.last().isDelegationEvent ->
+                        response(request, "", peers.indices.map { delegate(it, it < 2) })
+                    question == "Parallel checks" -> response(request, "Waiting for results")
+                    question == "Busy owner turn" && !request.messages.last().isDelegationEvent -> {
+                        busyInput.complete(request)
+                        busy.await(); response(request, "Other work done")
+                    }
+                    question == "Read latest receipts" -> response(request, "Read")
+                    else -> {
+                        wakes.incrementAndGet()
+                        resumed.complete(request)
+                        finishResume.await()
+                        response(request, "Combined")
+                    }
+                }
+                else -> error("Unknown lane")
+            }
+        })
+        val a = setup(engine).copy(action = "create", assistantId = issuer, name = "Issuer", modelId = model.id, mode = ApprovalMode.AUTO)
+        for (id in peers + issuer) assertTrue(engine.request(a.copy(assistantId = id)).ok)
+        val start = a.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Parallel checks")
+        assertTrue(engine.request(start).ok)
+        awaitRun(engine, start, "SUCCEEDED")
+        val peerRuns = store.activeRuns().toMap()
+        fun peer(index: Int) = a.copy(action = "run", assistantId = peers[index], runId = peerRuns.getValue(peers[index]).id)
+        fun resultId(index: Int) = delegationResultId(peer(index).runId)
+        val tick = System.currentTimeMillis()
+        b.complete(Unit)
+        awaitRun(engine, peer(0), "SUCCEEDED")
+        engine.runDue(tick)
+        assertTrue(store.activeRuns().none { it.first == issuer })
+        assertFalse(store.history(issuer).any { it.isDelegationEvent })
+        val otherWork = start.copy(runId = uuid(), text = "Busy owner turn")
+        assertTrue(engine.request(otherWork).ok)
+        assertEquals(listOf(resultId(0)), store.history(issuer).filter { it.isDelegationEvent }.map { it.id })
+        c.complete(Unit)
+        awaitRun(engine, peer(1), "FAILED")
+        engine.runDue(tick)
+        assertEquals(otherWork.runId, store.activeRuns().single { it.first == issuer }.second.id)
+        assertEquals(0, wakes.get())
+        busy.complete(Unit)
+        awaitRun(engine, otherWork, "SUCCEEDED")
+        val prefix = store.history(issuer)
+        engine.runDue(tick)
+        val automatic = store.activeRuns().single { it.first == issuer }.second.id
+        val input = withContext(Dispatchers.Default) { withTimeout(5_000) { resumed.await() } }
+        val previous = busyInput.await()
+        val previousModelMessages = HistoryProjector.projectForModel(previous.messages, previous.preset)
+        val nextModelMessages = HistoryProjector.projectForModel(input.messages, input.preset)
+        assertEquals(previousModelMessages, nextModelMessages.take(previousModelMessages.size))
+        assertEquals(1, input.messages.count { it.id == resultId(0) })
+        assertEquals(1, input.messages.count { it.id == resultId(1) })
+        assertFalse(input.messages.any { it.id == resultId(2) })
+        val marker = checkNotNull(store.run(issuer, automatic)).question
+        assertEquals(MessageRole.NOTICE, marker.role)
+        assertTrue(marker.isDelegationEvent)
+        assertEquals(marker.id, input.messages.last().id)
+        assertEquals(prefix, store.history(issuer).take(prefix.size))
+        assertEquals(listOf(resultId(1), marker.id), store.history(issuer).drop(prefix.size).map { it.id })
+        finishResume.complete(Unit)
+        awaitRun(engine, a.copy(runId = automatic), "SUCCEEDED")
+        assertEquals(1, wakes.get())
+        d.complete(Unit)
+        awaitRun(engine, peer(2), "SUCCEEDED")
+        repeat(2) { engine.runDue(tick) }
+        assertTrue(store.activeRuns().isEmpty())
+        val manual = start.copy(runId = uuid(), text = "Read latest receipts")
+        assertTrue(engine.request(manual).ok)
+        awaitRun(engine, manual, "SUCCEEDED")
+        assertEquals(listOf(resultId(0), resultId(1), marker.id, resultId(2)),
+            store.history(issuer).filter { it.isDelegationEvent }.map { it.id })
+        val historicalReceipt = checkNotNull(store.handoffReceipt(issuer, peer(0).runId))
+        assertEquals(resultId(0), delegationResultId(AgentJson.parseToJsonElement(historicalReceipt.content).jsonObject.getValue("id").jsonPrimitive.content))
+    }
+
+    @Test fun `canceling during an issuing run leaves peer work and result intact without admitting a resume`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val issuer = uuid()
+        val recipient = uuid()
+        val sent = CompletableDeferred<Unit>()
+        val finishSender = CompletableDeferred<Unit>()
+        val finishReceiver = CompletableDeferred<Unit>()
+        val engine = ServerEngine(store, worker, fake { request ->
+            when {
+                request.messages.first().delegationSource != null -> { finishReceiver.await(); response(request, "Returned") }
+                request.messages.last().role == MessageRole.TOOL -> { sent.complete(Unit); finishSender.await(); response(request, "Dispatched") }
+                request.messages.last().content == "Dispatch" -> response(request, "", listOf(ToolCall("peer", DELEGATE_TASK_TOOL,
+                    """{"targetId":"$recipient","title":"Check","task":"Read","resumeOnCompletion":true}""")))
+                else -> response(request, "Read result")
+            }
+        })
+        val a = setup(engine).copy(action = "create", assistantId = issuer, name = "A", modelId = model.id, mode = ApprovalMode.AUTO)
+        assertTrue(engine.request(a).ok && engine.request(a.copy(assistantId = recipient)).ok)
+        val start = a.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Dispatch")
+        assertTrue(engine.request(start).ok)
+        withContext(Dispatchers.Default) { withTimeout(5_000) { sent.await() } }
+        val peerId = store.activeRuns().single { it.first == recipient }.second.id
+        assertEquals(1, engine.request(a.copy(action = "chat")).assistants.single().pendingContinuations)
+        assertEquals(0, store.assistants().single { it.id == issuer }.pendingContinuations)
+        val cancel = a.copy(action = "cancelContinuations")
+        assertEquals(0, engine.request(cancel).assistants.single().pendingContinuations)
+        assertEquals(0, engine.request(cancel).assistants.single().pendingContinuations)
+        assertTrue(store.activeRuns().any { it.second.id == peerId })
+        finishSender.complete(Unit)
+        finishReceiver.complete(Unit)
+        awaitRun(engine, start, "SUCCEEDED")
+        awaitRun(engine, a.copy(assistantId = recipient, runId = peerId), "SUCCEEDED")
+        engine.runDue(System.currentTimeMillis())
+        assertTrue(store.activeRuns().isEmpty())
+        val next = start.copy(runId = uuid(), text = "Read result")
+        assertTrue(engine.request(next).ok)
+        awaitRun(engine, next, "SUCCEEDED")
+        assertEquals(listOf(delegationResultId(peerId)), store.history(issuer).filter { it.isDelegationEvent }.map { it.id })
+    }
+
+    @Test fun `restart keeps pending peer outcomes and records delivery only once across further restarts`() = runTest {
+        val root = folder.newFolder().toPath()
+        val store = open(root)
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val issuer = uuid()
+        val recipient = uuid()
+        val engine = ServerEngine(store, worker, fake { request ->
+            when {
+                request.messages.first().delegationSource != null -> response(request, "durable-result-596")
+                request.messages.last().role == MessageRole.TOOL -> response(request, "Waiting")
+                else -> response(request, "", listOf(ToolCall("peer", DELEGATE_TASK_TOOL,
+                    """{"targetId":"$recipient","title":"Lookup","task":"Check","resumeOnCompletion":true}""")))
+            }
+        })
+        val a = setup(engine).copy(action = "create", assistantId = issuer, name = "A", modelId = model.id, mode = ApprovalMode.AUTO)
+        assertTrue(engine.request(a).ok && engine.request(a.copy(assistantId = recipient)).ok)
+        val start = a.copy(action = "send", commands = HostCommands(), runId = uuid(), text = "Find something")
+        assertTrue(engine.request(start).ok)
+        awaitRun(engine, start, "SUCCEEDED")
+        val receipt = store.history(issuer).single { it.toolName == DELEGATE_TASK_TOOL }
+        val id = AgentJson.parseToJsonElement(receipt.content).jsonObject.getValue("id").jsonPrimitive.content
+        awaitRun(engine, a.copy(assistantId = recipient, runId = id), "SUCCEEDED")
+        assertEquals(1, engine.request(a.copy(action = "chat")).assistants.single().pendingContinuations)
+        worker.coroutineContext.job.cancelAndJoin()
+        store.close()
+        repeat(2) { reopening ->
+            open(root).use { reopened ->
+                val nextWorker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+                val seen = CompletableDeferred<LlmChatRequest>()
+                val nextEngine = ServerEngine(reopened, nextWorker, fake { request -> seen.complete(request); response(request, "Read") })
+                nextEngine.runDue(System.currentTimeMillis())
+                assertTrue(reopened.activeRuns().isEmpty())
+                assertFalse(seen.isCompleted)
+                val prefix = reopened.history(issuer)
+                assertEquals(0, nextEngine.request(a.copy(action = "chat")).assistants.single().pendingContinuations)
+                val next = start.copy(runId = uuid(), text = "Read #$reopening")
+                assertTrue(nextEngine.request(next).ok)
+                awaitRun(nextEngine, next, "SUCCEEDED")
+                assertEquals(1, seen.await().messages.count { it.id == delegationResultId(id) })
+                assertEquals(prefix, reopened.history(issuer).take(prefix.size))
+                assertEquals(listOf(delegationResultId(id)), reopened.history(issuer).filter { it.isDelegationEvent }.map { it.id })
+                assertTrue(reopened.history(recipient).isEmpty())
+                nextWorker.coroutineContext.job.cancelAndJoin()
+            }
+        }
+    }
+
+
+    @Test fun `every pending receipt is delivered only at the next main turn boundary`() {
+        val store = open()
+        val owner = HostAssistant(uuid(), "Issuer", model.id)
+        val sender = uuid()
+        assertTrue(store.create(owner))
+        val turn = HostRun(uuid(), "RUNNING")
+        store.begin(owner.id, AgentMessage(role = MessageRole.USER, content = "Delegate work"), turn)
+        val receipts = List(30) { uuid() }
+        for ((index, id) in receipts.withIndex()) {
+            // A durable assignment without a matching peer run is interrupted, not retried.
+            val receipt = AgentMessage(role = MessageRole.TOOL, toolName = DELEGATE_TASK_TOOL, createdAt = index + 1L,
+                toolStatus = ToolOutcomeStatus.SUCCEEDED,
+                content = """{"id":"$id","targetId":"$sender","targetName":"Peer","title":"Check"}""")
+            store.publish(owner.id, turn, listOf(receipt), handoffId = id)
+        }
+        store.finishRun(owner.id, turn, "SUCCEEDED", "Dispatched")
+        val prefix = store.history(owner.id)
+        val task = plan(HostRequest("create", modelId = model.id)).copy(nextAt = System.currentTimeMillis())
+        assertTrue(store.createTask(owner.id, task))
+        val scheduled = HostRun(uuid(), "RUNNING", taskId = task.id, startedAt = checkNotNull(task.nextAt))
+        store.begin(owner.id, AgentMessage(role = MessageRole.USER, content = task.instruction), scheduled, task)
+        store.finishRun(owner.id, scheduled, "SUCCEEDED", "Finished")
+        val incoming = HostRun(uuid(), "RUNNING", issuer = "Peer")
+        val source = DelegationSource(incoming.id, sender, incoming.issuer, DelegationDevice.PHONE)
+        store.begin(owner.id, AgentMessage(role = MessageRole.USER, content = "Incoming", delegationSource = source), incoming)
+        store.finishRun(owner.id, incoming, "SUCCEEDED", "Replied")
+        assertEquals(prefix, store.history(owner.id))
+        assertTrue(store.history(owner.id, scheduled.id).none { it.isDelegationEvent })
+        assertTrue(store.history(owner.id, incoming.id).none { it.isDelegationEvent })
+        val manual = HostRun(uuid(), "RUNNING")
+        val question = AgentMessage(role = MessageRole.USER, content = "Read results")
+        store.begin(owner.id, question, manual)
+        assertEquals(prefix, store.history(owner.id).take(prefix.size))
+        assertEquals(receipts.map(::delegationResultId) + question.id, store.history(owner.id).drop(prefix.size).map { it.id })
+    }
+
+    @Test fun `delegation list pages in both directions with stable cursors and distinct titles`() = runTest {
+        val store = open()
+        val engine = ServerEngine(store, backgroundScope, fake { error("No model calls") })
+        val a = setup(engine).copy(action = "create", assistantId = uuid(), name = "Recipient", modelId = model.id)
+        assertTrue(engine.request(a).ok)
+        val sender = uuid()
+        val ids = List(33) { uuid() }
+        for ((index, id) in ids.withIndex()) {
+            val run = HostRun(id, "RUNNING", issuer = "Peer", startedAt = store.nextDelegationStart(a.assistantId, 1),
+                delegationTitle = "Review #$index")
+            store.begin(a.assistantId, AgentMessage(role = MessageRole.USER, content = "Work",
+                delegationSource = DelegationSource(id, sender, run.issuer, DelegationDevice.PHONE)), run)
+            store.finishRun(a.assistantId, run, "SUCCEEDED", "Replied")
+        }
+        val list = a.copy(action = "delegationRuns")
+        val latest = engine.request(list)
+        assertEquals(ids.takeLast(30), latest.taskRuns.map { it.id })
+        assertEquals((3..32).map { "Review #$it" }, latest.taskRuns.map { it.delegationTitle })
+        assertTrue(latest.hasEarlier)
+        assertFalse(latest.hasLater)
+        val older = engine.request(list.copy(before = latest.firstSequence))
+        assertEquals(ids.take(3), older.taskRuns.map { it.id })
+        assertFalse(older.hasEarlier)
+        assertTrue(older.hasLater)
+        assertEquals(latest, engine.request(list.copy(after = older.lastSequence)))
+        assertEquals("CURSOR_INVALID", engine.request(list.copy(before = 2, after = 1)).error)
     }
 
     private fun plan(assistant: HostRequest) = HostTask(uuid(), "Report", "Scheduled instruction",

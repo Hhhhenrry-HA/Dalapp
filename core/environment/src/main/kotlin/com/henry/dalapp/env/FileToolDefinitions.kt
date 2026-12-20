@@ -6,6 +6,7 @@ import kotlinx.serialization.json.*
 
 const val WORKSPACE_SCOPE = "workspace"
 const val MEMORY_SCOPE = "memory"
+const val SHARED_SCOPE = "shared"
 
 private fun field(type: String, description: String, extra: JsonObjectBuilder.() -> Unit = {}) = buildJsonObject {
     put("type", type)
@@ -41,11 +42,13 @@ private val patchFiles = field("array", "File operations in order. Group edits t
     })
 }
 
-internal fun fileDefinitions(memory: Boolean, vision: Boolean): List<ToolDefinition> = buildList {
-    val scope = field("string", if (memory) {
-        "workspace (default) uses paths relative to the selected directory. memory uses .md paths in the assistant's local Markdown collection."
-    } else "Paths are relative to the selected workspace.") {
-        put("enum", buildJsonArray { add(WORKSPACE_SCOPE); if (memory) add(MEMORY_SCOPE) })
+internal fun fileDefinitions(memory: Boolean, vision: Boolean, shared: Boolean = false): List<ToolDefinition> = buildList {
+    val scope = field("string", buildString {
+        append("workspace (default) uses paths relative to the selected directory.")
+        if (memory) append(" memory uses .md paths in your private memory.")
+        if (shared) append(" shared uses .md paths in the user's shared memory, which other permitted assistants also read and edit.")
+    }) {
+        put("enum", buildJsonArray { add(WORKSPACE_SCOPE); if (memory) add(MEMORY_SCOPE); if (shared) add(SHARED_SCOPE) })
     }
     addAll(lookupDefinitions(scope))
     fun mutation(name: String, description: String, vararg required: String, fields: JsonObjectBuilder.() -> Unit) {
@@ -53,7 +56,7 @@ internal fun fileDefinitions(memory: Boolean, vision: Boolean): List<ToolDefinit
     }
     mutation(ToolNames.WRITE,
         "Create or overwrite a UTF-8 text file, including missing parent directories. Returns path, mode (create or overwrite), sizeBytes and totalLines. Use apply_patch for partial edits." +
-            if (memory) " For memory files, omitting an existing directory description keeps its first line and returns descriptionPreserved=true. Use apply_patch to remove it." else "",
+            if (memory || shared) " In memory scopes, omitting an existing directory description keeps its first line and returns descriptionPreserved=true. Use apply_patch to remove it." else "",
         "path", "content") {
         put("path", field("string", "Target file."))
         put("content", field("string", "Complete new file text."))

@@ -57,11 +57,10 @@ import com.henry.dalapp.ui.components.MessageAttachmentsView
 @Composable
 internal fun ToolActivityBar(
     activity: ToolActivity,
-    onInspect: () -> Unit,
     onSaveImage: (MessageAttachment) -> Unit,
     workspaceRoot: String?,
 ) {
-    ToolHistory(activity, onInspect)
+    ToolHistory(activity)
     if (workspaceRoot != null) WorkspaceFileDeliveries(activity.steps, workspaceRoot)
     for (step in activity.steps) {
         val files = step.receipt?.attachments.orEmpty()
@@ -70,7 +69,7 @@ internal fun ToolActivityBar(
 }
 
 @Composable
-internal fun ToolHistory(activity: ToolActivity, onInspect: () -> Unit = {}) {
+internal fun ToolHistory(activity: ToolActivity) {
     val steps = activity.steps
     val anchor = steps.first().batch.id
     var expanded by rememberSaveable(anchor) { mutableStateOf(false) }
@@ -88,7 +87,6 @@ internal fun ToolHistory(activity: ToolActivity, onInspect: () -> Unit = {}) {
                     role = Role.Button,
                     onClickLabel = stringResource(if (expanded) R.string.tool_collapse else R.string.tool_expand),
                 ) {
-                    if (!expanded) onInspect()
                     expanded = !expanded
                 }.heightIn(min = DalappSpacing.TouchTarget).padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -130,7 +128,7 @@ internal fun ToolHistory(activity: ToolActivity, onInspect: () -> Unit = {}) {
 }
 
 @Composable
-internal fun DeliveryPreludeBar(prelude: DeliveryPrelude, onInspect: () -> Unit = {}) {
+internal fun DeliveryPreludeBar(prelude: DeliveryPrelude) {
     val anchor = prelude.readAssistant.id
     var expanded by rememberSaveable(anchor) { mutableStateOf(false) }
     var selected by remember(anchor) { mutableStateOf<ToolStep?>(null) }
@@ -163,7 +161,6 @@ internal fun DeliveryPreludeBar(prelude: DeliveryPrelude, onInspect: () -> Unit 
                     role = Role.Button,
                     onClickLabel = stringResource(if (expanded) R.string.deliver_prelude_collapse else R.string.deliver_prelude_expand),
                 ) {
-                    if (!expanded) onInspect()
                     expanded = !expanded
                 }.heightIn(min = DalappSpacing.TouchTarget).padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -223,7 +220,7 @@ private fun StepRow(step: ToolStep, above: Boolean, below: Boolean, onClick: () 
             place.workspace?.let {
                 Text(it.label(), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
-            if (target != null && !place.memory) Text(target, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+            if (target != null && place.memory == null) Text(target, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (partial != null) {
                 Text(partial.label(), style = MaterialTheme.typography.labelMedium, color = colors.tertiary)

@@ -206,6 +206,37 @@ class FileSpace internal constructor(
         true
     }
 
+    /** Snapshot and transform a Markdown collection under its single mutation lock. */
+    suspend fun transformDocuments(transform: (Map<String, String>, Set<String>) -> Map<String, String>): Map<String, String> = exclusive {
+        check(markdownOnly)
+        val before = linkedMapOf<String, String>()
+        val directories = linkedSetOf<String>()
+        val pending = ArrayDeque<String>()
+        pending.addLast("")
+        while (pending.isNotEmpty()) {
+            for (entry in view.list(pending.removeLast())) {
+                require(!entry.blocked && backend.path(entry.path) == entry.path)
+                if (entry.directory) {
+                    directories += entry.path
+                    pending.addLast(entry.path)
+                } else before[entry.path] = view.read(entry.path).fileText()
+            }
+        }
+        val after = transform(before.toMap(), directories.toSet())
+        val batch = FileBatch(RunFiles(this))
+        for (path in after.keys) require(textPath(path) == path)
+        for (path in (before.keys + after.keys).sorted()) {
+            if (before[path] == after[path]) continue
+            val previous = batch.capture(path, text = true)?.fileText()
+            check(previous == before[path]) { "Memory changed during synchronization" }
+            val next = after[path]
+            if (next == null) batch.remove(path)
+            else batch.save(path, next.textBytes(), if (previous != null) path else null)
+        }
+        batch.commit()?.let { java.util.logging.Logger.getLogger(FileSpace::class.java.name).warning(it) }
+        after.toMap()
+    }
+
     companion object {
         fun markdown(
             root: File,

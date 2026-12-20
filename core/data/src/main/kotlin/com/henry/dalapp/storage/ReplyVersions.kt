@@ -10,6 +10,7 @@ import androidx.room.Query
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.isDelegationEvent
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -30,9 +31,8 @@ fun latestReplaceableQuestion(messages: List<AgentMessage>): AgentMessage? =
 internal fun List<AgentMessage>.latestReplaceableQuestionIndex(): Int? {
     val index = indexOfLast { it.role == MessageRole.USER }
     if (index < 0 || this[index].delegationSource != null) return null
-    return index.takeIf {
-        subList(index + 1, size).any { row -> row.role in replaceableReplyRoles }
-    }
+    val suffix = subList(index + 1, size)
+    return index.takeIf { suffix.none { it.isDelegationEvent } && suffix.any { it.role in replaceableReplyRoles } }
 }
 
 private val replaceableReplyRoles = setOf(MessageRole.ASSISTANT, MessageRole.TOOL, MessageRole.NOTICE)

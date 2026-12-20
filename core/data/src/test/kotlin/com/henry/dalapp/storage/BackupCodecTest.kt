@@ -28,6 +28,14 @@ import java.util.zip.ZipOutputStream
 /** 备份是用户数据唯一的离机副本：保护往返完整性、篡改拒绝与密钥剔除。 */
 class BackupCodecTest {
 
+    @Test fun earlierFollowPreferenceCannotDisableFollowingOrRelaxOtherSettingsChecks() {
+        val settings = DalappBackupCodec.decodeSettings("""{"autoScroll":false,"fontScale":1.2}""")
+        assertEquals(AppSettings(fontScale = 1.2f), settings)
+        for (invalid in listOf("""{"autoScroll":42}""", """{"autoScroll":true,"unknown":1}""")) {
+            assertTrue(runCatching { DalappBackupCodec.decodeSettings(invalid) }.isFailure)
+        }
+    }
+
     private val attachmentBytes = byteArrayOf(1, 2, 3, 4, 5)
 
     private fun samplePayload(includeSecrets: Boolean) = DalappBackupPayload(

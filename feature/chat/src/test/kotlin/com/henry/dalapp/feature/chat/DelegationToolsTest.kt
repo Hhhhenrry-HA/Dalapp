@@ -98,6 +98,28 @@ class DelegationToolsTest {
         assertEquals(ToolOutcomeStatus.FAILED, lookup.execute(query).status)
     }
 
+    @Test fun continuationIntentTravelsInTheCommittedToolReceipt() = runBlocking {
+        val tool = tools.single { it.definition.name == DELEGATE_TASK_TOOL }
+        val arguments = JsonObject(args(research) + (com.henry.dalapp.agent.RESUME_ON_COMPLETION to kotlinx.serialization.json.JsonPrimitive(true)))
+        val call = ToolCall("request", DELEGATE_TASK_TOOL, arguments.toString())
+        val outcome = tool.execute(arguments)
+        val receipt = AgentMessage(role = MessageRole.TOOL, toolName = DELEGATE_TASK_TOOL, toolCallId = call.id,
+            toolStatus = outcome.status, content = outcome.contentJson)
+        val accepted = checkNotNull(com.henry.dalapp.storage.DelegationReceipt.from(call, receipt))
+        assertTrue(accepted.matches(pending.single()))
+        assertTrue(accepted.resumeOnCompletion)
+    }
+
+    @Test fun continuationWaitsForAllRequestedResultsIncludingFailure() {
+        val a = Delegation("a", caller.id, research.id, research.title, "Work A", DelegationStatus.SUCCEEDED)
+        val b = Delegation("b", caller.id, design.id, design.title, "Work B", DelegationStatus.APPROVAL)
+        val ids = linkedSetOf(a.id, b.id)
+        assertEquals(null, settledDelegations(ids, mapOf(a.id to a)))
+        assertEquals(null, settledDelegations(ids, mapOf(a.id to a, b.id to b)))
+        val failed = b.copy(status = DelegationStatus.INTERRUPTED)
+        assertEquals(listOf(a, failed), settledDelegations(ids, mapOf(a.id to a, b.id to failed)))
+    }
+
     private fun fields(raw: String) = AgentJson.parseToJsonElement(raw).jsonObject
     private fun args(target: ConversationSummary) = buildJsonObject {
         put("targetId", target.id); put("title", target.title); put("task", "do:${target.id}")

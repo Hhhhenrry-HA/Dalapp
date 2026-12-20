@@ -180,6 +180,16 @@ class MainActivity : ComponentActivity() {
         val chatState by chat.uiState.collectAsStateWithLifecycle()
         val creation by chatViewModel.creation.collectAsStateWithLifecycle()
         var createDialog by rememberSaveable { mutableStateOf(false) }
+        var installingForDraft by rememberSaveable { mutableStateOf(false) }
+        val phoneAssistants = shellState.conversations.associate { it.id to it.title }
+        val assistance = com.henry.dalapp.feature.environment.HostSetupAssistance(
+            phoneAssistants = shellState.conversations.filter { it.isAssistant }.associate { it.id to it.title },
+            propose = { assistant, blockers, offered, diagnostics ->
+                val advice = chat.prepareHostEnvironment(assistant, blockers, offered, diagnostics)
+                com.henry.dalapp.feature.environment.HostPreparationAdvice(advice.actions, advice.advice)
+            },
+            repo = (application as DalappApplication).graph.storage,
+        )
         val toast by shell.toast.collectAsStateWithLifecycle()
         val updateCheckState by shell.updateChecker.checkState.collectAsStateWithLifecycle()
         val context = LocalContext.current
@@ -251,14 +261,27 @@ class MainActivity : ComponentActivity() {
                 chatViewModel.clearCreation()
             }
         }
+        LaunchedEffect(nav.current) {
+            if (nav.current == Route.Chat) installingForDraft = false
+        }
         if (createDialog) CreateAssistantDialog(
             submission = creation, fleet = fleet, initialHost = initialHost,
             onHosted = { createDialog = false; openConversation(it) },
             onDismiss = { createDialog = false; chatViewModel.clearCreation() },
             onCreate = chatViewModel::createAssistant,
+            visible = !installingForDraft || nav.current == Route.Chat,
+            onInstallBackend = { installingForDraft = true; shell.navigate(Route.Environments) },
         )
         val openCreate: () -> Unit = { initialHost = null; createDialog = true }
-        val createHosted: (String) -> Unit = { initialHost = it; createDialog = true }
+        val createHosted: (String) -> Unit = {
+            initialHost = it
+            if (installingForDraft) {
+                hosted = null
+                shell.returnToChat()
+                installingForDraft = false
+            }
+            createDialog = true
+        }
         val setup by chat.setupRequest.collectAsStateWithLifecycle()
         val savedDevices by fleet.servers.collectAsStateWithLifecycle()
         setup?.let { request ->
@@ -270,8 +293,11 @@ class MainActivity : ComponentActivity() {
                     fleet, selected, onDismiss = { clear() },
                     onCreateHosted = { clear(); createHosted(it) },
                     onOpenProviders = { clear(); shell.navigate(Route.Presets) },
+                    assistance = assistance,
+                    onEditConnection = { clear(); shell.navigate(Route.Environments) },
+                    onChooseAnotherServer = { clear(); shell.navigate(Route.Environments) },
                 ) else androidx.compose.material3.AlertDialog(
-                    onDismissRequest = { clear() }, title = { androidx.compose.material3.Text(stringResource(R.string.host_setup_title)) },
+                    onDismissRequest = { clear() }, title = { androidx.compose.material3.Text(stringResource(com.henry.dalapp.feature.environment.R.string.host_setup)) },
                     text = { androidx.compose.material3.Text(stringResource(R.string.host_setup_select)) },
                     confirmButton = { androidx.compose.material3.TextButton(onClick = { clear(); shell.navigate(Route.Environments) }) {
                         androidx.compose.material3.Text(stringResource(R.string.host_choose_device))
@@ -517,7 +543,7 @@ class MainActivity : ComponentActivity() {
 
                 entry<Route.MemoryPersona> {
                     val vm: MemoryViewModel = metroViewModel()
-                    MemoryAndPersonaScreen(vm = vm, onBack = shell::navigateBack)
+                    MemoryAndPersonaScreen(vm = vm, onBack = shell::navigateBack, sharedOnly = hosted != null)
                 }
 
                 entry<Route.Skills> {
@@ -568,7 +594,9 @@ class MainActivity : ComponentActivity() {
                     EnvironmentsScreen(
                         fleet = fleet, onCreateHosted = createHosted,
                         onOpenProviders = { shell.navigate(Route.Presets) },
-                        localAssistants = shellState.conversations.associate { it.id to it.title },
+                        localAssistants = phoneAssistants,
+                        assistance = assistance,
+                        selectingBackendForCreation = installingForDraft,
                         sshEnvironments = sshEnvs,
                         dsh = DshWebEntry(stringResource(chooseDevice.label), chooseDevice.open),
                         onSaveSsh = vm::saveSsh,
@@ -658,6 +686,7 @@ private fun LocalChatEntry(
         return
     }
     ChatScreen(
+        communications = chat,
         state = state,
         onOpenDrawer = onOpenDrawer,
         onSend = chat::sendMessage,

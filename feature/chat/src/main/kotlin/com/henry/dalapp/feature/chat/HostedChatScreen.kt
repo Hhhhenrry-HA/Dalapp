@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.agent.isDelegationEvent
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -127,7 +129,7 @@ private data class HostedTranscript(val rows: List<AgentMessage>, val attachment
 
 private enum class HostedDialog { MODEL, EDIT, COMMANDS, TASKS, DELETE, RELEASE }
 private enum class HostedCommand(val wire: String) {
-    SEND("send"), APPROVE("approve"), STOP("stop"), UPDATE("update"), COMMANDS("commands"), DELETE("delete")
+    CANCEL("cancelContinuations"), SEND("send"), APPROVE("approve"), STOP("stop"), UPDATE("update"), COMMANDS("commands"), DELETE("delete")
 }
 
 private data class HostedPersona(val name: String, val identity: String, val soul: String, val mode: ApprovalMode)
@@ -310,6 +312,7 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
         val exactRun = outcome?.run
         val current = assistant.active?.takeIf { it.id == item.req.runId }
         val resolved = when (item.command) {
+            HostedCommand.CANCEL -> assistant.pendingContinuations == 0
             HostedCommand.SEND -> exactRun != null || current != null
             HostedCommand.APPROVE -> current == null || (current.status != APPROVAL || current.approvalId != item.req.approvalId)
             HostedCommand.STOP -> current == null || exactRun?.let { it.status in finishedStatuses } == true
@@ -322,7 +325,7 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
             val checked = when (item.command) {
                 HostedCommand.SEND -> outcome?.missing == true
                 HostedCommand.APPROVE, HostedCommand.STOP -> exactRun != null || outcome?.missing == true
-                HostedCommand.UPDATE, HostedCommand.COMMANDS, HostedCommand.DELETE -> true
+                HostedCommand.CANCEL, HostedCommand.UPDATE, HostedCommand.COMMANDS, HostedCommand.DELETE -> true
             }
             pending = item.copy(releasable = checked && !item.stopping)
         }
@@ -427,6 +430,35 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
         }
     }
 
+    fun cancelContinuations() = submit(HostedCommand.CANCEL, rpc(HostedCommand.CANCEL.wire)) { it.pendingContinuations > 0 }
+
+    suspend fun received(): List<Communication> = buildList {
+        var before: Long? = null
+        do {
+            val page = rpc("delegationRuns").copy(before = before).exchange()
+            addAll(page.taskRuns.sortedByDescending { it.startedAt }.map { run ->
+                Communication(run.id, listOf(run.issuer, run.delegationTitle).filter { it.isNotBlank() }.joinToString(" · "))
+            })
+            if (!page.hasEarlier) break
+            check(page.firstSequence in 1L until (before ?: Long.MAX_VALUE))
+            before = page.firstSequence
+        } while (true)
+    }
+
+    suspend fun communication(id: String): List<AgentMessage> {
+        val pages = ArrayDeque<List<AgentMessage>>()
+        var before: Long? = null
+        do {
+            val page = rpc("delegationLog").copy(runId = id, before = before).exchange()
+            check(page.run?.id == id)
+            pages.addFirst(page.messages)
+            if (!page.hasEarlier) break
+            check(page.firstSequence in 1L until (before ?: Long.MAX_VALUE))
+            before = page.firstSequence
+        } while (true)
+        return pages.flatten()
+    }
+
     fun delete() = submit(HostedCommand.DELETE, rpc(HostedCommand.DELETE.wire)) { it.active == null }
 
     private fun currentModel(id: String): HostedModel? {
@@ -436,6 +468,7 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
 
     private fun submit(command: HostedCommand, req: HostRequest, applies: (HostAssistant) -> Boolean) {
         if (!actionable || assistant?.let(applies) != true) return
+        if (command == HostedCommand.SEND) positions.openLatest = key.assistantId
         working = true
         verified = false
         actionIssue = null
@@ -461,6 +494,7 @@ private class HostedSession(private val fleet: HostFleet, val key: HostedKey, pr
                         check(reply.assistants.single { it.id == key.assistantId }.commands == req.commands)
                         accept(item)
                     }
+                    HostedCommand.CANCEL -> accept(item)
                     HostedCommand.DELETE -> markDeleted()
                 }
             } catch (e: CancellationException) { pending = item; throw e }
@@ -591,6 +625,8 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
         subtitle = stringResource(R.string.hosted_chat_status, subtitle, stringResource(R.string.hosted_chat_progress, it.done, it.total))
     }
     var menu by remember { mutableStateOf(false) }
+    var showLogs by remember(session) { mutableStateOf(false) }
+    if (showLogs) key(session) { CommunicationsDialog(session::received, session::communication) { showLogs = false } }
     Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
         HostedTopBar(assistant?.name ?: cachedName ?: stringResource(R.string.hosted_chat_title), subtitle, onDrawer) {
             DalappIconButton(Icons.Rounded.Refresh, stringResource(R.string.hosted_chat_refresh), session::refresh)
@@ -603,6 +639,8 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                     DropdownMenuItem(text = { Text(stringResource(R.string.hosted_chat_edit)) }, enabled = session.manageable, onClick = {
                         menu = false; session.show(HostedDialog.EDIT)
                     })
+                    DropdownMenuItem(text = { Text(stringResource(R.string.communication_title)) }, enabled = session.verified,
+                        onClick = { menu = false; showLogs = true })
                     DropdownMenuItem(text = { Text(stringResource(R.string.hosted_chat_tasks)) }, enabled = session.actionable, onClick = {
                         menu = false; session.show(HostedDialog.TASKS)
                     })
@@ -615,6 +653,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                 }
             }
         }
+        ContinuationBar(assistant?.pendingContinuations ?: 0, session.actionable, session::cancelContinuations)
         if (pages.hasEarlier) {
             TextButton(onClick = session::loadEarlier, enabled = !session.loadingEarlier && !session.working,
                 modifier = Modifier.align(Alignment.CenterHorizontally)) {
@@ -668,7 +707,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
     val timeline = rememberTranscript(snap.rows, draft?.row)
     val rows = timeline.rows
     val navigation = rememberMessageNavigation(session.key.assistantId, timeline, session.positions,
-        turnFinished = verified && run == null, autoScroll = true, searchMessageId = null, onSearchLanded = {})
+        turnFinished = verified && run == null, searchMessageId = null, onSearchLanded = {})
     // LazyColumn keeps ordinary keys stable across prepends. A receipt can disappear as a standalone
     // row when its parent batch arrives on an earlier page: keep the reader on that batch instead.
     val mergedAnchor = remember(navigation, session.pages.first) {
@@ -677,7 +716,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
         visible?.let { timeline.anchor(it) }?.takeIf { it != visible }
     }
     LaunchedEffect(navigation, session.pages.first) {
-        if (mergedAnchor != null && !navigation.followEnd && !navigation.listState.isScrollInProgress) {
+        if (mergedAnchor != null && !navigation.follow.active && !navigation.listState.isScrollInProgress) {
             val index = rows.indexOfFirst { it.id == mergedAnchor }
             if (index >= 0) navigation.listState.scrollToItem(index)
         }
@@ -717,7 +756,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                             HostedAttachmentNotice()
                         }
                     }
-                    MessageRole.NOTICE -> ChatNotice(row.content, row.isError)
+                    MessageRole.NOTICE -> if (row.isDelegationEvent) DelegationDivider(row) else ChatNotice(row.content, row.isError)
                     MessageRole.CHECKPOINT -> CheckpointDividerCard(row)
                 }
                 if (row.role == MessageRole.USER && row.id in snap.attachments) HostedAttachmentNotice()

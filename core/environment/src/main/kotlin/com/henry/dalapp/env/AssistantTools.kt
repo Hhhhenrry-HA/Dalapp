@@ -38,13 +38,14 @@ fun assembleAssistantTools(
     assistantTools: () -> List<AgentTool> = { emptyList() },
     serviceTools: () -> List<AgentTool> = { emptyList() },
     mcp: () -> List<AgentTool> = { emptyList() },
+    shared: FileSpace? = null,
 ): ToolRegistry {
     if (!preset.supportsTools) return ToolRegistry()
     val imageSnapshot = images.takeIf { preset.canReadWorkspaceImages }
     return ToolRegistry(buildList {
         addAll(when (workspace) {
-            is AssistantToolWorkspace.Routed -> workspace.turn.createTools(memory, imageSnapshot)
-            is AssistantToolWorkspace.FilesOnly -> workspace.workspace.createTools(memory, imageSnapshot)
+            is AssistantToolWorkspace.Routed -> workspace.turn.createTools(memory, imageSnapshot, shared)
+            is AssistantToolWorkspace.FilesOnly -> workspace.workspace.createTools(memory, imageSnapshot, shared)
         })
         if (skills != null) {
             add(createReadSkillTool(skills.read))

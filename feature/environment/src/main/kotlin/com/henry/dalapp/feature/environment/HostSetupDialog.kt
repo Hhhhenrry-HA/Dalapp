@@ -26,6 +26,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -35,6 +36,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.henry.dalapp.agent.ProviderProfile
+import com.henry.dalapp.env.BackendInstallStep
 import com.henry.dalapp.env.DalappHostBlocker
 import com.henry.dalapp.env.DalappHostInspection
 import com.henry.dalapp.env.DalappHostNotReady
@@ -56,6 +58,9 @@ fun HostSetupDialog(
     onDismiss: () -> Unit,
     onCreateHosted: (String) -> Unit,
     onOpenProviders: () -> Unit,
+    assistance: HostSetupAssistance? = null,
+    onEditConnection: (() -> Unit)? = null,
+    onChooseAnotherServer: (() -> Unit)? = null,
 ) {
     val devices by fleet.devices.collectAsStateWithLifecycle()
     val profiles by fleet.profiles.collectAsStateWithLifecycle()
@@ -105,6 +110,9 @@ fun HostSetupDialog(
                 onCreateHosted = onCreateHosted,
                 onOpenProviders = onOpenProviders,
                 onManage = { managing = true; setupStarted = false },
+                assistance = assistance,
+                onEditConnection = onEditConnection,
+                onChooseAnotherServer = onChooseAnotherServer,
             )
         }
     }
@@ -122,7 +130,11 @@ private fun EnrollmentDialog(
     onCreateHosted: (String) -> Unit,
     onOpenProviders: () -> Unit,
     onManage: () -> Unit,
+    assistance: HostSetupAssistance?,
+    onEditConnection: (() -> Unit)?,
+    onChooseAnotherServer: (() -> Unit)?,
 ) {
+    val assets = LocalContext.current.assets
     val devices by fleet.devices.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var candidate by remember { mutableStateOf<String?>(null) }
@@ -133,6 +145,11 @@ private fun EnrollmentDialog(
     var notice by remember { mutableStateOf<Int?>(null) }
     var confirmRecovery by remember { mutableStateOf(false) }
     var enrollmentReturned by remember { mutableStateOf(false) }
+    var neededBytes by remember { mutableStateOf<Long?>(null) }
+    var choosingAssistant by remember { mutableStateOf(false) }
+    var proposed by remember { mutableStateOf<HostPreparationProposal?>(null) }
+    var preparationNotice by remember { mutableStateOf<Int?>(null) }
+    var preparationAdvice by remember { mutableStateOf<String?>(null) }
     val usableProfiles = profiles.filter { it.models.isNotEmpty() }
     val selected = usableProfiles.firstOrNull { it.id == selectedId }
     val result = inspection
@@ -143,7 +160,12 @@ private fun EnrollmentDialog(
     } == true
     val ready = enrollmentReturned && device?.paired == true && device.online && confirmedModel
     val incompatible = selectedId?.let { device?.unsupported?.contains(it) } == true
-    val canEnroll = result?.ready == true && (!paired || result.installed) && (!result.installed || result.running)
+    val insufficientSpace = result != null && !result.installed &&
+        hasInsufficientInstallSpace(result.availableBytes, neededBytes)
+    val offered = result?.blockers?.let(::offeredPreparation).orEmpty().takeUnless { insufficientSpace }.orEmpty()
+    val canAskAssistant = result != null && (insufficientSpace || canDiagnosePreparation(result.blockers))
+    val canEnroll = result?.ready == true && !insufficientSpace && (!paired || result.installed) &&
+        (!result.installed || result.running)
 
     fun run(progress: Int, onFailure: Int, action: suspend () -> Unit) {
         if (busy != null) return
@@ -176,9 +198,17 @@ private fun EnrollmentDialog(
         }
     }
 
-    fun inspect(fingerprint: String) = run(R.string.host_inspecting, R.string.host_inspect_failed) {
+    suspend fun refreshInspection(fingerprint: String) {
         inspection = null
-        inspection = fleet.inspect(config, fingerprint).also(onInspected)
+        val updated = fleet.inspect(config, fingerprint)
+        if (!updated.installed && neededBytes == null) neededBytes = deploymentFootprint(assets)
+        inspection = updated.also(onInspected)
+    }
+
+    fun inspect(fingerprint: String) = run(R.string.host_inspecting, R.string.host_inspect_failed) {
+        preparationNotice = null
+        preparationAdvice = null
+        refreshInspection(fingerprint)
     }
 
     AlertDialog(
@@ -193,6 +223,7 @@ private fun EnrollmentDialog(
                 Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     busy?.let { HostProgress(it) }
                     notice?.let { HostMessage(it, error = true) }
+                    preparationNotice?.let { HostMessage(it, error = true) }
                 }
                 when {
                     ready -> HostMessage(R.string.host_ready_body)
@@ -205,6 +236,19 @@ private fun EnrollmentDialog(
                     }
                     result != null -> {
                         HostInspectionSummary(result)
+                        if (insufficientSpace) HostMessage(R.string.host_space_insufficient, error = true)
+                        if (needsDifferentServer(result.blockers) && onChooseAnotherServer != null) {
+                            HostDialogButton(R.string.host_choose_other_server, onChooseAnotherServer, enabled = busy == null)
+                        }
+                        if (canAskAssistant) {
+                            if (assistance != null && assistance.phoneAssistants.isNotEmpty()) {
+                                val analysisOnly = insufficientSpace || DalappHostBlocker.INSTALL_PATH_CONFLICT in result.blockers ||
+                                    offered.isEmpty()
+                                HostDialogButton(if (analysisOnly) R.string.host_request_analysis else R.string.host_request_assistance,
+                                    { choosingAssistant = true }, enabled = busy == null)
+                            } else HostMessage(R.string.host_no_phone_assistant)
+                        }
+                        preparationAdvice?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
                         if (paired && !result.installed) HostMessage(R.string.host_paired_install_missing, error = true)
                         if (result.installed && !result.running) HostMessage(R.string.host_installed_not_running, error = true)
                         if (canEnroll) {
@@ -236,6 +280,9 @@ private fun EnrollmentDialog(
                         }
                     }
                 }
+                if (!ready && !enrollmentReturned && (notice == R.string.host_inspect_failed || notice == R.string.host_probe_failed) && onEditConnection != null) {
+                    HostDialogButton(R.string.host_edit_connection, onEditConnection, enabled = busy == null)
+                }
                 if (!ready && !enrollmentReturned && device?.paired == true) {
                     HostDialogButton(R.string.host_back_manage, onManage, enabled = busy == null)
                 }
@@ -264,7 +311,15 @@ private fun EnrollmentDialog(
                         {
                             run(R.string.host_enrolling, R.string.host_enroll_failed) {
                                 inspection = null // A retry always inspects again before choosing install or pair.
-                                fleet.enroll(config, fingerprint, selected, result.installed)
+                                fleet.enroll(config, fingerprint, selected, result.installed) { step ->
+                                    busy = when (step) {
+                                        BackendInstallStep.UPLOAD -> R.string.host_step_upload
+                                        BackendInstallStep.ACTIVATE -> R.string.host_step_activate
+                                        BackendInstallStep.VERIFY -> R.string.host_step_verify
+                                        BackendInstallStep.PAIR -> R.string.host_step_pair
+                                        BackendInstallStep.SYNC -> R.string.host_syncing
+                                    }
+                                }
                                 enrollmentReturned = true
                             }
                         },
@@ -275,6 +330,48 @@ private fun EnrollmentDialog(
         dismissButton = { HostDialogButton(R.string.host_close, onDismiss, enabled = busy == null) },
         properties = hostDialogProperties(busy != null),
     )
+    if (choosingAssistant && assistance != null) {
+        HostPreparationAssistantPicker(assistance.phoneAssistants, config.name,
+            onDismiss = { choosingAssistant = false },
+            onChoose = { assistantId ->
+                choosingAssistant = false
+                val fingerprint = verifiedKey
+                if (fingerprint != null && result != null && canAskAssistant) {
+                    preparationNotice = null
+                    preparationAdvice = null
+                    run(R.string.host_assistance_thinking, R.string.host_assistance_failed) {
+                        val inspectionFacts = inspectionAdviceFacts(result.blockers,
+                            result.availableBytes.takeIf { !result.installed }, neededBytes)
+                        // Disk and path analysis use only the existing pinned inspection, never a directory listing.
+                        val facts = inspectionFacts.ifEmpty { assistance.diagnose(config, fingerprint) }
+                        val applicable = applicablePreparation(offered, facts)
+                        val advice = assistance.propose(assistantId, result.blockers.toSet(), applicable, facts)
+                        check(applicable.containsAll(advice.actions))
+                        if (advice.actions.isEmpty()) {
+                            refreshInspection(fingerprint)
+                            preparationAdvice = advice.advice
+                        } else proposed = HostPreparationProposal(fingerprint, advice)
+                    }
+                }
+            },
+        )
+    }
+    proposed?.takeIf { assistance != null }?.let { plan ->
+        HostPreparationApproval(config, plan.advice, onDismiss = { proposed = null }, onApprove = {
+            proposed = null
+            if (verifiedKey == plan.fingerprint && offered.containsAll(plan.advice.actions)) {
+                run(R.string.host_assistance_configuring, R.string.host_inspect_failed) {
+                    inspection = null
+                    applyAndReinspect(apply = {
+                        checkNotNull(assistance).apply(config, plan.fingerprint, plan.advice.actions, neededBytes)
+                    }, recheck = { completed ->
+                        if (!completed) preparationNotice = R.string.host_assistance_unconfirmed
+                        refreshInspection(plan.fingerprint)
+                    })
+                }
+            }
+        })
+    }
     if (confirmRecovery) {
         AlertDialog(
             onDismissRequest = { confirmRecovery = false },

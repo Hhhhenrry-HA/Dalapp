@@ -18,12 +18,16 @@ class FileToolPresentationTest {
         val memory = args("""{"scope":"memory","path":"user.md"}""")
         val workspace = args("""{"scope":"workspace","path":"memory/user.md"}""")
         val receipt = args("""{"ok":true,"scope":"memory","path":"user.md"}""")
-        assertTrue(isLocalMemoryTool(ToolNames.WRITE, memory))
-        assertFalse(isLocalMemoryTool(ToolNames.WRITE, null))
-        assertTrue(isLocalMemoryTool(ToolNames.READ, null, receipt))
-        assertFalse(isLocalMemoryTool(ToolNames.WRITE, workspace))
-        assertFalse(isLocalMemoryTool(ToolNames.SHELL, memory))
-        assertFalse(isLocalMemoryTool(ToolNames.READ, args("""{"path":"memory/user.md"}""")))
+        val shared = args("""{"scope":"shared","path":"user.md"}""")
+        assertEquals("shared", memoryScope(ToolNames.WRITE, shared))
+        assertEquals("shared", memoryScope(ToolNames.READ, null, shared))
+        assertNull(workspaceToolTarget(ToolNames.WRITE, shared, null))
+        assertEquals("memory", memoryScope(ToolNames.WRITE, memory))
+        assertNull(memoryScope(ToolNames.WRITE, null))
+        assertEquals("memory", memoryScope(ToolNames.READ, null, receipt))
+        assertNull(memoryScope(ToolNames.WRITE, workspace))
+        assertNull(memoryScope(ToolNames.SHELL, memory))
+        assertNull(memoryScope(ToolNames.READ, args("""{"path":"memory/user.md"}""")))
     }
 
     @Test fun workspacePresentationUsesTheRecordedTargetForEveryOutcome() {

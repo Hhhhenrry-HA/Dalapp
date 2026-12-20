@@ -44,6 +44,7 @@ class UiMessages {
 class GenerationState {
     private val owners = mutableMapOf<String, Any>()
     private var exclusive: Any? = null
+    private val released = MutableStateFlow(0L)
 
     /** Both admission and release can run on a WorkManager thread. Late cleanup must not
      * free a newer operation, even if an owner has already started its next turn. */
@@ -51,16 +52,35 @@ class GenerationState {
         if (exclusive != null || owner in owners) return null
         val token = Any()
         owners[owner] = token
-        return { synchronized(this) { if (owners[owner] === token) owners.remove(owner) } }
+        return { synchronized(this) {
+            if (owners[owner] === token) {
+                owners.remove(owner)
+                released.value++
+            }
+        } }
     }
 
     @Synchronized fun isBusy(owner: String): Boolean = owner in owners
+
+    /** Wait for the existing chat/restore gate, without polling or admitting parallel writes. */
+    suspend fun acquireChatOperationWhenFree(owner: String): () -> Unit {
+        while (true) {
+            val observed = released.value
+            tryAcquireChatOperation(owner)?.let { return it }
+            released.first { it != observed }
+        }
+    }
 
     @Synchronized fun tryAcquireBackupRestore(): (() -> Unit)? {
         if (exclusive != null || owners.isNotEmpty()) return null
         val token = Any()
         exclusive = token
-        return { synchronized(this) { if (exclusive === token) exclusive = null } }
+        return { synchronized(this) {
+            if (exclusive === token) {
+                exclusive = null
+                released.value++
+            }
+        } }
     }
 }
 
@@ -86,8 +106,8 @@ class ExecutionEnvironments(
     fun forTurn(assistantId: String) =
         AssistantWorkspaces(repo, repo.workspaceFor(assistantId), assistantId, null, sshEnvironments.value)
 
-    // A worker can run before the UI projection has emitted its first list.
-    suspend fun forScheduledTurn(assistantId: String, targetId: String?) =
+    // A background turn is admitted against storage, not an asynchronously updated UI projection.
+    suspend fun forStoredTurn(assistantId: String, targetId: String? = null) =
         AssistantWorkspaces(repo, repo.workspaceFor(assistantId), assistantId, targetId, repo.observeSshEnvironments().first())
 }
 

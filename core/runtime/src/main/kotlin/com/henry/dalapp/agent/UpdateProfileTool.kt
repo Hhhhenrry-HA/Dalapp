@@ -64,13 +64,13 @@ class UpdateProfileTool(
             NAME to "Assistant display name, one nonempty line up to ${ResidentProfile.MAX_NAME_LENGTH} characters.",
             IDENTITY to "Assistant identity or role, separate from the name.",
             SOUL to "Assistant personality and communication style.",
-            USER to "User profile shared by the user's assistants, separate from your own identity.",
+            USER to "The user profile (USER), shared by the user's phone assistants.",
         )
         private val DEFINITION = ToolDefinition(
             name = TOOL_NAME,
-            description = "When the user asks to change the standing profile, propose replacements for their approval. " +
+            description = "When the user asks to change your name, IDENTITY, SOUL or the USER profile, propose new text for their approval. " +
                 "Supply the complete new text of each changed field, preserving unrelated details. Omitted fields stay unchanged; an empty string clears a text field. " +
-                "Use memory files for ordinary notes. Returns ok on save, approved=false on refusal, or error on failure. Saved fields enter the next turn.",
+                "Evolving facts and notes belong in memory files. Returns ok on save, approved=false when the user declines, or error on failure. Saved fields take effect from the next turn.",
             parametersSchema = buildJsonObject {
                 put("type", "object")
                 put("properties", buildJsonObject {

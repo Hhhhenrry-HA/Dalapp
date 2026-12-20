@@ -62,6 +62,7 @@ import com.henry.dalapp.ui.components.*
 private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentProfile) -> ResidentProfile) -> Unit)?) {
     val readOnly = onEdit == null
     val invalidName = !ResidentProfile.validName(profile.normalized().name)
+    Text("主人档案 · 手机助手共用", style = MaterialTheme.typography.labelLarge)
     OutlinedTextField(
         value = profile.user,
         onValueChange = { value -> onEdit?.invoke { it.copy(user = value) } },
@@ -71,6 +72,7 @@ private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentP
         maxLines = 6,
         modifier = Modifier.fillMaxWidth(),
     )
+    Text("这位助手的人设", style = MaterialTheme.typography.labelLarge)
     OutlinedTextField(
         value = profile.name,
         onValueChange = { value -> onEdit?.invoke { it.copy(name = value) } },
@@ -104,35 +106,32 @@ private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentP
 }
 
 @Composable
-fun MemoryAndPersonaScreen(vm: MemoryViewModel, onBack: () -> Unit) {
+fun MemoryAndPersonaScreen(vm: MemoryViewModel, onBack: () -> Unit, sharedOnly: Boolean = false) {
     val assistant by vm.assistant.collectAsStateWithLifecycle()
     val editor by vm.editor.collectAsStateWithLifecycle()
-    val scope = editor.scope
-    val owner = assistant
-    if (owner == null || scope == null || !vm.isCurrent(scope) || owner.id != scope.ownerId) {
-        SubPageScaffold("记忆与人设", onBack) { padding ->
-            Text(
-                if (owner == null) "请先从侧栏选择一位助手，再查看它的资料和记忆。" else "正在读取助手资料…",
-                modifier = Modifier.dalappPageWidth().padding(padding).padding(DalappSpacing.Page),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        return
-    }
-    key(scope) {
+    val shared by vm.shared.collectAsStateWithLifecycle()
+    val sharedFailed by vm.sharedFailed.collectAsStateWithLifecycle()
+    val scope = editor.scope?.takeIf { !sharedOnly && vm.isCurrent(it) && assistant?.id == it.ownerId }
+    var showShared by remember { mutableStateOf(false) }
+    val viewingShared = showShared || scope == null
+    key(scope, viewingShared) {
         AssistantMemoryAndPersonaScreen(
-            assistantName = owner.title,
-            profileEditor = editor.profile,
-            memories = editor.memories,
-            memoryReadFailed = editor.memoryReadFailed,
-            onRetryMemories = { vm.retryMemories(scope) },
-            onSearchMemories = { vm.search(scope, it) },
-            onEditProfile = { vm.editResidentProfile(scope, it) },
-            onSaveProfile = { vm.saveResidentProfile(scope, it) },
-            onDiscardProfileDraft = { vm.discardResidentProfileDraft(scope) },
-            onRetryProfile = { vm.retryResidentProfile(scope) },
-            onSaveMemory = { path, content, original -> vm.save(scope, path, content, original) },
-            onDeleteMemory = { vm.delete(scope, it) },
+            assistantName = assistant?.title.orEmpty(),
+            profileEditor = if (scope != null) editor.profile else ResidentProfileEditorState(),
+            memories = if (viewingShared) shared else editor.memories,
+            memoryReadFailed = if (viewingShared) sharedFailed else editor.memoryReadFailed,
+            onRetryMemories = { if (viewingShared) vm.observeShared() else vm.retryMemories(checkNotNull(scope)) },
+            onSearchMemories = { if (viewingShared) vm.searchShared(it) else vm.search(checkNotNull(scope), it) },
+            onEditProfile = { change -> scope?.let { vm.editResidentProfile(it, change) } },
+            onSaveProfile = { reviewed -> scope?.let { vm.saveResidentProfile(it, reviewed) } },
+            onDiscardProfileDraft = { scope?.let(vm::discardResidentProfileDraft) },
+            onRetryProfile = { scope?.let(vm::retryResidentProfile) },
+            onSaveMemory = { path, content, original -> if (viewingShared) vm.saveShared(path, content, original) else vm.save(checkNotNull(scope), path, content, original) },
+            onDeleteMemory = { if (viewingShared) vm.deleteShared(it) else vm.delete(checkNotNull(scope), it) },
+            showShared = viewingShared,
+            canViewPrivate = scope != null,
+            sharedCount = shared?.size,
+            onChangeMemoryScope = { showShared = it },
             onBack = onBack,
         )
     }
@@ -153,6 +152,10 @@ private fun AssistantMemoryAndPersonaScreen(
     onRetryProfile: () -> Unit,
     onSaveMemory: suspend (String, String, String?) -> Boolean,
     onDeleteMemory: (MemoryDocEntity) -> Unit,
+    showShared: Boolean,
+    canViewPrivate: Boolean,
+    sharedCount: Int?,
+    onChangeMemoryScope: (Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
     var discardProfile by remember { mutableStateOf(false) }
@@ -183,7 +186,7 @@ private fun AssistantMemoryAndPersonaScreen(
     }
 
     SubPageScaffold(
-        title = "记忆与人设",
+        title = if (canViewPrivate) "记忆与人设" else "共享记忆",
         onBack = leave,
         actions = {
             DalappIconButton(Icons.Rounded.Add, "新建记忆", newMemory, enabled = memories != null)
@@ -197,7 +200,7 @@ private fun AssistantMemoryAndPersonaScreen(
             contentPadding = PaddingValues(DalappSpacing.Page),
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
-            item {
+            if (canViewPrivate) item {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -207,7 +210,7 @@ private fun AssistantMemoryAndPersonaScreen(
                         Text("正在编辑：$assistantName", style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.semantics { heading() })
                         Text(
-                            "已保存的资料会发给所选模型，请勿填写不愿发送的敏感信息。我的资料由所有助手共享；名称、身份和风格只属于这位助手。",
+                            "已保存的资料会发给所选模型，请勿填写不愿发送的敏感信息。我的资料由手机助手共用，只有单独授权的服务器能收到。名称、身份和风格只属于这位助手。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -246,7 +249,15 @@ private fun AssistantMemoryAndPersonaScreen(
             }
 
             item {
-                Text("长期记忆", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+                Text(if (showShared) "共享记忆" else "私有记忆", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+                if (canViewPrivate) Row(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
+                    FilledTonalButton(onClick = { onChangeMemoryScope(true) }, enabled = !showShared) {
+                        Text("共享记忆${sharedCount?.let { " · $it" }.orEmpty()}")
+                    }
+                    FilledTonalButton(onClick = { onChangeMemoryScope(false) }, enabled = showShared) { Text("私有记忆") }
+                }
+                Text(if (showShared) "属于主人，各助手可查阅和维护；VPS 需授权同步。" else "仅属于这位助手，其他助手不会自动获得。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("目录只列路径和介绍。助手需要时才会用工具查阅正文。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(6.dp))
@@ -263,7 +274,7 @@ private fun AssistantMemoryAndPersonaScreen(
 
             if (memoryReadFailed || searchFailed) {
                 item {
-                    Text(if (memoryReadFailed) "无法读取这位助手的记忆。" else "搜索失败，请重试。", color = MaterialTheme.colorScheme.error)
+                    Text(if (memoryReadFailed) "无法读取记忆。" else "搜索失败，请重试。", color = MaterialTheme.colorScheme.error)
                     TextButton(onClick = { if (memoryReadFailed) onRetryMemories() else searchRetry++ }) { Text("重试") }
                 }
             } else if (displayedMemories == null) {
@@ -327,7 +338,7 @@ private fun AssistantMemoryAndPersonaScreen(
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("删除记忆？") },
-            text = { Text("将删除 $assistantName 的记忆 ${doc.path}，无法恢复。") },
+            text = { Text("将删除${if (showShared) "共享记忆" else "$assistantName 的私有记忆"} ${doc.path}，无法恢复。") },
             confirmButton = {
                 TextButton(
                     onClick = {

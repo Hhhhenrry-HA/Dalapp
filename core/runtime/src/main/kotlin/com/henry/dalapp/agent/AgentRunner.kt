@@ -106,8 +106,9 @@ class AgentRunner(
             }
             val draftId = UUID.randomUUID().toString()
             onStreamDraft(AgentMessage(id = draftId, role = MessageRole.ASSISTANT, isStreaming = true))
+            val prepared = if (marker == null) request else request.copy(messages = working.toList())
             val result = adapter.requestWithRetry(
-                request = if (marker == null) request else request.copy(messages = working.toList()),
+                request = prepared,
                 onEvent = onEvent,
             ) { draft ->
                 onStreamDraft(

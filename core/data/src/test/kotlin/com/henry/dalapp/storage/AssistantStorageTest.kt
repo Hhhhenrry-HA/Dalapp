@@ -29,6 +29,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.UUID
 
 internal fun delegationBatch(vararg cards: Delegation) = AgentMessage(
@@ -67,26 +68,84 @@ class AssistantStorageTest {
         return id
     }
 
-    @Test fun unsupportedDatabaseIsRefusedWithoutReplacingItsContents() = runTest {
+    private fun fileDatabaseName(): String {
         val database = DalappDatabase.build(context)
-        val name = checkNotNull(database.openHelper.databaseName)
+        return try { checkNotNull(database.openHelper.databaseName) } finally { database.close() }
+    }
+
+    private fun seedDatabase(version: Int): String {
+        val name = fileDatabaseName()
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
             raw.execSQL("CREATE TABLE sentinel (id INTEGER PRIMARY KEY)")
             raw.execSQL("INSERT INTO sentinel VALUES (17)")
-            raw.version = 1
+            raw.version = version
         }
-        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        return name
+    }
+
+    private suspend fun <T> withFileRepository(root: File, block: suspend (DalappRepository) -> T): T {
+        val database = DalappDatabase.build(context)
         try {
-            val repo = DalappRepository(database, AssistantDirectories(root.resolve("assistants"), database.memoryDao()),
-                root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
+            return block(DalappRepository(database, AssistantDirectories(root.resolve("assistants"), database.memoryDao()),
+                root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments"))))
+        } finally { database.close() }
+    }
+
+    @Test fun olderDatabaseIsRebuiltOnceAndNewAssistantSurvivesReopening() = runTest {
+        val name = seedDatabase(version = 10)
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        val id = withFileRepository(root) { repo ->
+            repo.openStorage()
+            repo.ensureAssistant()
+        }
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
+            assertEquals(11, raw.version)
+            raw.rawQuery("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sentinel'", null).use { cursor ->
+                assertFalse(cursor.moveToFirst())
+            }
+        }
+        withFileRepository(root) { repo ->
+            repo.openStorage()
+            assertEquals(id, repo.ensureAssistant())
+            assertEquals(listOf(id), repo.observeConversations().first().map { it.id })
+        }
+    }
+
+    @Test fun newerDatabaseIsRefusedWithoutReplacingItsContents() = runTest {
+        val name = seedDatabase(version = 12)
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        withFileRepository(root) { repo ->
             assertTrue(runCatching { repo.openStorage() }.isFailure)
             assertFalse(root.resolve("skills").exists())
-        } finally { database.close() }
+        }
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
-            assertEquals(1, raw.version)
+            assertEquals(12, raw.version)
             raw.rawQuery("SELECT id FROM sentinel", null).use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(17, cursor.getInt(0))
+            }
+        }
+    }
+
+    @Test fun corruptCurrentDatabaseIsRefusedWithoutReplacingItsContents() = runTest {
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        val id = withFileRepository(root) { repo ->
+            repo.openStorage()
+            repo.createAssistant("Preserve this assistant")
+        }
+        val name = fileDatabaseName()
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
+            assertEquals(11, raw.version)
+            raw.execSQL("UPDATE room_master_table SET identity_hash = 'invalid-identity'")
+        }
+        withFileRepository(root) { repo ->
+            assertTrue(runCatching { repo.openStorage() }.isFailure)
+        }
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
+            assertEquals(11, raw.version)
+            raw.rawQuery("SELECT title FROM conversations WHERE id = ?", arrayOf(id)).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("Preserve this assistant", cursor.getString(0))
             }
         }
     }

@@ -17,6 +17,8 @@ import com.henry.dalapp.tasks.TaskRunRow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
+private const val DATABASE_VERSION = 11
+
 @Dao
 interface ConversationDao {
     @Query("SELECT * FROM conversations WHERE id = :id LIMIT 1")
@@ -381,7 +383,7 @@ interface SshEnvironmentDao {
         TaskRow::class, TaskRunRow::class,
         AssistantRow::class, AssistantHomeRow::class, DelegationRow::class,
     ],
-    version = 11,
+    version = DATABASE_VERSION,
     exportSchema = false,
 )
 abstract class DalappDatabase : RoomDatabase() {
@@ -398,11 +400,14 @@ abstract class DalappDatabase : RoomDatabase() {
     abstract fun sshEnvironmentDao(): SshEnvironmentDao
 
     companion object {
-        // Keep the database name and Room's default strict version check; never reset a device's data here.
+        // Personal 0.x releases replace older schemas; current-schema errors and downgrades stay strict.
         fun build(context: Context): DalappDatabase = Room.databaseBuilder(
             context.applicationContext,
             DalappDatabase::class.java,
             "dalapp.db",
+        ).fallbackToDestructiveMigrationFrom(
+            true,
+            *(1 until DATABASE_VERSION).toList().toIntArray(),
         ).build()
     }
 }

@@ -25,22 +25,30 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.env.DalappHostBlocker
 import com.henry.dalapp.env.SshEnvironmentConfig
 
-internal data class HostPreparationProposal(val fingerprint: String, val advice: HostPreparationAdvice)
+/** What the app could not fix by itself, for this dialog only. */
+internal data class HostPreparationStuck(val reason: Int, val commands: String?)
 
+internal fun stuckReason(facts: Map<String, String>, attempted: Boolean, hasCommands: Boolean): Int = when {
+    !hasCommands -> R.string.host_stuck_manual
+    facts["admin"] == "not_detected" -> R.string.host_stuck_no_admin
+    attempted && facts["admin"] == "sudo_available" -> R.string.host_stuck_sudo_password
+    else -> R.string.host_stuck_failed
+}
+
+/** Only for "ask in chat": opens the chosen phone assistant with the problem prefilled, unsent. */
 @Composable
 internal fun HostPreparationAssistantPicker(
     assistants: Map<String, String>,
-    server: String,
     onDismiss: () -> Unit,
     onChoose: (String) -> Unit,
 ) {
     var selected by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.host_choose_phone_assistant)) },
+        title = { Text(stringResource(R.string.host_choose_chat_assistant)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                HostMessage(R.string.host_assistance_review_scope, server)
+                HostMessage(R.string.host_chat_prefill_note)
                 Column(Modifier.selectableGroup()) {
                     assistants.forEach { (id, _) ->
                         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(
@@ -55,7 +63,7 @@ internal fun HostPreparationAssistantPicker(
         },
         confirmButton = {
             val choice = selected?.takeIf(assistants::containsKey)
-            HostDialogButton(R.string.host_ask_assistant, { choice?.let(onChoose) }, choice != null)
+            HostDialogButton(R.string.host_open_chat, { choice?.let(onChoose) }, choice != null)
         },
         dismissButton = { HostDialogButton(R.string.host_cancel, onDismiss) },
     )
@@ -64,28 +72,27 @@ internal fun HostPreparationAssistantPicker(
 @Composable
 internal fun HostPreparationApproval(
     config: SshEnvironmentConfig,
-    advice: HostPreparationAdvice,
+    actions: Set<DalappHostBlocker>,
     onDismiss: () -> Unit,
     onApprove: () -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.host_assistance_approve_title)) },
+        title = { Text(stringResource(R.string.host_fix_title)) },
         text = {
             HostDialogContent(config) {
-                Text(advice.advice)
-                HostMessage(R.string.host_assistance_execute_scope)
-                advice.actions.forEach { action ->
+                actions.forEach { action ->
                     HostMessage(when (action) {
                         DalappHostBlocker.JAVA_17_REQUIRED -> R.string.host_assistance_install_java
                         DalappHostBlocker.REQUIRED_TOOLS_MISSING -> R.string.host_assistance_install_tools
                         DalappHostBlocker.LINGER_REQUIRED -> R.string.host_assistance_enable_linger
-                        else -> error("Action unavailable for deployment assistance")
+                        else -> error("The app does not fix $action")
                     })
                 }
+                HostMessage(R.string.host_fix_scope)
             }
         },
-        confirmButton = { HostDialogButton(R.string.host_assistance_approve, onApprove) },
+        confirmButton = { HostDialogButton(R.string.host_fix_approve, onApprove) },
         dismissButton = { HostDialogButton(R.string.host_cancel, onDismiss) },
     )
 }

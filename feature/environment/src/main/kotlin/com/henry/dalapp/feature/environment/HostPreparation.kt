@@ -22,10 +22,13 @@ import java.io.FilterInputStream
 import java.io.InputStream
 import java.util.zip.ZipInputStream
 
-/** No credentials or SSH command channel is passed to the model-facing callback. */
+/**
+ * The app fixes what it can with fixed commands. What it cannot fix is explained with copyable
+ * commands; [askInChat] opens the chosen phone assistant with the problem in its input box, unsent.
+ */
 class HostSetupAssistance(
     val phoneAssistants: Map<String, String>,
-    val propose: suspend (String, Set<DalappHostBlocker>, Set<DalappHostBlocker>, Map<String, String>) -> HostPreparationAdvice,
+    val askInChat: (assistantId: String, text: String) -> Unit,
     private val repo: DalappRepository,
 ) {
     internal suspend fun diagnose(config: SshEnvironmentConfig, fingerprint: String): Map<String, String> =
@@ -58,7 +61,6 @@ class HostSetupAssistance(
     }
 }
 
-data class HostPreparationAdvice(val actions: Set<DalappHostBlocker>, val advice: String)
 
 /** A failed or missing SSH result calls for a fresh read, not a repeated write. */
 internal suspend fun applyAndReinspect(apply: suspend () -> Boolean, recheck: suspend (Boolean) -> Unit) {
@@ -86,21 +88,6 @@ internal fun offeredPreparation(blockers: Collection<DalappHostBlocker>): Set<Da
     if (blockers.any { it in protectedBlockers }) emptySet()
     else offeredPreparationOrder.filterTo(linkedSetOf()) { it in blockers }
 
-internal fun canDiagnosePreparation(blockers: Collection<DalappHostBlocker>): Boolean =
-    !needsDifferentServer(blockers) && (INSTALL_PATH_CONFLICT in blockers ||
-        (blockers.none { it in protectedBlockers } && blockers.any {
-            it in offeredPreparationOrder || it == DalappHostBlocker.USER_SYSTEMD_UNAVAILABLE
-        }))
-
-internal fun inspectionAdviceFacts(blockers: Collection<DalappHostBlocker>, available: Long?, needed: Long?) = buildMap {
-    if (INSTALL_PATH_CONFLICT in blockers) put("installPathStatus", "conflict")
-    if (hasInsufficientInstallSpace(available, needed)) {
-        put("diskStatus", "insufficient_install_space")
-        val mib = 1024L * 1024L
-        put("availableMiB", (checkNotNull(available) / mib).toString())
-        put("requiredMiB", ((checkNotNull(needed) + mib - 1) / mib).toString())
-    }
-}
 
 internal fun applicablePreparation(offered: Set<DalappHostBlocker>, facts: Map<String, String>): Set<DalappHostBlocker> {
     if (facts["admin"] !in setOf("root", "sudo_available")) return emptySet()
@@ -201,6 +188,32 @@ private val commandPreamble = """
     }
 """.trimIndent()
 
+private const val JAVA_APT = "openjdk-17-jre-headless"
+private const val JAVA_DNF = "java-17-openjdk-headless"
+private const val TOOLS_PACKAGES = "unzip coreutils findutils util-linux"
+
+/**
+ * Commands the owner can run by hand when the app cannot (for example sudo asks for a password).
+ * Only the fixes the app itself knows; null when there is nothing safe to suggest.
+ */
+internal fun manualPreparationCommands(blockers: Collection<DalappHostBlocker>, facts: Map<String, String>?): String? {
+    val sudo = if (facts?.get("admin") == "root") "" else "sudo "
+    val manager = facts?.get("packageManager")
+    fun install(apt: String, dnf: String) = when (manager) {
+        "apt" -> "${sudo}apt-get install -y $apt"
+        "dnf" -> "${sudo}dnf install -y $dnf"
+        else -> null
+    }
+    return offeredPreparation(blockers).mapNotNull { action ->
+        when (action) {
+            JAVA_17_REQUIRED -> install(JAVA_APT, JAVA_DNF)
+            REQUIRED_TOOLS_MISSING -> install(TOOLS_PACKAGES, TOOLS_PACKAGES)
+            LINGER_REQUIRED -> "${sudo}loginctl enable-linger \"${'$'}USER\""
+            else -> null
+        }
+    }.takeIf { it.isNotEmpty() }?.joinToString("\n")
+}
+
 private fun installPackages(apt: String, dnf: String) = """
     if command -v apt-get >/dev/null 2>&1; then
         as_admin env DEBIAN_FRONTEND=noninteractive apt-get -y --no-remove --no-upgrade --no-install-recommends install $apt
@@ -213,7 +226,7 @@ private fun installPackages(apt: String, dnf: String) = """
 
 internal fun preparationCommand(action: DalappHostBlocker): String? {
     val body = when (action) {
-        JAVA_17_REQUIRED -> installPackages("openjdk-17-jre-headless", "java-17-openjdk-headless")
+        JAVA_17_REQUIRED -> installPackages(JAVA_APT, JAVA_DNF)
         REQUIRED_TOOLS_MISSING -> """
             set --
             command -v unzip >/dev/null 2>&1 || set -- "§@" unzip

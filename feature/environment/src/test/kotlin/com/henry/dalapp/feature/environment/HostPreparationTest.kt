@@ -6,6 +6,7 @@ import kotlinx.coroutines.runBlocking
 import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -23,12 +24,11 @@ class HostPreparationTest {
         val changed = runCatching { applyAndReinspect({ throw SshHostChanged() }, { error("must not reconnect") }) }
         assertTrue(changed.exceptionOrNull() is SshHostChanged)
     }
-    @Test fun systemdDiagnosisDoesNotAuthorizeChangingThePlatform() {
-        assertTrue(canDiagnosePreparation(listOf(USER_SYSTEMD_UNAVAILABLE)))
+    @Test fun appNeverOffersToChangeThePlatformOrExistingData() {
         assertTrue(offeredPreparation(listOf(USER_SYSTEMD_UNAVAILABLE)).isEmpty())
         for (blocker in listOf(UNSUPPORTED_OS, UNSUPPORTED_ARCHITECTURE, INSTALL_PATH_CONFLICT, DEPLOYMENT_PENDING, UNSUPPORTED_DATA)) {
-            assertEquals(blocker == INSTALL_PATH_CONFLICT, canDiagnosePreparation(listOf(blocker, JAVA_17_REQUIRED)))
             assertTrue(offeredPreparation(listOf(blocker, JAVA_17_REQUIRED)).isEmpty())
+            assertNull(manualPreparationCommands(listOf(blocker, JAVA_17_REQUIRED), mapOf("packageManager" to "apt")))
         }
         assertTrue(needsDifferentServer(listOf(UNSUPPORTED_ARCHITECTURE)))
         assertFalse(needsDifferentServer(listOf(INSTALL_PATH_CONFLICT)))
@@ -56,12 +56,16 @@ class HostPreparationTest {
             "init" to "systemd", "missingTools" to "flock,unzip"), projected)
     }
 
-    @Test fun spaceAndPathIssuesExposeOnlyCountsAndClassificationAndNoActions() {
-        val mib = 1024L * 1024L
-        val facts = inspectionAdviceFacts(listOf(INSTALL_PATH_CONFLICT, JAVA_17_REQUIRED), 21L * mib, 28L * mib + 1L)
-        assertEquals(mapOf("installPathStatus" to "conflict", "diskStatus" to "insufficient_install_space",
-            "availableMiB" to "21", "requiredMiB" to "29"), facts)
-        assertTrue(applicablePreparation(setOf(JAVA_17_REQUIRED), facts).isEmpty())
+    @Test fun manualCommandsCoverOnlyRemainingFixesForTheDetectedSystem() {
+        val sudo = mapOf("packageManager" to "dnf", "admin" to "sudo_available")
+        val commands = checkNotNull(manualPreparationCommands(listOf(JAVA_17_REQUIRED, LINGER_REQUIRED), sudo)).lines()
+        assertEquals(2, commands.size)
+        assertTrue(commands.all { it.startsWith("sudo ") })
+        assertTrue(commands[0].contains("java-17-openjdk-headless"))
+        val root = checkNotNull(manualPreparationCommands(listOf(JAVA_17_REQUIRED), mapOf("packageManager" to "apt", "admin" to "root")))
+        assertFalse(root.startsWith("sudo"))
+        // Without a known package manager there is no safe install command to suggest.
+        assertNull(manualPreparationCommands(listOf(JAVA_17_REQUIRED), mapOf("packageManager" to "other")))
     }
 
     @Test fun storageCheckCountsArchiveAndExpandedContentsTogether() {

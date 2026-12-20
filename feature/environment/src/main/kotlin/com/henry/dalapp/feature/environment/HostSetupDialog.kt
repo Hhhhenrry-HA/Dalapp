@@ -134,7 +134,8 @@ private fun EnrollmentDialog(
     onEditConnection: (() -> Unit)?,
     onChooseAnotherServer: (() -> Unit)?,
 ) {
-    val assets = LocalContext.current.assets
+    val context = LocalContext.current
+    val assets = context.assets
     val devices by fleet.devices.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var candidate by remember { mutableStateOf<String?>(null) }
@@ -146,10 +147,9 @@ private fun EnrollmentDialog(
     var confirmRecovery by remember { mutableStateOf(false) }
     var enrollmentReturned by remember { mutableStateOf(false) }
     var neededBytes by remember { mutableStateOf<Long?>(null) }
+    var confirmFix by remember { mutableStateOf(false) }
+    var stuck by remember { mutableStateOf<HostPreparationStuck?>(null) }
     var choosingAssistant by remember { mutableStateOf(false) }
-    var proposed by remember { mutableStateOf<HostPreparationProposal?>(null) }
-    var preparationNotice by remember { mutableStateOf<Int?>(null) }
-    var preparationAdvice by remember { mutableStateOf<String?>(null) }
     val usableProfiles = profiles.filter { it.models.isNotEmpty() }
     val selected = usableProfiles.firstOrNull { it.id == selectedId }
     val result = inspection
@@ -163,7 +163,10 @@ private fun EnrollmentDialog(
     val insufficientSpace = result != null && !result.installed &&
         hasInsufficientInstallSpace(result.availableBytes, neededBytes)
     val offered = result?.blockers?.let(::offeredPreparation).orEmpty().takeUnless { insufficientSpace }.orEmpty()
-    val canAskAssistant = result != null && (insufficientSpace || canDiagnosePreparation(result.blockers))
+    // The app has nothing left to try: a blocker it never fixes, or a fix it already could not finish.
+    val appCannotFix = result != null && (insufficientSpace || (result.blockers.isNotEmpty() && (offered.isEmpty() || stuck != null)))
+    val canAskInChat = appCannotFix && !needsDifferentServer(result?.blockers.orEmpty()) &&
+        assistance != null && assistance.phoneAssistants.isNotEmpty()
     val canEnroll = result?.ready == true && !insufficientSpace && (!paired || result.installed) &&
         (!result.installed || result.running)
 
@@ -206,9 +209,50 @@ private fun EnrollmentDialog(
     }
 
     fun inspect(fingerprint: String) = run(R.string.host_inspecting, R.string.host_inspect_failed) {
-        preparationNotice = null
-        preparationAdvice = null
+        stuck = null
         refreshInspection(fingerprint)
+    }
+
+    fun fix(fingerprint: String, wanted: Set<DalappHostBlocker>) = run(R.string.host_fixing, R.string.host_inspect_failed) {
+        val helper = checkNotNull(assistance)
+        stuck = null
+        val facts = helper.diagnose(config, fingerprint)
+        val applicable = applicablePreparation(wanted, facts)
+        var completed = false
+        if (applicable.isNotEmpty()) {
+            inspection = null
+            applyAndReinspect(apply = { helper.apply(config, fingerprint, applicable, neededBytes) }, recheck = { done ->
+                completed = done
+                refreshInspection(fingerprint)
+            })
+        }
+        val remaining = inspection?.blockers ?: wanted
+        if (offeredPreparation(remaining).isNotEmpty()) {
+            val commands = manualPreparationCommands(remaining, facts)
+            stuck = HostPreparationStuck(stuckReason(facts, attempted = applicable.isNotEmpty() && !completed,
+                hasCommands = commands != null), commands)
+        }
+    }
+
+    fun chatQuestion(): String = buildString {
+        appendLine(context.getString(R.string.host_chat_question, config.name))
+        result?.let { inspected ->
+            val java = inspected.javaVersion?.toString() ?: context.getString(R.string.host_not_found)
+            appendLine(context.getString(R.string.host_inspection_platform, inspected.os, inspected.architecture, java))
+            inspected.blockers.forEach { appendLine("- " + context.getString(blockerMessage(it))) }
+        }
+        if (insufficientSpace) appendLine("- " + context.getString(R.string.host_space_insufficient))
+        stuck?.let { problem ->
+            appendLine(context.getString(problem.reason))
+            problem.commands?.let { appendLine(context.getString(R.string.host_chat_commands)); appendLine(it) }
+        }
+    }.trimEnd()
+
+    fun askInChat(assistantId: String) {
+        val helper = assistance ?: return
+        val text = chatQuestion()
+        onDismiss()
+        helper.askInChat(assistantId, text)
     }
 
     AlertDialog(
@@ -223,7 +267,6 @@ private fun EnrollmentDialog(
                 Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     busy?.let { HostProgress(it) }
                     notice?.let { HostMessage(it, error = true) }
-                    preparationNotice?.let { HostMessage(it, error = true) }
                 }
                 when {
                     ready -> HostMessage(R.string.host_ready_body)
@@ -240,15 +283,19 @@ private fun EnrollmentDialog(
                         if (needsDifferentServer(result.blockers) && onChooseAnotherServer != null) {
                             HostDialogButton(R.string.host_choose_other_server, onChooseAnotherServer, enabled = busy == null)
                         }
-                        if (canAskAssistant) {
-                            if (assistance != null && assistance.phoneAssistants.isNotEmpty()) {
-                                val analysisOnly = insufficientSpace || DalappHostBlocker.INSTALL_PATH_CONFLICT in result.blockers ||
-                                    offered.isEmpty()
-                                HostDialogButton(if (analysisOnly) R.string.host_request_analysis else R.string.host_request_assistance,
-                                    { choosingAssistant = true }, enabled = busy == null)
-                            } else HostMessage(R.string.host_no_phone_assistant)
+                        if (offered.isNotEmpty() && stuck == null && assistance != null) {
+                            HostDialogButton(R.string.host_fix_for_me, { confirmFix = true }, enabled = busy == null)
                         }
-                        preparationAdvice?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                        stuck?.let { problem ->
+                            HostMessage(problem.reason, error = true)
+                            problem.commands?.let { SelectionContainer { Text(it, fontFamily = FontFamily.Monospace) } }
+                        }
+                        if (canAskInChat) {
+                            HostDialogButton(R.string.host_ask_in_chat, {
+                                val only = assistance?.phoneAssistants?.keys?.singleOrNull()
+                                if (only != null) askInChat(only) else choosingAssistant = true
+                            }, enabled = busy == null)
+                        }
                         if (paired && !result.installed) HostMessage(R.string.host_paired_install_missing, error = true)
                         if (result.installed && !result.running) HostMessage(R.string.host_installed_not_running, error = true)
                         if (canEnroll) {
@@ -331,48 +378,17 @@ private fun EnrollmentDialog(
         properties = hostDialogProperties(busy != null),
     )
     if (choosingAssistant && assistance != null) {
-        HostPreparationAssistantPicker(assistance.phoneAssistants, config.name,
+        HostPreparationAssistantPicker(assistance.phoneAssistants,
             onDismiss = { choosingAssistant = false },
-            onChoose = { assistantId ->
-                choosingAssistant = false
-                val fingerprint = verifiedKey
-                if (fingerprint != null && result != null && canAskAssistant) {
-                    preparationNotice = null
-                    preparationAdvice = null
-                    run(R.string.host_assistance_thinking, R.string.host_assistance_failed) {
-                        val inspectionFacts = inspectionAdviceFacts(result.blockers,
-                            result.availableBytes.takeIf { !result.installed }, neededBytes)
-                        // Disk and path analysis use only the existing pinned inspection, never a directory listing.
-                        val facts = inspectionFacts.ifEmpty { assistance.diagnose(config, fingerprint) }
-                        val applicable = applicablePreparation(offered, facts)
-                        val advice = assistance.propose(assistantId, result.blockers.toSet(), applicable, facts)
-                        check(applicable.containsAll(advice.actions))
-                        if (advice.actions.isEmpty()) {
-                            refreshInspection(fingerprint)
-                            preparationAdvice = advice.advice
-                        } else proposed = HostPreparationProposal(fingerprint, advice)
-                    }
-                }
-            },
+            onChoose = { assistantId -> choosingAssistant = false; askInChat(assistantId) },
         )
     }
-    proposed?.takeIf { assistance != null }?.let { plan ->
-        HostPreparationApproval(config, plan.advice, onDismiss = { proposed = null }, onApprove = {
-            proposed = null
-            if (verifiedKey == plan.fingerprint && offered.containsAll(plan.advice.actions)) {
-                run(R.string.host_assistance_configuring, R.string.host_inspect_failed) {
-                    inspection = null
-                    applyAndReinspect(apply = {
-                        checkNotNull(assistance).apply(config, plan.fingerprint, plan.advice.actions, neededBytes)
-                    }, recheck = { completed ->
-                        if (!completed) preparationNotice = R.string.host_assistance_unconfirmed
-                        refreshInspection(plan.fingerprint)
-                    })
-                }
-            }
+    if (confirmFix && assistance != null) {
+        HostPreparationApproval(config, offered, onDismiss = { confirmFix = false }, onApprove = {
+            confirmFix = false
+            verifiedKey?.let { fix(it, offered) }
         })
-    }
-    if (confirmRecovery) {
+    }    if (confirmRecovery) {
         AlertDialog(
             onDismissRequest = { confirmRecovery = false },
             title = { Text(stringResource(R.string.host_recover)) },
@@ -405,19 +421,19 @@ private fun HostInspectionSummary(result: DalappHostInspection) {
         },
     )
     result.availableBytes?.let { HostMessage(R.string.host_inspection_space, it / (1024L * 1024L)) }
-    result.blockers.forEach { blocker ->
-        HostMessage(when (blocker) {
-            DalappHostBlocker.UNSUPPORTED_OS -> R.string.host_block_os
-            DalappHostBlocker.UNSUPPORTED_ARCHITECTURE -> R.string.host_block_arch
-            DalappHostBlocker.JAVA_17_REQUIRED -> R.string.host_block_java
-            DalappHostBlocker.USER_SYSTEMD_UNAVAILABLE -> R.string.host_block_systemd
-            DalappHostBlocker.LINGER_REQUIRED -> R.string.host_block_linger
-            DalappHostBlocker.REQUIRED_TOOLS_MISSING -> R.string.host_block_tools
-            DalappHostBlocker.INSTALL_PATH_CONFLICT -> R.string.host_block_conflict
-            DalappHostBlocker.DEPLOYMENT_PENDING -> R.string.host_block_deployment
-            DalappHostBlocker.UNSUPPORTED_DATA -> R.string.host_block_data
-        }, error = true)
-    }
+    result.blockers.forEach { HostMessage(blockerMessage(it), error = true) }
+}
+
+private fun blockerMessage(blocker: DalappHostBlocker): Int = when (blocker) {
+    DalappHostBlocker.UNSUPPORTED_OS -> R.string.host_block_os
+    DalappHostBlocker.UNSUPPORTED_ARCHITECTURE -> R.string.host_block_arch
+    DalappHostBlocker.JAVA_17_REQUIRED -> R.string.host_block_java
+    DalappHostBlocker.USER_SYSTEMD_UNAVAILABLE -> R.string.host_block_systemd
+    DalappHostBlocker.LINGER_REQUIRED -> R.string.host_block_linger
+    DalappHostBlocker.REQUIRED_TOOLS_MISSING -> R.string.host_block_tools
+    DalappHostBlocker.INSTALL_PATH_CONFLICT -> R.string.host_block_conflict
+    DalappHostBlocker.DEPLOYMENT_PENDING -> R.string.host_block_deployment
+    DalappHostBlocker.UNSUPPORTED_DATA -> R.string.host_block_data
 }
 
 @Composable

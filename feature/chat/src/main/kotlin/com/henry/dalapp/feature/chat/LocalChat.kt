@@ -983,19 +983,10 @@ class LocalChat(
     val setupRequest = MutableStateFlow<Pair<String, String>?>(null)
 
     /** The wizard sends the assistant's name and a bounded, non-credential inspection. */
-    suspend fun prepareHostEnvironment(
-        assistantId: String,
-        blockers: Set<com.henry.dalapp.env.DalappHostBlocker>,
-        offered: Set<com.henry.dalapp.env.DalappHostBlocker>,
-        diagnostics: Map<String, String>,
-    ): DeploymentAdvice {
+    /** Puts text in a phone assistant's input box for the owner to review; never sends it. */
+    fun prefillDraft(assistantId: String, text: String) {
         check(com.henry.dalapp.host.HostedId.parse(assistantId) == null)
-        val assistant = checkNotNull(repo.getConversation(assistantId)).also { check(it.isAssistant) }
-        val current = repo.preferences.settings.first()
-        val preset = checkNotNull(assistant.resolvePreset(repo.getProviderProfiles().flatMap { it.toPresets() }, current.defaultPresetId))
-        check(preset.model.isNotBlank())
-        return suggestHostPreparation(llmClient, preset.copy(reasoningLevel = assistant.reasoningLevel),
-            assistant.title, blockers, offered, diagnostics)
+        editor(assistantId).insert(text)
     }
 
     private suspend fun acceptHandoff(parent: ChatRun, item: Delegation, target: ConversationSummary, task: String): Boolean {

@@ -193,14 +193,6 @@ class MainActivity : ComponentActivity() {
         val availableGroupMembers = androidx.compose.runtime.remember(shellState.conversations, devices, phoneLabel, chatState.ready) {
             groupCandidates(shellState.conversations, devices.values, phoneLabel, chatState.ready)
         }
-        val assistance = com.henry.dalapp.feature.environment.HostSetupAssistance(
-            phoneAssistants = shellState.conversations.filter { it.isAssistant }.associate { it.id to it.title },
-            propose = { assistant, blockers, offered, diagnostics ->
-                val advice = chat.prepareHostEnvironment(assistant, blockers, offered, diagnostics)
-                com.henry.dalapp.feature.environment.HostPreparationAdvice(advice.actions, advice.advice)
-            },
-            repo = (application as DalappApplication).graph.storage,
-        )
         val toast by shell.toast.collectAsStateWithLifecycle()
         val updateCheckState by shell.updateChecker.checkState.collectAsStateWithLifecycle()
         val context = LocalContext.current
@@ -260,6 +252,11 @@ class MainActivity : ComponentActivity() {
             if (hosted == null) chat.selectConversation(id)
             shell.returnToChat()
         }
+        val assistance = com.henry.dalapp.feature.environment.HostSetupAssistance(
+            phoneAssistants = shellState.conversations.filter { it.isAssistant }.associate { it.id to it.title },
+            askInChat = { assistant, text -> chat.prefillDraft(assistant, text); openConversation(assistant) },
+            repo = (application as DalappApplication).graph.storage,
+        )
 
         fun returnToDraft(prepared: Boolean) {
             if (prepared) { selectedGroup = null; hosted = null; shell.returnToChat() }

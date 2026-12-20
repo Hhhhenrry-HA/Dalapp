@@ -388,7 +388,8 @@ private fun EnrollmentDialog(
             confirmFix = false
             verifiedKey?.let { fix(it, offered) }
         })
-    }    if (confirmRecovery) {
+    }
+    if (confirmRecovery) {
         AlertDialog(
             onDismissRequest = { confirmRecovery = false },
             title = { Text(stringResource(R.string.host_recover)) },

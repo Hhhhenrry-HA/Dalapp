@@ -56,7 +56,10 @@ data class HostDevice(
     val memorySyncFailed: Boolean = false,
     val extensions: Map<String, ServiceGrant> = emptyMap(),
     val memory: ServiceGrant? = null,
+    val outdated: Boolean = false,
 ) {
+    val needsUpgrade get() = outdated || unsupported.any { grants[it]?.shared == true }
+
     /** Only an unambiguous model in a confirmed service can be selected or delegated to. */
     fun models(profiles: List<ProviderProfile>): List<HostedModel> = profiles.flatMap { profile ->
         val grant = grants[profile.id]
@@ -100,7 +103,11 @@ private class PairedTransport(private val connection: DalappSshHost.RpcConnectio
         start.withLock {
             if (!verified) {
                 val raw = connection.rpc(buildJsonObject { put("action", "ping") }, 30_000L, admit)
-                if (raw["version"] != JsonPrimitive(HostWire.VERSION)) throw HostFailure("UNSUPPORTED")
+                if (raw["version"] != JsonPrimitive(HostWire.VERSION)) {
+                    val version = (raw["version"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+                    if (version != null && version in 1 until HostWire.VERSION) throw HostFailure("OUTDATED")
+                    throw HostFailure("UNSUPPORTED")
+                }
                 if (verifiedPing(raw).serverId != serverId) throw HostFailure("AUTH")
                 verified = true
             }
@@ -207,7 +214,7 @@ class HostFleet(
     }
 
     private fun Pairing.view(previous: HostDevice? = null) = HostDevice(sshId, name, serverId, paired, grants, user,
-        previous?.assistants ?: roster, previous?.online == true, previous?.unsupported.orEmpty(), previous?.memorySyncFailed == true, extensions, memory)
+        previous?.assistants ?: roster, previous?.online == true, previous?.unsupported.orEmpty(), previous?.memorySyncFailed == true, extensions, memory, previous?.outdated == true)
 
     private fun writePairing(row: Pairing) {
         check(!storageFailed.value)
@@ -309,7 +316,9 @@ class HostFleet(
     private suspend fun <T> reportFailure(id: String, syncing: Boolean = false, action: suspend () -> T): T = try { action() }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
-            if (syncing || e !is HostFailure || e.code == "AUTH") markOffline(id)
+            if (e is HostFailure && e.code == "OUTDATED") {
+                live.update { map -> map[id]?.let { map + (id to it.copy(online = false, outdated = true)) } ?: map }
+            } else if (syncing || e !is HostFailure || e.code == "AUTH") markOffline(id)
             throw e
         }
 
@@ -341,9 +350,9 @@ class HostFleet(
         } finally { zip.delete() }
     }
 
-    suspend fun enroll(config: SshEnvironmentConfig, key: String, selected: ProviderProfile, installed: Boolean,
+    suspend fun enroll(config: SshEnvironmentConfig, key: String, installed: Boolean,
         progress: (BackendInstallStep) -> Unit) = serial(config.id) {
-        require(selected.models.isNotEmpty() && repo.getProviderProfiles().single { it.id == selected.id } == selected)
+        require(repo.getProviderProfiles().any { it.models.isNotEmpty() })
         connections.exclusive(config.id) {
             markOffline(config.id)
             repo.useHostConnection(config) {
@@ -366,9 +375,8 @@ class HostFleet(
                 progress(BackendInstallStep.PAIR)
                 val request = HostRequest("pair", row.serverId, row.token)
                 decodeDalappReply(client.rpc(HostWire.json.encodeToJsonElement(request).jsonObject)).checkedFor(request)
-                val digest = providerDigest(selected)
-                val grant = row.grants[selected.id]?.change(digest) ?: ServiceGrant(1, digest)
-                persist(row.copy(paired = true, grants = row.grants + (selected.id to grant)))
+                // syncLocked shares all phone services except explicit removals.
+                persist(row.copy(paired = true))
             }
         }
         progress(BackendInstallStep.SYNC)
@@ -503,7 +511,7 @@ class HostFleet(
         val profiles = repo.getProviderProfiles().associateBy { it.id }
         val user = repo.hostUser().first().orEmpty()
         val values = if (row.extensions.values.any { it.shared }) extensionValues() else emptyMap()
-        val desired = row.copy(grants = row.grants.mapValues { (key, grant) -> grant.reconcile(profiles[key]) },
+        val desired = row.copy(grants = row.grants.syncProviders(profiles),
             extensions = row.extensions.mapValues { (key, grant) -> if (grant.shared) grant.change(values[key]?.let(::contentDigest)) else grant },
             user = row.user?.let { if (it.shared) it.change(contentDigest(user)) else it })
         if (desired != row) { persist(desired); row = desired }
@@ -581,7 +589,7 @@ class HostFleet(
             return withContext(Dispatchers.IO) {
                 loaded.await()
                 check(!storageFailed.value)
-                send(readOnly = true)
+                reportFailure(id) { send(readOnly = true) }
             }
         }
         require(request.action in setOf("create", "update", "delete", "send", "approve", "stop", "run",

@@ -88,6 +88,7 @@ internal fun CreateAssistantDialog(
                     !ready -> R.string.host_vps_loading
                     paired.isEmpty() -> R.string.host_setup_select
                     hostId == null -> null
+                    host?.outdated == true -> null
                     host?.online != true -> R.string.host_offline
                     models.isEmpty() -> R.string.host_no_model
                     else -> R.string.host_pick_model
@@ -98,6 +99,7 @@ internal fun CreateAssistantDialog(
                         Text(stringResource(com.henry.dalapp.feature.environment.R.string.host_setup))
                     }
                 }
+                if (host != null) com.henry.dalapp.feature.chat.HostedModelActions(fleet, host, !submitted)
                 if (host?.online == true) {
                     for (model in models) FilterChip(selected = modelId == model.id,
                         enabled = !submitted && !unknown, onClick = { modelId = model.id },

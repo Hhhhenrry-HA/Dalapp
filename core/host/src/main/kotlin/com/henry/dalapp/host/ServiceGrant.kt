@@ -30,3 +30,9 @@ fun providerDigest(profile: ProviderProfile): String = contentDigest(HostWire.js
 fun contentDigest(value: String): String = Base64.getEncoder().encodeToString(
     MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)),
 )
+
+/** A missing service joins automatically. A recorded removal is never an invitation to re-share. */
+fun Map<String, ServiceGrant>.syncProviders(profiles: Map<String, ProviderProfile>): Map<String, ServiceGrant> =
+    (keys + profiles.keys).associateWith { id ->
+        get(id)?.reconcile(profiles[id]) ?: ServiceGrant(1, providerDigest(profiles.getValue(id)))
+    }

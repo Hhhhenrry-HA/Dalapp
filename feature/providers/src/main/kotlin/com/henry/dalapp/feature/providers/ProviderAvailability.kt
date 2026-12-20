@@ -128,22 +128,22 @@ private fun ProviderAvailabilityDialog(fleet: HostFleet, profile: ProviderProfil
                             val grant = device.grants[profile.id]
                             val shared = grant?.shared == true
                             val stale = grant?.shared == true && grant.digest != digest
-                            val needsUpgrade = device.online && shared && !stale && profile.id in device.unsupported
+                            val needsUpgrade = device.outdated || device.online && shared && !stale && profile.id in device.unsupported
                             val needsSync = grant?.pending == true || stale
                             val progress = working?.takeIf { it.id == device.sshId }
                             val status = when {
                                 progress != null -> progress.change.progress
+                                needsUpgrade -> R.string.provider_host_needs_upgrade
                                 grant == null -> R.string.provider_host_not_shared
                                 !shared && grant.pending -> R.string.provider_host_pending_removal
                                 !shared -> R.string.provider_host_removed
-                                needsUpgrade -> R.string.provider_host_needs_upgrade
                                 needsSync && !device.online -> R.string.provider_host_pending_offline
                                 needsSync -> R.string.provider_host_pending
                                 else -> R.string.provider_host_synced
                             }
                             ProviderPanel {
                                 // Removal always remains available, even with a draft or an unsupported protocol.
-                                val canToggle = working == null && (shared || (!hasDraft && profile.models.isNotEmpty()))
+                                val canToggle = working == null && (shared || !hasDraft)
                                 Row(
                                     Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
                                         value = shared,

@@ -1,7 +1,7 @@
 <resources>
     <string name="provider_host_availability">可以在哪里使用</string>
     <string name="provider_host_phone">这部手机</string>
-    <string name="provider_host_local">本机 · 服务配置在这里编辑</string>
+    <string name="provider_host_local">在手机上编辑服务。保存后，地址、协议、模型和密钥会自动同步到已配对的服务器，手动关闭的除外。</string>
     <string name="provider_host_no_devices">还没有配对的服务器。可从工作区里的 SSH 服务器进入 Dalapp 安装和配对。</string>
     <string name="provider_host_storage_loading">正在读取服务器授权记录…</string>
     <string name="provider_host_storage_failed">无法读取服务器授权记录。为保护现有授权，目前不能更改共享或删除服务。</string>

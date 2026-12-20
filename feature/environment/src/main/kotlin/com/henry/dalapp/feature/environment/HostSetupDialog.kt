@@ -2,19 +2,13 @@ package com.henry.dalapp.feature.environment
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -24,12 +18,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -141,7 +133,6 @@ private fun EnrollmentDialog(
     var candidate by remember { mutableStateOf<String?>(null) }
     var verifiedKey by remember { mutableStateOf<String?>(null) }
     var inspection by remember { mutableStateOf<DalappHostInspection?>(null) }
-    var selectedId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf<Int?>(null) }
     var notice by remember { mutableStateOf<Int?>(null) }
     var confirmRecovery by remember { mutableStateOf(false) }
@@ -151,15 +142,14 @@ private fun EnrollmentDialog(
     var stuck by remember { mutableStateOf<HostPreparationStuck?>(null) }
     var choosingAssistant by remember { mutableStateOf(false) }
     val usableProfiles = profiles.filter { it.models.isNotEmpty() }
-    val selected = usableProfiles.firstOrNull { it.id == selectedId }
     val result = inspection
     val device = devices[config.id]
     val needsRecovery = result?.blockers?.contains(DalappHostBlocker.DEPLOYMENT_PENDING) == true
-    val confirmedModel = selected?.let { profile ->
-        device?.grants?.get(profile.id)?.let { it.shared && !it.pending && it.digest == providerDigest(profile) }
-    } == true
+    val confirmedModel = usableProfiles.any { profile ->
+        device?.grants?.get(profile.id)?.let { it.shared && !it.pending && it.digest == providerDigest(profile) } == true
+    }
     val ready = enrollmentReturned && device?.paired == true && device.online && confirmedModel
-    val incompatible = selectedId?.let { device?.unsupported?.contains(it) } == true
+    val incompatible = device?.paired == true && device.needsUpgrade && (enrollmentReturned || result?.running == true)
     val insufficientSpace = result != null && !result.installed &&
         hasInsufficientInstallSpace(result.availableBytes, neededBytes)
     val offered = result?.blockers?.let(::offeredPreparation).orEmpty().takeUnless { insufficientSpace }.orEmpty()
@@ -270,7 +260,7 @@ private fun EnrollmentDialog(
                 }
                 when {
                     ready -> HostMessage(R.string.host_ready_body)
-                    enrollmentReturned && incompatible -> HostMessage(R.string.host_setup_needs_upgrade)
+                    incompatible -> HostMessage(R.string.host_setup_needs_upgrade)
                     enrollmentReturned -> HostMessage(R.string.host_setup_waiting_sync)
                     verifiedKey == null -> {
                         val fingerprint = candidate
@@ -304,25 +294,7 @@ private fun EnrollmentDialog(
                                 HostMessage(R.string.host_services_empty)
                                 HostDialogButton(R.string.host_open_providers, onOpenProviders, enabled = busy == null)
                             } else {
-                                HostMessage(R.string.host_choose_service)
-                                Column(Modifier.selectableGroup()) {
-                                    usableProfiles.forEach { profile ->
-                                        Row(
-                                            Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(
-                                                selected = selectedId == profile.id,
-                                                enabled = busy == null,
-                                                role = Role.RadioButton,
-                                                onClick = { selectedId = profile.id },
-                                            ).padding(horizontal = 4.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            RadioButton(selected = selectedId == profile.id, onClick = null, enabled = busy == null)
-                                            Text(profile.effectiveName())
-                                        }
-                                    }
-                                }
-                                if (selected != null) HostMessage(R.string.host_install_key_destination)
+                                HostMessage(R.string.host_install_key_destination, profiles.filter { device?.grants?.get(it.id)?.shared != false }.joinToString("、") { it.effectiveName() })
                             }
                         }
                     }
@@ -340,6 +312,12 @@ private fun EnrollmentDialog(
                 val fingerprint = verifiedKey
                 when {
                     ready -> HostDialogButton(R.string.host_create, { onCreateHosted(config.id) })
+                    incompatible && !needsRecovery && notice == null -> HostDialogButton(R.string.host_upgrade, {
+                        run(R.string.host_upgrading, R.string.host_upgrade_failed) {
+                            fleet.upgrade(config.id)
+                            enrollmentReturned = true
+                        }
+                    })
                     enrollmentReturned -> HostDialogButton(R.string.host_manage, onManage)
                     fingerprint == null && candidate == null -> HostDialogButton(R.string.host_probe_fingerprint, {
                         run(R.string.host_probing_fingerprint, R.string.host_probe_failed) {
@@ -353,12 +331,12 @@ private fun EnrollmentDialog(
                     })
                     needsRecovery -> HostDialogButton(R.string.host_recover, { confirmRecovery = true })
                     !canEnroll || notice != null -> HostDialogButton(R.string.host_check_again, { inspect(fingerprint) })
-                    selected != null && result != null -> HostDialogButton(
+                    usableProfiles.isNotEmpty() && result != null -> HostDialogButton(
                         if (result.installed) R.string.host_confirm_pair else R.string.host_confirm_install,
                         {
                             run(R.string.host_enrolling, R.string.host_enroll_failed) {
                                 inspection = null // A retry always inspects again before choosing install or pair.
-                                fleet.enroll(config, fingerprint, selected, result.installed) { step ->
+                                fleet.enroll(config, fingerprint, result.installed) { step ->
                                     busy = when (step) {
                                         BackendInstallStep.UPLOAD -> R.string.host_step_upload
                                         BackendInstallStep.ACTIVATE -> R.string.host_step_activate

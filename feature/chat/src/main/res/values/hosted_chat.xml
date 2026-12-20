@@ -11,7 +11,7 @@
     <string name="hosted_chat_loading">正在查看服务器上的对话…</string>
     <string name="hosted_chat_offline">暂时联系不上服务器。助手可能仍在工作，重连后会继续查看。</string>
     <string name="hosted_chat_auth">服务器连接已失效，请到设备页重新连接。</string>
-    <string name="hosted_chat_unsupported">服务器版本不支持此操作，请到设备页升级。</string>
+    <string name="hosted_chat_unsupported">手机与服务器版本不兼容，请检查手机应用是否有更新。</string>
     <string name="hosted_chat_list_stale">对话已刷新，设备配置还未核对。</string>
     <string name="hosted_chat_changed">服务器上的状态已变化，请查看最新状态后再操作。</string>
     <string name="hosted_chat_edit_changed">助手设定已在别处修改。请关闭并重新打开编辑。</string>
@@ -20,7 +20,7 @@
     <string name="hosted_chat_model_missing">当前模型在这台设备上不可用，请选择已同步的模型。</string>
     <string name="hosted_chat_model">选择模型</string>
     <string name="hosted_chat_models_empty">还没有可用的已同步模型。</string>
-    <string name="hosted_chat_providers">去同步模型</string>
+    <string name="hosted_chat_providers">管理模型服务</string>
     <string name="hosted_chat_ready">空闲</string>
     <string name="hosted_chat_running">正在工作</string>
     <string name="hosted_chat_approving">等待确认</string>
@@ -53,4 +53,14 @@
     <string name="hosted_chat_cancel">取消</string>
     <string name="hosted_chat_close">关闭</string>
     <string name="hosted_chat_save">保存</string>
+    <string name="hosted_upgrade_reason">「%1$s」需要升级才能同步手机上的模型服务和密钥。升级会重启后端，可能中断正在运行的任务。</string>
+    <string name="hosted_upgrade">升级服务器</string>
+    <string name="hosted_upgrade_unknown">升级结果还不确定，请先在设备管理中检查并收尾，不要重复升级。</string>
+    <string name="hosted_host_changed">服务器指纹已变化，请在设备管理中核对身份。</string>
+    <string name="hosted_sync_failed">未能确认服务器已同步。请检查连接；如果刚才正在升级，请先到设备管理检查安装状态。</string>
+    <string name="hosted_sync_retry">重新连接并同步</string>
+    <string name="hosted_service_disabled">%1$s 已关闭同步：%2$s</string>
+    <string name="hosted_service_pending">%1$s 待同步：%2$s</string>
+    <string name="hosted_service_enable">恢复同步</string>
+    <string name="hosted_service_consent">把「%1$s」的地址、协议、模型和密钥同步到「%2$s」？以后保存的更改也会自动同步。</string>
 </resources>

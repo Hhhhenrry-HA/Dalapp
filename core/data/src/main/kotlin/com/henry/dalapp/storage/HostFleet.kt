@@ -246,7 +246,7 @@ class HostFleet(
         check(current?.paired == true && current.binding() == row.binding())
     }
 
-    private val readActions = setOf("download", "handoff", "tasks", "taskLog", "delegationRuns", "delegationLog")
+    private val readActions = setOf("download", "handoff", "tasks", "taskLog", "delegationRuns", "delegationLog", "groupRun")
 
     private suspend fun exchange(row: Pairing, req: HostRequest, readOnly: Boolean = false): HostReply {
         checkPairing(row)
@@ -574,7 +574,7 @@ class HostFleet(
             }
         }
         require(request.action in setOf("create", "update", "commands", "delete", "send", "approve", "stop", "run",
-            "schedule", "pauseTask", "resumeTask", "deleteTask", "cancelContinuations"))
+            "schedule", "pauseTask", "resumeTask", "deleteTask", "cancelContinuations", "groupSend", "groupDelete"))
         return serial(id) { reportFailure(id) { send(readOnly = false) } }
     }
 }

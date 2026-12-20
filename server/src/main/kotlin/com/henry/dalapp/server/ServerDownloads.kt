@@ -19,6 +19,7 @@ import java.util.Base64
 /** Serve the current workspace file, not a historical snapshot. Called under the idle owner's lock. */
 internal fun ServerStore.download(owner: String, request: HostFileRequest): HostReply {
     val missing = ServerEngine.error("FILE_UNAVAILABLE")
+    if (request.taskRunId.isNotEmpty() && !validUuid(request.taskRunId)) return missing
     val receipt = message(owner, request.receiptId, request.taskRunId) ?: return missing
     val path = serverWorkspaceOutputs(receipt).getOrNull(request.index) ?: return missing
     val parts = WorkspacePath.segments(path)?.takeIf { it.size <= 64 } ?: return missing

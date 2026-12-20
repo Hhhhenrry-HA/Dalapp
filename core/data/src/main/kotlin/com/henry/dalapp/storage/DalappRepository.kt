@@ -114,6 +114,7 @@ class DalappRepository internal constructor(
     private var assistantStorageOpened = false
     val taskStore: TaskStore = TaskStore(db, sshDao, writeMutex, ::removeJournalsLocked)
     val delegations = DelegationStore(db, writeMutex)
+    val groups = GroupStore(db, writeMutex, attachmentStore, ::deleteUnreferencedAttachments)
 
     companion object {
         fun create(
@@ -1008,19 +1009,19 @@ class DalappRepository internal constructor(
         }
         val attachments = LinkedHashMap<String, ByteArray>()
         val attachmentIds = HashMap<java.io.File, String>()
-        val portableConversations = convs.map { item ->
-            item.mapBackupAttachments { attachment ->
-                val file = attachmentStore.resolveOwned(attachment.localPath)
-                val id = file?.let { attachmentIds.getOrPut(it) {
-                    val bytes = it.readBytes()
-                    val digest = DalappBackupCodec.sha256Hex(bytes)
-                    val prior = attachments.putIfAbsent(digest, bytes)
-                    check(prior == null || prior.contentEquals(bytes)) { "备份包含冲突的附件" }
-                    digest
-                } }
-                attachment.copy(localPath = id.orEmpty())
-            }
+        fun portable(attachment: MessageAttachment): MessageAttachment {
+            val file = attachmentStore.resolveOwned(attachment.localPath)
+            val id = file?.let { attachmentIds.getOrPut(it) {
+                val bytes = it.readBytes()
+                val digest = DalappBackupCodec.sha256Hex(bytes)
+                val prior = attachments.putIfAbsent(digest, bytes)
+                check(prior == null || prior.contentEquals(bytes)) { "备份包含冲突的附件" }
+                digest
+            } }
+            return attachment.copy(localPath = id.orEmpty())
         }
+        val portableConversations = convs.map { it.mapBackupAttachments(::portable) }
+        val portableGroups = groups.snapshotLocked().map { it.mapAttachments(::portable) }
         DalappBackupPayload(
             conversations = portableConversations,
             profiles = readProfiles(includeSecrets),
@@ -1036,6 +1037,7 @@ class DalappRepository internal constructor(
             assistantMemories = assistantRows.keys.associateWith { memoryFor(it).snapshot() }.filterValues { it.isNotEmpty() },
             assistantHome = AssistantBackupHome(assistants.home()?.user.orEmpty()),
             sharedMemories = sharedMemory.sharedSnapshot(),
+            groups = portableGroups,
         )
       }
     }
@@ -1047,6 +1049,7 @@ class DalappRepository internal constructor(
                 throw BackupRestoreBusyException("有正在使用的 SSH 设备，请先关闭相关连接或停止任务。")
             }
             DalappBackupCodec.validate(payload)
+            groups.validateRestoreLocked(payload.groups)
             validateLocalBackupOwners(payload)
             validateBackupModelOwners(payload.profiles)
             openAssistantMemory()
@@ -1140,11 +1143,12 @@ class DalappRepository internal constructor(
             }
             target.path
         }
-        val restored = payload.copy(conversations = payload.conversations.map { item ->
-            item.mapBackupAttachments { attachment ->
-                if (attachment.localPath.isEmpty()) attachment else attachment.copy(localPath = attachmentPaths.getValue(attachment.localPath))
-            }
-        })
+        fun localAttachment(attachment: MessageAttachment): MessageAttachment = if (attachment.localPath.isEmpty()) attachment
+            else attachment.copy(localPath = attachmentPaths.getValue(attachment.localPath))
+        val restored = payload.copy(
+            conversations = payload.conversations.map { it.mapBackupAttachments(::localAttachment) },
+            groups = payload.groups.map { it.mapAttachments(::localAttachment) },
+        )
         val sharedRows = stageMemory(files, sharedMemory, payload.sharedMemories)
         val privateRows = workspaces.mapValues { (id, memory) ->
             stageMemory(files, memory, payload.assistantMemories[id].orEmpty())
@@ -1158,6 +1162,7 @@ class DalappRepository internal constructor(
         var settingsBefore: AppSettings? = null
         var settingsAfter: AppSettings? = null
         var settingsWritten = false
+        var droppedGroupAttachments = emptyList<MessageAttachment>()
         val newOwners = workspaces.keys.filterNot(assistantMemory::containsKey)
         try {
             preferences.update { current ->
@@ -1171,6 +1176,7 @@ class DalappRepository internal constructor(
             services.withServiceChanges({ restore(restored) }) {
                 db.withTransaction {
                     restoreRows(restored, workspaces)
+                    droppedGroupAttachments = groups.restoreLocked(restored.groups)
                     for ((id, rows) in privateRows) {
                         memoryDao.applyDocumentChanges(rows.map { it.path }, rows, workspaces.getValue(id).scope)
                     }
@@ -1201,6 +1207,7 @@ class DalappRepository internal constructor(
             throw e
         }
         applied.finish()
+        deleteUnreferencedAttachments(droppedGroupAttachments)
     }
 
     internal fun mergeRestoredSettings(current: AppSettings, payload: DalappBackupPayload): AppSettings {

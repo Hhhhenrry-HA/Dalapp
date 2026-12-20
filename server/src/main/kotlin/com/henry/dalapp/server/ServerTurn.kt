@@ -40,10 +40,12 @@ internal class ServerTurn(
         approvals: ApprovalRequester,
         onToolStart: () -> Unit,
         onDraft: (AgentMessage) -> Unit,
+        group: GroupTurn?,
         commit: suspend (AgentMessage) -> Unit,
     ): List<AgentMessage> {
         val id = assistant.id
-        val history = store.history(id, run.journal)
+        val history = if (group == null) store.history(id, run.journal)
+            else group.history(store.groupWork(id, run.groupId, run.id))
         val question = history.last()
         check(question.role == MessageRole.USER || (run.journal.isEmpty() && question.isDelegationEvent))
         currentCoroutineContext().ensureActive()
@@ -75,6 +77,7 @@ internal class ServerTurn(
                 skills = if (skills.isEmpty()) null else AssistantSkillTools(read = { key -> skills.singleOrNull { it.id == key } }),
                 assistantTools = { buildList {
                     commands.tool(assistant.commands, workspace)?.let { add(it) }
+                    if (group != null) add(group.tool())
                     if (run.journal.isEmpty()) {
                         addAll(handoffs.tools())
                         add(cancelContinuationsTool(cancelContinuations))
@@ -88,9 +91,12 @@ internal class ServerTurn(
                 home = DalappPrompts.Home.Server(sharedPending = shared?.pending == true), sharedDirectory = shared?.directory,
                 skillCatalog = if (model.supportsTools) SkillActivationProjector.buildCatalogPrompt(skills) else "")
 
-            return AgentRunner(adapter).run(model, base, history, registry, assistant.mode, approvals,
+            val prompt = group?.prompt(base, model.supportsTools) ?: base
+            return AgentRunner(adapter).run(model, prompt, history, registry, assistant.mode, approvals,
                 conversationId = run.journal.ifEmpty { id },
-                beforeRequest = { request -> compression.prepareRequest(request, commit) },
+                beforeRequest = { request ->
+                    if (group == null) compression.prepareRequest(request, commit) else group.prepare(request, compression, commit)
+                },
                 onStreamDraft = onDraft, onEvent = { event ->
                     when (event) {
                         is AgentRunEvent.AssistantCommitted -> commit(event.message)

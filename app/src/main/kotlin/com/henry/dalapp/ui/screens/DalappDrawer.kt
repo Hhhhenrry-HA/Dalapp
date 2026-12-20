@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -69,6 +70,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.agent.GroupThread
 import com.henry.dalapp.feature.chat.R as ChatR
 import com.henry.dalapp.feature.shell.ShellUiState
 import com.henry.dalapp.R
@@ -91,6 +93,10 @@ internal fun DalappDrawerContent(
     selectedHost: String?,
     updateAction: @Composable () -> Unit,
     onSelectConversation: (String) -> Unit,
+    groups: List<GroupThread>,
+    selectedGroup: String?,
+    onSelectGroup: (String) -> Unit,
+    onCreateGroup: () -> Unit,
     onCreateAssistant: () -> Unit,
     onPinConversation: (String) -> Unit,
     onDeleteConversation: (String) -> Unit,
@@ -123,15 +129,21 @@ internal fun DalappDrawerContent(
                         modifier = Modifier.padding(horizontal = 8.dp).semantics { heading() },
                     )
                 }
-                val newLabel = stringResource(ChatR.string.assistant_create_action)
-                FilledTonalIconButton(
-                    onClick = onCreateAssistant,
-                    enabled = localReady,
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = drawerFill(), contentColor = colors.onSurface),
-                    modifier = Modifier.size(DalappSpacing.TouchTarget),
-                ) {
-                    Icon(Icons.Rounded.Add,
-                        contentDescription = newLabel, modifier = Modifier.size(24.dp))
+                var createMenu by remember { mutableStateOf(false) }
+                Box {
+                    FilledTonalIconButton(
+                        onClick = { createMenu = true }, enabled = localReady,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = drawerFill(), contentColor = colors.onSurface),
+                        modifier = Modifier.size(DalappSpacing.TouchTarget),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.drawer_new), modifier = Modifier.size(24.dp))
+                    }
+                    DropdownMenu(expanded = createMenu, onDismissRequest = { createMenu = false }) {
+                        DropdownMenuItem(text = { Text(stringResource(ChatR.string.assistant_create_action)) },
+                            onClick = { createMenu = false; onCreateAssistant() })
+                        DropdownMenuItem(text = { Text(stringResource(ChatR.string.group_create)) },
+                            onClick = { createMenu = false; onCreateGroup() })
+                    }
                 }
             }
 
@@ -140,6 +152,7 @@ internal fun DalappDrawerContent(
                 activities = activities,
                 ready = localReady,
                 hosts = hosts.filter { it.paired }, selectedHost = selectedHost,
+                groups = groups, selectedGroup = selectedGroup, onSelectGroup = onSelectGroup,
                 onSelectConversation = onSelectConversation,
                 onPinConversation = onPinConversation,
                 onDeleteConversation = onDeleteConversation,
@@ -201,6 +214,9 @@ private fun ColumnScope.AssistantList(
     activities: Map<String, AssistantActivity>,
     ready: Boolean,
     hosts: List<com.henry.dalapp.storage.HostDevice>,
+    groups: List<GroupThread>,
+    selectedGroup: String?,
+    onSelectGroup: (String) -> Unit,
     selectedHost: String?,
     onSelectConversation: (String) -> Unit,
     onPinConversation: (String) -> Unit,
@@ -233,16 +249,36 @@ private fun ColumnScope.AssistantList(
             compareByDescending<com.henry.dalapp.storage.ConversationSummary> { it.pinned }.thenBy { it.title }.thenBy { it.id },
         )
     }
-    val current = state.currentConversation.takeIf { selectedHost == null }
+    val current = state.currentConversation.takeIf { selectedHost == null && selectedGroup == null }
     val motion = MaterialTheme.motionScheme
     LazyColumn(
         modifier = Modifier.weight(1f).padding(top = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        if (ready && assistants.isEmpty() && hosts.none { it.assistants.isNotEmpty() }) {
+        if (ready && assistants.isEmpty() && groups.isEmpty() && hosts.none { it.assistants.isNotEmpty() }) {
             item(key = "assistant-list-empty") {
                 Text(stringResource(R.string.assistant_drawer_empty), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(12.dp))
+            }
+        }
+        items(groups, key = { "group:${it.id}" }) { group ->
+            val profile = group.profile
+            if (profile != null) {
+                val selected = group.id == selectedGroup
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) drawerSelected() else Color.Transparent)
+                        .clickable(role = Role.Tab) { onSelectGroup(group.id) }.semantics { this.selected = selected }
+                        .heightIn(min = DalappSpacing.TouchTarget).padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(Icons.Rounded.Forum, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Column(Modifier.weight(1f)) {
+                        Text(profile.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(stringResource(ChatR.string.group_member_count, profile.members.size),
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
         }
         items(assistants, key = { "assistant:${it.id}" }) { conv ->

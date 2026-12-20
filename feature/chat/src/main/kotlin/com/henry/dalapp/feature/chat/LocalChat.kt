@@ -1,5 +1,8 @@
 package com.henry.dalapp.feature.chat
 import android.net.Uri
+import com.henry.dalapp.agent.GroupInput
+import com.henry.dalapp.agent.GroupTurn
+import com.henry.dalapp.agent.GroupOutput
 import com.henry.dalapp.agent.ContextBudget
 import com.henry.dalapp.session.TaskAlerts
 import com.henry.dalapp.tasks.ScheduledTask
@@ -178,6 +181,7 @@ class LocalChat(
 ) {
     private val scope = CoroutineScope(appScope.coroutineContext + Dispatchers.Main.immediate)
 
+    val groups = GroupChat(scope, repo, fleet, generation, host, messages, attachmentImporter, ::runGroupMember)
     private val settings = settingsState.settings
     private val activeConvId = session.activeConversationId
 
@@ -846,6 +850,7 @@ class LocalChat(
         persona: Persona, turn: ChatRun? = null,
         snapshots: WorkspaceImageSnapshot = WorkspaceImageSnapshot(repo.attachmentStore),
         approval: ApprovalMode = ApprovalMode.ASK,
+        group: GroupTurn? = null,
     ): ToolRegistry = assembleAssistantTools(
         preset = preset,
         workspace = AssistantToolWorkspace.Routed(env.tools),
@@ -856,7 +861,9 @@ class LocalChat(
         delivery = currentSettings.deliverResponse,
         assistantTools = { buildList {
             val owner = persona.id
-            if (turn?.delegation == null) {
+            if (group != null) {
+                add(group.tool())
+            } else if (turn?.delegation == null) {
                 addAll(scheduleTools(tasks, preset, approval, env.tools::publicTarget, owner))
                 add(UpdateProfileTool(persona.profile) { before, next -> repo.replaceProfile(owner, before, next) })
                 if (turn?.scheduled == null) add(setupHostTool { name ->
@@ -887,6 +894,53 @@ class LocalChat(
         } },
         mcp = mcp::agentTools,
     )
+
+    /** The group owns the transcript. Reuse this assistant's capabilities, never its private chat. */
+    private suspend fun runGroupMember(input: GroupInput, approvals: ApprovalRequester, draft: (String) -> Unit): GroupOutput {
+        val group = GroupTurn(input)
+        val owner = input.memberId
+        val id = input.thread.id
+        val anchor = input.thread.events.last().id
+        val target = checkNotNull(repo.getConversation(owner)?.takeIf { it.isAssistant && owner !in deleting })
+        val current = repo.preferences.settings.first().copy(deliverResponse = DeliverResponseConfig())
+        val profiles = repo.getProviderProfiles()
+        val preset = checkNotNull(target.resolvePreset(profiles.flatMap { it.toPresets() }, current.defaultPresetId))
+            .copy(reasoningLevel = target.reasoningLevel)
+        check(preset.model.isNotBlank())
+        val history = group.history(repo.groups.work(id, owner))
+        val env = environments.forStoredTurn(owner)
+        suspend fun save(message: AgentMessage) = withContext(NonCancellable) {
+            repo.groups.record(id, owner, anchor, message)
+        }
+        try {
+            val persona = persona(owner)
+            val images = history.flatMap { it.attachments }.filter { it.kind == AttachmentKind.IMAGE }.toMutableList()
+            val registry = toolsFor(preset, env, images, current, persona, approval = target.approvalMode, group = group)
+            val prompt = group.prompt(promptFor(history, preset, env, current, persona), preset.supportsTools)
+            val compression = compactor.newRun(current.autoCompactPercent, summaryPreset(current, preset, profiles),
+                repo::recordRequestLog) { active ->
+                host.update(GenerationProgress("group:$id", if (active) GenerationPhase.COMPACTING else GenerationPhase.GENERATING))
+            }
+            currentCoroutineContext().ensureActive()
+            save(group.question)
+            val produced = runner.run(preset, prompt, history, registry, target.approvalMode, approvals,
+                conversationId = "group-work:$id:$owner",
+                beforeRequest = { group.prepare(it, compression, ::save) },
+                onStreamDraft = { draft(it.content) },
+                onEvent = { event ->
+                    when (event) {
+                        is AgentRunEvent.AssistantCommitted -> save(event.message)
+                        is AgentRunEvent.ToolFinished -> {
+                            save(event.message)
+                            images.addAll(event.message.attachments.filter { it.kind == AttachmentKind.IMAGE })
+                        }
+                        is AgentRunEvent.RequestLogged -> repo.recordRequestLog(event.log)
+                        else -> Unit
+                    }
+                })
+            return group.result(produced)
+        } finally { withContext(NonCancellable + Dispatchers.IO) { env.close() } }
+    }
 
     private suspend fun requestFor(
         history: List<AgentMessage>, preset: ModelPreset, id: String, env: AssistantWorkspaces,

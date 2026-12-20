@@ -165,6 +165,12 @@ class MainActivity : ComponentActivity() {
         val devices by fleet.devices.collectAsStateWithLifecycle()
         val storageIssue by fleet.storageFailed.collectAsStateWithLifecycle()
         var hosted by rememberSaveable { mutableStateOf<String?>(null) }
+        var selectedGroup by rememberSaveable { mutableStateOf<String?>(null) }
+        var createGroup by rememberSaveable { mutableStateOf(false) }
+        val groups = chat.groups
+        val groupThreads by groups.threads.collectAsStateWithLifecycle()
+        val groupActivity by groups.activity.collectAsStateWithLifecycle()
+        val activeGroup = groupThreads.firstOrNull { it.id == selectedGroup }
         var initialHost by rememberSaveable { mutableStateOf<String?>(null) }
         val activeHost = com.henry.dalapp.host.HostedId.parse(hosted)
         val device = devices.values.singleOrNull { it.serverId == activeHost?.server && it.paired }
@@ -182,6 +188,10 @@ class MainActivity : ComponentActivity() {
         var createDialog by rememberSaveable { mutableStateOf(false) }
         var installingForDraft by rememberSaveable { mutableStateOf(false) }
         val phoneAssistants = shellState.conversations.associate { it.id to it.title }
+        val phoneLabel = stringResource(R.string.host_phone)
+        val availableGroupMembers = androidx.compose.runtime.remember(shellState.conversations, devices, phoneLabel, chatState.ready) {
+            groupCandidates(shellState.conversations, devices.values, phoneLabel, chatState.ready)
+        }
         val assistance = com.henry.dalapp.feature.environment.HostSetupAssistance(
             phoneAssistants = shellState.conversations.filter { it.isAssistant }.associate { it.id to it.title },
             propose = { assistant, blockers, offered, diagnostics ->
@@ -205,12 +215,19 @@ class MainActivity : ComponentActivity() {
         }
         val scope = rememberCoroutineScope()
         suspend fun openLocalRecord(id: String): Boolean {
+            groups.groupForNotification(id)?.let {
+                selectedGroup = it
+                hosted = null
+                shell.returnToChat()
+                return true
+            }
             var journal = false
             val opened = chat.openRecord(id) {
                 journal = true
                 shell.navigate(Route.TaskJournal(it))
             }
             if (opened && !journal) {
+                selectedGroup = null
                 hosted = null
                 shell.returnToChat()
             }
@@ -237,13 +254,14 @@ class MainActivity : ComponentActivity() {
         }
 
         val openConversation: (String) -> Unit = { id ->
+            selectedGroup = null
             hosted = com.henry.dalapp.host.HostedId.parse(id)?.key
             if (hosted == null) chat.selectConversation(id)
             shell.returnToChat()
         }
 
         fun returnToDraft(prepared: Boolean) {
-            if (prepared) { hosted = null; shell.returnToChat() }
+            if (prepared) { selectedGroup = null; hosted = null; shell.returnToChat() }
             else chat.showToast(context.getString(R.string.assistant_draft_needs_owner))
         }
 
@@ -255,6 +273,7 @@ class MainActivity : ComponentActivity() {
         }
         LaunchedEffect(creation) {
             if (creation == ChatViewModel.Creation.COMPLETE) {
+                selectedGroup = null
                 createDialog = false
                 hosted = null
                 shell.returnToChat()
@@ -273,6 +292,16 @@ class MainActivity : ComponentActivity() {
             onInstallBackend = { installingForDraft = true; shell.navigate(Route.Environments) },
         )
         val openCreate: () -> Unit = { initialHost = null; createDialog = true }
+        if (createGroup) com.henry.dalapp.feature.chat.GroupProfileDialog(
+            candidates = availableGroupMembers, initial = null, onClose = { createGroup = false },
+            onSave = { profile -> groups.create(profile) { id ->
+                createGroup = false
+                selectedGroup = id
+                hosted = null
+                shell.returnToChat()
+                scope.launch { drawerState.close() }
+            } },
+        )
         val createHosted: (String) -> Unit = {
             initialHost = it
             if (installingForDraft) {
@@ -285,7 +314,7 @@ class MainActivity : ComponentActivity() {
         val setup by chat.setupRequest.collectAsStateWithLifecycle()
         val savedDevices by fleet.servers.collectAsStateWithLifecycle()
         setup?.let { request ->
-            if (nav.current == Route.Chat && hosted == null &&
+            if (nav.current == Route.Chat && hosted == null && selectedGroup == null &&
                 chatState.currentConversation?.id == request.first && !createDialog) {
                 fun clear() { chat.setupRequest.compareAndSet(request, null) }
                 val selected = savedDevices.singleOrNull { it.name == request.second }
@@ -325,6 +354,14 @@ class MainActivity : ComponentActivity() {
                         activities = chatState.activities,
                         localReady = chatState.ready,
                         hosts = devices.values, selectedHost = hosted,
+                        groups = groupThreads, selectedGroup = selectedGroup,
+                        onSelectGroup = { id ->
+                            selectedGroup = id
+                            hosted = null
+                            shell.returnToChat()
+                            scope.launch { drawerState.close() }
+                        },
+                        onCreateGroup = { createGroup = true },
                         updateAction = {
                             val checker = shell.updateChecker
                             val install by checker.installState.collectAsStateWithLifecycle()
@@ -363,7 +400,15 @@ class MainActivity : ComponentActivity() {
             entryProvider = entryProvider {
                 entry<Route.Chat> {
                     chatDrawer {
-                        if (activeHost != null) {
+                        if (activeGroup != null) {
+                            androidx.compose.runtime.key(activeGroup.id) {
+                                com.henry.dalapp.feature.chat.GroupChatScreen(
+                                    thread = activeGroup, activity = groupActivity[activeGroup.id], candidates = availableGroupMembers,
+                                    groups = groups, onOpenDrawer = { scope.launch { drawerState.open() } },
+                                    onDeleted = { if (selectedGroup == activeGroup.id) selectedGroup = null },
+                                )
+                            }
+                        } else if (activeHost != null) {
                             androidx.compose.runtime.key(activeHost.key) {
                                 if (device != null) com.henry.dalapp.feature.chat.HostedChatScreen(
                                     fleet = fleet, sshId = device.sshId, assistantId = activeHost.assistant,
@@ -378,7 +423,7 @@ class MainActivity : ComponentActivity() {
                             }
                         } else {
                             fun displayedChat() = chatState.currentConversation?.id?.takeIf {
-                                chatState.ready && nav.current == Route.Chat && hosted == null &&
+                                chatState.ready && nav.current == Route.Chat && hosted == null && selectedGroup == null &&
                                     notificationTarget == null && !drawerState.isOpen && chat.isSelected(it)
                             }
                             val chatId = displayedChat()
@@ -401,6 +446,7 @@ class MainActivity : ComponentActivity() {
                         onSearch = chat::searchMessages,
                         onOpenConversation = openConversation,
                         onOpenHit = { hit ->
+                            selectedGroup = null
                             hosted = null
                             chat.openSearchHit(hit)
                             shell.returnToChat()

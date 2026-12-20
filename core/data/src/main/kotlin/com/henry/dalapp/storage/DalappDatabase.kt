@@ -19,6 +19,11 @@ import kotlinx.coroutines.flow.map
 
 internal const val DATABASE_VERSION = SERVICE_SPLIT_VERSION
 
+data class GroupJournalHead(val id: String, val lastMessageId: String?)
+
+private const val HIDDEN_JOURNALS = " FROM conversations c WHERE instr(c.id, :prefix) = 1 AND c.journalHomeKey IS NULL" +
+    " AND NOT EXISTS (SELECT 1 FROM local_assistants a WHERE a.conversationId = c.id) ORDER BY c.updatedAt DESC, c.id"
+
 @Dao
 interface ConversationDao {
     @Query("SELECT * FROM conversations WHERE id = :id LIMIT 1")
@@ -29,6 +34,13 @@ interface ConversationDao {
 
     @Query("SELECT * FROM conversations WHERE journalHomeKey=:home AND instr(id, 'handoff:')=1 ORDER BY createdAt DESC")
     suspend fun received(home: String): List<ConversationEntity>
+
+    @Query("SELECT c.id, (SELECT m.id FROM messages m WHERE m.conversationId = c.id ORDER BY m.position DESC LIMIT 1) " +
+        "AS lastMessageId" + HIDDEN_JOURNALS)
+    fun observeJournalHeads(prefix: String): Flow<List<GroupJournalHead>>
+
+    @Query("SELECT c.id" + HIDDEN_JOURNALS)
+    suspend fun journalIds(prefix: String): List<String>
 
     // The serialized tool name only widens the candidate set; search text is never matched against JSON.
     @Query(
@@ -169,6 +181,9 @@ interface RequestLogDao {
 
     @Query("DELETE FROM request_logs WHERE id NOT IN (SELECT id FROM request_logs ORDER BY createdAt DESC LIMIT 200)")
     suspend fun trimToLatest200()
+
+    @Query("DELETE FROM request_logs WHERE instr(conversationId, :prefix) = 1")
+    suspend fun deleteGroupRequests(prefix: String)
 
     @Query("DELETE FROM request_logs")
     suspend fun clearAll()

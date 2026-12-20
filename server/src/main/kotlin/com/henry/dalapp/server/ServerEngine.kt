@@ -53,6 +53,8 @@ internal class ServerEngine(
     suspend fun request(req: HostRequest): HostReply {
         if (req.version != HostWire.VERSION) return error("UNSUPPORTED")
         if (req.delegationSource != null && req.action != "send") return error("INVALID")
+        if (req.group != null && req.action != "groupSend" || req.groupId.isNotEmpty() &&
+            req.action !in setOf("groupSend", "groupRun", "groupDelete", "stop", "approve")) return error("INVALID")
         if (req.action == "ping") return info()
         if (!sharing.authenticate(req)) return error("AUTH")
         val reply = when (req.action) {
@@ -66,13 +68,13 @@ internal class ServerEngine(
             "create" -> create(req)
             "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask",
             "chat", "download", "commands", "handoff", "run", "update", "delete", "send", "approve", "stop",
-            "delegationLog", "delegationRuns", "cancelContinuations" -> {
+            "delegationLog", "delegationRuns", "cancelContinuations", "groupSend", "groupRun", "groupDelete" -> {
                 val lane = assistants[req.assistantId] ?: return error("NOT_FOUND")
                 if (req.action == "delete") {
                     try { lane.delete() } finally {
                         if (lane.view == null) assistants.remove(req.assistantId, lane)
                     }
-                } else if (req.action in setOf("chat", "delegationLog") && req.waitMillis > 0) {
+                } else if (req.action in setOf("chat", "delegationLog", "groupRun") && req.waitMillis > 0) {
                     if (!subscriptions.tryAcquire()) return error("BUSY")
                     try { lane.request(req) } finally { subscriptions.release() }
                 } else lane.request(req)

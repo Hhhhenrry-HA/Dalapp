@@ -10,6 +10,7 @@ import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostTask
 import com.henry.dalapp.host.HostWire
+import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.server.ServerEngine.Companion.APPROVAL
 import com.henry.dalapp.server.ServerEngine.Companion.FAILED
 import com.henry.dalapp.server.ServerEngine.Companion.INTERRUPTED
@@ -50,7 +51,8 @@ internal class AssistantLane(
     private val activeWaiting = linkedSetOf<String>()
     @Volatile private var pendingContinuations = 0
 
-    fun clientView(profile: HostAssistant): HostAssistant = profile.copy(pendingContinuations = pendingContinuations)
+    fun clientView(profile: HostAssistant): HostAssistant = profile.copy(pendingContinuations = pendingContinuations,
+        active = profile.active?.let { if (it.isGroup) HostRun(it.id, RUNNING, groupId = it.groupId) else it })
 
     /** Holding the lane lock. A turn still finishing its own reply counts as one pending group. */
     private fun continuationsChanged() {
@@ -85,6 +87,7 @@ internal class AssistantLane(
 
     suspend fun request(req: HostRequest): HostReply {
         if (req.action == "chat" || req.action == "delegationLog") return chat(req)
+        if (req.action == "groupRun") return groupRun(req)
         if (req.action == "commands") return changeCommands(req.commands ?: return error("INVALID"))
         return mutex.withLock {
             val current = currentView() ?: return error("NOT_FOUND")
@@ -104,10 +107,19 @@ internal class AssistantLane(
                 }
                 "update" -> update(current, req)
                 "send" -> send(current, req)
+                "groupSend" -> groupSend(current, req)
+                "groupDelete" -> {
+                    if (!validUuid(req.groupId)) return error("INVALID")
+                    if (current.active?.groupId == req.groupId) return error("BUSY")
+                    store.deleteGroup(id, req.groupId)
+                    changed()
+                    HostReply(true)
+                }
                 "approve" -> approve(current, req)
                 "run", "stop" -> {
                     val active = current.active?.takeIf { it.id == req.runId }
                     val run = active ?: store.runState(id, req.runId) ?: return error("NOT_FOUND")
+                    if (run.groupId != req.groupId || run.isGroup && req.action == "run") return error("NOT_FOUND")
                     if (req.action == "stop") {
                         resumes.remove(req.runId)
                         continuationsChanged()
@@ -241,6 +253,7 @@ internal class AssistantLane(
         if (source != null && (source.device != DelegationDevice.PHONE || source.delegationId != req.runId ||
                 !validUuid(source.assistantId) || !ResidentProfile.validName(source.assistantName) ||
                 source.assistantName != source.assistantName.trim())) return error("INVALID")
+        if (store.groupKey(id, req.runId) != null) return error("INVALID")
         store.run(id, req.runId)?.let { previous ->
             if (previous.question.role != MessageRole.USER || previous.state.taskId.isNotEmpty() || previous.question.content != req.text ||
                 previous.question.delegationSource != source || previous.state.issuer != source?.assistantName.orEmpty() ||
@@ -253,6 +266,50 @@ internal class AssistantLane(
         if (current.modelId != req.modelId || current.mode != req.mode || current.commands != req.commands) return error("STALE")
         return start(current, HostRun(req.runId, RUNNING, delegationTitle = req.delegationTitle),
             req.text, req.modelGrant, source = source)
+    }
+
+    private fun groupSend(current: HostAssistant, req: HostRequest): HostReply {
+        if (!validUuid(req.runId) || req.text.isNotEmpty() || req.task != null || req.delegationTitle.isNotEmpty()) return error("INVALID")
+        val input = req.group ?: return error("INVALID")
+        input.validateFor(req.groupId, HostedId(req.serverId, id).key)?.let { return error(it) }
+        val digest = input.snapshotDigest() ?: return error("REQUEST_TOO_LARGE")
+        val group = input.thread.id
+        store.groupKey(id, req.runId)?.let { previous ->
+            if (previous.groupId == null) return error("NOT_FOUND")
+            if (previous.groupId != group || previous.digest != digest) return error("INVALID")
+            return HostReply(true, run = current.active?.takeIf { it.id == req.runId }
+                ?: checkNotNull(store.runState(id, req.runId)))
+        }
+        if (store.runState(id, req.runId) != null) return error("INVALID")
+        if (current.active != null) return error("BUSY")
+        if (current.modelId != req.modelId || current.mode != req.mode || current.commands != req.commands) return error("STALE")
+        val indices = input.thread.events.withIndex().associate { (index, event) -> event.id to index }
+        var index = 0
+        for (anchor in store.groupAnchors(id, group)) {
+            val next = indices[anchor] ?: return error("STALE_GROUP_HISTORY")
+            if (next < index) return error("STALE_GROUP_HISTORY")
+            index = next
+        }
+        val prepared = GroupTurn(input)
+        if (store.groupQuestionUsed(id, prepared.question.id)) return error("STALE")
+        return start(current, HostRun(req.runId, RUNNING, groupId = group, startedAt = System.currentTimeMillis()), "",
+            req.modelGrant, group = prepared, groupDigest = digest)
+    }
+
+    private suspend fun groupRun(req: HostRequest): HostReply {
+        if (!validUuid(req.groupId) || !validUuid(req.runId) || req.after != null || req.before != null ||
+            req.waitMillis !in 0..HostWire.MAX_WAIT_MILLIS || req.waitMillis > 0 && req.changeToken.isEmpty()) return error("INVALID")
+        if (req.waitMillis > 0 && changes.value == req.changeToken &&
+            view?.active?.let { it.groupId == req.groupId && it.id == req.runId } == true) {
+            withTimeoutOrNull(req.waitMillis.toLong()) { changes.first { it != req.changeToken } }
+        }
+        return mutex.withLock {
+            val current = currentView() ?: return error("NOT_FOUND")
+            val active = current.active?.takeIf { it.id == req.runId }
+            val run = (active ?: store.runState(id, req.runId))?.takeIf { it.groupId == req.groupId }
+                ?: return error("NOT_FOUND")
+            HostReply(true, run = run, changeToken = changes.value, draft = if (active != null) draft?.displayDraft() else null)
+        }
     }
 
     /** No inference while waiting. All flagged peers in the same issuing turn must have a terminal receipt. */
@@ -322,9 +379,11 @@ internal class AssistantLane(
     private fun start(current: HostAssistant, initial: HostRun, text: String, grant: HostModelGrant?,
         task: HostTask? = null, source: DelegationSource? = null, sender: String? = null,
         continuation: AgentMessage? = null, origin: String = initial.id,
-        expected: ServerTurn.Permissions? = null): HostReply {
+        expected: ServerTurn.Permissions? = null, group: GroupTurn? = null, groupDigest: String? = null): HostReply {
         check(continuation == null || task == null && source == null)
-        val question = continuation ?: AgentMessage(role = MessageRole.USER, content = text, delegationSource = source)
+        check((group != null) == initial.isGroup && (groupDigest != null) == initial.isGroup)
+        check(group == null || task == null && source == null && sender == null && continuation == null)
+        val question = group?.question ?: continuation ?: AgentMessage(role = MessageRole.USER, content = text, delegationSource = source)
         val run = initial.copy(issuer = source?.assistantName.orEmpty(), startedAt = when {
             source != null -> store.nextDelegationStart(id, System.currentTimeMillis())
             else -> initial.startedAt
@@ -333,12 +392,13 @@ internal class AssistantLane(
             scope.ensureActive()
             val permissions = turn.permissions(config)
             check(expected == null || expected == permissions)
-            store.begin(id, question, run, task, sender)
+            if (group == null) store.begin(id, question, run, task, sender)
+            else store.beginGroup(id, question, run, group.input.thread.events.last().id, checkNotNull(groupDigest))
             stopRequested = false
             publish(current.copy(active = run))
             // Enter try/finally now, even if stop/revoke arrives before the worker is dispatched.
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                execute(current, config, model, checkNotNull(grant), run, origin, permissions)
+                execute(current, config, model, checkNotNull(grant), run, origin, permissions, group)
             }.also { job = it }
         }
         return failure ?: HostReply(true, run = run)
@@ -347,7 +407,7 @@ internal class AssistantLane(
     private fun approve(current: HostAssistant, req: HostRequest): HostReply {
         val answer = pending ?: return error("STALE")
         val run = current.active ?: return error("STALE")
-        if (stopRequested || job?.isActive != true || run.id != req.runId || run.approvalId != req.approvalId) return error("STALE")
+        if (stopRequested || job?.isActive != true || run.id != req.runId || run.groupId != req.groupId || run.approvalId != req.approvalId) return error("STALE")
         val next = run.withoutApproval().copy(status = RUNNING)
         store.publish(id, next)
         publish(current.copy(active = next))
@@ -379,19 +439,20 @@ internal class AssistantLane(
     }
 
     private suspend fun execute(profile: HostAssistant, config: ServerConfig, model: ModelPreset, grant: HostModelGrant,
-        admitted: HostRun, origin: String, permissions: ServerTurn.Permissions) {
+        admitted: HostRun, origin: String, permissions: ServerTurn.Permissions, group: GroupTurn?) {
         val handoffs = ServerHandoffs(profile, lanes, store, sharing)
         var status = INTERRUPTED
         var detail = INTERRUPTED_DETAIL
         var toolStarted = false
         var unconfirmed = false
         var failedCheckpoint: AgentMessage? = null
+        var groupOutput: GroupOutput? = null
         try {
             mutex.withLock { currentCoroutineContext().ensureActive() } // Admission has published the job and lease.
             val produced = turn.run(profile, config, model, admitted, handoffs, { mutex.withLock { cancelContinuations() } }, approvals, { toolStarted = true }, { stream ->
                 draft = stream
                 if (admitted.taskId.isEmpty()) changed()
-            }) { message ->
+            }, group) { message ->
                 // Do not discard a receipt just because stop arrived between execution and commit.
                 withContext(NonCancellable) {
                     mutex.withLock {
@@ -419,13 +480,18 @@ internal class AssistantLane(
                     }
                 }
             }
-            val answer = produced.lastOrNull { it.role == MessageRole.ASSISTANT }?.let {
-                DeliverResponseProtocol.readableText(it, ToolReceipts(produced))
-            }.orEmpty()
-            when {
-                unconfirmed -> Unit
-                answer.isBlank() -> { status = FAILED; detail = "助手没有返回可读结果。" }
-                else -> { status = SUCCEEDED; detail = answer }
+            if (!unconfirmed) {
+                if (group != null) {
+                    groupOutput = group.result(produced).takeIf { it.validFor(group.input) }
+                    status = if (groupOutput == null) FAILED else SUCCEEDED
+                    detail = if (groupOutput == null) "助手没有返回有效的群聊发言。" else ""
+                } else {
+                    val answer = produced.lastOrNull { it.role == MessageRole.ASSISTANT }?.let {
+                        DeliverResponseProtocol.readableText(it, ToolReceipts(produced))
+                    }.orEmpty()
+                    status = if (answer.isBlank()) FAILED else SUCCEEDED
+                    detail = answer.ifBlank { "助手没有返回可读结果。" }
+                }
             }
         } catch (_: CancellationException) {
             // Distinguish a requested stop from revocation inside the commit boundary.
@@ -457,7 +523,8 @@ internal class AssistantLane(
                         detail = INTERRUPTED_DETAIL
                     }
                     try {
-                        store.finishRun(id, active, status, detail, draft, failedCheckpoint.takeIf { status == FAILED })
+                        val finished = active.copy(groupOutput = groupOutput.takeIf { status == SUCCEEDED })
+                        store.finishRun(id, finished, status, detail, draft, failedCheckpoint.takeIf { status == FAILED })
                         if (status == SUCCEEDED && activeWaiting.isNotEmpty()) resumes[admitted.id] =
                             ResumeGroup(activeWaiting.toList(), profile, grant, origin, permissions)
                         publish(latest.copy(active = null))

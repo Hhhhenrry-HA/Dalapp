@@ -1,6 +1,8 @@
 package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.GroupWork
+import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.delegationResultId
 import com.henry.dalapp.agent.delegationResultMessage
 import kotlinx.serialization.json.JsonObject
@@ -22,7 +24,7 @@ import java.sql.ResultSet
 import java.util.UUID
 
 private const val PAGE_BYTES = 3 * 1024 * 1024
-private const val SCHEMA = 3
+private const val SCHEMA = 4
 private const val APPLICATION_ID = 0x44414c50 // DALP
 
 internal data class Revision<T>(val revision: Long, val item: T?)
@@ -46,6 +48,7 @@ internal data class ServerConfig(
 }
 
 internal data class StoredRun(val state: HostRun, val question: AgentMessage)
+internal data class GroupRunKey(val groupId: String?, val digest: String?)
 internal data class MessagePage(
     val rows: List<AgentMessage>, val first: Long, val last: Long, val earlier: Boolean, val later: Boolean,
 )
@@ -81,8 +84,12 @@ internal class ServerStore(root: Path) : AutoCloseable {
         db = DriverManager.getConnection(url)
         try {
             if (fresh) initialize() else {
-                check(db.query("PRAGMA application_id") { it.getInt(1) }.single() == APPLICATION_ID &&
-                    db.query("PRAGMA user_version") { it.getInt(1) }.single() == SCHEMA) { "Unsupported server storage" }
+                check(db.query("PRAGMA application_id") { it.getInt(1) }.single() == APPLICATION_ID) { "Unsupported server storage" }
+                when (db.query("PRAGMA user_version") { it.getInt(1) }.single()) {
+                    3 -> transaction { createGroupWork() }
+                    SCHEMA -> Unit
+                    else -> error("Unsupported server storage")
+                }
             }
             restrict(file, "rw-------")
             check(db.query("PRAGMA journal_mode=WAL") { it.getString(1) }.single().equals("wal", ignoreCase = true))
@@ -101,7 +108,6 @@ internal class ServerStore(root: Path) : AutoCloseable {
     private fun initialize() = transaction {
         createStatement().use { sql ->
             sql.execute("PRAGMA application_id=$APPLICATION_ID")
-            sql.execute("PRAGMA user_version=$SCHEMA")
             sql.execute("""CREATE TABLE device(singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL,
                 token TEXT NOT NULL, user TEXT NOT NULL, user_revision INTEGER NOT NULL)""")
             sql.execute("""CREATE TABLE sharing(kind TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -123,7 +129,18 @@ internal class ServerStore(root: Path) : AutoCloseable {
             sql.execute("CREATE UNIQUE INDEX active_run ON runs(owner) WHERE active=1")
             sql.execute("CREATE INDEX task_runs ON runs(owner,json_extract(state,'$.startedAt') DESC) WHERE json_extract(state,'$.taskId')<>''")
         }
+        createGroupWork()
         change("INSERT INTO device VALUES (1,?,'','',0)", UUID.randomUUID().toString())
+    }
+
+    /** A run is ordered by local admission, not by device clocks. A deleted row retains only its routing key. */
+    private fun Connection.createGroupWork() = createStatement().use { sql ->
+        sql.execute("""CREATE TABLE group_work(owner TEXT NOT NULL REFERENCES assistants(id), id TEXT NOT NULL,
+            group_id TEXT, anchor TEXT, digest TEXT, PRIMARY KEY(owner,id),
+            CHECK((group_id IS NULL AND anchor IS NULL AND digest IS NULL) OR
+                (group_id IS NOT NULL AND anchor IS NOT NULL AND digest IS NOT NULL)))""")
+        sql.execute("CREATE INDEX group_work_route ON group_work(owner,group_id)")
+        sql.execute("PRAGMA user_version=$SCHEMA")
     }
 
     @Synchronized fun config(): ServerConfig = db.query("SELECT * FROM device WHERE singleton=1") { row ->
@@ -176,6 +193,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
             AND NOT EXISTS(SELECT 1 FROM runs WHERE owner=? AND active=1)""", id, id)
         update("DELETE FROM tasks WHERE owner=?", id)
         update("DELETE FROM messages WHERE owner=?", id)
+        update("DELETE FROM group_work WHERE owner=?", id)
     }
 
     @Synchronized fun activeRuns() = db.query("SELECT owner,state FROM runs WHERE active=1") {
@@ -197,7 +215,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
     ) { HostWire.json.decodeFromString<AgentMessage>(it.getString(1)) }.singleOrNull()
 
     fun begin(owner: String, question: AgentMessage, run: HostRun, task: HostTask? = null, sender: String? = null) = transaction {
-        check((task?.id ?: "") == run.taskId)
+        check(run.groupId.isEmpty() && (task?.id ?: "") == run.taskId)
         val source = question.delegationSource
         check(run.issuer == source?.assistantName.orEmpty())
         check(source == null || (task == null && source.delegationId == run.id))
@@ -214,6 +232,42 @@ internal class ServerStore(root: Path) : AutoCloseable {
         }
         append(owner, question, run.journal)
         change("INSERT INTO runs VALUES (?,?,?,?,1,?)", owner, run.id, question.id, HostWire.json.encodeToString(run), sender)
+    }
+
+    fun beginGroup(owner: String, question: AgentMessage, run: HostRun, anchor: String, digest: String) = transaction {
+        check(run.isGroup && run.taskId.isEmpty() && run.issuer.isEmpty() && run.groupOutput == null)
+        check(question.role == MessageRole.USER && question.attachments.isEmpty())
+        append(owner, question, run.journal)
+        change("INSERT INTO runs VALUES (?,?,?,?,1,NULL)", owner, run.id, question.id, HostWire.json.encodeToString(run))
+        change("INSERT INTO group_work(owner,id,group_id,anchor,digest) VALUES (?,?,?,?,?)", owner, run.id, run.groupId, anchor, digest)
+    }
+
+    @Synchronized fun groupKey(owner: String, id: String) = db.query(
+        "SELECT group_id,digest FROM group_work WHERE owner=? AND id=?", owner, id,
+    ) { GroupRunKey(it.getString(1), it.getString(2)) }.singleOrNull()
+
+    @Synchronized fun groupQuestionUsed(owner: String, question: String) = db.query(
+        "SELECT 1 FROM messages WHERE owner=? AND id=?", owner, question,
+    ) { true }.isNotEmpty()
+
+    @Synchronized fun groupAnchors(owner: String, group: String) = db.query(
+        "SELECT anchor FROM group_work WHERE owner=? AND group_id=? ORDER BY rowid", owner, group,
+    ) { it.getString(1) }
+
+    fun groupWork(owner: String, group: String, excluding: String): List<GroupWork> = DriverManager.getConnection(url).use { read ->
+        read.query("""SELECT w.id,w.anchor,m.body FROM group_work w JOIN messages m
+            ON m.owner=w.owner AND m.journal=? || w.id
+            WHERE w.owner=? AND w.group_id=? AND w.id<>? ORDER BY w.rowid,m.seq""",
+            GROUP_JOURNAL_PREFIX, owner, group, excluding,
+        ) { Triple(it.getString(1), it.getString(2), HostWire.json.decodeFromString<AgentMessage>(it.getString(3))) }
+            .groupBy { it.first }.values.map { rows -> GroupWork(rows.first().second, rows.map { it.third }) }
+    }
+
+    fun deleteGroup(owner: String, group: String) = transaction {
+        update("""DELETE FROM messages WHERE owner=? AND journal IN
+            (SELECT ? || id FROM group_work WHERE owner=? AND group_id=?)""", owner, GROUP_JOURNAL_PREFIX, owner, group)
+        // Removing the private question cascades to the run (including its returned output).
+        update("UPDATE group_work SET group_id=NULL,anchor=NULL,digest=NULL WHERE owner=? AND group_id=?", owner, group)
     }
 
     /** Keep an approval's preview and capability ID in memory only. A restart invalidates both. */
@@ -394,7 +448,13 @@ internal class ServerStore(root: Path) : AutoCloseable {
 }
 
 /** Only owner questions and continuations share the main conversation. */
-internal val HostRun.journal: String get() = if (taskId.isEmpty() && issuer.isEmpty()) "" else id
+internal val HostRun.journal: String get() = when {
+    isGroup -> GROUP_JOURNAL_PREFIX + id
+    taskId.isEmpty() && issuer.isEmpty() -> ""
+    else -> id
+}
+internal val HostRun.isGroup get() = groupId.isNotEmpty()
+private const val GROUP_JOURNAL_PREFIX = "group:"
 
 internal data class DelegationRunPage(val rows: List<HostRun>, val earlier: Boolean, val later: Boolean)
 

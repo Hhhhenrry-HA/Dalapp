@@ -3,13 +3,17 @@ package com.henry.dalapp.host
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.DelegationSource
+import com.henry.dalapp.agent.GroupInput
+import com.henry.dalapp.agent.GroupOutput
 import com.henry.dalapp.agent.ProviderProfile
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /** Sequential request/reply frames per SSH exec. Only ping is public. */
 object HostWire {
-    const val VERSION = 5
+    const val VERSION = 6
+    // Reserve room in the SSH frame for admission metadata and credentials.
+    const val MAX_GROUP_INPUT_BYTES = 3 * 1024 * 1024
     const val MAX_WAIT_MILLIS = 12_000
     val json = Json { encodeDefaults = true }
 }
@@ -45,6 +49,8 @@ data class HostRequest(
     val commands: HostCommands? = null,
     val modelGrant: HostModelGrant? = null,
     val memory: MemoryPage? = null,
+    val group: GroupInput? = null,
+    val groupId: String = "",
 ) {
     override fun toString() = "HostRequest(action=$action)"
 }
@@ -116,4 +122,6 @@ data class HostRun(
     val taskTitle: String = "",
     val startedAt: Long = 0,
     val delegationTitle: String = "",
+    val groupId: String = "",
+    val groupOutput: GroupOutput? = null,
 )

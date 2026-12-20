@@ -1,0 +1,285 @@
+package com.henry.dalapp.storage
+
+import androidx.room.withTransaction
+import com.henry.dalapp.agent.AgentJson
+import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.GroupEvent
+import com.henry.dalapp.agent.GroupProfile
+import com.henry.dalapp.agent.GroupHistory
+import com.henry.dalapp.agent.isValid
+import com.henry.dalapp.agent.GroupThread
+import com.henry.dalapp.agent.GroupWork
+import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.MessageRole
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import java.util.UUID
+
+private const val GROUP = "group:"
+private const val WORK = "group-work:"
+private const val PENDING = "group-pending:"
+internal fun isGroupJournal(id: String): Boolean = id.startsWith(GROUP) || id.startsWith(WORK) || id == PENDING
+private fun validGroupId(id: String) = runCatching { UUID.fromString(id).toString() }.getOrNull() == id
+private fun publicJournal(id: String) = GROUP + id.also { require(validGroupId(it)) }
+private fun workPrefix(id: String) = "$WORK${id.also { require(validGroupId(it)) }}:"
+private fun workJournal(id: String, memberId: String) = workPrefix(id) + memberId
+
+@Serializable
+data class GroupBackupItem(
+    val id: String,
+    val events: List<GroupEvent>,
+    val work: Map<String, List<GroupWorkRecord>> = emptyMap(),
+) {
+    internal fun attachments(): Sequence<MessageAttachment> = events.asSequence().flatMap { it.attachments } +
+        work.values.asSequence().flatten().flatMap { it.message.attachments }
+
+    internal fun mapAttachments(transform: (MessageAttachment) -> MessageAttachment): GroupBackupItem = copy(
+        events = events.map { it.copy(attachments = it.attachments.map(transform)) },
+        work = work.mapValues { (_, rows) -> rows.map { it.copy(message = it.message.copy(
+            attachments = it.message.attachments.map(transform), isStreaming = false,
+        )) } },
+    )
+}
+
+@Serializable
+data class GroupWorkRecord(val after: String, val message: AgentMessage)
+
+/** Admission/stop reconciliation, not a runnable turn and not portable to another installation. */
+@Serializable
+data class PendingGroupRun(
+    val groupId: String,
+    val memberId: String,
+    val runId: String,
+    val triggerId: String,
+    val stopping: Boolean = false,
+)
+
+internal fun GroupBackupItem.valid(): Boolean {
+    if (!validGroupId(id) || events.isEmpty()) return false
+    val anchors = mutableMapOf<String, MutableSet<String>>()
+    for ((member, rows) in work) {
+        if (rows.isEmpty()) return false
+        val ids = hashSetOf<Pair<String, String>>()
+        for (row in rows) {
+            if (row.message.id.isBlank() || row.message.isStreaming || !ids.add(row.after to row.message.id)) return false
+            anchors.getOrPut(row.after) { hashSetOf() }.add(member)
+        }
+    }
+    val history = GroupHistory()
+    for (event in events) {
+        if (!history.append(event) || !history.members.containsAll(anchors.remove(event.id).orEmpty())) return false
+    }
+    return anchors.isEmpty()
+}
+
+/** Phone-owned public history and separate per-member work streams. These hidden rows do not
+ * participate in ordinary assistant/task flows, but use the common attachment columns and FK. */
+class GroupStore internal constructor(
+    private val db: DalappDatabase,
+    private val writes: Mutex,
+    private val attachments: AttachmentStore,
+    private val cleanup: suspend (List<MessageAttachment>) -> Unit,
+) {
+    private val dao = db.conversationDao()
+
+    val threads: Flow<List<GroupThread>> = dao.observeJournalHeads(GROUP).distinctUntilChanged().map { _ ->
+        writes.withLock { dao.journalIds(GROUP).map { GroupThread(it.removePrefix(GROUP), readEvents(it)) } }
+    }.distinctUntilChanged()
+
+    suspend fun create(profile: GroupProfile): String = writes.withLock {
+        require(profile.isValid())
+        val id = UUID.randomUUID().toString()
+        val event = GroupEvent(id = UUID.randomUUID().toString(), profile = profile, createdAt = System.currentTimeMillis())
+        val journal = publicJournal(id)
+        db.withTransaction {
+            check(dao.findById(journal) == null)
+            dao.startConversation(ConversationEntity(id = journal, title = "", createdAt = event.createdAt),
+                listOf(event.row(journal, 0)))
+        }
+        id
+    }
+
+    suspend fun append(id: String, event: GroupEvent): Unit = writes.withLock {
+        val journal = publicJournal(id)
+        val history = requireEvents(journal)
+        val committed = event.copy(attachments = normalize(event.attachments))
+        history.firstOrNull { it.id == event.id }?.let { prior ->
+            require(prior == committed) { "Group event ID already used" }
+            return@withLock
+        }
+        val ledger = GroupHistory()
+        check(history.all(ledger::append)) { "Invalid stored group history" }
+        require(ledger.append(committed)) { "Invalid group event" }
+        dao.appendToHistory(journal, committed.row(journal, 0))
+    }
+
+    suspend fun get(id: String): GroupThread? = writes.withLock {
+        if (!validGroupId(id)) return@withLock null
+        val journal = publicJournal(id)
+        if (!ownsJournal(journal)) null else GroupThread(id, readEvents(journal))
+    }
+
+    suspend fun work(id: String, memberId: String): List<GroupWork> = writes.withLock {
+        readWork(workJournal(id, memberId)).groupBy({ it.after }, { it.message }).map { (after, records) ->
+            GroupWork(after, records)
+        }
+    }
+
+    suspend fun record(id: String, memberId: String, after: String, message: AgentMessage): Unit = writes.withLock {
+        val history = requireEvents(publicJournal(id))
+        val anchor = history.indexOfFirst { it.id == after }
+        require(anchor >= 0 && message.id.isNotBlank())
+        require(history.subList(0, anchor + 1).asReversed().firstNotNullOfOrNull { it.profile }?.members?.any { it.id == memberId } == true)
+        require(!message.isStreaming)
+        val journal = workJournal(id, memberId)
+        val committed = GroupWorkRecord(after, message.copy(attachments = normalize(message.attachments)))
+        readWork(journal).firstOrNull { it.after == after && it.message.id == message.id }?.let { prior ->
+            require(prior == committed) { "Group work record ID already used" }
+            return@withLock
+        }
+        db.withTransaction {
+            if (dao.findById(journal) == null) dao.upsert(ConversationEntity(id = journal, title = ""))
+            dao.appendToHistory(journal, committed.row(journal, 0))
+        }
+    }
+
+    suspend fun delete(id: String): Unit = writes.withLock {
+        check(readPending().none { it.groupId == id }) { "Group has an unconfirmed remote run" }
+        withContext(NonCancellable) { cleanup(db.withTransaction { removeLocked(id) }) }
+    }
+
+    suspend fun pending(): List<PendingGroupRun> = writes.withLock { readPending() }
+
+    suspend fun track(run: PendingGroupRun): Unit = writes.withLock {
+        require(run.runId.isNotBlank())
+        val pending = readPending()
+        val prior = pending.firstOrNull { it.runId == run.runId }
+        if (prior == run) return@withLock
+        if (prior != null) {
+            require(run == prior.copy(stopping = true) && !prior.stopping) { "Remote run ID already used" }
+        } else {
+            // A late stop must not resurrect an admission that was already reconciled.
+            if (run.stopping) return@withLock
+            check(pending.none { it.groupId == run.groupId }) { "Group already has an unconfirmed remote run" }
+            val history = requireEvents(publicJournal(run.groupId))
+            require(run.memberId in history.firstOrNull { it.id == run.triggerId }?.mentions.orEmpty())
+            require(history.asReversed().firstNotNullOfOrNull { it.profile }?.members?.any { it.id == run.memberId } == true)
+        }
+        db.withTransaction {
+            if (dao.findById(PENDING) == null) dao.upsert(ConversationEntity(id = PENDING, title = ""))
+            val record = row(PENDING, 0, System.currentTimeMillis(), emptyList(), AgentJson.encodeToString(run))
+                .copy(id = PENDING + run.runId)
+            if (prior == null) dao.appendToHistory(PENDING, record)
+            else {
+                val position = dao.getMessages(PENDING).single { it.id == record.id }.position
+                dao.upsertMessage(record.copy(position = position))
+            }
+        }
+    }
+
+    suspend fun forget(runId: String): Unit = writes.withLock {
+        if (readPending().any { it.runId == runId }) dao.deleteMessages(PENDING, listOf(PENDING + runId))
+    }
+
+    private suspend fun readPending(): List<PendingGroupRun> {
+        if (dao.findById(PENDING) == null) return emptyList()
+        check(ownsJournal(PENDING)) { "Remote run journal conflicts with an existing conversation" }
+        return dao.getMessages(PENDING).map { AgentJson.decodeFromString<PendingGroupRun>(it.content) }
+    }
+
+    /** Release an abandoned draft only if no chat, handoff or group record owns its file. */
+    suspend fun discard(attachment: MessageAttachment): Unit = writes.withLock { cleanup(listOf(attachment)) }
+
+    /** Caller holds the repository lock. */
+    internal suspend fun snapshotLocked(): List<GroupBackupItem> = dao.journalIds(GROUP).map { journal ->
+        val id = journal.removePrefix(GROUP)
+        val prefix = workPrefix(id)
+        GroupBackupItem(id, readEvents(journal), dao.journalIds(prefix).associate { it.removePrefix(prefix) to readWork(it) })
+    }
+
+    /** Caller holds the repository lock; check before staging any files for restore. */
+    internal suspend fun validateRestoreLocked(items: List<GroupBackupItem>) {
+        if (items.isEmpty()) return
+        val pendingGroups = readPending().mapTo(hashSetOf()) { it.groupId }
+        if (items.any { it.id in pendingGroups }) {
+            throw BackupRestoreBusyException("该群有尚未确认结束的服务器运行，暂时无法恢复。")
+        }
+        for (item in items) {
+            for (journal in listOf(publicJournal(item.id)) + item.work.keys.map { workJournal(item.id, it) }) {
+                if (dao.findById(journal) != null && !ownsJournal(journal)) {
+                    throw BackupFormatException("备份中的群聊编号与本机记录冲突")
+                }
+            }
+        }
+    }
+
+    /** Caller holds the repository lock and the restore transaction. */
+    internal suspend fun restoreLocked(items: List<GroupBackupItem>): List<MessageAttachment> = buildList {
+        for (item in items) {
+            addAll(removeLocked(item.id))
+            val journal = publicJournal(item.id)
+            dao.startConversation(ConversationEntity(id = journal, title = "", createdAt = item.events.first().createdAt,
+                updatedAt = item.events.last().createdAt), item.events.mapIndexed { index, event -> event.row(journal, index) })
+            for ((member, work) in item.work) {
+                val log = workJournal(item.id, member)
+                dao.startConversation(ConversationEntity(id = log, title = ""), work.mapIndexed { index, row -> row.row(log, index) })
+            }
+        }
+    }
+
+    private suspend fun removeLocked(id: String): List<MessageAttachment> = buildList {
+        val public = publicJournal(id)
+        if (!ownsJournal(public)) return@buildList
+        db.requestLogDao().deleteGroupRequests(workPrefix(id))
+        for (journal in dao.journalIds(workPrefix(id)) + public) {
+            for (row in dao.getMessages(journal)) addAll(AgentJson.decodeFromString<List<MessageAttachment>>(row.attachmentsJson))
+            dao.deleteById(journal)
+        }
+    }
+
+    private suspend fun ownsJournal(id: String): Boolean {
+        val row = dao.findById(id) ?: return false
+        return row.journalHomeKey == null && db.assistantDao().find(id) == null
+    }
+
+    private suspend fun requireEvents(journal: String): List<GroupEvent> {
+        check(ownsJournal(journal)) { "Group no longer exists" }
+        return readEvents(journal).also { check(it.isNotEmpty()) }
+    }
+
+    private suspend fun readEvents(journal: String) = dao.getMessages(journal).map { row ->
+        AgentJson.decodeFromString<GroupEvent>(row.content).copy(attachments = AgentJson.decodeFromString(row.attachmentsJson))
+    }
+
+    private suspend fun readWork(journal: String): List<GroupWorkRecord> {
+        if (dao.findById(journal) == null) return emptyList()
+        check(ownsJournal(journal)) { "Group work journal conflicts with an existing conversation" }
+        return dao.getMessages(journal).map { row ->
+            val record = AgentJson.decodeFromString<GroupWorkRecord>(row.content)
+            record.copy(message = record.message.copy(attachments = AgentJson.decodeFromString(row.attachmentsJson)))
+        }
+    }
+
+    private fun normalize(files: List<MessageAttachment>): List<MessageAttachment> = files.map { attachment ->
+        if (attachment.localPath.isEmpty()) attachment else attachment.copy(localPath = requireNotNull(
+            attachments.resolveOwned(attachment.localPath),
+        ) { "Group attachment is not owned by Dalapp" }.path)
+    }
+
+    private fun GroupEvent.row(journal: String, index: Int) = row(journal, index, createdAt, attachments,
+        AgentJson.encodeToString(copy(attachments = emptyList())))
+
+    private fun GroupWorkRecord.row(journal: String, index: Int) = row(journal, index, message.createdAt, message.attachments,
+        AgentJson.encodeToString(copy(message = message.copy(attachments = emptyList(), isStreaming = false))))
+
+    private fun row(journal: String, index: Int, at: Long, files: List<MessageAttachment>, body: String) = MessageEntity(
+        id = UUID.randomUUID().toString(), conversationId = journal, position = index, role = MessageRole.NOTICE.name,
+        content = body, createdAt = at, attachmentsJson = AgentJson.encodeToString(files),
+    )
+}

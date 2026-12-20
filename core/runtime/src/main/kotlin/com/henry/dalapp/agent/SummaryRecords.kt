@@ -82,7 +82,7 @@ private class SummarySourcePrivacy(
     fun format(message: AgentMessage): String? {
         if (message.id in preludeIds) return null
         return when (message.role) {
-            MessageRole.USER -> if (message.isDelegationEvent || message.delegationSource != null) {
+            MessageRole.USER -> if (message.isGroupInput || message.isDelegationEvent || message.delegationSource != null) {
                 withAttachments(message, message.modelUserText())
             } else "用户: ${withAttachments(message).ifBlank { "[空]" }}"
             MessageRole.ASSISTANT -> {

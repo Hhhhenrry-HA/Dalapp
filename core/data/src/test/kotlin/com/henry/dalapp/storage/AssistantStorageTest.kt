@@ -5,7 +5,12 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
+import com.henry.dalapp.agent.GroupEvent
+import com.henry.dalapp.agent.GroupMember
+import com.henry.dalapp.agent.GroupProfile
+import com.henry.dalapp.agent.GroupWork
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.ApprovalMode
@@ -508,4 +513,142 @@ class AssistantStorageTest {
     }
 
     private fun question(content: String) = AgentMessage(role = MessageRole.USER, content = content)
+    @Test fun groupHistoryKeepsAttributionOrderAndPrivateWorkSeparateFromOwnerChat() = runTest {
+        val repo = newRepository()
+        val local = repo.ensureAssistant()
+        val a = GroupMember(local, "A", "Phone")
+        val b = GroupMember(HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString()).key, "A", "VPS")
+        val profile = GroupProfile("Engineering", listOf(a, b))
+        val group = repo.groups.create(profile)
+        val initial = checkNotNull(repo.groups.get(group))
+        val trigger = GroupEvent(text = "A shared investigation", mentions = listOf(a.id, b.id), createdAt = 1)
+        repo.groups.append(group, trigger)
+        val input = AgentMessage(role = MessageRole.USER, content = "Shared context")
+        val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(ToolCall("same", "inspect", "{}")))
+        val result = AgentMessage(role = MessageRole.TOOL, toolCallId = "same", toolName = "inspect", content = "a private result")
+        for (record in listOf(input, batch, result)) repo.groups.record(group, a.id, trigger.id, record)
+        repo.groups.record(group, a.id, trigger.id, result) // Duplicate completion does not add another tool receipt.
+        val announcement = GroupEvent(profile = profile.copy(announcement = "Ship when reviewed"), createdAt = 0)
+        repo.groups.append(group, announcement)
+        val response = GroupEvent(sender = b, text = "Reviewed", triggerId = trigger.id, replyTo = trigger.id)
+        repo.groups.append(group, response)
+        repo.groups.append(group, response)
+        assertTrue(runCatching { repo.groups.append(group, response.copy(id = UUID.randomUUID().toString())) }.isFailure)
+        assertTrue(runCatching { repo.groups.append(group, GroupEvent(text = "Forged response", triggerId = trigger.id)) }.isFailure)
+        assertTrue(runCatching {
+            repo.groups.append(group, GroupEvent(sender = a, text = "Unsolicited", triggerId = response.id))
+        }.isFailure)
+        assertEquals(initial.events + listOf(trigger, announcement, response), repo.groups.threads.first().single().events)
+        assertEquals(listOf(GroupWork(trigger.id, listOf(input, batch, result))), repo.groups.work(group, a.id))
+        assertTrue(repo.groups.work(group, b.id).isEmpty())
+        assertTrue(repo.getMessages(local).isEmpty())
+        assertTrue(repo.searchMessages(trigger.text).isEmpty())
+        repo.deleteConversation(local)
+        assertEquals(initial.events + listOf(trigger, announcement, response), repo.groups.get(group)?.events)
+        assertEquals(listOf(GroupWork(trigger.id, listOf(input, batch, result))), repo.groups.work(group, a.id))
+    }
+
+    @Test fun groupBackupRestoresAttachmentsAndDeletionKeepsFilesSharedWithOtherHistories() = runTest {
+        val source = newRepository()
+        val assistant = source.ensureAssistant()
+        val member = GroupMember(assistant, "A", "Phone")
+        val profile = GroupProfile("Engineering", listOf(member))
+        val group = source.groups.create(profile)
+        val workFile = source.attachmentStore.fileFor("only-in-work.txt").apply { writeText("private") }
+        val common = source.attachmentStore.fileFor("shared.txt").apply { writeText("shared") }
+        val workAttachment = MessageAttachment(name = "private.txt", mimeType = "text/plain", localPath = workFile.path)
+        val sharedAttachment = MessageAttachment(name = "shared.txt", mimeType = "text/plain", localPath = common.path)
+        val chat = AgentMessage(role = MessageRole.USER, content = "A private question", attachments = listOf(sharedAttachment))
+        source.appendMessage(assistant, chat)
+        val trigger = GroupEvent(text = "Review", mentions = listOf(member.id), attachments = listOf(sharedAttachment))
+        source.groups.append(group, trigger)
+        source.groups.record(group, member.id, trigger.id, AgentMessage(role = MessageRole.TOOL, attachments = listOf(workAttachment)))
+        source.groups.discard(sharedAttachment)
+        assertTrue(common.isFile)
+        val archive = ByteArrayOutputStream()
+        val summary = source.backupManager.export(archive, includeSecrets = false)
+        assertEquals(1, summary.groups)
+        assertEquals(2, summary.attachments)
+
+        val restored = newRepository()
+        val unrelated = restored.groups.create(profile.copy(title = "Other project"))
+        restored.backupManager.import(archive.toByteArray().inputStream())
+        assertNotNull(restored.groups.get(unrelated))
+        val restoredEvent = checkNotNull(restored.groups.get(group)).events.last()
+        assertEquals(trigger.copy(attachments = emptyList()), restoredEvent.copy(attachments = emptyList()))
+        val restoredCommon = File(restoredEvent.attachments.single().localPath)
+        val restoredWork = File(restored.groups.work(group, member.id).single().records.single().attachments.single().localPath)
+        assertEquals("shared", restoredCommon.readText())
+        assertEquals("private", restoredWork.readText())
+        assertEquals(restoredCommon.path, restored.getMessages(assistant).single().attachments.single().localPath)
+
+        val old = File(restored.attachmentStore.pathFor("newer.txt")).apply { writeText("newer") }
+        restored.groups.append(group, GroupEvent(text = "Not in backup", attachments = listOf(sharedAttachment.copy(localPath = old.path))))
+        restored.backupManager.import(archive.toByteArray().inputStream())
+        assertFalse(old.exists())
+        assertEquals(restoredEvent, checkNotNull(restored.groups.get(group)).events.last())
+        restored.groups.delete(group)
+        assertNull(restored.groups.get(group))
+        assertTrue(restored.groups.work(group, member.id).isEmpty())
+        assertFalse(restoredWork.exists())
+        assertTrue(restoredCommon.exists())
+        assertNotNull(restored.groups.get(unrelated))
+        restored.deleteMessage(assistant, chat.id)
+        assertFalse(restoredCommon.exists())
+    }
+
+    @Test fun unconfirmedRemoteRunSurvivesReopenButIsNotRestoredFromBackup() = runTest {
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        val member = GroupMember(HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString()).key, "Review", "VPS")
+        val archive = ByteArrayOutputStream()
+        val pending = withFileRepository(root) { repo ->
+            repo.openStorage()
+            val id = repo.groups.create(GroupProfile("Remote project", listOf(member)))
+            val trigger = GroupEvent(text = "Review", mentions = listOf(member.id))
+            repo.groups.append(id, trigger)
+            val run = PendingGroupRun(id, member.id, UUID.randomUUID().toString(), trigger.id)
+            repo.groups.track(run)
+            assertTrue(runCatching { repo.groups.track(run.copy(runId = UUID.randomUUID().toString())) }.isFailure)
+            val stopping = run.copy(stopping = true)
+            repo.groups.track(stopping)
+            repo.backupManager.export(archive, includeSecrets = false)
+            stopping
+        }
+        withFileRepository(root) { repo ->
+            repo.openStorage()
+            assertEquals(listOf(pending), repo.groups.pending())
+            assertTrue(runCatching { repo.groups.delete(pending.groupId) }.isFailure)
+            assertTrue(runCatching { repo.backupManager.import(archive.toByteArray().inputStream()) }
+                .exceptionOrNull() is BackupRestoreBusyException)
+            repo.groups.forget(pending.runId)
+            repo.groups.track(pending) // A late stop cannot recreate a confirmed run.
+            assertTrue(repo.groups.pending().isEmpty())
+            repo.groups.delete(pending.groupId)
+            assertNull(repo.groups.get(pending.groupId))
+        }
+        val restored = newRepository()
+        restored.backupManager.import(archive.toByteArray().inputStream())
+        assertNotNull(restored.groups.get(pending.groupId))
+        assertTrue(restored.groups.pending().isEmpty())
+    }
+    @Test fun groupBackupRejectsUnknownPrivateAnchorAndRepeatedPublicReply() = runTest {
+        val repo = newRepository()
+        val member = GroupMember(repo.ensureAssistant(), "Review", "Phone")
+        val id = repo.groups.create(GroupProfile("Engineering", listOf(member)))
+        val trigger = GroupEvent(text = "Review", mentions = listOf(member.id))
+        repo.groups.append(id, trigger)
+        val response = GroupEvent(sender = member, text = "Done", triggerId = trigger.id)
+        repo.groups.append(id, response)
+        val payload = repo.snapshotForBackup(includeSecrets = false)
+        val group = payload.groups.single()
+        val wrongAnchor = group.copy(work = mapOf(member.id to listOf(
+            GroupWorkRecord("missing", AgentMessage(role = MessageRole.ASSISTANT)),
+        )))
+        val duplicate = group.copy(events = group.events + response.copy(id = UUID.randomUUID().toString()))
+        for (invalid in listOf(wrongAnchor, duplicate)) {
+            assertTrue(runCatching { repo.restoreFromBackup(payload.copy(groups = listOf(invalid))) }
+                .exceptionOrNull() is BackupFormatException)
+            assertEquals(group.events, repo.groups.get(id)?.events)
+        }
+    }
 }

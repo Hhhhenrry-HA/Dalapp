@@ -80,6 +80,7 @@ data class DalappBackupPayload(
     val assistantMemories: Map<String, Map<String, String>> = emptyMap(),
     val assistantHome: AssistantBackupHome = AssistantBackupHome(""),
     val sharedMemories: Map<String, String> = emptyMap(),
+    val groups: List<GroupBackupItem> = emptyList(),
 )
 
 data class BackupSummary(
@@ -91,6 +92,7 @@ data class BackupSummary(
     val sshEnvironments: Int,
     val attachments: Int,
     val includeSecrets: Boolean,
+    val groups: Int = 0,
 )
 
 private fun DalappBackupPayload.summary() = BackupSummary(
@@ -101,6 +103,7 @@ private fun DalappBackupPayload.summary() = BackupSummary(
     mcpServers = mcpServers.size,
     sshEnvironments = sshEnvironments.size,
     attachments = attachments.size,
+    groups = groups.size,
     includeSecrets = includeSecrets,
 )
 
@@ -136,6 +139,7 @@ object DalappBackupCodec {
 
         val entries = LinkedHashMap<String, ByteArray>()
         entries[ENTRY_CONVERSATIONS] = json.encodeToString(payload.conversations).encodeToByteArray()
+        if (payload.groups.isNotEmpty()) entries[ENTRY_GROUPS] = json.encodeToString(payload.groups).encodeToByteArray()
         entries[ENTRY_PROFILES] = json.encodeToString(profiles).encodeToByteArray()
         entries[ENTRY_MCP] = json.encodeToString(mcps).encodeToByteArray()
         entries[ENTRY_SSH] = json.encodeToString(sshes).encodeToByteArray()
@@ -210,7 +214,7 @@ object DalappBackupCodec {
         val attachments = LinkedHashMap<String, ByteArray>()
         for ((name, bytes) in files) {
             when {
-                name in REQUIRED_ENTRIES -> Unit
+                name in REQUIRED_ENTRIES || name == ENTRY_GROUPS -> Unit
                 name.startsWith(DIR_ASSISTANT_MEMORIES) -> {
                     val relative = name.removePrefix(DIR_ASSISTANT_MEMORIES)
                     val owner = requireSafeFileName(relative.substringBefore('/'))
@@ -248,6 +252,7 @@ object DalappBackupCodec {
                 includeSecrets = manifest.includeSecrets,
                 assistantMemories = assistantMemories,
                 sharedMemories = sharedMemories,
+                groups = files[ENTRY_GROUPS]?.let { json.decodeFromString(String(it, Charsets.UTF_8)) } ?: emptyList(),
                 assistantHome = json.decodeFromString(text(ENTRY_ASSISTANT_HOME)),
             ).also(::validate)
         } catch (_: kotlinx.serialization.SerializationException) {
@@ -282,7 +287,12 @@ object DalappBackupCodec {
             payload.sshEnvironments.any { it.id == com.henry.dalapp.env.LOCAL_WORKSPACE_ID }) {
             throw BackupFormatException("备份中的 MCP 或 SSH 设备编号无效")
         }
-        val attachmentNames = payload.conversations.asSequence().flatMap { it.backupAttachmentNames() }
+        if (!uniqueIds(payload.groups.map { it.id }) || payload.groups.any { !it.valid() }) {
+            throw BackupFormatException("备份中的群聊记录无效")
+        }
+        val groupAttachments = payload.groups.asSequence().flatMap { it.attachments() }
+            .map { it.localPath }.filter(String::isNotEmpty)
+        val attachmentNames = (payload.conversations.asSequence().flatMap { it.backupAttachmentNames() } + groupAttachments)
             .map(::requireSafeFileName).toSet()
         if (attachmentNames != payload.attachments.keys) {
             throw BackupFormatException("备份中的附件与消息记录不匹配")
@@ -298,7 +308,7 @@ object DalappBackupCodec {
         val owners = HashSet<String>()
         for (conversation in payload.conversations) {
             requireSafeFileName(conversation.id)
-            if (conversation.id.startsWith("handoff:") || !owners.add(conversation.id)) throw BackupFormatException("备份包含重复的助手编号")
+            if (conversation.id.startsWith("handoff:") || isGroupJournal(conversation.id) || !owners.add(conversation.id)) throw BackupFormatException("备份包含重复的助手编号")
             try {
                 validateAssistantName(conversation.title)
                 com.henry.dalapp.agent.ReasoningLevel.valueOf(conversation.reasoningLevel)
@@ -430,6 +440,7 @@ object DalappBackupCodec {
 
     private const val ENTRY_MANIFEST = "manifest.json"
     private const val ENTRY_CONVERSATIONS = "conversations.json"
+    private const val ENTRY_GROUPS = "groups.json"
     private const val ENTRY_PROFILES = "profiles.json"
     private const val ENTRY_MCP = "mcp_servers.json"
     private const val ENTRY_SSH = "ssh_environments.json"

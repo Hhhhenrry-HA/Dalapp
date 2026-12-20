@@ -3,6 +3,7 @@
     <string name="local_storage_unavailable">无法打开本机数据，原数据已保留。如果刚升级过应用，当前版本可能不支持原来的数据格式。请不要清除应用数据或卸载应用。</string>
     <string name="local_storage_retry">重新打开</string>
     <string name="assistant_drawer_title">助手</string>
+    <string name="drawer_new">新建</string>
     <string name="assistant_drawer_empty">还没有助手。创建一位，开始你们的对话。</string>
     <string name="assistant_drawer_devices">设备管理</string>
     <string name="assistant_drawer_settings">设置</string>

@@ -669,14 +669,14 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                         else Text(stringResource(R.string.hosted_chat_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-            } else HostedMessages(session, snap, draft, run?.takeIf { it.taskId.isEmpty() }, session.verified, onOpenRecipient)
+            } else HostedMessages(session, snap, draft, run?.takeIf { it.taskId.isEmpty() && it.groupId.isEmpty() }, session.verified, onOpenRecipient)
         }
         Column(Modifier.dalappPageWidth().padding(horizontal = DalappSpacing.Page, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             val issue = session.connectionIssue ?: session.actionIssue
             if (issue != null) ChatNotice(stringResource(issue), true)
             HostedPendingNotice(session)
-            if (run?.status == APPROVAL && run.approvalId.isNotBlank() && session.dialog == null) {
+            if (run?.status == APPROVAL && run.groupId.isEmpty() && run.approvalId.isNotBlank() && session.dialog == null) {
                 val call = run.approvalCall
                 if (session.actionable && call != null && assistant != null) {
                     val owner = stringResource(R.string.hosted_chat_status, device.name, assistant.name)
@@ -695,7 +695,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
             if (assistant != null && model == null && run == null && session.verified && issue != R.string.hosted_chat_model_missing) {
                 ChatNotice(stringResource(R.string.hosted_chat_model_missing), false)
             }
-            HostedComposer(session, model, run)
+            HostedComposer(session, model, run?.takeIf { it.groupId.isEmpty() })
         }
     }
     HostedDialogs(session, device, models, onProviders)

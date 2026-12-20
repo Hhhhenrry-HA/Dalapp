@@ -1,0 +1,82 @@
+package com.henry.dalapp.agent
+
+import kotlinx.serialization.Serializable
+import java.util.UUID
+
+/** id is the device-qualified assistant key. Names are snapshots, never routing keys. */
+@Serializable
+data class GroupMember(val id: String, val name: String, val device: String)
+
+@Serializable
+data class GroupProfile(val title: String, val members: List<GroupMember>, val announcement: String = "")
+
+/** Only the phone creates public events. A profile replaces the roster from this position onward. */
+@Serializable
+data class GroupEvent(
+    val id: String = UUID.randomUUID().toString(),
+    val profile: GroupProfile? = null,
+    val sender: GroupMember? = null,
+    val text: String = "",
+    val mentions: List<String> = emptyList(),
+    val replyTo: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val attachments: List<MessageAttachment> = emptyList(),
+    val attachmentNames: List<String> = emptyList(),
+    val triggerId: String? = null,
+)
+
+@Serializable
+data class GroupThread(val id: String, val events: List<GroupEvent>) {
+    val profile: GroupProfile get() = checkNotNull(events.last { it.profile != null }.profile)
+}
+
+/** Private records are anchored AFTER the public prefix actually seen, even if others speak mid-turn. */
+@Serializable
+data class GroupWork(val after: String, val records: List<AgentMessage>)
+
+@Serializable
+data class GroupInput(val thread: GroupThread, val memberId: String, val triggerId: String) {
+    fun forServer() = copy(thread = thread.copy(events = thread.events.map { event ->
+        if (event.attachments.isEmpty()) event else event.copy(attachments = emptyList(),
+            attachmentNames = event.attachments.map { it.name })
+    }))
+}
+
+@Serializable
+data class GroupOutput(val text: String, val mentions: List<String>, val replyTo: String? = null)
+
+fun GroupProfile.isValid() = title.isNotBlank() && members.isNotEmpty() &&
+    members.all { it.id.isNotBlank() && it.name.isNotBlank() && it.device.isNotBlank() } &&
+    members.map { it.id }.distinct().size == members.size
+
+/** Checks only committed predecessors. A mention may trigger at most one reply by each member. */
+class GroupHistory {
+    private var roster = emptyMap<String, GroupMember>()
+    private val seen = mutableMapOf<String, GroupEvent>()
+    private val answered = mutableSetOf<Pair<String, String>>()
+    val members get() = roster.keys
+
+    fun append(event: GroupEvent): Boolean {
+        if (runCatching { UUID.fromString(event.id).toString() }.getOrNull() != event.id || event.id in seen) return false
+        val profile = event.profile
+        val sender = event.sender
+        val trigger = event.triggerId
+        if (profile != null) {
+            if (!profile.isValid() || sender != null || trigger != null || event.text.isNotEmpty() ||
+                event.mentions.isNotEmpty() || event.replyTo != null || event.attachments.isNotEmpty() ||
+                event.attachmentNames.isNotEmpty()) return false
+            roster = profile.members.associateBy { it.id }
+        } else {
+            if (members.isEmpty() || event.mentions.toSet().size != event.mentions.size ||
+                !members.containsAll(event.mentions) || (event.replyTo != null && seen[event.replyTo]?.let { it.profile == null } != true)) return false
+            if (sender == null) {
+                if (trigger != null) return false
+            } else {
+                if (sender != roster[sender.id] || sender.id in event.mentions || event.text.isBlank() || trigger == null ||
+                    sender.id !in seen[trigger]?.mentions.orEmpty() || !answered.add(sender.id to trigger)) return false
+            }
+        }
+        seen[event.id] = event
+        return true
+    }
+}

@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
@@ -762,6 +763,11 @@ private fun FloatingTopBar(
             if (assistant) Icon(Icons.Rounded.Menu, contentDescription = "打开菜单")
             else Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.task_journal_back))
         }
+        if (assistant) {
+            IconButton(onClick = onCommunications, modifier = Modifier.size(ChatTouchTarget)) {
+                Icon(Icons.Rounded.Forum, contentDescription = stringResource(R.string.communication_title))
+            }
+        }
 
         Column(
             modifier = Modifier
@@ -793,9 +799,11 @@ private fun FloatingTopBar(
                 }
             } else statusLine()
         }
-        if (assistant) TextButton(onClick = onCommunications) { Text(stringResource(R.string.communication_title)) }
-        if (assistant) IconButton(onClick = onWorkspaceClick, modifier = Modifier.size(ChatTouchTarget)) {
-            Icon(Icons.Rounded.FolderOpen, contentDescription = stringResource(R.string.assistant_open_files, title))
+        if (assistant) {
+            Spacer(Modifier.width(ChatTouchTarget))
+            IconButton(onClick = onWorkspaceClick, modifier = Modifier.size(ChatTouchTarget)) {
+                Icon(Icons.Rounded.FolderOpen, contentDescription = stringResource(R.string.assistant_open_files, title))
+            }
         } else Spacer(Modifier.size(ChatTouchTarget))
     }
 }

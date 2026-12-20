@@ -55,6 +55,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -315,6 +316,8 @@ fun EnvironmentsScreen(
         var password by remember(initial) { mutableStateOf(initial.password) }
         var privateKey by remember(initial) { mutableStateOf(initial.privateKeyPem) }
         var passphrase by remember(initial) { mutableStateOf(initial.passphrase) }
+        var keyPending by remember(initial) { mutableStateOf(false) }
+        val credentialReady = authType == SshAuthType.PASSWORD || (!keyPending && privateKey.isNotBlank())
         var rootDir by remember(initial) { mutableStateOf(initial.remoteRootDir) }
         var assistantKey by remember(initial) { mutableStateOf(initial.assistantHostKey.takeIf { initial.assistantAllowed }) }
         var selectedAssistants by remember(initial) {
@@ -327,7 +330,7 @@ fun EnvironmentsScreen(
         var reconnectAuthorization by remember(initial) { mutableStateOf(false) }
         var saving by remember(initial) { mutableStateOf(false) }
         var confirmDiscard by remember(initial) { mutableStateOf(false) }
-        val isDirty = name != initial.name || host != initial.host || portText != initial.port.toString() ||
+        val isDirty = keyPending || name != initial.name || host != initial.host || portText != initial.port.toString() ||
             username != initial.username || authType != initial.authType || password != initial.password ||
             privateKey != initial.privateKeyPem || passphrase != initial.passphrase || rootDir != initial.remoteRootDir ||
             assistantKey != initial.assistantHostKey || selectedAssistants != initial.assistantIds
@@ -379,7 +382,7 @@ fun EnvironmentsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = authType == SshAuthType.PASSWORD,
-                            onClick = { updateConnection(authType != SshAuthType.PASSWORD) { authType = SshAuthType.PASSWORD } },
+                            onClick = { updateConnection(authType != SshAuthType.PASSWORD) { keyPending = false; authType = SshAuthType.PASSWORD } },
                             enabled = !saving,
                             label = { Text(stringResource(R.string.devices_ssh_password)) },
                         )
@@ -401,23 +404,18 @@ fun EnvironmentsScreen(
                             modifier = Modifier.fillMaxWidth(),
                         )
                     } else {
-                        OutlinedTextField(
-                            value = privateKey,
-                            onValueChange = { next -> updateConnection(privateKey != next) { privateKey = next } },
-                            enabled = !saving,
-                            label = { Text(stringResource(R.string.devices_ssh_key_contents)) },
-                            minLines = 4,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = passphrase,
-                            onValueChange = { next -> updateConnection(passphrase != next) { passphrase = next } },
-                            enabled = !saving,
-                            label = { Text(stringResource(R.string.devices_ssh_passphrase)) },
-                            visualTransformation = PasswordVisualTransformation(),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        key(initial.id) {
+                            SshPrivateKeyField(
+                                currentKey = privateKey, enabled = !saving,
+                                onPending = { keyPending = it },
+                                onReady = { next, phrase ->
+                                    updateConnection(privateKey != next || passphrase != phrase) {
+                                        privateKey = next
+                                        passphrase = phrase
+                                    }
+                                },
+                            )
+                        }
                     }
                     Text(stringResource(R.string.devices_ssh_assistants), style = MaterialTheme.typography.titleSmall)
                     if (localAssistants.isEmpty()) {
@@ -425,7 +423,7 @@ fun EnvironmentsScreen(
                     }
                     for ((id, _) in localAssistants.orderedEntries()) {
                         val checked = id in authorizedAssistants
-                        val canChange = !saving && pendingAssistant == null && (checked || validServer)
+                        val canChange = !saving && pendingAssistant == null && (checked || (validServer && credentialReady))
                         Row(
                             modifier = Modifier.fillMaxWidth()
                                 .toggleable(checked, enabled = canChange, role = Role.Checkbox) { grant ->
@@ -462,9 +460,9 @@ fun EnvironmentsScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = !saving && pendingAssistant == null && name.isNotBlank() && validServer,
+                    enabled = !saving && pendingAssistant == null && name.isNotBlank() && validServer && credentialReady,
                     onClick = {
-                        if (!saving && pendingAssistant == null && port != null) {
+                        if (!saving && pendingAssistant == null && port != null && credentialReady) {
                             saving = true
                             onSaveSsh(
                                 initial.copy(

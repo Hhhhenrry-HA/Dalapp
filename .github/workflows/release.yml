@@ -118,7 +118,7 @@ jobs:
           ./gradlew test :app:assembleRelease \
             -PreleaseVersionName="$VERSION_NAME" \
             -PreleaseVersionCode="$VERSION_CODE" \
-            --stacktrace
+            --continue --stacktrace
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk "dist/dalapp-${TAG_NAME}.apk"
           ls -lh dist

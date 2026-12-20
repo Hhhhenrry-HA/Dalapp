@@ -138,6 +138,7 @@ internal suspend fun dispatch(engine: ServerEngine, line: ByteArray): HostReply 
         when (raw["action"]) {
             JsonPrimitive("sync") -> if ("provider" !in raw) return ServerEngine.error("INVALID")
             JsonPrimitive("user"), JsonPrimitive("skill"), JsonPrimitive("mcp") -> if ("text" !in raw) return ServerEngine.error("INVALID")
+            else -> Unit
         }
         // A newer phone may send a provider type this executable cannot deserialize. Authenticate
         // the request without the payload, but never treat it as a null/tombstone update.

@@ -137,6 +137,7 @@ private fun ProviderFields(
             ChoiceField("背景", img.background.ifEmpty { "auto" }, ImageGenChoices.BACKGROUNDS.map { it to backgroundLabel(it) }) { v ->
                 editProfile { it.copy(background = v) }
             }
+            FormatField(img.outputFormat) { v -> editProfile { it.copy(outputFormat = v) } }
         }
 
         ImageGenProvider.GEMINI -> {
@@ -200,6 +201,7 @@ private fun ProviderFields(
             ChoiceField("背景", img.background.ifEmpty { "auto" }, ImageGenChoices.BACKGROUNDS.map { it to backgroundLabel(it) }) { v ->
                 editProfile { it.copy(background = v) }
             }
+            FormatField(img.outputFormat) { v -> editProfile { it.copy(outputFormat = v) } }
         }
     }
 }
@@ -540,4 +542,17 @@ private fun schedulerLabel(id: String) = when (id) {
     "exponential" -> "Exponential"
     "polyexponential" -> "Polyexponential"
     else -> id
+}
+
+/**
+ * 默认输出格式。PNG 存为空值，不随请求发送（不支持该字段的旧模型也能用）；
+ * 动图仍由对话中明确要求 gif 时才生成，不作为默认值。
+ */
+@Composable
+private fun FormatField(value: String, onChange: (String) -> Unit) {
+    ChoiceField(
+        "输出格式",
+        value.takeUnless { it == "png" }.orEmpty(),
+        listOf("" to "PNG（默认，支持透明）", "jpeg" to "JPEG（体积小，不支持透明）", "webp" to "WebP（体积小，支持透明）"),
+    ) { v -> onChange(v) }
 }

@@ -76,6 +76,8 @@ data class ImageGenProviderProfile(
     val background: String = "",
     /** Gemini 默认画面比例；空表示由模型决定。 */
     val aspectRatio: String = "",
+    /** GPT 绘图与 OpenAI Images 的默认输出格式；空表示 png/服务端默认。 */
+    val outputFormat: String = "",
 ) {
     companion object {
         fun defaultsFor(provider: ImageGenProvider): ImageGenProviderProfile = ImageGenProviderProfile(
@@ -100,6 +102,7 @@ data class ImageGenConfig(
     val quality: String = "",
     val background: String = "",
     val aspectRatio: String = "",
+    val outputFormat: String = "",
     val novelAiSteps: Int = 28,
     val novelAiScale: Double = 6.0,
     val novelAiSampler: String = "k_euler_ancestral",
@@ -129,13 +132,14 @@ data class ImageGenConfig(
             quality = next.quality,
             background = next.background,
             aspectRatio = next.aspectRatio,
+            outputFormat = next.outputFormat,
             profiles = saved,
         )
     }
 
     fun syncedProfiles(): Map<ImageGenProvider, ImageGenProviderProfile> =
         if (provider != ImageGenProvider.NONE) {
-            profiles + (provider to ImageGenProviderProfile(baseUrl, apiKey, model, size, quality, background, aspectRatio))
+            profiles + (provider to ImageGenProviderProfile(baseUrl, apiKey, model, size, quality, background, aspectRatio, outputFormat))
         } else {
             profiles
         }
@@ -229,7 +233,11 @@ class ImageGenClient(
             if (!outputDir.exists()) outputDir.mkdirs()
             val cleanedPrompt = request.prompt.trim()
             require(cleanedPrompt.isNotEmpty()) { "绘图提示词不能为空" }
-            val normalized = request.copy(prompt = cleanedPrompt)
+            // 设置页的默认格式只补给支持它的两个后端；模型调用时明确指定的格式优先。
+            val defaultFormat = config.outputFormat.trim().lowercase(Locale.ROOT).takeIf {
+                it.isNotEmpty() && config.provider in setOf(ImageGenProvider.OPENAI, ImageGenProvider.GPT_RESPONSES)
+            }
+            val normalized = request.copy(prompt = cleanedPrompt, outputFormat = request.outputFormat ?: defaultFormat)
 
             if (normalized.referenceFiles.isNotEmpty() && !config.provider.supportsReferences) {
                 throw IllegalArgumentException(

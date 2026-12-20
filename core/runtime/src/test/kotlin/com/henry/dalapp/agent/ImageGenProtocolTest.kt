@@ -212,6 +212,17 @@ class ImageGenProtocolTest {
     }
 
     @Test
+    fun perProviderDrawingDefaultsSurviveSwitchingProviders() {
+        val openAi = ImageGenConfig().selectProvider(ImageGenProvider.OPENAI)
+            .updateProfile(ImageGenProvider.OPENAI) { it.copy(quality = "low", background = "opaque", outputFormat = "webp") }
+        val back = openAi.selectProvider(ImageGenProvider.GEMINI).selectProvider(ImageGenProvider.OPENAI)
+        assertEquals("low", back.quality)
+        assertEquals("opaque", back.background)
+        assertEquals("webp", back.outputFormat)
+        assertEquals("", openAi.selectProvider(ImageGenProvider.GEMINI).outputFormat)
+    }
+
+    @Test
     fun geminiSettingsDefaultsApplyOnlyWhenCallerOmitsThem() {
         val cfg = ImageGenConfig(provider = ImageGenProvider.GEMINI, size = "2K", aspectRatio = "16:9")
         val defaults = ImageGenClient.buildGeminiBody(ImageGenRequest(prompt = "海边"), emptyList(), cfg)

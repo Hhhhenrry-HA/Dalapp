@@ -7,7 +7,7 @@ const val HOST_WORKSPACE_WRITE = "workspaceWrite"
 
 @Serializable
 enum class WorkspaceAction(val writes: Boolean) {
-    LIST(false), SEARCH(false), TEXT(false), DOWNLOAD(false),
+    LIST(false), SEARCH(false), TEXT(false), DOWNLOAD(false), IMPORT_STATUS(false),
     SAVE(true), MKDIR(true), MOVE(true), DELETE(true), IMPORT(true),
 }
 
@@ -36,10 +36,14 @@ data class HostWorkspaceEntry(
 )
 
 @Serializable
+enum class WorkspaceImportState { NOT_RECORDED, UNCONFIRMED, COMPLETE, FAILED }
+
+@Serializable
 data class HostWorkspaceReply(
     val entries: List<HostWorkspaceEntry> = emptyList(),
     val text: String? = null,
     val imported: String? = null,
+    val importState: WorkspaceImportState? = null,
     val truncated: Boolean = false,
 ) {
     override fun toString() = "HostWorkspaceReply(entries=${entries.size}, truncated=$truncated)"

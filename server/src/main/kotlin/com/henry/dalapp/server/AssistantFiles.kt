@@ -18,6 +18,14 @@ internal class AssistantFiles(private val root: Path) {
         return privateDirectory(privateDirectory(home(id)).resolve(scope))
     }
 
+    private fun workspaceImportRoot(id: String) = privateDirectory(home(id)).resolve("workspace-imports")
+    fun workspaceImportReceipts(id: String) = privateDirectory(workspaceImportRoot(id))
+    fun workspaceMoveJournal(id: String) = WorkspaceMoveJournal(workspaceImportReceipts(id).resolve("current-move.json"))
+    fun reclaimWorkspaceImportStages(id: String) {
+        val path = workspaceImportRoot(id)
+        if (Files.isDirectory(path, NOFOLLOW_LINKS)) WorkspaceImportReceipts(path).clearAbandonedStages()
+    }
+
     private val memories = java.util.concurrent.ConcurrentHashMap<String, com.henry.dalapp.env.FileSpace>()
 
     /** The model tools and the paired editor serialize their CAS against the same file space. */

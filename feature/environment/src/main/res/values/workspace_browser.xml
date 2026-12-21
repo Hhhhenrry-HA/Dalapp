@@ -14,4 +14,14 @@
     <string name="hosted_workspace_busy">助手正在运行。结束后可继续管理文件。</string>
     <string name="hosted_workspace_upload_progress">正在导入：%1$d%%</string>
     <string name="hosted_workspace_upload_preparing">正在读取所选文件…</string>
+    <string name="hosted_workspace_check_import">查询导入结果</string>
+    <string name="hosted_workspace_checking_import">正在核对导入结果…</string>
+    <string name="hosted_workspace_import_complete">已导入：%1$s</string>
+    <string name="hosted_workspace_import_unknown">没有收到导入结果。请先查询，不要重新选择文件。</string>
+    <string name="hosted_workspace_import_not_recorded">服务器还没有记录这次导入。可以用原请求重试，不会多生成一份。</string>
+    <string name="hosted_workspace_import_unconfirmed">服务器未能确认这次导入是否完成。请先到原目录检查文件；不会自动再导入。</string>
+    <string name="hosted_workspace_retry_same_import">重试这次导入</string>
+    <string name="hosted_workspace_end_check">结束核对</string>
+    <string name="hosted_workspace_end_check_note">请先检查目标文件夹。结束核对不会取消原请求；如果文件已经存在，再从手机导入会另建一份。</string>
+    <string name="hosted_workspace_keep_checking">保留核对</string>
 </resources>

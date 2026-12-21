@@ -459,7 +459,7 @@ class MainActivity : ComponentActivity() {
                                 } else if (activeHost != null) {
                                     androidx.compose.runtime.key(activeHost.key) {
                                         if (device != null) com.henry.dalapp.feature.chat.HostedChatScreen(
-                                            fleet = fleet, sshId = device.sshId, assistantId = activeHost.assistant,
+                                            fleet = fleet, sshId = device.sshId, target = activeHost,
                                             systemDraft = systemDrafts[activeHost.key],
                                             onSystemDraftConsumed = { chat.consumeSystemDraft(activeHost.key, it) },
                                             onOpenDrawer = { scope.launch { drawerState.open() } },
@@ -858,7 +858,6 @@ private fun LocalChatEntry(
         onSearchAssistantMessages = { shell.navigate(Route.Search) },
         onOpenWorkspace = { state.currentConversation?.takeIf { it.isAssistant }?.let { shell.navigate(Route.Workspace(it.id, null)) } },
         onOpenPresets = { shell.navigate(Route.Presets) },
-        onBeginPicking = chat::beginPicking,
         onFinishPicking = chat::finishPicking,
         onFinishVoice = chat::finishVoice,
         onRemoveAttachment = chat::removeComposerAttachment,

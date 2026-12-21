@@ -169,9 +169,8 @@ fun ChatScreen(
     onConsumeDraftInsertion: (ChatDraft) -> Unit,
     onOpenWorkspace: () -> Unit,
     onOpenPresets: () -> Unit,
-    onBeginPicking: (ChatDraft) -> Unit,
-    onFinishPicking: (List<Uri>) -> Unit,
-    onFinishVoice: (String?) -> Unit,
+    onFinishPicking: (ChatDraft, List<Uri>) -> Unit,
+    onFinishVoice: (ChatDraft, String) -> Unit,
     onRemoveAttachment: (ChatDraft, String) -> Unit,
     onToggleSpeak: (AgentMessage) -> Unit,
     onConsumeJumpTarget: () -> Unit,
@@ -268,8 +267,8 @@ fun ChatScreen(
         owner = draft, ownerId = conversation.id, speech = speech,
         canEdit = { isAssistant && !draft.saving && communications.isSelected(conversation.id) },
         leaveEditing = leaveEditing,
-        onAttachments = { uris -> onBeginPicking(draft); onFinishPicking(uris) },
-        onSpeech = { spoken -> onBeginPicking(draft); onFinishVoice(spoken) },
+        onAttachments = { uris -> onFinishPicking(draft, uris) },
+        onSpeech = { spoken -> onFinishVoice(draft, spoken) },
         onError = onShowMessage,
     )
     val systemDrafts by communications.systemDrafts.collectAsStateWithLifecycle()

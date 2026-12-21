@@ -21,29 +21,65 @@ import java.util.UUID
 internal fun ServerStore.workspace(owner: String, req: HostRequest): HostReply {
     val command = req.workspace ?: return ServerEngine.error("INVALID")
     if (command.op.writes != (req.action == HOST_WORKSPACE_WRITE)) return ServerEngine.error("INVALID")
-    val isImport = command.op == WorkspaceAction.IMPORT
-    val hasUpload = req.runId.isNotEmpty() || req.attachments.isNotEmpty()
-    if (hasUpload && (!isImport || !validUuid(req.runId) || req.attachments.size != 1 || command.target.isNotEmpty())) {
-        return ServerEngine.error("INVALID")
-    }
-    if (isImport && !hasUpload && command.target.isBlank()) return ServerEngine.error("INVALID")
-    val root = try { files.directory(owner, "workspace") }
-    catch (_: IOException) { return ServerEngine.error("FILE_UNAVAILABLE") }
-    catch (_: IllegalStateException) { return ServerEngine.error("FILE_UNAVAILABLE") }
-    val workspace = ServerWorkspace(root)
-    if (!hasUpload) return workspace.execute(command)
-    // Hold the upload lease until its validated private file has been copied, then consume it.
-    return uploads.withCompleted(owner, req.runId, req.attachments) { completed ->
-        workspace.execute(command, completed.single()).also { reply ->
-            if (reply.ok) try { uploads.discard(owner, req.runId) }
-            catch (e: IOException) { System.err.println("Workspace upload cleanup failed (${e.javaClass.simpleName}).") }
+    return try {
+        if (command.op == WorkspaceAction.IMPORT_STATUS) {
+            if (command != HostWorkspaceRequest(WorkspaceAction.IMPORT_STATUS) || !validUuid(req.runId) || req.attachments.isNotEmpty()) {
+                return ServerEngine.error("INVALID")
+            }
+            val receipts = WorkspaceImportReceipts(files.workspaceImportReceipts(owner))
+            receipts.clearStage(req.runId)
+            return receipts.read(req.runId)?.reply() ?: HostReply(true, workspace = HostWorkspaceReply(importState = WorkspaceImportState.NOT_RECORDED))
         }
-    } ?: ServerEngine.error("FILE_UNAVAILABLE")
+        val workspace = files.workspaceBrowser(owner)
+        if (command.op != WorkspaceAction.IMPORT) {
+            if (req.runId.isNotEmpty() || req.attachments.isNotEmpty()) return ServerEngine.error("INVALID")
+            if (command.op == WorkspaceAction.LIST) files.reclaimWorkspaceImportStages(owner)
+            return workspace.execute(command)
+        }
+        if (!validUuid(req.runId) || req.attachments.size > 1 ||
+            req.attachments.any { !it.valid() } || command.path.length > 4096 || command.target.length > 512 ||
+            (command.target.isBlank() != req.attachments.isNotEmpty()) ||
+            command != HostWorkspaceRequest(WorkspaceAction.IMPORT, command.path, command.target)) {
+            return ServerEngine.error("INVALID")
+        }
+        val receipts = WorkspaceImportReceipts(files.workspaceImportReceipts(owner))
+        val prior = receipts.read(req.runId)
+        if (prior != null) {
+            if (prior.command != command || prior.refs != req.attachments) return ServerEngine.error("WORKSPACE_IMPORT_CONFLICT")
+            receipts.clearStage(req.runId)
+            return prior.reply()
+        }
+        fun recordAndImport(attachment: MessageAttachment?): HostReply {
+            val receipt = WorkspaceImportReceipts.Receipt(command, req.attachments)
+            receipts.record(req.runId, receipt)
+            val result = workspace.execute(command, attachment, receipts.stage(req.runId))
+            if (result.error == "WORKSPACE_IMPORT_UNCONFIRMED") return receipt.reply()
+            val final = receipt.copy(state = if (result.ok) WorkspaceImportState.COMPLETE else WorkspaceImportState.FAILED,
+                path = result.workspace?.imported)
+            receipts.record(req.runId, final, replace = true)
+            return final.reply()
+        }
+        if (req.attachments.isEmpty()) return recordAndImport(null)
+        // The retained receipt is checked before consulting upload staging, which is disposable.
+        uploads.withCompleted(owner, req.runId, req.attachments) { completed ->
+            recordAndImport(completed.single()).also { reply ->
+                if (reply.workspace?.importState == WorkspaceImportState.COMPLETE ||
+                    reply.workspace?.importState == WorkspaceImportState.FAILED) {
+                    try { uploads.discard(owner, req.runId) }
+                    catch (e: IOException) { System.err.println("Workspace upload cleanup failed (${e.javaClass.simpleName}).") }
+                }
+            }
+        } ?: ServerEngine.error("FILE_UNAVAILABLE")
+    } catch (_: IOException) { ServerEngine.error("FILE_UNAVAILABLE") }
+      catch (_: IllegalStateException) { ServerEngine.error("FILE_UNAVAILABLE") }
 }
 
+internal fun AssistantFiles.workspaceBrowser(owner: String) = ServerWorkspace(directory(owner, "workspace"), workspaceMoveJournal(owner))
+
 /** Only called while the assistant lane is held and no turn owns the workspace. */
-internal class ServerWorkspace(private val root: Path) {
-    fun execute(request: HostWorkspaceRequest, upload: MessageAttachment? = null): HostReply = try {
+internal class ServerWorkspace(private val root: Path, private val moves: WorkspaceMoveJournal) {
+    fun execute(request: HostWorkspaceRequest, upload: MessageAttachment? = null, staging: Path? = null): HostReply = try {
+        recoverMove()
         val parts = parts(request.path, request.op == WorkspaceAction.LIST || request.op == WorkspaceAction.SEARCH || request.op == WorkspaceAction.IMPORT)
         when (request.op) {
             WorkspaceAction.LIST -> atDirectory(parts) { list(it, request.path, null) }
@@ -51,6 +87,7 @@ internal class ServerWorkspace(private val root: Path) {
                 require(request.path.isEmpty() && request.query.length in 1..256)
                 atDirectory(emptyList()) { list(it, "", request.query) }
             }
+            WorkspaceAction.IMPORT_STATUS -> ServerEngine.error("INVALID")
             WorkspaceAction.TEXT -> atParent(parts) { dir, leaf -> result(text = loadText(dir, leaf)) }
             WorkspaceAction.DOWNLOAD -> atParent(parts) { dir, leaf -> download(dir, leaf, request.offset, request.revision) }
             WorkspaceAction.SAVE -> save(parts, request)
@@ -64,7 +101,7 @@ internal class ServerWorkspace(private val root: Path) {
             }
             WorkspaceAction.IMPORT -> {
                 require(upload != null || request.target.isNotBlank())
-                atDirectory(parts) { dir -> import(dir, request.path, upload?.name ?: request.target, upload) }
+                atDirectory(parts) { dir -> import(dir, request.path, upload?.name ?: request.target, upload, requireNotNull(staging)) }
             }
         }
     } catch (_: IllegalArgumentException) { ServerEngine.error("INVALID") }
@@ -208,19 +245,24 @@ internal class ServerWorkspace(private val root: Path) {
             // Do not move a directory into itself or its children.
             if (dst.path.startsWith(src.path.resolve(leaf))) throw IOException()
             if (attr.isRegularFile) {
-                // An exclusive hard link guarantees a concurrent file at the target is not replaced.
-                Files.createLink(dst.path.resolve(next), src.path.resolve(leaf))
-                val linked = dst.attributes(next)
+                val pending = WorkspaceMoveJournal.Entry(parts.joinToString("/"), target.joinToString("/"),
+                    attr.fileKey().toString(), attr.creationTime().toString())
+                moves.start(pending)
                 try {
-                    if (linked == null || linked.fileKey() != attr.fileKey() || !linked.isRegularFile) throw WorkspaceConflict()
+                    // CREATE_NEW by hard link excludes any file that appeared at the destination.
+                    Files.createLink(dst.path.resolve(next), src.path.resolve(leaf))
+                    val linked = dst.attributes(next)
+                    if (!pending.matches(linked)) throw WorkspaceConflict()
                     requireRevision(src.attributes(leaf) ?: throw WorkspaceConflict(), expected)
+                    syncDirectory(dst.path) // Persist the new name before unlinking the old name.
                     src.fd.deleteFile(leaf)
+                    syncDirectory(src.path)
                 } catch (e: IOException) {
-                    try {
-                        if (linked != null && dst.attributes(next)?.fileKey() == linked.fileKey()) dst.fd.deleteFile(next)
-                    } catch (cleanup: IOException) { e.addSuppressed(cleanup) }
+                    try { recoverMove() }
+                    catch (cleanup: IOException) { e.addSuppressed(cleanup) }
                     throw e
                 }
+                moves.finish()
             } else {
                 if (Files.getFileStore(src.path) != Files.getFileStore(dst.path)) throw IOException()
                 Files.move(src.path.resolve(leaf), dst.path.resolve(next))
@@ -229,34 +271,72 @@ internal class ServerWorkspace(private val root: Path) {
         }
     }
 
-    private fun import(dir: Directory, parent: String, displayName: String, upload: MessageAttachment?): HostReply {
+    private fun WorkspaceMoveJournal.Entry.matches(a: BasicFileAttributes?): Boolean =
+        a != null && a.isRegularFile && a.fileKey()?.toString() == key && a.creationTime().toString() == created
+
+    /** If a daemon exited between link and unlink, abort that move; never remove a different inode. */
+    private fun recoverMove() {
+        val pending = moves.read() ?: return
+        try {
+            atParent(parts(pending.source, false)) { src, leaf ->
+                if (!pending.matches(src.attributes(leaf))) return@atParent
+                atParent(parts(pending.target, false)) { dst, target ->
+                    if (pending.matches(dst.attributes(target)) && pending.matches(src.attributes(leaf))) {
+                        dst.fd.deleteFile(target)
+                        syncDirectory(dst.path)
+                    }
+                }
+            }
+        } catch (_: NoSuchFileException) { /* A moved or removed parent no longer has both names. */ }
+        moves.finish()
+    }
+
+    private fun syncDirectory(path: Path) {
+        java.nio.channels.FileChannel.open(path, READ, NOFOLLOW_LINKS).use { it.force(true) }
+    }
+
+    private fun import(dir: Directory, parent: String, displayName: String, upload: MessageAttachment?, staging: Path): HostReply {
         val safe = displayName.substringAfterLast('/').substringAfterLast('\\').trim().take(80)
         val name = safe.takeIf { runCatching { parts(it, false).size == 1 }.getOrDefault(false) } ?: "附件"
         val dot = name.lastIndexOf('.').takeIf { it in 1 until name.lastIndex }
         val stem = if (dot == null) name else name.substring(0, dot)
         val extension = if (dot == null) "" else name.substring(dot)
         if (upload != null) require(upload.sizeBytes in 1..MessageAttachment.MAX_BYTES)
-        for (n in 1..100) {
-            val leaf = Path.of(if (n == 1) name else "$stem ($n)$extension")
-            try {
-                writeNew(dir, leaf) { out ->
-                    if (upload == null) return@writeNew // Empty picker file: no upload required.
-                    Files.newInputStream(Path.of(upload.localPath), READ, NOFOLLOW_LINKS).use { input ->
-                        val buffer = ByteArray(64 * 1024)
-                        var left = upload.sizeBytes
-                        while (left > 0) {
-                            val read = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
-                            if (read <= 0) throw IOException()
-                            out.write(buffer, 0, read)
-                            left -= read
-                        }
-                        if (input.read() != -1) throw IOException()
+        var published = false
+        try {
+            java.nio.channels.FileChannel.open(staging, setOf(CREATE_NEW, WRITE, NOFOLLOW_LINKS), mode("rw-------")).use { channel ->
+                if (upload != null) Files.newInputStream(Path.of(upload.localPath), READ, NOFOLLOW_LINKS).use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    var left = upload.sizeBytes
+                    while (left > 0) {
+                        val read = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+                        if (read <= 0) throw IOException()
+                        val data = ByteBuffer.wrap(buffer, 0, read)
+                        while (data.hasRemaining()) channel.write(data)
+                        left -= read
                     }
+                    if (input.read() != -1) throw IOException()
                 }
+                channel.force(true)
+            }
+            for (n in 1..100) {
+                val leaf = Path.of(if (n == 1) name else "$stem ($n)$extension")
+                dir.checkPath()
+                try { Files.createLink(dir.path.resolve(leaf), staging) }
+                catch (_: java.nio.file.FileAlreadyExistsException) { continue }
+                published = true
+                Files.delete(staging)
+                syncDirectory(dir.path)
                 return HostReply(true, workspace = HostWorkspaceReply(imported = listOf(parent, leaf.toString()).filter(String::isNotEmpty).joinToString("/")))
-            } catch (_: java.nio.file.FileAlreadyExistsException) { }
+            }
+            throw WorkspaceConflict()
+        } catch (e: IOException) {
+            if (published) return ServerEngine.error("WORKSPACE_IMPORT_UNCONFIRMED")
+            throw e
+        } finally {
+            try { Files.deleteIfExists(staging) }
+            catch (e: IOException) { System.err.println("Workspace import staging cleanup failed (${e.javaClass.simpleName}).") }
         }
-        throw WorkspaceConflict()
     }
 
     private fun writeNew(dir: Directory, leaf: Path, write: (java.io.OutputStream) -> Unit) {

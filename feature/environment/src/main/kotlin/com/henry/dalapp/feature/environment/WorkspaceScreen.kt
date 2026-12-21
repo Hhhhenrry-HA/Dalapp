@@ -136,6 +136,8 @@ private fun localListing(root: File, files: List<File>): WorkspaceListing = Work
         !info.isDirectory || count == 0, count, localVersion = info)
 })
 
+internal enum class WorkspacePickerImportResult { COMPLETE, FAILED, PENDING }
+
 private enum class EditorExit { LIST, QUOTE }
 
 @Composable
@@ -192,7 +194,10 @@ fun WorkspaceScreen(
             saveFile = files::saveFile,
             createDirectory = files::createDirectory,
             renameEntry = { entry, target -> entry.localVersion?.let { files.renameEntry(entry.path, target, it) } ?: false },
-            importFile = { dir, name, uri -> files.importFile(dir, name) { context.contentResolver.openInputStream(uri) } },
+            importFile = { dir, name, uri ->
+                if (files.importFile(dir, name) { context.contentResolver.openInputStream(uri) } == null) WorkspacePickerImportResult.FAILED
+                else WorkspacePickerImportResult.COMPLETE
+            },
             stageFile = { stageWorkspaceFile(context, root, it.path) },
             deleteEntry = { entry -> entry.localVersion?.let { files.deleteEntry(entry.path, it) } ?: false },
             saveMemory = files::saveMemory,
@@ -228,7 +233,7 @@ internal fun WorkspaceContent(
     saveFile: suspend (String, String, String?) -> Boolean,
     createDirectory: suspend (String) -> Boolean,
     renameEntry: suspend (WorkspaceEntry, String) -> Boolean,
-    importFile: suspend (String, String, Uri) -> String?,
+    importFile: suspend (String, String, Uri) -> WorkspacePickerImportResult,
     stageFile: suspend (WorkspaceEntry) -> DeliveredFile,
     deleteEntry: suspend (WorkspaceEntry) -> Boolean,
     saveMemory: suspend (String, String, String?) -> Boolean,
@@ -241,6 +246,9 @@ internal fun WorkspaceContent(
     openMemory: (suspend (String) -> String?)? = null,
     onMemorySearch: ((String) -> Unit)? = null,
     retryConnection: (() -> Unit)? = null,
+    importBlocked: Boolean = false,
+    importStatusContent: (@Composable () -> Unit)? = null,
+    externalRefresh: Int = 0,
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var refreshTick by remember { mutableIntStateOf(0) }
@@ -273,7 +281,7 @@ internal fun WorkspaceContent(
     val importContext = androidx.compose.ui.platform.LocalContext.current
     var importing by remember { mutableStateOf(false) }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null || importing) return@rememberLauncherForActivityResult
+        if (uri == null || importing || importBlocked) return@rememberLauncherForActivityResult
         importing = true
         val dir = currentDir
         scope.launch {
@@ -284,8 +292,11 @@ internal fun WorkspaceContent(
                         if (c.moveToFirst()) c.getString(0) else null
                     }
                 } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "imported"
-                if (importFile(dir, name, uri) != null) refreshTick++
-                else errorMessage = importContext.getString(R.string.workspace_import_failed)
+                when (importFile(dir, name, uri)) {
+                    WorkspacePickerImportResult.COMPLETE -> refreshTick++
+                    WorkspacePickerImportResult.FAILED -> errorMessage = importContext.getString(R.string.workspace_import_failed)
+                    WorkspacePickerImportResult.PENDING -> Unit // The workspace owns the persistent recovery action.
+                }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { errorMessage = importContext.getString(R.string.workspace_import_failed) }
             finally { importing = false }
@@ -534,7 +545,7 @@ internal fun WorkspaceContent(
             isEditingFile = false
         }
     }
-    val listing by produceState<Result<WorkspaceListing>?>(null, activeTab, currentDir, searchQuery, refreshTick, connectionNotice) {
+    val listing by produceState<Result<WorkspaceListing>?>(null, activeTab, currentDir, searchQuery, refreshTick, connectionNotice, externalRefresh) {
         value = null
         if (activeTab == WorkspaceTab.FILES && connectionNotice == null) {
             try {
@@ -586,7 +597,7 @@ internal fun WorkspaceContent(
                 },
                 actions = {
                     if (connectionNotice == null && activeTab == WorkspaceTab.FILES) {
-                        DalappIconButton(Icons.Rounded.FileUpload, "从手机导入文件", { importLauncher.launch(arrayOf("*/*")) }, enabled = !importing)
+                        DalappIconButton(Icons.Rounded.FileUpload, "从手机导入文件", { importLauncher.launch(arrayOf("*/*")) }, enabled = !importing && !importBlocked)
                         DalappIconButton(Icons.Rounded.CreateNewFolder, "新建文件夹", { showNewDirDialog = true })
                     }
                     if (connectionNotice == null && (activeTab == WorkspaceTab.FILES || memories != null)) {
@@ -607,6 +618,7 @@ internal fun WorkspaceContent(
                 if (retryConnection != null) TextButton(onClick = retryConnection) { Text(stringResource(R.string.workspace_retry)) }
             }
             if (transferNotice != null) item { Text(transferNotice) }
+            if (importStatusContent != null) item { importStatusContent() }
             item {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
                     WorkspaceTab.entries.forEach { tab ->

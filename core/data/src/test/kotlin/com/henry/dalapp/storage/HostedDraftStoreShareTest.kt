@@ -33,7 +33,7 @@ class HostedDraftStoreShareTest {
         assertEquals("original\nincoming", reopened.text)
         assertEquals("image bytes", File(reopened.files.single().localPath).readText())
         assertEquals(setOf("request-1"), reopened.completedShares)
-        assertEquals(reopened, store.commitShare(reopened, "request-1", "different", listOf(staged)))
+        assertEquals(reopened, store.commitShare(before, "request-1", "different", listOf(staged)))
         store.save(reopened.clearContent())
         val cleared = HostedDraftStore(app, owner).load()
         assertEquals(HostedDraft(completedShares = setOf("request-1")), cleared)

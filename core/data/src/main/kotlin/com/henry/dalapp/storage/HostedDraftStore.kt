@@ -30,10 +30,13 @@ data class HostedDraft(
         if (id in completedShares) this else copy(
             text = listOf(text, incomingText).filter(String::isNotBlank).joinToString("\n"),
             files = files + copied,
-            completedShares = completedShares + id,
+            // Only the bounded in-process hand-off FIFO can replay a recent completion.
+            completedShares = (completedShares.toList() + id).takeLast(MAX_SHARE_RECEIPTS).toSet(),
         )
 
     fun clearContent() = HostedDraft(completedShares = completedShares)
+
+    private companion object { const val MAX_SHARE_RECEIPTS = 16 }
 }
 
 class HostedShareCapacityException : IOException()
@@ -48,14 +51,20 @@ class HostedDraftStore(context: Context, owner: HostedId) {
 
     suspend fun load(): HostedDraft = withContext(Dispatchers.IO) {
         lock.withLock {
-            val draft = try { Json.decodeFromString<HostedDraft>(state.readFully().decodeToString()) }
-            catch (e: java.io.FileNotFoundException) { if (state.baseFile.exists()) throw e else HostedDraft() }
+            val draft = readDraft()
             check(draft.files.all { File(it.localPath).canonicalFile.parentFile == root.canonicalFile })
             val keep = draft.files.mapTo(hashSetOf()) { it.localPath }
             root.listFiles()?.filter { it.isFile && it.absolutePath !in keep }?.forEach { it.delete() }
             dir.listFiles()?.filter { it.name.startsWith(SHARE_STAGE_PREFIX) }?.forEach(File::deleteRecursively)
             draft
         }
+    }
+
+    private fun readDraft(): HostedDraft = try { Json.decodeFromString<HostedDraft>(state.readFully().decodeToString()) }
+    catch (e: java.io.FileNotFoundException) { if (state.baseFile.exists()) throw e else HostedDraft() }
+
+    suspend fun committedShare(id: String): HostedDraft? = withContext(Dispatchers.IO) {
+        lock.withLock { readDraft().takeIf { id in it.completedShares } }
     }
 
     /** Each attempt owns a private directory, including copies whose result cancellation discards. */
@@ -85,7 +94,7 @@ class HostedDraftStore(context: Context, owner: HostedId) {
     suspend fun commitShare(draft: HostedDraft, id: String, text: String, staged: List<MessageAttachment>): HostedDraft =
         withContext(Dispatchers.IO) {
             lock.withLock {
-                if (id in draft.completedShares) return@withLock draft
+                readDraft().takeIf { id in it.completedShares }?.let { return@withLock it }
                 val promoted = mutableListOf<MessageAttachment>()
                 try {
                     check(root.isDirectory || root.mkdirs())

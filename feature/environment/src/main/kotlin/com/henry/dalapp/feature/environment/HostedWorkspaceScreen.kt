@@ -3,6 +3,10 @@ package com.henry.dalapp.feature.environment
 import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -49,6 +53,40 @@ fun HostedWorkspaceScreen(
         var progress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
         var refreshing by remember { mutableStateOf(false) }
         val scope = rememberCoroutineScope()
+        var pendingImport by remember { mutableStateOf(workspace.pendingImport.read()) }
+        var receipt by remember { mutableStateOf<HostWorkspaceReply?>(null) }
+        var checkingImport by remember { mutableStateOf(false) }
+        var stopChecking by remember { mutableStateOf(false) }
+        var importRefresh by remember { mutableIntStateOf(0) }
+        fun checkImport(retry: Boolean) {
+            val pending = pendingImport ?: return
+            if (checkingImport) return
+            checkingImport = true
+            scope.launch {
+                try {
+                    receipt = handled(null) { workspace.resolveImport(pending, retry) }
+                    if (receipt?.importState == WorkspaceImportState.COMPLETE) importRefresh++
+                } finally {
+                    pendingImport = workspace.pendingImport.read()
+                    checkingImport = false
+                }
+            }
+        }
+        if (stopChecking) AlertDialog(
+            onDismissRequest = { stopChecking = false },
+            title = { Text(stringResource(R.string.hosted_workspace_end_check)) },
+            text = { Text(stringResource(R.string.hosted_workspace_end_check_note)) },
+            confirmButton = { TextButton(onClick = {
+                val pending = pendingImport
+                stopChecking = false
+                if (pending != null) scope.launch {
+                    handled(Unit) { workspace.pendingImport.forget(pending) }
+                    pendingImport = workspace.pendingImport.read()
+                    receipt = null
+                }
+            }) { Text(stringResource(R.string.hosted_workspace_end_check)) } },
+            dismissButton = { TextButton(onClick = { stopChecking = false }) { Text(stringResource(R.string.hosted_workspace_keep_checking)) } },
+        )
         val notice = when {
             device.outdated -> stringResource(R.string.hosted_workspace_upgrade)
             refreshing -> stringResource(R.string.hosted_workspace_refreshing)
@@ -84,8 +122,19 @@ fun HostedWorkspaceScreen(
             } },
             importFile = { parent, name, uri ->
                 progress = 0L to 0L
-                try { handled(null) { workspace.import(parent, name, uri) { done, total -> progress = done to total } } }
-                finally { progress = null }
+                receipt = null
+                try {
+                    val result = handled(null) { workspace.import(parent, name, uri) { done, total -> progress = done to total } }
+                    receipt = result
+                    when (result?.importState) {
+                        WorkspaceImportState.COMPLETE -> WorkspacePickerImportResult.COMPLETE
+                        WorkspaceImportState.FAILED -> WorkspacePickerImportResult.FAILED
+                        else -> if (workspace.pendingImport.read() == null) WorkspacePickerImportResult.FAILED else WorkspacePickerImportResult.PENDING
+                    }
+                } finally {
+                    pendingImport = workspace.pendingImport.read()
+                    progress = null
+                }
             },
             stageFile = workspace::stage,
             deleteEntry = { item -> handled(false) {
@@ -101,6 +150,35 @@ fun HostedWorkspaceScreen(
             } },
             onQuoteToChat = onQuoteToChat, onAttachToChat = onAttachToChat, onBack = onBack,
             connectionNotice = notice, transferNotice = percentage,
+            externalRefresh = importRefresh, importBlocked = pendingImport != null,
+            importStatusContent = if (pendingImport == null && receipt == null) null else ({
+                val current = receipt
+                Column {
+                    Text(when {
+                        checkingImport -> stringResource(R.string.hosted_workspace_checking_import)
+                        current?.importState == WorkspaceImportState.COMPLETE -> stringResource(R.string.hosted_workspace_import_complete, current.imported.orEmpty())
+                        current?.importState == WorkspaceImportState.FAILED -> stringResource(R.string.workspace_import_failed)
+                        current?.importState == WorkspaceImportState.NOT_RECORDED -> stringResource(R.string.hosted_workspace_import_not_recorded)
+                        current?.importState == WorkspaceImportState.UNCONFIRMED -> stringResource(R.string.hosted_workspace_import_unconfirmed)
+                        else -> stringResource(R.string.hosted_workspace_import_unknown)
+                    })
+                    if (pendingImport != null) {
+                        TextButton(enabled = device.online && !device.outdated && !checkingImport, onClick = { checkImport(false) }) {
+                            Text(stringResource(R.string.hosted_workspace_check_import))
+                        }
+                        if (current?.importState == WorkspaceImportState.NOT_RECORDED) {
+                            TextButton(enabled = notice == null && !checkingImport, onClick = { checkImport(true) }) {
+                                Text(stringResource(R.string.hosted_workspace_retry_same_import))
+                            }
+                        }
+                        if (current?.importState == WorkspaceImportState.NOT_RECORDED || current?.importState == WorkspaceImportState.UNCONFIRMED) {
+                            TextButton(enabled = !checkingImport, onClick = { stopChecking = true }) {
+                                Text(stringResource(R.string.hosted_workspace_end_check))
+                            }
+                        }
+                    }
+                }
+            }),
             openMemory = { path -> handled(null) {
                 workspace.memory(HostPrivateMemoryRequest(HostPrivateMemoryOperation.OPEN, path = path)).document
             } },
@@ -171,7 +249,21 @@ private class HostedWorkspace(
         }
     }
 
-    suspend fun import(dir: String, name: String, uri: Uri, progress: (Long, Long) -> Unit): String {
+    val pendingImport = HostedWorkspacePendingImport(app, serverId, owner)
+
+    suspend fun resolveImport(original: HostRequest, retry: Boolean): HostWorkspaceReply {
+        pendingImport.validate(original)
+        val result = if (retry) request(checkNotNull(original.workspace), original.runId, original.attachments)
+        else request(HostWorkspaceRequest(WorkspaceAction.IMPORT_STATUS), original.runId)
+        val receipt = result.workspace ?: throw IOException()
+        val state = receipt.importState ?: throw IOException()
+        if (state == WorkspaceImportState.COMPLETE && receipt.imported.isNullOrEmpty()) throw IOException()
+        if (state == WorkspaceImportState.COMPLETE || state == WorkspaceImportState.FAILED) pendingImport.forget(original)
+        return receipt
+    }
+
+    suspend fun import(dir: String, name: String, uri: Uri, progress: (Long, Long) -> Unit): HostWorkspaceReply {
+        check(pendingImport.read() == null)
         val run = UUID.randomUUID().toString()
         val temporary = withContext(Dispatchers.IO) { File.createTempFile("host-workspace-", ".part", app.cacheDir) }
         try {
@@ -196,12 +288,13 @@ private class HostedWorkspace(
                 MessageAttachment(name = name, mimeType = mime, localPath = temporary.path, sizeBytes = size,
                     kind = if (mime.startsWith("image/")) AttachmentKind.IMAGE else AttachmentKind.BINARY)
             }
-            if (item.sizeBytes == 0L) {
-                return command(HostWorkspaceRequest(WorkspaceAction.IMPORT, dir, target = name)).imported ?: throw IOException()
-            }
-            val references = fleet.uploadAttachments(sshId, serverId, owner, run, listOf(item), progress)
-            // A lost final reply does not justify re-sending an import under a new identity.
-            return request(HostWorkspaceRequest(WorkspaceAction.IMPORT, dir), run, references).workspace?.imported ?: throw IOException()
+            val command = HostWorkspaceRequest(WorkspaceAction.IMPORT, dir, target = if (item.sizeBytes == 0L) hostAttachmentName(name) else "")
+            val references = if (item.sizeBytes == 0L) emptyList()
+                else fleet.uploadAttachments(sshId, serverId, owner, run, listOf(item), progress)
+            val original = HostRequest(HOST_WORKSPACE_WRITE, serverId = serverId, assistantId = owner,
+                runId = run, workspace = command, attachments = references)
+            pendingImport.remember(original)
+            return resolveImport(original, retry = true)
         } finally {
             // File IO must still happen if leaving the page cancelled the operation.
             withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { temporary.delete() }

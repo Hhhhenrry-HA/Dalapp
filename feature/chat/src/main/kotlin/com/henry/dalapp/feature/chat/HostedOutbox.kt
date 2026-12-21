@@ -99,11 +99,18 @@ internal class HostedOutbox(
         if (item.id in persisted.completedShares) return HostedShareResult.Committed
         if (importing || value.sending != null) return HostedShareResult.Wait
         val uris = item.files.distinct()
-        if (value.files.size + uris.size > HostUpload.MAX_FILES || value.shareTextTooLong(item.text)) {
-            return HostedShareResult.Full
-        }
         importing = true
         try {
+            val committed = try { store.committedShare(item.id) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { return HostedShareResult.SaveFailed }
+            if (committed != null) {
+                // A recovered receipt must not overwrite edits made since this request.
+                persisted = committed
+                change(if (value.completedShares.contains(item.id)) value else committed)
+                return HostedShareResult.Committed
+            }
+            if (!value.hasShareRoom(item.text, uris.size)) return HostedShareResult.Full
             return store.withShareFiles(uris) { files ->
                 while (true) {
                     val active = writer?.takeIf { it.isActive } ?: break
@@ -112,8 +119,7 @@ internal class HostedOutbox(
                 currentCoroutineContext().ensureActive()
                 if (disposed || value.sending != null) return@withShareFiles HostedShareResult.Wait
                 val before = value
-                if (before.files.size + files.size > HostUpload.MAX_FILES || before.shareTextTooLong(item.text) ||
-                    files.any { it.sizeBytes <= 0 } || before.files.sumOf { it.sizeBytes } + files.sumOf { it.sizeBytes } > HostUpload.MAX_BATCH_BYTES) {
+                if (!before.hasShareRoom(item.text, files.size, files.sumOf { it.sizeBytes }) || files.any { it.sizeBytes <= 0 }) {
                     return@withShareFiles HostedShareResult.Full
                 }
                 committing = true
@@ -141,10 +147,6 @@ internal class HostedOutbox(
         finally { importing = false }
     }
 
-    private fun HostedDraft.shareTextTooLong(extra: String) =
-        (if (text.isBlank()) 0 else text.length) + (if (extra.isBlank()) 0 else extra.length) +
-            (if (text.isNotBlank() && extra.isNotBlank()) 1 else 0) > HostWire.MAX_CHAT_CHARS
-
     suspend fun markSending(run: String) {
         check(ready && !importing && !disposed && value.sending == null)
         change(value.copy(sending = run))
@@ -163,3 +165,10 @@ internal class HostedOutbox(
 }
 
 internal enum class HostedShareResult { Wait, Committed, Full, ImportFailed, SaveFailed }
+
+internal fun HostedDraft.hasShareRoom(extra: String, count: Int, bytes: Long = 0L): Boolean {
+    val textLength = (if (text.isBlank()) 0L else text.length.toLong()) + (if (extra.isBlank()) 0L else extra.length.toLong()) +
+        (if (text.isNotBlank() && extra.isNotBlank()) 1 else 0)
+    return textLength <= HostWire.MAX_CHAT_CHARS && files.size + count <= HostUpload.MAX_FILES &&
+        files.sumOf { it.sizeBytes } + bytes <= HostUpload.MAX_BATCH_BYTES
+}

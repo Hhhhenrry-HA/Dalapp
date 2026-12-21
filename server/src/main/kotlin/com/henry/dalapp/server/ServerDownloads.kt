@@ -13,9 +13,9 @@ internal fun ServerStore.download(owner: String, request: HostFileRequest): Host
     if (request.taskRunId.isNotEmpty() && !validUuid(request.taskRunId)) return missing
     val receipt = message(owner, request.receiptId, request.taskRunId) ?: return missing
     val path = serverWorkspaceOutputs(receipt).getOrNull(request.index) ?: return missing
-    val root = try { files.directory(owner, "workspace") }
+    val workspace = try { files.workspaceBrowser(owner) }
     catch (_: IOException) { return missing }
     catch (_: IllegalStateException) { return missing }
-    val reply = ServerWorkspace(root).execute(HostWorkspaceRequest(WorkspaceAction.DOWNLOAD, path, offset = request.offset))
+    val reply = workspace.execute(HostWorkspaceRequest(WorkspaceAction.DOWNLOAD, path, offset = request.offset))
     return if (reply.ok || reply.error == "FILE_LIMIT") reply else missing
 }

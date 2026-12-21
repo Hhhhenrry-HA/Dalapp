@@ -8,8 +8,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -58,7 +56,6 @@ import com.henry.dalapp.storage.HostFailure
 import com.henry.dalapp.storage.HostFleet
 import com.henry.dalapp.ui.chat.ChatNotice
 import com.henry.dalapp.ui.chat.GeneratingIndicator
-import com.henry.dalapp.ui.chat.UserMessageBubble
 import com.henry.dalapp.ui.components.DalappDialogBody
 import com.henry.dalapp.ui.components.DalappIconButton
 import com.henry.dalapp.ui.components.DalappSpacing
@@ -82,7 +79,7 @@ private val finishedStatuses = setOf("SUCCEEDED", "FAILED", "STOPPED", "INTERRUP
 fun HostedChatScreen(
     fleet: HostFleet,
     sshId: String,
-    assistantId: String,
+    target: HostedId,
     onOpenDrawer: () -> Unit,
     onOpenProviders: () -> Unit,
     onWorkspace: () -> Unit, onMemory: () -> Unit, onSkills: () -> Unit, onSpeech: () -> Unit,
@@ -95,7 +92,8 @@ fun HostedChatScreen(
     val devices by fleet.devices.collectAsStateWithLifecycle()
     val profiles by fleet.profiles.collectAsStateWithLifecycle()
     val storageFailed by fleet.storageFailed.collectAsStateWithLifecycle()
-    val device = devices[sshId]
+    val device = devices[sshId]?.takeIf { it.serverId == target.server }
+    val assistantId = target.assistant
     val app = androidx.compose.ui.platform.LocalContext.current.applicationContext
     val owner: HostedSessions = viewModel { HostedSessions(app) }
     val session = remember(owner, fleet, device?.serverId, device?.paired, sshId, assistantId) {

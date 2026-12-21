@@ -1664,18 +1664,11 @@ class LocalChat(
 
     // ---- 附件、相册、朗读 ----
 
-    private var pickingFor: ChatDraft? = null
-    fun beginPicking(draft: ChatDraft) { pickingFor = draft }
-
-    fun finishVoice(spoken: String?) {
-        val target = pickingFor ?: return
-        pickingFor = null
-        if (editors[target.owner] === target && !spoken.isNullOrBlank()) target.insert(spoken)
+    fun finishVoice(target: ChatDraft, spoken: String) {
+        if (editors[target.owner] === target && !target.saving && spoken.isNotBlank()) target.insert(spoken)
     }
 
-    fun finishPicking(uris: List<Uri>) {
-        val target = pickingFor ?: return
-        pickingFor = null
+    fun finishPicking(target: ChatDraft, uris: List<Uri>) {
         if (editors[target.owner] === target) addComposerAttachments(target, uris)
     }
 

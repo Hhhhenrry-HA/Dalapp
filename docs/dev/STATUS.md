@@ -1,6 +1,11 @@
 # 当前状态
 
-最后更新于 2026-12-21（服务器助手旅程重做）
+最后更新于 2026-12-21（连接与凭据保护）
+
+## 2026-12-21 · 连接与凭据保护（`dev/group-chat`，未合入 `main`，未发布）
+
+- [决策 #123](DECISIONS.md#123-连接身份与凭据保护2026-12-21)。`55d1115` [第一批云端通过](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50710084998)。第二批 [网页重试回归](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50711269606)：已恢复失败页面路径，保留查询参数脱敏；追加 MCP 与配对令牌加密。`5d6a337` [最终 Verify Dalapp 通过](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50711817516)，包括单测、WebView 通知检查、Debug 和未签名 Release 构建，调试包已上传。
+- 实机待验：独立核对首次指纹、断线重连、错误指纹拦截、HTTP 风险提示、加密备份跨设备恢复、旧 VPS 手动原地升级和重启。升级前备份，升级后保管配套密钥。未连接真实 VPS 或调用真实模型接口。
 
 ## 2026-12-20 · 服务器助手旅程重做（`dev/group-chat`，未合入 `main`）
 

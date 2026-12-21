@@ -289,6 +289,27 @@ fun ChatScreen(
         }
     }
 
+    fun takePhoto() {
+        pickAttachments(R.string.composer_camera_unavailable) {
+            val uri = cameraCaptureUri(context)
+            cameraShot = uri.toString()
+            camera.launch(uri)
+        }
+    }
+    val systemDrafts by communications.systemDrafts.collectAsStateWithLifecycle()
+    val offered = draft.owner?.let { systemDrafts[it] }
+    LaunchedEffect(offered?.id, state.ready, draft.saving) {
+        if (offered == null || !state.ready || draft.saving || !communications.isSelected(offered.target)) return@LaunchedEffect
+        val accepted = communications.consumeSystemDraft(offered.target, offered.id) ?: return@LaunchedEffect
+        when (accepted.action) {
+            "camera" -> takePhoto()
+            "voice" -> {
+                leaveEditing()
+                if (speechConfig.asr.provider == AsrProvider.DISABLED) onOpenSpeech() else startVoiceInput()
+            }
+        }
+    }
+
     var pendingGallerySave by remember { mutableStateOf<MessageAttachment?>(null) }
     val galleryPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val target = pendingGallerySave
@@ -566,13 +587,7 @@ fun ChatScreen(
                             filePicker.launch(arrayOf("*/*"))
                         }
                     },
-                    onTakePhoto = {
-                        pickAttachments(R.string.composer_camera_unavailable) {
-                            val uri = cameraCaptureUri(context)
-                            cameraShot = uri.toString()
-                            camera.launch(uri)
-                        }
-                    },
+                    onTakePhoto = ::takePhoto,
                     onRemoveAttachment = { leaveEditing(); onRemoveAttachment(draft, it) },
                     onVoiceInput = { leaveEditing(); startVoiceInput() },
                     hasVoiceConfiguration = speechConfig.asr.provider != AsrProvider.DISABLED,

@@ -141,10 +141,18 @@ fun GroupChatScreen(
             }
         }
     }
-    LaunchedEffect(systemDraft?.id) {
+    var startedSystemDraftId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(systemDraft?.id, draft.sending, draft.importing) {
         val offered = systemDraft ?: return@LaunchedEffect
-        if (offered.text.isNotBlank()) input = if (input.text.isBlank()) TextFieldValue(offered.text) else TextFieldValue(input.text + "\n" + offered.text)
-        if (offered.files.isNotEmpty()) importPicked(offered.files)
+        if (draft.sending || draft.importing) return@LaunchedEffect
+        if (offered.text.isNotBlank() && startedSystemDraftId != offered.id) {
+            input = if (input.text.isBlank()) TextFieldValue(offered.text) else TextFieldValue(input.text + "\n" + offered.text)
+        }
+        if (offered.files.isNotEmpty() && startedSystemDraftId != offered.id) {
+            startedSystemDraftId = offered.id
+            importPicked(offered.files)
+            return@LaunchedEffect
+        }
         onSystemDraftConsumed(offered.id)
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), importPicked)

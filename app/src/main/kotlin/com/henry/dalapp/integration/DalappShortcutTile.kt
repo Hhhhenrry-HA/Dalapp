@@ -38,18 +38,20 @@ class DalappShortcutTile : TileService() {
 
 @RequiresApi(33)
 internal fun requestDalappTile(context: Context) {
-    val manager = context.getSystemService(StatusBarManager::class.java) ?: return
-    manager.requestAddTileService(
-        ComponentName(context, DalappShortcutTile::class.java),
-        context.getString(R.string.system_shortcut_tile),
-        Icon.createWithResource(context, R.drawable.system_shortcut_tile),
-        context.mainExecutor,
-    ) { result ->
-        if (result > StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED &&
-            result != StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED &&
-            result != StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED
-        ) {
-            Toast.makeText(context, R.string.system_shortcut_tile_help, Toast.LENGTH_SHORT).show()
-        }
+    fun showManualHelp() {
+        Toast.makeText(context, R.string.system_shortcut_tile_help, Toast.LENGTH_SHORT).show()
     }
+    val requested = withSystemShortcutService {
+        val manager = context.getSystemService(StatusBarManager::class.java) ?: return@withSystemShortcutService false
+        manager.requestAddTileService(
+            ComponentName(context, DalappShortcutTile::class.java),
+            context.getString(R.string.system_shortcut_tile),
+            Icon.createWithResource(context, R.drawable.system_shortcut_tile),
+            context.mainExecutor,
+        ) { result ->
+            if (result >= StatusBarManager.TILE_ADD_REQUEST_ERROR_MISMATCHED_PACKAGE) showManualHelp()
+        }
+        true
+    }
+    if (requested != true) showManualHelp()
 }

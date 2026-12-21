@@ -1,11 +1,7 @@
 package com.henry.dalapp.feature.chat
 
-import android.net.Uri
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertNull
-import kotlin.test.assertTrue
+import org.junit.Test
+import org.junit.Assert.*
 
 class SystemDraftTest {
     @Test
@@ -15,12 +11,13 @@ class SystemDraftTest {
         val second = SystemDraft("phone", "two")
 
         assertTrue(inbox.offer(first))
+        assertFalse(inbox.offer(second))
+        assertEquals(first, inbox.state.value["phone"])
+        assertNull(inbox.consume("phone", second.id))
+        assertEquals(first, inbox.consume("phone", first.id))
         assertTrue(inbox.offer(second))
-        assertEquals("one\ntwo", inbox.peek("phone")?.text)
-        assertEquals(first.files + second.files, inbox.peek("phone")?.files)
-        assertNull(inbox.consume("phone", first.id))
-        assertEquals(second.id, inbox.consume("phone", second.id)?.id)
-        assertNull(inbox.peek("phone"))
+        assertEquals(second, inbox.consume("phone", second.id))
+        assertTrue(inbox.state.value.isEmpty())
     }
 
     @Test
@@ -31,12 +28,14 @@ class SystemDraftTest {
     }
 
     @Test
-    fun `draft retains text files action and generated identity`() {
-        val draft = SystemDraft("phone", "text", listOf(Uri.parse("content://one")), "camera")
-        assertEquals("phone", draft.target)
-        assertEquals("text", draft.text)
-        assertEquals("content://one", draft.files.single().toString())
-        assertEquals("camera", draft.action)
-        assertTrue(draft.id.isNotBlank())
+    fun independentTargetsNeverConsumeEachOthersContent() {
+        val inbox = SystemDraftInbox()
+        val voice = SystemDraft("a", action = "voice")
+        val group = SystemDraft("group:b", "hello")
+        assertTrue(inbox.offer(voice))
+        assertTrue(inbox.offer(group))
+        assertNull(inbox.consume(group.target, voice.id))
+        assertEquals(group, inbox.consume(group.target, group.id))
+        assertEquals(voice, inbox.state.value[voice.target])
     }
 }

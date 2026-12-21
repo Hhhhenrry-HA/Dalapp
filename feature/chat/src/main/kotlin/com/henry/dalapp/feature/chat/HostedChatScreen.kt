@@ -571,8 +571,9 @@ private fun actionFailure(code: String) = when (code) {
 private fun HostedContent(session: HostedSession, device: HostDevice, models: List<HostedModel>, onDrawer: () -> Unit,
     onProviders: () -> Unit, onOpenRecipient: (String) -> Unit, speech: ChatSpeech,
     systemDraft: SystemDraft?, onSystemDraftConsumed: (String) -> Unit) {
-    LaunchedEffect(systemDraft?.id) {
+    LaunchedEffect(systemDraft?.id, session.working, session.pending) {
         val offered = systemDraft ?: return@LaunchedEffect
+        if (session.working || session.pending != null) return@LaunchedEffect
         if (offered.text.isNotBlank()) session.updateDraft(
             if (session.draft.isBlank()) offered.text else session.draft + "\n" + offered.text,
         )

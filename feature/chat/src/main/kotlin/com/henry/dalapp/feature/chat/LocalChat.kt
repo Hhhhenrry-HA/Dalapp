@@ -202,17 +202,9 @@ class LocalChat(
     private val pendingDrafts = mutableMapOf<String, LocalDraft>()
     private val writers = mutableMapOf<String, Job>()
     private val systemDraftInbox = SystemDraftInbox()
-    private val _systemDrafts = MutableStateFlow<Map<String, SystemDraft>>(emptyMap())
-    val systemDrafts: StateFlow<Map<String, SystemDraft>> = _systemDrafts
-    /** Pending system hand-offs keyed by their destination; navigation consumes them explicitly. */
-    fun pendingSystemDraft(target: String): SystemDraft? = systemDraftInbox.peek(target)
-    fun consumeSystemDraft(target: String, id: String): SystemDraft? =
-        systemDraftInbox.consume(target, id).also { if (it != null) _systemDrafts.value = systemDraftInbox.snapshot() }
+    val systemDrafts = systemDraftInbox.state
+    fun consumeSystemDraft(target: String, id: String) = systemDraftInbox.consume(target, id)
 
-    /**
-     * Offers a draft to a destination composer. This only prepares UI state; it never sends.
-     * Existing text or attachments make the offer fail rather than being replaced.
-     */
     fun offerSystemDraft(draft: SystemDraft): Boolean {
         if (restored.value != true || draft.target.isBlank() || draft.action !in SYSTEM_DRAFT_ACTIONS) {
             messages.error.value = "无法交接草稿，请先打开有效的聊天目标。"
@@ -244,7 +236,7 @@ class LocalChat(
             messages.error.value = "无法交接草稿，请检查目标聊天。"
             return false
         }
-        _systemDrafts.value = systemDraftInbox.snapshot()
+
         localDraft?.insert(draft.text)
         if (localDraft != null && draft.files.isNotEmpty()) {
             addComposerAttachments(localDraft, draft.files)

@@ -103,7 +103,6 @@
             android:taskAffinity="${applicationId}.assistant"
             android:theme="@style/Theme.Dalapp.QuickAssistant"
             android:windowSoftInputMode="adjustResize">
-            <meta-data android:name="android.app.shortcuts" android:resource="@xml/system_shortcuts" />
             <intent-filter>
                 <action android:name="android.intent.action.ASSIST" />
                 <category android:name="android.intent.category.DEFAULT" />

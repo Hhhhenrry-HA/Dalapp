@@ -37,7 +37,7 @@ internal fun ShortcutSettings(targets: List<SystemTarget>) {
     val context = LocalContext.current
     val directShare = rememberDirectShareEnabled()
     val manager = context.getSystemService(ShortcutManager::class.java)
-    val pinSupported = manager?.isRequestPinShortcutSupported == true
+    val pinSupported = withSystemShortcutService { manager?.isRequestPinShortcutSupported } == true
     var picking by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
         if (Build.VERSION.SDK_INT >= 29) {

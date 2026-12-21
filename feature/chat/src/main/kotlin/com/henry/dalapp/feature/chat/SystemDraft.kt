@@ -13,41 +13,25 @@ data class SystemDraft(
 )
 
 /**
- * Process-local hand-offs. A target has at most one outstanding hand-off; callers must
+ * Process-local hand-offs. A destination has one outstanding hand-off; callers must
  * explicitly consume it after navigating and presenting it in the target screen.
  */
 internal class SystemDraftInbox {
-    private val drafts = LinkedHashMap<String, SystemDraft>()
+    private val pending = kotlinx.coroutines.flow.MutableStateFlow<Map<String, SystemDraft>>(emptyMap())
+    val state: kotlinx.coroutines.flow.StateFlow<Map<String, SystemDraft>> = pending
 
-    @Synchronized
     fun offer(draft: SystemDraft): Boolean {
-        if (draft.target.isBlank() || draft.id.isBlank() || draft.action !in SYSTEM_DRAFT_ACTIONS) return false
-        val previous = drafts[draft.target]
-        drafts[draft.target] = if (previous == null) draft else previous.copy(
-            text = listOf(previous.text, draft.text).filter(String::isNotBlank).joinToString("\n"),
-            files = previous.files + draft.files,
-            action = if (previous.action == "compose") draft.action else previous.action,
-            id = draft.id,
-        )
+        if (draft.target.isBlank() || draft.id.isBlank() || draft.action !in SYSTEM_DRAFT_ACTIONS ||
+            draft.target in pending.value) return false
+        pending.value += draft.target to draft
         return true
     }
 
-    @Synchronized
-    fun peek(target: String): SystemDraft? = drafts[target]
-
-    @Synchronized
-    fun snapshot(): Map<String, SystemDraft> = drafts.toMap()
-
-    @Synchronized
     fun consume(target: String, id: String): SystemDraft? {
-        val current = drafts[target] ?: return null
-        if (current.id != id) return null
-        drafts.remove(target)
+        val current = pending.value[target]?.takeIf { it.id == id } ?: return null
+        pending.value -= target
         return current
     }
-
-    @Synchronized
-    fun clear(target: String) { drafts.remove(target) }
 }
 
 internal val SYSTEM_DRAFT_ACTIONS = setOf("compose", "camera", "voice")

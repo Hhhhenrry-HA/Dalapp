@@ -61,6 +61,7 @@ import com.henry.dalapp.agent.GroupMember
 import com.henry.dalapp.agent.GroupThread
 import com.henry.dalapp.agent.publicVoiceTranscripts
 import com.henry.dalapp.host.HostedId
+import com.henry.dalapp.storage.GroupDraft
 import com.henry.dalapp.ui.components.ComposerAttachmentStrip
 import kotlinx.coroutines.launch
 
@@ -92,12 +93,27 @@ fun GroupChatScreen(
         onDispose { groups.detach(draft) }
     }
     val value = draft.value
+    var follow by remember { mutableStateOf(true) }
     val recipients = if (value.everyone) memberIds else value.mentions.filter { it in memberIds }
+    val currentMembers = remember(candidates) { candidates.associate { it.member.id to it.member } }
+    val authorizedRemotes = if (value.attachments.isEmpty()) emptyList() else profile.members
+        .filter { it.id in recipients && HostedId.parse(it.id) != null }
+        .map { currentMembers[it.id] ?: it }
+    var pendingAttachmentConsent by remember(thread.id) { mutableStateOf<Pair<GroupDraft, List<GroupMember>>?>(null) }
+    fun send(authorized: List<GroupMember>) {
+        groups.send(draft, recipients, value.replyTo?.takeIf { byId[it]?.profile == null && it in byId },
+            authorized.mapTo(mutableSetOf()) { it.id }) {
+            follow = true
+            scope.launch {
+                val last = list.layoutInfo.totalItemsCount - 1
+                if (last >= 0) list.scrollToItem(last)
+            }
+        }
+    }
     var search by rememberSaveable { mutableStateOf(false) }
     var settings by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    var follow by remember { mutableStateOf(true) }
     var jumpingTo by remember { mutableStateOf<Int?>(null) }
     val importPicked: (List<android.net.Uri>) -> Unit = { groups.importInto(draft, it) }
     LaunchedEffect(systemDraft?.id, draft.loaded, draft.sending, draft.importing) {
@@ -176,16 +192,40 @@ fun GroupChatScreen(
                 },
                 onRemove = { groups.removeAttachment(draft, it) },
                 onSend = {
-                    groups.send(draft, recipients, value.replyTo?.takeIf { byId[it]?.profile == null && it in byId }) {
-                        follow = true
-                        scope.launch {
-                            val last = list.layoutInfo.totalItemsCount - 1
-                            if (last >= 0) list.scrollToItem(last)
-                        }
-                    }
+                    if (authorizedRemotes.isEmpty()) send(emptyList())
+                    else pendingAttachmentConsent = value to authorizedRemotes
                 },
             )
         }
+    }
+    pendingAttachmentConsent?.let { (confirmedDraft, targets) ->
+        val unchanged = draft.value == confirmedDraft && authorizedRemotes == targets && draft.canEdit && !draft.importing
+        AlertDialog(
+            onDismissRequest = { pendingAttachmentConsent = null },
+            title = { Text(stringResource(R.string.group_host_attachment_confirm)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.group_host_attachment_scope, confirmedDraft.attachments.size))
+                    for (file in confirmedDraft.attachments) Text(file.name, style = MaterialTheme.typography.bodySmall)
+                    for (target in targets) {
+                        val label = stringResource(R.string.group_sender_at_device, target.name, target.device)
+                        val ambiguous = targets.any { other -> other.id != target.id && other.name == target.name && other.device == target.device }
+                        val key = if (ambiguous) HostedId.parse(target.id) else null
+                        Text(if (key == null) label else "$label · ${key.server.takeLast(8)}/${key.assistant.takeLast(8)}")
+                    }
+                    if (!unchanged) Text(stringResource(R.string.group_host_attachment_changed))
+                }
+            },
+            confirmButton = { TextButton(enabled = unchanged, onClick = {
+                if (draft.value == confirmedDraft) {
+                    pendingAttachmentConsent = null
+                    send(targets)
+                }
+            }) { Text(stringResource(R.string.group_host_attachment_send)) } },
+            dismissButton = {
+                TextButton(onClick = { pendingAttachmentConsent = null }) { Text(stringResource(R.string.group_cancel)) }
+            },
+        )
     }
     val editable = activity?.canStop != true
     if (settings) GroupProfileDialog(candidates, profile, { settings = false }, { next ->
@@ -346,6 +386,10 @@ private fun GroupRunStatus(
                         active.size > 1 -> stringResource(R.string.group_multiple, active.size)
                         else -> stringResource(R.string.group_active, active.single().member.name)
                     }, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    for (upload in active) upload.uploadPercent?.let { percent ->
+                        Text(stringResource(R.string.group_host_attachment_uploading, upload.member.name, percent),
+                            style = MaterialTheme.typography.bodySmall)
+                    }
                     if (waiting.isNotEmpty()) Text(stringResource(R.string.group_waiting, waiting.joinToString("、") { it.name }),
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
@@ -428,7 +472,7 @@ private fun GroupMessageComposer(
         val unavailable = members.filter { it.id in mentions && it.id !in availableIds }
         if (unavailable.isNotEmpty()) Text(stringResource(R.string.group_offline_hint, unavailable.joinToString("、") { it.name }),
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-        if (draft.files.isNotEmpty() && members.any { HostedId.parse(it.id) != null }) {
+        if (draft.files.isNotEmpty() && members.any { it.id in mentions && HostedId.parse(it.id) != null }) {
             Text(stringResource(R.string.group_host_attachment_notice), color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall)
         }

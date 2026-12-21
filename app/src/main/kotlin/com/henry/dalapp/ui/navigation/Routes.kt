@@ -14,11 +14,14 @@ sealed interface Route : NavKey {
     @Serializable data object Chat : Route
     @Serializable data object Presets : Route
     @Serializable data object MemoryPersona : Route
+    @Serializable data class HostedSkills(val key: String) : Route
+    @Serializable data class HostedMemory(val key: String) : Route
     @Serializable data object Skills : Route
     @Serializable data object Mcp : Route
     @Serializable data class Workspace(val assistantId: String?, val sshId: String?) : Route {
         init { require((assistantId == null) != (sshId == null)) }
     }
+    @Serializable data class HostedWorkspace(val sshId: String, val serverId: String, val assistantId: String) : Route
     @Serializable data object Environments : Route
     @Serializable data class Terminal(val assistantId: String?, val sshId: String?) : Route {
         init { require((assistantId == null) != (sshId == null)) }

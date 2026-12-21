@@ -37,6 +37,14 @@ fun MessageAttachment.hostedMediaExtension(): String? = when (kind) {
     else -> null
 }
 
+/** Cache filenames are derived locally and never depend on a server path. */
+fun MessageAttachment.hostedAttachmentExtension(): String? {
+    if (localPath.isNotEmpty() || sizeBytes !in 1..MessageAttachment.MAX_BYTES ||
+        id.length != 36 || runCatching { java.util.UUID.fromString(id).toString() }.getOrNull() != id) return null
+    return hostedMediaExtension() ?: name.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+        .takeIf { it.length in 1..10 && it.all { ch -> ch in 'a'..'z' || ch in '0'..'9' } } ?: "bin"
+}
+
 /** Group replies carry only generated media descriptors. A server path must never become a phone path. */
 fun MessageAttachment.isGroupMediaDescriptor(): Boolean = localPath.isEmpty() && hostedMediaExtension() != null &&
     sizeBytes in 1L..MessageAttachment.MAX_BYTES && runCatching { java.util.UUID.fromString(id).toString() == id }.getOrDefault(false) &&

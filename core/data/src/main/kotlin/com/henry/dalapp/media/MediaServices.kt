@@ -8,8 +8,8 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
-import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.attachmentKind
 import com.henry.dalapp.storage.AttachmentStore
 import com.henry.dalapp.storage.GROUP_DRAFT_FILE_PREFIX
 import kotlinx.coroutines.Dispatchers
@@ -20,12 +20,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.UUID
-
-private val TEXT_EXTENSIONS = setOf(
-    "txt", "md", "markdown", "json", "csv", "tsv", "xml", "yaml", "yml", "toml", "ini", "log",
-    "kt", "kts", "java", "py", "js", "ts", "tsx", "jsx", "c", "h", "cpp", "hpp", "cs", "go", "rs",
-    "rb", "php", "swift", "sh", "bat", "ps1", "sql", "html", "css", "gradle", "properties",
-)
 
 /** 把系统选择器返回的 content:// 复制进应用自有附件目录，消息只引用自有副本。 */
 class AttachmentImporter(
@@ -41,11 +35,7 @@ class AttachmentImporter(
         val displayName = queryDisplayName(uri) ?: "attachment"
         val mime = resolver.getType(uri) ?: "application/octet-stream"
         val ext = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val kind = when {
-            mime.startsWith("image/") -> AttachmentKind.IMAGE
-            mime.startsWith("text/") || ext in TEXT_EXTENSIONS -> AttachmentKind.TEXT_DOCUMENT
-            else -> AttachmentKind.BINARY
-        }
+        val kind = attachmentKind(displayName, mime)
         val safeExt = ext.filter { it.isLetterOrDigit() }.take(10)
         val target = File(store.root, "$prefix${UUID.randomUUID().toString().take(12)}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
         val input = resolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")

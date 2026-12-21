@@ -1,14 +1,7 @@
 package com.henry.dalapp.feature.chat
 
-import android.Manifest
-import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
-import androidx.compose.ui.platform.LocalContext
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.media.SpeechOutput
@@ -31,15 +24,14 @@ class ChatSpeech internal constructor(
     private val rate: () -> Float,
     private val isCurrent: (ChatDraft) -> Boolean,
 ) {
-    private var target: ChatDraft? = null
+    private var target: ChatVoiceEditor? = null
     private var recognition: Job? = null
-    private var editor: Pair<ChatDraft, ChatVoiceOutput>? = null
-    // Android delivers the external recognizer result even if the Activity is recreated.
-    // Only a result or cancelInput() ends it; route lifecycle cleanup stops the in-app recorder only.
-    private var systemInput: ChatDraft? = null
+    private var editor: Pair<ChatVoiceEditor, ChatVoiceOutput>? = null
+    // The external activity may outlive recreation of the visible chat, but owns one editor only.
+    private val systemInput = ComposerCaptureSlot<Any, Unit>()
     var ready by mutableStateOf(false)
         private set
-    val busy get() = systemInput != null || recognition != null || engine.recording.value.phase != RecordingPhase.IDLE
+    val busy get() = systemInput.pending || recognition != null || engine.recording.value.phase != RecordingPhase.IDLE
     internal val audio = ChatAudioCoordinator({ busy }, ::readingActive, ::stopReading, ::cancelRecording)
     val speakingId = combine(system.speakingId, engine.playback) { id, audio ->
         id ?: audio.sourceId?.takeIf { audio.phase.holdsPlayback }
@@ -54,13 +46,21 @@ class ChatSpeech internal constructor(
         }
     }
 
-    internal fun enter(draft: ChatDraft, output: ChatVoiceOutput) { editor = draft to output }
-    internal fun leave(draft: ChatDraft, output: ChatVoiceOutput) {
+    internal fun enter(draft: ChatVoiceEditor, output: ChatVoiceOutput) {
+        systemInput.clearUnlessOwnedBy(draft.owner)
+        editor = draft to output
+    }
+    internal fun leave(draft: ChatVoiceEditor, output: ChatVoiceOutput) {
         val current = editor ?: return
         if (current.first === draft && current.second === output) {
             editor = null
             if (target === draft) cancelRecording()
         }
+    }
+
+    private fun canEdit(draft: ChatVoiceEditor): Boolean {
+        val local = draft.owner as? ChatDraft
+        return draft.canEdit() && (local == null || (!local.saving && isCurrent(local)))
     }
 
     fun stop() = audio.stopPlayback()
@@ -70,26 +70,23 @@ class ChatSpeech internal constructor(
     }
     private fun readingActive() = engine.playback.value.phase.holdsPlayback || system.speakingId.value != null
 
-    private fun canStartInput(draft: ChatDraft): Boolean {
+    private fun canStartInput(draft: ChatVoiceEditor): Boolean {
         val current = editor ?: return false
-        return ready && current.first === draft && !draft.saving && isCurrent(draft) && audio.beforeInput(current.second)
+        return ready && current.first === draft && canEdit(draft) && audio.beforeInput(current.second)
     }
-    fun start(draft: ChatDraft) {
+    internal fun start(draft: ChatVoiceEditor) {
         if (!canStartInput(draft)) return
-        if (engine.startRecording()) target = draft else draft.error = "无法开始录音，请检查麦克风权限和语音服务。"
+        if (engine.startRecording()) target = draft else draft.onError(R.string.chat_speech_recording_error)
     }
-    internal fun beginSystemInput(draft: ChatDraft): Boolean {
-        if (!canStartInput(draft)) return false
-        systemInput = draft
-        return true
-    }
-    internal fun finishSystemInput(draft: ChatDraft): Boolean {
-        if (systemInput !== draft) return false
-        systemInput = null
-        return isCurrent(draft)
+    internal fun beginSystemInput(draft: ChatVoiceEditor): Boolean =
+        canStartInput(draft) && systemInput.begin(draft.owner, Unit)
+
+    internal fun finishSystemInput(draft: ChatVoiceEditor, text: String?) {
+        if (systemInput.take(draft.owner) == null || !canEdit(draft) || text.isNullOrBlank()) return
+        draft.append(text)
     }
     fun cancelInput() {
-        systemInput = null
+        systemInput.clear()
         cancelRecording()
     }
     private fun cancelRecording() {
@@ -104,15 +101,16 @@ class ChatSpeech internal constructor(
         val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
                 val text = engine.stopRecording()
-                if (target === editor && isCurrent(editor) && !text.isNullOrBlank()) editor.insert(text)
+                if (target === editor && canEdit(editor) && !text.isNullOrBlank()) editor.append(text)
             } catch (e: CancellationException) { throw e }
             catch (e: SpeechException) {
-                if (target === editor) editor.error = when (e.error) {
-                    SpeechError.NO_AUDIO -> "没有听到声音，请靠近麦克风再试。"
-                    SpeechError.NOT_CONFIGURED, SpeechError.INVALID_ENDPOINT, SpeechError.INVALID_CREDENTIALS -> "请在语音设置中检查识别服务和密钥。"
-                    SpeechError.NETWORK -> "无法连接识别服务，请检查网络后重新录音。"
-                    else -> "未能识别这段录音，请检查语音设置。"
-                }
+                if (target === editor) editor.onError(when (e.error) {
+                    SpeechError.NO_AUDIO -> R.string.chat_speech_error_no_recording
+                    SpeechError.INVALID_ENDPOINT -> R.string.chat_speech_error_endpoint
+                    SpeechError.INVALID_CREDENTIALS -> R.string.chat_speech_error_credentials
+                    SpeechError.NETWORK -> R.string.chat_speech_error_network
+                    else -> R.string.chat_speech_recording_error
+                })
             } finally { if (target === editor) target = null }
         }
         recognition = job
@@ -121,7 +119,8 @@ class ChatSpeech internal constructor(
     }
     fun autoRead(id: String, message: AgentMessage, text: String = message.content) {
         val (draft, output) = editor ?: return
-        if (draft.owner == id && isCurrent(draft)) autoReadVisible(output, message, text)
+        val local = draft.owner as? ChatDraft ?: return
+        if (local.owner == id && isCurrent(local)) autoReadVisible(output, message, text)
     }
     internal fun autoReadVisible(output: ChatVoiceOutput, message: AgentMessage, text: String) {
         if (store.config.value.autoSpeak) {
@@ -154,34 +153,12 @@ class ChatSpeech internal constructor(
     }
 }
 
-@Composable
-internal fun rememberVoiceAction(speech: ChatSpeech, draft: ChatDraft, systemInput: () -> Unit): () -> Unit {
-    val context = LocalContext.current
-    var requested by remember(draft) { mutableStateOf<ChatDraft?>(null) }
-    val output = LocalVoiceMessages.current?.output
-    if (output != null) LifecycleStartEffect(draft, output) {
-        speech.enter(draft, output)
-        onStopOrDispose { speech.leave(draft, output) }
-    }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val recipient = requested
-        requested = null
-        if (recipient === draft) {
-            if (granted) speech.start(draft) else draft.error = "录音需要麦克风权限。可以在系统设置中允许，也可以使用系统识别。"
-        }
-    }
-    return {
-        if (speech.ready && !draft.saving && !speech.busy) {
-            if (speech.store.config.value.asr.provider == AsrProvider.DISABLED) {
-                if (speech.beginSystemInput(draft)) systemInput()
-            } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) speech.start(draft)
-            else {
-                requested = draft
-                permission.launch(Manifest.permission.RECORD_AUDIO)
-            }
-        }
-    }
-}
+internal class ChatVoiceEditor(
+    val owner: Any,
+    val canEdit: () -> Boolean,
+    val append: (String) -> Unit,
+    val onError: (Int) -> Unit,
+)
 
 @Composable
 internal fun ChatAudioBar(speech: ChatSpeech) {

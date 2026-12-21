@@ -4,7 +4,7 @@ import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.host.HostFileChunk
 import com.henry.dalapp.host.HostFileRequest
 import com.henry.dalapp.host.copyTo
-import com.henry.dalapp.host.hostedMediaExtension
+import com.henry.dalapp.host.hostedAttachmentExtension
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -17,7 +17,6 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
-import java.util.UUID
 
 /** Private, disposable playback copies. A partial download is never published. */
 internal class HostedMediaCache(private val root: File) {
@@ -29,9 +28,7 @@ internal class HostedMediaCache(private val root: File) {
         verifyLease: suspend () -> Unit,
         fetch: suspend (HostFileRequest) -> HostFileChunk,
     ): File = withContext(Dispatchers.IO) {
-        val extension = requireNotNull(attachment.hostedMediaExtension())
-        require(attachment.localPath.isEmpty() && attachment.sizeBytes in 1..MessageAttachment.MAX_BYTES)
-        require(UUID.fromString(attachment.id).toString() == attachment.id)
+        val extension = requireNotNull(attachment.hostedAttachmentExtension())
         val key = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
             java.security.MessageDigest.getInstance("SHA-256").digest("$route\u0000${attachment.id}\u0000${attachment.sizeBytes}".encodeToByteArray()))
         val target = File(root, "$key.$extension")

@@ -140,6 +140,22 @@ internal fun ContextUsageSheet(
     val modelLabel = model?.let {
         if (it.providerName.isBlank()) it.name else stringResource(R.string.context_model_with_provider, it.name, it.providerName)
     }
+    ContextSheetContent(contextUsage, inputLimit, trigger, activePreset != null, modelLabel, cache, canCompact,
+        autoPercent, onChooseThreshold, isCompacting, isGenerating, onChooseModel,
+        when {
+            modelLabel == null -> stringResource(if (followsChatModel) R.string.context_no_chat_model else R.string.context_model_missing)
+            followsChatModel -> stringResource(R.string.context_follow_chat)
+            else -> modelLabel
+        }, onCompact, onStop)
+}
+
+@Composable
+internal fun ContextSheetContent(
+    contextUsage: ContextUsage, inputLimit: Int, trigger: Int?, hasModel: Boolean, modelLabel: String?,
+    cache: ConversationCache?, canCompact: Boolean, autoPercent: Int, onChooseThreshold: ((Int) -> Unit)?,
+    isCompacting: Boolean, isGenerating: Boolean, onChooseModel: (() -> Unit)?, modelSetting: String,
+    onCompact: () -> Unit, onStop: (() -> Unit)?, readOnlyPolicy: String? = null,
+) {
     var confirm by rememberSaveable { mutableStateOf(false) }
     Column(
         modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 16.dp),
@@ -149,18 +165,18 @@ internal fun ContextUsageSheet(
             itemVerticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.context_title), style = MaterialTheme.typography.titleLarge)
             if (isCompacting || isGenerating) {
-                FilledTonalButton(onClick = onStop) {
+                if (onStop != null) FilledTonalButton(onClick = onStop) {
                     Text(stringResource(if (isCompacting) R.string.context_stop_compacting else R.string.context_stop_generating))
                 }
             } else {
-                FilledTonalButton(onClick = { confirm = true }, enabled = canCompact && model != null) {
+                FilledTonalButton(onClick = { confirm = true }, enabled = canCompact && modelLabel != null) {
                     Icon(Icons.Rounded.Compress, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.context_compact_now))
                 }
             }
         }
-        if (activePreset != null && contextUsage is ContextUsage.Ready) {
+        if (hasModel && contextUsage is ContextUsage.Ready) {
             val estimatedTokens = contextUsage.estimate
             val tokens = contextUsage.lastInput ?: estimatedTokens
             val used = contextFraction(tokens, inputLimit)
@@ -170,17 +186,18 @@ internal fun ContextUsageSheet(
             LinearProgressIndicator(progress = { used }, modifier = Modifier.fillMaxWidth().height(6.dp),
                 color = contextColor(estimatedTokens, inputLimit, trigger), trackColor = contextTrackColor(), gapSize = 0.dp,
                 drawStopIndicator = {})
-        } else if (activePreset != null) {
+        } else if (hasModel) {
             ContextHint(contextUsageLabel(contextUsage, inputLimit, processing = false))
         }
         if (cache != null) CacheUsageRows(cache)
         if (isCompacting || isGenerating) {
             val label = stringResource(if (isCompacting) R.string.context_compacting else R.string.context_generating)
             Text(label, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
-        } else if (!canCompact && model != null) {
+        } else if (!canCompact && modelLabel != null) {
             ContextHint(stringResource(R.string.context_compact_unavailable))
         }
-        Surface(
+        if (readOnlyPolicy != null) ContextHint(readOnlyPolicy)
+        if (onChooseModel != null) Surface(
             onClick = onChooseModel,
             enabled = !isCompacting && !isGenerating,
             modifier = Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget),
@@ -191,16 +208,12 @@ internal fun ContextUsageSheet(
                 FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp),
                     itemVerticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(R.string.context_model_title), style = MaterialTheme.typography.titleSmall)
-                    ContextHint(when {
-                        modelLabel == null -> stringResource(if (followsChatModel) R.string.context_no_chat_model else R.string.context_model_missing)
-                        followsChatModel -> stringResource(R.string.context_follow_chat)
-                        else -> modelLabel
-                    })
+                    ContextHint(modelSetting)
                 }
                 Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, stringResource(R.string.context_choose_model))
             }
         }
-        Column {
+        if (onChooseThreshold != null) Column {
             Text(stringResource(R.string.context_auto_title), style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 (ContextBudget.thresholds + ContextBudget.OFF).forEach { threshold ->

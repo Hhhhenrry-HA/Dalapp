@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -28,13 +29,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
-import com.henry.dalapp.host.hostedMediaExtension
+import com.henry.dalapp.host.hostedAttachmentExtension
+import com.henry.dalapp.ui.components.AttachmentFileChip
 import com.henry.dalapp.speech.PlaybackPhase
 import com.henry.dalapp.ui.components.DalappIconButton
 import com.henry.dalapp.ui.components.FileDelivery
@@ -47,9 +50,9 @@ import kotlin.math.roundToLong
 internal val MessageAttachment.isVoiceMessage: Boolean
     get() = kind == AttachmentKind.BINARY && (mimeType == "audio/mpeg" || mimeType == "audio/wav")
 
-/** Only recognized generated media refs can be fetched over the hosted media lane. */
+/** Only valid descriptors without a local file can be resolved by the hosted attachment loader. */
 internal val MessageAttachment.isHostedMedia: Boolean
-    get() = localPath.isEmpty() && hostedMediaExtension() != null
+    get() = hostedAttachmentExtension() != null
 
 @Composable
 internal fun ChatAttachments(
@@ -64,11 +67,14 @@ internal fun ChatAttachments(
     Column(verticalArrangement = Arrangement.spacedBy(6.dp),
         horizontalAlignment = if (alignEnd) Alignment.End else Alignment.Start) {
         for (attachment in attachments) key(attachment.id) {
-            val loader = if (attachment.isHostedMedia) hostedLoader else ::localMediaFile
+            val hosted = attachment.isHostedMedia
+            val loader = if (hosted) hostedLoader else ::localMediaFile
             when {
-                loader == null -> Unit // Hosted media without a resolver (e.g. mixed-device group history).
-                attachment.isVoiceMessage && player != null -> VoiceBubble(attachment, player, loader)
-                attachment.isHostedMedia -> HostedImage(attachment, loader)
+                loader == null -> AttachmentFileChip(attachment)
+                attachment.isVoiceMessage && player != null && (!hosted || attachment.transcript.isNotBlank()) ->
+                    VoiceBubble(attachment, player, loader)
+                hosted && attachment.kind == AttachmentKind.IMAGE -> HostedImage(attachment, loader, alignEnd)
+                hosted -> AttachmentFileActions(attachment, loader, showFileName = true)
                 else -> {
                     MessageAttachmentsView(listOf(attachment), alignEnd, onSaveImage)
                     if (shareImages && attachment.kind == AttachmentKind.IMAGE) AttachmentFileActions(attachment, loader)
@@ -79,7 +85,7 @@ internal fun ChatAttachments(
 }
 
 @Composable
-private fun HostedImage(attachment: MessageAttachment, loader: ChatMediaLoader) {
+private fun HostedImage(attachment: MessageAttachment, loader: ChatMediaLoader, alignEnd: Boolean) = key(loader) {
     var attempt by remember(attachment.id) { mutableStateOf(0) }
     val result by produceState<Result<File>?>(null, attachment, attempt) {
         value = null
@@ -89,13 +95,13 @@ private fun HostedImage(attachment: MessageAttachment, loader: ChatMediaLoader) 
     }
     val file = result?.getOrNull()
     if (file != null) {
-        MessageAttachmentsView(listOf(attachment.copy(localPath = file.absolutePath)), alignEnd = false)
-        AttachmentFileActions(attachment, loader)
+        MessageAttachmentsView(listOf(attachment.copy(localPath = file.absolutePath)), alignEnd)
     } else if (result == null) {
         Text(stringResource(R.string.chat_media_loading), style = MaterialTheme.typography.labelMedium)
     } else {
         TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.chat_media_retry)) }
     }
+    AttachmentFileActions(attachment, loader)
 }
 
 @Composable
@@ -160,10 +166,15 @@ private fun VoiceBubble(attachment: MessageAttachment, player: VoiceMessages, lo
 }
 
 @Composable
-private fun AttachmentFileActions(attachment: MessageAttachment, load: ChatMediaLoader) {
+private fun AttachmentFileActions(attachment: MessageAttachment, load: ChatMediaLoader, showFileName: Boolean = false) {
     val context = LocalContext.current
-    var delivery by rememberSaveable(attachment.id) { mutableStateOf(false) }
-    TextButton(onClick = { delivery = true }) { Text(stringResource(R.string.chat_media_save_share)) }
+    var delivery by rememberSaveable(attachment.id, load) { mutableStateOf(false) }
+    val actionLabel = stringResource(R.string.chat_media_save_share)
+    if (showFileName) {
+        AttachmentFileChip(attachment, Modifier.clickable(role = Role.Button, onClickLabel = actionLabel) { delivery = true })
+    } else {
+        TextButton(onClick = { delivery = true }) { Text(actionLabel) }
+    }
     if (delivery) FileDeliveryDialog(attachment.name, load = {
         val source = load(attachment)
         FileDelivery.stage(context, attachment.name, attachment.mimeType) { output ->

@@ -7,4 +7,8 @@
     <string name="reply_versions_number">版本 %d</string>
     <string name="reply_versions_number_interrupted">版本 %d · 未完成</string>
     <string name="reply_versions_interrupted">未完成</string>
+    <string name="reply_versions_loading">正在读取旧回复…</string>
+    <string name="reply_versions_retry">无法读取旧回复，点此重试</string>
+    <string name="reply_versions_empty">还没有旧回复</string>
+    <string name="reply_versions_empty_body">此版本没有留下回复</string>
 </resources>

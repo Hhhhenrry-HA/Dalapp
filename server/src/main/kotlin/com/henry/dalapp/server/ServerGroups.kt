@@ -3,13 +3,17 @@ package com.henry.dalapp.server
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupOutput
 import com.henry.dalapp.agent.recoveredGroupOutput
+import com.henry.dalapp.host.HostAttachmentRef
 import com.henry.dalapp.host.HostRun
+import com.henry.dalapp.host.HostUpload
+import com.henry.dalapp.host.hostAttachmentName
+import kotlinx.serialization.encodeToString
 import com.henry.dalapp.host.HostWire
 import com.henry.dalapp.host.isGroupMediaDescriptor
 import com.henry.dalapp.host.contentDigest
 
 /** An authenticated phone supplies the public transcript, never server attachment paths. */
-internal fun GroupInput.validateFor(groupId: String, member: String): String? {
+internal fun GroupInput.validateFor(groupId: String, member: String, refs: List<HostAttachmentRef> = emptyList()): String? {
     if (!validUuid(thread.id) || groupId != thread.id || memberId != member) return "INVALID"
     val events = thread.events
     if (events.firstOrNull()?.profile == null) return "INVALID"
@@ -18,13 +22,20 @@ internal fun GroupInput.validateFor(groupId: String, member: String): String? {
     val trigger = events.find { it.id == triggerId } ?: return "INVALID"
     if (trigger.profile != null || trigger.sender?.id == memberId || memberId !in trigger.mentions ||
         thread.profile.members.none { it.id == memberId }) return "INVALID"
+    if (events.any { it.id != triggerId && it.remoteAttachmentRecipients.isNotEmpty() }) return "INVALID"
+    val authorized = trigger.remoteAttachmentRecipients
+    if (authorized.isEmpty()) return if (refs.isEmpty()) null else "INVALID"
+    if (trigger.sender != null || authorized != listOf(memberId) || refs.isEmpty() || refs.size > HostUpload.MAX_FILES ||
+        refs.any { !it.valid() } || refs.map { it.id }.distinct().size != refs.size ||
+        refs.sumOf { it.size } > HostUpload.MAX_BATCH_BYTES || refs.map { it.name } != trigger.attachmentNames.map(::hostAttachmentName)) return "INVALID"
     return null
 }
 
-/** The digest binds retries to the original snapshot without saving its public contents. */
-internal fun GroupInput.snapshotDigest(): String? {
+/** Bind retries to both the public snapshot and the exact authorized set of completed uploads. */
+internal fun GroupInput.snapshotDigest(refs: List<HostAttachmentRef> = emptyList()): String? {
     val json = HostWire.json.encodeToString(this)
-    return if (json.encodeToByteArray().size <= HostWire.MAX_GROUP_INPUT_BYTES) contentDigest(json) else null
+    if (json.encodeToByteArray().size > HostWire.MAX_GROUP_INPUT_BYTES) return null
+    return contentDigest(if (refs.isEmpty()) json else "$json\n${HostWire.json.encodeToString(refs)}")
 }
 
 internal fun GroupOutput.validFor(input: GroupInput): Boolean {

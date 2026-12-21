@@ -14,7 +14,7 @@ data class SystemDraft(
 
 /** Shared by the platform picker, shortcuts and the final composer boundary. */
 enum class SystemDestination(val acceptsFiles: Boolean, val capture: Boolean) {
-    PHONE(true, true), GROUP(true, false), HOST(false, false);
+    PHONE(true, true), GROUP(true, false), HOST(true, true);
 
     fun supports(action: String, hasFiles: Boolean = false): Boolean = when (action) {
         "choose", "compose" -> !hasFiles || acceptsFiles

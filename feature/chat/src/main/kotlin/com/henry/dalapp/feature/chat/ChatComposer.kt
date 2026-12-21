@@ -28,7 +28,10 @@ import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -42,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -62,13 +66,30 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageAttachment
-import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.ui.components.ComposerAttachmentStrip
 import com.henry.dalapp.ui.components.DalappSpacing
 import kotlinx.coroutines.flow.drop
 import kotlin.math.roundToInt
+
+internal data class ComposerContext(
+    val usage: ContextUsage,
+    val limit: Int,
+    val trigger: Int?,
+    val onOpen: () -> Unit,
+)
+
+internal data class ComposerModel(
+    val name: String,
+    val provider: ProviderType?,
+    val supportsReasoning: Boolean,
+    val reasoning: ReasoningLevel,
+)
+
+internal fun canSendComposer(
+    editable: Boolean, blocked: Boolean, importing: Boolean, hasModel: Boolean, text: String, hasAttachments: Boolean,
+): Boolean = editable && !blocked && !importing && hasModel && (text.isNotBlank() || hasAttachments)
 
 @Composable
 internal fun ChatComposer(
@@ -80,80 +101,116 @@ internal fun ChatComposer(
     isImportingAttachment: Boolean,
     saving: Boolean,
     blocked: Boolean,
-    onPickImages: () -> Unit,
-    onPickFiles: () -> Unit,
-    onTakePhoto: () -> Unit,
+    media: ComposerMedia,
     onRemoveAttachment: (String) -> Unit,
-    onVoiceInput: () -> Unit,
-    hasVoiceConfiguration: Boolean,
     onOpenSpeech: () -> Unit,
     onOpenSkills: () -> Unit,
-    activePreset: ModelPreset?,
-    reasoningLevel: ReasoningLevel,
+    model: ComposerModel?,
     approvalMode: ApprovalMode,
-    contextUsage: ContextUsage,
-    contextLimit: Int,
-    contextTrigger: Int?,
+    context: ComposerContext?,
     isGenerating: Boolean,
     isCompacting: Boolean,
     onOpenModelPicker: () -> Unit,
-    onSetReasoning: (ReasoningLevel) -> Unit,
+    onSetReasoning: ((ReasoningLevel) -> Unit)?,
+    onOpenApproval: () -> Unit,
     onToggleApproval: () -> Unit,
-    onOpenContext: () -> Unit,
+    automaticApprovalDescription: Int = R.string.composer_permission_confirm_text,
+    automaticApprovalWarning: (@Composable () -> Unit)? = null,
     onSend: () -> Unit,
     onStop: () -> Unit,
-) {
+    canStop: Boolean = true,
+    canChangeApproval: Boolean = true,
+    uploadProgress: Pair<Long, Long>? = null,
+    onCancelUpload: (() -> Unit)? = null,
+) = key(media.owner) {
     val running = isGenerating || isCompacting
-    val canSend = !blocked && !saving && !isImportingAttachment && activePreset != null &&
-        (text.isNotBlank() || attachments.isNotEmpty())
+    val canSend = canSendComposer(!saving, blocked, isImportingAttachment || uploadProgress != null,
+        model != null, text, attachments.isNotEmpty())
     val colors = MaterialTheme.colorScheme
+    var confirmAutomatic by remember(media.owner, approvalMode) { mutableStateOf(false) }
+    if (confirmAutomatic && approvalMode == ApprovalMode.ASK) {
+        AlertDialog(
+            onDismissRequest = { confirmAutomatic = false },
+            title = { Text(stringResource(R.string.composer_permission_confirm_title, ApprovalMode.AUTO.labelZh)) },
+            text = {
+                Column {
+                    Text(stringResource(automaticApprovalDescription))
+                    automaticApprovalWarning?.invoke()
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = canChangeApproval, onClick = { confirmAutomatic = false; onToggleApproval() }) {
+                    Text(stringResource(R.string.composer_permission_confirm))
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmAutomatic = false }) { Text(stringResource(R.string.context_cancel)) } },
+        )
+    }
     ComposerFrame(text, compact, maxEditorLines, onTextChange, saving, attachments = {
         if (attachments.isNotEmpty() || isImportingAttachment) {
             Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (isImportingAttachment) {
+                if (isImportingAttachment && uploadProgress == null) {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))
                 }
-                ComposerAttachmentStrip(attachments, onRemoveAttachment)
+                ComposerAttachmentStrip(attachments) { if (!saving) onRemoveAttachment(it) }
+            }
+        }
+        if (uploadProgress != null) {
+            val (sent, total) = uploadProgress
+            Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.composer_uploading), style = MaterialTheme.typography.labelSmall)
+                    if (total > 0) LinearProgressIndicator(
+                        progress = { (sent.toDouble() / total).coerceIn(0.0, 1.0).toFloat() },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) else LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                if (onCancelUpload != null) TextButton(onClick = onCancelUpload) {
+                    Text(stringResource(R.string.composer_upload_cancel))
+                }
             }
         }
     }) { target, availableWidth ->
-        // Every control is a fixed icon now: add, permission, usage, model and send, plus mic when it fits.
-        val showVoice = hasVoiceConfiguration && !running && availableWidth >= target * 6
+        val controlCount = if (context == null) 5 else 6
+        val showVoice = media.hasVoiceConfiguration && !running && availableWidth >= target * controlCount
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 ComposerMoreMenu(
                     target = target,
                     enabled = !saving,
                     showVoice = !showVoice,
-                    onPickImages = onPickImages,
-                    onPickFiles = onPickFiles,
-                    onTakePhoto = onTakePhoto,
+                    onPickImages = media.pickImages,
+                    onPickFiles = media.pickFiles,
+                    onTakePhoto = media.takePhoto,
                     onOpenSkills = onOpenSkills,
-                    onVoiceInput = onVoiceInput,
+                    onVoiceInput = media.voiceInput,
                     onOpenSpeech = onOpenSpeech,
                 )
-                ComposerPermission(approvalMode, target, onToggleApproval)
+                ComposerPermission(approvalMode, target, enabled = canChangeApproval, onClick = {
+                    onOpenApproval()
+                    if (approvalMode == ApprovalMode.ASK) confirmAutomatic = true else onToggleApproval()
+                })
             }
-            ContextUsageButton(contextUsage, contextLimit, contextTrigger, isCompacting, onOpenContext,
+            if (context != null) ContextUsageButton(context.usage, context.limit, context.trigger, isCompacting, context.onOpen,
                 modifier = Modifier.size(target, DalappSpacing.TouchTarget))
             if (showVoice) {
-                IconButton(onClick = onVoiceInput, enabled = !saving,
+                IconButton(onClick = media.voiceInput, enabled = !saving,
                     modifier = Modifier.size(target, DalappSpacing.TouchTarget)) {
                     Icon(Icons.Rounded.Mic, stringResource(R.string.composer_voice_input), tint = colors.onSurfaceVariant)
                 }
             }
             ComposerModelControl(
-                modelName = activePreset?.name, provider = activePreset?.provider,
-                supportsReasoning = activePreset?.supportsReasoning == true,
-                reasoningLevel = reasoningLevel,
+                modelName = model?.name, provider = model?.provider,
+                supportsReasoning = model?.supportsReasoning == true && onSetReasoning != null,
+                reasoningLevel = model?.reasoning ?: ReasoningLevel.AUTO,
                 target = target,
                 onOpenModelPicker = onOpenModelPicker,
                 onSetReasoning = onSetReasoning,
             )
             ComposerSendButton(
                 running = running,
-                enabled = running || canSend,
+                enabled = if (running) canStop else canSend,
                 onClick = if (running) onStop else onSend,
                 compacting = isCompacting,
                 target = target,

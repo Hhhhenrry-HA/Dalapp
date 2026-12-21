@@ -20,7 +20,7 @@ class SystemShortcutsRegressionTest {
         assertEquals(listOf(WidgetAction.Choose, WidgetAction.Camera, WidgetAction.Voice), enabled.dynamic.take(3).map { it.action })
         assertEquals(targets.map { it.id }, enabled.dynamic.drop(3).mapNotNull { directShareTarget(it.id) })
         assertEquals(setOf(SHARE_TEXT, SHARE_FILES), enabled.dynamic.first { it.target == group }.categories)
-        assertEquals(setOf(SHARE_TEXT), enabled.dynamic.first { it.target == host }.categories)
+        assertEquals(setOf(SHARE_TEXT, SHARE_FILES), enabled.dynamic.first { it.target == host }.categories)
 
         val disabled = systemShortcutPlan(targets, false, 5, ids, ids)
         assertEquals(listOf(WidgetAction.Choose, WidgetAction.Camera, WidgetAction.Voice), disabled.dynamic.map { it.action })
@@ -76,6 +76,7 @@ class SystemShortcutsRegressionTest {
     @Test
     fun widgetNeverPerformsAnUnavailableOrWrongTargetsAction() {
         val target = WidgetTarget(phone.id, phone.name, phone.device, phone.phone)
+        assertEquals(widgetActions(target), widgetActions(WidgetTarget(host.id, host.name, host.device, false)))
         assertEquals(WidgetSelection(phone.id, WidgetAction.Voice), WidgetSelection(phone.id, WidgetAction.Voice).resolve(target))
         assertEquals(WidgetSelection(phone.id, WidgetAction.Compose), WidgetSelection(phone.id, WidgetAction.Voice).resolve(target.copy(phone = false)))
         assertEquals(WidgetSelection(), WidgetSelection(phone.id, WidgetAction.Camera).resolve(null))

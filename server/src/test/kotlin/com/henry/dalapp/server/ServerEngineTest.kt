@@ -484,6 +484,80 @@ class ServerEngineTest {
         assertEquals(listOf(prepared.get()), store.history(owner).filter { it.role == MessageRole.CHECKPOINT })
     }
 
+    @Test fun `manual server compaction retains the recent turn and never admits the same run twice`() = runTest {
+        val store = open()
+        val started = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val count = java.util.concurrent.atomic.AtomicInteger()
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(store, worker, fake { request ->
+            assertFalse(request.messages.any { it.role == MessageRole.USER && it.content == "latest question" })
+            count.incrementAndGet()
+            started.complete(Unit)
+            finish.await()
+            response(request, "short archive")
+        })
+        val base = setup(engine)
+        val owner = uuid()
+        val request = base.copy(action = "create", assistantId = owner, name = "Assistant", modelId = model.id)
+        assertTrue(engine.request(request).ok)
+        val read = request.copy(action = com.henry.dalapp.host.HOST_CONTEXT_ACTION, modelGrant = HostModelGrant(provider.id, 1))
+        val command = read.copy(action = com.henry.dalapp.host.HOST_COMPACT_ACTION, runId = uuid())
+        assertEquals("AUTH", engine.request(read.copy(token = uuid())).error)
+        assertEquals("STALE", engine.request(read.copy(modelGrant = null)).error)
+        assertFalse(checkNotNull(engine.request(read).context).canCompact)
+        assertEquals("NO_COMPACTION", engine.request(command).error)
+        val prior = appendLargeHistory(store, owner)
+        val latest = AgentMessage(role = MessageRole.USER, content = "latest question")
+        val oldRun = HostRun(uuid(), "RUNNING")
+        store.begin(owner, latest, oldRun)
+        store.publish(owner, oldRun.copy(status = "SUCCEEDED"), listOf(AgentMessage(role = MessageRole.ASSISTANT, content = "latest answer")), finished = true)
+        val before = checkNotNull(engine.request(read).context)
+        assertTrue(before.canCompact)
+        assertEquals(0, count.get())
+        assertEquals("STALE", engine.request(command.copy(revision = 1)).error)
+        assertTrue(checkNotNull(engine.request(command).run).compacting)
+        started.await()
+        assertTrue(engine.request(command).ok)
+        assertEquals("BUSY", engine.request(command.copy(runId = uuid())).error)
+        assertTrue(engine.request(command.copy(action = "stop")).ok)
+        assertEquals("STOPPED", awaitRun(engine, command, "STOPPED").status)
+        assertNull(HistoryProjector.currentCheckpoint(store.history(owner)))
+        val retry = command.copy(runId = uuid())
+        assertTrue(engine.request(retry).ok)
+        finish.complete(Unit)
+        val terminal = awaitRun(engine, retry, "SUCCEEDED")
+        assertEquals(terminal, engine.request(retry).run)
+        assertEquals(2, count.get())
+        assertTrue(store.history(owner).contains(prior))
+        assertEquals(listOf("Prior question", latest.content), store.history(owner).filter { it.role == MessageRole.USER }.map { it.content })
+        assertNotNull(HistoryProjector.currentCheckpoint(store.history(owner)))
+        assertTrue(checkNotNull(engine.request(read).context?.estimate) < checkNotNull(before.estimate))
+    }
+
+    @Test fun `server reasoning selection survives reopen and is applied to admission`() = runTest {
+        val store = open()
+        val selected = CompletableDeferred<ReasoningLevel>()
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val adapter = fake { request -> selected.complete(request.reasoningLevel); response(request, "Done") }
+        val engine = ServerEngine(store, worker, adapter)
+        val base = setup(engine)
+        val shared = model.copy(supportsReasoning = true, reasoningLevel = ReasoningLevel.LOW)
+        assertTrue(engine.request(base.copy(action = "sync", itemId = provider.id, revision = 2,
+            provider = provider.copy(models = listOf(shared)))).ok)
+        val create = base.copy(action = "create", assistantId = uuid(), name = "Assistant", modelId = shared.id)
+        assertTrue(engine.request(create).ok)
+        val update = create.copy(action = "update", revision = 1, reasoningLevel = ReasoningLevel.HIGH)
+        val wireUpdate = HostWire.json.decodeFromString<HostRequest>(HostWire.json.encodeToString(update))
+        assertTrue(engine.request(wireUpdate).ok)
+        assertEquals(ReasoningLevel.HIGH, store.assistants().single().reasoningLevel)
+        val reopened = ServerEngine(store, worker, adapter)
+        val request = create.copy(action = "send", modelGrant = HostModelGrant(provider.id, 2), runId = uuid(), text = "Question")
+        assertTrue(reopened.request(request).ok)
+        assertEquals(ReasoningLevel.HIGH, selected.await())
+        awaitRun(reopened, request, "SUCCEEDED")
+    }
+
     @Test fun `a server question that cannot fit never reaches a model`() = runTest {
         val store = open()
         val shared = model.copy(contextLength = 12_000, maxOutputTokens = 1_000)
@@ -1092,6 +1166,58 @@ class ServerEngineTest {
         awaitRun(nextEngine, restored, "SUCCEEDED")
     }
 
+    @Test fun `a completed group upload is bound to the authorized assistant and never shown in another round`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val requests = java.util.concurrent.CopyOnWriteArrayList<LlmChatRequest>()
+        val received = java.util.concurrent.CopyOnWriteArrayList<ByteArray>()
+        val engine = ServerEngine(store, worker, fake { request ->
+            requests += request
+            received.addAll(request.messages.flatMap { it.attachments }.map { file -> checkNotNull(file.contentSource)() })
+            response(request, "Done")
+        })
+        val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
+        val other = assistant.copy(assistantId = uuid(), name = "Other")
+        assertTrue(engine.request(assistant).ok)
+        assertTrue(engine.request(other).ok)
+        val plain = groupRequest(assistant)
+        val input = checkNotNull(plain.group)
+        val bytes = "Current file content".encodeToByteArray()
+        val encoder = java.util.Base64.getEncoder()
+        val ref = com.henry.dalapp.host.HostAttachmentRef(uuid(), "note.txt", "text/plain", bytes.size.toLong(),
+            encoder.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)))
+        val event = input.thread.events.last().copy(attachmentNames = listOf(ref.name))
+        val authorized = event.copy(remoteAttachmentRecipients = listOf(input.memberId))
+        fun request(event: GroupEvent) = plain.copy(group = input.copy(thread = input.thread.copy(
+            events = input.thread.events.dropLast(1) + event)), attachments = listOf(ref))
+        suspend fun stage(target: HostRequest, runId: String) {
+            val spec = com.henry.dalapp.host.HostUpload(ref)
+            val upload = HostRequest("upload", target.serverId, target.token, target.assistantId, runId = runId, upload = spec)
+            assertTrue(engine.request(upload).ok)
+            assertTrue(engine.request(upload.copy(upload = spec.copy(data = encoder.encodeToString(bytes)))).ok)
+        }
+        val sent = request(authorized)
+        stage(other, sent.runId)
+        stage(assistant, uuid())
+        assertEquals("FILE_UNAVAILABLE", engine.request(sent).error)
+        stage(assistant, sent.runId)
+        assertEquals("INVALID", engine.request(request(event)).error)
+        assertEquals("INVALID", engine.request(sent.copy(attachments = emptyList())).error)
+        assertTrue(engine.request(sent).ok)
+        val done = awaitRun(engine, sent.copy(attachments = emptyList()), "SUCCEEDED")
+        assertEquals(done, engine.request(sent).run)
+        assertEquals("INVALID", engine.request(sent.copy(attachments = listOf(ref.copy(id = uuid())))).error)
+        assertEquals(listOf(ref.id), requests.first().messages.flatMap { it.attachments }.map { it.id })
+        assertArrayEquals(bytes, received.single())
+        assertNull(store.readTurnAttachment(assistant.assistantId, ref.attachment(), 0L, bytes.size, sent.runId))
+        assertNull(store.generatedMediaChunk(assistant.assistantId, HostFileRequest(attachmentId = ref.id)))
+
+        val next = groupRequest(assistant, checkNotNull(sent.group).thread)
+        assertTrue(engine.request(next.copy(group = checkNotNull(next.group).forServer())).ok)
+        awaitRun(engine, next, "SUCCEEDED")
+        assertTrue(requests.last().messages.none { it.attachments.any { file -> file.id == ref.id } })
+    }
+
     @Test fun `group approvals and stopping are bound to group and run keys`() = runTest {
         val store = open()
         val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
@@ -1248,6 +1374,134 @@ class ServerEngineTest {
                 run
             }
         }
+
+    @Test fun `workspace requests are bound to the paired installation and selected assistant`() = runTest {
+        val store = open()
+        val engine = ServerEngine(store, backgroundScope, fake { error("No generation during file browsing") })
+        val base = setup(engine)
+        val a = uuid()
+        val b = uuid()
+        for (id in listOf(a, b)) assertTrue(engine.request(base.copy(action = "create", assistantId = id, modelId = model.id, name = id.take(8))).ok)
+        val root = store.files.directory(a, "workspace")
+        org.junit.Assume.assumeTrue(Files.newDirectoryStream(root).use { it is java.nio.file.SecureDirectoryStream<*> })
+        val command = com.henry.dalapp.host.HostWorkspaceRequest(com.henry.dalapp.host.WorkspaceAction.SAVE, "note.txt", text = "a only")
+        val write = base.copy(action = com.henry.dalapp.host.HOST_WORKSPACE_WRITE, assistantId = a, workspace = command)
+        val read = write.copy(action = com.henry.dalapp.host.HOST_WORKSPACE_READ,
+            workspace = command.copy(op = com.henry.dalapp.host.WorkspaceAction.TEXT, text = ""))
+        assertFalse(engine.request(write.copy(serverId = uuid())).ok)
+        assertFalse(engine.request(write.copy(token = uuid())).ok)
+        assertFalse(engine.request(write.copy(action = com.henry.dalapp.host.HOST_WORKSPACE_READ)).ok)
+        assertTrue(engine.request(write).ok)
+        assertFalse(engine.request(read.copy(assistantId = b)).ok)
+        assertEquals("a only", engine.request(read).workspace?.text)
+    }
+
+    @Test fun `attachment-only send commits once and model and download stay bound to the selected assistant`() = runTest {
+        val root = folder.newFolder().toPath()
+        val store = open(root)
+        val seen = CompletableDeferred<LlmChatRequest>()
+        val engine = ServerEngine(store, backgroundScope, fake { seen.complete(it); response(it, "Seen") })
+        val base = setup(engine)
+        val owner = uuid()
+        val other = uuid()
+        for (id in listOf(owner, other)) {
+            assertTrue(engine.request(base.copy(action = "create", assistantId = id, name = "Attachment test", modelId = model.id)).ok)
+        }
+        val bytes = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47)
+        val ref = com.henry.dalapp.host.HostAttachmentRef(uuid(), "photo.png", "image/png", bytes.size.toLong(),
+            bytes.inputStream().use(::uploadDigest))
+        val run = uuid()
+        val part = base.copy(action = "upload", assistantId = owner, runId = run,
+            upload = com.henry.dalapp.host.HostUpload(ref, 0, java.util.Base64.getEncoder().encodeToString(bytes)))
+        val download = base.copy(action = "download", assistantId = owner, download = HostFileRequest(attachmentId = ref.id))
+        assertEquals("AUTH", engine.request(part.copy(token = uuid())).error)
+        assertEquals("AUTH", engine.request(part.copy(serverId = uuid())).error)
+        assertEquals("NOT_FOUND", engine.request(part.copy(assistantId = uuid())).error)
+        assertEquals("INVALID", engine.request(part.copy(action = "send")).error)
+        assertTrue(dispatch(engine, HostWire.json.encodeToString(part).encodeToByteArray()).upload?.complete == true)
+        assertTrue(engine.request(part).upload?.complete == true)
+        assertFalse(engine.request(download).ok)
+        val send = base.copy(action = "send", assistantId = owner, runId = run, modelId = model.id, attachments = listOf(ref))
+        assertFalse(engine.request(send.copy(assistantId = other)).ok)
+        assertFalse(engine.request(send.copy(runId = uuid())).ok)
+        assertTrue(engine.request(send).ok)
+        assertTrue(engine.request(send).ok)
+        assertFalse(engine.request(send.copy(attachments = listOf(ref.copy(name = "other.png")))).ok)
+        val message = seen.await().messages.last { it.role == MessageRole.USER }
+        assertEquals("", message.content)
+        assertEquals("", message.attachments.single().localPath)
+        assertArrayEquals(bytes, message.attachments.single().contentSource?.invoke())
+        runCurrent()
+        val reopened = ServerEngine(open(root), backgroundScope, fake { error("Read must not run inference") })
+        val page = reopened.request(base.copy(action = "chat", assistantId = owner))
+        assertEquals(listOf(ref.attachment()), page.messages.single { it.role == MessageRole.USER }.attachments)
+        assertFalse(reopened.request(download.copy(assistantId = other)).ok)
+        assertFalse(reopened.request(download.copy(token = uuid())).ok)
+        val downloaded = java.io.ByteArrayOutputStream()
+        checkNotNull(download.download).copyTo(downloaded, ref.size) { checkNotNull(reopened.request(download.copy(download = it)).file) }
+        assertArrayEquals(bytes, downloaded.toByteArray())
+    }
+
+    @Test fun `remote translation uses only selected message and current grant and persists on that message`() = runTest {
+        val root = folder.newFolder().toPath()
+        val store = open(root)
+        val requests = mutableListOf<LlmChatRequest>()
+        val engine = ServerEngine(store, backgroundScope, fake { request ->
+            requests += request
+            response(request, if (requests.size == 1) "Assistant private reply" else "Translation ${requests.size}")
+        })
+        val base = setup(engine).copy(assistantId = uuid(), modelId = model.id)
+        assertTrue(engine.request(base.copy(action = "create", name = "Translation test")).ok)
+        val other = uuid()
+        assertTrue(engine.request(base.copy(action = "create", assistantId = other, name = "Other assistant")).ok)
+        assertTrue(engine.request(base.copy(action = "send", text = "User private question", runId = uuid())).ok)
+        runCurrent()
+        val chat = base.copy(action = "chat")
+        val page = engine.request(chat).messages
+        val question = page.single { it.role == MessageRole.USER }
+        val answer = page.single { it.role == MessageRole.ASSISTANT }
+        val translate = base.copy(action = com.henry.dalapp.host.HOST_TRANSLATE_ACTION, itemId = question.id)
+        assertEquals("AUTH", engine.request(translate.copy(token = uuid())).error)
+        assertEquals("NOT_FOUND", engine.request(translate.copy(assistantId = other)).error)
+        assertEquals("STALE", engine.request(translate.copy(modelGrant = HostModelGrant(provider.id, 2))).error)
+        assertEquals("INVALID", engine.request(translate.copy(text = "Client supplied source")).error)
+        assertEquals(1, requests.size)
+        assertEquals("Translation 2", engine.request(translate).messages.single().translation)
+        assertEquals("Translation 3", engine.request(translate.copy(itemId = answer.id)).messages.single().translation)
+        assertEquals(listOf("User private question", "Assistant private reply"), requests.drop(1).map {
+            assertTrue(it.tools.isEmpty())
+            assertEquals(ReasoningLevel.OFF, it.reasoningLevel)
+            assertEquals(base.assistantId, it.conversationId)
+            it.messages.single().content.substringAfter("\n\n")
+        })
+        val reopened = ServerEngine(open(root), backgroundScope, fake { error("Reading cannot translate") })
+        val saved = reopened.request(chat).messages.associateBy { it.id }
+        assertEquals(question.copy(translation = "Translation 2"), saved[question.id])
+        assertEquals(answer.copy(translation = "Translation 3"), saved[answer.id])
+    }
+
+    @Test fun `revoking provider during translation discards the pending result`() = runTest {
+        val store = open()
+        val started = CompletableDeferred<Unit>()
+        var calls = 0
+        val engine = ServerEngine(store, backgroundScope, fake { request ->
+            if (++calls == 1) response(request, "Answer") else {
+                started.complete(Unit)
+                awaitCancellation()
+            }
+        })
+        val base = setup(engine).copy(assistantId = uuid(), modelId = model.id)
+        assertTrue(engine.request(base.copy(action = "create", name = "Withdrawal test")).ok)
+        assertTrue(engine.request(base.copy(action = "send", text = "Question", runId = uuid())).ok)
+        runCurrent()
+        val chat = base.copy(action = "chat")
+        val row = engine.request(chat).messages.single { it.role == MessageRole.USER }
+        val translation = async { engine.request(base.copy(action = com.henry.dalapp.host.HOST_TRANSLATE_ACTION, itemId = row.id)) }
+        started.await()
+        assertTrue(engine.request(base.copy(action = "sync", itemId = provider.id, revision = 2, provider = null)).ok)
+        assertEquals("STALE", translation.await().error)
+        assertNull(engine.request(chat).messages.single { it.id == row.id }.translation)
+    }
 
     private suspend fun setup(engine: ServerEngine): HostRequest {
         val serverId = engine.request(HostRequest("ping")).serverId

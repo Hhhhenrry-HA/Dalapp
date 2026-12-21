@@ -50,6 +50,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import com.henry.dalapp.agent.MemoryDescription
 import com.henry.dalapp.agent.ResidentProfile
+import com.henry.dalapp.host.HOST_MEMORY_MAX_QUERY_LENGTH
+import com.henry.dalapp.host.HostedId
+import com.henry.dalapp.storage.HostFleet
 import com.henry.dalapp.storage.MemoryDocEntity
 import com.henry.dalapp.ui.components.*
 
@@ -59,19 +62,21 @@ import com.henry.dalapp.ui.components.*
 // -----------------------------------------------------------------------------
 
 @Composable
-private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentProfile) -> ResidentProfile) -> Unit)?) {
+private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentProfile) -> ResidentProfile) -> Unit)?, showUser: Boolean) {
     val readOnly = onEdit == null
     val invalidName = !ResidentProfile.validName(profile.normalized().name)
-    Text("主人档案 · 手机助手共用", style = MaterialTheme.typography.labelLarge)
-    OutlinedTextField(
-        value = profile.user,
-        onValueChange = { value -> onEdit?.invoke { it.copy(user = value) } },
-        label = { Text("我的资料") },
-        readOnly = readOnly,
-        minLines = 3,
-        maxLines = 6,
-        modifier = Modifier.fillMaxWidth(),
-    )
+    if (showUser) {
+        Text("主人档案 · 手机助手共用", style = MaterialTheme.typography.labelLarge)
+        OutlinedTextField(
+            value = profile.user,
+            onValueChange = { value -> onEdit?.invoke { it.copy(user = value) } },
+            label = { Text("我的资料") },
+            readOnly = readOnly,
+            minLines = 3,
+            maxLines = 6,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
     Text("这位助手的人设", style = MaterialTheme.typography.labelLarge)
     OutlinedTextField(
         value = profile.name,
@@ -106,30 +111,75 @@ private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentP
 }
 
 @Composable
-fun MemoryAndPersonaScreen(vm: MemoryViewModel, onBack: () -> Unit, sharedOnly: Boolean = false) {
+fun MemoryAndPersonaScreen(
+    vm: MemoryViewModel, onBack: () -> Unit, sharedOnly: Boolean = false,
+    hosted: HostedId? = null, fleet: HostFleet? = null,
+) {
+    val coroutineScope = rememberCoroutineScope()
+    val remote = remember(hosted, fleet, vm) {
+        hosted?.let { HostedMemoryEditor(it, requireNotNull(fleet), coroutineScope, vm.messages) }
+    }
+    LaunchedEffect(remote) { remote?.loadProfile(); remote?.loadMemories() }
     val assistant by vm.assistant.collectAsStateWithLifecycle()
     val editor by vm.editor.collectAsStateWithLifecycle()
     val shared by vm.shared.collectAsStateWithLifecycle()
     val sharedFailed by vm.sharedFailed.collectAsStateWithLifecycle()
-    val scope = editor.scope?.takeIf { !sharedOnly && vm.isCurrent(it) && assistant?.id == it.ownerId }
-    var showShared by remember { mutableStateOf(false) }
-    val viewingShared = showShared || scope == null
-    key(scope, viewingShared) {
+    val remoteProfile = remote?.profile?.collectAsStateWithLifecycle()?.value
+    val remoteMemory = remote?.memory?.collectAsStateWithLifecycle()?.value
+    val remoteFailed = remote?.memoryFailed?.collectAsStateWithLifecycle()?.value == true
+    val scope = editor.scope?.takeIf { remote == null && !sharedOnly && vm.isCurrent(it) && assistant?.id == it.ownerId }
+    val canViewPrivate = scope != null || remote != null
+    var showShared by remember(hosted) { mutableStateOf(false) }
+    val viewingShared = showShared || !canViewPrivate
+    val privateRemote = if (viewingShared) null else remote
+    key(hosted, scope, viewingShared) {
         AssistantMemoryAndPersonaScreen(
-            assistantName = assistant?.title.orEmpty(),
-            profileEditor = if (scope != null) editor.profile else ResidentProfileEditorState(),
-            memories = if (viewingShared) shared else editor.memories,
-            memoryReadFailed = if (viewingShared) sharedFailed else editor.memoryReadFailed,
-            onRetryMemories = { if (viewingShared) vm.observeShared() else vm.retryMemories(checkNotNull(scope)) },
-            onSearchMemories = { if (viewingShared) vm.searchShared(it) else vm.search(checkNotNull(scope), it) },
-            onEditProfile = { change -> scope?.let { vm.editResidentProfile(it, change) } },
-            onSaveProfile = { reviewed -> scope?.let { vm.saveResidentProfile(it, reviewed) } },
-            onDiscardProfileDraft = { scope?.let(vm::discardResidentProfileDraft) },
-            onRetryProfile = { scope?.let(vm::retryResidentProfile) },
-            onSaveMemory = { path, content, original -> if (viewingShared) vm.saveShared(path, content, original) else vm.save(checkNotNull(scope), path, content, original) },
-            onDeleteMemory = { if (viewingShared) vm.deleteShared(it) else vm.delete(checkNotNull(scope), it) },
+            assistantName = if (remote == null) assistant?.title.orEmpty()
+                else remoteProfile?.saved?.name.orEmpty().ifBlank { "服务器助手" },
+            profileEditor = remoteProfile ?: if (scope != null) editor.profile else ResidentProfileEditorState(),
+            memories = when {
+                viewingShared -> shared?.let(::MemoryBrowserPage)
+                remote != null -> remoteMemory
+                else -> editor.memories?.let(::MemoryBrowserPage)
+            },
+            memoryReadFailed = when {
+                viewingShared -> sharedFailed
+                remote != null -> remoteFailed
+                else -> editor.memoryReadFailed
+            },
+            onRetryMemories = {
+                if (viewingShared) vm.observeShared()
+                else if (remote != null) remote.loadMemories()
+                else vm.retryMemories(checkNotNull(scope))
+            },
+            onSearchMemories = { query, after ->
+                when {
+                    viewingShared -> MemoryBrowserPage(vm.searchShared(query))
+                    remote != null -> remote.list(query, after)
+                    else -> vm.search(checkNotNull(scope), query)?.let(::MemoryBrowserPage)
+                }
+            },
+            onReadMemory = { doc -> privateRemote?.read(doc) ?: doc },
+            onEditProfile = { change -> if (remote != null) remote.editProfile(change) else scope?.let { vm.editResidentProfile(it, change) } },
+            onSaveProfile = { reviewed -> if (remote != null) remote.saveProfile(reviewed) else scope?.let { vm.saveResidentProfile(it, reviewed) } },
+            onDiscardProfileDraft = { if (remote != null) remote.discardProfile() else scope?.let(vm::discardResidentProfileDraft) },
+            onRetryProfile = { if (remote != null) remote.loadProfile() else scope?.let(vm::retryResidentProfile) },
+            onSaveMemory = { path, content, original ->
+                when {
+                    viewingShared -> vm.saveShared(path, content, original)
+                    remote != null -> remote.save(path, content, original)
+                    else -> vm.save(checkNotNull(scope), path, content, original)
+                }
+            },
+            onDeleteMemory = {
+                if (viewingShared) vm.deleteShared(it)
+                else if (remote != null) remote.delete(it)
+                else vm.delete(checkNotNull(scope), it)
+            },
             showShared = viewingShared,
-            canViewPrivate = scope != null,
+            canViewPrivate = canViewPrivate,
+            hostedProfile = remote != null,
+            remoteDocuments = privateRemote != null,
             sharedCount = shared?.size,
             onChangeMemoryScope = { showShared = it },
             onBack = onBack,
@@ -142,10 +192,11 @@ fun MemoryAndPersonaScreen(vm: MemoryViewModel, onBack: () -> Unit, sharedOnly: 
 private fun AssistantMemoryAndPersonaScreen(
     assistantName: String,
     profileEditor: ResidentProfileEditorState,
-    memories: List<MemoryDocEntity>?,
+    memories: MemoryBrowserPage?,
     memoryReadFailed: Boolean,
     onRetryMemories: () -> Unit,
-    onSearchMemories: suspend (String) -> List<MemoryDocEntity>?,
+    onSearchMemories: suspend (String, String?) -> MemoryBrowserPage?,
+    onReadMemory: suspend (MemoryDocEntity) -> MemoryDocEntity,
     onEditProfile: ((ResidentProfile) -> ResidentProfile) -> Unit,
     onSaveProfile: (ResidentProfile?) -> Unit,
     onDiscardProfileDraft: () -> Unit,
@@ -154,6 +205,8 @@ private fun AssistantMemoryAndPersonaScreen(
     onDeleteMemory: (MemoryDocEntity) -> Unit,
     showShared: Boolean,
     canViewPrivate: Boolean,
+    hostedProfile: Boolean,
+    remoteDocuments: Boolean,
     sharedCount: Int?,
     onChangeMemoryScope: (Boolean) -> Unit,
     onBack: () -> Unit,
@@ -161,12 +214,43 @@ private fun AssistantMemoryAndPersonaScreen(
     var discardProfile by remember { mutableStateOf(false) }
     var reviewedProfile by remember { mutableStateOf<ResidentProfile?>(null) }
     var searchQuery by remember { mutableStateOf("") }
-    var searchResult by remember(searchQuery, memories) { mutableStateOf<List<MemoryDocEntity>?>(null) }
+    var searchResult by remember(searchQuery, memories) { mutableStateOf<MemoryBrowserPage?>(null) }
+    var morePage by remember(searchQuery, memories) { mutableStateOf<MemoryBrowserPage?>(null) }
     var searchFailed by remember(searchQuery, memories) { mutableStateOf(false) }
     var searchRetry by remember { mutableStateOf(0) }
-    val displayedMemories = if (searchQuery.isBlank()) memories else searchResult
+    val currentPage = morePage ?: if (searchQuery.isBlank()) memories else searchResult
+    val displayedMemories = currentPage?.entries
+    var pageRequested by remember(searchQuery, memories) { mutableStateOf<String?>(null) }
+    val paging = pageRequested != null
+    var pageFailed by remember(searchQuery, memories) { mutableStateOf(false) }
+    LaunchedEffect(searchQuery, memories, pageRequested) {
+        val cursor = pageRequested ?: return@LaunchedEffect
+        try {
+            val next = checkNotNull(onSearchMemories(searchQuery, cursor))
+            morePage = next.copy(entries = ((currentPage?.entries ?: emptyList()) + next.entries).distinctBy { it.path })
+            pageRequested = null
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { pageFailed = true; pageRequested = null }
+    }
     var editingDoc by remember { mutableStateOf<MemoryEdit?>(null) }
     var pendingDelete by remember { mutableStateOf<MemoryDocEntity?>(null) }
+    var opening by remember { mutableStateOf<Pair<MemoryDocEntity, Boolean>?>(null) }
+    var openFailed by remember { mutableStateOf(false) }
+    LaunchedEffect(opening) {
+        val (doc, delete) = opening ?: return@LaunchedEffect
+        try {
+            val current = onReadMemory(doc)
+            if (delete) pendingDelete = current else editingDoc = MemoryEdit(current.path, current.body, isNew = false)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { openFailed = true }
+        finally { opening = null }
+    }
+    val openDoc: (MemoryDocEntity, Boolean) -> Unit = { doc, delete ->
+        if (opening == null) {
+            openFailed = false
+            opening = doc to delete
+        }
+    }
     val profileDirty = profileEditor.draft != null
     val leave: () -> Unit = {
         if (!profileEditor.saving) {
@@ -180,7 +264,7 @@ private fun AssistantMemoryAndPersonaScreen(
         if (searchQuery.isBlank() || memories == null) return@LaunchedEffect
         searchFailed = false
         try {
-            searchResult = onSearchMemories(searchQuery)
+            searchResult = onSearchMemories(searchQuery, null)
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { searchFailed = true }
     }
@@ -210,14 +294,15 @@ private fun AssistantMemoryAndPersonaScreen(
                         Text("正在编辑：$assistantName", style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.semantics { heading() })
                         Text(
-                            "已保存的资料会发给所选模型，请勿填写不愿发送的敏感信息。我的资料由手机助手共用，只有单独授权的服务器能收到。名称、身份和风格只属于这位助手。",
+                            if (hostedProfile) "名称、身份和风格仅属于这位服务器助手。我的资料由手机管理，仅在单独授权后同步。"
+                            else "已保存的资料会发给所选模型，请勿填写不愿发送的敏感信息。我的资料由手机助手共用，只有单独授权的服务器能收到。名称、身份和风格只属于这位助手。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         val profile = profileEditor.draft?.value ?: profileEditor.saved
                         val readFailed = profileEditor.problem == ResidentProfileProblem.ReadFailed
                         if (profile != null) {
-                            ResidentProfileFields(profile, onEditProfile.takeUnless { profileEditor.saving })
+                            ResidentProfileFields(profile, onEditProfile.takeUnless { profileEditor.saving }, showUser = !hostedProfile)
                             if (profileEditor.problem == ResidentProfileProblem.SaveFailed) {
                                 Text("保存失败，草稿已保留。请重试。", color = MaterialTheme.colorScheme.error)
                             }
@@ -263,7 +348,7 @@ private fun AssistantMemoryAndPersonaScreen(
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it },
+                    onValueChange = { if (!remoteDocuments || it.length <= HOST_MEMORY_MAX_QUERY_LENGTH) searchQuery = it },
                     label = { Text("搜索记忆") },
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                     singleLine = true,
@@ -272,6 +357,10 @@ private fun AssistantMemoryAndPersonaScreen(
                 )
             }
 
+            if (opening != null || openFailed) item {
+                Text(if (openFailed) "无法读取记忆文件。请检查连接或文件大小，再试一次。" else "正在打开记忆文件…",
+                    color = if (openFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             if (memoryReadFailed || searchFailed) {
                 item {
                     Text(if (memoryReadFailed) "无法读取记忆。" else "搜索失败，请重试。", color = MaterialTheme.colorScheme.error)
@@ -279,7 +368,7 @@ private fun AssistantMemoryAndPersonaScreen(
                 }
             } else if (displayedMemories == null) {
                 item { Text(if (memories == null) "正在读取记忆…" else "正在搜索…") }
-            } else if (displayedMemories.isEmpty()) {
+            } else if (displayedMemories.isEmpty() && currentPage?.next == null) {
                 item {
                     if (searchQuery.isBlank()) {
                         Column(verticalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
@@ -301,7 +390,7 @@ private fun AssistantMemoryAndPersonaScreen(
             } else {
                 items(displayedMemories, key = { it.path }) { doc ->
                     Surface(
-                        onClick = { editingDoc = MemoryEdit(doc.path, doc.body, isNew = false) },
+                        onClick = { openDoc(doc, false) },
                         shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier.fillMaxWidth(),
@@ -326,11 +415,17 @@ private fun AssistantMemoryAndPersonaScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            DalappIconButton(Icons.Rounded.DeleteOutline, "删除记忆 ${doc.title}", { pendingDelete = doc })
+                            DalappIconButton(Icons.Rounded.DeleteOutline, "删除记忆 ${doc.title}", { openDoc(doc, true) })
                         }
                     }
                 }
             }
+            currentPage?.next?.let { next -> item {
+                TextButton(enabled = !paging, onClick = {
+                    pageRequested = next
+                    pageFailed = false
+                }) { Text(if (paging) "正在加载…" else if (pageFailed) "加载失败，点击重试" else "加载更多") }
+            } }
         }
     }
 
@@ -361,7 +456,7 @@ private fun AssistantMemoryAndPersonaScreen(
             text = {
                 DalappDialogBody {
                     Text("下方是 $assistantName 已保存的资料。只替换草稿中改过的项目，其余内容保留。")
-                    ResidentProfileFields(reviewed, onEdit = null)
+                    ResidentProfileFields(reviewed, onEdit = null, showUser = !hostedProfile)
                     TextButton(onClick = { onDiscardProfileDraft(); reviewedProfile = null }) {
                         Text("舍弃草稿，载入已保存的资料")
                     }

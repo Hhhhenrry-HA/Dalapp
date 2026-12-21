@@ -1,0 +1,5 @@
+<resources>
+    <string name="composer_system_voice_unavailable">此设备没有可用的系统识别服务，请检查语音设置。</string>
+    <string name="composer_uploading">正在上传附件…</string>
+    <string name="composer_upload_cancel">取消上传</string>
+</resources>

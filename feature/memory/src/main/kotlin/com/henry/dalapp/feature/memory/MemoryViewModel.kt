@@ -58,7 +58,7 @@ internal data class MemoryEditorState(
 class MemoryViewModel(
     private val repo: DalappRepository,
     private val session: ChatSession,
-    private val messages: UiMessages,
+    internal val messages: UiMessages,
 ) : ViewModel() {
     internal val assistant = session.observeAssistant()
         .stateIn(viewModelScope, SharingStarted.Eagerly, session.currentAssistant())

@@ -5,7 +5,6 @@ import com.henry.dalapp.env.AssistantSkillTools
 import com.henry.dalapp.env.AssistantToolWorkspace
 import com.henry.dalapp.env.EnvironmentKind
 import com.henry.dalapp.env.EnvironmentStatus
-import com.henry.dalapp.env.FileSpace
 import com.henry.dalapp.env.LOCAL_WORKSPACE_ID
 import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.env.assembleAssistantTools
@@ -13,6 +12,8 @@ import com.henry.dalapp.env.isFileStagingPath
 import com.henry.dalapp.host.HostAssistant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -27,6 +28,9 @@ internal class ServerTurn(
     private val replica: ServerReplica,
 ) {
     private val services = ServerServices()
+
+    suspend fun translate(owner: String, text: String, model: ModelPreset): String =
+        adapter.streamChat(messageTranslationRequest(text, model, owner)).text.trim()
     data class Permissions(val memory: Long?, val tools: Map<String, Long>, val skills: Map<String, Long>,
                            val services: Map<String, Long>)
     fun permissions(config: ServerConfig) = Permissions(replica.accessGrant,
@@ -47,13 +51,66 @@ internal class ServerTurn(
         commit: suspend (AgentMessage) -> Unit,
     ): List<AgentMessage> {
         val id = assistant.id
-        val history = if (group == null) store.history(id, run.journal)
+        val regeneration = store.regenerationHistory(id, run.id)
+        val history = if (group == null) regeneration ?: store.history(id, run.journal)
             else group.history(store.groupWork(id, run.groupId, run.id))
         val question = history.last()
         check(question.role == MessageRole.USER || (run.journal.isEmpty() && question.isDelegationEvent))
+        return withInput(assistant, config, model, run, history, handoffs, cancelContinuations, group,
+            regeneration = regeneration != null, currentAttachments = question.attachments) { input, registry, images ->
+            val mediaAdapter = adapter.withGeneratedImages(store, id, run.id.takeIf { run.isGroup }.orEmpty())
+            val compression = compaction(mediaAdapter, model)
+            AgentRunner(mediaAdapter).run(model, input.systemPrompt, history, registry, assistant.mode, approvals,
+                conversationId = input.conversationId,
+                beforeRequest = { request ->
+                    if (group == null) compression.prepareRequest(request, commit) else group.prepare(request, compression, commit)
+                },
+                onStreamDraft = onDraft, onEvent = { event ->
+                    when (event) {
+                        is AgentRunEvent.AssistantCommitted -> commit(event.message)
+                        is AgentRunEvent.ToolStarted -> onToolStart()
+                        is AgentRunEvent.ToolFinished -> {
+                            commit(event.message)
+                            event.message.attachments.filterTo(images) { it.kind == AttachmentKind.IMAGE }
+                        }
+                        else -> Unit // Request logs contain provider details and are not chat records.
+                    }
+                })
+        }
+    }
+
+    suspend fun context(
+        assistant: HostAssistant, config: ServerConfig, model: ModelPreset, history: List<AgentMessage>, handoffs: ServerHandoffs,
+    ): com.henry.dalapp.host.HostContext {
+        val run = com.henry.dalapp.host.HostRun("", ServerEngine.RUNNING)
+        val estimate = withInput(assistant, config, model, run, history, handoffs, { false }, null) { input, _, _ ->
+            ContextTokens.estimate(input)
+        }
+        return com.henry.dalapp.host.HostContext(estimate, ContextBudget.inputLimit(model),
+            ContextBudget.trigger(model, ContextBudget.DEFAULT_THRESHOLD), ContextBudget.canCompact(history, model) && assistant.active == null)
+    }
+
+    suspend fun compact(
+        assistant: HostAssistant, config: ServerConfig, model: ModelPreset, run: com.henry.dalapp.host.HostRun,
+        history: List<AgentMessage>, handoffs: ServerHandoffs,
+    ): AgentMessage? = withInput(assistant, config, model, run, history, handoffs, { false }, null) { input, _, _ ->
+        compaction(adapter.withGeneratedImages(store, assistant.id), model).prepare(input, manual = true)
+    }
+
+    private fun compaction(adapter: LlmAdapter, model: ModelPreset) =
+        // The same sharing lease covers summary requests. Never use an unshared provider.
+        ContextCompactor(adapter).newRun(ContextBudget.DEFAULT_THRESHOLD, model, {}, {})
+
+    private suspend fun <T> withInput(
+        assistant: HostAssistant, config: ServerConfig, model: ModelPreset, run: com.henry.dalapp.host.HostRun,
+        history: List<AgentMessage>, handoffs: ServerHandoffs, cancelContinuations: suspend () -> Boolean,
+        group: GroupTurn?, regeneration: Boolean = false, currentAttachments: List<MessageAttachment> = emptyList(),
+        use: suspend (LlmChatRequest, ToolRegistry, MutableList<MessageAttachment>) -> T,
+    ): T {
+        val id = assistant.id
         currentCoroutineContext().ensureActive()
         val workspace = store.files.directory(id, "workspace")
-        val memory = store.files.directory(id, "memory")
+        val (memory, personalMemory) = store.files.memory(id)
         val shared = replica.access()
         currentCoroutineContext().ensureActive()
         val kind = EnvironmentKind.SERVER_WORKSPACE
@@ -76,44 +133,32 @@ internal class ServerTurn(
             val registry = assembleAssistantTools(
                 preset = model,
                 workspace = AssistantToolWorkspace.FilesOnly(workspacePort),
-                memory = FileSpace.markdown(memory.toFile(), kind) {},
+                memory = personalMemory,
                 shared = shared?.files,
                 skills = if (skills.isEmpty()) null else AssistantSkillTools(read = { key -> skills.singleOrNull { it.id == key } }),
                 assistantTools = { buildList {
                     add(commands.tool(workspace))
                     if (group != null) add(group.tool())
-                    if (run.journal.isEmpty()) {
+                    if (run.journal.isEmpty() && !regeneration) {
                         addAll(handoffs.tools())
                         add(cancelContinuationsTool(cancelContinuations))
                     }
                 } },
                 serviceTools = { services.tools(config, id, run, store, images) },
                 mcp = { mcpTools },
+                turnAttachmentTool = currentAttachments.takeIf { it.isNotEmpty() }?.let { files ->
+                    TurnAttachmentTool(files) { file, offset, size -> withContext(Dispatchers.IO) {
+                        store.readTurnAttachment(id, file, offset, size, run.id.takeIf { run.isGroup }.orEmpty())
+                    } }
+                },
             )
-            // Reuse the admitted model so the same sharing lease also covers summary requests.
-            val mediaAdapter = adapter.withGeneratedImages(store, id)
-            val compression = ContextCompactor(mediaAdapter).newRun(ContextBudget.DEFAULT_THRESHOLD, model, {}, {})
             val base = DalappPrompts.buildSystemPrompt(profile, memoryDirectory(memory), supportsTools = model.supportsTools,
                 home = DalappPrompts.Home.Server(sharedPending = shared?.pending == true), sharedDirectory = shared?.directory,
                 skillCatalog = if (model.supportsTools) SkillActivationProjector.buildCatalogPrompt(skills) else "")
 
             val prompt = group?.prompt(base, model.supportsTools) ?: base
-            return AgentRunner(mediaAdapter).run(model, prompt, history, registry, assistant.mode, approvals,
-                conversationId = run.journal.ifEmpty { id },
-                beforeRequest = { request ->
-                    if (group == null) compression.prepareRequest(request, commit) else group.prepare(request, compression, commit)
-                },
-                onStreamDraft = onDraft, onEvent = { event ->
-                    when (event) {
-                        is AgentRunEvent.AssistantCommitted -> commit(event.message)
-                        is AgentRunEvent.ToolStarted -> onToolStart()
-                        is AgentRunEvent.ToolFinished -> {
-                            commit(event.message)
-                            event.message.attachments.filterTo(images) { it.kind == AttachmentKind.IMAGE }
-                        }
-                        else -> Unit // Request logs contain provider details and are not chat records.
-                    }
-                })
+            val input = LlmChatRequest(model, prompt, history, registry.definitions(), run.journal.ifEmpty { id })
+            return use(input, registry, images)
         } finally {
             sessions.forEach { it.close() }
         }

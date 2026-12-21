@@ -277,14 +277,23 @@ internal class AssistantFiles(
                 .also { messages.toast("已导入 $it") }
         }.also { if (it == null) messages.toast("导入失败。文件需小于 ${MessageAttachment.MAX_BYTES / (1024 * 1024)} MB，并且可以读取。") }
 
-    suspend fun renameEntry(oldRelativePath: String, newRelativePath: String): Boolean = workspace.files.exclusive {
+    suspend fun renameEntry(oldRelativePath: String, newRelativePath: String, expected: BasicFileAttributes): Boolean = workspace.files.exclusive {
         workspaceResult(false) {
             val src = resolve(oldRelativePath, exact = true) ?: return@workspaceResult false
-            val dst = resolve(newRelativePath) ?: return@workspaceResult false
-            if (src == root || !src.exists() || dst.exists()) return@workspaceResult false
-            dst.parentFile?.mkdirs()
-            src.renameTo(dst).also { if (it) messages.toast("已重命名为 ${newRelativePath.trim()}") }
-        }.also { if (!it) messages.toast("无法重命名，请核对路径和目标名称") }
+            val dst = resolve(newRelativePath, exact = true) ?: return@workspaceResult false
+            if (src == root || dst == root || !sameEntry(src, expected) ||
+                !Files.notExists(dst.toPath(), NOFOLLOW_LINKS) || dst.parentFile?.isDirectory != true ||
+                dst.toPath().startsWith(src.toPath())) return@workspaceResult false
+            Files.move(src.toPath(), dst.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            true
+        }
+    }
+
+    private fun sameEntry(target: File, expected: BasicFileAttributes): Boolean {
+        val current = Files.readAttributes(target.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        return (current.isRegularFile || current.isDirectory) && current.isDirectory == expected.isDirectory &&
+            current.fileKey() == expected.fileKey() && current.size() == expected.size() &&
+            current.creationTime() == expected.creationTime() && current.lastModifiedTime() == expected.lastModifiedTime()
     }
 
     suspend fun deleteEntry(relativePath: String, expected: BasicFileAttributes): Boolean =
@@ -296,12 +305,7 @@ internal class AssistantFiles(
                 if (target == r || !target.path.startsWith(r.path + File.separator) || target != raw) {
                     return@workspaceResult false
                 }
-                val current = Files.readAttributes(target.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-                if ((!current.isRegularFile && !current.isDirectory) ||
-                    current.isDirectory != expected.isDirectory || current.fileKey() != expected.fileKey() ||
-                    current.size() != expected.size() || current.creationTime() != expected.creationTime() ||
-                    current.lastModifiedTime() != expected.lastModifiedTime()
-                ) return@workspaceResult false
+                if (!sameEntry(target, expected)) return@workspaceResult false
                 // Files.delete refuses non-empty directories, including ones populated during the undo window.
                 Files.delete(target.toPath())
                 messages.toast("已删除 $relativePath")

@@ -54,7 +54,6 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Menu
@@ -113,17 +112,12 @@ import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.UpdateProfileTool
 import com.henry.dalapp.ui.markdown.MarkdownText
-import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
-import android.speech.RecognizerIntent
 import androidx.activity.compose.BackHandler
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.StringRes
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.material.icons.rounded.StopCircle
@@ -135,7 +129,6 @@ import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.env.LOCAL_WORKSPACE_ID
 import com.henry.dalapp.env.ToolNames
 import com.henry.dalapp.media.GallerySaver
-import com.henry.dalapp.speech.AsrProvider
 import com.henry.dalapp.ui.components.DalappSpacing
 import kotlinx.coroutines.delay
 
@@ -184,6 +177,11 @@ fun ChatScreen(
     onConsumeJumpTarget: () -> Unit,
     onShowMessage: (String) -> Unit,
     onSaveImage: (MessageAttachment) -> Unit,
+    onEditAssistant: (() -> Unit)? = null,
+    onOpenAssistantMemory: (() -> Unit)? = null,
+    onOpenAssistantTasks: (() -> Unit)? = null,
+    onSearchAssistantMessages: (() -> Unit)? = null,
+    onRefreshAssistant: (() -> Unit)? = null,
 ) {
     val conversation = state.currentConversation
     if (conversation == null) {
@@ -201,7 +199,6 @@ fun ChatScreen(
     val scheduledElsewhere = isAssistant && currentActivity?.scheduled == true &&
         currentActivity.conversationId != conversation.id
     val draft = state.media.draft
-    val speechConfig by speech.store.config.collectAsStateWithLifecycle()
     val audio = LocalVoiceMessages.current?.output
     val activePreset = state.activePreset?.copy(reasoningLevel = state.activeReasoningLevel)
     val draftCost = remember(activePreset, draft.text, draft.attachments) {
@@ -241,73 +238,47 @@ fun ChatScreen(
         focusManager.clearFocus(force = true)
         keyboard?.hide()
     }
+    var confirmAssistantDeletion by remember(conversation.id) { mutableStateOf(false) }
+    val assistantDeletionBlocked = currentActivity != null || state.activities.values.any { it.issuerId == conversation.id } ||
+        state.saving || state.isGenerating || state.isCompacting || draft.imports > 0
+    if (isAssistant && confirmAssistantDeletion) {
+        DeletePhoneAssistantDialog(
+            title = conversation.title,
+            blocked = assistantDeletionBlocked,
+            onDismiss = { confirmAssistantDeletion = false },
+            onConfirm = {
+                confirmAssistantDeletion = false
+                if (communications.isSelected(conversation.id)) communications.deleteConversation(conversation.id)
+            },
+        )
+    }
+    fun leaveThen(action: (() -> Unit)?): (() -> Unit)? = action?.let { { leaveEditing(); it() } }
     var expandedActionMessageId by remember(draft) { mutableStateOf<String?>(null) }
     var showModelPicker by remember(draft) { mutableStateOf(false) }
     var showContextSheet by remember(draft) { mutableStateOf(false) }
     var showCompactionModelPicker by remember(draft) { mutableStateOf(false) }
     var editingMessage by remember(draft) { mutableStateOf<AgentMessage?>(null) }
-    var editDraft by remember(draft) { mutableStateOf("") }
-    var confirmAutomatic by remember(draft) { mutableStateOf(false) }
+
     BackHandler(enabled = expandedActionMessageId != null && !showModelPicker && !showContextSheet && editingMessage == null) {
         expandedActionMessageId = null
     }
 
     val context = LocalContext.current
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), onFinishPicking)
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), onFinishPicking)
-    var cameraShot by rememberSaveable { mutableStateOf<String?>(null) }
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
-        val shot = cameraShot?.let(Uri::parse)
-        cameraShot = null
-        onFinishPicking(if (saved && shot != null) listOf(shot) else emptyList())
-    }
-    val voiceInput = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
-        if (speech.finishSystemInput(draft)) onFinishVoice(spoken.takeIf { result.resultCode == Activity.RESULT_OK })
-    }
-    fun pickAttachments(@StringRes unavailable: Int, launch: () -> Unit) {
-        leaveEditing()
-        onBeginPicking(draft)
-        try {
-            launch()
-        } catch (_: ActivityNotFoundException) {
-            onFinishPicking(emptyList())
-            onShowMessage(context.getString(unavailable))
-        }
-    }
-    val startVoiceInput = rememberVoiceAction(speech, draft) {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "请说话")
-        }
-        try {
-            onBeginPicking(draft)
-            voiceInput.launch(intent)
-        } catch (e: ActivityNotFoundException) {
-            if (speech.finishSystemInput(draft)) onFinishVoice(null)
-            onShowMessage("这台设备没有可用的语音识别服务")
-        }
-    }
-
-    fun takePhoto() {
-        pickAttachments(R.string.composer_camera_unavailable) {
-            val uri = cameraCaptureUri(context)
-            cameraShot = uri.toString()
-            camera.launch(uri)
-        }
-    }
+    val media = rememberComposerMedia(
+        owner = draft, ownerId = conversation.id, speech = speech,
+        canEdit = { isAssistant && !draft.saving && communications.isSelected(conversation.id) },
+        leaveEditing = leaveEditing,
+        onAttachments = { uris -> onBeginPicking(draft); onFinishPicking(uris) },
+        onSpeech = { spoken -> onBeginPicking(draft); onFinishVoice(spoken) },
+        onError = onShowMessage,
+    )
     val systemDrafts by communications.systemDrafts.collectAsStateWithLifecycle()
     val offered = draft.owner?.let { systemDrafts[it] }
-    LaunchedEffect(offered?.id, state.ready, draft.saving) {
-        if (offered == null || !state.ready || draft.saving || !communications.isSelected(offered.target)) return@LaunchedEffect
+    LaunchedEffect(offered?.id, state.ready, draft.saving, speech.ready) {
+        if (offered == null || !state.ready || draft.saving || !communications.isSelected(offered.target) ||
+            (offered.action == "voice" && !speech.ready)) return@LaunchedEffect
         val accepted = communications.consumeSystemDraft(offered.target, offered.id) ?: return@LaunchedEffect
-        when (accepted.action) {
-            "camera" -> takePhoto()
-            "voice" -> {
-                leaveEditing()
-                if (speechConfig.asr.provider == AsrProvider.DISABLED) onOpenSpeech() else startVoiceInput()
-            }
-        }
+        media.runAction(accepted.action)
     }
 
     var pendingGallerySave by remember { mutableStateOf<MessageAttachment?>(null) }
@@ -381,6 +352,16 @@ fun ChatScreen(
                         compact = compactHeight,
                         onOpenDrawer = { leaveEditing(); onOpenDrawer() },
                         onWorkspaceClick = { leaveEditing(); onOpenWorkspace() },
+                        assistantActions = AssistantTopBarActions(
+                            onEdit = leaveThen(onEditAssistant),
+                            onMemory = leaveThen(onOpenAssistantMemory),
+                            onTasks = leaveThen(onOpenAssistantTasks),
+                            onSearch = leaveThen(onSearchAssistantMessages),
+                            onRefresh = leaveThen(onRefreshAssistant),
+                            refreshUnavailableReason = if (onRefreshAssistant == null) R.string.assistant_menu_local_refresh else null,
+                            onDelete = { leaveEditing(); confirmAssistantDeletion = true },
+                        ),
+                        assistantKey = conversation.id,
                     )
                 }
 
@@ -452,7 +433,7 @@ fun ChatScreen(
                                                     leaveEditing()
                                                     expandedActionMessageId = null
                                                     editingMessage = msg
-                                                    editDraft = msg.content
+
                                                 },
                                                 onTranslate = {
                                                     expandedActionMessageId = null
@@ -519,7 +500,7 @@ fun ChatScreen(
                                             } else null
                                             NoticeBanner(msg, if (canSubmit && question?.id == latestReplaceable) question else null,
                                                 onRetry = { regenerate = it },
-                                                onEdit = { editingMessage = it; editDraft = it.content })
+                                                onEdit = { editingMessage = it })
                                         }
 
                                         MessageRole.TOOL -> ToolActivityBar(
@@ -577,38 +558,19 @@ fun ChatScreen(
                     onTextChange = { draft.text = it },
                     attachments = draft.attachments,
                     isImportingAttachment = draft.imports > 0,
-                    onPickImages = {
-                        pickAttachments(R.string.composer_image_picker_unavailable) {
-                            imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        }
-                    },
-                    onPickFiles = {
-                        pickAttachments(R.string.composer_file_picker_unavailable) {
-                            filePicker.launch(arrayOf("*/*"))
-                        }
-                    },
-                    onTakePhoto = ::takePhoto,
+                    media = media,
                     onRemoveAttachment = { leaveEditing(); onRemoveAttachment(draft, it) },
-                    onVoiceInput = { leaveEditing(); startVoiceInput() },
-                    hasVoiceConfiguration = speechConfig.asr.provider != AsrProvider.DISABLED,
                     onOpenSpeech = { leaveEditing(); onOpenSpeech() },
                     onOpenSkills = { leaveEditing(); onOpenSkills() },
-                    activePreset = state.activePreset,
-                    reasoningLevel = state.activeReasoningLevel,
+                    model = state.activePreset?.let { ComposerModel(it.name, it.provider, it.supportsReasoning, state.activeReasoningLevel) },
                     approvalMode = state.activeApprovalMode,
-                    contextUsage = contextUsage,
-                    contextLimit = contextLimit,
-                    contextTrigger = contextTrigger,
+                    context = ComposerContext(contextUsage, contextLimit, contextTrigger) { leaveEditing(); showContextSheet = true },
                     isGenerating = state.isGenerating,
                     isCompacting = state.isCompacting,
                     onOpenModelPicker = { leaveEditing(); showModelPicker = true },
                     onSetReasoning = onSetReasoningLevel,
-                    onToggleApproval = {
-                        leaveEditing()
-                        if (state.activeApprovalMode == ApprovalMode.ASK) confirmAutomatic = true
-                        else onToggleApprovalMode()
-                    },
-                    onOpenContext = { leaveEditing(); showContextSheet = true },
+                    onOpenApproval = leaveEditing,
+                    onToggleApproval = onToggleApprovalMode,
                     onSend = {
                         leaveEditing()
                         onSend(draft)
@@ -693,27 +655,31 @@ fun ChatScreen(
         }
     }
 
-    if (confirmAutomatic && state.activeApprovalMode == ApprovalMode.ASK) {
-        AlertDialog(
-            onDismissRequest = { confirmAutomatic = false },
-            title = { Text(stringResource(R.string.composer_permission_confirm_title, ApprovalMode.AUTO.labelZh)) },
-            text = { Text(stringResource(R.string.composer_permission_confirm_text)) },
-            confirmButton = { TextButton(onClick = { confirmAutomatic = false; onToggleApprovalMode() }) { Text(stringResource(R.string.composer_permission_confirm)) } },
-            dismissButton = { TextButton(onClick = { confirmAutomatic = false }) { Text(stringResource(R.string.context_cancel)) } },
-        )
-    }
+    if (isAssistant) MessageChangeDialogs(editingMessage, regenerate, deleting, state.messages, latestReplaceable,
+        canSubmit, draft.saving, draft.error, timeline::deliveredBody, onRegenerateHere, onResubmit, onDeleteMessage,
+        onClose = { editingMessage = null; regenerate = null; deleting = null })
+}
+
+@Composable
+internal fun MessageChangeDialogs(
+    editingMessage: AgentMessage?, regenerate: AgentMessage?, deleting: AgentMessage?, messages: List<AgentMessage>,
+    latestReplaceable: String?, canSubmit: Boolean, saving: Boolean, error: String?, deliveredBody: (AgentMessage) -> String?,
+    onRegenerateHere: (String, String) -> Unit, onResubmit: (String, String, () -> Unit) -> Unit,
+    onDeleteMessage: (String) -> Unit, onClose: () -> Unit,
+) {
     val branchTarget = editingMessage ?: regenerate
-    if (branchTarget != null && isAssistant) {
+    if (branchTarget != null) {
+        var editDraft by remember(branchTarget.id) { mutableStateOf(branchTarget.content) }
         val editing = editingMessage != null
         val replaceHere = !editing && latestReplaceable == branchTarget.id
-        val usesTools = remember(state.messages, branchTarget.id) {
-            state.messages.asSequence().dropWhile { it.id != branchTarget.id }.drop(1)
+        val usesTools = remember(messages, branchTarget.id) {
+            messages.asSequence().dropWhile { it.id != branchTarget.id }.drop(1)
                 .takeWhile { it.role != MessageRole.USER }.any { it.toolCalls.isNotEmpty() }
         }
         var discard by remember(branchTarget.id) { mutableStateOf(false) }
-        val close = { editingMessage = null; regenerate = null; editDraft = "" }
+        val close = onClose
         val requestClose = {
-            if (!draft.saving) {
+            if (!saving) {
                 if (editing && editDraft != branchTarget.content) discard = true else close()
             }
         }
@@ -728,7 +694,7 @@ fun ChatScreen(
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (editing) OutlinedTextField(value = editDraft, onValueChange = { editDraft = it },
-                        readOnly = draft.saving, label = { Text("修改提问") },
+                        readOnly = saving, label = { Text("修改提问") },
                         modifier = Modifier.fillMaxWidth(), minLines = 3, maxLines = 8)
                     else Text(branchTarget.content.ifBlank { "附件消息" }, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     if (branchTarget.attachments.isNotEmpty()) {
@@ -736,38 +702,38 @@ fun ChatScreen(
                     }
                     Text(if (replaceHere) "原回答将保存在「旧回复」中。" else stringResource(R.string.assistant_edit_resubmit_hint))
                     if (usesTools && replaceHere) Text("已执行的操作不会撤销，可能再次执行。")
-                    draft.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             },
             confirmButton = {
                 Button(enabled = canSubmit && (if (editing) editDraft.isNotBlank() else replaceHere), onClick = {
                     // Resubmit within this assistant; the original message is not replaced.
                     if (replaceHere) {
-                        onRegenerateHere(branchTarget.id, state.messages.last().id)
-                        regenerate = null
+                        onRegenerateHere(branchTarget.id, messages.last().id)
+                        onClose()
                     } else if (editing) {
                         onResubmit(branchTarget.id, editDraft, close)
                     }
                 }) { Text(if (editing) "发送" else "重答") }
             },
-            dismissButton = { TextButton(onClick = requestClose, enabled = !draft.saving) { Text("取消") } },
+            dismissButton = { TextButton(onClick = requestClose, enabled = !saving) { Text("取消") } },
         )
     }
     deleting?.let { target ->
         AlertDialog(
-            onDismissRequest = { deleting = null },
+            onDismissRequest = { onClose() },
             title = { Text("删除这条消息？") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    val preview = timeline.deliveredBody(target) ?: target.content
+                    val preview = deliveredBody(target) ?: target.content
                     Text(preview.ifBlank { target.attachments.joinToString("、") { it.name } }, maxLines = 4, overflow = TextOverflow.Ellipsis)
                     if (target.toolCalls.isNotEmpty()) Text("关联记录一并删除，已执行的操作不会撤销。")
                 }
             },
-            confirmButton = { TextButton(onClick = { deleting = null; onDeleteMessage(target.id) }) {
+            confirmButton = { TextButton(onClick = { onClose(); onDeleteMessage(target.id) }) {
                 Text("删除", color = MaterialTheme.colorScheme.error)
             } },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { onClose() }) { Text("取消") } },
         )
     }
 }
@@ -783,7 +749,8 @@ internal fun FloatingTopBar(
     onOpenDrawer: () -> Unit,
     onWorkspaceClick: (() -> Unit)? = null,
     status: (@Composable () -> Unit)? = null,
-    actions: (@Composable () -> Unit)? = null,
+    assistantActions: AssistantTopBarActions = AssistantTopBarActions(),
+    assistantKey: String = title,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = if (compact) 0.dp else 8.dp),
@@ -791,7 +758,7 @@ internal fun FloatingTopBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(onClick = onOpenDrawer, modifier = Modifier.size(ChatTouchTarget)) {
-            if (assistant) Icon(Icons.Rounded.Menu, contentDescription = "打开菜单")
+            if (assistant) Icon(Icons.Rounded.Menu, contentDescription = stringResource(R.string.assistant_toolbar_open_drawer))
             else Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.task_journal_back))
         }
         if (assistant) {
@@ -831,11 +798,8 @@ internal fun FloatingTopBar(
                 }
             } else statusLine()
         }
-        if (actions != null) actions() else if (assistant && onWorkspaceClick != null) {
-            Spacer(Modifier.width(ChatTouchTarget))
-            IconButton(onClick = onWorkspaceClick, modifier = Modifier.size(ChatTouchTarget)) {
-                Icon(Icons.Rounded.FolderOpen, contentDescription = stringResource(R.string.assistant_open_files, title))
-            }
+        if (assistant) key(assistantKey) {
+            AssistantTopBarRight(title, ChatTouchTarget, onWorkspaceClick, assistantActions)
         } else Spacer(Modifier.size(ChatTouchTarget))
     }
 }
@@ -871,7 +835,7 @@ internal fun CopyMessageAction(text: String) {
 }
 
 @Composable
-private fun UserBubble(
+internal fun UserBubble(
     message: AgentMessage,
     canBranch: Boolean,
     canDelete: Boolean,
@@ -974,7 +938,7 @@ internal fun AssistantMessageBody(
 }
 
 @Composable
-private fun AssistantBlock(
+internal fun AssistantBlock(
     message: AgentMessage,
     deliveredBody: String?,
     retry: ChatRetry?,
@@ -1069,7 +1033,7 @@ private fun RetryIndicator(retry: ChatRetry, hasText: Boolean) {
 }
 
 @Composable
-private fun NoticeBanner(
+internal fun NoticeBanner(
     message: AgentMessage,
     question: AgentMessage?,
     onRetry: (AgentMessage) -> Unit,

@@ -567,7 +567,7 @@ class ImageGenClient(
     // ---------- Helpers ----------
 
     private fun encodeReferenceFile(attachment: MessageAttachment): EncodedReferenceImage {
-        val bytes = attachment.imageSource?.invoke() ?: readReferenceFile(File(attachment.localPath))
+        val bytes = attachment.contentSource?.invoke() ?: readReferenceFile(File(attachment.localPath))
         require(bytes.size <= MessageAttachment.MAX_BYTES)
         return EncodedReferenceImage(detectStaticImageType(bytes).mime, Base64.getEncoder().encodeToString(bytes))
     }

@@ -8,6 +8,7 @@ import com.henry.dalapp.storage.GroupStore
 import com.henry.dalapp.storage.HostFailure
 import com.henry.dalapp.storage.HostFleet
 import com.henry.dalapp.storage.PendingGroupRun
+import com.henry.dalapp.storage.uploadAttachments
 import kotlinx.coroutines.*
 import kotlinx.serialization.encodeToString
 import java.util.UUID
@@ -35,7 +36,7 @@ internal class RemoteGroup(private val fleet: HostFleet, private val store: Grou
         }
     }
 
-    suspend fun start(input: GroupInput): PendingGroupRun {
+    suspend fun start(input: GroupInput, progress: (Long, Long) -> Unit): PendingGroupRun {
         val key = checkNotNull(HostedId.parse(input.memberId))
         val host = device(key)
         if (!host.online) throw GroupIssue("设备离线，暂时无法回复。")
@@ -43,22 +44,33 @@ internal class RemoteGroup(private val fleet: HostFleet, private val store: Grou
         val model = host.models(fleet.profiles.value).singleOrNull { it.id == member.modelId }
             ?: throw GroupIssue("请先在设备管理中共享这位助手使用的模型。")
         val pending = PendingGroupRun(input.thread.id, input.memberId, UUID.randomUUID().toString(), input.triggerId)
+        // Always scrub the transcript, including the triggering event; upload bodies on their own route.
         val snapshot = input.forServer()
         if (withContext(Dispatchers.Default) { HostWire.json.encodeToString(snapshot).encodeToByteArray().size } > HostWire.MAX_GROUP_INPUT_BYTES) {
             throw GroupIssue("群记录已超出服务器传输上限，本次未发送。")
         }
+        val files = input.authorizedAttachments()
+        val refs = if (files.isEmpty()) emptyList() else try {
+            fleet.uploadAttachments(host.sshId, key.server, key.assistant, pending.runId, files, progress)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            throw GroupIssue("本轮附件未完整送达，该助手未开始回答。请检查文件和原设备后再发送。")
+        }
         val req = HostRequest("groupSend", key.server, assistantId = key.assistant, groupId = pending.groupId,
             runId = pending.runId, group = snapshot, modelId = model.id, modelGrant = model.grant,
-            mode = member.mode)
+            mode = member.mode, attachments = refs)
         store.track(pending)
         try {
             fleet.request(host.sshId, req)
         } catch (e: HostFailure) {
-            if (e.code in setOf("BUSY", "STALE", "STALE_GROUP_HISTORY", "MODEL_UNAVAILABLE", "NOT_FOUND", "INVALID")) {
+            if (e.code in setOf("BUSY", "STALE", "STALE_GROUP_HISTORY", "MODEL_UNAVAILABLE", "NOT_FOUND", "INVALID", "FILE_UNAVAILABLE")) {
                 store.forget(pending.runId)
                 throw GroupIssue(when (e.code) {
                     "BUSY" -> "助手正在处理其他任务，请稍后再点名。"
                     "STALE_GROUP_HISTORY" -> "群记录与服务器已有工作不一致，未开始新任务。"
+                    "FILE_UNAVAILABLE" -> "服务器无法读取本轮附件，该助手未开始回答。请检查文件和原设备后再发送。"
                     else -> "服务器未接手，请检查助手和共享配置。"
                 })
             }

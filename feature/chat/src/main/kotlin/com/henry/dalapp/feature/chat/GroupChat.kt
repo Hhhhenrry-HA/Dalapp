@@ -21,7 +21,8 @@ internal suspend fun confirmGroupMedia(output: GroupOutput, trigger: String,
     val card = GroupApproval("", output.attachments.joinToString("\n") { it.name }, recovering = true)
     return if (ask(card)) GroupOutput("", emptyList(), trigger, output.attachments) else null
 }
-data class GroupResponder(val member: GroupMember, val draft: String = "", val compacting: Boolean = false)
+data class GroupResponder(val member: GroupMember, val draft: String = "", val compacting: Boolean = false,
+                          val uploadPercent: Int? = null)
 data class GroupActivity(
     val responders: List<GroupResponder> = emptyList(),
     val approvals: Map<GroupMember, GroupApproval> = emptyMap(),
@@ -249,12 +250,17 @@ class GroupChat internal constructor(
         onDeleted()
     }
 
-    internal fun send(draft: GroupComposer, mentions: List<String>, replyTo: String?, onSent: () -> Unit) {
+    internal fun send(draft: GroupComposer, mentions: List<String>, replyTo: String?,
+                      authorizedRemotes: Set<String>, onSent: () -> Unit) {
         val id = draft.groupId
         if (!draft.canEdit || draft.importing || id in editing || id in sending) return
         val snapshot = draft.value
+        val expectedRemotes = if (snapshot.attachments.isEmpty()) emptySet() else
+            mentions.filter { HostedId.parse(it) != null }.toSet()
+        // A queued round must never infer consent from the current UI, a later roster or an assistant reply.
+        if (authorizedRemotes != expectedRemotes) return
         val event = GroupEvent(text = snapshot.text.trim(), mentions = mentions.distinct(), replyTo = replyTo,
-            attachments = snapshot.attachments)
+            attachments = snapshot.attachments, remoteAttachmentRecipients = authorizedRemotes.toList())
         if (event.text.isBlank() && event.mentions.isEmpty() && event.attachments.isEmpty()) return
         val admission = GroupSendAdmission().also { sending[id] = it }
         draft.sending = true
@@ -508,7 +514,9 @@ class GroupChat internal constructor(
             try {
                 val draft: (String) -> Unit = { text -> update(sender.id) { it.copy(draft = text) } }
                 val hosted = HostedId.parse(sender.id) != null
-                val run = prior ?: if (hosted) remote.start(input) else
+                val run = prior ?: if (hosted) remote.start(input) { sent, total ->
+                    update(sender.id) { it.copy(uploadPercent = if (total > 0) (sent * 100 / total).toInt() else null) }
+                }.also { update(sender.id) { it.copy(uploadPercent = null) } } else
                     PendingGroupRun(id, sender.id, UUID.randomUUID().toString(), input.triggerId)
                 suspend fun recover(): GroupOutput? {
                     val media = checkNotNull(GroupTurn(input).recoverMedia(store.work(id, sender.id)))

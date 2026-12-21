@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.storage.MessageSearchHit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -61,11 +62,14 @@ fun MessageSearchScreen(
     onOpenConversation: (String) -> Unit,
     onOpenHit: (MessageSearchHit) -> Unit,
     onBack: () -> Unit,
+    onlyMessages: Boolean = false,
 ) {
     var query by remember { mutableStateOf("") }
     val trimmed = query.trim()
     var hits by remember(trimmed) { mutableStateOf<List<MessageSearchHit>?>(null) }
     var searching by remember { mutableStateOf(false) }
+    var failed by remember(trimmed) { mutableStateOf(false) }
+    var attempt by remember(trimmed) { mutableStateOf(0) }
     val focusRequester = remember { FocusRequester() }
     val titleMatches = remember(conversations, trimmed) {
         if (trimmed.isEmpty()) emptyList() else conversations.filter { it.title.contains(trimmed, ignoreCase = true) }
@@ -74,13 +78,18 @@ fun MessageSearchScreen(
     // 用户是专门来搜的，进页就聚焦弹键盘
     LaunchedEffect(Unit) { focusRequester.requestFocus() }
 
-    LaunchedEffect(trimmed) {
+    LaunchedEffect(trimmed, attempt) {
         searching = false
         if (trimmed.isEmpty()) return@LaunchedEffect
         delay(250)
         searching = true
         try {
+            failed = false
             hits = onSearch(trimmed)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
         } finally {
             searching = false
         }
@@ -96,7 +105,7 @@ fun MessageSearchScreen(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("搜对话标题或消息内容") },
+                placeholder = { Text(if (onlyMessages) "搜消息内容" else "搜对话标题或消息内容") },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                 trailingIcon = { if (searching) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp) },
                 singleLine = true,
@@ -109,6 +118,7 @@ fun MessageSearchScreen(
             val results = hits
             when {
                 trimmed.isEmpty() -> Unit
+                failed -> androidx.compose.material3.TextButton(onClick = { attempt++ }) { Text("搜索失败，点击重试") }
                 results != null && results.isEmpty() && titleMatches.isEmpty() -> EmptyHint("没有匹配的记录")
                 else -> LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp),

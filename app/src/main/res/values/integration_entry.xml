@@ -13,7 +13,7 @@
     <string name="integration_incoming_camera">选择助手并拍照</string>
     <string name="integration_incoming_unnamed">未命名文件 %1$d</string>
     <plurals name="integration_incoming_files">
-        <item quantity="other">%1$d 个文件 · 服务器私聊仅支持文字</item>
+        <item quantity="other">%1$d 个文件</item>
     </plurals>
     <string name="integration_incoming_checking">正在检查文件…</string>
     <string name="integration_incoming_unreadable">有文件无法读取。请回到原应用重新分享。</string>

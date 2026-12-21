@@ -3,6 +3,7 @@ package com.henry.dalapp.server
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.host.HostAttachmentRef
 import com.henry.dalapp.host.HostFileChunk
 import com.henry.dalapp.host.HostFileRequest
 import java.io.IOException
@@ -23,6 +24,7 @@ import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostService
 import com.henry.dalapp.host.HostTask
 import com.henry.dalapp.host.HostWire
+import com.henry.dalapp.server.ServerEngine.Companion.SUCCEEDED
 import com.henry.dalapp.host.hostedMediaExtension
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -79,6 +81,7 @@ internal fun serverLock(root: Path): Path = root.resolve("server.lock").also { f
 /** A single writer under the daemon's process lock. No SQL transaction spans a model, SSH or approval wait. */
 internal class ServerStore(root: Path) : AutoCloseable {
     val files = AssistantFiles(root)
+    val uploads = ServerUploads(root.resolve("incoming-upload"))
     private val file = privateDirectory(root).resolve("server.sqlite")
     private val url = "jdbc:sqlite:${file.toUri().toASCIIString()}"
     private val db: Connection
@@ -126,6 +129,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
             if (vault.open(providerVaultAad("check", serverId), verifier) != VAULT_CHECK) throw ProviderStorageKeyUnavailable()
             if (schema < EXTENDED_VAULT_SCHEMA) migrateAdditionalSecrets()
             if (schema < SCHEMA) migrateGeneratedMedia()
+            transaction { installHistoryStorage() }
             // Make the pre-upgrade WAL inaccessible even if the prior process died after the migration commit.
             check(db.query("PRAGMA wal_checkpoint(TRUNCATE)") { it.getInt(1) }.single() == 0) { "Server checkpoint unavailable" }
             check(db.query("PRAGMA foreign_key_check") { true }.isEmpty()) { "Broken server storage" }
@@ -284,6 +288,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
         update("DELETE FROM tasks WHERE owner=?", id)
         update("DELETE FROM messages WHERE owner=?", id)
         update("DELETE FROM group_work WHERE owner=?", id)
+        update("DELETE FROM chat_history_operation WHERE owner=?", id)
+        update("DELETE FROM chat_history_epoch WHERE owner=?", id)
     }
 
     @Synchronized fun activeRuns() = db.query("SELECT owner,state FROM runs WHERE active=1") {
@@ -293,6 +299,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
     @Synchronized fun runState(owner: String, id: String) = db.query(
         "SELECT state FROM runs WHERE owner=? AND id=?", owner, id,
     ) { HostWire.json.decodeFromString<HostRun>(it.getString(1)) }.singleOrNull()
+
+    @Synchronized fun hasHistoryOperation(owner: String, id: String) = db.historyOperation(owner, id) != null
 
     // Only send retries need the original question for idempotency checks.
     @Synchronized fun run(owner: String, id: String) = db.query("""SELECT r.state,m.body FROM runs r JOIN messages m
@@ -304,7 +312,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
         "SELECT body FROM messages WHERE owner=? AND id=? AND journal=?", owner, id, journal,
     ) { HostWire.json.decodeFromString<AgentMessage>(it.getString(1)) }.singleOrNull()
 
-    fun begin(owner: String, question: AgentMessage, run: HostRun, task: HostTask? = null, sender: String? = null) = transaction {
+    fun begin(owner: String, question: AgentMessage, run: HostRun, task: HostTask? = null, sender: String? = null,
+              incoming: List<HostAttachmentRef> = emptyList(), history: HistoryOperation? = null) = transaction {
         check(run.groupId.isEmpty() && (task?.id ?: "") == run.taskId)
         val source = question.delegationSource
         check(run.issuer == source?.assistantName.orEmpty())
@@ -317,20 +326,65 @@ internal class ServerStore(root: Path) : AutoCloseable {
             replaceTask(owner, task, task.copy(nextAt = task.timing.nextAfter(run.startedAt), revision = task.revision + 1))
         }
         // Store outcome events and the new input atomically. The event ID is its delivery receipt.
-        if (run.journal.isEmpty()) {
+        if (run.journal.isEmpty() && history?.action != com.henry.dalapp.host.HostHistoryActions.REGENERATE) {
             for (result in undeliveredHandoffs(owner)) append(owner, delegationResultMessage(result), "")
         }
-        append(owner, question, run.journal)
+        if (history?.action == com.henry.dalapp.host.HostHistoryActions.REGENERATE) {
+            checkNotNull(historySequence(owner, question.id))
+            beginRegeneration(owner, run.id, history)
+        } else append(owner, question, run.journal)
         change("INSERT INTO runs VALUES (?,?,?,?,1,?)", owner, run.id, question.id, HostWire.json.encodeToString(run), sender)
+        if (history != null) recordHistoryOperation(owner, run.id, history)
+        if (history?.action == com.henry.dalapp.host.HostHistoryActions.RESUBMIT) copyHistoryMedia(owner, run.id, history.target, question)
+        else commitIncoming(owner, run.id, question, incoming)
     }
 
-    fun beginGroup(owner: String, question: AgentMessage, run: HostRun, anchor: String, digest: String) = transaction {
+    /** A maintenance run uses an existing history row for the FK; it adds no fake question. */
+    fun beginCompaction(owner: String, anchor: String, run: HostRun) = transaction {
+        check(run.compacting && run.journal.isEmpty() && run.issuer.isEmpty())
+        change("INSERT INTO runs VALUES (?,?,?,?,1,NULL)", owner, run.id, anchor, HostWire.json.encodeToString(run))
+    }
+
+    fun beginGroup(owner: String, question: AgentMessage, run: HostRun, anchor: String, digest: String,
+                   incoming: List<HostAttachmentRef> = emptyList()) = transaction {
         check(run.isGroup && run.taskId.isEmpty() && run.issuer.isEmpty() && run.groupOutput == null)
-        check(question.role == MessageRole.USER && question.attachments.isEmpty())
+        check(question.role == MessageRole.USER && question.attachments == incoming.map { it.attachment() })
         append(owner, question, run.journal)
         change("INSERT INTO runs VALUES (?,?,?,?,1,NULL)", owner, run.id, question.id, HostWire.json.encodeToString(run))
         change("INSERT INTO group_work(owner,id,group_id,anchor,digest) VALUES (?,?,?,?,?)", owner, run.id, run.groupId, anchor, digest)
+        commitIncoming(owner, run.id, question, incoming)
     }
+
+    private fun Connection.commitIncoming(owner: String, run: String, message: AgentMessage, refs: List<HostAttachmentRef>) {
+        if (refs.isEmpty()) return
+        require(message.attachments == refs.map { it.attachment() })
+        checkNotNull(uploads.withCompleted(owner, run, refs) { staged ->
+            for ((file, ref) in staged.zip(refs)) {
+                change("INSERT INTO generated_media(owner,id,run_id,receipt,descriptor,size,digest) VALUES(?,?,?,?,?,?,?)",
+                    owner, ref.id, run, message.id, HostWire.json.encodeToString(ref.attachment()), ref.size, ref.sha256)
+                val digest = MessageDigest.getInstance("SHA-256")
+                Files.newInputStream(Path.of(file.localPath), NOFOLLOW_LINKS).use { input ->
+                    var offset = 0L
+                    while (offset < ref.size) {
+                        val count = minOf(HostFileChunk.BYTES.toLong(), ref.size - offset).toInt()
+                        val data = input.readNBytes(count)
+                        check(data.size == count)
+                        digest.update(data)
+                        change("INSERT INTO generated_media_block VALUES(?,?,?,?)", owner, ref.id, offset, data)
+                        offset += count
+                    }
+                    check(input.read() == -1)
+                }
+                check(Base64.getEncoder().encodeToString(digest.digest()) == ref.sha256)
+            }
+        }) { "Upload unavailable" }
+    }
+
+    @Synchronized fun matchesIncoming(owner: String, run: String, message: AgentMessage, refs: List<HostAttachmentRef>): Boolean =
+        refs.size <= com.henry.dalapp.host.HostUpload.MAX_FILES && message.attachments == refs.map { it.attachment() } && refs.all { ref ->
+            db.query("SELECT digest FROM generated_media WHERE owner=? AND id=? AND run_id=? AND receipt=?",
+                owner, ref.id, run, message.id) { it.getString(1) }.singleOrNull() == ref.sha256
+        }
 
     /** Fence a possibly in-flight group send without keeping a transcript or inventing a turn. */
     fun fenceGroupSend(owner: String, id: String) = transaction {
@@ -375,11 +429,15 @@ internal class ServerStore(root: Path) : AutoCloseable {
         val state = run.withoutApproval()
         change("UPDATE runs SET state=?, active=? WHERE owner=? AND id=? AND active=1",
             HostWire.json.encodeToString(state), if (finished) 0 else 1, owner, run.id)
+        val regeneration = regenerationQuestion(owner, run.id)
+        check(regeneration == null || handoffId == null)
+        val journal = if (regeneration == null) run.journal else versionJournal(run.id)
         for (row in messages) {
-            append(owner, row, run.journal, handoffId)
+            append(owner, row, journal, handoffId)
             commitGeneratedMedia(owner, run.id, row)
         }
         if (finished) {
+            if (regeneration != null) finishRegeneration(owner, run.id, regeneration, run.status == SUCCEEDED)
             update("DELETE FROM generated_media WHERE owner=? AND run_id=? AND receipt IS NULL", owner, run.id)
             // Only a peer admission records a sender. A phone-provided display name is never an owner.
             val sender = query("SELECT sender FROM runs WHERE owner=? AND id=?", owner, run.id) { it.getString(1) }.single()
@@ -530,6 +588,17 @@ internal class ServerStore(root: Path) : AutoCloseable {
         next?.let { HostWire.json.encodeToString(it) }, owner, old.id, old.revision,
     )
 
+    internal fun <T> readHistory(block: Connection.() -> T): T = DriverManager.getConnection(url).use { read ->
+        read.autoCommit = false
+        read.block()
+    }
+
+    @Synchronized internal fun <T> writeHistory(block: Connection.() -> T): T {
+        var result: Result<T>? = null
+        transaction { result = Result.success(block()) }
+        return checkNotNull(result).getOrThrow()
+    }
+
     @Synchronized private fun transaction(block: Connection.() -> Unit) {
         db.autoCommit = false
         try {
@@ -572,7 +641,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
     }
 
     /** Only a descriptor from the owner's committed history can be used as a reference. */
-    fun readGeneratedMedia(owner: String, attachment: MessageAttachment): ByteArray {
+    fun readGeneratedMedia(owner: String, attachment: MessageAttachment, groupRunId: String = ""): ByteArray {
         require(attachment.localPath.isEmpty() && validUuid(owner) && validUuid(attachment.id))
         if (attachment.sizeBytes !in 1L..MessageAttachment.MAX_BYTES) throw IOException("Media unavailable")
         val bytes = ByteArray(attachment.sizeBytes.toInt())
@@ -581,7 +650,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
         DriverManager.getConnection(url).use { read ->
             read.query("""SELECT b.start,b.data,m.digest FROM generated_media m JOIN generated_media_block b
                 ON b.owner=m.owner AND b.media_id=m.id WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL
-                AND m.descriptor=? ORDER BY b.start""", owner, attachment.id, HostWire.json.encodeToString(attachment)) { row ->
+                                 AND m.descriptor=? AND $VISIBLE_TURN_MEDIA ORDER BY b.start""",
+                 owner, attachment.id, HostWire.json.encodeToString(attachment), groupRunId) { row ->
                 val data = row.getBytes(2)
                 if (row.getLong(1) != written.toLong() || data.isEmpty() || data.size > bytes.size - written) {
                     throw IOException("Media unavailable")
@@ -600,11 +670,37 @@ internal class ServerStore(root: Path) : AutoCloseable {
         if (!validUuid(owner) || !validUuid(id) || request.receiptId.isNotEmpty() || request.index != -1 ||
             request.taskRunId.isNotEmpty() || request.offset < 0 || request.offset % HostFileChunk.BYTES != 0L) return null
         return db.query("""SELECT m.size,b.data,m.digest FROM generated_media m JOIN generated_media_block b
-            ON b.owner=m.owner AND b.media_id=m.id WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL AND b.start=?""",
+            ON b.owner=m.owner AND b.media_id=m.id WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL AND b.start=?
+             AND NOT EXISTS ($GROUP_QUESTION_MEDIA)""",
             owner, id, request.offset) {
             HostFileChunk(request.offset, it.getLong(1), Base64.getEncoder().encodeToString(it.getBytes(2)),
                 if (request.offset == 0L) it.getString(3) else null)
         }.singleOrNull()
+    }
+
+    @Synchronized fun readTurnAttachment(owner: String, file: MessageAttachment, offset: Long, size: Int,
+                                        groupRunId: String = ""): ByteArray? {
+        if (!validUuid(owner) || !validUuid(file.id) || file.localPath.isNotEmpty() ||
+            file.sizeBytes !in 1L..MessageAttachment.MAX_BYTES || offset !in 0..file.sizeBytes ||
+            size !in 0..HostFileChunk.BYTES || size.toLong() > file.sizeBytes - offset) return null
+        val data = ByteArray(size)
+        var copied = 0
+        while (copied < size) {
+            val start = offset + copied
+            val block = start - start % HostFileChunk.BYTES
+            val skip = (start - block).toInt()
+            val count = minOf(HostFileChunk.BYTES - skip, size - copied)
+            val bytes = db.query("""SELECT substr(b.data,?,?) FROM generated_media m JOIN generated_media_block b
+                ON b.owner=m.owner AND b.media_id=m.id WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL
+                AND m.descriptor=? AND b.start=? AND $VISIBLE_TURN_MEDIA""",
+                skip + 1, count, owner, file.id, HostWire.json.encodeToString(file), block, groupRunId) {
+                it.getBytes(1)
+            }.singleOrNull() ?: return null
+            if (bytes.size != count) return null
+            bytes.copyInto(data, copied)
+            copied += count
+        }
+        return data
     }
 
     private fun Connection.commitGeneratedMedia(owner: String, runId: String, message: AgentMessage) {
@@ -627,6 +723,11 @@ internal val HostRun.journal: String get() = when {
 }
 internal val HostRun.isGroup get() = groupId.isNotEmpty()
 private const val GROUP_JOURNAL_PREFIX = "group:"
+// Correlated against generated_media as m. Group outputs are not group-question media.
+private const val GROUP_QUESTION_MEDIA = "SELECT 1 FROM group_work g JOIN runs r ON r.owner=g.owner AND r.id=g.id " +
+    "WHERE g.owner=m.owner AND g.id=m.run_id AND r.question=m.receipt"
+private const val VISIBLE_TURN_MEDIA =
+    "(NOT EXISTS ($GROUP_QUESTION_MEDIA) OR (m.run_id=? AND EXISTS ($GROUP_QUESTION_MEDIA AND r.active=1)))"
 
 internal data class DelegationRunPage(val rows: List<HostRun>, val earlier: Boolean, val later: Boolean)
 
@@ -658,14 +759,14 @@ private fun Connection.createGeneratedMediaTables() = createStatement().use { sq
 private fun mediaDigest(bytes: ByteArray) = Base64.getEncoder().encodeToString(
     MessageDigest.getInstance("SHA-256").digest(bytes))
 
-private fun Connection.update(sql: String, vararg args: Any?) = prepareStatement(sql).use { statement ->
+internal fun Connection.update(sql: String, vararg args: Any?) = prepareStatement(sql).use { statement ->
     args.forEachIndexed { index, value -> statement.setObject(index + 1, value) }
     statement.executeUpdate()
 }
 
-private fun Connection.change(sql: String, vararg args: Any?) = check(update(sql, *args) == 1) { "Lost database ownership" }
+internal fun Connection.change(sql: String, vararg args: Any?) = check(update(sql, *args) == 1) { "Lost database ownership" }
 
-private fun <T> Connection.query(sql: String, vararg args: Any?, decode: (ResultSet) -> T): List<T> =
+internal fun <T> Connection.query(sql: String, vararg args: Any?, decode: (ResultSet) -> T): List<T> =
     prepareStatement(sql).use { statement ->
         args.forEachIndexed { index, value -> statement.setObject(index + 1, value) }
         statement.executeQuery().use { rows -> buildList { while (rows.next()) add(decode(rows)) } }

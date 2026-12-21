@@ -71,12 +71,12 @@ class SystemEntryTest {
 
     @Test fun routesHonorFileAndMicrophoneCapabilities() {
         val item = Incoming("", listOf(Uri.parse("content://files/one")), null)
-        assertFalse(item.accepts(hosted))
+        assertTrue(item.accepts(hosted))
         assertTrue(item.accepts(group))
         assertTrue(item.accepts(phone))
         val mic = checkNotNull(readIncoming(context, systemIntent(context, action = "voice")))
         assertTrue(mic.accepts(phone))
         assertFalse(mic.accepts(group))
-        assertFalse(mic.accepts(hosted))
+        assertTrue(mic.accepts(hosted))
     }
 }

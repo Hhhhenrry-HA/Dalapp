@@ -37,7 +37,11 @@ internal data class Pairing(
     override fun toString() = "Pairing($sshId)"
 }
 
-data class HostedModel(val id: String, val name: String, val service: String, val grant: HostModelGrant)
+data class HostedModel(
+    val id: String, val name: String, val service: String, val grant: HostModelGrant,
+    val supportsReasoning: Boolean = false,
+    val reasoningLevel: com.henry.dalapp.agent.ReasoningLevel = com.henry.dalapp.agent.ReasoningLevel.OFF,
+)
 
 /** Pairings saved before protocol 7 cached each assistant's separate command grant in the roster.
  * That grant no longer exists; drop it here once. Remove with the next pairing format change. */
@@ -69,7 +73,8 @@ data class HostDevice(
         val grant = grants[profile.id]
         if (grant == null || !grant.shared || grant.pending || grant.digest != providerDigest(profile)) emptyList()
         else profile.models.map { model ->
-            HostedModel(model.id, model.effectiveDisplayName(), profile.effectiveName(), HostModelGrant(profile.id, grant.applied))
+            HostedModel(model.id, model.effectiveDisplayName(), profile.effectiveName(), HostModelGrant(profile.id, grant.applied),
+                model.supportsReasoning, model.reasoningLevel)
         }
     }.groupBy { it.id }.values.mapNotNull { it.singleOrNull() }
 }
@@ -143,8 +148,9 @@ class HostFleet(
     private val catalog: com.henry.dalapp.session.SkillCatalog,
     speech: Flow<TtsConfig?>,
 ) {
-    val extensions = combine(catalog.skills, repo.observeMcpServers()) { skills, mcp ->
-        skills.map { HostExtension("skill:${it.id}", it.name, "skill") } +
+    val skillCatalog get() = catalog.skills
+    val extensions = combine(skillCatalog, repo.observeMcpServers()) { skills, mcp ->
+        skills.map { HostExtension(hostSkillKey(it.id), it.name, "skill") } +
             mcp.map { HostExtension("mcp:${it.id}", it.name, "mcp") }
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
@@ -152,7 +158,7 @@ class HostFleet(
         val skills = repo.editSkills { listSkills() }
         val mcp = repo.observeMcpServers().first()
         return buildMap {
-            for (item in skills) put("skill:${item.id}", HostWire.json.encodeToString(item))
+            for (item in skills) put(hostSkillKey(item.id), hostSkillPayload(item))
             for (item in mcp) put("mcp:${item.id}", HostWire.json.encodeToString(item))
         }
     }
@@ -305,7 +311,8 @@ class HostFleet(
         check(current?.paired == true && current.binding() == row.binding())
     }
 
-    private val readActions = setOf("download", "handoff", "tasks", "taskLog", "delegationRuns", "delegationLog", "groupRun")
+    private val readActions = setOf("download", "handoff", "tasks", "taskLog", "delegationRuns", "delegationLog", "groupRun",
+        com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_PRIVATE_MEMORY_READ)
 
     private suspend fun exchange(row: Pairing, req: HostRequest, readOnly: Boolean = false): HostReply {
         checkPairing(row)
@@ -313,7 +320,7 @@ class HostFleet(
         val binding = row.binding()
         val wire = HostWire.json.encodeToJsonElement(req).jsonObject
         val lane = when {
-            req.action in readActions -> DalappConnectionPool.Lane.DOWNLOAD
+            req.action in readActions || req.action == com.henry.dalapp.host.HOST_TRANSLATE_ACTION -> DalappConnectionPool.Lane.DOWNLOAD
             readOnly -> DalappConnectionPool.Lane.CHAT
             else -> DalappConnectionPool.Lane.RPC
         }
@@ -331,7 +338,8 @@ class HostFleet(
             }
             val conn = transport.verified(row.serverId, startChecked)
             val raw = try {
-                conn.rpc(wire, responseTimeoutMs = if (readOnly) 30_000L else 120_000L, admit = startChecked)
+                val timeout = if (readOnly && req.action != com.henry.dalapp.host.HOST_TRANSLATE_ACTION) 30_000L else 120_000L
+                conn.rpc(wire, responseTimeoutMs = timeout, admit = startChecked)
             } catch (_: DalappRequestTooLarge) {
                 // No command was dispatched. Resolve as a definite rejection, not an unknown write.
                 return@use HostReply(ok = false, error = "INVALID")
@@ -462,10 +470,14 @@ class HostFleet(
         syncLocked(id)
     }
 
-    suspend fun shareExtension(id: String, key: String, allow: Boolean) = serial(id) {
+    suspend fun shareExtension(
+        id: String, key: String, allow: Boolean, expectedServerId: String? = null, expectedDigest: String? = null,
+    ) = serial(id) {
         val row = saved.value.getValue(id)
         require(row.paired && (key in row.extensions || allow))
+        check(expectedServerId == null || row.serverId == expectedServerId)
         val digest = if (allow) contentDigest(extensionValues().getValue(key)) else null
+        check(expectedDigest == null || digest == expectedDigest)
         val grant = row.extensions[key]?.change(digest) ?: ServiceGrant(1, digest)
         persist(row.copy(extensions = row.extensions + (key to grant)))
         syncLocked(id)
@@ -690,7 +702,8 @@ class HostFleet(
             require(row.paired && request.serverId == row.serverId)
             return exchange(row, request.copy(token = row.token), readOnly)
         }
-        if (request.action == "chat" || request.action in readActions) {
+        // This explicit display-only mutation has a long model wait; never block Stop or pairing edits on it.
+        if (request.action == "chat" || request.action in readActions || request.action == com.henry.dalapp.host.HOST_TRANSLATE_ACTION) {
             require(request.waitMillis in 0..HostWire.MAX_WAIT_MILLIS)
             return withContext(Dispatchers.IO) {
                 loaded.await()
@@ -699,7 +712,8 @@ class HostFleet(
             }
         }
         require(request.action in setOf("create", "update", "delete", "send", "approve", "stop", "run",
-            "schedule", "pauseTask", "resumeTask", "deleteTask", "cancelContinuations", "groupSend", "groupDelete"))
+            "schedule", "pauseTask", "resumeTask", "deleteTask", "cancelContinuations", "groupSend", "groupDelete", "upload",
+            com.henry.dalapp.host.HOST_WORKSPACE_WRITE, com.henry.dalapp.host.HOST_PRIVATE_MEMORY_WRITE))
         return serial(id) { reportFailure(id) { send(readOnly = false) } }
     }
 }

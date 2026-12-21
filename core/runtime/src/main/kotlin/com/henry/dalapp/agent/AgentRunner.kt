@@ -168,9 +168,10 @@ class AgentRunner(
                 val toolMsg = executeSingleTool(call, arguments[index], toolRegistry, approvalMode, approvalRequester)
                 val replay = feedback.forModel(call, toolMsg)
                 working.add(if (group) replay.forGroupReplay() else replay)
-                produced.add(toolMsg)
+                val retained = (toolRegistry.find(call.name) as? TurnAttachmentTool)?.durableReceipt(toolMsg) ?: toolMsg
+                produced.add(retained)
                 if (group && toolMsg.groupMedia().isNotEmpty()) hasGroupMedia = true
-                onEvent(AgentRunEvent.ToolFinished(toolMsg))
+                onEvent(AgentRunEvent.ToolFinished(retained))
                 if (toolMsg.toolStatus == ToolOutcomeStatus.SUCCEEDED &&
                     toolRegistry.find(call.name)?.concludesTurn == true
                 ) {

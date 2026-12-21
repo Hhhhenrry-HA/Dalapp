@@ -43,21 +43,22 @@ internal class ServerServices {
             val client = ImageGenClient(httpClient = images, downloadClient = publicHttp,
                 saveImage = { name, mime, bytes -> store.saveGeneratedMedia(owner, run.id, name, mime, bytes) })
             add(client.createTool({ image }) {
-                references.map { it.withMediaSource(store, owner) }
+                references.map { it.withMediaSource(store, owner, run.id.takeIf { run.isGroup }.orEmpty()) }
             })
         }
     }
 }
 
-private fun MessageAttachment.withMediaSource(store: ServerStore, owner: String) =
-    copy(imageSource = { store.readGeneratedMedia(owner, this) })
+private fun MessageAttachment.withMediaSource(store: ServerStore, owner: String, groupRunId: String) =
+    copy(contentSource = contentSource ?: { store.readGeneratedMedia(owner, this, groupRunId) })
 
-/** Supply the bytes only when a vision adapter actually includes the image in its request budget. */
-internal fun LlmAdapter.withGeneratedImages(store: ServerStore, owner: String): LlmAdapter = object : LlmAdapter by this {
+/** Supply bytes when a provider includes an image or text document in its request. */
+internal fun LlmAdapter.withGeneratedImages(store: ServerStore, owner: String, groupRunId: String = ""): LlmAdapter = object : LlmAdapter by this {
     override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
-        val projected = if (!request.preset.supportsVision) request else request.copy(messages = request.messages.map { message ->
+        val projected = request.copy(messages = request.messages.map { message ->
             if (message.attachments.isEmpty()) message else message.copy(attachments = message.attachments.map {
-                if (it.kind == AttachmentKind.IMAGE) it.withMediaSource(store, owner) else it
+                if (it.localPath.isEmpty() && (it.kind == AttachmentKind.IMAGE && request.preset.supportsVision ||
+                    it.kind == AttachmentKind.TEXT_DOCUMENT)) it.withMediaSource(store, owner, groupRunId) else it
             })
         })
         return this@withGeneratedImages.streamChat(projected, onDraft)

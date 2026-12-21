@@ -11,7 +11,7 @@ import kotlinx.serialization.json.Json
 
 /** Sequential request/reply frames per SSH exec. Only ping is public. */
 object HostWire {
-    const val VERSION = 12
+    const val VERSION = 13
     // Reserve room in the SSH frame for admission metadata and credentials.
     const val MAX_GROUP_INPUT_BYTES = 3 * 1024 * 1024
     const val MAX_WAIT_MILLIS = 12_000
@@ -45,11 +45,27 @@ data class HostRequest(
     val changeToken: String = "",
     val waitMillis: Int = 0,
     val download: HostFileRequest? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val upload: HostUpload? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val attachments: List<HostAttachmentRef> = emptyList(),
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val workspace: HostWorkspaceRequest? = null,
     val task: HostTask? = null,
     val modelGrant: HostModelGrant? = null,
     val memory: MemoryPage? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val privateMemory: HostPrivateMemoryRequest? = null,
     val group: GroupInput? = null,
     val groupId: String = "",
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val history: HostHistoryRequest? = null,
+    val reasoningLevel: com.henry.dalapp.agent.ReasoningLevel? = null,
 ) {
     override fun toString() = "HostRequest(action=$action)"
 }
@@ -74,11 +90,24 @@ data class HostReply(
     val changeToken: String = "",
     val draft: AgentMessage? = null,
     val file: HostFileChunk? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val upload: HostUploadReceipt? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val workspace: HostWorkspaceReply? = null,
     val tasks: List<HostTask> = emptyList(),
     val taskRuns: List<HostRun> = emptyList(),
     val run: HostRun? = null,
     val memory: MemoryPage? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val privateMemory: HostPrivateMemoryReply? = null,
     val revision: Long = 0,
+    val context: HostContext? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val history: HostHistoryReply? = null,
 )
 
 @Serializable
@@ -92,6 +121,7 @@ data class HostAssistant(
     val soul: String = "",
     val revision: Long = 0,
     val pendingContinuations: Int = 0,
+    val reasoningLevel: com.henry.dalapp.agent.ReasoningLevel? = null,
 )
 
 @Serializable
@@ -111,4 +141,5 @@ data class HostRun(
     val delegationTitle: String = "",
     val groupId: String = "",
     val groupOutput: GroupOutput? = null,
+    val compacting: Boolean = false,
 )

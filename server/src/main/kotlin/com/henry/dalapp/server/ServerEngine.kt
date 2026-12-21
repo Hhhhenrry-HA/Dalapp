@@ -33,12 +33,18 @@ internal class ServerEngine(
             check(owner in assistants.keys)
             store.finishRun(owner, run, INTERRUPTED, INTERRUPTED_DETAIL)
         }
-        for (id in store.retired()) store.files.remove(id)
+        for (id in store.retired()) {
+            store.files.remove(id)
+            store.uploads.discardOwner(id)
+        }
+        store.uploads.sweepIfDue()
     }
 
     private fun lane(profile: HostAssistant) = AssistantLane(profile, store, scope, sharing, turn, assistants)
 
     suspend fun runDue(now: Long) {
+        try { store.uploads.sweepIfDue() }
+        catch (e: java.io.IOException) { System.err.println("Upload cleanup failed (${e.javaClass.simpleName}).") }
         for (lane in assistants.values) {
             try { lane.resumeDue() }
             catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -56,6 +62,12 @@ internal class ServerEngine(
         if (req.delegationSource != null && req.action != "send") return error("INVALID")
         if (req.group != null && req.action != "groupSend" || req.groupId.isNotEmpty() &&
             req.action !in setOf("groupSend", "groupRun", "groupDelete", "stop", "approve")) return error("INVALID")
+        val workspaceAction = req.action == com.henry.dalapp.host.HOST_WORKSPACE_READ || req.action == com.henry.dalapp.host.HOST_WORKSPACE_WRITE
+        if (workspaceAction != (req.workspace != null)) return error("INVALID")
+        if ((req.action == "upload") != (req.upload != null) ||
+            req.attachments.isNotEmpty() && req.action !in setOf("send", "groupSend", com.henry.dalapp.host.HOST_WORKSPACE_WRITE)) return error("INVALID")
+        val privateMemoryAction = req.action == com.henry.dalapp.host.HOST_PRIVATE_MEMORY_READ || req.action == com.henry.dalapp.host.HOST_PRIVATE_MEMORY_WRITE
+        if (privateMemoryAction != (req.privateMemory != null) || privateMemoryAction && req.memory != null) return error("INVALID")
         if (req.action == "ping") return info()
         if (!sharing.authenticate(req)) return error("AUTH")
         val reply = when (req.action) {
@@ -67,8 +79,13 @@ internal class ServerEngine(
                 lane.clientView(current.copy(identity = "", soul = "", active = current.active?.withoutApproval()))
             }.sortedBy { it.id })
             "create" -> create(req)
+            in com.henry.dalapp.host.HostHistoryActions.all -> assistants[req.assistantId]?.request(req) ?: error("NOT_FOUND")
+            com.henry.dalapp.host.HOST_CONTEXT_ACTION, com.henry.dalapp.host.HOST_COMPACT_ACTION,
+            com.henry.dalapp.host.HOST_TRANSLATE_ACTION,
             "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask",
-            "chat", "download", "handoff", "run", "update", "delete", "send", "approve", "stop",
+            "chat", "download", "upload", "handoff", "run", "update", "delete", "send", "approve", "stop",
+            com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_WORKSPACE_WRITE,
+            com.henry.dalapp.host.HOST_PRIVATE_MEMORY_READ, com.henry.dalapp.host.HOST_PRIVATE_MEMORY_WRITE,
             "delegationLog", "delegationRuns", "cancelContinuations", "groupSend", "groupRun", "groupDelete" -> {
                 val lane = assistants[req.assistantId] ?: run {
                     // A permanently retired identity cannot accept even a delayed group send.

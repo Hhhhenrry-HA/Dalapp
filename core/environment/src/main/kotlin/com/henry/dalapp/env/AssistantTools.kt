@@ -39,6 +39,7 @@ fun assembleAssistantTools(
     serviceTools: () -> List<AgentTool> = { emptyList() },
     mcp: () -> List<AgentTool> = { emptyList() },
     shared: FileSpace? = null,
+    turnAttachmentTool: com.henry.dalapp.agent.TurnAttachmentTool? = null,
 ): ToolRegistry {
     if (!preset.supportsTools) return ToolRegistry()
     val imageSnapshot = images.takeIf { preset.canReadWorkspaceImages }
@@ -57,6 +58,7 @@ fun assembleAssistantTools(
         }
         addAll(serviceTools())
         addAll(mcp())
+        turnAttachmentTool?.let(::add)
         add(TaskPlanTool)
     })
 }

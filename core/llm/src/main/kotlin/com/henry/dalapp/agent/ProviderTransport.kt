@@ -205,6 +205,7 @@ internal object ProviderContent {
     }
 
     private fun readBytes(attachment: MessageAttachment): ByteArray {
+        attachment.contentSource?.let { return it() }
         val file = java.io.File(attachment.localPath)
         if (!file.isFile) throw IllegalStateException(ProviderMessages.attachmentMissing(attachment.name))
         return file.readBytes()

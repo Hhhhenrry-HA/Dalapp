@@ -208,9 +208,6 @@ class MainActivity : ComponentActivity() {
         val context = LocalContext.current
         val nav = shell.navigator
         val inLocalChat = nav.current == Route.Chat && hosted == null && selectedGroup == null
-        LaunchedEffect(inLocalChat) {
-            if (!inLocalChat) chat.speech.cancelInput()
-        }
         val drawerState = androidx.compose.runtime.key(nav.chatReset) { rememberDrawerState(DrawerValue.Closed) }
         val focus = androidx.compose.ui.platform.LocalFocusManager.current
         val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
@@ -468,6 +465,9 @@ class MainActivity : ComponentActivity() {
                                             onOpenDrawer = { scope.launch { drawerState.open() } },
                                             onOpenProviders = { shell.navigate(Route.Presets) }, onDeleted = { hosted = null },
                                             onOpenRecipient = openRecipient, speech = chat.speech,
+                                            onWorkspace = { shell.navigate(Route.HostedWorkspace(device.sshId, activeHost.server, activeHost.assistant)) },
+                                            onMemory = { shell.navigate(Route.HostedMemory(activeHost.key)) },
+                                            onSkills = { shell.navigate(Route.HostedSkills(activeHost.key)) }, onSpeech = { shell.navigate(Route.Speech) },
                                         ) else Box(androidx.compose.ui.Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
                                             androidx.compose.material3.TextButton(onClick = { scope.launch { drawerState.open() } }) {
                                                 androidx.compose.material3.Text(stringResource(R.string.host_offline))
@@ -651,9 +651,22 @@ class MainActivity : ComponentActivity() {
 
                 entry<Route.MemoryPersona> {
                     val vm: MemoryViewModel = metroViewModel()
-                    MemoryAndPersonaScreen(vm = vm, onBack = shell::navigateBack, sharedOnly = hosted != null)
+                    MemoryAndPersonaScreen(vm = vm, onBack = shell::navigateBack, hosted = activeHost, fleet = fleet)
                 }
 
+                entry<Route.HostedMemory> { route ->
+                    val vm: MemoryViewModel = metroViewModel()
+                    MemoryAndPersonaScreen(vm, shell::navigateBack, hosted = checkNotNull(com.henry.dalapp.host.HostedId.parse(route.key)), fleet = fleet)
+                }
+                entry<Route.HostedSkills> { route ->
+                    val target = checkNotNull(com.henry.dalapp.host.HostedId.parse(route.key))
+                    com.henry.dalapp.feature.extensions.HostedSkillsScreen(fleet, target,
+                        onGenerate = { owner, text ->
+                            owner == target && chat.offerSystemDraft(com.henry.dalapp.feature.chat.SystemDraft(owner.key, text)).also {
+                                if (it) openConversation(owner.key)
+                            }
+                        }, onOpenCatalog = { shell.navigate(Route.Skills) }, onBack = shell::navigateBack)
+                }
                 entry<Route.Skills> {
                     val vm: SkillsViewModel = metroViewModel()
                     val state by vm.uiState.collectAsStateWithLifecycle()
@@ -685,11 +698,28 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                entry<Route.HostedWorkspace> { route ->
+                    val owner = com.henry.dalapp.host.HostedId(route.serverId, route.assistantId).key
+                    fun append(text: String = "", files: List<android.net.Uri> = emptyList()) {
+                        if (chat.offerSystemDraft(com.henry.dalapp.feature.chat.SystemDraft(owner, text, files))) openConversation(owner)
+                        else chat.showToast(getString(R.string.integration_incoming_rejected))
+                    }
+                    com.henry.dalapp.feature.environment.HostedWorkspaceScreen(
+                        fleet, route.sshId, route.serverId, route.assistantId,
+                        onQuoteToChat = { append(text = it) }, onAttachToChat = { append(files = listOf(it)) },
+                        onBack = shell::navigateBack,
+                    )
+                }
+
                 entry<Route.Workspace> { route ->
                     val vm: WorkspaceViewModel = metroViewModel()
                     WorkspaceScreen(
                         vm = vm,
                         assistantId = route.assistantId, sshId = route.sshId,
+                        onAttachToChat = route.assistantId?.let { id -> { uri ->
+                            if (chat.offerSystemDraft(com.henry.dalapp.feature.chat.SystemDraft(id, files = listOf(uri)))) openConversation(id)
+                            else chat.showToast(getString(R.string.integration_incoming_rejected))
+                        } },
                         onQuoteToChat = { snippet ->
                             val id = checkNotNull(route.assistantId)
                             if (vm.quoteToChat(id, snippet)) openConversation(id) else returnToDraft(false)
@@ -822,6 +852,10 @@ private fun LocalChatEntry(
         onDeleteMessage = chat::deleteMessage,
         onDismissError = chat::clearError,
         onConsumeDraftInsertion = chat::consumeDraftInsertion,
+        onEditAssistant = { shell.navigate(Route.MemoryPersona) },
+        onOpenAssistantMemory = { shell.navigate(Route.MemoryPersona) },
+        onOpenAssistantTasks = { shell.navigate(Route.Tasks()) },
+        onSearchAssistantMessages = { shell.navigate(Route.Search) },
         onOpenWorkspace = { state.currentConversation?.takeIf { it.isAssistant }?.let { shell.navigate(Route.Workspace(it.id, null)) } },
         onOpenPresets = { shell.navigate(Route.Presets) },
         onBeginPicking = chat::beginPicking,

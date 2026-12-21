@@ -73,7 +73,7 @@ internal class RequestImages(
     class Part(private val attachment: MessageAttachment) {
         private val file = File(attachment.localPath)
         val name get() = attachment.name
-        val size = if (attachment.imageSource != null) attachment.sizeBytes else if (file.isFile) file.length() else -1L
+        val size = if (attachment.contentSource != null) attachment.sizeBytes else if (file.isFile) file.length() else -1L
         var included = false
 
         private fun unavailable() = ToolImage("$name: image unavailable; it has not been supplied in this request.")
@@ -92,7 +92,7 @@ internal class RequestImages(
         fun encode(): EncodedImage {
             check(included)
             // File.readBytes() can grow the allocation past the reservation if the file is replaced.
-            val bytes = attachment.imageSource?.invoke() ?: ByteArray(size.toInt()).also { buffer ->
+            val bytes = attachment.contentSource?.invoke() ?: ByteArray(size.toInt()).also { buffer ->
                 DataInputStream(file.inputStream()).use { input ->
                     input.readFully(buffer)
                     if (input.read() != -1) throw ModelInputTooLarge()

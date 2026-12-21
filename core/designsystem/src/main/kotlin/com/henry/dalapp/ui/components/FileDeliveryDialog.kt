@@ -41,7 +41,8 @@ import java.io.IOException
 import java.nio.ByteBuffer
 
 @Composable
-fun FileDeliveryDialog(name: String, load: suspend () -> DeliveredFile, onDismiss: () -> Unit) {
+fun FileDeliveryDialog(name: String, load: suspend () -> DeliveredFile,
+                       onAttach: ((android.net.Uri) -> Unit)? = null, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var file by remember { mutableStateOf<DeliveredFile?>(null) }
@@ -110,6 +111,13 @@ fun FileDeliveryDialog(name: String, load: suspend () -> DeliveredFile, onDismis
         confirmButton = {
             FlowRow {
                 file?.let { output ->
+                    if (onAttach != null) TextButton(enabled = !saving && output.file.canRead() &&
+                        output.file.length() <= com.henry.dalapp.agent.MessageAttachment.MAX_BYTES, onClick = {
+                        val uri = try { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", output.file) }
+                        catch (_: IllegalArgumentException) { null }
+                        if (uri == null || !output.file.canRead()) error = R.string.delivery_unavailable
+                        else { onAttach(uri); onDismiss() }
+                    }) { Text(stringResource(R.string.delivery_attach_chat)) }
                     if (preview == FilePreview.External) {
                         TextButton(enabled = !saving, onClick = {
                             if (!openDelivered(context, output, null)) error = R.string.delivery_open_failed

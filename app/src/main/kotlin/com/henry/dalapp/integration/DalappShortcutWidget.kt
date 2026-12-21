@@ -29,7 +29,7 @@ internal data class WidgetSelection(val target: String? = null, val action: Widg
 
 internal fun widgetActions(target: WidgetTarget?): List<WidgetAction> = when {
     target == null -> listOf(WidgetAction.Choose)
-    target.phone -> listOf(WidgetAction.Compose, WidgetAction.Camera, WidgetAction.Voice)
+    target.phone || com.henry.dalapp.host.HostedId.parse(target.id) != null -> listOf(WidgetAction.Compose, WidgetAction.Camera, WidgetAction.Voice)
     else -> listOf(WidgetAction.Compose)
 }
 

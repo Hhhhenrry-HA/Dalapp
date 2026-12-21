@@ -18,8 +18,20 @@ internal class AssistantFiles(private val root: Path) {
         return privateDirectory(privateDirectory(home(id)).resolve(scope))
     }
 
+    private val memories = java.util.concurrent.ConcurrentHashMap<String, com.henry.dalapp.env.FileSpace>()
+
+    /** The model tools and the paired editor serialize their CAS against the same file space. */
+    fun memory(id: String): Pair<Path, com.henry.dalapp.env.FileSpace> {
+        val path = directory(id, "memory")
+        val space = memories.computeIfAbsent(id) {
+            com.henry.dalapp.env.FileSpace.markdown(path.toFile(), com.henry.dalapp.env.EnvironmentKind.SERVER_WORKSPACE) {}
+        }
+        return path to space
+    }
+
     // Called only after the deletion tombstone commits. Never follow links out of a home.
     fun remove(id: String) {
+        memories.remove(id)
         val path = home(id)
         if (Files.notExists(path, NOFOLLOW_LINKS)) return
         Files.walk(path).use { entries -> entries.sorted(Comparator.reverseOrder()).forEach(Files::delete) }

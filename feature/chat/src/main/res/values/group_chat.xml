@@ -21,7 +21,12 @@
     <string name="group_close">关闭</string>
     <string name="group_owner">你</string>
     <string name="group_sender_at_device">%1$s · %2$s</string>
-    <string name="group_host_attachment_notice">服务器助手只能看到附件名称，不能读取附件内容。</string>
+    <string name="group_host_attachment_notice">点名的服务器助手可以接收这条消息的附件，发送前会请你确认。</string>
+    <string name="group_host_attachment_confirm">将附件发送到服务器？</string>
+    <string name="group_host_attachment_scope">这条消息的 %1$d 个附件只上传到下列助手所在的服务器，供这次回答使用；不会上传之前的附件。服务器会保存副本，能访问服务器上同一账号的人也可能读取。</string>
+    <string name="group_host_attachment_send">确认并发送</string>
+    <string name="group_host_attachment_uploading">正在向 %1$s 上传本轮附件（%2$d%%）</string>
+    <string name="group_host_attachment_changed">草稿或收件人已变化，请取消后重新确认。</string>
     <string name="group_created">已创建群聊「%1$s」</string>
     <string name="group_profile_changed">群资料已更新 · %1$s</string>
     <string name="group_empty">还没有群消息。需要某位助手回答时，请点名。</string>

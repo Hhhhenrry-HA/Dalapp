@@ -44,6 +44,9 @@ internal class ServerSharing(private val store: ServerStore) {
         return null
     }
 
+    @Synchronized fun <T> withModelGrant(modelId: String, grant: com.henry.dalapp.host.HostModelGrant, block: () -> T): T? =
+        if (config.grant(modelId) == grant) block() else null
+
     @Synchronized fun revokeMemory() { leases.values.toList().forEach { it.job.cancel() } }
 
     @Synchronized fun release(owner: String) { leases.remove(owner) }

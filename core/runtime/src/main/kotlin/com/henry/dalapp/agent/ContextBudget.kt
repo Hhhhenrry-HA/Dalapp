@@ -7,6 +7,12 @@ object ContextBudget {
     val thresholds = listOf(DEFAULT_THRESHOLD, 70, 80, 90)
     fun validThreshold(value: Int) = if (value in thresholds || value == OFF) value else DEFAULT_THRESHOLD
 
+    /** The manual compactor can archive only records before the most recent model turn. */
+    fun canCompact(history: List<AgentMessage>, preset: ModelPreset): Boolean {
+        val records = HistoryProjector.activeSlice(history, preset).filter(HistoryProjector::isRecord)
+        return CompactionRange(records, preset).priorEnd > 0
+    }
+
     fun inputLimit(preset: ModelPreset): Int = (preset.contextLength.coerceAtLeast(0) - preset.outputReserve()).coerceAtLeast(0)
 
     fun trigger(preset: ModelPreset, percent: Int): Int {

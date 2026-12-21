@@ -11,7 +11,7 @@ private const val TURN = "group-turn-"
 internal val AgentMessage.isGroupInput get() = id.startsWith(EVENT) || id.startsWith(TURN)
 
 /** One model invocation and its tool loop. The host, not the model, assigns the author. */
-class GroupTurn(val input: GroupInput) {
+class GroupTurn(val input: GroupInput, private val currentAttachments: List<MessageAttachment>? = null) {
     private val events = input.thread.events
     private val self = input.memberId
     private val peers = input.thread.profile.members.map { it.id }.toSet() - self
@@ -22,7 +22,8 @@ class GroupTurn(val input: GroupInput) {
     }
 
     val question = AgentMessage(id = TURN + trigger.id, role = MessageRole.USER,
-        content = buildJsonObject { put("respondTo", trigger.id) }.toString(), createdAt = trigger.createdAt)
+        content = buildJsonObject { put("respondTo", trigger.id) }.toString(),
+        attachments = currentAttachments.orEmpty(), createdAt = trigger.createdAt)
 
     fun prompt(base: String, supportsTools: Boolean): String = buildString {
         append(base)
@@ -68,8 +69,10 @@ class GroupTurn(val input: GroupInput) {
                     createdAt = event.createdAt))
                 for (batch in anchored[event.id].orEmpty()) {
                     for (row in batch.records) {
-                        if (row.id.startsWith(TURN)) seen.add(row.id.removePrefix(TURN))
-                        add(row.forGroupReplay())
+                        val priorTurn = row.id.startsWith(TURN)
+                        if (priorTurn) seen.add(row.id.removePrefix(TURN))
+                        // VPS admission grants a resolver only for the current close-bound turn.
+                        add(if (priorTurn && currentAttachments != null) row.copy(attachments = emptyList()) else row.forGroupReplay())
                     }
                 }
             }

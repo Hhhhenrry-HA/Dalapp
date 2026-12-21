@@ -7,6 +7,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -33,6 +35,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -87,8 +90,25 @@ fun SkillsScreen(
     onBack: () -> Unit,
     isMutating: Boolean,
     incoming: android.net.Uri? = null, consumed: () -> Unit = {},
+) = SkillsContent(skills, activeSkillIds, onSaveSkill, onToggleSkill, onDeleteSkill, onGenerate, onBack, isMutating, incoming, consumed)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun SkillsContent(
+    skills: List<SkillDocument>,
+    activeSkillIds: Set<String> = emptySet(),
+    onSaveSkill: ((SkillDocument?, SkillDocument, () -> Unit) -> Unit)? = null,
+    onToggleSkill: (SkillDocument, Boolean) -> Unit,
+    onDeleteSkill: ((SkillDocument) -> Unit)? = null,
+    onGenerate: (() -> Unit)?,
+    onBack: () -> Unit,
+    isMutating: Boolean,
+    incoming: android.net.Uri? = null,
+    consumed: () -> Unit = {},
+    hosted: HostedSkillControls? = null,
 ) {
     var editor by remember { mutableStateOf<SkillEditSession?>(null) }
+    var viewing by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<SkillDocument?>(null) }
     val listState = rememberLazyListState()
     val context = LocalContext.current
@@ -133,8 +153,20 @@ fun SkillsScreen(
             consumed()
         }
     }
+    val viewed = skills.firstOrNull { it.id == viewing }
+    if (viewed != null) {
+        SubPageScaffold(title = viewed.name, onBack = { viewing = null }) { padding ->
+            Column(Modifier.fillMaxSize().padding(padding).dalappPageWidth().verticalScroll(rememberScrollState())
+                .padding(DalappSpacing.Page), verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
+                Text(stringResource(R.string.hosted_skills_phone_preview), style = MaterialTheme.typography.bodySmall)
+                MarkdownText(viewed.body, Modifier.fillMaxWidth())
+            }
+        }
+        BackHandler { viewing = null }
+        return
+    }
     val opened = editor
-    if (opened != null) {
+    if (opened != null && onSaveSkill != null) {
         key(opened) {
             SkillEditor(
                 original = opened.original,
@@ -153,10 +185,12 @@ fun SkillsScreen(
     }
 
     SubPageScaffold(
-        title = stringResource(R.string.skills_title),
+        title = if (hosted == null) stringResource(R.string.skills_title) else stringResource(R.string.hosted_skills_title),
         onBack = onBack,
         actions = {
-            DalappIconButton(Icons.Rounded.Add, stringResource(R.string.skills_create), { editor = SkillEditSession(null) })
+            if (onSaveSkill != null) {
+                DalappIconButton(Icons.Rounded.Add, stringResource(R.string.skills_create), { editor = SkillEditSession(null) })
+            }
         },
     ) { padding ->
         LazyColumn(
@@ -166,14 +200,24 @@ fun SkillsScreen(
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
             item {
-                Row(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
-                    FilledTonalButton(onClick = onGenerate) {
+                if (hosted != null) {
+                    Text(hosted.scope, style = MaterialTheme.typography.titleSmall)
+                    hosted.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
+                    FilledTonalButton(onClick = { onGenerate?.invoke() }, enabled = onGenerate != null && !isMutating) {
                         Icon(Icons.Rounded.AutoAwesome, contentDescription = null)
                         Text(stringResource(R.string.skills_generate), modifier = Modifier.padding(start = 8.dp))
                     }
-                    OutlinedButton(onClick = { importLauncher.launch(arrayOf("text/markdown", "text/plain", "text/*", "application/octet-stream")) }) {
-                        Icon(Icons.Rounded.FileOpen, contentDescription = null)
-                        Text(stringResource(R.string.skills_import), modifier = Modifier.padding(start = 8.dp))
+                    if (onSaveSkill != null) {
+                        OutlinedButton(onClick = { importLauncher.launch(arrayOf("text/markdown", "text/plain", "text/*", "application/octet-stream")) }) {
+                            Icon(Icons.Rounded.FileOpen, contentDescription = null)
+                            Text(stringResource(R.string.skills_import), modifier = Modifier.padding(start = 8.dp))
+                        }
+                    } else if (hosted != null) {
+                        OutlinedButton(onClick = hosted.onOpenCatalog, enabled = !isMutating) {
+                            Text(stringResource(R.string.hosted_skills_open_catalog))
+                        }
                     }
                 }
                 if (importFailed) {
@@ -191,24 +235,42 @@ fun SkillsScreen(
                 }
             }
             items(skills, key = { it.id }) { skill ->
+                val status = hosted?.statuses?.get(skill.id)
                 SkillRow(
                     skill = skill,
-                    active = skill.enabled && skill.id in activeSkillIds,
+                    status = status?.let { stringResource(it.label) }
+                        ?: if (skill.enabled && skill.id in activeSkillIds) stringResource(R.string.skills_active) else null,
+                    checked = status?.shared ?: skill.enabled,
+                    switchLabel = stringResource(if (hosted == null) R.string.skills_enable_switch else R.string.hosted_skills_share_switch, skill.name),
                     enabled = !isMutating,
-                    onOpen = { editor = SkillEditSession(skill) },
-                    onToggle = { onToggleSkill(skill, it) },
-                    onDelete = { deleting = skill },
+                    onOpen = { if (hosted == null) editor = SkillEditSession(skill) else viewing = skill.id },
+                    onToggle = if (hosted?.canChange == false) null else ({ onToggleSkill(skill, it) }),
+                    onDelete = onDeleteSkill?.let { { deleting = skill } },
                 )
+            }
+            if (hosted != null) {
+                items(hosted.unlisted, key = { "missing:${it.id}" }) { missing ->
+                    ListItem(
+                        headlineContent = { Text(missing.id) },
+                        supportingContent = { Text(stringResource(missing.status.label)) },
+                        trailingContent = {
+                            if (missing.status.shared) TextButton(
+                                onClick = { hosted.onRevokeUnlisted(missing.id) },
+                                enabled = hosted.canChange && !isMutating,
+                            ) { Text(stringResource(R.string.hosted_skills_revoke)) }
+                        },
+                    )
+                }
             }
         }
     }
-    deleting?.let { skill ->
+    deleting?.takeIf { onDeleteSkill != null }?.let { skill ->
         AlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text(stringResource(R.string.skills_delete)) },
             text = { Text(stringResource(R.string.skills_delete_confirm, skill.name)) },
             confirmButton = {
-                TextButton(onClick = { deleting = null; onDeleteSkill(skill) }) {
+                TextButton(onClick = { deleting = null; onDeleteSkill?.invoke(skill) }) {
                     Text(stringResource(R.string.skills_delete), color = MaterialTheme.colorScheme.error)
                 }
             },
@@ -220,11 +282,13 @@ fun SkillsScreen(
 @Composable
 private fun SkillRow(
     skill: SkillDocument,
-    active: Boolean,
+    status: String?,
+    checked: Boolean,
+    switchLabel: String,
     enabled: Boolean,
     onOpen: () -> Unit,
-    onToggle: (Boolean) -> Unit,
-    onDelete: () -> Unit,
+    onToggle: ((Boolean) -> Unit)?,
+    onDelete: (() -> Unit)?,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -244,16 +308,14 @@ private fun SkillRow(
                         Text(skill.description, style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
-                    if (active) {
-                        Text(stringResource(R.string.skills_active), style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary)
+                    status?.let {
+                        Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     }
                 }
             }
-            val enableLabel = stringResource(R.string.skills_enable_switch, skill.name)
-            Switch(checked = skill.enabled, onCheckedChange = onToggle, enabled = enabled,
-                modifier = Modifier.semantics { contentDescription = enableLabel })
-            Box {
+            Switch(checked = checked, onCheckedChange = onToggle, enabled = enabled && onToggle != null,
+                modifier = Modifier.semantics { contentDescription = switchLabel })
+            if (onDelete != null) Box {
                 DalappIconButton(
                     Icons.Rounded.MoreVert,
                     stringResource(R.string.skills_actions, skill.name),

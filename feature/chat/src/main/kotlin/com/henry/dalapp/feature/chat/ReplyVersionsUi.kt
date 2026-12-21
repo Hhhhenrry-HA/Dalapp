@@ -109,7 +109,7 @@ private fun archiveVersionLabel(version: ReplyVersion, number: Int): String = st
 )
 
 @Composable
-private fun ArchivedReply(
+internal fun ArchivedReply(
     messages: List<AgentMessage>,
     delegations: DelegationSnapshot,
     onOpenRecipient: (String) -> Unit,

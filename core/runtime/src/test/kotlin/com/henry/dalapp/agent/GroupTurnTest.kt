@@ -87,6 +87,30 @@ class GroupTurnTest {
         assertEquals(GroupOutput("Review", listOf(server.id), trigger.id, media), turn.result(work))
     }
 
+    @Test fun authorizedFilesReachOnlyTheSelectedRecipientForTheCurrentUserEvent() {
+        val old = MessageAttachment(name = "old.txt", mimeType = "text/plain", localPath = "/phone/old.txt")
+        val current = old.copy(id = "current", name = "current.txt", localPath = "/phone/current.txt")
+        val firstEvent = trigger.copy(mentions = listOf(phone.id, server.id), attachments = listOf(old),
+            remoteAttachmentRecipients = listOf(server.id))
+        val next = GroupEvent(text = "Next", mentions = listOf(phone.id, server.id),
+            attachments = listOf(current), remoteAttachmentRecipients = listOf(server.id))
+        val extended = thread.copy(events = listOf(created, firstEvent, next))
+        val authorized = GroupInput(extended, server.id, next.id)
+        assertEquals(listOf(current), authorized.authorizedAttachments())
+        assertTrue(authorized.copy(memberId = phone.id).authorizedAttachments().isEmpty())
+        val projected = authorized.forServer()
+        assertTrue(projected.thread.events.all { it.attachments.isEmpty() })
+        assertEquals(emptyList<String>(), projected.thread.events[1].remoteAttachmentRecipients)
+        assertEquals(listOf(server.id), projected.thread.events.last().remoteAttachmentRecipients)
+
+        val file = current.copy(localPath = "")
+        val prior = GroupTurn(authorized.copy(triggerId = firstEvent.id).forServer(), listOf(old.copy(localPath = "")))
+        val turn = GroupTurn(projected, listOf(file))
+        val replay = turn.history(listOf(GroupWork(firstEvent.id, listOf(prior.question))))
+        assertEquals(listOf(file), replay.flatMap { it.attachments })
+        assertEquals(turn.question, replay.last())
+    }
+
     @Test fun serverSnapshotCarriesNamesOnly() {
         val file = MessageAttachment(name = "review.txt", mimeType = "text/plain", localPath = "/phone/review.txt")
         val local = input.copy(thread = thread.copy(events = listOf(created, trigger.copy(attachments = listOf(file)))))

@@ -25,6 +25,10 @@ data class GroupEvent(
     val triggerId: String? = null,
     /** Public voice text in the VPS projection, where the attachments themselves are absent. */
     val voiceTranscripts: List<String> = emptyList(),
+    /** Device-qualified members explicitly authorized to receive this user event's actual files. */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val remoteAttachmentRecipients: List<String> = emptyList(),
 )
 
 fun GroupEvent.publicVoiceTranscripts(): List<String> = when {
@@ -47,9 +51,17 @@ data class GroupWork(val after: String, val records: List<AgentMessage>)
 
 @Serializable
 data class GroupInput(val thread: GroupThread, val memberId: String, val triggerId: String) {
+    /** Transport authorization is independent of the public transcript and carries no historical files. */
+    fun authorizedAttachments(): List<MessageAttachment> = thread.events.single { it.id == triggerId }
+        .takeIf { it.profile == null && it.sender == null && memberId in it.mentions && memberId in it.remoteAttachmentRecipients }
+        ?.attachments.orEmpty()
+
     fun forServer() = copy(thread = thread.copy(events = thread.events.map { event ->
-        if (event.attachments.isEmpty()) event else event.copy(attachments = emptyList(),
-            attachmentNames = event.attachments.map { it.name }, voiceTranscripts = event.publicVoiceTranscripts())
+        event.copy(attachments = emptyList(),
+            attachmentNames = if (event.attachments.isEmpty()) event.attachmentNames else event.attachments.map { it.name },
+            voiceTranscripts = event.publicVoiceTranscripts(),
+            remoteAttachmentRecipients = if (event.id == triggerId && memberId in event.remoteAttachmentRecipients)
+                listOf(memberId) else emptyList())
     }))
 }
 
@@ -77,6 +89,10 @@ class GroupHistory {
         val profile = event.profile
         val sender = event.sender
         val trigger = event.triggerId
+        val recipients = event.remoteAttachmentRecipients
+        if (recipients.isNotEmpty() && (profile != null || sender != null ||
+                event.attachments.isEmpty() && event.attachmentNames.isEmpty() ||
+                recipients.toSet().size != recipients.size || !event.mentions.containsAll(recipients))) return false
         val transcripts = event.voiceTranscripts
         if (transcripts.isNotEmpty() && (profile != null || sender == null || event.attachments.isNotEmpty() ||
                 event.attachmentNames.isEmpty() || transcripts.any(String::isBlank) || transcripts.toSet().size != transcripts.size)) return false

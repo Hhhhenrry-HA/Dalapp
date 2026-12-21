@@ -182,16 +182,22 @@ class FileSpace internal constructor(
     }
 
     /** Text editors must never turn an undecodable file into a draft with replacement characters. */
-    suspend fun readDocument(path: String): String? = exclusive {
+    suspend fun readDocument(path: String, limit: Long = MessageAttachment.MAX_BYTES): String? = exclusive {
         val document = textPath(path)
-        if (view.stat(document) == null) null else view.read(document).fileText()
+        val entry = view.stat(document) ?: return@exclusive null
+        require(!entry.directory && entry.size <= limit)
+        val bytes = view.read(document)
+        require(bytes.size <= limit)
+        bytes.fileText()
     }
 
     /** Check the editor's original and publish the replacement under the same lock used by model tools. */
-    suspend fun editDocument(path: String, content: String?, accept: suspend (String?) -> Boolean): Boolean = exclusive {
+    suspend fun editDocument(path: String, content: String?, limit: Long = MessageAttachment.MAX_BYTES,
+                             accept: suspend (String?) -> Boolean): Boolean = exclusive {
         val document = textPath(path)
+        require((view.stat(document)?.size ?: 0) <= limit)
         val batch = FileBatch(RunFiles(this))
-        val before = batch.capture(document, text = true)?.fileText()
+        val before = batch.capture(document, text = true)?.also { require(it.size <= limit) }?.fileText()
         if (!accept(before)) return@exclusive false
         if (content == null) {
             if (before == null) {

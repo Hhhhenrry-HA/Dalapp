@@ -74,6 +74,7 @@ import com.henry.dalapp.storage.ConversationSummary
 import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.MessageSearchHit
 import com.henry.dalapp.storage.LocalDraft
+import com.henry.dalapp.storage.turnAttachmentTool
 import com.henry.dalapp.agent.ProviderRequestException
 import com.henry.dalapp.agent.ReplyIssue
 import com.henry.dalapp.agent.MODEL_RETRY_MAX_WAIT_MS
@@ -924,6 +925,7 @@ class LocalChat(
         snapshots: WorkspaceImageSnapshot = WorkspaceImageSnapshot(repo.attachmentStore),
         approval: ApprovalMode = ApprovalMode.ASK,
         group: GroupTurn? = null,
+        currentAttachments: List<MessageAttachment> = emptyList(),
     ): ToolRegistry = assembleAssistantTools(
         preset = preset,
         workspace = AssistantToolWorkspace.Routed(env.tools),
@@ -970,6 +972,7 @@ class LocalChat(
             }
         } },
         mcp = mcp::agentTools,
+        turnAttachmentTool = repo.attachmentStore.turnAttachmentTool(currentAttachments),
     )
 
     /** The group owns the transcript. Reuse this assistant's capabilities, never its private chat. */
@@ -995,7 +998,10 @@ class LocalChat(
         try {
             val persona = persona(owner)
             val images = history.flatMap { it.attachments }.filter { it.kind == AttachmentKind.IMAGE }.toMutableList()
-            val registry = toolsFor(preset, env, images, current, persona, snapshots = snapshots, approval = target.approvalMode, group = group)
+            val currentAttachments = input.thread.events.single { it.id == input.triggerId }
+                .takeIf { it.sender == null }?.attachments.orEmpty()
+            val registry = toolsFor(preset, env, images, current, persona, snapshots = snapshots, approval = target.approvalMode,
+                group = group, currentAttachments = currentAttachments)
             val prompt = group.prompt(promptFor(history, preset, env, current, persona), preset.supportsTools)
             val compression = compactor.newRun(current.autoCompactPercent, summaryPreset(current, preset, profiles),
                 repo::recordRequestLog, compacting)
@@ -1321,7 +1327,9 @@ class LocalChat(
                     messages.toast("助手的模型、工作区或权限已更改；委托结果已保留，请手动继续。")
                     return@coroutineScope
                 }
-                val toolRegistry = toolsFor(preset, env, conversationImages, runSettings, persona, turn, snapshots, approvalMode)
+                val currentAttachments = baseHistory.lastOrNull()?.takeIf { it.role == MessageRole.USER }?.attachments.orEmpty()
+                val toolRegistry = toolsFor(preset, env, conversationImages, runSettings, persona, turn, snapshots, approvalMode,
+                    currentAttachments = currentAttachments)
                 scheduled?.report?.let(toolRegistry::register)
                 val systemPrompt = promptFor(baseHistory, preset, env, runSettings, persona, turn)
                 val history = if (prelude.isNotEmpty()) {
@@ -1590,21 +1598,7 @@ class LocalChat(
         translatingId.value = message.id
         scope.launch {
             try {
-                val targetLang = if (sourceText.any { it in '\u4E00'..'\u9FFF' }) "自然流畅的英文" else "自然流畅的简体中文"
-                val result = llmClient.streamChat(
-                    LlmChatRequest(
-                        preset = preset,
-                        systemPrompt = "你是一个精准翻译助手，只输出翻译后的正文，不要附加解释。",
-                        messages = listOf(
-                            AgentMessage(
-                                role = MessageRole.USER,
-                                content = "请将下面内容翻译成${targetLang}：\n\n${sourceText}",
-                            ),
-                        ),
-                        conversationId = owner,
-                        reasoningLevel = ReasoningLevel.OFF,
-                    ),
-                )
+                val result = llmClient.streamChat(com.henry.dalapp.agent.messageTranslationRequest(sourceText, preset, owner))
                 repo.recordRequestLog(result.requestLog)
                 repo.updateMessageTranslation(message.id, result.text.trim())
             } catch (e: CancellationException) {

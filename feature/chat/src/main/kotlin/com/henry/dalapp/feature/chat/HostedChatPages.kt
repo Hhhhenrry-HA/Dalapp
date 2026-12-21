@@ -5,6 +5,7 @@ import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
+import com.henry.dalapp.host.HostHistoryRequest
 import com.henry.dalapp.host.HostWire
 
 internal data class HostedMessage(val row: AgentMessage, val hasAttachments: Boolean) {
@@ -25,19 +26,36 @@ internal data class HostedChatPages(
     val hasEarlier: Boolean = false,
     val hasLater: Boolean = false,
     val head: HostedChatHead? = null,
+    val epoch: String = "",
+    val replaceableQuestion: String? = null,
+    val versionQuestions: Set<String> = emptySet(),
 ) {
     val last: Long get() = if (history.isEmpty()) 0 else first + (history.size - 1)
 
     fun tailRequest(base: HostRequest, latest: Boolean, subscribe: Boolean): HostRequest = when {
         latest -> base
-        subscribe -> base.copy(after = last, changeToken = checkNotNull(head).changeToken, waitMillis = HostWire.MAX_WAIT_MILLIS)
-        else -> base.copy(after = last)
+        subscribe -> base.copy(after = last, history = historyCursor(),
+            changeToken = checkNotNull(head).changeToken, waitMillis = HostWire.MAX_WAIT_MILLIS)
+        else -> base.copy(after = last, history = historyCursor())
+    }
+
+    private fun historyCursor() = epoch.takeIf { it.isNotEmpty() }?.let { HostHistoryRequest(epoch = it) }
+
+    fun readEarlierRequest(base: HostRequest): HostRequest = base.copy(before = first, history = historyCursor())
+
+    fun acceptLocated(reply: HostReply, assistantId: String, messageId: String): HostedChatPages {
+        check(reply.messages.lastOrNull()?.id == messageId)
+        val page = acceptTail(reply, assistantId, latest = true)
+        return page.copy(head = HostedChatHead(reply.assistants.single(), null, reply.changeToken))
     }
 
     fun acceptTail(reply: HostReply, assistantId: String, latest: Boolean): HostedChatPages {
         reply.checkRange()
         val owner = reply.assistants.single { it.id == assistantId }
-        if (!latest && reply.messages.isNotEmpty()) check(reply.firstSequence == last + 1)
+        if (!latest) {
+            check(epoch == reply.history?.epoch.orEmpty())
+            if (reply.messages.isNotEmpty()) check(reply.firstSequence == last + 1)
+        }
         val page = reply.messages.map { HostedMessage.from(it) }
         val replaces = latest || history.isEmpty()
         val nextHead = if (reply.hasLater) head else HostedChatHead(
@@ -49,15 +67,20 @@ internal data class HostedChatPages(
             hasEarlier = if (replaces) reply.hasEarlier else hasEarlier,
             hasLater = reply.hasLater,
             head = nextHead,
+            epoch = reply.history?.epoch.orEmpty(),
+            replaceableQuestion = reply.history?.replaceableQuestion,
+            versionQuestions = (if (replaces) emptySet() else versionQuestions) + reply.history?.versionQuestions.orEmpty(),
         )
     }
 
     fun prepend(reply: HostReply): HostedChatPages {
         reply.checkRange()
+        check(epoch == reply.history?.epoch.orEmpty())
         check(hasEarlier && reply.messages.isNotEmpty() && reply.lastSequence == first - 1)
         check(reply.assistants.single().id == head?.assistant?.id)
         return copy(history = reply.messages.map { HostedMessage.from(it) } + history,
-            first = reply.firstSequence, hasEarlier = reply.hasEarlier)
+            first = reply.firstSequence, hasEarlier = reply.hasEarlier,
+            versionQuestions = versionQuestions + reply.history?.versionQuestions.orEmpty())
     }
 }
 

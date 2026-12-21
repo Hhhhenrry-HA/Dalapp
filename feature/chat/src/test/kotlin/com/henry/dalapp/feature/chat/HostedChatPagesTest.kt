@@ -5,6 +5,7 @@ import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.host.HostAssistant
+import com.henry.dalapp.host.HostHistoryReply
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
@@ -73,6 +74,23 @@ class HostedChatPagesTest {
         assertEquals(listOf("m1", "m2"), reset.ids())
         assertEquals(2L, reset.last)
     }
+    @Test fun rewrittenHistoryRequiresAResetAndLocateProvidesAValidDeltaHead() {
+        val old = HostHistoryReply("before", versionQuestions = listOf("m3"))
+        val rewritten = HostHistoryReply("after", versionQuestions = listOf("m4"))
+        val loaded = latest(page(3, 4).copy(history = old))
+        assertEquals("before", loaded.tailRequest(request, latest = false, subscribe = true).history?.epoch)
+        assertEquals("before", loaded.readEarlierRequest(request).history?.epoch)
+        assertThrows(IllegalStateException::class.java) {
+            loaded.acceptTail(page(5, 6).copy(history = rewritten), assistant.id, latest = false)
+        }
+        assertThrows(IllegalStateException::class.java) { loaded.prepend(page(1, 2).copy(history = rewritten)) }
+        val found = loaded.acceptLocated(page(2, 4, later = true).copy(history = rewritten), assistant.id, "m4")
+        assertTrue(found.hasLater)
+        assertEquals("after", found.tailRequest(request, latest = false, subscribe = false).history?.epoch)
+        assertEquals(setOf("m4"), found.versionQuestions)
+        assertEquals(assistant, found.head?.assistant)
+    }
+
     @Test fun hostedMediaKeepsTheTranscriptAndNeverUsesAServerPath() {
         val voice = MessageAttachment(name = "voice.mp3", mimeType = "audio/mpeg", localPath = "", transcript = "你好")
         val image = MessageAttachment(name = "picture.png", mimeType = "image/png", localPath = "", kind = AttachmentKind.IMAGE)

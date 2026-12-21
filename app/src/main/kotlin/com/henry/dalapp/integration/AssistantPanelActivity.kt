@@ -17,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.henry.dalapp.DalappApplication
 import com.henry.dalapp.ui.theme.DalappTheme
@@ -77,6 +78,8 @@ abstract class AssistantPanelActivity : ComponentActivity() {
     @Composable
     private fun Content() {
         val graph = (application as DalappApplication).graph
+        val chat = graph.localChat
+        val chatState = chat.uiState.collectAsStateWithLifecycle()
         var targets by remember { mutableStateOf<List<SystemTarget>?>(null) }
         var loadFailed by remember { mutableStateOf(false) }
         LaunchedEffect(graph) {
@@ -84,7 +87,6 @@ abstract class AssistantPanelActivity : ComponentActivity() {
             try {
                 graph.storage.openStorage()
                 if (!canUsePanel()) return@LaunchedEffect
-                val chat = graph.localChat
                 combine(graph.storage.observeConversations(), chat.fleet.devices, chat.groups.threads) { phone, hosts, groups ->
                     systemTargets(phone, hosts.values, groups)
                 }.collect { targets = it }
@@ -98,7 +100,8 @@ abstract class AssistantPanelActivity : ComponentActivity() {
             targets = targets,
             loadFailed = loadFailed,
             canUse = ::canUsePanel,
-            canSendQuick = { target -> target.phone && graph.localChat.isSelected(target.id) },
+            canSendQuick = { target -> chatState.value.ready && chat.canQuickReply(target.id) },
+            send = { target, text, id -> chat.quickReply(target, text, id, stillAuthorized = ::canUsePanel) },
             observeMessages = { graph.storage.observeMessages(it) },
             openConversation = { target, draft ->
                 val launch = systemIntent(this, target).apply {

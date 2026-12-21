@@ -86,6 +86,8 @@ class DalappRepository internal constructor(
     skillsRoot: java.io.File,
     val preferences: AppPreferencesStore,
     val attachmentStore: AttachmentStore,
+    // Called under the affected workspace locks before deleting or restoring those owners.
+    private val revokeWorkspaceAccess: (Set<String>) -> Unit = {},
 ) {
     private val db = databases.main
     private val services = databases.services
@@ -121,11 +123,12 @@ class DalappRepository internal constructor(
             assistantsRoot: java.io.File,
             skillsRoot: java.io.File,
             attachmentsRoot: java.io.File,
+            revokeWorkspaceAccess: (Set<String>) -> Unit = {},
         ): DalappRepository {
             val databases = LocalDatabases.build(context)
             val memoryRepo = AssistantDirectories(assistantsRoot, databases.main.memoryDao())
             val prefs = AppPreferencesStore(context)
-            return DalappRepository(databases, memoryRepo, skillsRoot, prefs, AttachmentStore(attachmentsRoot))
+            return DalappRepository(databases, memoryRepo, skillsRoot, prefs, AttachmentStore(attachmentsRoot), revokeWorkspaceAccess)
         }
     }
 
@@ -136,6 +139,9 @@ class DalappRepository internal constructor(
         writeMutex.withLock {
             if (storageOpened) return@withLock
             groups.discardInterruptedDownloadsLocked()
+            attachmentStore.root.listFiles()?.filter { it.name.startsWith(GROUP_DRAFT_FILE_PREFIX) }?.forEach { candidate ->
+                attachmentStore.resolveOwned(candidate.path)?.let { deleteUnreferencedAttachment(it) }
+            }
             // Opening the business DB finishes the one-off split before any service reads.
             val owners = assistants.all().mapTo(hashSetOf()) { it.conversationId }
             readProfiles(includeSecrets = true)
@@ -733,6 +739,7 @@ class DalappRepository internal constructor(
             val dropped = memory.workspace.files.exclusive {
                 memory.files.exclusive {
                     withContext(NonCancellable) {
+                        revokeWorkspaceAccess(setOf(id))
                         memory.quarantine()
                         val files = try { deleteConversationLocked(id, assistant) }
                         catch (error: Throwable) {
@@ -871,11 +878,12 @@ class DalappRepository internal constructor(
 
     /** 附件文件随最后一条引用它的消息一起删除。文件名为随机 id，按名称计数引用即可。 */
     private suspend fun deleteUnreferencedAttachments(candidates: List<com.henry.dalapp.agent.MessageAttachment>) {
-        for (att in candidates) {
-            val file = attachmentStore.resolveOwned(att.localPath) ?: continue
-            if (convDao.countAttachmentReferences(file.name) == 0 && versions.countAttachmentReferences(file.name) == 0 &&
-                local.countFileReferences(file.name) == 0 && handoffDao.countImageReferences(file.name) == 0) file.delete()
-        }
+        for (att in candidates) attachmentStore.resolveOwned(att.localPath)?.let { deleteUnreferencedAttachment(it) }
+    }
+
+    private suspend fun deleteUnreferencedAttachment(file: java.io.File) {
+        if (convDao.countAttachmentReferences(file.name) == 0 && versions.countAttachmentReferences(file.name) == 0 &&
+            local.countFileReferences(file.name) == 0 && handoffDao.countImageReferences(file.name) == 0) file.delete()
     }
 
     suspend fun updateMessageTranslation(messageId: String, translation: String?) = writeMutex.withLock {
@@ -1172,6 +1180,7 @@ class DalappRepository internal constructor(
             files.put(file, text.toByteArray(Charsets.UTF_8))
         }
 
+        revokeWorkspaceAccess(workspaces.keys)
         val applied = files.apply()
         var settingsBefore: AppSettings? = null
         var settingsAfter: AppSettings? = null

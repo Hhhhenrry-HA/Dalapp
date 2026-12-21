@@ -62,8 +62,14 @@ internal fun saveWidget(context: Context, id: Int, selection: WidgetSelection) {
 }
 
 /** The launcher may configure a widget without starting MainActivity. Persist only picker metadata. */
-internal fun updateWidgetTargets(context: Context, targets: List<SystemTarget>) {
-    val snapshot = targets.distinctBy { it.id }.map { WidgetTarget(it.id, it.name, it.device, it.phone) }
+internal fun updateWidgetTargets(context: Context, targets: List<SystemTarget>, preserveServers: Set<String> = emptySet()) {
+    val current = targets.distinctBy { it.id }.map { WidgetTarget(it.id, it.name, it.device, it.phone) }
+    val old = widgetTargets(context)
+    val preserved = old.filter { existing ->
+        com.henry.dalapp.host.HostedId.parse(existing.id)?.server in preserveServers &&
+            current.none { it.id == existing.id }
+    }
+    val snapshot = (current + preserved).distinctBy { it.id }
     val preferences = prefs(context)
     val encoded = Json.encodeToString(snapshot)
     if (preferences.getString(TARGETS, null) == encoded) return

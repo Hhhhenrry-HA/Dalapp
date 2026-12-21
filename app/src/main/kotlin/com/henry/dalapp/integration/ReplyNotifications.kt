@@ -33,6 +33,25 @@ internal class ReplyNotifications(
     // Only notifications from this process can send. Android handles the card's lifetime; the
     // registry also closes the race in which a replacement has not reached SystemUI yet.
     private val tickets = mutableMapOf<String, Ticket>()
+    // A revoked or superseded capability can recover an in-flight reply, but cannot send.
+    private val origins = object : LinkedHashMap<String, String>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>) = size > 64
+    }
+
+    data class Attempt(val target: String, val ticket: Ticket?)
+
+    fun begin(intent: Intent, canSend: Boolean): Attempt? {
+        val token = tokenOf(intent, SEND) ?: return null
+        val ticket = active(token)?.tag?.let(tickets::get)?.takeIf { it.token == token && !it.claimed }
+        val origin = origins.remove(token) ?: ticket?.target ?: return null
+        return Attempt(origin, ticket?.takeIf { canSend && enabled.value }?.also { it.claimed = true })
+    }
+
+    fun stillAuthorized(intent: Intent): Boolean {
+        val token = tokenOf(intent, SEND) ?: return false
+        val ticket = active(token)?.tag?.let(tickets::get) ?: return false
+        return enabled.value && ticket.token == token && ticket.claimed
+    }
 
     fun setEnabled(value: Boolean) {
         preferences.edit().putBoolean(ENABLED, value).apply()
@@ -60,7 +79,10 @@ internal class ReplyNotifications(
     }
 
     fun posted(tag: String, ticket: Ticket?) {
-        if (ticket == null) tickets.remove(tag) else tickets[tag] = ticket
+        if (ticket == null) tickets.remove(tag) else {
+            tickets[tag] = ticket
+            origins[ticket.token] = ticket.target
+        }
     }
 
     fun revoke(tag: String) { tickets.remove(tag) }
@@ -71,30 +93,20 @@ internal class ReplyNotifications(
         tickets.values.removeAll { it.token == token }
     }
 
-    fun claim(intent: Intent, canSend: Boolean): Ticket? {
-        val token = tokenOf(intent, SEND) ?: return null
-        val notice = active(token) ?: return null
-        val tag = notice.tag ?: return null
-        val ticket = tickets[tag] ?: return null
-        if (!canSend || !enabled.value || ticket.claimed || ticket.token != token) return null
-        ticket.claimed = true
-        return ticket
-    }
-
     fun finish(ticket: Ticket, @StringRes status: Int) {
         if (tickets[ticket.tag] !== ticket) return
         tickets.remove(ticket.tag)
         active(ticket.token)?.let { update(ticket.tag, it.notification, status) }
     }
 
-    fun expire(intent: Intent) {
+    fun expire(intent: Intent, @StringRes status: Int) {
         val token = tokenOf(intent, SEND) ?: return
         val notice = active(token) ?: return
         val tag = notice.tag ?: return
         val ticket = tickets[tag] ?: return
         if (ticket.claimed || ticket.token != token) return
         tickets.remove(tag)
-        update(tag, notice.notification, R.string.notification_reply_expired)
+        update(tag, notice.notification, status)
     }
 
     private fun removeActions() {
@@ -116,6 +128,9 @@ internal class ReplyNotifications(
         }
         val updated = Notification.Builder.recoverBuilder(app, original).setDeleteIntent(null)
         if (status != null) updated.setContentText(app.getString(status))
+        if (status != null && status != R.string.notification_reply_sent) {
+            updated.addAction(Notification.Action.Builder(null, app.getString(R.string.notification_reply_open), notice.contentIntent).build())
+        }
         try {
             manager.notify(tag, notificationId, updated.build())
         } catch (_: SecurityException) {

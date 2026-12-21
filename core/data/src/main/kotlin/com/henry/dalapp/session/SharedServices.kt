@@ -1,5 +1,6 @@
 package com.henry.dalapp.session
 
+import kotlinx.coroutines.flow.filterNotNull
 import com.henry.dalapp.agent.AgentTool
 import com.henry.dalapp.agent.McpHttpClient
 import com.henry.dalapp.agent.McpServerConfig
@@ -194,8 +195,11 @@ class ChatSession(
     /** 全文搜索选中的消息，聊天页滚动到位后清空。 */
     val jumpToMessage = MutableStateFlow<String?>(null)
 
+    // A first real empty result must be distinguishable from the startup placeholder.
+    val conversationRoster: StateFlow<List<ConversationSummary>?> =
+        repo.observeConversations().stateIn(scope, SharingStarted.Eagerly, null)
     val conversations: StateFlow<List<ConversationSummary>> =
-        repo.observeConversations().stateIn(scope, SharingStarted.Eagerly, emptyList())
+        conversationRoster.filterNotNull().stateIn(scope, SharingStarted.Eagerly, emptyList())
     val providerProfiles: StateFlow<List<ProviderProfile>> =
         repo.observeProviderProfiles().stateIn(scope, SharingStarted.Eagerly, emptyList())
 

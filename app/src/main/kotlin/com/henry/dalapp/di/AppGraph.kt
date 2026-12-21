@@ -59,6 +59,7 @@ interface AppGraph : ViewModelGraph {
         File(app.filesDir, "assistants"),
         File(app.filesDir, "skills"),
         File(app.filesDir, "attachments"),
+        revokeWorkspaceAccess = { owners -> com.henry.dalapp.integration.WorkspaceAccess.of(app).revokeOwners(owners) },
     )
 
     @Provides @SingleIn(AppScope::class) fun llmClient(): DirectLlmClient = DirectLlmClient()

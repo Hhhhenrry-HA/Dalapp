@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.henry.dalapp.integration.ReplyNotifications
+import com.henry.dalapp.integration.SYSTEM_DRAFT_TEXT_LIMIT
 import com.henry.dalapp.session.TaskAlerts
 import com.henry.dalapp.ui.navigation.TASK_RUN_NOTIFICATION_PREFIX
 import java.security.MessageDigest
@@ -33,7 +34,12 @@ internal sealed interface TaskNotificationTarget {
 
 internal enum class TaskNoticeKind { COMPLETION, REMOTE_ENDED, REMOTE_ERROR, APPROVAL, INPUT, FAILURE, REMINDER, CHANGE }
 
-internal class TaskNotifications(context: Context) : TaskAlerts {
+internal class TaskNotifications(
+    context: Context,
+    private val canQuickReply: (String) -> Boolean = { target ->
+        (context.applicationContext as? DalappApplication)?.graph?.localChat?.canQuickReply(target) == true
+    },
+) : TaskAlerts {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("task_notifications", Context.MODE_PRIVATE)
     private val manager = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -48,9 +54,34 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
     val replyEnabled = replies.enabled
     @Synchronized fun setReplyEnabled(value: Boolean) = replies.setEnabled(value)
     @Synchronized fun dismissReply(intent: Intent) = replies.dismissed(intent)
-    @Synchronized fun claimReply(intent: Intent) = replies.claim(intent, enabled.value && permitted())
+    @Synchronized fun beginReply(intent: Intent, unlocked: Boolean) = replies.begin(intent, unlocked && enabled.value && permitted())
+    @Synchronized fun stillAuthorizedToReply(intent: Intent) = enabled.value && permitted() && replies.stillAuthorized(intent)
     @Synchronized fun finishReply(ticket: ReplyNotifications.Ticket, status: Int) = replies.finish(ticket, status)
-    @Synchronized fun expireReply(intent: Intent) = replies.expire(intent)
+    @Synchronized fun expireReply(intent: Intent, status: Int) = replies.expire(intent, status)
+
+    // Process-only: no reply text belongs in a notification, PendingIntent, or preferences.
+    private val replyDrafts = mutableMapOf<String, String>()
+    private val _replyDraftTargets = MutableStateFlow(emptySet<String>())
+    val replyDraftTargets = _replyDraftTargets.asStateFlow()
+
+    @Synchronized fun retainReplyDraft(target: String, text: String): Boolean {
+        val old = replyDrafts[target]
+        val separator = if (old == null) 0 else 1
+        if (text.isBlank() || text.length > SYSTEM_DRAFT_TEXT_LIMIT - (old?.length ?: 0) - separator ||
+            (old == null && replyDrafts.size >= 12)) return false
+        replyDrafts[target] = if (old == null) text else "$old\n$text"
+        _replyDraftTargets.value = replyDrafts.keys.toSet()
+        return true
+    }
+
+    /** A failed hand-off retains the original text; a different target cannot retrieve it. */
+    @Synchronized fun takeReplyDraft(target: String, accept: (String) -> Boolean): Boolean {
+        val draft = replyDrafts[target] ?: return false
+        if (!accept(draft)) return false
+        replyDrafts.remove(target)
+        _replyDraftTargets.value = replyDrafts.keys.toSet()
+        return true
+    }
 
     // Only unanswered requests can outlive a foreground session. Never queue completed turns.
     private data class Waiting(val target: TaskNotificationTarget, val kind: TaskNoticeKind, val eventId: String)
@@ -182,8 +213,12 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
                     setStyle(Notification.BigTextStyle().bigText(reminder.detail))
                 }
             }
-        val ticket = if (chatResult && kind == TaskNoticeKind.COMPLETION) {
-            replies.decorate(builder, slot, target.sessionId)
+        val ticket = if (chatResult && kind == TaskNoticeKind.COMPLETION && replyEnabled.value) {
+            if (canQuickReply(target.sessionId)) replies.decorate(builder, slot, target.sessionId)
+            else {
+                builder.addAction(Notification.Action.Builder(null, app.getString(R.string.notification_reply_open), launch).build())
+                null
+            }
         } else null
         try {
             manager.notify(slot, NOTICE_ID, builder.build())

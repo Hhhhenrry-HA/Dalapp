@@ -11,6 +11,7 @@ import android.speech.tts.TextToSpeech
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.storage.AttachmentStore
+import com.henry.dalapp.storage.GROUP_DRAFT_FILE_PREFIX
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,7 +32,12 @@ class AttachmentImporter(
     private val resolver: ContentResolver,
     private val store: AttachmentStore,
 ) {
-    suspend fun import(uri: Uri): MessageAttachment = withContext(Dispatchers.IO) {
+    suspend fun import(uri: Uri): MessageAttachment = import(uri, "att_")
+
+    /** A distinct prefix lets storage reclaim interrupted group copies without touching other media. */
+    suspend fun importGroupDraft(uri: Uri): MessageAttachment = import(uri, GROUP_DRAFT_FILE_PREFIX)
+
+    private suspend fun import(uri: Uri, prefix: String): MessageAttachment = withContext(Dispatchers.IO) {
         val displayName = queryDisplayName(uri) ?: "attachment"
         val mime = resolver.getType(uri) ?: "application/octet-stream"
         val ext = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
@@ -41,7 +47,7 @@ class AttachmentImporter(
             else -> AttachmentKind.BINARY
         }
         val safeExt = ext.filter { it.isLetterOrDigit() }.take(10)
-        val target = File(store.root, "att_${UUID.randomUUID().toString().take(12)}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
+        val target = File(store.root, "$prefix${UUID.randomUUID().toString().take(12)}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
         val input = resolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")
         var copied = 0L
         try {

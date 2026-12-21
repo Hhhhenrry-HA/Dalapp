@@ -39,8 +39,10 @@ class NotificationReplyReceiver : BroadcastReceiver() {
                         Toast.makeText(app, R.string.notification_reply_unknown, Toast.LENGTH_LONG).show()
                     }
                     try {
-                        val status = notifications.receiveReply(intent) { target, text, questionId ->
-                            sendQuick(app, target, text, questionId = questionId)
+                        val status = notifications.receiveReply(intent, unlocked = assistantDeviceUnlocked(app)) { target, text, questionId ->
+                            app.graph.localChat.quickReply(target, text, questionId) {
+                                assistantDeviceUnlocked(app) && notifications.stillAuthorizedToReply(intent)
+                            }
                         }
                         if (status != R.string.notification_reply_sent) {
                             Toast.makeText(app, status, Toast.LENGTH_LONG).show()
@@ -62,18 +64,25 @@ class NotificationReplyReceiver : BroadcastReceiver() {
 @StringRes
 internal suspend fun TaskNotifications.receiveReply(
     intent: Intent,
+    unlocked: Boolean = true,
     send: suspend (target: String, text: String, questionId: String) -> Boolean,
 ): Int {
     val text = ReplyNotifications.text(intent)
-    val ticket = if (text == null) null else claimReply(intent)
+    val attempt = text?.let { beginReply(intent, unlocked) }
+    val ticket = attempt?.ticket
     if (text == null || ticket == null) {
-        expireReply(intent)
-        return R.string.notification_reply_expired
+        val status = if (text != null && attempt != null && retainReplyDraft(attempt.target, text))
+            R.string.notification_reply_retained else R.string.notification_reply_expired
+        expireReply(intent, status)
+        return status
     }
     var status = R.string.notification_reply_unknown
     try {
-        status = if (send(ticket.target, text, ticket.token)) R.string.notification_reply_sent
-        else R.string.notification_reply_not_saved
+        status = when {
+            send(ticket.target, text, ticket.token) -> R.string.notification_reply_sent
+            retainReplyDraft(ticket.target, text) -> R.string.notification_reply_retained
+            else -> R.string.notification_reply_not_saved
+        }
         return status
     } catch (e: CancellationException) {
         throw e

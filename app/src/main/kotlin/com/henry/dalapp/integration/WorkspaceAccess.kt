@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.system.ErrnoException
+import android.system.OsConstants
 import android.util.Log
 import com.henry.dalapp.env.EnvironmentKind
 import com.henry.dalapp.env.LocalDirectoryWorkspace
@@ -11,6 +13,7 @@ import com.henry.dalapp.model.WorkspacePath
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.UUID
 
@@ -43,7 +46,7 @@ internal data class WorkspaceGrant(
     }
 }
 
-internal class WorkspaceAccess private constructor(private val app: Context) {
+internal class WorkspaceAccess internal constructor(private val app: Context) {
     val authority = "${app.packageName}.workspace.documents"
     private val prefs = app.getSharedPreferences("workspace_documents", Context.MODE_PRIVATE)
     private val state = MutableStateFlow(WorkspaceGrant.decode(prefs.getString(GRANT, null)))
@@ -56,10 +59,33 @@ internal class WorkspaceAccess private constructor(private val app: Context) {
         if (withdrawalPending) missingDocument()
         val current = state.value ?: missingDocument()
         if (token != null && token != current.token) missingDocument()
-        return WorkspaceDisk(app.filesDir, current.placement).atRoot { root ->
-            if (current.rootKey != root.key) missingDocument()
-            block(current, root)
+        var reachedRoot = false
+        try {
+            return WorkspaceDisk(app.filesDir, current.placement).atRoot { root ->
+                reachedRoot = true
+                if (current.rootKey != root.key) invalidate(current)
+                block(current, root)
+            }
+        } catch (e: ErrnoException) {
+            // A missing child is not evidence that the authorized directory changed.
+            if (!reachedRoot && e.errno in missingRootErrors) invalidate(current)
+            throw e
         }
+    }
+
+    fun refresh() {
+        try { read { _, _ -> Unit } }
+        catch (_: FileNotFoundException) { /* No accessible grant. */ }
+    }
+
+    @Synchronized
+    fun revokeOwners(owners: Set<String>) {
+        state.value?.takeIf { it.owner in owners }?.let { revoke(it.token) }
+    }
+
+    private fun invalidate(current: WorkspaceGrant): Nothing {
+        revoke(current.token)
+        missingDocument()
     }
 
     @Synchronized
@@ -105,6 +131,7 @@ internal class WorkspaceAccess private constructor(private val app: Context) {
     companion object {
         private const val GRANT = "grant"
         private const val TAG = "WorkspaceAccess"
+        private val missingRootErrors = setOf(OsConstants.ENOENT, OsConstants.ENOTDIR, OsConstants.ELOOP)
         @Volatile private var instance: WorkspaceAccess? = null
 
         fun of(context: Context): WorkspaceAccess = instance ?: synchronized(this) {

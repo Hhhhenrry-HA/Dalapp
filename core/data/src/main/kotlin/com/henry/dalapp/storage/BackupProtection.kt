@@ -10,11 +10,11 @@ import javax.crypto.spec.SecretKeySpec
 
 /** A different password-derived key per archive. Entry names are visible but authenticated.
  * Decrypt one bounded ZIP entry at a time and verify its tag before parsing any bytes. */
-internal class BackupProtection(password: String, val salt: ByteArray = ByteArray(16).also(random::nextBytes)) {
+internal class BackupProtection(password: String, val salt: ByteArray = ByteArray(SALT_BYTES).also(random::nextBytes)) {
     private val key: SecretKeySpec
 
     init {
-        if (salt.size != 16) throw BackupFormatException("加密备份的文件头已损坏。")
+        if (salt.size != SALT_BYTES) throw BackupFormatException("加密备份的文件头已损坏。")
         val spec = PBEKeySpec(password.toCharArray(), salt, 600_000, 256)
         try {
             val raw = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
@@ -45,6 +45,7 @@ internal class BackupProtection(password: String, val salt: ByteArray = ByteArra
     }
 
     companion object {
+        const val SALT_BYTES = 16
         const val HEADER = "dalapp-aes-gcm-v1"
         const val OVERHEAD = 12 + 16
         private val random = SecureRandom()

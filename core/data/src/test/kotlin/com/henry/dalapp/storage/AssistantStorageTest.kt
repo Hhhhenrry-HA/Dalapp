@@ -563,6 +563,68 @@ class AssistantStorageTest {
         assertEquals(listOf(GroupWork(trigger.id, listOf(input, batch, result))), repo.groups.work(group, a.id))
     }
 
+    @Test fun groupDraftSurvivesReopenAndCommitsAttachmentsOnlyWithSuccessfulSend() = runTest {
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        val (group, draft, interrupted) = withFileRepository(root) { repo ->
+            repo.openStorage()
+            val member = GroupMember(repo.ensureAssistant(), "A", "Phone")
+            val group = repo.groups.create(GroupProfile("G", listOf(member)))
+            val previous = GroupEvent(text = "Context")
+            repo.groups.append(group, previous)
+            val copied = repo.attachmentStore.fileFor("${GROUP_DRAFT_FILE_PREFIX}kept.txt").apply { writeText("kept") }
+            val interrupted = repo.attachmentStore.fileFor("${GROUP_DRAFT_FILE_PREFIX}interrupted.txt").apply { writeText("partial") }
+            val draft = GroupDraft("Question", listOf(member.id), replyTo = previous.id,
+                attachments = listOf(MessageAttachment(name = "kept.txt", mimeType = "text/plain", localPath = copied.path)))
+            repo.groups.saveDraft(group, draft)
+            Triple(group, draft, interrupted)
+        }
+        withFileRepository(root) { repo ->
+            repo.openStorage()
+            assertFalse(interrupted.exists())
+            assertEquals(draft, repo.groups.loadDraft(group))
+            val copied = File(draft.attachments.single().localPath)
+            assertEquals("kept", copied.readText())
+            val event = GroupEvent(text = draft.text, mentions = draft.mentions, replyTo = draft.replyTo,
+                attachments = draft.attachments)
+            assertTrue(runCatching { repo.groups.sendDraft(group, draft.copy(text = "stale"), event) }.isFailure)
+            assertTrue(runCatching { repo.groups.sendDraft(group, draft, event.copy(replyTo = "missing")) }.isFailure)
+            assertEquals(draft, repo.groups.loadDraft(group))
+            assertEquals(2, repo.groups.get(group)!!.events.size)
+            repo.groups.sendDraft(group, draft, event)
+            assertEquals(GroupDraft(), repo.groups.loadDraft(group))
+            assertEquals(event, repo.groups.get(group)!!.events.last())
+            assertEquals("kept", copied.readText())
+            repo.groups.delete(group)
+            assertFalse(copied.exists())
+            assertTrue(runCatching { repo.groups.saveDraft(group, draft) }.isFailure)
+        }
+    }
+
+    @Test fun groupDraftRemovalAndDeletionReleaseOnlyUnsharedFilesAndStayOutOfBackups() = runTest {
+        val repo = newRepository()
+        val owner = repo.ensureAssistant()
+        val group = repo.groups.create(GroupProfile("G", listOf(GroupMember(owner, "A", "Phone"))))
+        val peer = repo.groups.create(GroupProfile("Other", listOf(GroupMember(owner, "A", "Phone"))))
+        fun attachment(name: String) = MessageAttachment(name = name, mimeType = "text/plain",
+            localPath = repo.attachmentStore.fileFor(name).apply { writeText(name) }.path)
+        val removed = attachment("group-remove.txt")
+        val deleted = attachment("group-delete.txt")
+        val shared = attachment("group-shared.txt")
+        val draft = GroupDraft("Not published", everyone = true, attachments = listOf(removed, deleted, shared))
+        val otherDraft = GroupDraft("Independent", attachments = listOf(shared))
+        repo.groups.saveDraft(group, draft)
+        repo.groups.saveDraft(peer, otherDraft)
+        assertEquals(0, repo.backupManager.export(ByteArrayOutputStream(), includeSecrets = false).attachments)
+        repo.groups.saveDraft(group, draft.copy(attachments = listOf(deleted, shared)))
+        assertFalse(File(removed.localPath).exists())
+        repo.groups.delete(group)
+        assertFalse(File(deleted.localPath).exists())
+        assertTrue(File(shared.localPath).isFile)
+        assertEquals(otherDraft, repo.groups.loadDraft(peer))
+        repo.groups.delete(peer)
+        assertFalse(File(shared.localPath).exists())
+    }
+
     @Test fun groupBackupRestoresAttachmentsAndDeletionKeepsFilesSharedWithOtherHistories() = runTest {
         val source = newRepository()
         val assistant = source.ensureAssistant()

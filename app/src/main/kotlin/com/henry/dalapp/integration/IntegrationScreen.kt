@@ -1,6 +1,7 @@
 package com.henry.dalapp.integration
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -11,8 +12,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.R
 import com.henry.dalapp.ui.components.SubPageScaffold
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 /** PROCESS_TEXT needs its own standard activity: singleTask cannot return an edited selection. */
 class SelectedTextActivity : ComponentActivity() {
@@ -25,19 +33,19 @@ class SelectedTextActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 var text by rememberSaveable { mutableStateOf<String>(selection) }
-                AlertDialog(onDismissRequest = ::finish, title = { Text("选中文字") }, text = {
+                AlertDialog(onDismissRequest = ::finish, title = { Text(stringResource(R.string.integration_selection_title)) }, text = {
                     OutlinedTextField(text, { if (it.length <= SYSTEM_DRAFT_TEXT_LIMIT) text = it }, minLines = 3, maxLines = 8,
-                        label = { Text("可补充问题或编辑原文") })
+                        label = { Text(stringResource(R.string.integration_selection_label)) })
                 }, confirmButton = {
                     TextButton(enabled = text.isNotBlank(), onClick = {
                         startActivity(systemIntent(this@SelectedTextActivity, action = "choose").putExtra(Intent.EXTRA_TEXT, text))
                         finish()
-                    }) { Text("带到 Dalapp") }
+                    }) { Text(stringResource(R.string.integration_selection_handoff)) }
                 }, dismissButton = {
                     if (editable) TextButton(onClick = {
                         setResult(RESULT_OK, Intent().putExtra(Intent.EXTRA_PROCESS_TEXT, text)); finish()
-                    }) { Text("替换选中文字") }
-                    else TextButton(onClick = ::finish) { Text("取消") }
+                    }) { Text(stringResource(R.string.integration_selection_replace)) }
+                    else TextButton(onClick = ::finish) { Text(stringResource(R.string.integration_screen_cancel)) }
                 })
             }
         }
@@ -45,76 +53,130 @@ class SelectedTextActivity : ComponentActivity() {
 }
 
 @Composable
-internal fun IncomingDialog(entry: Incoming, targets: List<SystemTarget>, ready: Boolean,
-                            dismiss: () -> Unit, skill: (android.net.Uri) -> Unit, backup: (android.net.Uri) -> Unit,
-                            device: () -> Unit, open: (SystemTarget) -> Boolean) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val names by produceState<List<String>?>(if (entry.files.isEmpty()) emptyList() else null, entry) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            entry.files.map { uri ->
-                runCatching {
-                    context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                        if (it.moveToFirst()) it.getString(0) else null
-                    }
-                }.getOrNull()?.take(200) ?: uri.lastPathSegment.orEmpty().take(200)
-            }
-        }
-    }
-    val key = names.orEmpty().any { it.lowercase() in setOf("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa") ||
-        it.substringAfterLast(".").lowercase() in setOf("pem", "key", "p12", "pfx", "jks") }
-    val archive = names.orEmpty().any { it.startsWith("dalapp-backup-", true) && it.endsWith(".zip", true) }
-    val protected = key || archive
-    val direct = targets.firstOrNull { it.id == entry.target && entry.accepts(it) }
-    var rejected by remember(entry) { mutableStateOf(false) }
-    fun choose(item: SystemTarget) { if (open(item)) dismiss() else rejected = true }
-    // A shortcut may be invoked by another app. Opening a microphone or camera requires a tap.
-    LaunchedEffect(direct, ready, names) {
-        if (names != null && !protected && ready && direct != null && entry.mode == "compose" && !rejected) choose(direct)
-    }
-    AlertDialog(onDismissRequest = dismiss, title = {
-        Text(when (entry.mode) { "voice" -> "选择助手并开始语音输入"; "camera" -> "选择助手并拍照"; else -> "打开到…" })
-    }, text = {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (entry.text.isNotBlank()) Text(entry.text.take(180), maxLines = 4)
-            if (entry.files.isNotEmpty()) {
-                Text("${entry.files.size} 个文件 · 服务器私聊仅支持文字")
-                names.orEmpty().forEach { Text(it, maxLines = 2) }
-                if (names != null && !protected && entry.text.isBlank()) {
-                    if (names?.singleOrNull()?.endsWith(".md", true) == true) {
-                        TextButton(onClick = { skill(entry.files.single()); dismiss() }) { Text("作为技能草稿打开") }
-                    }
-                    WorkspaceImport(entry.files, dismiss)
-                }
-            }
-            if (protected) {
-                Text("请单独处理私钥和备份，不放入聊天。")
-                if (entry.files.size == 1 && entry.text.isBlank()) {
-                    if (archive) TextButton(onClick = { backup(entry.files.single()); dismiss() }) { Text("前往备份恢复确认") }
-                    if (key) TextButton(onClick = { device(); dismiss() }) { Text("到设备管理选择 SSH 连接并导入私钥") }
-                }
-                return@Column
-            }
-            if (entry.text.isNotBlank() || entry.files.isNotEmpty()) Text("放入草稿，确认后才发送。", style = MaterialTheme.typography.bodySmall)
-            if (!ready || names == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-            else {
-                if (rejected) Text("暂时无法添加，请检查原草稿或选择其他目标。", color = MaterialTheme.colorScheme.error)
-                val items = targets.filter(entry::accepts).sortedByDescending { it == direct }
-                if (items.isEmpty()) Text("没有可用的聊天目标，请先创建手机助手。")
-                for (item in items) OutlinedButton(onClick = { choose(item) }, modifier = Modifier.fillMaxWidth()) {
-                    Text("${item.name} · ${item.device}")
+internal fun IncomingDialog(
+    entry: Incoming,
+    targets: List<SystemTarget>,
+    ready: Boolean,
+    dismiss: () -> Unit,
+    skill: (Uri) -> Unit,
+    backup: (Uri) -> Unit,
+    device: () -> Unit,
+    open: (SystemTarget) -> Boolean,
+) {
+    val resolver = LocalContext.current.contentResolver
+    val files by key(entry.id) {
+        produceState<List<IncomingFile>?>(if (entry.files.isEmpty()) emptyList() else null, resolver, entry.files) {
+            value = withContext(Dispatchers.IO) {
+                entry.files.map { uri ->
+                    ensureActive()
+                    resolver.inspectIncomingFile(uri)
                 }
             }
         }
-    }, confirmButton = { TextButton(onClick = dismiss) { Text("取消") } })
+    }
+    val canAppend = entry.text.isNotEmpty() || entry.files.isNotEmpty()
+    val inspection = files
+    val kinds = inspection.orEmpty().mapTo(mutableSetOf()) { it.kind }
+    val sensitive = IncomingFileKind.Backup in kinds || IncomingFileKind.PrivateKey in kinds
+    val unreadable = IncomingFileKind.Unreadable in kinds
+    val unknown = IncomingFileKind.Unknown in kinds
+    var fileConsent by remember(entry.id) { mutableStateOf(false) }
+    var pendingTarget by remember(entry.id) { mutableStateOf<String?>(null) }
+    var rejected by remember(entry.id) { mutableStateOf(false) }
+    val acceptable = targets.filter(entry::accepts).sortedByDescending { it.id == entry.target }
+    val selected = acceptable.firstOrNull { it.id == pendingTarget }
+    val eligible = ready && inspection != null && !sensitive && !unreadable && (!unknown || fileConsent)
+
+    fun handoff(target: SystemTarget) {
+        if (open(target)) dismiss() else rejected = true
+    }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = {
+            Text(stringResource(when {
+                pendingTarget != null -> R.string.integration_incoming_append_title
+                entry.mode == "voice" -> R.string.integration_incoming_voice
+                entry.mode == "camera" -> R.string.integration_incoming_camera
+                else -> R.string.integration_incoming_title
+            }))
+        },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (entry.text.isNotBlank()) Text(entry.text.take(180), maxLines = 4)
+                if (entry.files.isNotEmpty()) {
+                    val count = entry.files.size
+                    Text(pluralStringResource(R.plurals.integration_incoming_files, count, count))
+                    inspection.orEmpty().forEachIndexed { index, file ->
+                        Text(file.name ?: stringResource(R.string.integration_incoming_unnamed, index + 1), maxLines = 2)
+                    }
+                }
+                if (rejected) Text(stringResource(R.string.integration_incoming_rejected), color = MaterialTheme.colorScheme.error)
+                when {
+                    inspection == null -> {
+                        Text(stringResource(R.string.integration_incoming_checking))
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    unreadable -> Text(stringResource(R.string.integration_incoming_unreadable))
+                    sensitive -> {
+                        Text(stringResource(R.string.integration_incoming_sensitive))
+                        if (entry.text.isEmpty() && inspection.size == 1) when (inspection.single().kind) {
+                            IncomingFileKind.Backup -> TextButton(onClick = { backup(entry.files.single()); dismiss() }) {
+                                Text(stringResource(R.string.integration_incoming_restore))
+                            }
+                            IncomingFileKind.PrivateKey -> TextButton(onClick = { device(); dismiss() }) {
+                                Text(stringResource(R.string.integration_incoming_device))
+                            }
+                            else -> Unit
+                        }
+                    }
+                    unknown && !fileConsent -> {
+                        Text(stringResource(R.string.integration_incoming_unknown))
+                        OutlinedButton(onClick = { fileConsent = true }) { Text(stringResource(R.string.integration_incoming_confirm_files)) }
+                    }
+                    pendingTarget != null -> {
+                        if (selected == null) Text(stringResource(R.string.integration_incoming_target_missing))
+                        else {
+                            Text(stringResource(R.string.integration_incoming_target_label, selected.name, selected.device))
+                            Text(stringResource(R.string.integration_incoming_append_hint))
+                        }
+                    }
+                    else -> {
+                        if (entry.text.isEmpty() && inspection.isNotEmpty()) {
+                            if (inspection.singleOrNull()?.name?.endsWith(".md", ignoreCase = true) == true) {
+                                TextButton(onClick = { skill(entry.files.single()); dismiss() }) { Text(stringResource(R.string.integration_incoming_skill)) }
+                            }
+                            WorkspaceImport(entry.files, dismiss)
+                        }
+                        if (!ready) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        else {
+                            if (canAppend) Text(stringResource(R.string.integration_incoming_draft_hint), style = MaterialTheme.typography.bodySmall)
+                            if (acceptable.isEmpty()) Text(stringResource(R.string.integration_incoming_empty_targets))
+                            for (item in acceptable) OutlinedButton(onClick = {
+                                if (canAppend) pendingTarget = item.id else handoff(item)
+                            }, modifier = Modifier.fillMaxWidth()) {
+                                Text(stringResource(R.string.integration_incoming_target_label, item.name, item.device))
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (pendingTarget != null) TextButton(enabled = eligible && selected != null, onClick = {
+                selected?.takeIf { eligible }?.let(::handoff)
+            }) { Text(stringResource(R.string.integration_incoming_append)) }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.integration_screen_cancel)) } },
+    )
 }
 
 @Composable
 internal fun SystemIntegrationScreen(targets: List<SystemTarget>, back: () -> Unit) {
-    SubPageScaffold("系统集成", back) { padding ->
+    SubPageScaffold(stringResource(R.string.integration_screen_title), back) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("从其他应用带入", style = MaterialTheme.typography.titleMedium)
-            Text("分享文字、链接或文件，或在选中文字后点 Dalapp。每次最多 10 个文件。收到的内容不会自动发送。")
+            Text(stringResource(R.string.integration_screen_intro_title), style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.integration_screen_intro))
             HorizontalDivider()
             ShortcutSettings(targets)
             HorizontalDivider()

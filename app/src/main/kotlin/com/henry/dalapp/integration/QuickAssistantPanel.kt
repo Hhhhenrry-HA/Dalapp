@@ -49,10 +49,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.feature.chat.QUICK_REPLY_TEXT_LIMIT
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import java.util.UUID
+
+internal fun quickPanelSendsDirectly(canSend: Boolean, text: String): Boolean =
+    canSend && text.length <= QUICK_REPLY_TEXT_LIMIT
 
 private data class QuickQuestion(val targetId: String, val id: String)
 
@@ -62,6 +66,7 @@ internal fun QuickAssistantPanel(
     loadFailed: Boolean,
     canUse: () -> Boolean,
     canSendQuick: (SystemTarget) -> Boolean,
+    send: suspend (target: String, text: String, id: String) -> Boolean,
     observeMessages: (String) -> Flow<List<AgentMessage>>,
     openConversation: (String?, String?) -> Unit,
     onClose: () -> Unit,
@@ -119,7 +124,8 @@ internal fun QuickAssistantPanel(
                         IconButton(onClick = onClose) { Icon(Icons.Default.Close, closeLabel) }
                     }
                     val sent = question
-                    val direct = target != null && !handoffOnly && canSendQuick(target)
+                    val otherwiseDirect = target != null && !handoffOnly && canSendQuick(target)
+                    val direct = quickPanelSendsDirectly(otherwiseDirect, draft)
                     if (sent == null) {
                         when {
                             loadFailed -> Text(stringResource(R.string.quick_assistant_load_failed), color = MaterialTheme.colorScheme.error)
@@ -170,7 +176,7 @@ internal fun QuickAssistantPanel(
                                             scope.launch {
                                                 try {
                                                     if (!canUse()) return@launch
-                                                    if (sendQuick(context, pending.targetId, text, questionId = pending.id)) {
+                                                    if (send(pending.targetId, text, pending.id)) {
                                                         if (canUse()) {
                                                             draft = ""
                                                             question = pending

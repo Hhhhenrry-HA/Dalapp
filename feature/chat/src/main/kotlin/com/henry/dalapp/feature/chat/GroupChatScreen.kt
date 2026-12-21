@@ -59,35 +59,13 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupMember
 import com.henry.dalapp.agent.GroupThread
-import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.publicVoiceTranscripts
 import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.ui.components.ComposerAttachmentStrip
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 private fun GroupMember.labelIn(roster: List<GroupMember>): String =
     if (roster.any { it.id != id && it.name == name }) "$name · $device" else name
-
-internal class GroupAttachments {
-    val input = mutableStateOf(TextFieldValue())
-    val mentions = mutableStateOf(arrayListOf<String>())
-    val everyone = mutableStateOf(false)
-    val replyTo = mutableStateOf<String?>(null)
-    var files by mutableStateOf(emptyList<MessageAttachment>())
-    var importing by mutableStateOf(false)
-    var failed by mutableStateOf(false)
-    var sending by mutableStateOf(false)
-    var disposed = false
-
-    fun discard(discard: (MessageAttachment) -> Unit) {
-        files.forEach(discard)
-        files = emptyList()
-    }
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -109,11 +87,12 @@ fun GroupChatScreen(
     val list = rememberLazyListState(initialFirstVisibleItemIndex = events.lastIndex.coerceAtLeast(0))
     val scope = rememberCoroutineScope()
     val draft = remember(groups, thread.id) { groups.composer(thread.id) }
-    var input by draft.input
-    var mentions by draft.mentions
-    var everyone by draft.everyone
-    val recipients = if (everyone) memberIds else mentions.filter { it in memberIds }
-    var replyTo by draft.replyTo
+    DisposableEffect(groups, draft) {
+        groups.attach(draft)
+        onDispose { groups.detach(draft) }
+    }
+    val value = draft.value
+    val recipients = if (value.everyone) memberIds else value.mentions.filter { it in memberIds }
     var search by rememberSaveable { mutableStateOf(false) }
     var settings by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
@@ -121,12 +100,11 @@ fun GroupChatScreen(
     var follow by remember { mutableStateOf(true) }
     var jumpingTo by remember { mutableStateOf<Int?>(null) }
     val importPicked: (List<android.net.Uri>) -> Unit = { groups.importInto(draft, it) }
-    LaunchedEffect(systemDraft?.id, draft.sending, draft.importing) {
+    LaunchedEffect(systemDraft?.id, draft.loaded, draft.sending, draft.importing) {
         val offered = systemDraft ?: return@LaunchedEffect
-        if (draft.sending || draft.importing || offered.target != "group:${thread.id}") return@LaunchedEffect
-        if (offered.text.isNotBlank()) input = TextFieldValue(listOf(input.text, offered.text).filter { it.isNotBlank() }.joinToString("\n"))
-        importPicked(offered.files)
-        onSystemDraftConsumed(offered.id)
+        if (offered.target == "group:${thread.id}" && groups.importInto(draft, offered.files, offered.text)) {
+            onSystemDraftConsumed(offered.id)
+        }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), importPicked)
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), importPicked)
@@ -171,7 +149,7 @@ fun GroupChatScreen(
                 jumpingTo = index
             }
         } else {
-            GroupTranscript(events, byId, list, Modifier.weight(1f), onQuote = { if (!draft.sending) replyTo = it },
+            GroupTranscript(events, byId, list, Modifier.weight(1f), onQuote = { id -> groups.updateDraft(draft) { it.copy(replyTo = id) } },
                 onJump = { id -> events.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { jumpingTo = it } })
             if (!follow && list.canScrollForward) TextButton(
                 onClick = { follow = true; scope.launch { list.scrollToItem(events.lastIndex) } },
@@ -182,41 +160,29 @@ fun GroupChatScreen(
             onReconnect = { groups.reconnect(thread.id) }, onApprove = { id, allowed -> groups.approve(thread.id, id, allowed) })
         if (!search) {
             GroupMessageComposer(
-                input, { input = it }, profile.members, availableIds,
-                recipients, { mentions = ArrayList(it); everyone = false }, everyone, { everyone = it; mentions = arrayListOf() },
-                replyTo?.let(byId::get), { replyTo = null }, draft,
+                draft.input, { next ->
+                    if (draft.canEdit) {
+                        draft.input = next
+                        groups.updateDraft(draft) { it.copy(text = next.text) }
+                    }
+                }, profile.members, availableIds,
+                recipients, { ids -> groups.updateDraft(draft) { it.copy(mentions = ids, everyone = false) } },
+                value.everyone, { all -> groups.updateDraft(draft) { it.copy(everyone = all, mentions = emptyList()) } },
+                value.replyTo?.let(byId::get), { groups.updateDraft(draft) { it.copy(replyTo = null) } }, draft,
+                onRetry = { groups.retry(draft) },
                 onPick = { picker.launch(arrayOf("*/*")) },
                 onPickImages = {
                     imagePicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 },
-                onRemove = { id ->
-                    val attachment = draft.files.singleOrNull { it.id == id }
-                    if (attachment != null && !draft.sending) {
-                        draft.files = draft.files.filterNot { it.id == id }
-                        groups.discardAttachment(attachment)
-                    }
-                },
+                onRemove = { groups.removeAttachment(draft, it) },
                 onSend = {
-                    draft.sending = true
-                    groups.send(thread.id, input.text.trim(), recipients.distinct(),
-                        replyTo?.takeIf { byId[it]?.profile == null && it in byId }, draft.files,
-                        onSent = {
-                            draft.files = emptyList()
-                            draft.sending = false
-                            input = TextFieldValue()
-                            mentions = arrayListOf()
-                            everyone = false
-                            replyTo = null
-                            follow = true
-                            scope.launch {
-                                val last = list.layoutInfo.totalItemsCount - 1
-                                if (last >= 0) list.scrollToItem(last)
-                            }
-                        },
-                        onFailure = {
-                            draft.sending = false
-                            if (draft.disposed) draft.discard(groups::discardAttachment)
-                        })
+                    groups.send(draft, recipients, value.replyTo?.takeIf { byId[it]?.profile == null && it in byId }) {
+                        follow = true
+                        scope.launch {
+                            val last = list.layoutInfo.totalItemsCount - 1
+                            if (last >= 0) list.scrollToItem(last)
+                        }
+                    }
                 },
             )
         }
@@ -428,12 +394,12 @@ private fun GroupMessageComposer(
     input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
     members: List<GroupMember>, availableIds: Set<String>, mentions: List<String>, onMentions: (List<String>) -> Unit,
     everyone: Boolean, onEveryone: (Boolean) -> Unit,
-    quote: GroupEvent?, onClearQuote: () -> Unit, draft: GroupAttachments,
+    quote: GroupEvent?, onClearQuote: () -> Unit, draft: GroupComposer, onRetry: () -> Unit,
     onPick: () -> Unit, onPickImages: () -> Unit, onRemove: (String) -> Unit, onSend: () -> Unit,
 ) {
     var choosing by remember { mutableStateOf(false) }
     var marker by remember { mutableStateOf<Int?>(null) }
-    val enabled = !draft.sending
+    val enabled = draft.canEdit
     fun chooseMember(id: String?) {
         if (id == null) onEveryone(true) else if (!everyone) onMentions((mentions + id).distinct())
         val at = marker
@@ -468,7 +434,12 @@ private fun GroupMessageComposer(
         }
         ComposerAttachmentStrip(draft.files, onRemove)
         if (draft.importing) Text(stringResource(R.string.group_importing))
-        if (draft.failed) Text(stringResource(R.string.group_import_error), color = MaterialTheme.colorScheme.error)
+        if (draft.importFailed) Text(stringResource(R.string.group_import_error), color = MaterialTheme.colorScheme.error)
+        if (draft.loadFailed || draft.saveFailed) {
+            Text(stringResource(if (draft.loadFailed) R.string.group_draft_load_error else R.string.group_draft_save_error),
+                color = MaterialTheme.colorScheme.error)
+            TextButton(onClick = onRetry) { Text(stringResource(R.string.group_draft_retry)) }
+        } else if (!draft.loaded) Text(stringResource(R.string.group_draft_loading))
         OutlinedTextField(input, { next ->
             onInput(next)
             val at = next.selection.start - 1
@@ -501,7 +472,7 @@ private fun GroupMessageComposer(
             TextButton(enabled = enabled && !draft.importing, onClick = onPickImages) { Text(stringResource(R.string.group_add_images)) }
             TextButton(enabled = enabled && !draft.importing, onClick = onPick) { Text(stringResource(R.string.group_add_files)) }
             Box(Modifier.weight(1f))
-            Button(enabled = enabled && !draft.importing && (input.text.isNotBlank() || mentions.isNotEmpty() || draft.files.isNotEmpty()), onClick = onSend) {
+            Button(enabled = enabled && !draft.importing && !draft.saveFailed && (input.text.isNotBlank() || mentions.isNotEmpty() || draft.files.isNotEmpty()), onClick = onSend) {
                 Text(stringResource(if (draft.sending) R.string.group_sending else R.string.group_send))
             }
         }

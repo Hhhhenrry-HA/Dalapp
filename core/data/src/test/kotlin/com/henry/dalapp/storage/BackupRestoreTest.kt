@@ -62,6 +62,7 @@ class BackupRestoreTest {
     private lateinit var repo: DalappRepository
     private lateinit var memoryRoot: File
     private lateinit var store: DataStore<Preferences>
+    private var revokeWorkspaceAccess: (Set<String>) -> Unit = {}
     private val preferenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // A reversible test envelope exercises real DataStore reads and writes without AndroidKeyStore.
@@ -79,13 +80,46 @@ class BackupRestoreTest {
         memoryRoot = root.resolve("memory-${UUID.randomUUID()}")
         repo = DalappRepository(db, AssistantDirectories(memoryRoot, db.main.memoryDao()),
             root.resolve("skills-${UUID.randomUUID()}"), preferences,
-            AttachmentStore(root.resolve("attachments-${UUID.randomUUID()}")))
+            AttachmentStore(root.resolve("attachments-${UUID.randomUUID()}")),
+            revokeWorkspaceAccess = { revokeWorkspaceAccess(it) })
     }
 
     @After
     fun tearDown() {
         preferenceScope.cancel()
         db.close()
+    }
+
+    @Test
+    fun deletionAndRestoreMustWithdrawOnlyAffectedWorkspaceOwnersBeforeMutation() = runTest {
+        val owner = repo.ensureAssistant()
+        val other = repo.createAssistant("Unrelated", "", "")
+        val oldTitle = repo.profileFor(owner).name
+        val workspace = File(repo.workspaceFor(owner).status.rootPath)
+        val existing = workspace.resolve("local.txt").apply { writeText("existing workspace") }
+        val snapshot = repo.snapshotForBackup(false)
+        val record = snapshot.conversations.single { it.id == owner }
+        val restored = snapshot.copy(conversations = listOf(record.copy(title = "Restored owner")))
+        val observed = mutableListOf<Set<String>>()
+        val unavailable = IOException("Could not withdraw access")
+        var failWithdrawal = true
+        revokeWorkspaceAccess = { owners ->
+            observed += owners.toSet()
+            assertEquals("existing workspace", existing.readText())
+            if (failWithdrawal) throw unavailable
+        }
+        assertEquals(unavailable, runCatching { repo.restoreFromBackup(restored) }.exceptionOrNull())
+        assertEquals(oldTitle, repo.profileFor(owner).name)
+        assertEquals(unavailable, runCatching { repo.deleteConversation(owner) }.exceptionOrNull())
+        assertEquals(oldTitle, repo.profileFor(owner).name)
+
+        failWithdrawal = false
+        repo.restoreFromBackup(restored)
+        assertEquals("Restored owner", repo.profileFor(owner).name)
+        repo.deleteConversation(owner)
+        assertFalse(existing.exists())
+        assertEquals("Unrelated", repo.profileFor(other).name)
+        assertEquals(List(4) { setOf(owner) }, observed)
     }
 
     @Test

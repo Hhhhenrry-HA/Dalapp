@@ -91,29 +91,19 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    private var skillImport by mutableStateOf<android.net.Uri?>(null)
-    private var backupImport by mutableStateOf<android.net.Uri?>(null)
-    private val entries = androidx.compose.runtime.mutableStateListOf<Incoming>()
-    private fun receive(intent: Intent) {
-        try {
-            val input = readIncoming(this, intent) ?: return
-            if (entries.size >= 4) Toast.makeText(this, "请先处理已打开的分享。", Toast.LENGTH_SHORT).show()
-            else entries.add(input)
-        } catch (_: RuntimeException) {
-            Toast.makeText(this, "无法读取分享内容。请检查文件授权，每次最多选择 10 个文件。", Toast.LENGTH_LONG).show()
-        }
-    }
+    private val entries by lazy { androidx.lifecycle.ViewModelProvider(this)[SystemEntryCoordinator::class.java] }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        receive(intent)
+        entries.receive(this, intent)
         notificationTarget = taskNotifications.target(intent)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        entries.restore(this)
         if (savedInstanceState == null) {
-            receive(intent)
+            entries.receive(this, intent)
             notificationTarget = taskNotifications.target(intent)
         }
         enableEdgeToEdge()
@@ -187,7 +177,8 @@ class MainActivity : ComponentActivity() {
         var selectedGroup by rememberSaveable { mutableStateOf<String?>(null) }
         var createGroup by rememberSaveable { mutableStateOf(false) }
         val groups = chat.groups
-        val groupThreads by groups.threads.collectAsStateWithLifecycle()
+        val groupRoster by groups.roster.collectAsStateWithLifecycle()
+        val groupThreads = groupRoster.orEmpty()
         val groupActivity by groups.activity.collectAsStateWithLifecycle()
         val activeGroup = groupThreads.firstOrNull { it.id == selectedGroup }
         var initialHost by rememberSaveable { mutableStateOf<String?>(null) }
@@ -278,28 +269,32 @@ class MainActivity : ComponentActivity() {
         val targets = androidx.compose.runtime.remember(shellState.conversations, devices, groupThreads) {
             systemTargets(shellState.conversations, devices.values, groupThreads)
         }
-        val groupsLoaded by groups.rosterLoaded.collectAsStateWithLifecycle()
-        if (chatState.ready && groupsLoaded && !storageIssue) SystemShortcuts(targets)
-        entries.firstOrNull()?.let { incoming ->
-            androidx.compose.runtime.key(incoming) {
-                IncomingDialog(incoming, targets, chatState.ready, { entries.remove(incoming) },
-                    skill = { skillImport = it; shell.navigate(Route.Skills) },
-                    backup = { backupImport = it; shell.navigate(Route.Backup) },
-                    device = { shell.navigate(Route.Environments) }) { target ->
-                    val mode = incoming.mode.takeUnless { it == "choose" } ?: "compose"
-                    val empty = incoming.files.isEmpty() && incoming.text.isBlank() && mode == "compose"
-                    val accepted = empty || chat.offerSystemDraft(com.henry.dalapp.feature.chat.SystemDraft(
-                        target.id, incoming.text, incoming.files, mode))
-                    if (accepted) {
-                        createDialog = false
-                        createGroup = false
-                        if (target.id.startsWith("group:")) {
-                            selectedGroup = target.id.removePrefix("group:")
-                            hosted = null
-                            shell.returnToChat()
-                        } else openConversation(target.id)
+        val fleetLoaded by fleet.storageReady.collectAsStateWithLifecycle()
+        if (chatState.ready && groupRoster != null && shellState.rosterLoaded && fleetLoaded && !storageIssue &&
+            devices == fleet.devices.value && !fleet.storageFailed.value) SystemShortcuts(targets)
+        LaunchedEffect(nav.current) {
+            if (nav.current != Route.Backup && nav.current != Route.Skills) entries.leaveImport()
+        }
+        entries.Present(targets, chatState.ready, chat,
+            onSkill = { shell.navigate(Route.Skills) }, onBackup = { shell.navigate(Route.Backup) },
+            onDevice = { shell.navigate(Route.Environments) }) { target ->
+            createDialog = false
+            createGroup = false
+            if (target.destination == com.henry.dalapp.feature.chat.SystemDestination.GROUP) {
+                selectedGroup = target.id.removePrefix("group:")
+                hosted = null
+                shell.returnToChat()
+            } else openConversation(target.id)
+        }
+        val replyTargets by taskNotifications.replyDraftTargets.collectAsStateWithLifecycle()
+        val editor = chatState.media.draft
+        LaunchedEffect(replyTargets, inLocalChat, chatState.ready, editor.owner, editor.saving) {
+            val owner = editor.owner ?: return@LaunchedEffect
+            if (inLocalChat && chatState.ready && !editor.saving && owner in replyTargets && chat.isSelected(owner)) {
+                taskNotifications.takeReplyDraft(owner) { text ->
+                    chat.offerSystemDraft(com.henry.dalapp.feature.chat.SystemDraft(owner, text)).also { accepted ->
+                        if (accepted) chat.showToast(getString(R.string.entry_reply_recovered))
                     }
-                    accepted
                 }
             }
         }
@@ -625,8 +620,9 @@ class MainActivity : ComponentActivity() {
                 entry<Route.Backup> {
                     val vm: BackupViewModel = metroViewModel()
                     val busy by vm.busy.collectAsStateWithLifecycle()
+                    val request = entries.head
                     BackupScreen(
-                        incoming = backupImport, consumed = { backupImport = null }, busy = busy,
+                        incoming = entries.backupImport, consumed = { request?.let { entries.finish(it.id) } }, busy = busy,
                         onExport = vm::export,
                         onImport = vm::import,
                         onBack = shell::navigateBack,
@@ -659,8 +655,9 @@ class MainActivity : ComponentActivity() {
                 entry<Route.Skills> {
                     val vm: SkillsViewModel = metroViewModel()
                     val state by vm.uiState.collectAsStateWithLifecycle()
+                    val request = entries.head
                     SkillsScreen(
-                        incoming = skillImport, consumed = { skillImport = null }, skills = state.skills,
+                        incoming = entries.skillImport, consumed = { request?.let { entries.finish(it.id) } }, skills = state.skills,
                         activeSkillIds = state.activeSkillIds,
                         isMutating = state.isMutating,
                         onSaveSkill = vm::save,

@@ -5,23 +5,28 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Process
-import com.henry.dalapp.DalappApplication
 import com.henry.dalapp.MainActivity
 import com.henry.dalapp.agent.GroupThread
 import com.henry.dalapp.host.HostedId
+import com.henry.dalapp.feature.chat.SystemDestination
 import com.henry.dalapp.storage.ConversationSummary
 import com.henry.dalapp.storage.HostDevice
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.util.UUID
 
-internal data class SystemTarget(val id: String, val name: String, val device: String, val files: Boolean, val phone: Boolean)
+internal data class SystemTarget(
+    val id: String, val name: String, val device: String,
+    val destination: SystemDestination = SystemDestination.of(id),
+) {
+    val files get() = destination.acceptsFiles
+    val phone get() = destination == SystemDestination.PHONE
+    fun supports(action: String) = destination.supports(action)
+}
 
 internal fun systemTargets(phone: List<ConversationSummary>, hosts: Collection<HostDevice>, groups: List<GroupThread>) = buildList {
-    for (item in phone.filter { it.isAssistant }) add(SystemTarget(item.id, item.title, "手机", true, true))
-    for (item in groups) add(SystemTarget("group:${item.id}", item.profile.title, "群聊", true, false))
+    for (item in phone.filter { it.isAssistant }) add(SystemTarget(item.id, item.title, "手机"))
+    for (item in groups) add(SystemTarget("group:${item.id}", item.profile.title, "群聊"))
     for (host in hosts.filter { it.paired && it.serverId.isNotBlank() }) for (item in host.assistants) {
-        add(SystemTarget(HostedId(host.serverId, item.id).key, item.name, host.name, false, false))
+        add(SystemTarget(HostedId(host.serverId, item.id).key, item.name, host.name))
     }
 }.distinctBy { it.id }
 
@@ -33,15 +38,6 @@ private const val MODE = "mode"
 internal fun systemIntent(context: Context, target: String? = null, action: String = "compose"): Intent =
     Intent(context, MainActivity::class.java).setAction(ENTRY).putExtra(TARGET, target).putExtra(MODE, action)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-
-internal suspend fun sendQuick(context: Context, target: String, text: String,
-                               questionId: String = UUID.randomUUID().toString()): Boolean = withContext(Dispatchers.Main.immediate) {
-    (context.applicationContext as DalappApplication).graph.localChat.quickReply(target, text, questionId)
-}
-
-internal data class Incoming(val text: String, val files: List<Uri>, val target: String?, val mode: String = "compose") {
-    fun accepts(item: SystemTarget) = (files.isEmpty() || item.files) && (mode !in setOf("camera", "voice") || item.phone)
-}
 
 /** Exported intents can only navigate or offer a draft. No send, implicit clipboard read or persistent grant. */
 @Suppress("DEPRECATION")
@@ -80,12 +76,16 @@ internal fun readIncoming(context: Context, intent: Intent): Incoming? {
         }
     }
     require(body.length <= SYSTEM_DRAFT_TEXT_LIMIT && (body.isNotBlank() || files.isNotEmpty()) && files.size <= 10)
+    requireReadable(context, files)
+    val target = if (action != Intent.ACTION_VIEW && isDirectShareEnabled(context))
+        directShareTarget(intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)) else null
+    return Incoming(body, files.toList(), target)
+}
+
+internal fun requireReadable(context: Context, files: Collection<Uri>) {
     for (uri in files) {
         require(uri.scheme == "content" && !uri.authority.isNullOrBlank() && '@' !in uri.authority.orEmpty())
         require(uri.authority !in setOf("${context.packageName}.fileprovider", "${context.packageName}.workspace.documents"))
         require(context.checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED)
     }
-    val target = if (action != Intent.ACTION_VIEW && isDirectShareEnabled(context))
-        directShareTarget(intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)) else null
-    return Incoming(body, files.toList(), target)
 }

@@ -127,6 +127,35 @@ private fun ConversationBackupItem.backupAttachmentNames(): Sequence<String> =
 object DalappBackupCodec {
     private val json = Json(AgentJson) { ignoreUnknownKeys = false }
 
+    /** Classifies the writer's bounded archive prefix; only [read] validates a restorable backup. */
+    fun matchesArchivePrefix(prefix: ByteArray): Boolean = try {
+        ZipInputStream(prefix.inputStream(0, minOf(prefix.size, 8 * 1024))).use { zip ->
+            when (zip.nextEntry?.name) {
+                BackupProtection.HEADER -> {
+                    java.io.DataInputStream(zip).readFully(ByteArray(BackupProtection.SALT_BYTES))
+                    zip.read() == -1 && zip.nextEntry?.name == ENTRY_MANIFEST
+                }
+                ENTRY_MANIFEST -> {
+                    // The writer emits `format` first, even when the manifest is very large.
+                    val head = ByteArray(256)
+                    var length = 0
+                    while (length < head.size) {
+                        val count = zip.read(head, length, head.size - length)
+                        if (count == -1) break
+                        length += count
+                    }
+                    Regex("""^\{\s*"format"\s*:\s*"${Regex.escape(DALAPP_BACKUP_FORMAT)}"\s*,""")
+                        .containsMatchIn(head.decodeToString(endIndex = length))
+                }
+                else -> false
+            }
+        }
+    } catch (_: java.io.IOException) {
+        false
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+
     fun write(payload: DalappBackupPayload, output: OutputStream, password: String = ""): BackupSummary {
         validate(payload)
         if ((payload.includeSecrets || password.isNotEmpty()) && password.trim().length < 12) {

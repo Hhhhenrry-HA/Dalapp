@@ -1,0 +1,7 @@
+<resources>
+    <string name="entry_read_failed">无法读取分享内容。请检查文件授权，每次最多选择 10 个文件。</string>
+    <string name="entry_restore_failed">部分分享内容过大或文件授权已失效，请从原应用重新分享。</string>
+    <string name="entry_queue_full">请先处理已打开的分享，再重新分享。</string>
+    <string name="entry_waiting">已排队，将按顺序追加到原会话草稿。</string>
+    <string name="entry_reply_recovered">未发送的通知回复已追加到原会话草稿。</string>
+</resources>

@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.stateIn
 data class ShellUiState(
     val settings: AppSettings = AppSettings(),
     val conversations: List<ConversationSummary> = emptyList(),
+    val rosterLoaded: Boolean = false,
     val currentConversation: ConversationSummary? = null,
     val activePreset: ModelPreset? = null,
     val skills: List<SkillDocument> = emptyList(),
@@ -55,13 +56,14 @@ class ShellViewModel(
 
     val uiState: StateFlow<ShellUiState> = combine(
         settingsState.settings,
-        session.conversations,
+        session.conversationRoster,
         session.selection,
         combine(skills.skills, mcp.servers, ::Pair),
     ) { settings, convs, sel, (skillList, servers) ->
         ShellUiState(
             settings = settings,
-            conversations = convs,
+            conversations = convs.orEmpty(),
+            rosterLoaded = convs != null,
             currentConversation = sel.currentConversation,
             activePreset = sel.activePreset,
             skills = skillList,

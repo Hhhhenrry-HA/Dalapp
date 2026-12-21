@@ -22,6 +22,7 @@
     <string name="quick_assistant_draft_too_long">草稿太长，请缩短后再试。</string>
     <string name="quick_assistant_send">发送问题</string>
     <string name="quick_assistant_handoff">带草稿继续</string>
+    <string name="quick_assistant_handoff_long">快捷面板最多直接发送 %1$d 个字符。这段文字可以带到完整会话继续编辑。</string>
     <string name="quick_assistant_continue">打开完整会话</string>
     <string name="quick_assistant_sending">正在发送…</string>
     <string name="quick_assistant_waiting">问题已发送，正在等回复。可打开完整会话处理审批或查看进度。</string>

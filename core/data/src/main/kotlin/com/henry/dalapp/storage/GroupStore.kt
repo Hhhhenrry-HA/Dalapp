@@ -38,9 +38,22 @@ import java.util.UUID
 private const val GROUP = "group:"
 private const val WORK = "group-work:"
 private const val PENDING = "group-pending:"
-internal fun isGroupJournal(id: String): Boolean = id.startsWith(GROUP) || id.startsWith(WORK) || id == PENDING
+private const val DRAFT = "group-draft:"
+internal const val GROUP_DRAFT_FILE_PREFIX = "group-draft-"
+internal fun isGroupJournal(id: String): Boolean = id.startsWith(GROUP) || id.startsWith(WORK) || id == PENDING || id.startsWith(DRAFT)
 private fun validGroupId(id: String) = runCatching { UUID.fromString(id).toString() }.getOrNull() == id
 private fun publicJournal(id: String) = GROUP + id.also { require(validGroupId(it)) }
+private fun draftJournal(id: String) = DRAFT + id.also { require(validGroupId(it)) }
+
+/** Local editor state, separate from public history and from transferable group backups. */
+@Serializable
+data class GroupDraft(
+    val text: String = "",
+    val mentions: List<String> = emptyList(),
+    val everyone: Boolean = false,
+    val replyTo: String? = null,
+    val attachments: List<MessageAttachment> = emptyList(),
+)
 private fun workPrefix(id: String) = "$WORK${id.also { require(validGroupId(it)) }}:"
 private fun workJournal(id: String, memberId: String) = workPrefix(id) + memberId
 
@@ -175,6 +188,51 @@ class GroupStore internal constructor(
             }
         }
 
+    suspend fun loadDraft(id: String): GroupDraft = writes.withLock {
+        check(ownsJournal(publicJournal(id))) { "Group no longer exists" }
+        readDraftLocked(draftJournal(id))
+    }
+
+    suspend fun saveDraft(id: String, draft: GroupDraft): Unit = writes.withLock {
+        check(ownsJournal(publicJournal(id))) { "Group no longer exists" }
+        val journal = draftJournal(id)
+        val previous = readDraftLocked(journal)
+        val next = draft.copy(attachments = normalize(draft.attachments))
+        if (previous == next) return@withLock
+        withContext(NonCancellable) {
+            db.withTransaction {
+                if (next == GroupDraft()) dao.deleteById(journal)
+                else {
+                    if (dao.findById(journal) == null) dao.upsert(ConversationEntity(id = journal, title = ""))
+                    dao.upsertMessage(row(journal, 0, System.currentTimeMillis(), next.attachments,
+                        AgentJson.encodeToString(next.copy(attachments = emptyList()))).copy(id = journal))
+                }
+            }
+            cleanup(previous.attachments - next.attachments.toSet())
+        }
+    }
+
+    /** A committed user message takes ownership of every draft attachment in the same transaction. */
+    suspend fun sendDraft(id: String, expected: GroupDraft, event: GroupEvent): Unit = writes.withLock {
+        val journal = draftJournal(id)
+        check(readDraftLocked(journal) == expected.copy(attachments = normalize(expected.attachments))) {
+            "Group draft changed before send"
+        }
+        require(event.sender == null && event.profile == null && event.text == expected.text.trim() &&
+            event.attachments == expected.attachments)
+        db.withTransaction {
+            appendLocked(id, event)
+            dao.deleteById(journal)
+        }
+    }
+
+    private suspend fun readDraftLocked(journal: String): GroupDraft {
+        if (dao.findById(journal) == null) return GroupDraft()
+        check(ownsJournal(journal)) { "Group draft journal conflicts with an existing conversation" }
+        val row = dao.getMessages(journal).single()
+        return AgentJson.decodeFromString<GroupDraft>(row.content).copy(attachments = AgentJson.decodeFromString(row.attachmentsJson))
+    }
+
     suspend fun append(id: String, event: GroupEvent): Unit = writes.withLock { appendLocked(id, event) }
 
     private suspend fun appendLocked(id: String, event: GroupEvent) {
@@ -238,7 +296,7 @@ class GroupStore internal constructor(
 
     suspend fun delete(id: String): Unit = writes.withLock {
         check(readPending().none { it.groupId == id }) { "Group has an unconfirmed remote run" }
-        withContext(NonCancellable) { cleanup(db.withTransaction { removeLocked(id) }) }
+        withContext(NonCancellable) { cleanup(db.withTransaction { removeLocked(id, deleteDraft = true) }) }
     }
 
     suspend fun pending(): List<PendingGroupRun> = writes.withLock { readPending() }
@@ -332,9 +390,14 @@ class GroupStore internal constructor(
         }
     }
 
-    private suspend fun removeLocked(id: String): List<MessageAttachment> = buildList {
+    private suspend fun removeLocked(id: String, deleteDraft: Boolean = false): List<MessageAttachment> = buildList {
         val public = publicJournal(id)
         if (!ownsJournal(public)) return@buildList
+        if (deleteDraft) {
+            val draft = draftJournal(id)
+            addAll(readDraftLocked(draft).attachments)
+            dao.deleteById(draft)
+        }
         db.requestLogDao().deleteGroupRequests(workPrefix(id))
         for (journal in dao.journalIds(workPrefix(id)) + public) {
             for (row in dao.getMessages(journal)) addAll(AgentJson.decodeFromString<List<MessageAttachment>>(row.attachmentsJson))

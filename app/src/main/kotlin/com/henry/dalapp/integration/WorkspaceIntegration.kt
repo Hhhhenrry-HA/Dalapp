@@ -32,6 +32,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.henry.dalapp.DalappApplication
 import com.henry.dalapp.R
@@ -59,6 +60,17 @@ internal fun WorkspaceAccessSettings() {
     var choosing by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<Int?>(null) }
+    var rootUnavailable by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(access) {
+        val check = scope.launch {
+            try {
+                withContext(Dispatchers.IO) { access.refresh() }
+                rootUnavailable = false
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { rootUnavailable = true }
+        }
+        onPauseOrDispose { check.cancel() }
+    }
     val grant = current
     Text(stringResource(R.string.integration_workspace_access), style = MaterialTheme.typography.titleMedium)
     Text(stringResource(R.string.integration_workspace_access_hint), style = MaterialTheme.typography.bodySmall)
@@ -69,7 +81,7 @@ internal fun WorkspaceAccessSettings() {
         }
     } else {
         val name = roster?.firstOrNull { it.id == grant.owner }?.title
-        Text(if (name == null) stringResource(R.string.integration_workspace_shared_unavailable)
+        Text(if (name == null || rootUnavailable) stringResource(R.string.integration_workspace_shared_unavailable)
              else stringResource(R.string.integration_workspace_shared, name))
         TextButton(onClick = {
             if (busy) return@TextButton
@@ -101,6 +113,7 @@ internal fun WorkspaceAccessSettings() {
                     }
                 }
                 choosing = false
+                rootUnavailable = false
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { error = R.string.integration_workspace_share_failed }
             finally { busy = false }

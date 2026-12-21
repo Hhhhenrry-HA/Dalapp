@@ -108,7 +108,9 @@ internal class WorkspaceDisk(private val appFiles: File, private val placement: 
         private fun <T> withDirectory(
             path: String, remaining: List<String>, next: Int, block: (ParcelFileDescriptor) -> T,
         ): T = openDescriptor(path, OsConstants.O_NONBLOCK).use { dir ->
-            if (!OsConstants.S_ISDIR(Os.fstat(dir.fileDescriptor).st_mode)) missingDocument()
+            if (!OsConstants.S_ISDIR(Os.fstat(dir.fileDescriptor).st_mode)) {
+                throw ErrnoException("workspace directory", OsConstants.ENOTDIR)
+            }
             if (next == remaining.size) block(dir)
             else withDirectory("${fdPath(dir)}/${remaining[next]}", remaining, next + 1, block)
         }

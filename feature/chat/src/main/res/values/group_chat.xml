@@ -40,6 +40,10 @@
     <string name="group_import_error">有附件无法读取，请重新选择。</string>
     <string name="group_importing">正在添加附件…</string>
     <string name="group_sending">正在发送…</string>
+    <string name="group_draft_loading">正在打开草稿…</string>
+    <string name="group_draft_load_error">未能打开草稿。</string>
+    <string name="group_draft_save_error">草稿未保存，请重试。</string>
+    <string name="group_draft_retry">重试</string>
     <string name="group_active">%1$s 正在回答…</string>
     <string name="group_multiple">%1$d 位助手正在回答…</string>
     <string name="group_discussing">%1$s 正在讨论…</string>

@@ -12,31 +12,51 @@ data class SystemDraft(
     val id: String = UUID.randomUUID().toString(),
 )
 
-/**
- * Process-local hand-offs. A destination has one outstanding hand-off; callers must
- * explicitly consume it after navigating and presenting it in the target screen.
- */
+/** Shared by the platform picker, shortcuts and the final composer boundary. */
+enum class SystemDestination(val acceptsFiles: Boolean, val capture: Boolean) {
+    PHONE(true, true), GROUP(true, false), HOST(false, false);
+
+    fun supports(action: String, hasFiles: Boolean = false): Boolean = when (action) {
+        "choose", "compose" -> !hasFiles || acceptsFiles
+        "camera", "voice" -> capture && !hasFiles
+        else -> false
+    }
+
+    companion object {
+        fun of(target: String) = when {
+            target.startsWith("group:") -> GROUP
+            com.henry.dalapp.host.HostedId.parse(target) != null -> HOST
+            else -> PHONE
+        }
+    }
+}
+
+/** Main-thread FIFO. Only the head can be acknowledged by its editor. Never stack capture prompts. */
 internal class SystemDraftInbox {
+    private val queues = mutableMapOf<String, ArrayDeque<SystemDraft>>()
     private val pending = kotlinx.coroutines.flow.MutableStateFlow<Map<String, SystemDraft>>(emptyMap())
     val state: kotlinx.coroutines.flow.StateFlow<Map<String, SystemDraft>> = pending
 
     fun offer(draft: SystemDraft): Boolean {
-        if (draft.target.isBlank() || draft.id.isBlank() || draft.action !in SYSTEM_DRAFT_ACTIONS ||
-            draft.target in pending.value) return false
-        pending.value += draft.target to draft
+        if (draft.target.isBlank() || draft.id.isBlank() || draft.action == "choose" ||
+            !SystemDestination.of(draft.target).supports(draft.action, draft.files.isNotEmpty())) return false
+        if (queues.values.sumOf { it.size } >= 16) return false
+        val queue = queues.getOrPut(draft.target) { ArrayDeque() }
+        if (queue.size >= 4 || queue.any { it.id == draft.id } ||
+            (queue.isNotEmpty() && draft.action != "compose")) return false
+        queue.addLast(draft)
+        if (queue.size == 1) pending.value += draft.target to draft
         return true
     }
 
     fun consume(target: String, id: String): SystemDraft? {
-        val current = pending.value[target]?.takeIf { it.id == id } ?: return null
-        pending.value -= target
-        return current
+        val queue = queues[target] ?: return null
+        if (queue.first().id != id) return null
+        val result = queue.removeFirst()
+        if (queue.isEmpty()) {
+            queues.remove(target)
+            pending.value -= target
+        } else pending.value += target to queue.first()
+        return result
     }
 }
-
-internal val SYSTEM_DRAFT_ACTIONS = setOf("compose", "camera", "voice")
-
-internal fun SystemDraft.isHostedTarget(): Boolean =
-    com.henry.dalapp.host.HostedId.parse(target) != null
-
-internal fun SystemDraft.isGroupTarget(): Boolean = target.startsWith("group:")

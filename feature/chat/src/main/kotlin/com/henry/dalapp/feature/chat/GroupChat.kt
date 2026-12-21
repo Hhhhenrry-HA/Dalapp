@@ -72,18 +72,17 @@ class GroupChat internal constructor(
 ) {
     private val store = repo.groups
     private val remote = RemoteGroup(fleet, store)
-    private val loaded = MutableStateFlow(false)
-    val rosterLoaded = loaded.asStateFlow()
-    val threads = store.threads.flowOn(Dispatchers.IO).onEach { loaded.value = true }.catch { messages.error("读取群聊失败，请重新打开应用。") }
-        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    /** Null is unknown; an empty list is an authoritative empty roster. */
+    val roster: StateFlow<List<GroupThread>?> = store.threads.map<List<GroupThread>, List<GroupThread>?> { it }
+        .flowOn(Dispatchers.IO).catch { messages.error("读取群聊失败，请重新打开应用。"); emit(null) }
+        .stateIn(scope, SharingStarted.Eagerly, null)
+    val threads = roster.map { it.orEmpty() }.stateIn(scope, SharingStarted.Eagerly, emptyList())
     private val states = MutableStateFlow<Map<String, GroupActivity>>(emptyMap())
     val activity = states.asStateFlow()
     private val lanes = mutableMapOf<String, Lane>()
     private val editing = mutableSetOf<String>()
     private val sending = mutableMapOf<String, GroupSendAdmission>()
     private var creating = false
-    private val saving = mutableSetOf<String>()
-    private val abandoned = mutableSetOf<String>()
 
     init {
         scope.launch {
@@ -100,33 +99,104 @@ class GroupChat internal constructor(
         states.value += id to block(states.value[id] ?: GroupActivity())
     }
 
-    // Draft ownership follows the group, not the currently visible navigation entry.
-    private val composers = mutableMapOf<String, GroupAttachments>()
-    internal fun composer(id: String) = composers.getOrPut(id) { GroupAttachments() }
-    internal fun importInto(draft: GroupAttachments, uris: List<Uri>) {
-        if (uris.isEmpty() || draft.disposed || draft.sending || draft.importing) return
+    private val composers = mutableMapOf<String, GroupComposer>()
+    internal fun composer(id: String) = composers.getOrPut(id) { GroupComposer(id) }
+    internal fun attach(draft: GroupComposer) {
+        draft.readers++
+        if (!draft.loaded && draft.work == null) retry(draft)
+    }
+
+    internal fun detach(draft: GroupComposer) {
+        draft.readers--
+        trimEditor(draft)
+    }
+
+    private fun trimEditor(draft: GroupComposer) {
+        if (draft.readers == 0 && draft.work == null && !draft.importing && !draft.sending && draft.value == draft.persisted) {
+            composers.remove(draft.groupId, draft)
+        }
+    }
+
+    internal fun retry(draft: GroupComposer) {
+        if (draft.disposed || draft.work != null) return
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (!draft.loaded) {
+                    draft.persisted = withContext(Dispatchers.IO) { store.loadDraft(draft.groupId) }
+                    draft.apply(draft.persisted)
+                    draft.loaded = true
+                }
+                while (draft.value != draft.persisted && !draft.disposed) {
+                    val snapshot = draft.value
+                    withContext(Dispatchers.IO) { store.saveDraft(draft.groupId, snapshot) }
+                    draft.persisted = snapshot
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (draft.loaded) draft.saveFailed = true else draft.loadFailed = true
+            } finally {
+                draft.work = null
+                trimEditor(draft)
+            }
+        }
+        draft.loadFailed = false
+        draft.saveFailed = false
+        draft.work = job
+        job.start()
+    }
+
+    internal fun updateDraft(draft: GroupComposer, update: (GroupDraft) -> GroupDraft) {
+        if (!draft.canEdit) return
+        draft.apply(update(draft.value))
+        if (draft.value != draft.persisted) retry(draft)
+    }
+
+    internal fun removeAttachment(draft: GroupComposer, id: String) {
+        val file = draft.files.singleOrNull { it.id == id } ?: return
+        if (!draft.canEdit || draft.importing) return
+        updateDraft(draft) { it.copy(attachments = it.attachments - file) }
+        val write = draft.work
+        scope.launch {
+            write?.join()
+            if (!draft.saveFailed) discardAttachment(file)
+        }
+    }
+
+    /** Transfer ownership synchronously; the group scope, not the screen, imports granted URIs. */
+    internal fun importInto(draft: GroupComposer, uris: List<Uri>, text: String = ""): Boolean {
+        if (!draft.canEdit || draft.importing) return false
+        if (text.isNotBlank()) updateDraft(draft) {
+            it.copy(text = listOf(it.text, text).filter(String::isNotBlank).joinToString("\n"))
+        }
+        if (uris.isEmpty()) return true
         draft.importing = true
-        draft.failed = false
+        draft.importFailed = false
         scope.launch {
             try {
                 for (uri in uris.distinct()) {
                     if (draft.disposed) break
                     try {
-                        val file = importer.import(uri)
-                        if (draft.disposed) discardAttachment(file) else draft.files = draft.files + file
+                        val file = importer.importGroupDraft(uri)
+                        if (draft.disposed) discardAttachment(file)
+                        else {
+                            updateDraft(draft) { it.copy(attachments = it.attachments + file) }
+                            draft.work?.join()
+                        }
                     } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { draft.failed = true }
+                    catch (_: Exception) { draft.importFailed = true }
                 }
-            } finally { draft.importing = false }
+            } finally {
+                draft.importing = false
+                trimEditor(draft)
+            }
         }
+        return true
     }
 
-    fun discardAttachment(attachment: MessageAttachment) {
-        if (attachment.localPath in saving) { abandoned += attachment.localPath; return }
-        scope.launch {
-            try { store.discard(attachment) } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { messages.toast("未能清理群聊草稿附件。") }
-        }
+    private suspend fun discardAttachment(attachment: MessageAttachment) {
+        try { withContext(Dispatchers.IO) { store.discard(attachment) } }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { messages.toast("未能清理群聊草稿附件。") }
     }
 
     suspend fun groupForNotification(owner: String): String? {
@@ -146,7 +216,7 @@ class GroupChat internal constructor(
     }
 
     private fun edit(id: String, block: suspend (GroupThread) -> Unit) {
-        if (id in lanes || id in sending || !editing.add(id)) return messages.toast("请等群内工作结束再修改。")
+        if (id in lanes || id in sending || composers[id]?.importing == true || !editing.add(id)) return messages.toast("请等群内工作结束再修改。")
         scope.launch {
             val release = generation.tryAcquireChatOperation("group:$id")
             try {
@@ -170,21 +240,30 @@ class GroupChat internal constructor(
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { throw GroupIssue("未能清除服务器工作记录，群聊仍保留。请连接原设备后重试。") }
         store.delete(id)
-        composers.remove(id)?.let { it.disposed = true; it.discard(::discardAttachment) }
+        composers.remove(id)?.let { draft ->
+            draft.disposed = true
+            draft.work?.join()
+            for (file in draft.files) discardAttachment(file)
+        }
         states.value -= id
         onDeleted()
     }
 
-    fun send(id: String, text: String, mentions: List<String>, replyTo: String? = null,
-             attachments: List<MessageAttachment> = emptyList(), onSent: () -> Unit = {}, onFailure: () -> Unit = {}) {
-        if (id in editing || id in sending || (text.isBlank() && mentions.isEmpty() && attachments.isEmpty())) return onFailure()
+    internal fun send(draft: GroupComposer, mentions: List<String>, replyTo: String?, onSent: () -> Unit) {
+        val id = draft.groupId
+        if (!draft.canEdit || draft.importing || id in editing || id in sending) return
+        val snapshot = draft.value
+        val event = GroupEvent(text = snapshot.text.trim(), mentions = mentions.distinct(), replyTo = replyTo,
+            attachments = snapshot.attachments)
+        if (event.text.isBlank() && event.mentions.isEmpty() && event.attachments.isEmpty()) return
         val admission = GroupSendAdmission().also { sending[id] = it }
-        val event = GroupEvent(text = text, mentions = mentions.distinct(), replyTo = replyTo, attachments = attachments)
+        draft.sending = true
         if (event.mentions.isNotEmpty()) change(id) { it.copy(admitting = true) }
-        saving += attachments.map { it.localPath }
         scope.launch {
             try {
                 try {
+                    draft.work?.join()
+                    check(draft.persisted == snapshot && !draft.saveFailed) { "Unsaved group draft" }
                     // Never append to a queue after its worker has finished draining it.
                     lanes[id]?.takeIf { it.closing || it.job?.isActive == false }?.job?.join()
                     if (!admission.stopped && event.mentions.isNotEmpty() && id !in lanes &&
@@ -192,13 +271,15 @@ class GroupChat internal constructor(
                         throw GroupIssue(UNCONFIRMED_REPLY)
                     }
                     val release = if (id in lanes) null else generation.acquireChatOperationWhenFree("group:$id")
-                    try { store.append(id, event) } finally { release?.invoke() }
+                    try { store.sendDraft(id, snapshot, event) } finally { release?.invoke() }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     change(id) { it.copy(error = (e as? GroupIssue)?.reason ?: "消息未发送，请核对群成员和附件。") }
-                    onFailure()
                     return@launch
                 }
+                draft.persisted = GroupDraft()
+                draft.apply(draft.persisted)
+                onSent()
                 if (event.mentions.isNotEmpty()) admission.afterCommit(
                     waitForLane = { lanes[id]?.takeIf { it.closing || it.job?.isActive == false }?.job?.join() },
                     dispatch = {
@@ -211,14 +292,11 @@ class GroupChat internal constructor(
                         }
                     },
                 )
-                onSent()
             } finally {
                 sending.remove(id)
+                draft.sending = false
                 if (states.value[id]?.admitting == true) change(id) { it.copy(admitting = false) }
-                for (file in attachments) {
-                    saving.remove(file.localPath)
-                    if (abandoned.remove(file.localPath)) discardAttachment(file)
-                }
+                trimEditor(draft)
             }
         }
     }

@@ -38,7 +38,7 @@ internal fun ShortcutSettings(targets: List<SystemTarget>) {
     val directShare = rememberDirectShareEnabled()
     val manager = context.getSystemService(ShortcutManager::class.java)
     val pinSupported = withSystemShortcutService { manager?.isRequestPinShortcutSupported } == true
-    var picking by rememberSaveable { mutableStateOf(false) }
+    var priority by rememberSaveable { mutableStateOf(shortcutPriority(context)) }
     Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
         if (Build.VERSION.SDK_INT >= 29) {
             Row(
@@ -60,6 +60,29 @@ internal fun ShortcutSettings(targets: List<SystemTarget>) {
         }
         if (!pinSupported) IntegrationHint(R.string.system_shortcut_pin_unsupported)
         else if (targets.isEmpty()) IntegrationHint(R.string.system_shortcut_no_targets)
+
+        if (targets.isNotEmpty()) {
+            Text(stringResource(R.string.system_shortcut_priority_title), style = MaterialTheme.typography.titleMedium)
+            IntegrationHint(R.string.system_shortcut_priority_help)
+            targets.distinctBy { it.id }.forEach { target ->
+                val checked = target.id in priority
+                Row(
+                    Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox) {
+                        val next = if (checked) priority.filterNot { it == target.id }
+                        else priority + target.id
+                        priority = next
+                        setShortcutPriority(context, next)
+                    }.padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(target.name)
+                        Text(target.device, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(checked, onCheckedChange = null)
+                }
+            }
+        }
 
         IntegrationHint(R.string.system_shortcut_tile_help)
         if (Build.VERSION.SDK_INT >= 33) {

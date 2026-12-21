@@ -122,6 +122,8 @@ data class MediaUiState(
 data class ChatRetry(val event: AgentRunEvent.ModelRetry, val retryAt: Long)
 
 /** 聊天页的全部状态。 */
+const val QUICK_REPLY_TEXT_LIMIT = 16_000
+
 data class ChatUiState(
     val settings: AppSettings = AppSettings(),
     val currentConversation: ConversationSummary? = null,
@@ -206,25 +208,11 @@ class LocalChat(
     fun consumeSystemDraft(target: String, id: String) = systemDraftInbox.consume(target, id)
 
     fun offerSystemDraft(draft: SystemDraft): Boolean {
-        if (restored.value != true || draft.target.isBlank() || draft.action !in SYSTEM_DRAFT_ACTIONS) {
-            messages.error.value = "无法交接草稿，请先打开有效的聊天目标。"
-            return false
-        }
-        val hosted = draft.isHostedTarget()
-        val group = draft.isGroupTarget()
-        if (hosted && (draft.files.isNotEmpty() || draft.action != "compose")) {
-            messages.error.value = "VPS 聊天只支持文字草稿。"
-            return false
-        }
-        if (group && draft.action != "compose") {
-            messages.error.value = "群聊只支持文字或附件草稿。"
-            return false
-        }
-        if (!hosted && !group && session.conversations.value.none { it.id == draft.target }) {
-            messages.error.value = "找不到要交接的手机会话。"
-            return false
-        }
-        val localDraft = if (!hosted && !group) {
+        val destination = SystemDestination.of(draft.target)
+        if (restored.value != true || draft.target.isBlank() || draft.action == "choose" ||
+            !destination.supports(draft.action, draft.files.isNotEmpty())) return false
+        if (destination == SystemDestination.PHONE && session.conversations.value.none { it.id == draft.target && it.isAssistant }) return false
+        val localDraft = if (destination == SystemDestination.PHONE) {
             editor(draft.target).also { current ->
                 if (current.saving) {
                     messages.error.value = "目标聊天正在保存草稿，请稍后重试。"
@@ -232,11 +220,10 @@ class LocalChat(
                 }
             }
         } else null
-        if (!systemDraftInbox.offer(draft)) {
-            messages.error.value = "无法交接草稿，请检查目标聊天。"
-            return false
+        // Local text and files already have a live editor. Only deferred UI work needs a ticket.
+        if (localDraft == null || draft.action != "compose") {
+            if (!systemDraftInbox.offer(draft)) return false
         }
-
         localDraft?.insert(draft.text)
         if (localDraft != null && draft.files.isNotEmpty()) {
             addComposerAttachments(localDraft, draft.files)
@@ -644,22 +631,37 @@ class LocalChat(
         sendQuestion(draft, AgentMessage(role = MessageRole.USER, content = text, attachments = attachments))
     }
 
+    /** The same live admission check serves the notification affordance, panel and actual send. Main thread. */
+    fun canQuickReply(target: String): Boolean {
+        if (restored.value != true || target != activeConvId.value || speech.busy || busy(target)) return false
+        val state = currentState() ?: return false
+        val owner = state.currentConversation?.takeIf { it.isAssistant && it.id == target } ?: return false
+        val draft = state.media.draft
+        return draft.owner == target && !draft.saving && draft.imports == 0 &&
+            !state.activePreset?.model.isNullOrBlank() && state.workspaceStatus != null &&
+            state.workspaceStatus == repo.workspaceStatusFor(owner)
+    }
+
     /** An explicit inline reply has no claim on the composer or its files. Main thread only. */
-    suspend fun quickReply(target: String, text: String, questionId: String): Boolean {
-        if (text.isBlank() || text.length > 16000 || target != activeConvId.value || speech.busy) return false
+    suspend fun quickReply(target: String, text: String, questionId: String, stillAuthorized: () -> Boolean = { true }): Boolean {
+        if (text.isBlank() || text.length > QUICK_REPLY_TEXT_LIMIT || !stillAuthorized() || !canQuickReply(target)) return false
         val draft = editor(target)
-        if (draft.saving || draft.imports > 0) return false
         val saved = kotlinx.coroutines.CompletableDeferred<Boolean>()
-        val job = sendQuestion(draft, AgentMessage(id = questionId, role = MessageRole.USER, content = text.trim()), saved)
-            ?: return false
+        val job = sendQuestion(draft, AgentMessage(id = questionId, role = MessageRole.USER, content = text.trim()), saved,
+            stillAuthorized = stillAuthorized) ?: return false
         job.invokeOnCompletion { saved.complete(false) }
         return saved.await()
     }
 
     private fun sendQuestion(draft: ChatDraft, question: AgentMessage,
-                             quick: kotlinx.coroutines.CompletableDeferred<Boolean>? = null): Job? {
+                             quick: kotlinx.coroutines.CompletableDeferred<Boolean>? = null,
+                             stillAuthorized: () -> Boolean = { true }): Job? {
         return submit(draft, question.content.ifBlank { question.attachments.first().name }, sendingDraft = quick == null) { state, preset, run, env, prelude ->
             val owner = checkNotNull(draft.owner)
+            fun validateQuickAuthorization() {
+                if (quick != null && (owner != activeConvId.value || !stillAuthorized())) throw SelectionChanged()
+            }
+            validateQuickAuthorization()
             repo.deliverDelegationResults(owner)
             val history = repo.getMessages(owner)
             val request = requestFor(history, preset.copy(reasoningLevel = state.activeReasoningLevel), owner, env,
@@ -667,10 +669,19 @@ class LocalChat(
             val marker = prepareCheckpoint(run, request, pending = question, pendingTail = prelude)
             currentCoroutineContext().ensureActive()
             validateBeforeSend(state, owner)
+            validateQuickAuthorization()
             val checkpoint = marker?.let { DalappRepository.PendingSummary(it, history) }
-            val id = repo.saveQuestion(owner, question, preset.id, checkpoint, fromComposer = quick == null)
-            if (quick == null) draft.saved() else quick.complete(true)
-            id
+            if (quick == null) {
+                val id = repo.saveQuestion(owner, question, preset.id, checkpoint)
+                draft.saved()
+                id
+            } else {
+                if (owner != activeConvId.value || !stillAuthorized()) throw SelectionChanged()
+                // Once committed, report saved even if the original broadcast or panel went away.
+                withContext(NonCancellable) {
+                    repo.saveQuestion(owner, question, preset.id, checkpoint, fromComposer = false).also { quick.complete(true) }
+                }
+            }
         }
     }
 
@@ -1480,7 +1491,9 @@ class LocalChat(
                             }
                         }
                         if (turn.delegation == null) {
-                            alerts.localCompleted(conversationId, runId)
+                            // The completion card must use admission after the run/owner slots are released.
+                            val publish = { alerts.localCompleted(conversationId, runId) }
+                            turn.job?.invokeOnCompletion { scope.launch { publish() } } ?: publish()
                             if (activeConvId.value == conversationId && spoken != null) {
                                 speech.autoRead(conversationId, spoken, DeliverResponseProtocol.readableText(spoken, producedReceipts))
                             }

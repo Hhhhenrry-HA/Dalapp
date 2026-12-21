@@ -11,11 +11,11 @@ class SystemDraftTest {
         val second = SystemDraft("phone", "two")
 
         assertTrue(inbox.offer(first))
-        assertFalse(inbox.offer(second))
+        assertTrue(inbox.offer(second))
         assertEquals(first, inbox.state.value["phone"])
         assertNull(inbox.consume("phone", second.id))
         assertEquals(first, inbox.consume("phone", first.id))
-        assertTrue(inbox.offer(second))
+        assertEquals(second, inbox.state.value["phone"])
         assertEquals(second, inbox.consume("phone", second.id))
         assertTrue(inbox.state.value.isEmpty())
     }
@@ -25,6 +25,16 @@ class SystemDraftTest {
         val inbox = SystemDraftInbox()
         assertFalse(inbox.offer(SystemDraft("", "text")))
         assertFalse(inbox.offer(SystemDraft("phone", action = "send")))
+    }
+
+    @Test
+    fun boundedQueueRejectsOverflowWithoutReplacingAcceptedContent() {
+        val inbox = SystemDraftInbox()
+        val requests = List(5) { SystemDraft("group:1", it.toString()) }
+        requests.take(4).forEach { assertTrue(inbox.offer(it)) }
+        assertFalse(inbox.offer(requests.last()))
+        requests.take(4).forEach { assertEquals(it, inbox.consume(it.target, it.id)) }
+        assertTrue(inbox.offer(requests.last()))
     }
 
     @Test

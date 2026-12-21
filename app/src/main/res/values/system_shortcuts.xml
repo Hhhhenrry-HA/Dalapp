@@ -20,4 +20,6 @@
     <string name="system_shortcut_widget_compose">打开对话</string>
     <string name="system_shortcut_widget_camera">拍照</string>
     <string name="system_shortcut_widget_voice">语音输入</string>
+    <string name="system_shortcut_priority_title">优先显示的助手</string>
+    <string name="system_shortcut_priority_help">系统名额有限时，先保留通用操作，再优先显示这里选择的目标。</string>
 </resources>

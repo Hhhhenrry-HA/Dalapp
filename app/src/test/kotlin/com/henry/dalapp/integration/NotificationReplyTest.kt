@@ -31,10 +31,11 @@ class NotificationReplyTest {
     private val app get() = ApplicationProvider.getApplicationContext<Application>()
     private val manager get() = app.getSystemService(NotificationManager::class.java)
     private lateinit var notices: TaskNotifications
+    private var selected: String? = null
 
     @Before fun setUp() {
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
-        notices = TaskNotifications(app).apply { setEnabled(true) }
+        notices = TaskNotifications(app) { target -> selected == null || selected == target }.apply { setEnabled(true) }
     }
 
     @Test fun onlyOptedInBackgroundPhoneChatCompletionCanReply() {
@@ -60,6 +61,17 @@ class NotificationReplyTest {
         assertEquals(1, manager.activeNotifications.sumOf { it.notification.replyActions().size })
         notices.setReplyEnabled(false)
         assertTrue(notification("phone").replyActions().isEmpty())
+    }
+
+    @Test fun aNonEligibleCompletionOffersOnlyAnImmutableOpenActionForTheOriginalAssistant() {
+        selected = "other"
+        notices.setReplyEnabled(true)
+        notices.localCompleted("phone", "run")
+        val card = notification("phone")
+        assertTrue(card.replyActions().isEmpty())
+        val open = card.actions.single().actionIntent
+        assertTrue(open.isImmutable)
+        assertEquals("phone", notices.target(shadowOf(open).savedIntent)?.sessionId)
     }
 
     @Test fun resultBelongsToThatExactNotificationAndCannotReplayWhileSending() = runTest {
@@ -91,14 +103,14 @@ class NotificationReplyTest {
         val old = reply("phone", "old draft")
         notices.localCompleted("phone", "new")
         val fresh = reply("phone", "new draft")
-        assertExpired(old)
+        assertRetained(old)
         notices.localFailed("phone", "failure")
-        assertExpired(fresh)
+        assertRetained(fresh)
         notices.localCompleted("phone", "next")
         val removed = reply("phone", "dismissed draft")
         val posted = manager.activeNotifications.single()
         manager.cancel(posted.tag, posted.id)
-        assertExpired(removed)
+        assertRetained(removed)
         notices.localCompleted("phone", "last")
         val restarted = reply("phone", "draft from before restart")
         notices = TaskNotifications(app)
@@ -111,27 +123,63 @@ class NotificationReplyTest {
         val old = reply("phone", "draft")
         notices.setReplyEnabled(false)
         notices.setReplyEnabled(true)
-        assertExpired(old)
+        assertRetained(old)
         notices.localCompleted("phone", "new")
         val fresh = reply("phone", "draft")
         notices.setAppVisible(true)
         notices.chatOpened("phone")
-        assertExpired(fresh)
+        assertRetained(fresh)
     }
 
     @Test fun failureIsNotAcknowledgedAsSentOrWrittenOverTheNextCompletion() = runTest {
         notices.setReplyEnabled(true)
         notices.localCompleted("phone", "old")
         val old = reply("phone", "draft")
-        assertEquals(R.string.notification_reply_not_saved, notices.receiveReply(old) { _, _, _ ->
+        assertEquals(R.string.notification_reply_retained, notices.receiveReply(old) { _, _, _ ->
             notices.localCompleted("phone", "new-completion")
             false
         })
         assertExpired(old)
         val fresh = reply("phone", "new draft")
-        assertEquals(R.string.notification_reply_not_saved, notices.receiveReply(fresh) { _, _, _ -> false })
+        assertEquals(R.string.notification_reply_retained, notices.receiveReply(fresh) { _, _, _ -> false })
         assertTrue(notification("phone").replyActions().isEmpty())
         assertExpired(fresh)
+    }
+
+    @Test fun aLateReplyAfterLosingPermissionRetainsTextForOnlyTheOriginalAssistant() = runTest {
+        notices.setReplyEnabled(true)
+        notices.localCompleted("phone", "run")
+        val late = reply("phone", "private input").putExtra("target", "other")
+        shadowOf(app).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        assertRetained(late)
+        assertExpired(late)
+        assertEquals(setOf("phone"), notices.replyDraftTargets.value)
+        assertFalse(notices.takeReplyDraft("other") { error("Wrong owner") })
+        assertFalse(notices.takeReplyDraft("phone") { false })
+        assertTrue(notices.takeReplyDraft("phone") {
+            assertEquals("private input", it)
+            true
+        })
+        assertTrue(notices.replyDraftTargets.value.isEmpty())
+        assertFalse(notices.takeReplyDraft("phone") { error("Already transferred") })
+    }
+
+    @Test fun aLockedDeviceNeverSendsAndKeepsTheInputPrivate() = runTest {
+        notices.setReplyEnabled(true)
+        notices.localCompleted("phone", "run")
+        val late = reply("phone", "private input")
+        assertEquals(R.string.notification_reply_retained, notices.receiveReply(late, unlocked = false) { _, _, _ ->
+            error("Must not send on a locked device")
+        })
+        assertTrue(notification("phone").replyActions().isEmpty())
+        assertFalse(notification("phone").extras.getCharSequence(Notification.EXTRA_TEXT).toString().contains("private input"))
+        assertTrue(notices.takeReplyDraft("phone") { it == "private input" })
+    }
+
+    private suspend fun assertRetained(intent: Intent) {
+        assertEquals(R.string.notification_reply_retained, notices.receiveReply(intent) { _, _, _ ->
+            error("A revoked notification must not send anything")
+        })
     }
 
     private suspend fun assertExpired(intent: Intent) {

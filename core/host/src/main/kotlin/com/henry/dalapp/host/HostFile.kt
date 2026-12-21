@@ -1,5 +1,7 @@
 package com.henry.dalapp.host
 
+import com.henry.dalapp.agent.AttachmentKind
+import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.model.WorkspacePath
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -10,7 +12,30 @@ import java.util.Base64
 
 /** The client can name a committed output, not a path on the remote machine. */
 @Serializable
-data class HostFileRequest(val receiptId: String, val index: Int, val offset: Long = 0, val taskRunId: String = "")
+data class HostFileRequest(
+    val receiptId: String = "",
+    val index: Int = -1,
+    val offset: Long = 0,
+    val taskRunId: String = "",
+    val attachmentId: String? = null,
+)
+
+/** Only provider-generated images and synthesized audio use the attachment download protocol. */
+fun MessageAttachment.hostedMediaExtension(): String? = when (kind) {
+    AttachmentKind.IMAGE -> when (mimeType) {
+        "image/png" -> "png"
+        "image/jpeg" -> "jpg"
+        "image/webp" -> "webp"
+        "image/gif" -> "gif"
+        else -> null
+    }
+    AttachmentKind.BINARY -> when (mimeType) {
+        "audio/mpeg" -> "mp3"
+        "audio/wav" -> "wav"
+        else -> null
+    }
+    else -> null
+}
 
 @Serializable
 data class HostFileChunk(val offset: Long, val size: Long, val data: String, val digest: String? = null) {
@@ -19,8 +44,9 @@ data class HostFileChunk(val offset: Long, val size: Long, val data: String, val
 }
 
 /** Write only to an unpublished staging stream. A changed or incomplete file must never be published. */
-suspend fun HostFileRequest.copyTo(output: OutputStream, fetch: suspend (HostFileRequest) -> HostFileChunk) {
+suspend fun HostFileRequest.copyTo(output: OutputStream, expectedSize: Long? = null, fetch: suspend (HostFileRequest) -> HostFileChunk) {
     require(offset == 0L)
+    require(expectedSize == null || expectedSize in 0L..WorkspacePath.MAX_DELIVERY_BYTES)
     val hash = MessageDigest.getInstance("SHA-256")
     var start = 0L
     var total = 0L
@@ -30,7 +56,7 @@ suspend fun HostFileRequest.copyTo(output: OutputStream, fetch: suspend (HostFil
         val part = fetch(copy(offset = start))
         if (start == 0L) {
             total = part.size
-            check(total in 0L..WorkspacePath.MAX_DELIVERY_BYTES)
+            check(total in 0L..WorkspacePath.MAX_DELIVERY_BYTES && (expectedSize == null || total == expectedSize))
             expected = checkNotNull(part.digest)
         }
         check(part.offset == start && part.size == total)

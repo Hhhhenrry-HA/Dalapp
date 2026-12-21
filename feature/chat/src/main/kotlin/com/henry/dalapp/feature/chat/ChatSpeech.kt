@@ -94,7 +94,10 @@ class ChatSpeech internal constructor(
         job.start()
     }
     fun autoRead(id: String, message: AgentMessage, text: String = message.content) {
-        if (visible?.owner != id || !store.config.value.autoSpeak || busy || !ready) return
+        if (visible?.owner == id) autoReadVisible(message, text)
+    }
+    internal fun autoReadVisible(message: AgentMessage, text: String) {
+        if (!store.config.value.autoSpeak || busy || !ready) return
         if (engine.playback.value.phase in listOf(PlaybackPhase.LOADING, PlaybackPhase.PLAYING, PlaybackPhase.PAUSED) || system.speakingId.value != null) return
         if (text.isNotBlank() && store.config.value.tts.provider != TtsProvider.DISABLED) toggle(message, text)
     }

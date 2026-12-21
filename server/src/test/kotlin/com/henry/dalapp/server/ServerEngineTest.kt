@@ -71,6 +71,48 @@ class ServerEngineTest {
         assertNull(store.config().providers.getValue(provider.id).item)
     }
 
+    @Test fun `service grants are paired, scoped, independently revoked and cannot be replayed`() = runTest {
+        val store = open()
+        val engine = ServerEngine(store, backgroundScope, fake { error("No generation during sync") })
+        val base = setup(engine)
+        val request = base.copy(action = "service", itemId = "search", revision = 1,
+            text = """{"search":{"provider":"EXA","apiKey":"search-key"}}""")
+        assertEquals("AUTH", engine.request(request.copy(token = uuid())).error)
+        assertEquals("INVALID", engine.request(request.copy(itemId = "speech")).error)
+        assertEquals("INVALID", engine.request(request.copy(text = """{"search":{"provider":"EXA","apiKey":"search-key","profiles":{"TAVILY":{"apiKey":"unused"}}}}""")).error)
+        assertEquals("INVALID", engine.request(request.copy(text = """{"search":{"provider":"EXA","apiKey":"search-key"},"web":true}""")).error)
+        assertEquals("INVALID", engine.request(request.copy(itemId = "unrecognized", text = "")).error)
+        assertTrue(engine.request(request).ok)
+        assertTrue(engine.request(request).ok)
+        val web = base.copy(action = "service", itemId = "web", revision = 1, text = """{"web":true}""")
+        assertTrue(engine.request(web).ok)
+        val revoke = request.copy(revision = 2, text = "")
+        assertTrue(engine.request(revoke).ok)
+        val restored = ServerEngine(store, backgroundScope, fake { error("No generation during sync") })
+        assertEquals("STALE", restored.request(request).error)
+        assertTrue(restored.request(revoke).ok)
+        assertNull(store.config().services.getValue("search").item)
+        assertTrue(store.config().services.getValue("web").item?.web == true)
+    }
+
+    @Test fun `changing an existing tool grant invalidates old running snapshots`() {
+        val store = open()
+        val sharing = ServerSharing(store)
+        assertTrue(sharing.sync(HostRequest("sync", itemId = provider.id, revision = 1, provider = provider)).ok)
+        val web = HostRequest("service", itemId = "web", text = """{"web":true}""", revision = 1)
+        assertTrue(sharing.sync(web).ok)
+        val job = kotlinx.coroutines.Job()
+        assertNull(sharing.admit("assistant", model.id, sharing.config.grant(model.id)) { config, _ ->
+            assertTrue(config.services.getValue("web").item?.web == true)
+            job
+        })
+        assertTrue(sharing.sync(web).ok)
+        assertFalse(job.isCancelled)
+        // Same payload may be a new authorization after an offline revoke and re-share.
+        assertTrue(sharing.sync(web.copy(revision = 3)).ok)
+        assertTrue(job.isCancelled)
+    }
+
     @Test fun `sharing is separate from pairing and revocation stops a pending shared write`() = runTest {
         val store = open()
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))

@@ -24,6 +24,7 @@ internal data class DelegationExecution(
     val mcp: List<McpServerConfig>,
     val webSearch: WebSearchConfig,
     val imageGen: ImageGenConfig,
+    val speech: com.henry.dalapp.speech.TtsConfig? = null,
 )
 
 internal fun settledDelegations(ids: Set<String>, receipts: Map<String, Delegation>): List<Delegation>? {

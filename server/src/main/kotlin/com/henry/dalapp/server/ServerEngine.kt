@@ -60,7 +60,7 @@ internal class ServerEngine(
         val reply = when (req.action) {
             "pair" -> info()
             "memoryPull", "memoryPush", "memoryAck" -> replica.request(req)
-            "sync", "user", "skill", "mcp" -> sharing.sync(req)
+            "sync", "user", "skill", "mcp", "service" -> sharing.sync(req)
             "list" -> info().copy(assistants = assistants.values.mapNotNull { lane ->
                 val current = lane.view ?: return@mapNotNull null
                 lane.clientView(current.copy(identity = "", soul = "", active = current.active?.withoutApproval()))

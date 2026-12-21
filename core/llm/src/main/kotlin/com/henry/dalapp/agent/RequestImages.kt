@@ -68,7 +68,7 @@ internal class RequestImages(
     class Part(private val attachment: MessageAttachment) {
         private val file = File(attachment.localPath)
         val name get() = attachment.name
-        val size = if (file.isFile) file.length() else -1L
+        val size = if (attachment.imageSource != null) attachment.sizeBytes else if (file.isFile) file.length() else -1L
         var included = false
 
         fun workspaceImage(label: String): ToolImage {
@@ -86,11 +86,13 @@ internal class RequestImages(
         fun encode(): EncodedImage {
             check(included)
             // File.readBytes() can grow the allocation past the reservation if the file is replaced.
-            val bytes = ByteArray(size.toInt())
-            DataInputStream(file.inputStream()).use { input ->
-                input.readFully(bytes)
-                if (input.read() != -1) throw ModelInputTooLarge()
+            val bytes = attachment.imageSource?.invoke() ?: ByteArray(size.toInt()).also { buffer ->
+                DataInputStream(file.inputStream()).use { input ->
+                    input.readFully(buffer)
+                    if (input.read() != -1) throw ModelInputTooLarge()
+                }
             }
+            if (bytes.size.toLong() != size) throw ModelInputTooLarge()
             return EncodedImage(attachment.mimeType, Base64.getEncoder().encodeToString(bytes))
         }
     }

@@ -1,0 +1,109 @@
+package com.henry.dalapp.server
+
+import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.ApprovalMode
+import com.henry.dalapp.agent.AttachmentKind
+import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.host.HostAssistant
+import com.henry.dalapp.host.HostFileChunk
+import com.henry.dalapp.host.HostFileRequest
+import com.henry.dalapp.host.HostRun
+import com.henry.dalapp.host.HostTask
+import com.henry.dalapp.host.copyTo
+import com.henry.dalapp.tasks.TaskRepeat
+import com.henry.dalapp.tasks.TaskTiming
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.nio.file.Path
+import java.sql.DriverManager
+import java.util.UUID
+
+class ServerGeneratedMediaTest {
+    @get:Rule val folder = TemporaryFolder()
+    private fun id() = UUID.randomUUID().toString()
+    private val owner = id()
+    private val other = id()
+    private val run = HostRun(id(), "RUNNING")
+    private val question = AgentMessage(role = MessageRole.USER, content = "question")
+
+    @Test fun committedMediaStreamsInChunksButOtherOwnersAndUncommittedReceiptsCannotReadIt() = runBlocking {
+        val root = folder.newFolder().toPath()
+        val data = ByteArray(HostFileChunk.BYTES + 29) { (it % 251).toByte() }
+        ServerStore(root).use { store ->
+            assertTrue(store.create(HostAssistant(owner, "File owner", "m")))
+            assertTrue(store.create(HostAssistant(other, "Another assistant", "m")))
+            store.begin(owner, question, run)
+            val media = store.saveGeneratedMedia(owner, run.id, "voice.mp3", "audio/mpeg", data, "Hello")
+            val request = HostFileRequest(attachmentId = media.id)
+            assertEquals("", media.localPath)
+            assertEquals(AttachmentKind.BINARY, media.kind)
+            assertEquals("Hello", media.transcript)
+            assertNull(store.generatedMediaChunk(owner, request))
+            val receipt = AgentMessage(role = MessageRole.TOOL, content = "{}", attachments = listOf(media))
+            assertThrows(IllegalStateException::class.java) {
+                store.publish(owner, run, listOf(receipt.copy(attachments = listOf(media.copy(name = "altered.mp3")))))
+            }
+            assertNull(store.message(owner, receipt.id, ""))
+            assertNull(store.generatedMediaChunk(owner, request))
+            store.publish(owner, run, listOf(receipt))
+            assertEquals(listOf(media), store.page(owner, null, null, store.tail(owner), "").rows.last().attachments)
+            assertNull(store.generatedMediaChunk(other, request))
+            assertNull(store.generatedMediaChunk(owner, request.copy(receiptId = receipt.id)))
+            assertNull(store.generatedMediaChunk(owner, request.copy(attachmentId = "../../data")))
+            assertNull(store.generatedMediaChunk(owner, request.copy(offset = 1L)))
+            assertNull(store.generatedMediaChunk(owner, request.copy(offset = 2L * HostFileChunk.BYTES)))
+            val output = ByteArrayOutputStream()
+            request.copyTo(output, media.sizeBytes) { checkNotNull(store.generatedMediaChunk(owner, it)) }
+            assertArrayEquals(data, output.toByteArray())
+            assertArrayEquals(data, store.readGeneratedMedia(owner, media))
+            assertThrows(IOException::class.java) { store.readGeneratedMedia(other, media) }
+            assertThrows(IOException::class.java) { store.readGeneratedMedia(owner, media.copy(sizeBytes = 1)) }
+            store.publish(owner, run.copy(status = "SUCCEEDED"), finished = true)
+        }
+        assertEquals(1, count(root, "generated_media"))
+        assertEquals(2, count(root, "generated_media_block"))
+        ServerStore(root).use { store -> store.retire(owner) }
+        assertEquals(0, count(root, "generated_media"))
+        assertEquals(0, count(root, "generated_media_block"))
+    }
+
+    @Test fun endingInterruptedRunDropsStagingAndDeletingTaskDropsPublishedMedia() {
+        val root = folder.newFolder().toPath()
+        lateinit var receipt: MessageAttachment
+        val task = HostTask(id(), "Report", "Run it", TaskTiming("2030-01-01T09:00", "UTC", TaskRepeat.INTERVAL),
+            "m", ApprovalMode.ASK, nextAt = 1L)
+        val taskRun = run.copy(taskId = task.id, startedAt = 1L)
+        ServerStore(root).use { store ->
+            store.create(HostAssistant(owner, "Reporter", "m"))
+            store.createTask(owner, task)
+            store.begin(owner, question, taskRun, task)
+            receipt = store.saveGeneratedMedia(owner, run.id, "cover.png", "image/png", byteArrayOf(1, 3))
+            store.saveGeneratedMedia(owner, run.id, "discard.wav", "audio/wav", byteArrayOf(2, 4))
+            store.publish(owner, taskRun, listOf(AgentMessage(role = MessageRole.TOOL, attachments = listOf(receipt))))
+        }
+        assertEquals(2, count(root, "generated_media_block"))
+        ServerStore(root).use { store ->
+            val (recoveredOwner, recovered) = store.activeRuns().single()
+            store.finishRun(recoveredOwner, recovered, "INTERRUPTED", "Interrupted")
+            assertArrayEquals(byteArrayOf(1, 3), store.readGeneratedMedia(owner, receipt))
+            assertNotNull(store.generatedMediaChunk(owner, HostFileRequest(attachmentId = receipt.id)))
+            assertEquals(1, count(root, "generated_media_block"))
+            store.updateTask(owner, checkNotNull(store.task(owner, task.id)), null)
+            assertNull(store.generatedMediaChunk(owner, HostFileRequest(attachmentId = receipt.id)))
+        }
+        assertEquals(0, count(root, "generated_media_block"))
+    }
+
+    private fun count(root: Path, table: String): Int =
+        DriverManager.getConnection("jdbc:sqlite:${root.resolve("server.sqlite").toUri().toASCIIString()}").use { db ->
+            db.createStatement().use { sql -> sql.executeQuery("SELECT count(*) FROM $table").use { rows ->
+                check(rows.next()); rows.getInt(1)
+            } }
+        }
+}

@@ -10,7 +10,6 @@ import com.henry.dalapp.ui.chat.ToolApprovalCard
 import com.henry.dalapp.ui.chat.UserMessageBubble
 
 import com.henry.dalapp.ui.components.ModelCapabilityBadgesRow
-import com.henry.dalapp.ui.components.MessageAttachmentsView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -203,6 +202,7 @@ fun ChatScreen(
         currentActivity.conversationId != conversation.id
     val draft = state.media.draft
     val speechConfig by speech.store.config.collectAsStateWithLifecycle()
+    val voiceMessages = LocalVoiceMessages.current
     val activePreset = state.activePreset?.copy(reasoningLevel = state.activeReasoningLevel)
     val draftCost = remember(activePreset, draft.text, draft.attachments) {
         if (activePreset == null || (draft.text.isBlank() && draft.attachments.isEmpty())) 0
@@ -475,7 +475,7 @@ fun ChatScreen(
                                                     expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
                                                 }
                                             },
-                                            onSpeak = { onToggleSpeak(msg) },
+                                            onSpeak = { voiceMessages?.stop(); onToggleSpeak(msg) },
                                             onRegenerate = {
                                                 expandedActionMessageId = null
                                                 regenerate = displayMessages.ownerQuestionBefore(index)
@@ -878,7 +878,7 @@ private fun UserBubble(
             val attachmentTap = if (!hasText && (canBranch || canDelete)) {
                 Modifier.clickable(onClickLabel = stringResource(R.string.chat_message_actions), onClick = onToggleActions)
             } else Modifier
-            Box(attachmentTap) { MessageAttachmentsView(message.attachments, alignEnd = source == null) }
+            Box(attachmentTap) { ChatAttachments(message.attachments, alignEnd = source == null) }
             if (hasText) Spacer(Modifier.height(6.dp))
         }
         if (hasText) {

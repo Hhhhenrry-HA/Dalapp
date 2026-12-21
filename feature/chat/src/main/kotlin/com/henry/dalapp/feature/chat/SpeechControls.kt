@@ -258,7 +258,7 @@ private fun SpeechError?.chatMessage(fallback: Int): Int = when (this) {
 }
 
 @Composable
-private fun speechClock(milliseconds: Long): String {
+internal fun speechClock(milliseconds: Long): String {
     val seconds = milliseconds.coerceAtLeast(0) / 1000
     return stringResource(R.string.chat_speech_time, seconds / 60, seconds % 60)
 }

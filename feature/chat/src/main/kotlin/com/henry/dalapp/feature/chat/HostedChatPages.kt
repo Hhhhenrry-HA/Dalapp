@@ -1,6 +1,7 @@
 package com.henry.dalapp.feature.chat
 
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
@@ -9,7 +10,8 @@ import com.henry.dalapp.host.HostWire
 internal data class HostedMessage(val row: AgentMessage, val hasAttachments: Boolean) {
     companion object {
         fun from(row: AgentMessage) = HostedMessage(
-            row.copy(attachments = emptyList(), providerPayloadJson = null), row.attachments.isNotEmpty(),
+            row.copy(attachments = row.attachments.filter { it.isHostedMedia }, providerPayloadJson = null),
+            row.attachments.any { !it.isHostedMedia },
         )
     }
 }
@@ -62,4 +64,16 @@ internal data class HostedChatPages(
 private fun HostReply.checkRange() {
     if (messages.isEmpty()) check(firstSequence == 0L && lastSequence == 0L && !hasLater)
     else check(firstSequence > 0 && lastSequence >= firstSequence && lastSequence - firstSequence == (messages.size - 1).toLong())
+}
+
+/** Only scan the tail committed since the reader's last verified cursor. */
+internal fun hostedAutoRead(pages: HostedChatPages, previous: Long, text: (AgentMessage) -> String): Pair<AgentMessage, String>? {
+    val newRows = (pages.last - previous).coerceIn(0L, pages.history.size.toLong()).toInt()
+    for (entry in pages.history.asReversed().take(newRows)) {
+        val row = entry.row
+        if (row.role != MessageRole.ASSISTANT || row.isStreaming) continue
+        val body = text(row)
+        if (body.isNotBlank()) return row to body
+    }
+    return null
 }

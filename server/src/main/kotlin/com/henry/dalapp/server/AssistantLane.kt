@@ -89,8 +89,13 @@ internal class AssistantLane(
         return mutex.withLock {
             val current = currentView() ?: return error("NOT_FOUND")
             when (req.action) {
-                "download" -> if (current.active != null) error("BUSY")
-                    else store.download(id, req.download ?: return error("INVALID"))
+                "download" -> {
+                    val file = req.download ?: return error("INVALID")
+                    if (file.attachmentId != null) {
+                        val chunk = store.generatedMediaChunk(id, file) ?: return error("FILE_UNAVAILABLE")
+                        HostReply(true, file = chunk)
+                    } else if (current.active != null) error("BUSY") else store.download(id, file)
+                }
                 "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask" ->
                     tasks.request(current, req, System.currentTimeMillis())
                 "handoff" -> {

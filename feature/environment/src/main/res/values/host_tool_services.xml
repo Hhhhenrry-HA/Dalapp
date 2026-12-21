@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="host_tool_services">助手工具</string>
+    <string name="host_service_speech">生成语音</string>
+    <string name="host_service_image">生成图片</string>
+    <string name="host_service_search">搜索网页</string>
+    <string name="host_service_web">读取网页</string>
+    <string name="host_tool_service_unavailable">请先在手机上启用并配置此服务。</string>
+    <string name="host_tool_service_share_scope">允许 %1$s 上的助手使用手机当前选用的服务。服务器将保存该服务的设置和密钥，服务设置变更也会同步。</string>
+    <string name="host_tool_service_web_scope">允许 %1$s 上的助手读取公开网页，不会同步服务密钥。</string>
+    <string name="host_tool_service_remove_scope">%1$s 收到撤销后，将删除已同步的配置，并停止使用这项工具。设备离线时，撤销会在下次连接时完成。</string>
+</resources>

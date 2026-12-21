@@ -1,6 +1,8 @@
 package com.henry.dalapp.feature.chat
 
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.AttachmentKind
+import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostReply
@@ -70,5 +72,33 @@ class HostedChatPagesTest {
         val reset = loaded.acceptTail(page(1, 2), assistant.id, latest = true)
         assertEquals(listOf("m1", "m2"), reset.ids())
         assertEquals(2L, reset.last)
+    }
+    @Test fun hostedMediaKeepsTheTranscriptAndNeverUsesAServerPath() {
+        val voice = MessageAttachment(name = "voice.mp3", mimeType = "audio/mpeg", localPath = "", transcript = "你好")
+        val image = MessageAttachment(name = "picture.png", mimeType = "image/png", localPath = "", kind = AttachmentKind.IMAGE)
+        val opaque = MessageAttachment(name = "notes.txt", mimeType = "text/plain", localPath = "")
+        val oldImage = image.copy(id = "old-image", localPath = "/not-a-device-path.png")
+        val row = message(1).copy(attachments = listOf(voice, image, opaque, oldImage), providerPayloadJson = "hidden")
+        val projected = HostedMessage.from(row)
+        assertEquals(listOf(voice, image), projected.row.attachments)
+        assertEquals("你好", projected.row.attachments.first().transcript)
+        assertTrue(projected.hasAttachments)
+        assertNull(projected.row.providerPayloadJson)
+        assertFalse(HostedMessage.from(row.copy(attachments = listOf(voice))).hasAttachments)
+        assertTrue(voice.copy(mimeType = "audio/wav").isVoiceMessage)
+        assertFalse(voice.copy(mimeType = "audio/ogg").isVoiceMessage)
+    }
+
+    @Test fun autoReadingUsesOnlyNewCommittedAnswerTextAndNeverDraftsOrOlderPages() {
+        val old = message(2).copy(content = "Older answer")
+        val committed = message(3).copy(content = "")
+        val newTool = message(4).copy(role = MessageRole.TOOL, content = "tool result")
+        val draft = message(5).copy(content = "Draft", isStreaming = true)
+        val loaded = latest(page(2, 4).copy(messages = listOf(old, committed, newTool), draft = draft))
+        val older = loaded.prepend(page(1, 1).copy(messages = listOf(message(1).copy(content = "History"))))
+        fun text(row: AgentMessage) = if (row.id == committed.id) "Delivered text" else row.content
+        assertEquals(committed to "Delivered text", hostedAutoRead(older, 2L, ::text))
+        assertNull(hostedAutoRead(older, 3L, ::text))
+        assertNull(hostedAutoRead(older, loaded.last, ::text))
     }
 }

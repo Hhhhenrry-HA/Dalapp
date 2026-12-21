@@ -26,9 +26,12 @@ internal class ServerTurn(
     val commands: ServerCommandFactory,
     private val replica: ServerReplica,
 ) {
-    data class Permissions(val memory: Long?, val tools: Map<String, Long>, val skills: Map<String, Long>)
+    private val services = ServerServices()
+    data class Permissions(val memory: Long?, val tools: Map<String, Long>, val skills: Map<String, Long>,
+                           val services: Map<String, Long>)
     fun permissions(config: ServerConfig) = Permissions(replica.accessGrant,
-        config.mcps.mapValues { it.value.revision }, config.skills.mapValues { it.value.revision })
+        config.mcps.mapValues { it.value.revision }, config.skills.mapValues { it.value.revision },
+        config.services.mapValues { it.value.revision })
 
     suspend fun run(
         assistant: HostAssistant,
@@ -69,6 +72,7 @@ internal class ServerTurn(
                     emptyList() // Isolate discovery failures to the unreachable endpoint.
                 }
             } else emptyList()
+            val images = history.flatMap { it.attachments }.filterTo(mutableListOf()) { it.kind == AttachmentKind.IMAGE }
             val registry = assembleAssistantTools(
                 preset = model,
                 workspace = AssistantToolWorkspace.FilesOnly(workspacePort),
@@ -83,16 +87,18 @@ internal class ServerTurn(
                         add(cancelContinuationsTool(cancelContinuations))
                     }
                 } },
+                serviceTools = { services.tools(config, id, run, store, images) },
                 mcp = { mcpTools },
             )
             // Reuse the admitted model so the same sharing lease also covers summary requests.
-            val compression = ContextCompactor(adapter).newRun(ContextBudget.DEFAULT_THRESHOLD, model, {}, {})
+            val mediaAdapter = adapter.withGeneratedImages(store, id)
+            val compression = ContextCompactor(mediaAdapter).newRun(ContextBudget.DEFAULT_THRESHOLD, model, {}, {})
             val base = DalappPrompts.buildSystemPrompt(profile, memoryDirectory(memory), supportsTools = model.supportsTools,
                 home = DalappPrompts.Home.Server(sharedPending = shared?.pending == true), sharedDirectory = shared?.directory,
                 skillCatalog = if (model.supportsTools) SkillActivationProjector.buildCatalogPrompt(skills) else "")
 
             val prompt = group?.prompt(base, model.supportsTools) ?: base
-            return AgentRunner(adapter).run(model, prompt, history, registry, assistant.mode, approvals,
+            return AgentRunner(mediaAdapter).run(model, prompt, history, registry, assistant.mode, approvals,
                 conversationId = run.journal.ifEmpty { id },
                 beforeRequest = { request ->
                     if (group == null) compression.prepareRequest(request, commit) else group.prepare(request, compression, commit)
@@ -101,7 +107,10 @@ internal class ServerTurn(
                     when (event) {
                         is AgentRunEvent.AssistantCommitted -> commit(event.message)
                         is AgentRunEvent.ToolStarted -> onToolStart()
-                        is AgentRunEvent.ToolFinished -> commit(event.message)
+                        is AgentRunEvent.ToolFinished -> {
+                            commit(event.message)
+                            event.message.attachments.filterTo(images) { it.kind == AttachmentKind.IMAGE }
+                        }
                         else -> Unit // Request logs contain provider details and are not chat records.
                     }
                 })

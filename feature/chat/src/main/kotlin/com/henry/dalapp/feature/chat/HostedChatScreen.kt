@@ -22,6 +22,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
@@ -36,6 +37,7 @@ import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostedId
+import com.henry.dalapp.speech.PlaybackPhase
 import com.henry.dalapp.storage.Delegation
 import com.henry.dalapp.storage.DelegationReceipt
 import com.henry.dalapp.storage.DelegationStatus
@@ -73,6 +75,7 @@ fun HostedChatScreen(
     onOpenProviders: () -> Unit,
     onDeleted: () -> Unit,
     onOpenRecipient: (String) -> Unit,
+    speech: ChatSpeech,
 ) {
     val devices by fleet.devices.collectAsStateWithLifecycle()
     val profiles by fleet.profiles.collectAsStateWithLifecycle()
@@ -102,7 +105,11 @@ fun HostedChatScreen(
         }
     }
     val models = remember(device, profiles) { device.models(profiles) }
-    HostedContent(session, device, models, onOpenDrawer, onOpenProviders, onOpenRecipient)
+    val media: ChatMediaLoader = remember(session) { session::mediaFile }
+    LifecycleStartEffect(session) { onStopOrDispose { speech.stop() } }
+    CompositionLocalProvider(LocalHostedMedia provides media) {
+        HostedContent(session, device, models, onOpenDrawer, onOpenProviders, onOpenRecipient, speech)
+    }
 }
 
 private data class HostedKey(val sshId: String, val serverId: String, val assistantId: String)
@@ -209,6 +216,11 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
     private suspend fun HostRequest.exchange() = fleet.request(key.sshId, this)
     suspend fun handoff(id: String) = checkNotNull(rpc("handoff").copy(runId = id).exchange().run?.takeIf { it.id == id })
     val tasks = HostedTaskState(scope) { it.copy(serverId = key.serverId, assistantId = key.assistantId).exchange() }
+
+    suspend fun mediaFile(attachment: com.henry.dalapp.agent.MessageAttachment): java.io.File {
+        check(!deleted)
+        return fleet.mediaFile(key.sshId, key.serverId, key.assistantId, attachment).also { check(!deleted) }
+    }
 
     suspend fun download(file: com.henry.dalapp.host.HostFileRequest) = try {
         checkNotNull(rpc("download").copy(download = file).exchange().file)
@@ -558,7 +570,7 @@ private fun actionFailure(code: String) = when (code) {
 
 @Composable
 private fun HostedContent(session: HostedSession, device: HostDevice, models: List<HostedModel>, onDrawer: () -> Unit,
-    onProviders: () -> Unit, onOpenRecipient: (String) -> Unit) {
+    onProviders: () -> Unit, onOpenRecipient: (String) -> Unit, speech: ChatSpeech) {
     val pages = session.pages
     val assistant = session.assistant
     val visibleDraft = pages.head?.draft?.takeUnless { pages.hasLater }
@@ -642,7 +654,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                             else Text(stringResource(R.string.hosted_chat_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                } else HostedMessages(session, snap, draft, run?.takeIf { it.taskId.isEmpty() && it.groupId.isEmpty() }, session.verified, onOpenRecipient)
+                } else HostedMessages(session, snap, draft, run?.takeIf { it.taskId.isEmpty() && it.groupId.isEmpty() }, session.verified, onOpenRecipient, speech)
             }
             Column(Modifier.fillMaxWidth().padding(vertical = if (compact) 0.dp else 4.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -668,6 +680,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                 if (!device.needsUpgrade && assistant != null && model == null && run == null && session.verified && issue != R.string.hosted_chat_model_missing) {
                     ChatNotice(stringResource(R.string.hosted_chat_model_missing), false)
                 }
+                ChatAudioBar(speech)
                 HostedComposer(session, model, run?.takeIf { it.groupId.isEmpty() }, compact, editorLines)
             }
         }
@@ -677,9 +690,29 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
 
 @Composable
 private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscript, draft: HostedMessage?,
-    run: HostRun?, verified: Boolean, onOpenRecipient: (String) -> Unit) {
+    run: HostRun?, verified: Boolean, onOpenRecipient: (String) -> Unit, speech: ChatSpeech) {
     val timeline = rememberTranscript(snap.rows, draft?.row)
     val rows = timeline.rows
+    val voiceMessages = LocalVoiceMessages.current
+    val speakingId by speech.speakingId.collectAsStateWithLifecycle(initialValue = null)
+    val pages = session.pages
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var spokenThrough by remember(session) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(session, verified, pages.last, pages.hasLater, run) {
+        if (!verified) { spokenThrough = null; return@LaunchedEffect }
+        if (pages.hasLater) return@LaunchedEffect
+        val previous = spokenThrough
+        if (previous == null || run == null) spokenThrough = pages.last
+        val playingVoice = when (voiceMessages?.state?.phase) {
+            PlaybackPhase.LOADING, PlaybackPhase.PLAYING, PlaybackPhase.PAUSED -> true
+            else -> false
+        }
+        if (previous != null && run == null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && !playingVoice) {
+            hostedAutoRead(pages, previous) { timeline.deliveredBody(it) ?: it.content }?.let { (row, text) ->
+                speech.autoReadVisible(row, text)
+            }
+        }
+    }
     val navigation = rememberMessageNavigation(session.key.assistantId, timeline, session.positions,
         turnFinished = verified && run == null, searchMessageId = null, onSearchLanded = {})
     // LazyColumn keeps ordinary keys stable across prepends. A receipt can disappear as a standalone
@@ -716,11 +749,20 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                                 for (card in delegation.cards) key(card.id) { HostedHandoff(session, card, verified, onOpenRecipient) }
                                 delegation.otherTools?.let { ToolHistory(it) }
                                 HostedFileDeliveries(activity.steps, session.manageable, session::download)
+                                ChatAttachments(activity.steps.flatMap { it.receipt?.attachments.orEmpty() }.distinctBy { it.id })
                             }
                         }
                         if (row.role == MessageRole.ASSISTANT) {
                             AssistantMessageBody(row, delivered, null, tools, { expanded = !expanded }, active && row.isStreaming)
-                            if (expanded) CopyMessageAction(delivered ?: row.content)
+                            if (expanded) Row {
+                                val text = delivered ?: row.content
+                                CopyMessageAction(text)
+                                if (text.isNotBlank()) TextButton(onClick = {
+                                    voiceMessages?.stop()
+                                    speech.toggle(row, text)
+                                }) { Text(stringResource(if (speakingId == row.id) R.string.chat_speech_stop else R.string.chat_media_read)) }
+                            }
+                            ChatAttachments(row.attachments)
                         } else {
                             tools()
                             if (delivered != null) MarkdownText(delivered)
@@ -734,7 +776,10 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                     MessageRole.NOTICE -> if (row.isDelegationEvent) DelegationDivider(row) else ChatNotice(row.content, row.isError)
                     MessageRole.CHECKPOINT -> CheckpointDividerCard(row)
                 }
-                if (row.role == MessageRole.USER && row.id in snap.attachments) HostedAttachmentNotice()
+                if (row.role == MessageRole.USER) {
+                    ChatAttachments(row.attachments, alignEnd = true)
+                    if (row.id in snap.attachments) HostedAttachmentNotice()
+                }
             }
         }
     }

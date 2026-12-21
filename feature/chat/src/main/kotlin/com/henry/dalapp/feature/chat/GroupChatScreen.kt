@@ -62,7 +62,6 @@ import com.henry.dalapp.agent.GroupThread
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.ui.components.ComposerAttachmentStrip
-import com.henry.dalapp.ui.components.MessageAttachmentsView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
@@ -316,7 +315,7 @@ private fun GroupTranscript(
                                 style = MaterialTheme.typography.labelLarge,
                             )
                             if (event.text.isNotBlank()) SelectionContainer { Text(event.text) }
-                            MessageAttachmentsView(event.attachments, alignEnd = isOwner)
+                            ChatAttachments(event.attachments, alignEnd = isOwner)
                         }
                     }
                     TextButton(onClick = { onQuote(event.id) }) { Text(stringResource(R.string.group_reply)) }

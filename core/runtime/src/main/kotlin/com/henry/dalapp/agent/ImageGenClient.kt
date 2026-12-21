@@ -198,7 +198,7 @@ data class ImageGenRequest(
     val seed: Long? = null,
     val sampler: String? = null,
     val scheduler: String? = null,
-    val referenceFiles: List<File> = emptyList(),
+    val referenceFiles: List<MessageAttachment> = emptyList(),
 )
 
 data class GeneratedImageResult(
@@ -223,14 +223,18 @@ internal data class EncodedReferenceImage(
 const val IMAGE_GENERATE_TOOL_NAME = "image_generate"
 
 class ImageGenClient(
-    private val outputDir: File,
+    private val outputDir: File? = null,
     httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(360, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .build(),
+    downloadClient: OkHttpClient? = null,
+    private val saveImage: ((String, String, ByteArray) -> MessageAttachment)? = null,
 ) {
+    init { require((outputDir == null) != (saveImage == null)) }
     private val httpClient = httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
+    private val downloads = downloadClient?.newBuilder()?.followRedirects(false)?.followSslRedirects(false)?.build() ?: this.httpClient
     private val secureRandom = SecureRandom()
 
     suspend fun generate(config: ImageGenConfig, prompt: String, sizeOverride: String? = null): GeneratedImageResult =
@@ -238,7 +242,7 @@ class ImageGenClient(
 
     suspend fun generate(config: ImageGenConfig, request: ImageGenRequest): GeneratedImageResult =
         withContext(Dispatchers.IO) {
-            if (!outputDir.exists()) outputDir.mkdirs()
+            if (outputDir != null && !outputDir.exists()) outputDir.mkdirs()
             val cleanedPrompt = request.prompt.trim()
             require(cleanedPrompt.isNotEmpty()) { "绘图提示词不能为空" }
             // 设置页的默认格式只补给支持它的两个后端；模型调用时明确指定的格式优先。
@@ -510,29 +514,32 @@ class ImageGenClient(
 
     // ---------- Helpers ----------
 
-    private fun encodeReferenceFile(file: File): EncodedReferenceImage {
+    private fun encodeReferenceFile(attachment: MessageAttachment): EncodedReferenceImage {
+        val bytes = attachment.imageSource?.invoke() ?: readReferenceFile(File(attachment.localPath))
+        require(bytes.size <= MessageAttachment.MAX_BYTES)
+        return EncodedReferenceImage(detectStaticImageType(bytes).mime, Base64.getEncoder().encodeToString(bytes))
+    }
+
+    private fun readReferenceFile(file: File): ByteArray {
         if (!file.isFile) throw IllegalStateException("参考图不存在：${file.name}")
         if (file.length() > MessageAttachment.MAX_BYTES) {
             throw IllegalArgumentException("参考图 ${file.name} 超过 ${MessageAttachment.MAX_BYTES / 1024 / 1024} MB 上限")
         }
-        val bytes = file.readBytes()
-        val detected = detectStaticImageType(bytes)
-        return EncodedReferenceImage(
-            mime = detected.mime,
-            base64 = Base64.getEncoder().encodeToString(bytes),
-        )
+        return file.readBytes()
     }
 
     private fun downloadBytes(url: String): ByteArray {
         val req = Request.Builder().url(url).get().build()
-        httpClient.newCall(req).execute().use { resp ->
+        downloads.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw ImageServiceFailure("下载生成图片失败 HTTP ${resp.code}")
             return resp.body.bytes()
         }
     }
 
     private fun saveAttachment(bytes: ByteArray, detected: DetectedImageType): MessageAttachment {
-        val file = File(outputDir, "dalapp_img_${UUID.randomUUID().toString().take(8)}.${detected.ext}")
+        val name = "dalapp_img_${UUID.randomUUID().toString().take(8)}.${detected.ext}"
+        saveImage?.let { return it(name, detected.mime, bytes) }
+        val file = File(checkNotNull(outputDir), name)
         file.writeBytes(bytes)
         return MessageAttachment(
             name = file.name,
@@ -646,7 +653,7 @@ class ImageGenClient(
         }
     }
 
-    private fun resolveReferenceFiles(arguments: JsonObject, available: List<MessageAttachment>): List<File> {
+    private fun resolveReferenceFiles(arguments: JsonObject, available: List<MessageAttachment>): List<MessageAttachment> {
         val byNames = arguments["reference_names"]?.let { elem ->
             (elem as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }.orEmpty()
         }.orEmpty()
@@ -654,13 +661,13 @@ class ImageGenClient(
             return byNames.map { name ->
                 val match = available.lastOrNull { it.name.equals(name, ignoreCase = true) || File(it.localPath).name.equals(name, ignoreCase = true) }
                     ?: throw IllegalArgumentException("当前对话中找不到名为「$name」的图片附件")
-                File(match.localPath)
+                match
             }
         }
         val recentCount = arguments["use_recent_images"]?.jsonPrimitive?.intOrNull ?: 0
         if (recentCount > 0) {
             require(available.isNotEmpty()) { "当前对话里还没有可引用的图片" }
-            return available.takeLast(recentCount.coerceAtMost(14)).map { File(it.localPath) }
+            return available.takeLast(recentCount.coerceAtMost(14))
         }
         return emptyList()
     }

@@ -35,6 +35,7 @@ import com.henry.dalapp.env.DalappHostNotReady
 import com.henry.dalapp.env.DalappHostOperationUnconfirmed
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.env.SshHostChanged
+import com.henry.dalapp.host.HostServiceKind
 import com.henry.dalapp.host.ServiceGrant
 import com.henry.dalapp.host.providerDigest
 import com.henry.dalapp.storage.HostDevice
@@ -63,6 +64,16 @@ private enum class HostExtensionGroup(val kind: String, val title: Int, val shar
     MCP("mcp", R.string.host_mcp, R.string.host_mcp_share_scope, R.string.host_mcp_remove_scope),
 }
 
+private val HostServiceKind.label: Int
+    get() = when (this) {
+        HostServiceKind.SPEECH -> R.string.host_service_speech
+        HostServiceKind.IMAGE -> R.string.host_service_image
+        HostServiceKind.SEARCH -> R.string.host_service_search
+        HostServiceKind.WEB -> R.string.host_service_web
+    }
+
+private data class HostServiceChange(val kind: HostServiceKind, val allow: Boolean)
+
 private data class HostExtensionChange(val extension: HostExtension, val group: HostExtensionGroup, val allow: Boolean)
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -81,6 +92,8 @@ internal fun HostManagementDialog(
 ) {
     val scope = rememberCoroutineScope()
     val extensions by fleet.extensions.collectAsStateWithLifecycle()
+    val availableServices by fleet.availableServices.collectAsStateWithLifecycle()
+    var serviceChange by remember { mutableStateOf<HostServiceChange?>(null) }
     var change by remember { mutableStateOf<HostChange?>(null) }
     var extensionChange by remember { mutableStateOf<HostExtensionChange?>(null) }
     var busy by remember { mutableStateOf<Int?>(null) }
@@ -89,7 +102,8 @@ internal fun HostManagementDialog(
     val userShare = device.user
     val hasGrants = userShare.needsRemovalBeforeUninstall() || device.memory.needsRemovalBeforeUninstall() ||
         device.grants.values.any { it.needsRemovalBeforeUninstall() } ||
-        device.extensions.values.any { it.needsRemovalBeforeUninstall() }
+        device.extensions.values.any { it.needsRemovalBeforeUninstall() } ||
+        device.services.values.any { it.needsRemovalBeforeUninstall() }
     val canCreate = device.paired && device.online && device.models(profiles).isNotEmpty()
 
     fun run(progress: Int, failure: Int, action: suspend () -> Unit) {
@@ -179,6 +193,16 @@ internal fun HostManagementDialog(
                         HostMessage(R.string.host_revoke_credential)
                     }
                     HostDialogButton(R.string.host_open_providers, onOpenProviders, enabled = busy == null)
+                    Text(stringResource(R.string.host_tool_services), style = MaterialTheme.typography.titleSmall)
+                    HostServiceKind.entries.forEach { kind ->
+                        val grant = device.services[kind]
+                        val available = kind in availableServices
+                        HostGrantToggle(stringResource(kind.label), grant, device.online,
+                            enabled = busy == null && (available || grant?.shared == true),
+                            hint = R.string.host_tool_service_unavailable.takeUnless { available }) { allow ->
+                            serviceChange = HostServiceChange(kind, allow)
+                        }
+                    }
                     HostExtensionGrants(extensions, device, enabled = busy == null, onChange = { extensionChange = it })
                 }
             }
@@ -231,6 +255,33 @@ internal fun HostManagementDialog(
                 }, danger = request in setOf(HostChange.UNINSTALL, HostChange.REMOVE_USER, HostChange.REMOVE_MEMORY))
             },
             dismissButton = { HostDialogButton(R.string.host_cancel, { change = null }) },
+        )
+    }
+    serviceChange?.let { request ->
+        val available = request.kind in availableServices
+        AlertDialog(
+            onDismissRequest = { serviceChange = null },
+            title = { Text(stringResource(request.kind.label)) },
+            text = {
+                val body = when {
+                    !request.allow -> R.string.host_tool_service_remove_scope
+                    request.kind == HostServiceKind.WEB -> R.string.host_tool_service_web_scope
+                    else -> R.string.host_tool_service_share_scope
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HostMessage(body, config.name)
+                    if (request.allow && !available) HostMessage(R.string.host_tool_service_unavailable, error = true)
+                }
+            },
+            confirmButton = {
+                HostDialogButton(if (request.allow) R.string.host_share else R.string.host_remove, {
+                    serviceChange = null
+                    run(R.string.host_syncing, R.string.host_sync_failed) {
+                        fleet.shareService(config.id, request.kind, request.allow)
+                    }
+                }, enabled = device.paired && (!request.allow || available), danger = !request.allow)
+            },
+            dismissButton = { HostDialogButton(R.string.host_cancel, { serviceChange = null }) },
         )
     }
     extensionChange?.let { request ->
@@ -319,6 +370,7 @@ private fun HostGrantToggle(
             Text(name)
             if (syncError) HostMessage(R.string.host_memory_failed, error = true)
             else HostMessage(hostGrantState(grant, online))
+            hint?.let { HostMessage(it) }
         }
         Switch(checked = shared, onCheckedChange = null, enabled = enabled)
     }

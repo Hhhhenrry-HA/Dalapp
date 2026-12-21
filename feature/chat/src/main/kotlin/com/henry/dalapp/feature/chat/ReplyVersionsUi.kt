@@ -38,7 +38,6 @@ import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.storage.ReplyVersion
 import com.henry.dalapp.ui.chat.ThoughtCard
-import com.henry.dalapp.ui.components.MessageAttachmentsView
 import com.henry.dalapp.ui.markdown.MarkdownText
 
 @Composable
@@ -135,19 +134,19 @@ private fun ArchivedReply(
                     projected.otherTools?.let { ToolHistory(it) }
                     DelegationCards(projected.cards, delegations, onOpenRecipient, onSaveImage)
                     for (step in activity?.steps.orEmpty()) {
-                        MessageAttachmentsView(step.receipt?.attachments.orEmpty(), alignEnd = false)
+                        ChatAttachments(step.receipt?.attachments.orEmpty(), alignEnd = false)
                     }
                     if (message.content.isNotBlank()) MarkdownText(message.content)
                     if (!delivered.isNullOrBlank()) MarkdownText(delivered)
                     message.translation?.takeIf { it.isNotBlank() }?.let { MarkdownText(it) }
-                    MessageAttachmentsView(message.attachments, alignEnd = false)
+                    ChatAttachments(message.attachments, alignEnd = false)
                 } else {
                     val activity = timeline.activity(message, generating = false, runningId = null, waitingId = null)
                     val projected = remember(activity) { DelegationActivity(activity) }
                     projected.otherTools?.let { ToolHistory(it) }
                     DelegationCards(projected.cards, delegations, onOpenRecipient, onSaveImage)
                     for (step in activity?.steps.orEmpty()) {
-                        MessageAttachmentsView(step.receipt?.attachments.orEmpty(), alignEnd = false)
+                        ChatAttachments(step.receipt?.attachments.orEmpty(), alignEnd = false)
                     }
                 }
             }

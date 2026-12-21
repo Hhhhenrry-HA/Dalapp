@@ -1,6 +1,13 @@
 package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.AttachmentKind
+import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.host.HostFileChunk
+import com.henry.dalapp.host.HostFileRequest
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.Base64
 import com.henry.dalapp.agent.GroupWork
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.delegationResultId
@@ -13,8 +20,10 @@ import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.SkillDocument
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostRun
+import com.henry.dalapp.host.HostService
 import com.henry.dalapp.host.HostTask
 import com.henry.dalapp.host.HostWire
+import com.henry.dalapp.host.hostedMediaExtension
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -26,7 +35,10 @@ import java.util.UUID
 private const val PAGE_BYTES = 3 * 1024 * 1024
 private const val PRE_VAULT_SCHEMA = 5
 private const val MODEL_VAULT_SCHEMA = 6
-private const val SCHEMA = 7
+private const val EXTENDED_VAULT_SCHEMA = 7
+private const val SCHEMA = 8
+private fun isVaultRecord(kind: String) = kind == "sync" || kind == "mcp" || kind == "service"
+
 private const val VAULT_CHECK = "provider vault ready"
 private const val APPLICATION_ID = 0x44414c50 // DALP
 
@@ -39,6 +51,7 @@ internal data class ServerConfig(
     val providers: Map<String, Revision<ProviderProfile>>,
     val skills: Map<String, Revision<SkillDocument>>,
     val mcps: Map<String, Revision<McpServerConfig>>,
+    val services: Map<String, Revision<HostService>>,
 ) {
     override fun toString() = "ServerConfig($serverId)"
 
@@ -111,7 +124,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
             val verifier = db.query("SELECT verifier FROM provider_vault WHERE singleton=1") { it.getString(1) }.singleOrNull()
                 ?: throw ProviderStorageKeyUnavailable()
             if (vault.open(providerVaultAad("check", serverId), verifier) != VAULT_CHECK) throw ProviderStorageKeyUnavailable()
-            if (schema < SCHEMA) migrateAdditionalSecrets()
+            if (schema < EXTENDED_VAULT_SCHEMA) migrateAdditionalSecrets()
+            if (schema < SCHEMA) migrateGeneratedMedia()
             // Make the pre-upgrade WAL inaccessible even if the prior process died after the migration commit.
             check(db.query("PRAGMA wal_checkpoint(TRUNCATE)") { it.getInt(1) }.single() == 0) { "Server checkpoint unavailable" }
             check(db.query("PRAGMA foreign_key_check") { true }.isEmpty()) { "Broken server storage" }
@@ -183,6 +197,11 @@ internal class ServerStore(root: Path) : AutoCloseable {
             check(validUuid(token))
             change("UPDATE device SET token=? WHERE singleton=1", vault.seal(providerVaultAad("pair", serverId), token))
         }
+        createStatement().use { it.execute("PRAGMA user_version=$EXTENDED_VAULT_SCHEMA") }
+    }
+
+    private fun migrateGeneratedMedia() = transaction {
+        createGeneratedMediaTables()
         createStatement().use { it.execute("PRAGMA user_version=$SCHEMA") }
     }
 
@@ -199,7 +218,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
     @Synchronized fun config(): ServerConfig = db.query("SELECT * FROM device WHERE singleton=1") { row ->
         val token = row.getString("token").let { if (it.isEmpty()) "" else vault.open(providerVaultAad("pair", serverId), it) }
         ServerConfig(row.getString("id"), token, row.getString("user"), row.getLong("user_revision"),
-            revisions("sync"), revisions("skill"), revisions("mcp"))
+            revisions("sync"), revisions("skill"), revisions("mcp"), revisions("service"))
     }.single().also { check(validUuid(it.serverId) && (it.token.isEmpty() || validUuid(it.token))) }
 
     private inline fun <reified T : Any> revisions(kind: String) = db.query(
@@ -208,7 +227,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
         val id = row.getString(1)
         val revision = row.getLong(2)
         val payload = row.getString(3)
-        val plaintext = if (kind == "sync" || kind == "mcp") {
+        val plaintext = if (isVaultRecord(kind)) {
             vault.open(providerVaultAad(kind, serverId, id, revision), payload ?: throw ProviderStorageKeyUnavailable())
                 .takeIf { it.isNotEmpty() } // Authenticated revocations have an empty body.
         } else payload
@@ -226,7 +245,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
         "UPDATE device SET user=?,user_revision=? WHERE singleton=1 AND user_revision<?", text, revision, revision)
 
     fun share(kind: String, id: String, revision: Long, payload: String?, changedModels: Set<String>) = transaction {
-        val stored = if (kind == "sync" || kind == "mcp") {
+        val stored = if (isVaultRecord(kind)) {
             vault.checkKeyFile()
             vault.seal(providerVaultAad(kind, serverId, id, revision), payload.orEmpty())
         } else payload
@@ -348,8 +367,12 @@ internal class ServerStore(root: Path) : AutoCloseable {
         val state = run.withoutApproval()
         change("UPDATE runs SET state=?, active=? WHERE owner=? AND id=? AND active=1",
             HostWire.json.encodeToString(state), if (finished) 0 else 1, owner, run.id)
-        for (row in messages) append(owner, row, run.journal, handoffId)
+        for (row in messages) {
+            append(owner, row, run.journal, handoffId)
+            commitGeneratedMedia(owner, run.id, row)
+        }
         if (finished) {
+            update("DELETE FROM generated_media WHERE owner=? AND run_id=? AND receipt IS NULL", owner, run.id)
             // Only a peer admission records a sender. A phone-provided display name is never an owner.
             val sender = query("SELECT sender FROM runs WHERE owner=? AND id=?", owner, run.id) { it.getString(1) }.single()
             if (sender != null) {
@@ -515,6 +538,76 @@ internal class ServerStore(root: Path) : AutoCloseable {
         }
     }
 
+    /** Returned descriptors have no path; the active run is the only owner of staged bytes. */
+    fun saveGeneratedMedia(owner: String, runId: String, name: String, mimeType: String, bytes: ByteArray,
+        transcript: String = "",
+    ): MessageAttachment {
+        require(validUuid(owner) && validUuid(runId))
+        require(name.isNotBlank() && name.length <= 255 && name.none { it.isISOControl() || it == '/' || it == '\\' })
+        require(transcript.length <= MAX_PROFILE && bytes.size.toLong() in 1L..MessageAttachment.MAX_BYTES)
+        val kind = if (mimeType.startsWith("image/")) AttachmentKind.IMAGE else AttachmentKind.BINARY
+        val media = MessageAttachment(name = name, mimeType = mimeType, kind = kind,
+            localPath = "", sizeBytes = bytes.size.toLong(), transcript = transcript)
+        require(media.hostedMediaExtension() != null && (kind != AttachmentKind.IMAGE || transcript.isEmpty()))
+        val digest = mediaDigest(bytes)
+        transaction {
+            change("""INSERT INTO generated_media(owner,id,run_id,descriptor,size,digest)
+                SELECT owner,?,id,?,?,? FROM runs WHERE owner=? AND id=? AND active=1""",
+                media.id, HostWire.json.encodeToString(media), media.sizeBytes, digest, owner, runId)
+            val chunkBytes = HostFileChunk.BYTES
+            for (start in bytes.indices step chunkBytes) {
+                change("INSERT INTO generated_media_block VALUES (?,?,?,?)", owner, media.id, start.toLong(),
+                    bytes.copyOfRange(start, minOf(bytes.size, start + chunkBytes)))
+            }
+        }
+        return media
+    }
+
+    /** Only a descriptor from the owner's committed history can be used as a reference. */
+    fun readGeneratedMedia(owner: String, attachment: MessageAttachment): ByteArray {
+        require(attachment.localPath.isEmpty() && validUuid(owner) && validUuid(attachment.id))
+        if (attachment.sizeBytes !in 1L..MessageAttachment.MAX_BYTES) throw IOException("Media unavailable")
+        val bytes = ByteArray(attachment.sizeBytes.toInt())
+        var written = 0
+        var digest: String? = null
+        DriverManager.getConnection(url).use { read ->
+            read.query("""SELECT b.start,b.data,m.digest FROM generated_media m JOIN generated_media_block b
+                ON b.owner=m.owner AND b.media_id=m.id WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL
+                AND m.descriptor=? ORDER BY b.start""", owner, attachment.id, HostWire.json.encodeToString(attachment)) { row ->
+                val data = row.getBytes(2)
+                if (row.getLong(1) != written.toLong() || data.isEmpty() || data.size > bytes.size - written) {
+                    throw IOException("Media unavailable")
+                }
+                if (written == 0) digest = row.getString(3)
+                data.copyInto(bytes, destinationOffset = written)
+                written += data.size
+            }
+        }
+        if (written != bytes.size || mediaDigest(bytes) != digest) throw IOException("Media unavailable")
+        return bytes
+    }
+
+    @Synchronized fun generatedMediaChunk(owner: String, request: HostFileRequest): HostFileChunk? {
+        val id = request.attachmentId ?: return null
+        if (!validUuid(owner) || !validUuid(id) || request.receiptId.isNotEmpty() || request.index != -1 ||
+            request.taskRunId.isNotEmpty() || request.offset < 0 || request.offset % HostFileChunk.BYTES != 0L) return null
+        return db.query("""SELECT m.size,b.data,m.digest FROM generated_media m JOIN generated_media_block b
+            ON b.owner=m.owner AND b.media_id=m.id WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL AND b.start=?""",
+            owner, id, request.offset) {
+            HostFileChunk(request.offset, it.getLong(1), Base64.getEncoder().encodeToString(it.getBytes(2)),
+                if (request.offset == 0L) it.getString(3) else null)
+        }.singleOrNull()
+    }
+
+    private fun Connection.commitGeneratedMedia(owner: String, runId: String, message: AgentMessage) {
+        if (message.role != MessageRole.TOOL && message.role != MessageRole.ASSISTANT) return
+        for (attachment in message.attachments) {
+            if (attachment.localPath.isNotEmpty() || attachment.hostedMediaExtension() == null) continue
+            change("""UPDATE generated_media SET receipt=? WHERE owner=? AND id=? AND run_id=? AND receipt IS NULL
+                AND descriptor=?""", message.id, owner, attachment.id, runId, HostWire.json.encodeToString(attachment))
+        }
+    }
+
     @Synchronized override fun close() = db.close()
 }
 
@@ -538,6 +631,24 @@ internal fun AgentMessage.forDisplay() = copy(providerPayloadJson = null,
 internal fun AgentMessage.displayDraft(): AgentMessage? = forDisplay().takeIf {
     HostWire.json.encodeToString(it).encodeToByteArray().size <= PAGE_BYTES
 }
+
+private fun Connection.createGeneratedMediaTables() = createStatement().use { sql ->
+    sql.execute("""CREATE TABLE generated_media(
+        owner TEXT NOT NULL, id TEXT NOT NULL, run_id TEXT NOT NULL, receipt TEXT,
+        descriptor TEXT NOT NULL, size INTEGER NOT NULL CHECK(size>0), digest TEXT NOT NULL,
+        PRIMARY KEY(owner,id), FOREIGN KEY(owner,run_id) REFERENCES runs(owner,id) ON DELETE CASCADE,
+        FOREIGN KEY(owner,receipt) REFERENCES messages(owner,id) ON DELETE CASCADE
+        ) WITHOUT ROWID""")
+    sql.execute("CREATE INDEX generated_media_run ON generated_media(owner,run_id)")
+    sql.execute("CREATE INDEX generated_media_receipt ON generated_media(owner,receipt)")
+    sql.execute("""CREATE TABLE generated_media_block(
+        owner TEXT NOT NULL, media_id TEXT NOT NULL, start INTEGER NOT NULL CHECK(start>=0), data BLOB NOT NULL,
+        PRIMARY KEY(owner,media_id,start), FOREIGN KEY(owner,media_id) REFERENCES generated_media(owner,id) ON DELETE CASCADE
+        ) WITHOUT ROWID""")
+}
+
+private fun mediaDigest(bytes: ByteArray) = Base64.getEncoder().encodeToString(
+    MessageDigest.getInstance("SHA-256").digest(bytes))
 
 private fun Connection.update(sql: String, vararg args: Any?) = prepareStatement(sql).use { statement ->
     args.forEachIndexed { index, value -> statement.setObject(index + 1, value) }

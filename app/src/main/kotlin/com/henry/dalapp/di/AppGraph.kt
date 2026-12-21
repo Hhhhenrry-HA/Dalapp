@@ -20,6 +20,11 @@ import com.henry.dalapp.storage.DalappRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.flow.SharingStarted
 import com.henry.dalapp.media.AttachmentImporter
 import com.henry.dalapp.media.GallerySaver
 import com.henry.dalapp.media.SpeechOutput
@@ -80,8 +85,15 @@ interface AppGraph : ViewModelGraph {
         com.henry.dalapp.TaskNotifications(app)
 
     @Provides @SingleIn(AppScope::class)
-    fun fleet(app: Application, repo: DalappRepository, scope: CoroutineScope, catalog: SkillCatalog): com.henry.dalapp.storage.HostFleet =
-        com.henry.dalapp.storage.HostFleet(app, repo, scope, catalog)
+    fun fleet(app: Application, repo: DalappRepository, scope: CoroutineScope, catalog: SkillCatalog,
+              speech: com.henry.dalapp.speech.SpeechStore): com.henry.dalapp.storage.HostFleet =
+        com.henry.dalapp.storage.HostFleet(app, repo, scope, catalog, flow {
+            try { speech.load() } catch (_: com.henry.dalapp.speech.SpeechException) {
+                // Keep generation unavailable until the user repairs the encrypted settings.
+                emit(com.henry.dalapp.speech.TtsConfig())
+            }
+            emitAll(speech.config.map { it.tts })
+        }.shareIn(scope, SharingStarted.Eagerly, replay = 1))
 
     val storage: DalappRepository
     val localChat: com.henry.dalapp.feature.chat.LocalChat

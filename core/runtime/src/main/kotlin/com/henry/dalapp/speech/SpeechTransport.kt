@@ -38,7 +38,7 @@ fun speechApiHttpRisk(address: String): ApiHttpRisk? {
     return if (url.host in speechHttpLoopbackHosts) ApiHttpRisk.LOOPBACK else ApiHttpRisk.NETWORK
 }
 
-internal class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
+class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
     private class Attempt(val sent: AtomicBoolean = AtomicBoolean())
 
     private val http = client.newBuilder()
@@ -81,20 +81,33 @@ internal class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
         )
     }
 
-    suspend fun synthesize(settings: TtsConfig, text: String): ByteArray {
+    suspend fun synthesize(settings: TtsConfig, text: String): ByteArray =
+        synthesize(settings, text, null, null, null, "mp3")
+
+    internal suspend fun synthesize(
+        settings: TtsConfig,
+        text: String,
+        voice: String?,
+        speed: Double?,
+        instructions: String?,
+        format: String,
+    ): ByteArray {
         val url = ttsEndpoint(settings)
-        val builder = request(url, settings.apiKey).header("Accept", "audio/mpeg")
+        val builder = request(url, settings.apiKey).header("Accept", if (format == "wav") "audio/wav" else "audio/mpeg")
         val payload = buildJsonObject {
             if (settings.provider == TtsProvider.FISH_AUDIO) {
                 builder.header("model", fishModel(settings))
-                put("text", text)
-                put("reference_id", settings.voiceId.trim())
-                put("format", "mp3")
+                put("text", if (instructions == null) text else "[$instructions] $text")
+                put("reference_id", voice ?: settings.voiceId.trim())
+                put("format", format)
+                if (speed != null) put("prosody", buildJsonObject { put("speed", speed) })
             } else {
                 put("input", text)
-                put("model", settings.model.trim().ifEmpty { "gpt-4o-mini-tts" })
-                put("voice", settings.voiceId.trim().ifEmpty { "alloy" })
-                put("response_format", "mp3")
+                put("model", settings.model.trim().ifEmpty { DEFAULT_OPENAI_TTS_MODEL })
+                put("voice", voice ?: settings.voiceId.trim().ifEmpty { "alloy" })
+                put("response_format", format)
+                if (speed != null) put("speed", speed)
+                if (instructions != null) put("instructions", instructions)
             }
         }
         val request = builder.post(oneShot(payload.toString().toRequestBody("application/json".toMediaType()))).build()
@@ -202,7 +215,7 @@ internal class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
             }
         }
 
-        private fun fishModel(settings: TtsConfig): String = settings.model.trim().ifEmpty { "s3-pro" }.also {
+        private fun fishModel(settings: TtsConfig): String = settings.model.trim().ifEmpty { DEFAULT_FISH_TTS_MODEL }.also {
             if (it.any { char -> char !in '!'..'~' }) throw SpeechException(SpeechError.NOT_CONFIGURED)
         }
 

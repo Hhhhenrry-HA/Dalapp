@@ -31,6 +31,18 @@ class SpeechStoreTest {
         assertEquals(SpeechConfig(), identity.config.value)
     }
 
+    @Test fun savedCloudSpeechProfileCanPlayAndGenerateWithoutExtraSettings() = runBlocking {
+        val file = File(temporary.root, "legacy-config").apply { writeText("fixture-ciphertext") }
+        val reader = SpeechStore.forTest(file, { error("Unexpected write") }, {
+            """{"tts":{"provider":"OPENAI","apiKey":"synthetic-key","voiceId":"alloy"},"autoSpeak":true}"""
+        })
+        val config = reader.load()
+        assertTrue(config.tts.isConfigured)
+        assertTrue(config.autoSpeak)
+        assertTrue(config.tts.canGenerateVoice)
+        assertEquals("alloy", config.tts.voiceId)
+    }
+
     @Test fun writesOnlyCiphertextAndCanReloadAndClear() = runBlocking {
         val file = File(temporary.root, "config")
         // Fake envelope for the boundary test. Android Keystore is exercised on device.
@@ -62,7 +74,13 @@ class SpeechStoreTest {
         writer.save(multi)
         val reloaded = store().load()
         assertEquals("synthetic-asr-key", reloaded.selectAsrProvider(AsrProvider.DEEPSEEK).asr.apiKey)
-        assertEquals("synthetic-tts-key", reloaded.selectTtsProvider(TtsProvider.FISH_AUDIO).tts.apiKey)
+        assertEquals("synthetic-oai-asr", reloaded.asr.apiKey)
+        assertTrue(reloaded.tts.canGenerateVoice)
+        val savedFish = reloaded.selectTtsProvider(TtsProvider.FISH_AUDIO).tts
+        assertEquals("synthetic-tts-key", savedFish.apiKey)
+        assertTrue(savedFish.canGenerateVoice)
+        assertTrue(savedFish.canChangeInstructions)
+        assertTrue(savedFish.canChangeVoice)
         assertFalse(reloaded.toString().contains("synthetic"))
         reader.clear()
         assertEquals(SpeechConfig(), reader.config.value)

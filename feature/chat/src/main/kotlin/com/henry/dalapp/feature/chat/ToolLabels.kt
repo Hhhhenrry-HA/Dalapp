@@ -82,6 +82,7 @@ private fun toolActionName(name: String): String = when (name) {
     com.henry.dalapp.agent.WEB_FETCH_TOOL -> stringResource(R.string.tool_web_fetch)
     com.henry.dalapp.agent.WEB_READ_MORE_TOOL -> stringResource(R.string.tool_web_read_more)
     com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME -> stringResource(R.string.tool_image_generate)
+    com.henry.dalapp.agent.GENERATE_SPEECH_TOOL -> stringResource(R.string.tool_generate_speech)
     DeliverResponseProtocol.READ_REQUIREMENTS_TOOL -> stringResource(R.string.tool_deliver_read_requirements)
     DeliverResponseProtocol.REQUEST_APPROVAL_TOOL -> stringResource(R.string.tool_deliver_request_approval)
     DeliverResponseProtocol.DELIVER_RESPONSE_TOOL -> stringResource(R.string.tool_deliver_response)

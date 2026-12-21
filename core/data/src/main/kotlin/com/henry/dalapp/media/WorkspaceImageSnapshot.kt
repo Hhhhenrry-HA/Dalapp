@@ -39,7 +39,7 @@ class WorkspaceImageSnapshot(private val store: AttachmentStore) : ImageSnapshot
                     files.remove()
                 } catch (error: IOException) {
                     java.util.logging.Logger.getLogger(WorkspaceImageSnapshot::class.java.name)
-                        .log(java.util.logging.Level.WARNING, "Could not remove an unclaimed image snapshot", error)
+                        .log(java.util.logging.Level.WARNING, "Could not remove unclaimed media", error)
                 }
             }
         }
@@ -107,20 +107,28 @@ class WorkspaceImageSnapshot(private val store: AttachmentStore) : ImageSnapshot
         }
     }
 
-    private fun persist(name: String, output: Encoded): MessageAttachment {
+    private fun persist(name: String, output: Encoded) =
+        persistMedia(name, output.format.mime, output.bytes, AttachmentKind.IMAGE, "", output.format.extension)
+
+    fun saveVoice(name: String, mime: String, bytes: ByteArray, transcript: String): MessageAttachment =
+        persistMedia(name, mime, bytes, AttachmentKind.BINARY, transcript, if (mime == "audio/wav") "wav" else "mp3")
+
+    private fun persistMedia(name: String, mime: String, bytes: ByteArray, kind: AttachmentKind, transcript: String, extension: String): MessageAttachment {
+        require(bytes.isNotEmpty() && bytes.size <= MessageAttachment.MAX_BYTES)
         val file = try {
-            File.createTempFile("read-image-", ".${output.format.extension}", store.root)
+            File.createTempFile("media-", ".$extension", store.root)
         } catch (failure: IOException) {
             throw IOException(SNAPSHOT_SAVE_FAILED, failure)
         }
         try {
-            file.writeBytes(output.bytes)
+            file.writeBytes(bytes)
             return MessageAttachment(
                 name = name,
-                mimeType = output.format.mime,
+                mimeType = mime,
                 localPath = file.absolutePath,
-                kind = AttachmentKind.IMAGE,
-                sizeBytes = output.bytes.size.toLong(),
+                kind = kind,
+                transcript = transcript,
+                sizeBytes = bytes.size.toLong(),
             ).also { pending[it.localPath] = file }
         } catch (failure: Exception) {
             try {
@@ -140,7 +148,7 @@ private const val MAX_BYTES = 3_670_016 // 3.5 MiB
 private const val JPEG_QUALITY = 85
 private const val MAX_SOURCE_PIXELS = 64L * 1024 * 1024
 private const val INVALID_IMAGE = "The image could not be decoded."
-private const val SNAPSHOT_SAVE_FAILED = "Could not save the image attachment."
+private const val SNAPSHOT_SAVE_FAILED = "Could not save the attachment."
 
 private enum class Format(val mime: String, val extension: String) {
     PNG("image/png", "png"), JPEG("image/jpeg", "jpg"), WEBP("image/webp", "webp"), GIF("image/gif", "gif");

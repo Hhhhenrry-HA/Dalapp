@@ -164,7 +164,7 @@ class LocalChat(
     private val imageGen: ImageGenClient,
     private val attachmentImporter: AttachmentImporter,
     speechOutput: SpeechOutput,
-    speechStore: SpeechStore,
+    private val speechStore: SpeechStore,
     speechEngine: SpeechEngine,
     private val alerts: TaskAlerts,
     private val tasks: TaskController,
@@ -882,6 +882,10 @@ class LocalChat(
             }
         } },
         serviceTools = { buildList {
+            val voiceConfig = speechStore.config.value.tts
+            if (voiceConfig.canGenerateVoice) {
+                add(com.henry.dalapp.agent.SpeechTool(voiceConfig, { speechStore.config.value.tts }, snapshots::saveVoice))
+            }
             addAll(webTools.createTools { turn?.continuation?.execution?.webSearch ?: settings.value.webSearch })
             if (currentSettings.imageGen.provider != ImageGenProvider.NONE) {
                 add(
@@ -1107,7 +1111,8 @@ class LocalChat(
     private fun delegationExecution(preset: ModelPreset, summary: ModelPreset?, reasoning: ReasoningLevel,
                                     approval: ApprovalMode, env: AssistantWorkspaces, settings: AppSettings) =
         DelegationExecution(preset, summary, reasoning, approval, env.selectedStatus, env.authorizedServers,
-            mcp.servers.value.filter { it.enabled }.sortedBy { it.id }, settings.webSearch, settings.imageGen)
+            mcp.servers.value.filter { it.enabled }.sortedBy { it.id }, settings.webSearch, settings.imageGen,
+            speechStore.config.value.tts.takeIf { it.canGenerateVoice })
 
     private fun queueDelegationContinuation(origin: ChatRun, question: AgentMessage?, execution: DelegationExecution) {
         // Called once when the originating run finishes. Nothing persisted here can replay a model call.

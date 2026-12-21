@@ -6,6 +6,8 @@ import com.henry.dalapp.agent.SkillDocument
 import com.henry.dalapp.agent.isValidSkillId
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
+import com.henry.dalapp.host.HostService
+import com.henry.dalapp.host.HostServiceKind
 import com.henry.dalapp.host.HostWire
 import com.henry.dalapp.server.ServerEngine.Companion.error
 import kotlinx.coroutines.Job
@@ -75,8 +77,16 @@ internal class ServerSharing(private val store: ServerStore) {
             "mcp" -> update(req, config.mcps, decode<McpServerConfig>(req), { mcp ->
                 mcp.id == id && validMcp(mcp)
             }) { next -> config.copy(mcps = next) }
+            "service" -> syncService(req, id)
             else -> error("UNSUPPORTED")
         }
+
+    private fun syncService(req: HostRequest, id: String): HostReply {
+        val kind = HostServiceKind.fromWireId(id) ?: return error("INVALID")
+        return update(req, config.services, decode<HostService>(req), { kind.project(it) == it }) {
+            config.copy(services = it)
+        }
+    }
 
     private inline fun <reified T : Any> decode(req: HostRequest): T? = if (req.text.isEmpty()) null
         else HostWire.json.decodeFromString<T>(req.text)
@@ -102,6 +112,8 @@ internal class ServerSharing(private val store: ServerStore) {
         val toolRevoked = when (val previous = old?.item) {
             is McpServerConfig -> previous.enabled && previous != item
             is SkillDocument -> previous.enabled && previous != item
+            // Even a same-payload newer revision may represent an offline revoke and re-share.
+            is HostService -> true
             else -> false
         }
         for ((model, job) in leases.values.toList()) {

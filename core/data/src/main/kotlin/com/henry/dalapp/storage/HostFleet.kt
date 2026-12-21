@@ -5,6 +5,7 @@ import android.util.AtomicFile
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.env.*
 import com.henry.dalapp.host.*
+import com.henry.dalapp.speech.TtsConfig
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -31,6 +32,7 @@ internal data class Pairing(
     val roster: List<HostAssistant> = emptyList(),
     val extensions: Map<String, ServiceGrant> = emptyMap(),
     val memory: ServiceGrant? = null,
+    val services: Map<HostServiceKind, ServiceGrant> = emptyMap(),
 ) {
     override fun toString() = "Pairing($sshId)"
 }
@@ -57,6 +59,7 @@ data class HostDevice(
     val extensions: Map<String, ServiceGrant> = emptyMap(),
     val memory: ServiceGrant? = null,
     val outdated: Boolean = false,
+    val services: Map<HostServiceKind, ServiceGrant> = emptyMap(),
 ) {
     val needsUpgrade get() = outdated || unsupported.any { grants[it]?.shared == true }
 
@@ -137,6 +140,7 @@ data class HostExtension(val key: String, val name: String, val kind: String)
 class HostFleet(
     private val context: Context, private val repo: DalappRepository, private val scope: CoroutineScope,
     private val catalog: com.henry.dalapp.session.SkillCatalog,
+    speech: Flow<TtsConfig>,
 ) {
     val extensions = combine(catalog.skills, repo.observeMcpServers()) { skills, mcp ->
         skills.map { HostExtension("skill:${it.id}", it.name, "skill") } +
@@ -151,7 +155,16 @@ class HostFleet(
             for (item in mcp) put("mcp:${item.id}", HostWire.json.encodeToString(item))
         }
     }
+    private val serviceSources = combine(repo.preferences.settings, speech) { app, tts ->
+        HostService(speech = tts, image = app.imageGen.takeUnless { app.imageGenUnavailable },
+            search = app.webSearch.takeUnless { app.webSearchUnavailable }, web = true)
+    }.distinctUntilChanged()
+    val availableServices = serviceSources.map { source ->
+        HostServiceKind.entries.filter { it.project(source) != null }.toSet()
+    }.stateIn(scope, SharingStarted.Eagerly, emptySet())
+
     private val pairingFile = File(context.noBackupFilesDir, "dalapp-pairings.json")
+    private val mediaCache = HostedMediaCache(File(context.cacheDir, "hosted-media"))
     private val storage = AtomicFile(pairingFile)
     private val disk = Mutex()
     private val connections = DalappConnectionPool<PairedTransport>(scope)
@@ -214,6 +227,12 @@ class HostFleet(
         }
         scope.launch(Dispatchers.IO) {
             loaded.await()
+            serviceSources.conflate().collect {
+                refreshDevices { row -> row.services.values.any { grant -> grant.shared || grant.pending } }
+            }
+        }
+        scope.launch(Dispatchers.IO) {
+            loaded.await()
             // No reader or retained copy of the global index until at least one replica is authorized.
             saved.map { rows -> rows.values.any { it.paired && it.memory?.shared == true } }
                 .distinctUntilChanged().collectLatest { active ->
@@ -231,7 +250,7 @@ class HostFleet(
     }
 
     private fun Pairing.view(previous: HostDevice? = null) = HostDevice(sshId, name, serverId, paired, grants, user,
-        previous?.assistants ?: roster, previous?.online == true, previous?.unsupported.orEmpty(), previous?.memorySyncFailed == true, extensions, memory, previous?.outdated == true)
+        previous?.assistants ?: roster, previous?.online == true, previous?.unsupported.orEmpty(), previous?.memorySyncFailed == true, extensions, memory, previous?.outdated == true, services)
 
     private fun storePairings(rows: List<Pairing>) {
         try {
@@ -423,7 +442,7 @@ class HostFleet(
 
     suspend fun uninstall(id: String) = serial(id) {
         val row = saved.value.getValue(id)
-        check((row.grants.values + row.extensions.values + listOfNotNull(row.user, row.memory)).none { it.shared || it.pending })
+        check((row.grants.values + row.extensions.values + row.services.values + listOfNotNull(row.user, row.memory)).none { it.shared || it.pending })
         connections.exclusive(id) {
             markOffline(id)
             val config = currentConfig(row)
@@ -449,6 +468,15 @@ class HostFleet(
         val digest = if (allow) contentDigest(extensionValues().getValue(key)) else null
         val grant = row.extensions[key]?.change(digest) ?: ServiceGrant(1, digest)
         persist(row.copy(extensions = row.extensions + (key to grant)))
+        syncLocked(id)
+    }
+
+    suspend fun shareService(id: String, kind: HostServiceKind, allow: Boolean) = serial(id) {
+        val row = saved.value.getValue(id)
+        require(row.paired)
+        val digest = if (allow) contentDigest(HostWire.json.encodeToString(checkNotNull(kind.project(serviceSources.first())))) else null
+        val grant = row.services[kind]?.change(digest) ?: ServiceGrant(1L, digest)
+        persist(row.copy(services = row.services + (kind to grant)))
         syncLocked(id)
     }
 
@@ -523,9 +551,11 @@ class HostFleet(
         }
     }
 
-    suspend fun refreshAll() = supervisorScope {
+    suspend fun refreshAll() = refreshDevices { true }
+
+    private suspend fun refreshDevices(filter: (Pairing) -> Boolean) = supervisorScope {
         loaded.await()
-        for (row in saved.value.values.filter { it.paired }) launch {
+        for (row in saved.value.values.filter { it.paired && filter(it) }) launch {
             try { refresh(row.sshId) } catch (e: CancellationException) { throw e }
             catch (_: Exception) { /* syncLocked publishes failures while holding the current device's write lane. */ }
         }
@@ -536,6 +566,32 @@ class HostFleet(
     private suspend fun syncLocked(id: String) = reportFailure(id, syncing = true) {
         var row = saved.value.getValue(id)
         check(row.paired)
+        val base = HostRequest("list", row.serverId, row.token)
+        suspend fun syncServices(payloads: Map<HostServiceKind, String>, sharing: Boolean) {
+            for ((kind, grant) in row.services) {
+                if (!grant.pending || grant.shared != sharing) continue
+                val reply = exchange(row, base.copy(action = "service", itemId = kind.wireId,
+                    text = if (sharing) payloads.getValue(kind) else "", revision = grant.revision))
+                check(reply.revision == grant.revision)
+                row = row.copy(services = row.services + (kind to grant.confirmed(reply.revision)))
+                persist(row)
+            }
+        }
+        // Recover explicit revocations even if loading another service fails.
+        syncServices(emptyMap(), sharing = false)
+        val services = if (row.services.values.any { it.shared }) {
+            val source = serviceSources.first()
+            // Never encode a capability that has not been authorized for this particular device.
+            row.services.filterValues { it.shared }.keys.mapNotNull { kind ->
+                kind.project(source)?.let { kind to HostWire.json.encodeToString(it) }
+            }.toMap()
+        } else emptyMap()
+        val grants = row.services.mapValues { (kind, grant) ->
+            if (grant.shared) grant.change(services[kind]?.let(::contentDigest)) else grant
+        }
+        if (grants != row.services) { row = row.copy(services = grants); persist(row) }
+        syncServices(emptyMap(), sharing = false)
+
         val profiles = repo.getProviderProfiles().associateBy { it.id }
         val user = repo.hostUser().first().orEmpty()
         val values = if (row.extensions.values.any { it.shared }) extensionValues() else emptyMap()
@@ -544,7 +600,6 @@ class HostFleet(
             user = row.user?.let { if (it.shared) it.change(contentDigest(user)) else it })
         if (desired != row) { persist(desired); row = desired }
         val unsupported = mutableSetOf<String>()
-        val base = HostRequest("list", row.serverId, row.token)
         var memoryFailed = false
         suspend fun reconcileMemory(grant: ServiceGrant) {
             val library = repo.sharedMemory
@@ -597,12 +652,34 @@ class HostFleet(
                 persist(row)
             }
         }
+        syncServices(services, sharing = true)
         row.memory?.takeIf { it.shared }?.let { reconcileMemory(it) }
         repo.useHostConnection(currentConfig(row)) {
             checkPairing(row)
             val roster = list.assistants.map { HostAssistant(it.id, it.name, it.modelId, it.mode) }
             if (roster != row.roster) { row = row.copy(roster = roster); persist(row) }
             live.update { it + (id to row.view().copy(assistants = list.assistants, online = true, unsupported = unsupported, memorySyncFailed = memoryFailed)) }
+        }
+    }
+
+    suspend fun mediaFile(id: String, serverId: String, assistantId: String,
+        attachment: com.henry.dalapp.agent.MessageAttachment,
+    ): File = withContext(Dispatchers.IO) {
+        loaded.await()
+        val row = saved.value.getValue(id)
+        check(row.serverId == serverId)
+        checkPairing(row)
+        val binding = row.binding()
+        val route = listOf(id, serverId, assistantId, binding.endpoint, binding.key, binding.token).joinToString("\u0000")
+        suspend fun verifyLease() = repo.useHostConnection(currentConfig(row)) { checkPairing(row) }
+        verifyLease()
+        mediaCache.file(route, attachment, ::verifyLease) { file ->
+            checkPairing(row)
+            val response = reportFailure(id) {
+                exchange(row, HostRequest("download", serverId = serverId, assistantId = assistantId, token = row.token,
+                    download = file), readOnly = true)
+            }
+            checkNotNull(response.file)
         }
     }
 

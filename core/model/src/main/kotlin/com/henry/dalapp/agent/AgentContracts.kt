@@ -205,6 +205,9 @@ data class MessageAttachment(
     val localPath: String,
     val kind: AttachmentKind = AttachmentKind.BINARY,
     val sizeBytes: Long = 0L,
+    val transcript: String = "",
+    /** Present only during a server model request. Never serialize a path or the media itself. */
+    @kotlinx.serialization.Transient val imageSource: (() -> ByteArray)? = null,
 ) {
     companion object {
         /** 单个附件上限：导入时拒绝，发送给模型时同样按此判定。 */

@@ -523,7 +523,8 @@ private fun JournalRow(row: AgentMessage, timeline: ToolTimeline, files: @Compos
         }
         if (row.role != MessageRole.TOOL && row.content.isNotBlank()) MarkdownText(row.content)
         timeline.deliveredBody(row)?.let { MarkdownText(it) }
-        if (row.attachments.isNotEmpty()) HostedTaskCaption(stringResource(R.string.hosted_tasks_attachment))
+        if (row.role != MessageRole.TOOL) ChatAttachments(row.attachments.filter { it.isHostedMedia })
+        if (row.attachments.any { !it.isHostedMedia }) HostedTaskCaption(stringResource(R.string.hosted_tasks_attachment))
     }
 }
 

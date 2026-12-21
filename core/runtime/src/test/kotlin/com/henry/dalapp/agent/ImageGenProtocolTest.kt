@@ -279,7 +279,7 @@ class ImageGenProtocolTest {
             try {
                 client.generate(
                     ImageGenConfig(provider = provider, apiKey = "k", baseUrl = "https://example.com"),
-                    ImageGenRequest(prompt = "edit", referenceFiles = listOf(ref)),
+                    ImageGenRequest(prompt = "edit", referenceFiles = listOf(MessageAttachment(name = ref.name, mimeType = "image/png", localPath = ref.path, kind = AttachmentKind.IMAGE))),
                 )
                 fail("$provider must reject reference images")
             } catch (_: IllegalArgumentException) {

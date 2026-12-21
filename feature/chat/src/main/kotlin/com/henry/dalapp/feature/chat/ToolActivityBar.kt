@@ -52,7 +52,6 @@ import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.ui.chat.ThoughtCard
 import com.henry.dalapp.ui.components.DalappSpacing
-import com.henry.dalapp.ui.components.MessageAttachmentsView
 
 @Composable
 internal fun ToolActivityBar(
@@ -64,7 +63,7 @@ internal fun ToolActivityBar(
     if (workspaceRoot != null) WorkspaceFileDeliveries(activity.steps, workspaceRoot)
     for (step in activity.steps) {
         val files = step.receipt?.attachments.orEmpty()
-        if (files.isNotEmpty()) MessageAttachmentsView(files, alignEnd = false, onSaveImage = onSaveImage)
+        if (files.isNotEmpty()) ChatAttachments(files, alignEnd = false, onSaveImage = onSaveImage)
     }
 }
 

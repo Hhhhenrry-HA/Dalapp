@@ -131,8 +131,9 @@ class WebToolsClient(
         .build()
 
     /** LocalChat creates a fresh registry per run. Only the HTTP connection pool is shared. */
-    fun createTools(configProvider: () -> WebSearchConfig): List<AgentTool> = buildList {
+    fun createTools(allowPages: Boolean = true, configProvider: () -> WebSearchConfig): List<AgentTool> = buildList {
         if (configProvider().provider != WebSearchProvider.NONE) add(searchTool(configProvider))
+        if (!allowPages) return@buildList
         val pages = WebPageTools(httpClient)
         add(pages.fetch)
         add(pages.readMore)

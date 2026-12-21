@@ -398,42 +398,47 @@ class MainActivity : ComponentActivity() {
             entryProvider = entryProvider {
                 entry<Route.Chat> {
                     chatDrawer {
-                        if (activeGroup != null) {
-                            androidx.compose.runtime.key(activeGroup.id) {
-                                com.henry.dalapp.feature.chat.GroupChatScreen(
-                                    thread = activeGroup, activity = groupActivity[activeGroup.id], candidates = availableGroupMembers,
-                                    groups = groups, onOpenDrawer = { scope.launch { drawerState.open() } },
-                                    onDeleted = { if (selectedGroup == activeGroup.id) selectedGroup = null },
-                                )
-                            }
-                        } else if (activeHost != null) {
-                            androidx.compose.runtime.key(activeHost.key) {
-                                if (device != null) com.henry.dalapp.feature.chat.HostedChatScreen(
-                                    fleet = fleet, sshId = device.sshId, assistantId = activeHost.assistant,
-                                    onOpenDrawer = { scope.launch { drawerState.open() } },
-                                    onOpenProviders = { shell.navigate(Route.Presets) }, onDeleted = { hosted = null },
-                                    onOpenRecipient = openRecipient,
-                                ) else Box(androidx.compose.ui.Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
-                                    androidx.compose.material3.TextButton(onClick = { scope.launch { drawerState.open() } }) {
-                                        androidx.compose.material3.Text(stringResource(R.string.host_offline))
+                        androidx.compose.runtime.key(activeHost?.key, activeGroup?.id,
+                            chatState.currentConversation?.id.takeIf { activeHost == null && activeGroup == null }) {
+                            com.henry.dalapp.feature.chat.ChatMediaHost(chat.speech) {
+                                if (activeGroup != null) {
+                                    androidx.compose.runtime.key(activeGroup.id) {
+                                        com.henry.dalapp.feature.chat.GroupChatScreen(
+                                            thread = activeGroup, activity = groupActivity[activeGroup.id], candidates = availableGroupMembers,
+                                            groups = groups, onOpenDrawer = { scope.launch { drawerState.open() } },
+                                            onDeleted = { if (selectedGroup == activeGroup.id) selectedGroup = null },
+                                        )
                                     }
+                                } else if (activeHost != null) {
+                                    androidx.compose.runtime.key(activeHost.key) {
+                                        if (device != null) com.henry.dalapp.feature.chat.HostedChatScreen(
+                                            fleet = fleet, sshId = device.sshId, assistantId = activeHost.assistant,
+                                            onOpenDrawer = { scope.launch { drawerState.open() } },
+                                            onOpenProviders = { shell.navigate(Route.Presets) }, onDeleted = { hosted = null },
+                                            onOpenRecipient = openRecipient, speech = chat.speech,
+                                        ) else Box(androidx.compose.ui.Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                                            androidx.compose.material3.TextButton(onClick = { scope.launch { drawerState.open() } }) {
+                                                androidx.compose.material3.Text(stringResource(R.string.host_offline))
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    fun displayedChat() = chatState.currentConversation?.id?.takeIf {
+                                        chatState.ready && nav.current == Route.Chat && hosted == null && selectedGroup == null &&
+                                            notificationTarget == null && !drawerState.isOpen && chat.isSelected(it)
+                                    }
+                                    val chatId = displayedChat()
+                                    LifecycleResumeEffect(chatId) {
+                                        // Recheck after onNewIntent: the prior composition may still show the old
+                                        // transcript while Room loads the selected assistant.
+                                        if (chatId != null && chatId == displayedChat()) taskNotifications.chatOpened(chatId)
+                                        onPauseOrDispose { }
+                                    }
+                                    LocalChatEntry(chat, chatState, shell,
+                                        onOpenDrawer = { scope.launch { drawerState.open() } },
+                                        onCreateAssistant = openCreate, onOpenConversation = openRecipient)
                                 }
                             }
-                        } else {
-                            fun displayedChat() = chatState.currentConversation?.id?.takeIf {
-                                chatState.ready && nav.current == Route.Chat && hosted == null && selectedGroup == null &&
-                                    notificationTarget == null && !drawerState.isOpen && chat.isSelected(it)
-                            }
-                            val chatId = displayedChat()
-                            LifecycleResumeEffect(chatId) {
-                                // Recheck after onNewIntent: the prior composition may still show the old
-                                // transcript while Room loads the selected assistant.
-                                if (chatId != null && chatId == displayedChat()) taskNotifications.chatOpened(chatId)
-                                onPauseOrDispose { }
-                            }
-                            LocalChatEntry(chat, chatState, shell,
-                                onOpenDrawer = { scope.launch { drawerState.open() } },
-                                onCreateAssistant = openCreate, onOpenConversation = openRecipient)
                         }
                     }
                 }

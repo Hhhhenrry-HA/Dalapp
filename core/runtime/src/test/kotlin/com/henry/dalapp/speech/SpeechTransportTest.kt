@@ -149,14 +149,95 @@ class SpeechTransportTest {
         assertFalse(error.toString().contains("test-key"))
     }
 
+    @Test fun generatesStandaloneVoiceUsingEachProviderFormatAndStyle() = runBlocking {
+        val requests = ConcurrentLinkedQueue<Incoming>()
+        val wav = "RIFF0000WAVE${"0".repeat(40)}"
+        val mp3 = "ID3${"0".repeat(16)}"
+        withServer({ exchange ->
+            requests += exchange.record()
+            if (exchange.requestURI.path == "/v1/tts") exchange.reply(200, mp3, "audio/mpeg")
+            else exchange.reply(200, wav, "audio/wav")
+        }) { base ->
+            val openAi = TtsConfig(TtsProvider.OPENAI, base, "test-key")
+            val fish = TtsConfig(TtsProvider.FISH_AUDIO, base, "test-key", voiceId = "configured")
+            assertEquals(setOf("mp3", "wav"), openAi.voiceFormats)
+            assertEquals(0.25..4.0, openAi.voiceSpeedRange)
+            assertEquals(wav, generateVoice(openAi, "Read this", null, 0.75, "Warmly", "wav").decodeToString())
+            assertEquals(mp3, generateVoice(fish, "Read this", "requested", 1.25, "Warmly", "mp3").decodeToString())
+        }
+        val openAi = requests.remove()
+        assertEquals("audio/wav", openAi.accept)
+        assertEquals(buildJsonObject {
+            put("input", "Read this")
+            put("model", "gpt-4o-mini-tts")
+            put("voice", "alloy")
+            put("response_format", "wav")
+            put("speed", 0.75)
+            put("instructions", "Warmly")
+        }, Json.parseToJsonElement(openAi.body))
+        val fish = requests.remove()
+        assertEquals("audio/mpeg", fish.accept)
+        assertEquals(buildJsonObject {
+            put("text", "[Warmly] Read this")
+            put("reference_id", "requested")
+            put("format", "mp3")
+            put("prosody", buildJsonObject { put("speed", 1.25) })
+        }, Json.parseToJsonElement(fish.body))
+    }
+
+    @Test fun invalidOptionsAndUnsupportedModelsDoNotSendSpeechRequests() = runBlocking {
+        val calls = AtomicInteger()
+        withServer({ exchange ->
+            calls.incrementAndGet()
+            exchange.reply(500, "Unexpected request")
+        }) { base ->
+            val unconfigured = TtsConfig(TtsProvider.OPENAI, base)
+            val openAi = unconfigured.copy(apiKey = "test-key")
+            val fish = openAi.copy(provider = TtsProvider.FISH_AUDIO, voiceId = "configured")
+            val unsupported = openAi.copy(model = "tts-1-hd")
+
+            suspend fun reject(config: TtsConfig, error: SpeechError = SpeechError.INVALID_ARGUMENTS,
+                text: String = "Hello", voice: String? = null, speed: Double? = null,
+                instructions: String? = null, format: String = "mp3",
+            ) {
+                val failure = runCatching { generateVoice(config, text, voice, speed, instructions, format) }
+                assertEquals(error, (failure.exceptionOrNull() as SpeechException).error)
+            }
+
+            assertFalse(unconfigured.canChangeVoice)
+            assertFalse(unconfigured.canChangeSpeed)
+            assertTrue(openAi.canChangeVoice)
+            assertTrue(openAi.canChangeSpeed)
+            assertFalse(unsupported.canChangeInstructions)
+            reject(unconfigured, SpeechError.NOT_CONFIGURED)
+            reject(TtsConfig(TtsProvider.SYSTEM), SpeechError.NOT_CONFIGURED)
+            reject(openAi, voice = "  ")
+            reject(openAi, speed = 0.1)
+            reject(openAi, format = "opus")
+            reject(fish, instructions = "Quietly] [Whisper")
+            reject(unsupported, instructions = "Whisper")
+            reject(unsupported, speed = Double.NaN)
+            reject(unsupported, text = "X".repeat(MAX_VOICE_TEXT_CHARS + 1))
+        }
+        assertEquals(0, calls.get())
+    }
+
+    @Test fun rejectsAudioThatDoesNotMatchTheRequestedFormat() = runBlocking {
+        withServer({ exchange -> exchange.reply(200, "ID3${"0".repeat(32)}", "application/octet-stream") }) { base ->
+            val config = TtsConfig(TtsProvider.FISH_AUDIO, base, "test-key", voiceId = "configured")
+            val result = runCatching { generateVoice(config, "Hello", null, null, null, "wav") }
+            assertEquals(SpeechError.INVALID_RESPONSE, (result.exceptionOrNull() as SpeechException).error)
+        }
+    }
+
     private data class Incoming(
         val path: String, val query: String?, val authorization: String?, val type: String?,
-        val model: String?, val body: String,
+        val model: String?, val body: String, val accept: String?,
     )
 
     private fun HttpExchange.record() = Incoming(
         requestURI.path, requestURI.query, requestHeaders.getFirst("Authorization"), requestHeaders.getFirst("Content-Type"),
-        requestHeaders.getFirst("model"), requestBody.readBytes().decodeToString(),
+        requestHeaders.getFirst("model"), requestBody.readBytes().decodeToString(), requestHeaders.getFirst("Accept"),
     )
 
     private fun HttpExchange.reply(code: Int, text: String, type: String = "application/json") {

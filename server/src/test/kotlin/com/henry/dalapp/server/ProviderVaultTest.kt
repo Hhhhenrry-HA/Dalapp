@@ -72,6 +72,7 @@ class ProviderVaultTest {
         sql(root) { db ->
             db.createStatement().use {
                 it.execute("DROP TABLE provider_vault")
+                it.dropSchema8Tables()
                 it.execute("PRAGMA user_version=5")
                 it.execute("INSERT INTO sharing VALUES ('sync','revoked',9,NULL)")
             }
@@ -101,7 +102,7 @@ class ProviderVaultTest {
         val mcp = """{"id":"m","name":"gateway","url":"https://example.org","headers":{"Authorization":"$secret"}}"""
         ServerStore(root).use { it.share("sync", "a", 1, payload, emptySet()) }
         sql(root) { db ->
-            db.createStatement().use { it.execute("PRAGMA user_version=6") }
+            db.createStatement().use { it.dropSchema8Tables(); it.execute("PRAGMA user_version=6") }
             db.prepareStatement("UPDATE device SET token=?").use { it.setString(1, token); it.executeUpdate() }
             db.prepareStatement("INSERT INTO sharing VALUES ('mcp','m',4,?)").use { it.setString(1, mcp); it.executeUpdate() }
         }
@@ -118,11 +119,42 @@ class ProviderVaultTest {
         }
     }
 
+    @Test fun `schema 7 migration preserves previous credentials and grants no service by default`() {
+        val root = folder.newFolder().toPath()
+        val token = java.util.UUID.randomUUID().toString()
+        ServerStore(root).use { store ->
+            store.pair(token)
+            store.share("sync", "a", 1, payload, emptySet())
+        }
+        val key = Files.readAllBytes(root.resolve(ProviderVault.KEY_FILE))
+        sql(root) { db -> db.createStatement().use { it.dropSchema8Tables(); it.execute("PRAGMA user_version=7") } }
+        ServerStore(root).use { store ->
+            val config = store.config()
+            assertTrue(config.services.isEmpty())
+            assertEquals(token, config.token)
+            assertEquals(secret, config.providers.getValue("a").item?.apiKey)
+            assertArrayEquals(key, Files.readAllBytes(root.resolve(ProviderVault.KEY_FILE)))
+            store.share("service", "search", 1, """{"search":{"provider":"EXA","apiKey":"$secret"}}""", emptySet())
+            assertFilesDoNotContainSecret(root)
+        }
+        ServerStore(root).use { store ->
+            assertEquals(secret, store.config().services.getValue("search").item?.search?.apiKey)
+            store.share("service", "search", 2, null, emptySet())
+            assertFilesDoNotContainSecret(root)
+        }
+        ServerStore(root).use { store -> assertEquals(Revision<Nothing>(2L, null), store.config().services.getValue("search")) }
+    }
+
     private fun assertFilesDoNotContainSecret(root: Path) {
         for (name in listOf("server.sqlite", "server.sqlite-wal", "server.sqlite-journal")) {
             val path = root.resolve(name)
             assertFalse(Files.exists(path) && Files.readAllBytes(path).toString(ISO_8859_1).contains(secret))
         }
+    }
+
+    private fun java.sql.Statement.dropSchema8Tables() {
+        execute("DROP TABLE generated_media_block")
+        execute("DROP TABLE generated_media")
     }
 
     private fun sql(root: Path, action: (Connection) -> Unit) {

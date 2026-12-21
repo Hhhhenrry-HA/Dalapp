@@ -50,6 +50,10 @@ internal fun Connection.historyTail(owner: String): String = query(
     "SELECT id FROM messages WHERE owner=? AND journal='' ORDER BY seq DESC LIMIT 1", owner,
 ) { it.getString(1) }.singleOrNull().orEmpty()
 
+internal fun Connection.historySequence(owner: String, messageId: String): Long? = query(
+    "SELECT seq FROM messages WHERE owner=? AND id=? AND journal=''", owner, messageId,
+) { it.getLong(1) }.singleOrNull()
+
 internal enum class ClearHistoryResult { CLEARED, STALE, BUSY }
 
 /** Never parse or replay the old provider payload. The receipt and new cursor commit with the deletion. */

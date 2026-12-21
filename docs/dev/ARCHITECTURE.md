@@ -2,6 +2,11 @@
 
 本文描述当前开发工作区，不是已发布 APK 的功能清单。发布和验证范围见[进度记录](STATUS.md)，后续方向见[蓝图](BLUEPRINT.md)。
 
+## Android 系统集成（2026-12-21）
+
+- [决策 #129](DECISIONS.md#129-android-系统入口2026-12-21)。`app/integration` 负责 Android 协议与系统授权；`SystemEntry` 解析 Intent、校验临时读取权，`MainActivity` 的冷启动与前台交接共用 `IncomingDialog`。选中文字单独使用可返回结果的 Activity。`SystemTarget` 从手机助手、已配对设备和群快照派生；外部输入不写独立聊天历史。`SystemDraftInbox` 只保留尚未交接的请求，消费后由原编辑器管理。群草稿随群而不是可见页面存活，删除群时丢弃未发送附件。
+- 系统助理和悬浮入口共用 `QuickAssistantPanel`。`RemoteInput` 与面板通过 `sendQuick` 进入 `LocalChat`，沿用运行互斥、权限、前台服务与消息提交路径。`WorkspaceDocumentsProvider` 只向系统文件选择器提供只读目录，`WorkspaceAccess` 绑定授权代次和目录身份，导入则与应用内文件选择复用 `importWorkspaceFile`。
+
 ## 项目群聊（2026-12-21）
 
 - [交互和上下文规则](DECISIONS.md#116-项目群聊与点名回应2026-12-20)。`GroupHistory` 在手机和服务器共用同一套事件校验。`GroupStore` 复用隐藏 Room 日志：`group:` 保存公开事件，`group-work:` 保存按群、成员和可见历史末尾定位的本机工作，`group-pending:` 仅供本机核对远端任务，不随备份迁移。群内搜索只读公开事件。

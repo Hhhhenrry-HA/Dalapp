@@ -1,6 +1,5 @@
 package com.henry.dalapp.feature.chat
 
-import com.henry.dalapp.agent.isDelegationEvent
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -1026,7 +1025,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                             HostedAttachmentNotice()
                         }
                     }
-                    MessageRole.NOTICE -> if (row.isDelegationEvent) DelegationDivider(row) else NoticeBanner(row,
+                    MessageRole.NOTICE -> NoticeBanner(row,
                         question.takeIf { canChange && row.isError && row.id == rows.lastOrNull()?.id },
                         onRetry = { regenerate = it }, onEdit = { editing = it })
                     MessageRole.CHECKPOINT -> CheckpointDividerCard(row)

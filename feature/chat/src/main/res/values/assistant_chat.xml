@@ -1,9 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="continuation_pending">有 %1$d 组委托等待自动跟进。取消后仍会收到结果。</string>
+    <string name="continuation_pending">%1$d 组委托将自动跟进。取消跟进仍可收到结果。</string>
     <string name="continuation_cancel">取消全部跟进</string>
-    <string name="continuation_started">继续处理委托结果</string>
-    <string name="communication_returned">已收到委托结果 · %1$s</string>
     <string name="communication_title">助手通讯</string>
     <string name="communication_error">无法读取通讯记录，请刷新重试。</string>
     <string name="communication_empty">还没有接手过其他助手的委托。</string>
@@ -42,24 +40,23 @@
     <string name="chat_search_assistant">助手 · %1$s</string>
     <string name="assistant_delegate_status_action">查看委托进度</string>
     <string name="assistant_list_action">查看助手列表</string>
-    <string name="assistant_delegated_to">已委托 %1$s</string>
-    <string name="assistant_delegate_queued">待接手</string>
+    <string name="assistant_delegate_queued">等待开始</string>
     <string name="assistant_delegate_running">进行中</string>
-    <string name="assistant_delegate_approval">等待确认</string>
+    <string name="assistant_delegate_approval">待你确认</string>
     <string name="assistant_delegate_succeeded">已完成</string>
     <string name="assistant_delegate_failed">未完成</string>
     <string name="assistant_delegate_interrupted">已中断</string>
     <string name="assistant_delegate_stopped">已停止</string>
     <string name="assistant_delegate_unknown">暂无进度记录</string>
-    <string name="assistant_delegate_open">打开接手助手</string>
-    <string name="assistant_delegate_review">前往确认</string>
-    <string name="assistant_delegate_result">查看结果</string>
+    <string name="assistant_delegate_request">助手请求使用工具。查看详情后可允许或拒绝。</string>
+    <string name="assistant_delegate_review">查看工具请求</string>
+    <string name="assistant_delegate_result">查看完整结果</string>
     <string name="assistant_delegate_confirm_title">委托给 %1$s</string>
     <string name="assistant_delegate_resume">需要跟进的委托全部结束后，发起助手会自动继续处理，可能产生额外的模型费用。</string>
     <string name="assistant_delegate_collect">结果会交回发起助手，不会因此自动调用模型。</string>
     <string name="assistant_delegate_confirm_task">任务：%1$s</string>
-    <string name="assistant_delegate_confirm_auto">接手助手使用自动模式。允许委托后，它可以直接在已授权设备上执行命令或修改文件。</string>
-    <string name="assistant_delegate_confirm_ask">接手助手使用询问模式。需要确认的操作会在它的对话中等你处理。</string>
+    <string name="assistant_delegate_confirm_auto">自动模式：允许委托后，对方可在已授权设备上执行命令或修改文件。</string>
+    <string name="assistant_delegate_confirm_ask">询问模式：需要你批准时，委托卡会显示请求。</string>
     <string name="local_tasks_assigned_assistant">执行助手：%1$s</string>
     <string name="local_tasks_assistant_unavailable">执行助手不可用</string>
 </resources>

@@ -44,6 +44,16 @@ class ToolTimelineTest {
         assertEquals("persona.md", group.steps[0].target())
     }
 
+    @Test fun automaticDelegationEventsSeparateToolRoundsWithoutAddingChatRows() {
+        val received = AgentMessage(role = MessageRole.NOTICE, id = com.henry.dalapp.agent.delegationResultId("task"))
+        val resumed = received.copy(id = com.henry.dalapp.agent.delegationResumeId("group"))
+        val next = batch.copy(id = "next")
+        val warning = AgentMessage(role = MessageRole.NOTICE, isError = true)
+        val timeline = ToolTimeline(listOf(batch, result, received, resumed, next, warning))
+        assertEquals(listOf(batch, next, warning), timeline.rows)
+        assertEquals(next.id, timeline.anchor(next.id))
+    }
+
     @Test fun visibleContentAndUnpairedReceiptsAreNeverAbsorbed() {
         for (boundary in listOf(AgentMessage(role = MessageRole.USER), AgentMessage(role = MessageRole.NOTICE),
             AgentMessage(role = MessageRole.CHECKPOINT), batch.copy(id = "text", content = "explanation"),

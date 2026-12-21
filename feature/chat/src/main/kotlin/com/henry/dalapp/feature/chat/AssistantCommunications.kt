@@ -25,16 +25,6 @@ internal fun ContinuationBar(count: Int, enabled: Boolean, cancel: () -> Unit) {
 }
 
 @Composable
-internal fun DelegationDivider(message: AgentMessage) {
-    val title = remember(message) {
-        if (message.isDelegationResume) null else message.delegationResultTitle()
-    }
-    Text(if (message.isDelegationResume) stringResource(R.string.continuation_started)
-        else stringResource(R.string.communication_returned, title.orEmpty()),
-        Modifier.padding(vertical = 6.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-}
-
-@Composable
 internal fun CommunicationsDialog(
     list: suspend () -> List<Communication>, load: suspend (String) -> List<AgentMessage>, close: () -> Unit,
 ) {

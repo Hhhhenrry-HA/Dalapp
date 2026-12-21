@@ -1,6 +1,5 @@
 package com.henry.dalapp.feature.chat
 
-import com.henry.dalapp.agent.isDelegationEvent
 
 import com.henry.dalapp.ui.chat.ChatNotice
 import com.henry.dalapp.ui.chat.GeneratingIndicator
@@ -491,7 +490,7 @@ fun ChatScreen(
 
                                         MessageRole.CHECKPOINT -> CheckpointDividerCard(message = msg)
 
-                                        MessageRole.NOTICE -> if (msg.isDelegationEvent) DelegationDivider(msg) else {
+                                        MessageRole.NOTICE -> {
                                             val question = if (msg.isError && index == displayMessages.lastIndex) {
                                                 displayMessages.ownerQuestionBefore(index)
                                             } else null

@@ -47,7 +47,6 @@ private const val RESULT_HEADER = "[助手委托结果]"
 private const val RESUME_HEADER = "[委托续办]"
 private val headers = listOf(DELEGATION_HEADER, RESULT_HEADER, RESUME_HEADER)
 private fun AgentMessage.eventData() = AgentJson.parseToJsonElement(content) as JsonObject
-fun AgentMessage.delegationResultTitle() = (eventData()["title"] as JsonPrimitive).content
 
 /** Keep the turn boundary even after the user deletes the original question. */
 fun AgentMessage.withoutDelegationQuestion(questionId: String): String? {

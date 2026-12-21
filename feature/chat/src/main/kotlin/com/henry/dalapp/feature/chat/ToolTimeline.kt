@@ -1,6 +1,7 @@
 package com.henry.dalapp.feature.chat
 
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.isDelegationEvent
 import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.DeliveryPrelude
 import com.henry.dalapp.agent.MessageRole
@@ -40,6 +41,11 @@ private class CommittedTimeline(history: List<AgentMessage>) {
                 continue
             }
             val message = history[i++]
+            // Keep automatic follow-up boundaries in history, not as actionable-looking chat rows.
+            if (message.role == MessageRole.NOTICE && message.isDelegationEvent) {
+                group = null
+                continue
+            }
             if (receipts.isAttached(message)) continue
             val delivered = DeliverResponseProtocol.deliveredBodyOrNull(message, receipts)
             if (delivered != null) deliveredBodies[message.id] = delivered

@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -43,7 +44,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 /** 聊天回复的 Markdown 渲染。解析结果按文本缓存，流式输出时每次增量重解析。 */
 @Composable
@@ -76,16 +79,18 @@ private fun MdBlockView(block: MdBlock, color: Color) {
 
         is MdBlock.Paragraph -> InlineText(block.text, typo.bodyLarge, color)
         is MdBlock.CodeBlock -> CodeBlockView(block)
-        is MdBlock.Quote -> Row(modifier = Modifier.height(IntrinsicSize.Min)) {
-            Box(
-                Modifier
-                    .width(3.dp)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(MaterialTheme.colorScheme.outlineVariant),
-            )
-            Spacer(Modifier.width(10.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        is MdBlock.Quote -> Box {
+            // Match the laid-out height: a table can wrap differently at the actual viewport width.
+            Row(Modifier.matchParentSize()) {
+                Box(
+                    Modifier
+                        .width(3.dp)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(MaterialTheme.colorScheme.outlineVariant),
+                )
+            }
+            Column(Modifier.padding(start = 13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (b in block.blocks) MdBlockView(b, MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -188,23 +193,60 @@ private fun CodeBlockView(block: MdBlock.CodeBlock) {
 @Composable
 private fun TableView(block: MdBlock.Table, color: Color) {
     val typo = MaterialTheme.typography
+    val colors = MaterialTheme.colorScheme
+    val rows = remember(block) { listOf(block.header) + block.rows }
+    val columnCount = block.header.size
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = colors.surfaceContainerLow,
     ) {
-        Column(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-            val rows = listOf(block.header) + block.rows
-            rows.forEachIndexed { r, row ->
-                Row(
-                    modifier = if (r == 0) Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh) else Modifier,
-                ) {
+        Layout(
+            // Scroll removes the maximum width but preserves the viewport as the minimum.
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            content = {
+                Box(Modifier.background(colors.surfaceContainerHigh))
+                rows.forEachIndexed { r, row ->
                     row.forEach { cell ->
-                        Box(Modifier.width(140.dp).padding(horizontal = 10.dp, vertical = 6.dp)) {
+                        Box(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
                             InlineText(cell, if (r == 0) typo.labelLarge else typo.bodyMedium, color)
                         }
                     }
                 }
-                if (r < rows.lastIndex) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                repeat(rows.lastIndex) { HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.5f)) }
+            },
+        ) { measurables, constraints ->
+            val preferred = IntArray(columnCount)
+            repeat(rows.size * columnCount) { index ->
+                val column = index % columnCount
+                preferred[column] = maxOf(preferred[column], measurables[index + 1].maxIntrinsicWidth(Constraints.Infinity))
+            }
+            // Keep at least a few words of prose visible per column before requiring a swipe.
+            val readableWidth = 64.sp.toPx().roundToInt() + 2 * 10.dp.roundToPx()
+            val viewport = constraints.minWidth.takeIf { it > 0 } ?: preferred.sum()
+            val widths = markdownTableColumnWidths(preferred, viewport, readableWidth)
+            val tableWidth = maxOf(widths.sum(), constraints.minWidth)
+            val cells = List(rows.size * columnCount) { index ->
+                measurables[index + 1].measure(Constraints.fixedWidth(widths[index % columnCount]))
+            }
+            val heights = IntArray(rows.size)
+            cells.forEachIndexed { index, cell -> heights[index / columnCount] = maxOf(heights[index / columnCount], cell.height) }
+            val header = measurables.first().measure(Constraints.fixed(tableWidth, heights.first()))
+            val dividers = measurables.drop(cells.size + 1).map { it.measure(Constraints.fixedWidth(tableWidth)) }
+            layout(tableWidth, heights.sum() + dividers.sumOf { it.height }) {
+                header.placeRelative(0, 0)
+                var y = 0
+                for (r in rows.indices) {
+                    var x = 0
+                    for (column in widths.indices) {
+                        cells[r * columnCount + column].placeRelative(x, y)
+                        x += widths[column]
+                    }
+                    y += heights[r]
+                    dividers.getOrNull(r)?.let { divider ->
+                        divider.placeRelative(0, y)
+                        y += divider.height
+                    }
+                }
             }
         }
     }

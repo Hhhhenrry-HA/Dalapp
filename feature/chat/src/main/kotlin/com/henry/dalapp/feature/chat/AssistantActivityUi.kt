@@ -34,6 +34,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -182,38 +183,35 @@ internal fun DelegationCard(
         DelegationStatus.RUNNING, DelegationStatus.SUCCEEDED -> color.primary
         else -> color.onSurfaceVariant
     }
-    var showResult by rememberSaveable { mutableStateOf(false) }
+    var showResult by rememberSaveable(receipt.id) { mutableStateOf(false) }
+    var overflow by remember(result) { mutableStateOf(false) }
     val name = record?.targetName ?: receipt.assistant
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), color = color.surfaceContainerLow) {
-        Column(Modifier.padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 2.dp),
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.CallSplit, contentDescription = null, modifier = Modifier.size(20.dp), tint = statusColor)
-                Column {
-                    Text(stringResource(R.string.assistant_delegated_to, name), style = MaterialTheme.typography.labelMedium,
-                        color = color.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(receipt.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.CallSplit, contentDescription = null, modifier = Modifier.size(18.dp), tint = statusColor)
+                Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                 Text(stringResource(status?.labelRes() ?: R.string.assistant_delegate_unknown),
                     style = MaterialTheme.typography.labelMedium, color = statusColor)
-                if (progress != null) Text(stringResource(R.string.plan_count, progress.done, progress.total),
-                    style = MaterialTheme.typography.labelMedium, color = color.onSurfaceVariant)
             }
+            Text(receipt.title, style = MaterialTheme.typography.bodyMedium, color = color.onSurfaceVariant)
+            if (progress != null) Text(stringResource(R.string.plan_count, progress.done, progress.total),
+                style = MaterialTheme.typography.labelMedium, color = color.onSurfaceVariant)
             if (progress != null) LinearProgressIndicator(
                 progress = { progress.done.toFloat() / progress.total }, modifier = Modifier.fillMaxWidth(), color = statusColor,
             )
             if (result.isNotBlank()) Text(result, style = MaterialTheme.typography.bodyMedium,
-                maxLines = 3, overflow = TextOverflow.Ellipsis)
+                maxLines = 3, overflow = TextOverflow.Ellipsis, onTextLayout = { overflow = it.hasVisualOverflow })
             MessageAttachmentsView(record?.images.orEmpty(), alignEnd = false, onSaveImage = onSaveImage)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (status == DelegationStatus.APPROVAL) {
+                Text(stringResource(R.string.assistant_delegate_request), style = MaterialTheme.typography.bodyMedium)
                 TextButton(onClick = { onOpen(receipt.assistantId) }) {
-                    Text(stringResource(if (status == DelegationStatus.APPROVAL) R.string.assistant_delegate_review else R.string.assistant_delegate_open))
+                    Text(stringResource(R.string.assistant_delegate_review))
                 }
-                if (result.isNotBlank()) TextButton(onClick = { showResult = true }) {
-                    Text(stringResource(R.string.assistant_delegate_result))
-                }
+            } else if (overflow) TextButton(onClick = { showResult = true }) {
+                Text(stringResource(R.string.assistant_delegate_result))
             }
         }
     }

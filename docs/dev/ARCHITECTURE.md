@@ -8,6 +8,8 @@
 
 | 用户操作 | 共用实现 | 归属和失败处理 |
 |---|---|---|
+| 排列助手 | `AssistantSidebarOrder`、`AppPreferencesStore` | 顺序属于手机用户，DataStore 按本机 ID 或服务器与助手组合 ID 持久化。首次用旧置顶和名称顺序初始化。按完整名单清除已删除项；离线保留缓存。便携备份只投影手机助手相对次序，不导出 VPS 标识。|
+| 同意或拒绝工具 | `HostFleet`、`DalappConnectionPool`、`HostedSession` | 审批保留连接写入租约和配对检查，绕开普通设备写队列。原子预留同绑定空闲 RPC 通道，否则用独立控制通道。保留聊天长轮询，匹配运行与审批编号才应用确认；不以旧订阅响应覆盖确认，下一次新审批正常显示。|
 | 切换、编辑、定时任务、文件 | `FloatingTopBar`、`AssistantTopBarActions`、`WorkspaceContent` | 手机实时读取；VPS 刷新走连接，浏览与编辑绑定设备、助手和相对路径。写入检查原版本，导入不覆盖同名文件。|
 | ＋、相册、拍照、文件、语音、系统分享 | `ChatComposer`、`ComposerMedia`、`SystemDraftInbox` | 权限与采集留在手机。`HostedOutbox` 按目标在不参与备份的私有目录保存草稿；先导入再发送，上传可取消，结果不明先查运行。|
 | 发送及读取附件 | `HostFleet.uploadAttachments`、`ServerUploads`、`TurnAttachmentTool` | 按助手和运行暂存，逐块确认并核对完整摘要；入库与问题同事务。群聊只允许当前活跃运行读取本次获准的输入，公共交付接口不提供群输入。工作区导入独立消费暂存。|

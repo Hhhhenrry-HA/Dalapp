@@ -1,6 +1,12 @@
 # 当前状态
 
-最后更新于 2026-12-21（手机与 VPS 助手对等开发分支）
+最后更新于 2026-12-21（审批响应与助手列表）
+
+## 2026-12-21 · 审批响应与界面减法（`dev/assistant-parity`）
+
+- 已实施[决策 #133](DECISIONS.md#133-找人靠顺序聊天看状态2026-12-21)。手机和 VPS 共用手动顺序与单行顶栏；设备管理只在尝试删除配对连接时解释限制。精简创建、记忆、技能、工作区、语音与答复设置文案。
+- [云端验证](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50801272226) 代码 `4eaa40e5141b3a19754c2f0effe71fd04a1298b3`：WebView 通知、Debug 和未签名 Release 通过，[JUnit](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50801272226/artifacts/17438885317) 122 组 719 项，失败、错误和跳过均为 0。[Debug 包](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50801272226/artifacts/17438635850)。
+- 已验证并发通道复用、旧审批响应保护和真实 Linux Shell 回执先于下一轮模型回答。尚未实测用户设备耗时；下一步用独立测试服务器对比批准至结果的延迟、重连后顺序与大字体布局。未合并、未发布、未连接或更新线上 VPS。
 
 ## 2026-12-21 · 两端助手聊天（`dev/assistant-parity`，未合并、未发布、未更新线上 VPS）
 

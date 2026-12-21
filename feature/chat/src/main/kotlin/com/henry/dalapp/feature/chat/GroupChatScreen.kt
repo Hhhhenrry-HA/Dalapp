@@ -94,6 +94,8 @@ fun GroupChatScreen(
     groups: GroupChat,
     onOpenDrawer: () -> Unit,
     onDeleted: () -> Unit,
+    systemDraft: SystemDraft? = null,
+    onSystemDraftConsumed: (String) -> Unit = {},
 ) {
     val profile = thread.profile
     val events = thread.events
@@ -138,6 +140,12 @@ fun GroupChatScreen(
                 draft.importing = false
             }
         }
+    }
+    LaunchedEffect(systemDraft?.id) {
+        val offered = systemDraft ?: return@LaunchedEffect
+        if (offered.text.isNotBlank()) input = if (input.text.isBlank()) TextFieldValue(offered.text) else TextFieldValue(input.text + "\n" + offered.text)
+        if (offered.files.isNotEmpty()) importPicked(offered.files)
+        onSystemDraftConsumed(offered.id)
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), importPicked)
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), importPicked)

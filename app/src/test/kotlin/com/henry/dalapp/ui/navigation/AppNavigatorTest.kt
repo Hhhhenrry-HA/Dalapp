@@ -74,7 +74,7 @@ class AppNavigatorTest {
         val pages = settingsSections.flatMap { section -> section.entries.map { it.destination } }
         assertEquals(pages.distinct(), pages)
         val expected = setOf(Route.Presets, Route.MemoryPersona, Route.ImageGeneration, Route.Speech,
-            Route.DeliverResponse, Route.WebSearch, Route.Skills, Route.Mcp, Route.Diagnostics, Route.Backup, Route.Appearance, Route.TaskAlerts)
+            Route.DeliverResponse, Route.WebSearch, Route.Skills, Route.Mcp, Route.Diagnostics, Route.Backup, Route.Appearance, Route.TaskAlerts, Route.SystemIntegration)
         assertEquals(expected, pages.toSet())
         fun group(route: Route) = settingsSections.single { it.entries.any { entry -> entry.destination == route } }.title
         assertEquals("多媒体", group(Route.ImageGeneration))

@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
+import com.henry.dalapp.integration.ReplyNotifications
 import com.henry.dalapp.session.TaskAlerts
 import com.henry.dalapp.ui.navigation.TASK_RUN_NOTIFICATION_PREFIX
 import java.security.MessageDigest
@@ -43,6 +44,14 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
     private val _appVisible = MutableStateFlow(false)
     val appVisible = _appVisible.asStateFlow()
 
+    private val replies = ReplyNotifications(app, manager, NOTICE_ID)
+    val replyEnabled = replies.enabled
+    @Synchronized fun setReplyEnabled(value: Boolean) = replies.setEnabled(value)
+    @Synchronized fun dismissReply(intent: Intent) = replies.dismissed(intent)
+    @Synchronized fun claimReply(intent: Intent) = replies.claim(intent, enabled.value && permitted())
+    @Synchronized fun finishReply(ticket: ReplyNotifications.Ticket, status: Int) = replies.finish(ticket, status)
+    @Synchronized fun expireReply(intent: Intent) = replies.expire(intent)
+
     // Only unanswered requests can outlive a foreground session. Never queue completed turns.
     private data class Waiting(val target: TaskNotificationTarget, val kind: TaskNoticeKind, val eventId: String)
     private val waiting = mutableMapOf<String, Waiting>()
@@ -72,7 +81,11 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
 
     // Do not clear other assistants' unread results, scheduled reminders or unresolved requests.
     @Synchronized fun chatOpened(sessionId: String) {
-        if (appVisible.value) manager.cancel(chatResultTag(sessionId), 0)
+        if (appVisible.value) {
+            val tag = chatResultTag(sessionId)
+            replies.revoke(tag)
+            manager.cancel(tag, NOTICE_ID)
+        }
     }
 
     init {
@@ -94,6 +107,7 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
         prefs.edit().putBoolean("enabled", value).apply()
         _enabled.value = value
         if (!value) {
+            replies.revokeAll()
             waiting.clear()
             _reminders.value = emptyList()
             manager.activeNotifications.filter { it.tag?.startsWith(TAG_PREFIX) == true }
@@ -150,7 +164,7 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
             target is TaskNotificationTarget.Local -> R.string.task_notice_local_body
             else -> R.string.task_notice_remote_body
         }
-        val notice = Notification.Builder(app, channel)
+        val builder = Notification.Builder(app, channel)
             .setSmallIcon(android.R.drawable.ic_popup_reminder)
             .setContentTitle(app.getString(title))
             .setContentText(app.getString(body))
@@ -168,9 +182,12 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
                     setStyle(Notification.BigTextStyle().bigText(reminder.detail))
                 }
             }
-            .build()
+        val ticket = if (chatResult && kind == TaskNoticeKind.COMPLETION) {
+            replies.decorate(builder, slot, target.sessionId)
+        } else null
         try {
-            manager.notify(slot, 0, notice)
+            manager.notify(slot, NOTICE_ID, builder.build())
+            if (chatResult) replies.posted(slot, ticket)
             seen[tag] = Unit
             // Persist only opaque tags for outstanding remote requests. A confirmed clear re-arms the slot.
             if (remotePending) prefs.edit().putString(REMOTE_PENDING_SEEN,
@@ -199,7 +216,7 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
             val recent = pendingTags()
             if (tag in recent) prefs.edit().putString(REMOTE_PENDING_SEEN, (recent - tag).joinToString(",")).apply()
         }
-        manager.cancel(tag, 0)
+        manager.cancel(tag, NOTICE_ID)
     }
 
     private fun pendingTags() = prefs.getString(REMOTE_PENDING_SEEN, "").orEmpty().split(',').filter { it.isNotEmpty() }
@@ -255,6 +272,7 @@ internal class TaskNotifications(context: Context) : TaskAlerts {
     }
 
     companion object {
+        private const val NOTICE_ID = 0
         private const val FAILED = "task_failure"
         private const val REMINDERS = "task_reminder"
         private const val CHANGES = "task_change"

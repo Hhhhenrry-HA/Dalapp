@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="quick_assistant_title">快捷助手</string>
+    <string name="quick_assistant_system">系统数字助理</string>
+    <string name="quick_assistant_system_description">用系统助理手势打开快捷面板。不读取当前屏幕或剪贴板。</string>
+    <string name="quick_assistant_default">设为默认数字助理</string>
+    <string name="quick_assistant_default_set">已设为默认数字助理</string>
+    <string name="quick_assistant_role_unavailable">此设备未提供数字助理设置。</string>
+    <string name="quick_assistant_role_denied">未将 Dalapp 设为默认数字助理。</string>
+    <string name="quick_assistant_floating">悬浮助手</string>
+    <string name="quick_assistant_floating_description">在其他应用上方显示。可拖动位置，点按展开，点关闭退出。</string>
+    <string name="quick_assistant_overlay_permission">需要允许 Dalapp 显示在其他应用上方。</string>
+    <string name="quick_assistant_overlay_unavailable">无法开启悬浮助手，请检查悬浮窗权限后重试。</string>
+    <string name="quick_assistant_overlay_notification">悬浮助手已开启</string>
+    <string name="quick_assistant_close">关闭</string>
+    <string name="quick_assistant_expand">展开悬浮助手</string>
+    <string name="quick_assistant_choose">选择会话</string>
+    <string name="quick_assistant_target">%1$s · %2$s</string>
+    <string name="quick_assistant_no_targets">还没有可用会话。请先在 Dalapp 中创建助手。</string>
+    <string name="quick_assistant_load_failed">无法读取会话列表，请打开 Dalapp 重试。</string>
+    <string name="quick_assistant_question">写下你的问题</string>
+    <string name="quick_assistant_draft_too_long">草稿太长，请缩短后再试。</string>
+    <string name="quick_assistant_send">发送问题</string>
+    <string name="quick_assistant_handoff">带草稿继续</string>
+    <string name="quick_assistant_continue">打开完整会话</string>
+    <string name="quick_assistant_sending">正在发送…</string>
+    <string name="quick_assistant_waiting">问题已发送，正在等回复。可打开完整会话处理审批或查看进度。</string>
+    <string name="quick_assistant_not_sent">问题未发送，可带草稿到完整会话继续。</string>
+    <string name="quick_assistant_send_uncertain">无法确认是否已发送，请先到完整会话查看。</string>
+    <string name="quick_assistant_reply_unavailable">未收到可显示的文字回复，请在完整会话中查看。</string>
+    <string name="quick_assistant_reply_failed">无法读取回复，请在完整会话中查看。</string>
+    <string name="quick_assistant_open_failed">无法打开完整会话，请重试。</string>
+    <string name="quick_assistant_copy">复制回复</string>
+    <string name="quick_assistant_copied">已复制回复</string>
+    <string name="quick_assistant_copy_failed">无法复制回复，请重试。</string>
+    <string name="quick_assistant_new_question">再问一个问题</string>
+    <style name="Theme.Dalapp.QuickAssistant" parent="Theme.Dalapp">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowDisablePreview">true</item>
+    </style>
+</resources>

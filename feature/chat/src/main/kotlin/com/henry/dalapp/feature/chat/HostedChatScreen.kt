@@ -74,6 +74,8 @@ fun HostedChatScreen(
     onDeleted: () -> Unit,
     onOpenRecipient: (String) -> Unit,
     speech: ChatSpeech,
+    systemDraft: SystemDraft? = null,
+    onSystemDraftConsumed: (String) -> Unit = {},
 ) {
     val devices by fleet.devices.collectAsStateWithLifecycle()
     val profiles by fleet.profiles.collectAsStateWithLifecycle()
@@ -105,7 +107,7 @@ fun HostedChatScreen(
     val models = remember(device, profiles) { device.models(profiles) }
     val media: ChatMediaLoader = remember(session) { session::mediaFile }
     CompositionLocalProvider(LocalHostedMedia provides media) {
-        HostedContent(session, device, models, onOpenDrawer, onOpenProviders, onOpenRecipient, speech)
+        HostedContent(session, device, models, onOpenDrawer, onOpenProviders, onOpenRecipient, speech, systemDraft, onSystemDraftConsumed)
     }
 }
 
@@ -567,7 +569,15 @@ private fun actionFailure(code: String) = when (code) {
 
 @Composable
 private fun HostedContent(session: HostedSession, device: HostDevice, models: List<HostedModel>, onDrawer: () -> Unit,
-    onProviders: () -> Unit, onOpenRecipient: (String) -> Unit, speech: ChatSpeech) {
+    onProviders: () -> Unit, onOpenRecipient: (String) -> Unit, speech: ChatSpeech,
+    systemDraft: SystemDraft?, onSystemDraftConsumed: (String) -> Unit) {
+    LaunchedEffect(systemDraft?.id) {
+        val offered = systemDraft ?: return@LaunchedEffect
+        if (offered.text.isNotBlank()) session.updateDraft(
+            if (session.draft.isBlank()) offered.text else session.draft + "\n" + offered.text,
+        )
+        onSystemDraftConsumed(offered.id)
+    }
     val pages = session.pages
     val assistant = session.assistant
     val visibleDraft = pages.head?.draft?.takeUnless { pages.hasLater }

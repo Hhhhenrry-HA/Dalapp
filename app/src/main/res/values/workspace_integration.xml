@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="integration_workspace_access">在系统文件中共享</string>
+    <string name="integration_workspace_access_hint">只读共享一个手机工作区。助手记忆、隐藏项和常见密钥文件不会显示。撤销后不能再访问；已读取或缓存的内容无法收回。</string>
+    <string name="integration_workspace_not_shared">未共享任何工作区</string>
+    <string name="integration_workspace_choose_shared">选择要共享的工作区</string>
+    <string name="integration_workspace_share_confirm">开启后，可在系统文件选择器中打开这个工作区。其他应用只能读取你在系统中授权的文件。开启前请检查文件中是否有私密内容。</string>
+    <string name="integration_workspace_allow">开启只读共享</string>
+    <string name="integration_workspace_shared">已共享：%1$s</string>
+    <string name="integration_workspace_shared_unavailable">原共享工作区不可用，可以撤销共享。</string>
+    <string name="integration_workspace_revoke">撤销共享</string>
+    <string name="integration_workspace_revoke_failed">未能保存撤销设置，请重试。</string>
+    <string name="integration_workspace_share_failed">无法开启共享，请确认工作区仍可用后重试。</string>
+    <string name="integration_workspace_provider_title">Dalapp 手机工作区</string>
+    <string name="integration_workspace_listing_limit">此文件夹项目较多，只显示部分项目。</string>
+    <string name="integration_workspace_import">导入手机工作区</string>
+    <string name="integration_workspace_import_count">每次可导入 1–%1$d 个文件。</string>
+    <string name="integration_workspace_import_confirm">导入</string>
+    <string name="integration_workspace_import_hint">选择工作区，将 %1$d 个文件存到根目录。同名文件会自动编号；单个文件最多 %2$d MB，一次最多 %3$d MB。</string>
+    <string name="integration_workspace_import_result">工作区导入结果</string>
+    <string name="integration_workspace_import_summary">已导入 %1$d 个文件，%2$d 个未能导入。</string>
+    <string name="integration_workspace_working">正在处理…</string>
+    <string name="integration_workspace_loading">正在读取手机工作区…</string>
+    <string name="integration_workspace_none">没有可用的手机工作区。</string>
+    <string name="integration_workspace_done">完成</string>
+    <string name="integration_workspace_unnamed_file">导入的文件</string>
+</resources>

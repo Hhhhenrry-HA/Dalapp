@@ -201,6 +201,57 @@ class LocalChat(
     // A pending write keeps only the newest text for its owner. A send joins it before transferring files.
     private val pendingDrafts = mutableMapOf<String, LocalDraft>()
     private val writers = mutableMapOf<String, Job>()
+    private val systemDraftInbox = SystemDraftInbox()
+    private val _systemDrafts = MutableStateFlow<Map<String, SystemDraft>>(emptyMap())
+    val systemDrafts: StateFlow<Map<String, SystemDraft>> = _systemDrafts
+    /** Pending system hand-offs keyed by their destination; navigation consumes them explicitly. */
+    fun pendingSystemDraft(target: String): SystemDraft? = systemDraftInbox.peek(target)
+    fun consumeSystemDraft(target: String, id: String): SystemDraft? =
+        systemDraftInbox.consume(target, id).also { if (it != null) _systemDrafts.value = systemDraftInbox.snapshot() }
+
+    /**
+     * Offers a draft to a destination composer. This only prepares UI state; it never sends.
+     * Existing text or attachments make the offer fail rather than being replaced.
+     */
+    fun offerSystemDraft(draft: SystemDraft): Boolean {
+        if (restored.value != true || draft.target.isBlank() || draft.action !in SYSTEM_DRAFT_ACTIONS) {
+            messages.error.value = "无法交接草稿，请先打开有效的聊天目标。"
+            return false
+        }
+        val hosted = draft.isHostedTarget()
+        val group = draft.isGroupTarget()
+        if (hosted && (draft.files.isNotEmpty() || draft.action != "compose")) {
+            messages.error.value = "VPS 聊天只支持文字草稿。"
+            return false
+        }
+        if (group && draft.action != "compose") {
+            messages.error.value = "群聊只支持文字或附件草稿。"
+            return false
+        }
+        if (!hosted && !group && session.conversations.value.none { it.id == draft.target }) {
+            messages.error.value = "找不到要交接的手机会话。"
+            return false
+        }
+        val localDraft = if (!hosted && !group) {
+            editor(draft.target).also { current ->
+                if (current.saving) {
+                    messages.error.value = "目标聊天正在保存草稿，请稍后重试。"
+                    return false
+                }
+            }
+        } else null
+        if (!systemDraftInbox.offer(draft)) {
+            messages.error.value = "无法交接草稿，请检查目标聊天。"
+            return false
+        }
+        _systemDrafts.value = systemDraftInbox.snapshot()
+        localDraft?.insert(draft.text)
+        if (localDraft != null && draft.files.isNotEmpty()) {
+            addComposerAttachments(localDraft, draft.files)
+        }
+        return true
+    }
+
     private fun persistDraft(snapshot: LocalDraft) {
         val owner = snapshot.owner ?: return
         pendingDrafts[owner] = snapshot
@@ -598,8 +649,24 @@ class LocalChat(
             return
         }
         if (speech.busy) return
-        submit(draft, text.ifBlank { attachments.first().name }, sendingDraft = true) { state, preset, run, env, prelude ->
-            val question = AgentMessage(role = MessageRole.USER, content = text, attachments = attachments)
+        sendQuestion(draft, AgentMessage(role = MessageRole.USER, content = text, attachments = attachments))
+    }
+
+    /** An explicit inline reply has no claim on the composer or its files. Main thread only. */
+    suspend fun quickReply(target: String, text: String, questionId: String): Boolean {
+        if (text.isBlank() || text.length > 16000 || target != activeConvId.value || speech.busy) return false
+        val draft = editor(target)
+        if (draft.saving || draft.imports > 0) return false
+        val saved = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        val job = sendQuestion(draft, AgentMessage(id = questionId, role = MessageRole.USER, content = text.trim()), saved)
+            ?: return false
+        job.invokeOnCompletion { saved.complete(false) }
+        return saved.await()
+    }
+
+    private fun sendQuestion(draft: ChatDraft, question: AgentMessage,
+                             quick: kotlinx.coroutines.CompletableDeferred<Boolean>? = null): Job? {
+        return submit(draft, question.content.ifBlank { question.attachments.first().name }, sendingDraft = quick == null) { state, preset, run, env, prelude ->
             val owner = checkNotNull(draft.owner)
             repo.deliverDelegationResults(owner)
             val history = repo.getMessages(owner)
@@ -609,8 +676,8 @@ class LocalChat(
             currentCoroutineContext().ensureActive()
             validateBeforeSend(state, owner)
             val checkpoint = marker?.let { DalappRepository.PendingSummary(it, history) }
-            val id = repo.saveQuestion(owner, question, preset.id, checkpoint)
-            draft.saved()
+            val id = repo.saveQuestion(owner, question, preset.id, checkpoint, fromComposer = quick == null)
+            if (quick == null) draft.saved() else quick.complete(true)
             id
         }
     }
@@ -662,27 +729,30 @@ class LocalChat(
         sendingDraft: Boolean = false,
         replacement: Pair<String, String>? = null,
         persist: suspend (ChatUiState, ModelPreset, CompactionRun, AssistantWorkspaces, List<AgentMessage>) -> String,
-    ) {
-        val state = currentState() ?: return
-        val owner = state.currentConversation?.takeIf { it.isAssistant }?.id ?: return
-        if (owner != draft.owner) return
-        if (busy(owner)) return messages.toast("这位助手正在处理任务，请稍后再发送。")
+    ): Job? {
+        val state = currentState() ?: return null
+        val owner = state.currentConversation?.takeIf { it.isAssistant }?.id ?: return null
+        if (owner != draft.owner) return null
+        if (busy(owner)) {
+            messages.toast("这位助手正在处理任务，请稍后再发送。")
+            return null
+        }
         val preset = state.activePreset
         if (preset == null || preset.model.isBlank()) {
             messages.error("请先选择可用的模型，再发送消息。")
-            return
+            return null
         }
 
         // Freeze what the user saw before the foreground service, checkpoint or approval can suspend.
         if (state.workspaceStatus == null || state.workspaceStatus != repo.workspaceStatusFor(state.currentConversation)) {
             draft.error = "这位助手的工作区不可用，请重新打开助手。"
-            return
+            return null
         }
         val env = environments.forTurn(owner)
         val release = generation.tryAcquireChatOperation(owner) ?: run {
             env.close()
             draft.error = "另一项操作还在进行，请稍后再发送。"
-            return
+            return null
         }
         if (sendingDraft) removals.commitAttachments(draft)
         if (replacement == null) {
@@ -694,7 +764,7 @@ class LocalChat(
         draft.saving = true
         draft.error = null
         messages.error.value = null
-        scope.launch {
+        return scope.launch {
             turn.job = currentCoroutineContext().job
             var enteredHost = false
             try {

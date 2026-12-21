@@ -264,6 +264,21 @@ class AssistantStorageTest {
         }
     }
 
+    @Test fun inlineReplyLeavesExistingComposerDraftOwnedByEditor() = runTest {
+        val repo = newRepository()
+        val id = repo.ensureAssistant()
+        val draft = LocalDraft(id, "unsent", emptyList())
+        repo.saveDraft(draft)
+        val reply = question("sent from notification")
+        repo.saveQuestion(id, reply, "model", fromComposer = false)
+        repo.completeRun(id)
+        assertEquals(listOf(reply), repo.getMessages(id))
+        assertEquals(draft, repo.loadDrafts().single())
+        repo.saveQuestion(id, question(draft.text), "model")
+        assertTrue(repo.loadDrafts().isEmpty())
+        repo.completeRun(id)
+    }
+
     @Test fun delegatedAdmissionRejectsStaleConfigurationAndCannotOverwriteRunningAssistantOrDraft() = runTest {
         val repo = newRepository()
         val id = repo.ensureAssistant()

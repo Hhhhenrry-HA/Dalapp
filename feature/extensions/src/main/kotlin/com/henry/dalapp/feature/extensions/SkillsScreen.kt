@@ -86,6 +86,7 @@ fun SkillsScreen(
     onGenerate: () -> Unit,
     onBack: () -> Unit,
     isMutating: Boolean,
+    incoming: android.net.Uri? = null, consumed: () -> Unit = {},
 ) {
     var editor by remember { mutableStateOf<SkillEditSession?>(null) }
     var deleting by remember { mutableStateOf<SkillDocument?>(null) }
@@ -93,8 +94,7 @@ fun SkillsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var importFailed by remember { mutableStateOf(false) }
-    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    fun loadMarkdown(uri: android.net.Uri) {
         scope.launch {
             val imported = withContext(Dispatchers.IO) {
                 runCatching {
@@ -102,7 +102,17 @@ fun SkillsScreen(
                     val fileName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                         if (c.moveToFirst()) c.getString(0) else null
                     }.orEmpty()
-                    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: error("unreadable")
+                    val bytes = resolver.openInputStream(uri)?.use { stream ->
+                        val buffer = ByteArray(8192)
+                        val output = java.io.ByteArrayOutputStream()
+                        while (true) {
+                            val n = stream.read(buffer)
+                            if (n < 0) break
+                            require(n > 0 && output.size() + n <= 1024 * 1024)
+                            output.write(buffer, 0, n)
+                        }
+                        output.toByteArray()
+                    } ?: error("unreadable")
                     require(bytes.size <= 1024 * 1024 && 0.toByte() !in bytes)
                     val text = bytes.decodeToString(throwOnInvalidSequence = true)
                     val stem = fileName.substringBeforeLast('.').let { if (it.equals("SKILL", ignoreCase = true)) "" else it }
@@ -115,6 +125,14 @@ fun SkillsScreen(
         }
     }
 
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(::loadMarkdown) }
+    androidx.compose.runtime.LaunchedEffect(incoming) {
+        if (incoming != null) {
+            if (editor == null && !isMutating) loadMarkdown(incoming)
+            else android.widget.Toast.makeText(context, "请先完成当前技能编辑，再重新分享。", android.widget.Toast.LENGTH_LONG).show()
+            consumed()
+        }
+    }
     val opened = editor
     if (opened != null) {
         key(opened) {

@@ -393,6 +393,7 @@ class DalappRepository internal constructor(
         question: AgentMessage,
         presetId: String,
         checkpoint: PendingSummary? = null,
+        fromComposer: Boolean = true,
     ): String = writeMutex.withLock {
         require(question.role == MessageRole.USER && question.delegationSource == null)
         db.withTransaction {
@@ -402,7 +403,7 @@ class DalappRepository internal constructor(
             if (checkpoint != null) appendSummary(conversationId, checkpoint)
             appendDelegationResults(conversationId)
             convDao.appendToHistory(conversationId, question.toEntity(conversationId, 0))
-            local.clearDraft(conversationId)
+            if (fromComposer) local.clearDraft(conversationId)
             local.start(InflightRow(conversationId))
             conversationId
         }

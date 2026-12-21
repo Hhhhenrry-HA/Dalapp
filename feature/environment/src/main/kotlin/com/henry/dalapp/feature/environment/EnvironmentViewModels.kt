@@ -272,37 +272,10 @@ internal class AssistantFiles(
      * 返回最终相对路径，失败返回 null。
      */
     suspend fun importFile(relativeDir: String, displayName: String, open: () -> java.io.InputStream?): String? =
-        workspace.files.exclusive {
-            workspaceResult<String?>(null) {
-                val dir = resolve(relativeDir, exact = true)?.takeIf { it.isDirectory } ?: return@workspaceResult null
-                val base = safeFileName(displayName) ?: return@workspaceResult null
-                val stem = base.substringBeforeLast('.', base)
-                val ext = base.substringAfterLast('.', "").let { if (it.isEmpty() || it == base) "" else ".$it" }
-                val target = generateSequence(1) { it + 1 }.take(100)
-                    .map { n -> File(dir, if (n == 1) base else "$stem ($n)$ext") }
-                    .firstOrNull { !it.exists() } ?: return@workspaceResult null
-                val input = open() ?: return@workspaceResult null
-                try {
-                    input.use { src ->
-                        Files.newOutputStream(target.toPath(), java.nio.file.StandardOpenOption.CREATE_NEW).use { out ->
-                            val buffer = ByteArray(64 * 1024)
-                            var total = 0L
-                            while (true) {
-                                val n = src.read(buffer)
-                                if (n < 0) break
-                                total += n
-                                check(total <= MessageAttachment.MAX_BYTES)
-                                out.write(buffer, 0, n)
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    target.delete()
-                    throw e
-                }
-                target.relativeTo(root).invariantSeparatorsPath.also { messages.toast("已导入 $it") }
-            }.also { if (it == null) messages.toast("导入失败。文件需小于 ${MessageAttachment.MAX_BYTES / (1024 * 1024)} MB，并且可以读取。") }
-        }
+        workspaceResult<String?>(null) {
+            workspace.importWorkspaceFile(relativeDir, displayName, open = open).path
+                .also { messages.toast("已导入 $it") }
+        }.also { if (it == null) messages.toast("导入失败。文件需小于 ${MessageAttachment.MAX_BYTES / (1024 * 1024)} MB，并且可以读取。") }
 
     suspend fun renameEntry(oldRelativePath: String, newRelativePath: String): Boolean = workspace.files.exclusive {
         workspaceResult(false) {

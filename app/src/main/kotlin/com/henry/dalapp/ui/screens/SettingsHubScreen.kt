@@ -92,6 +92,7 @@ internal val settingsSections = listOf(
     SettingsSection("应用", listOf(
         SettingsEntry(Icons.Rounded.Palette, "外观与交互", Route.Appearance) { it.settings.themeMode.labelZh },
         SettingsEntry(Icons.Rounded.Notifications, "任务通知", Route.TaskAlerts),
+        SettingsEntry(Icons.Rounded.Extension, "系统集成", Route.SystemIntegration),
     )),
 )
 

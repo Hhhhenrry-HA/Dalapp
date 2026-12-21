@@ -1,0 +1,23 @@
+<resources>
+    <string name="system_shortcut_choose">选择对话</string>
+    <string name="system_shortcut_target_label">%1$s · %2$s</string>
+    <string name="system_shortcut_target_removed">此对话已不存在</string>
+    <string name="system_shortcut_direct_share">直接分享</string>
+    <string name="system_shortcut_direct_share_summary">允许在系统分享菜单和 Dalapp 图标的长按菜单显示对话名称。分享内容先进入草稿，不会自动发送。</string>
+    <string name="system_shortcut_pin">添加桌面图标</string>
+    <string name="system_shortcut_pin_help">你也可以单独把指定对话添加到桌面。</string>
+    <string name="system_shortcut_pin_unsupported">当前桌面不支持从应用添加图标。</string>
+    <string name="system_shortcut_pin_rejected">未能请求添加图标，请稍后再试。</string>
+    <string name="system_shortcut_no_targets">还没有可用的对话。</string>
+    <string name="system_shortcut_tile">Dalapp 对话</string>
+    <string name="system_shortcut_add_tile">添加快捷磁贴</string>
+    <string name="system_shortcut_tile_help">在快捷设置的编辑菜单中，可添加「Dalapp 对话」磁贴。</string>
+    <string name="system_shortcut_widget">Dalapp 对话</string>
+    <string name="system_shortcut_widget_configure">设置对话小组件</string>
+    <string name="system_shortcut_widget_action">点击小组件时</string>
+    <string name="system_shortcut_widget_help">在桌面的小组件列表中添加「Dalapp 对话」，再选择目标和动作。</string>
+    <string name="system_shortcut_widget_save">保存</string>
+    <string name="system_shortcut_widget_compose">打开对话</string>
+    <string name="system_shortcut_widget_camera">拍照</string>
+    <string name="system_shortcut_widget_voice">语音输入</string>
+</resources>

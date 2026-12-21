@@ -40,6 +40,7 @@ fun BackupScreen(
     onExport: (android.net.Uri, Boolean, String?) -> Unit,
     onImport: (android.net.Uri, String) -> Unit,
     onBack: () -> Unit,
+    incoming: android.net.Uri? = null, consumed: () -> Unit = {},
 ) {
     var includeSecrets by rememberSaveable { mutableStateOf(false) }
     var encryptBackup by rememberSaveable { mutableStateOf(false) }
@@ -56,6 +57,12 @@ fun BackupScreen(
         }
     }
     var pendingImport by remember { mutableStateOf<android.net.Uri?>(null) }
+    androidx.compose.runtime.LaunchedEffect(incoming, busy, pendingImport) {
+        if (incoming != null && !busy && pendingImport == null) {
+            pendingImport = incoming
+            consumed()
+        }
+    }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) pendingImport = uri
     }

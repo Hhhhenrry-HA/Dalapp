@@ -1,6 +1,7 @@
 package com.henry.dalapp
 
 import android.content.Intent
+import com.henry.dalapp.integration.*
 import android.os.Bundle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -90,14 +91,31 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    private var skillImport by mutableStateOf<android.net.Uri?>(null)
+    private var backupImport by mutableStateOf<android.net.Uri?>(null)
+    private val entries = androidx.compose.runtime.mutableStateListOf<Incoming>()
+    private fun receive(intent: Intent) {
+        try {
+            val input = readIncoming(this, intent) ?: return
+            if (entries.size >= 4) Toast.makeText(this, "请先处理已打开的分享。", Toast.LENGTH_SHORT).show()
+            else entries.add(input)
+        } catch (_: RuntimeException) {
+            Toast.makeText(this, "无法读取分享内容。请检查文件授权，每次最多选择 10 个文件。", Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        receive(intent)
         notificationTarget = taskNotifications.target(intent)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) notificationTarget = taskNotifications.target(intent)
+        if (savedInstanceState == null) {
+            receive(intent)
+            notificationTarget = taskNotifications.target(intent)
+        }
         enableEdgeToEdge()
 
         val graph = (application as DalappApplication).graph
@@ -185,6 +203,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         val chatState by chat.uiState.collectAsStateWithLifecycle()
+        val systemDrafts by chat.systemDrafts.collectAsStateWithLifecycle()
         val creation by chatViewModel.creation.collectAsStateWithLifecycle()
         var createDialog by rememberSaveable { mutableStateOf(false) }
         var installingForDraft by rememberSaveable { mutableStateOf(false) }
@@ -255,6 +274,33 @@ class MainActivity : ComponentActivity() {
             hosted = com.henry.dalapp.host.HostedId.parse(id)?.key
             if (hosted == null) chat.selectConversation(id)
             shell.returnToChat()
+        }
+        val targets = androidx.compose.runtime.remember(shellState.conversations, devices, groupThreads) {
+            systemTargets(shellState.conversations, devices.values, groupThreads)
+        }
+        if (chatState.ready) SystemShortcuts(targets)
+        entries.firstOrNull()?.let { incoming ->
+            androidx.compose.runtime.key(incoming) {
+                IncomingDialog(incoming, targets, chatState.ready, { entries.remove(incoming) },
+                    skill = { skillImport = it; shell.navigate(Route.Skills) },
+                    backup = { backupImport = it; shell.navigate(Route.Backup) },
+                    device = { shell.navigate(Route.Environments) }) { target ->
+                    val mode = incoming.mode.takeUnless { it == "choose" } ?: "compose"
+                    val empty = incoming.files.isEmpty() && incoming.text.isBlank() && mode == "compose"
+                    val accepted = empty || chat.offerSystemDraft(com.henry.dalapp.feature.chat.SystemDraft(
+                        target.id, incoming.text, incoming.files, mode))
+                    if (accepted) {
+                        createDialog = false
+                        createGroup = false
+                        if (target.id.startsWith("group:")) {
+                            selectedGroup = target.id.removePrefix("group:")
+                            hosted = null
+                            shell.returnToChat()
+                        } else openConversation(target.id)
+                    }
+                    accepted
+                }
+            }
         }
         val assistance = com.henry.dalapp.feature.environment.HostSetupAssistance(
             phoneAssistants = shellState.conversations.filter { it.isAssistant }.associate { it.id to it.title },
@@ -409,6 +455,8 @@ class MainActivity : ComponentActivity() {
                                     androidx.compose.runtime.key(activeGroup.id) {
                                         com.henry.dalapp.feature.chat.GroupChatScreen(
                                             thread = activeGroup, activity = groupActivity[activeGroup.id], candidates = availableGroupMembers,
+                                            systemDraft = systemDrafts["group:${activeGroup.id}"],
+                                            onSystemDraftConsumed = { chat.consumeSystemDraft("group:${activeGroup.id}", it) },
                                             groups = groups, onOpenDrawer = { scope.launch { drawerState.open() } },
                                             onDeleted = { if (selectedGroup == activeGroup.id) selectedGroup = null },
                                         )
@@ -417,6 +465,8 @@ class MainActivity : ComponentActivity() {
                                     androidx.compose.runtime.key(activeHost.key) {
                                         if (device != null) com.henry.dalapp.feature.chat.HostedChatScreen(
                                             fleet = fleet, sshId = device.sshId, assistantId = activeHost.assistant,
+                                            systemDraft = systemDrafts[activeHost.key],
+                                            onSystemDraftConsumed = { chat.consumeSystemDraft(activeHost.key, it) },
                                             onOpenDrawer = { scope.launch { drawerState.open() } },
                                             onOpenProviders = { shell.navigate(Route.Presets) }, onDeleted = { hosted = null },
                                             onOpenRecipient = openRecipient, speech = chat.speech,
@@ -542,6 +592,7 @@ class MainActivity : ComponentActivity() {
                         onBack = shell::navigateBack,
                     )
                 }
+                entry<Route.SystemIntegration> { SystemIntegrationScreen(targets, shell::navigateBack) }
                 entry<Route.TaskAlerts> {
                     TaskNotificationSettings(taskNotifications, shell::navigateBack)
                 }
@@ -574,7 +625,7 @@ class MainActivity : ComponentActivity() {
                     val vm: BackupViewModel = metroViewModel()
                     val busy by vm.busy.collectAsStateWithLifecycle()
                     BackupScreen(
-                        busy = busy,
+                        incoming = backupImport, consumed = { backupImport = null }, busy = busy,
                         onExport = vm::export,
                         onImport = vm::import,
                         onBack = shell::navigateBack,
@@ -608,7 +659,7 @@ class MainActivity : ComponentActivity() {
                     val vm: SkillsViewModel = metroViewModel()
                     val state by vm.uiState.collectAsStateWithLifecycle()
                     SkillsScreen(
-                        skills = state.skills,
+                        incoming = skillImport, consumed = { skillImport = null }, skills = state.skills,
                         activeSkillIds = state.activeSkillIds,
                         isMutating = state.isMutating,
                         onSaveSkill = vm::save,

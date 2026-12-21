@@ -87,7 +87,7 @@ class DalappConnectionPoolTest {
         active.await()
     }
 
-
+    @Test fun aFailedWriteIsNotReplayedAndNextRequestUsesFreshTransport() = runTest {
         val pool = DalappConnectionPool<Transport>(backgroundScope)
         var calls = 0
         val lostReply = IOException("lost reply")

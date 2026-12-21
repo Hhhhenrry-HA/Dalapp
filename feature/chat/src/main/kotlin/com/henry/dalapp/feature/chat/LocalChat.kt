@@ -1719,7 +1719,7 @@ class LocalChat(
 
     // ---- 搜索跳转、草稿插入 ----
 
-    suspend fun searchMessages(query: String): List<MessageSearchHit> = repo.searchMessages(query)
+    suspend fun searchMessages(query: String, ownerId: String?): List<MessageSearchHit> = repo.searchMessages(query, ownerId)
 
     fun openSearchHit(hit: MessageSearchHit) {
         readingPositions.openLatest = null

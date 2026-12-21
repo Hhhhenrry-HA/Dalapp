@@ -233,7 +233,7 @@ private fun ColumnScope.AssistantList(
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(drawerFill())
-            .clickable(onClick = { onNavigate(Route.Search) }, role = Role.Button)
+            .clickable(onClick = { onNavigate(Route.Search()) }, role = Role.Button)
             .heightIn(min = 44.dp)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

@@ -54,7 +54,7 @@ class AppNavigatorTest {
         nav.back()
         assertEquals(Route.Chat, nav.current)
         assertEquals(original, nav.chatReset)
-        nav.navigate(Route.Search)
+        nav.navigate(Route.Search())
         nav.returnToChat()
         assertEquals(original + 1, nav.chatReset)
     }
@@ -62,7 +62,7 @@ class AppNavigatorTest {
     @Test
     fun returnToChatFromDeepStack() {
         val nav = AppNavigator()
-        nav.navigate(Route.Search)
+        nav.navigate(Route.Search())
         nav.navigate(Route.Workspace("assistant", null))
         nav.returnToChat()
         assertEquals(Route.Chat, nav.current)

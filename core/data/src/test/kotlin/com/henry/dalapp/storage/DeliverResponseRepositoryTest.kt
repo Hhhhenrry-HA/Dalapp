@@ -184,9 +184,11 @@ class DeliverResponseRepositoryTest {
                 AgentJson.encodeToString(mapOf("arg" to "$needle ${DeliverResponseProtocol.DELIVER_RESPONSE_TOOL}")),
             )), createdAt = 2)
         }
-        insertSearchHistory("search-old", matching.take(25).flatMap { listOf(it, deliverySearchReceipt()) })
+        val older = insertSearchHistory("search-old", matching.take(25).flatMap { listOf(it, deliverySearchReceipt()) })
         insertSearchHistory("search-new", matching.drop(25).flatMap { listOf(it, deliverySearchReceipt()) } + decoys)
 
+        val scoped = repo.searchMessages(needle, older)
+        assertEquals(matching.take(25).asReversed().map { it.id }, scoped.map { it.messageId })
         val hits = repo.searchMessages(needle)
         assertEquals(matching.asReversed().take(40).map { it.id }, hits.map { it.messageId })
     }

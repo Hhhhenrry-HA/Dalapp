@@ -42,7 +42,7 @@ private fun decodeCalls(raw: String): List<ToolCall> = try {
     emptyList()
 }
 
-internal suspend fun findConversationMessages(db: DalappDatabase, query: String): List<MessageSearchHit> {
+internal suspend fun findConversationMessages(db: DalappDatabase, query: String, ownerId: String?): List<MessageSearchHit> {
     val text = query.trim()
     if (text.isEmpty()) return emptyList()
     val like = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -55,7 +55,7 @@ internal suspend fun findConversationMessages(db: DalappDatabase, query: String)
             // Keep only one candidate page and its relevant neighbors in a single read snapshot.
             val page = db.withTransaction {
                 val candidates = dao.searchMessagePage(like, DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
-                    cursor?.createdAt, cursor?.messageId, HIT_LIMIT)
+                    cursor?.createdAt, cursor?.messageId, HIT_LIMIT, ownerId)
                 dao.collectMatches(candidates, text, hits)
                 candidates
             }

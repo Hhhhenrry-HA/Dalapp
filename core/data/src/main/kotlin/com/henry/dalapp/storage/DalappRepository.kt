@@ -990,7 +990,7 @@ class DalappRepository internal constructor(
 
     // ---- Full-text message search & Verified Backup ----
 
-    suspend fun searchMessages(query: String): List<MessageSearchHit> = findConversationMessages(db, query)
+    suspend fun searchMessages(query: String, ownerId: String? = null): List<MessageSearchHit> = findConversationMessages(db, query, ownerId)
 
     val backupManager: DalappBackupManager by lazy { DalappBackupManager(this) }
 

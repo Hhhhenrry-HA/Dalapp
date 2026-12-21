@@ -495,10 +495,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                entry<Route.Search> {
+                entry<Route.Search> { route ->
                     MessageSearchScreen(
-                        conversations = shellState.conversations,
-                        onSearch = chat::searchMessages,
+                        conversations = if (route.ownerId == null) shellState.conversations else emptyList(),
+                        onlyMessages = route.ownerId != null,
+                        onSearch = { query -> chat.searchMessages(query, route.ownerId) },
                         onOpenConversation = openConversation,
                         onOpenHit = { hit ->
                             selectedGroup = null
@@ -855,7 +856,7 @@ private fun LocalChatEntry(
         onEditAssistant = { shell.navigate(Route.MemoryPersona) },
         onOpenAssistantMemory = { shell.navigate(Route.MemoryPersona) },
         onOpenAssistantTasks = { shell.navigate(Route.Tasks()) },
-        onSearchAssistantMessages = { shell.navigate(Route.Search) },
+        onSearchAssistantMessages = { state.currentConversation?.let { shell.navigate(Route.Search(it.id)) } },
         onOpenWorkspace = { state.currentConversation?.takeIf { it.isAssistant }?.let { shell.navigate(Route.Workspace(it.id, null)) } },
         onOpenPresets = { shell.navigate(Route.Presets) },
         onFinishPicking = chat::finishPicking,

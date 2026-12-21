@@ -118,7 +118,7 @@ class HostedDraftStore(context: Context, owner: HostedId) {
 
     private fun write(draft: HostedDraft) {
         check(dir.isDirectory || dir.mkdirs())
-        val data = Json.encodeToString(HostedDraft.serializer(), draft).encodeToByteArray()
+        val data = Json.encodeToString<HostedDraft>(draft).encodeToByteArray()
         val out = state.startWrite()
         try {
             out.write(data)

@@ -52,6 +52,7 @@ interface ConversationDao {
         JOIN conversations c ON c.id = m.conversationId
         JOIN local_assistants owner ON owner.conversationId = c.id
         WHERE m.role IN ('USER', 'ASSISTANT')
+          AND (:ownerId IS NULL OR m.conversationId = :ownerId)
           AND (:beforeTime IS NULL OR m.createdAt < :beforeTime OR
                (m.createdAt = :beforeTime AND m.id < :beforeId))
           AND (
@@ -63,7 +64,7 @@ interface ConversationDao {
         """,
     )
     suspend fun searchMessagePage(
-        query: String, deliveryTool: String, beforeTime: Long?, beforeId: String?, pageSize: Int,
+        query: String, deliveryTool: String, beforeTime: Long?, beforeId: String?, pageSize: Int, ownerId: String?,
     ): List<MessageSearchCandidate>
 
     // Bound each batch by its next non-notice message other than a receipt. Never load tool output here.

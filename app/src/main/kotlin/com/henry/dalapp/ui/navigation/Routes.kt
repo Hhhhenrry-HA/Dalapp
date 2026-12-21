@@ -29,7 +29,7 @@ sealed interface Route : NavKey {
     @Serializable data object Diagnostics : Route
     @Serializable data object Settings : Route
     @Serializable data object Appearance : Route
-    @Serializable data object Search : Route
+    @Serializable data class Search(val ownerId: String? = null) : Route
     @Serializable data object Speech : Route
     @Serializable data object SystemIntegration : Route
     @Serializable data object TaskAlerts : Route

@@ -95,6 +95,29 @@ class ProviderVaultTest {
         ServerStore(root).use { store -> assertThrows(ProviderStorageKeyUnavailable::class.java) { store.config() } }
     }
 
+    @Test fun `migrate existing MCP credentials and pairing without rekeying model records`() {
+        val root = folder.newFolder().toPath()
+        val token = java.util.UUID.randomUUID().toString()
+        val mcp = """{"id":"m","name":"gateway","url":"https://example.org","headers":{"Authorization":"$secret"}}"""
+        ServerStore(root).use { it.share("sync", "a", 1, payload, emptySet()) }
+        sql(root) { db ->
+            db.createStatement().use { it.execute("PRAGMA user_version=6") }
+            db.prepareStatement("UPDATE device SET token=?").use { it.setString(1, token); it.executeUpdate() }
+            db.prepareStatement("INSERT INTO sharing VALUES ('mcp','m',4,?)").use { it.setString(1, mcp); it.executeUpdate() }
+        }
+        ServerStore(root).use { store ->
+            assertEquals(secret, store.config().providers.getValue("a").item?.apiKey)
+            assertEquals(secret, store.config().mcps.getValue("m").item?.headers?.get("Authorization"))
+            store.share("mcp", "m", 5, mcp, emptySet())
+        }
+        ServerStore(root).use { store ->
+            assertEquals(token, store.config().token)
+            assertEquals(5L, store.config().mcps.getValue("m").revision)
+            assertFilesDoNotContainSecret(root)
+            assertFalse(Files.readAllBytes(root.resolve("server.sqlite")).toString(ISO_8859_1).contains(token))
+        }
+    }
+
     private fun assertFilesDoNotContainSecret(root: Path) {
         for (name in listOf("server.sqlite", "server.sqlite-wal", "server.sqlite-journal")) {
             val path = root.resolve(name)

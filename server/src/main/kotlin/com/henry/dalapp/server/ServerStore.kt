@@ -25,7 +25,8 @@ import java.util.UUID
 
 private const val PAGE_BYTES = 3 * 1024 * 1024
 private const val PRE_VAULT_SCHEMA = 5
-private const val SCHEMA = 6
+private const val MODEL_VAULT_SCHEMA = 6
+private const val SCHEMA = 7
 private const val VAULT_CHECK = "provider vault ready"
 private const val APPLICATION_ID = 0x44414c50 // DALP
 
@@ -39,6 +40,8 @@ internal data class ServerConfig(
     val skills: Map<String, Revision<SkillDocument>>,
     val mcps: Map<String, Revision<McpServerConfig>>,
 ) {
+    override fun toString() = "ServerConfig($serverId)"
+
     fun preset(id: String) = providers.values.mapNotNull { row ->
         row.item?.let { profile -> profile.models.singleOrNull { it.id == id }?.let(profile::toPreset) }
     }.singleOrNull()
@@ -103,11 +106,12 @@ internal class ServerStore(root: Path) : AutoCloseable {
             if (fresh) initialize()
             val schema = existingSchema ?: PRE_VAULT_SCHEMA
             serverId = db.query("SELECT id FROM device WHERE singleton=1") { it.getString(1) }.single().also { check(validUuid(it)) }
-            vault = ProviderVault.load(root, allowCreate = schema < SCHEMA)
-            if (schema < SCHEMA) migrateProviderVault(schema)
+            vault = ProviderVault.load(root, allowCreate = schema < MODEL_VAULT_SCHEMA)
+            if (schema < MODEL_VAULT_SCHEMA) migrateProviderVault(schema)
             val verifier = db.query("SELECT verifier FROM provider_vault WHERE singleton=1") { it.getString(1) }.singleOrNull()
                 ?: throw ProviderStorageKeyUnavailable()
             if (vault.open(providerVaultAad("check", serverId), verifier) != VAULT_CHECK) throw ProviderStorageKeyUnavailable()
+            if (schema < SCHEMA) migrateAdditionalSecrets()
             // Make the pre-upgrade WAL inaccessible even if the prior process died after the migration commit.
             check(db.query("PRAGMA wal_checkpoint(TRUNCATE)") { it.getInt(1) }.single() == 0) { "Server checkpoint unavailable" }
             check(db.query("PRAGMA foreign_key_check") { true }.isEmpty()) { "Broken server storage" }
@@ -165,20 +169,36 @@ internal class ServerStore(root: Path) : AutoCloseable {
     private fun migrateProviderVault(schema: Int) = transaction {
         if (schema == 3) createGroupWork()
         if (schema <= 4) dropCommandGrants()
-        val rows = query("SELECT id,revision,payload FROM sharing WHERE kind='sync'") {
-            Triple(it.getString(1), it.getLong(2), it.getString(3))
-        }
-        for ((id, revision, payload) in rows) {
-            change("UPDATE sharing SET payload=? WHERE kind='sync' AND id=? AND revision=?",
-                vault.seal(providerVaultAad("sync", serverId, id, revision), payload.orEmpty()), id, revision)
-        }
+        sealExisting("sync")
         createStatement().use { it.execute("CREATE TABLE provider_vault(singleton INTEGER PRIMARY KEY CHECK(singleton=1), verifier TEXT NOT NULL)") }
         change("INSERT INTO provider_vault VALUES (1,?)", vault.seal(providerVaultAad("check", serverId), VAULT_CHECK))
+        createStatement().use { it.execute("PRAGMA user_version=$MODEL_VAULT_SCHEMA") }
+    }
+
+    // Schema 6 already has a vault. Authenticate it before using it for any other credential.
+    private fun migrateAdditionalSecrets() = transaction {
+        sealExisting("mcp")
+        val token = query("SELECT token FROM device WHERE singleton=1") { it.getString(1) }.single()
+        if (token.isNotEmpty()) {
+            check(validUuid(token))
+            change("UPDATE device SET token=? WHERE singleton=1", vault.seal(providerVaultAad("pair", serverId), token))
+        }
         createStatement().use { it.execute("PRAGMA user_version=$SCHEMA") }
     }
 
+    private fun Connection.sealExisting(kind: String) {
+        val rows = query("SELECT id,revision,payload FROM sharing WHERE kind=?", kind) {
+            Triple(it.getString(1), it.getLong(2), it.getString(3))
+        }
+        for ((id, revision, payload) in rows) {
+            change("UPDATE sharing SET payload=? WHERE kind=? AND id=? AND revision=?",
+                vault.seal(providerVaultAad(kind, serverId, id, revision), payload.orEmpty()), kind, id, revision)
+        }
+    }
+
     @Synchronized fun config(): ServerConfig = db.query("SELECT * FROM device WHERE singleton=1") { row ->
-        ServerConfig(row.getString("id"), row.getString("token"), row.getString("user"), row.getLong("user_revision"),
+        val token = row.getString("token").let { if (it.isEmpty()) "" else vault.open(providerVaultAad("pair", serverId), it) }
+        ServerConfig(row.getString("id"), token, row.getString("user"), row.getLong("user_revision"),
             revisions("sync"), revisions("skill"), revisions("mcp"))
     }.single().also { check(validUuid(it.serverId) && (it.token.isEmpty() || validUuid(it.token))) }
 
@@ -188,9 +208,9 @@ internal class ServerStore(root: Path) : AutoCloseable {
         val id = row.getString(1)
         val revision = row.getLong(2)
         val payload = row.getString(3)
-        val plaintext = if (kind == "sync") {
+        val plaintext = if (kind == "sync" || kind == "mcp") {
             vault.open(providerVaultAad(kind, serverId, id, revision), payload ?: throw ProviderStorageKeyUnavailable())
-                .takeIf { it.isNotEmpty() } // Authenticated provider revocations have an empty body.
+                .takeIf { it.isNotEmpty() } // Authenticated revocations have an empty body.
         } else payload
         val item = plaintext?.let { HostWire.json.decodeFromString<T>(it) }
         id to Revision(revision, item)
@@ -198,12 +218,15 @@ internal class ServerStore(root: Path) : AutoCloseable {
 
     @Synchronized fun replica() = revisions<ReplicaState>("memory")["shared"] ?: Revision<ReplicaState>(0, null)
 
-    @Synchronized fun pair(token: String) = db.change("UPDATE device SET token=? WHERE singleton=1 AND token=''", token)
+    @Synchronized fun pair(token: String) {
+        vault.checkKeyFile()
+        db.change("UPDATE device SET token=? WHERE singleton=1 AND token=''", vault.seal(providerVaultAad("pair", serverId), token))
+    }
     @Synchronized fun user(text: String, revision: Long) = db.change(
         "UPDATE device SET user=?,user_revision=? WHERE singleton=1 AND user_revision<?", text, revision, revision)
 
     fun share(kind: String, id: String, revision: Long, payload: String?, changedModels: Set<String>) = transaction {
-        val stored = if (kind == "sync") {
+        val stored = if (kind == "sync" || kind == "mcp") {
             vault.checkKeyFile()
             vault.seal(providerVaultAad(kind, serverId, id, revision), payload.orEmpty())
         } else payload

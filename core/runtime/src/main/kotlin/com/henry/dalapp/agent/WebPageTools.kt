@@ -65,7 +65,7 @@ internal class WebPageTools(private val http: OkHttpClient) {
             val url = target.toHttpUrlOrNull()
             if (url == null || url.username.isNotEmpty() || url.password.isNotEmpty()) {
                 failures += buildJsonObject {
-                    url?.let { put("url", it.redact()) }
+                    put("url", url?.redact() ?: target.substringBefore('?').substringBefore('#').takeUnless { '@' in it }.orEmpty())
                     put("error", "Expected an HTTP(S) URL without credentials.")
                 }
             } else {
@@ -94,7 +94,8 @@ internal class WebPageTools(private val http: OkHttpClient) {
         val pages = urls.zip(reads).mapNotNull { (url, read) ->
             read.getOrElse { error ->
                 failures += buildJsonObject {
-                    put("url", url.redact())
+                    // Preserve the failed page path for batch retries; never echo a signed query.
+                    put("url", url.newBuilder().query(null).build().toString())
                     put("error", (error as? WebHttpFailure)?.message ?: "Page read failed.")
                 }
                 return@mapNotNull null

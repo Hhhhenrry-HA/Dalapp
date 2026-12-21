@@ -4,8 +4,10 @@
 
 ## Android 系统集成（2026-12-21）
 
-- [决策 #129](DECISIONS.md#129-android-系统入口2026-12-21)。`app/integration` 负责 Android 协议与系统授权；`SystemEntry` 解析 Intent、校验临时读取权，`MainActivity` 的冷启动与前台交接共用 `IncomingDialog`。选中文字单独使用可返回结果的 Activity。`SystemTarget` 从手机助手、已配对设备和群快照派生；外部输入不写独立聊天历史。`SystemDraftInbox` 只保留尚未交接的请求，消费后由原编辑器管理。群草稿随群而不是可见页面存活，删除群时丢弃未发送附件。
-- 系统助理和悬浮入口共用 `QuickAssistantPanel`。`RemoteInput` 与面板通过 `sendQuick` 进入 `LocalChat`，沿用运行互斥、权限、前台服务与消息提交路径。`WorkspaceDocumentsProvider` 只向系统文件选择器提供只读目录，`WorkspaceAccess` 绑定授权代次和目录身份，导入则与应用内文件选择复用 `importWorkspaceFile`。
+- [入口与授权](DECISIONS.md#129-android-系统入口2026-12-21)、[交接与恢复](DECISIONS.md#130-系统入口交接与恢复2026-12-21)。`SystemEntry` 解析 Intent 和 URI 授权；`SystemEntryCoordinator` 持有未确认请求，`IncomingDialog` 负责文件检查、目标确认及手动分流。`MainActivity` 负责生命周期和导航。`SystemDestination` 描述目标能力，`SystemDraftInbox` 按目标保存等待编辑器接手的请求；本机普通草稿直接交给已加载的编辑器。
+- `GroupStore` 通过本机隐藏的 `group-draft:` 日志持久保存群草稿，`GroupComposer` 是编辑缓冲。消息提交和草稿清除共用事务，未发送群附件拥有独立副本，回收时检查其他引用。群草稿不进备份。
+- `RemoteInput` 与 `QuickAssistantPanel` 复用 `LocalChat.canQuickReply` / `quickReply`，发送前再次核对身份和授权。`WorkspaceAccess` 绑定授权代次和目录身份；删除、恢复同一助手时，在工作区锁内撤销授权。`WorkspaceDocumentsProvider` 只读，导入与应用内文件选择复用 `importWorkspaceFile`。
+- `SystemShortcuts` 等待手机、群聊和设备名单的有效快照，离线服务器单独保留。撤回直接分享不依赖名单加载。通用入口优先，剩余名额按用户选择的优先目标分配。
 
 ## 项目群聊（2026-12-21）
 

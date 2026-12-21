@@ -5,7 +5,7 @@
 ## 2026-12-21 · Android 系统集成（`dev/android-integration`，未合并、未发布）
 
 - [系统入口架构](ARCHITECTURE.md#android-系统集成2026-12-21)。已接入系统分享、打开、选中文字、直接分享、桌面长按与固定、通知回复、快捷磁贴、小组件、默认数字助理、悬浮助手和只读文件选择器。开关在「设置 → 系统集成」。
-- 代码 `7eacc95b93447172c48d7b498b9d0bb5e0a8add4` 的 [Verify Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50756917922) 通过 WebView 通知检查、单测、Debug 和未签名 Release 构建。[独立调试包](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50756917922/artifacts/17419715480)。先前验证发现并已处理调试清单合并、JUnit 依赖、目录描述符 API 和通知替换用例的事件编号。
+- 已处理系统集成审查 13 项，见[交接与恢复决策](DECISIONS.md#130-系统入口交接与恢复2026-12-21)。最新代码 `62831160042925361226a56bb501c4c1c769a01a` 的 [Verify Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50764601974) 通过 WebView 通知检查、单测、Debug 和未签名 Release 构建。[调试包](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50764601974/artifacts/17423090970) · [测试报告](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50764601974/artifacts/17422627927)。
 - 待实机：从相册、浏览器、微信和文件管理器分别冷启动、前台追加、取消；切换手机/群/VPS 并确认草稿；测试选词回填、通知失效、桌面固定和配置、快捷磁贴、助理手势、悬浮授权与锁屏、工作区导入同名文件、Office 打开及撤权。厂商入口及系统分享排序不由应用保证。
 
 ## 2026-12-21 · 正式发布 v0.0.19

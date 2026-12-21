@@ -51,7 +51,7 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
                     history = metadata(page.rows))
             }
             HostHistoryActions.VERSIONS -> {
-                if (req.before != null && req.before < 1 || req.after != null) return error("CURSOR_INVALID")
+                if (req.before?.let { it < 1 } == true || req.after != null) return error("CURSOR_INVALID")
                 if (store.readHistory { historySequence(id, address.messageId) } == null) return error("NOT_FOUND")
                 val versions = store.readHistory { historyVersions(id, address.messageId, req.before ?: Long.MAX_VALUE) }
                 return HostReply(true, history = HostHistoryReply(epoch, versions = versions))

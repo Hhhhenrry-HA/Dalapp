@@ -311,19 +311,12 @@ class HostFleet(
         check(current?.paired == true && current.binding() == row.binding())
     }
 
-    private val readActions = setOf("download", "handoff", "tasks", "taskLog", "delegationRuns", "delegationLog", "groupRun",
-        com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_PRIVATE_MEMORY_READ)
-
     private suspend fun exchange(row: Pairing, req: HostRequest, readOnly: Boolean = false): HostReply {
         checkPairing(row)
         val config = currentConfig(row)
         val binding = row.binding()
         val wire = HostWire.json.encodeToJsonElement(req).jsonObject
-        val lane = when {
-            req.action in readActions || req.action == com.henry.dalapp.host.HOST_TRANSLATE_ACTION -> DalappConnectionPool.Lane.DOWNLOAD
-            readOnly -> DalappConnectionPool.Lane.CHAT
-            else -> DalappConnectionPool.Lane.RPC
-        }
+        val lane = if (readOnly) assistantRequestLane(req.action) else DalappConnectionPool.Lane.RPC
         suspend fun send(admit: suspend (suspend () -> Unit) -> Unit): HostReply = connections.use(binding, lane,
             open = { sibling ->
                 checkPairing(row)
@@ -703,7 +696,7 @@ class HostFleet(
             return exchange(row, request.copy(token = row.token), readOnly)
         }
         // This explicit display-only mutation has a long model wait; never block Stop or pairing edits on it.
-        if (request.action == "chat" || request.action in readActions || request.action == com.henry.dalapp.host.HOST_TRANSLATE_ACTION) {
+        if (assistantRequestLane(request.action) != DalappConnectionPool.Lane.RPC) {
             require(request.waitMillis in 0..HostWire.MAX_WAIT_MILLIS)
             return withContext(Dispatchers.IO) {
                 loaded.await()
@@ -711,9 +704,6 @@ class HostFleet(
                 reportFailure(id) { send(readOnly = true) }
             }
         }
-        require(request.action in setOf("create", "update", "delete", "send", "approve", "stop", "run",
-            "schedule", "pauseTask", "resumeTask", "deleteTask", "cancelContinuations", "groupSend", "groupDelete", "upload",
-            com.henry.dalapp.host.HOST_WORKSPACE_WRITE, com.henry.dalapp.host.HOST_PRIVATE_MEMORY_WRITE))
         return serial(id) { reportFailure(id) { send(readOnly = false) } }
     }
 }

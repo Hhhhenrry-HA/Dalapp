@@ -4,7 +4,8 @@
 
 ## 当前交接
 
-- 发布进度：`933d7fa` 已通过 [Verify Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50845434853)，752 项 JUnit、零失败、零错误、零跳过；WebView 通知测试、未签名 Release 和 Debug 构建均通过。首次云端编译发现历史序号查询遗漏，已恢复后重新全量验证。本段为下列旧验证状态的更新：当前准备合入主线发布 v0.0.21；正式签名产物仍待发布流程完成，真机与真实 VPS 验收未做。
+- **v0.0.21 已发布**：[正式下载](https://github.com/Hhhhenrry-HA/Dalapp/releases/tag/v0.0.21)。发布提交 `5b0e8b6`，已通过 [Verify Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50849149413) 与[正式签名发布](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50850762229)；两次均为 752 项 JUnit、零失败、零错误、零跳过，WebView 通知检查及双变体构建通过。正式 APK 已上传并确认为 Latest。本段更新下列旧验证状态；未做真机与真实 VPS 验收，服务器需配套升级至协议 15。
+- 发布排障：首次编译发现历史序号查询遗漏，恢复后全量验证；第一次正式发布复测暴露新增并发测试在 62ms 内耗尽 5s 虚拟时钟，已将真实 IO 交互的 worker 和 deadline 放到真实 dispatcher，保留原有断言及超时上限，重新全量验证及正式发布通过。
 
 - 12 月 22 日交接：已补[三类职责与五阶段路线](BLUEPRINT.md#目标结构)，目前是规划，不是新增的客户端、宿主或渠道。
 - 更新器改用[系统下载任务](DECISIONS.md#141-更新下载交给-android2026-12-21)。真机重点：立即切后台、锁屏、跨网络暂停恢复、进程回收后离线重开、立即取消、授权返回与安装后清理。确认无重复任务、无后台拉起安装器。未复现用户设备上的中断，不能把原因定为系统杀进程。

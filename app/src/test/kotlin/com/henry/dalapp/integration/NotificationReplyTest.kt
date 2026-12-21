@@ -164,6 +164,19 @@ class NotificationReplyTest {
         assertFalse(notices.takeReplyDraft("phone") { error("Already transferred") })
     }
 
+    @Test fun claimedReplyLosesSendAuthorityIfTheUserDisablesInlineRepliesBeforeSave() = runTest {
+        notices.setReplyEnabled(true)
+        notices.localCompleted("phone", "run")
+        val queued = reply("phone", "private input")
+        assertEquals(R.string.notification_reply_retained, notices.receiveReply(queued) { _, _, _ ->
+            assertTrue(notices.stillAuthorizedToReply(queued))
+            notices.setReplyEnabled(false)
+            assertFalse(notices.stillAuthorizedToReply(queued))
+            false
+        })
+        assertTrue(notices.takeReplyDraft("phone") { it == "private input" })
+    }
+
     @Test fun aLockedDeviceNeverSendsAndKeepsTheInputPrivate() = runTest {
         notices.setReplyEnabled(true)
         notices.localCompleted("phone", "run")

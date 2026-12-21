@@ -39,6 +39,14 @@ internal fun systemIntent(context: Context, target: String? = null, action: Stri
     Intent(context, MainActivity::class.java).setAction(ENTRY).putExtra(TARGET, target).putExtra(MODE, action)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
 
+internal data class Incoming(
+    val text: String, val files: List<Uri>, val target: String?, val mode: String = "compose",
+    val id: String = UUID.randomUUID().toString(),
+) {
+    val navigationOnly get() = mode == "compose" && text.isEmpty() && files.isEmpty()
+    fun accepts(item: SystemTarget) = item.destination.supports(mode, files.isNotEmpty())
+}
+
 /** Exported intents can only navigate or offer a draft. No send, implicit clipboard read or persistent grant. */
 @Suppress("DEPRECATION")
 internal fun readIncoming(context: Context, intent: Intent): Incoming? {

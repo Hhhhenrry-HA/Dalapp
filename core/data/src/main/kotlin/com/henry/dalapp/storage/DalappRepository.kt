@@ -140,7 +140,9 @@ class DalappRepository internal constructor(
             if (storageOpened) return@withLock
             groups.discardInterruptedDownloadsLocked()
             attachmentStore.root.listFiles()?.filter { it.name.startsWith(GROUP_DRAFT_FILE_PREFIX) }?.forEach { candidate ->
-                attachmentStore.resolveOwned(candidate.path)?.let { deleteUnreferencedAttachment(it) }
+                val file = try { attachmentStore.resolveOwned(candidate.path) }
+                catch (_: java.io.IOException) { null }
+                if (file != null && file.name == candidate.name) deleteUnreferencedAttachment(file)
             }
             // Opening the business DB finishes the one-off split before any service reads.
             val owners = assistants.all().mapTo(hashSetOf()) { it.conversationId }
@@ -1134,7 +1136,11 @@ class DalappRepository internal constructor(
     }
 
     private suspend fun withMemoryLocks(spaces: Iterator<MarkdownMemoryRepository>, action: suspend () -> Unit) {
-        if (!spaces.hasNext()) action() else spaces.next().files.exclusive { withMemoryLocks(spaces, action) }
+        if (!spaces.hasNext()) return action()
+        val space = spaces.next()
+        space.workspace.files.exclusive {
+            space.files.exclusive { withMemoryLocks(spaces, action) }
+        }
     }
 
     private fun ConversationBackupItem.mapBackupAttachments(transform: (MessageAttachment) -> MessageAttachment): ConversationBackupItem {

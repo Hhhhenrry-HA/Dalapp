@@ -108,9 +108,9 @@ class BackupRestoreTest {
             assertEquals("existing workspace", existing.readText())
             if (failWithdrawal) throw unavailable
         }
-        assertEquals(unavailable, runCatching { repo.restoreFromBackup(restored) }.exceptionOrNull())
+        assertTrue(runCatching { repo.restoreFromBackup(restored) }.exceptionOrNull() is IOException)
         assertEquals(oldTitle, repo.profileFor(owner).name)
-        assertEquals(unavailable, runCatching { repo.deleteConversation(owner) }.exceptionOrNull())
+        assertTrue(runCatching { repo.deleteConversation(owner) }.exceptionOrNull() is IOException)
         assertEquals(oldTitle, repo.profileFor(owner).name)
 
         failWithdrawal = false

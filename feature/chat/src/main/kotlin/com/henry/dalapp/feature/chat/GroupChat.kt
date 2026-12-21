@@ -279,7 +279,6 @@ class GroupChat internal constructor(
                 }
                 draft.persisted = GroupDraft()
                 draft.apply(draft.persisted)
-                onSent()
                 if (event.mentions.isNotEmpty()) admission.afterCommit(
                     waitForLane = { lanes[id]?.takeIf { it.closing || it.job?.isActive == false }?.job?.join() },
                     dispatch = {
@@ -292,6 +291,7 @@ class GroupChat internal constructor(
                         }
                     },
                 )
+                onSent()
             } finally {
                 sending.remove(id)
                 draft.sending = false

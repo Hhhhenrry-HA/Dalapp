@@ -51,14 +51,11 @@ internal fun setShortcutPriority(context: Context, ids: List<String>) {
     changes.value += 1
 }
 
-private fun observeTargetSnapshot(context: Context, targets: List<SystemTarget>): Boolean {
-    if (targets.isEmpty()) return false
-    val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    val current = targets.map { it.id }.toSet().sorted().joinToString("\u0001")
-    val old = prefs.getString(SNAPSHOT_CANDIDATE, null)
-    val stable = if (old == current) prefs.getInt(SNAPSHOT_STABLE, 0) + 1 else 1
-    prefs.edit().putString(SNAPSHOT_CANDIDATE, current).putInt(SNAPSHOT_STABLE, stable).apply()
-    return stable >= 2
+@Composable
+internal fun rememberShortcutPriority(): List<String> {
+    val revision by changes.collectAsState()
+    val context = LocalContext.current
+    return remember(context, revision) { shortcutPriority(context) }
 }
 
 @Composable
@@ -107,7 +104,7 @@ internal fun systemShortcutPlan(
 ): SystemShortcutPlan {
     val ordered = orderedTargets(targets, priorityIds)
     val live = ordered.associateBy { PREFIX + it.id }
-    val generic = genericShortcuts.filter { action -> action == WidgetAction.Choose || ordered.any { it.phone } }
+    val generic = genericShortcuts.filter { action -> action == WidgetAction.Choose || ordered.any { it.supports(action.mode) } }
         .map { SystemShortcutSpec(null, action = it) }
     val sharing = if (shareEnabled) live.values.map { target ->
         SystemShortcutSpec(target, if (target.files) setOf(SHARE_TEXT, SHARE_FILES) else setOf(SHARE_TEXT))
@@ -120,21 +117,11 @@ internal fun systemShortcutPlan(
     }
     val removed = if (allowRemovals) (pinnedIds + dynamicIds).filterTo(mutableSetOf()) { id ->
         val target = directShareTarget(id)
-        target != null && target !in live && com.henry.dalapp.host.HostedId.parse(target)?.server !in preserveServers
+        val offline = target?.let { com.henry.dalapp.host.HostedId.parse(it)?.server in preserveServers } == true
+        val missing = target != null && id !in live
+        missing && !offline
     } else emptySet()
     return SystemShortcutPlan(dynamic, pinnedOnly, removed)
-}
-
-/** Supply the authoritative list only after target sources have finished loading. */
-@Composable
-internal fun SystemShortcuts(targets: List<SystemTarget>) {
-    // Compatibility entry point: callers must migrate to the overload with authoritative readiness.
-    SystemShortcuts(targets, snapshotComplete = false, preserveServers = emptySet())
-}
-
-@Composable
-internal fun SystemShortcuts(targets: List<SystemTarget>, snapshotComplete: Boolean) {
-    SystemShortcuts(targets, snapshotComplete, emptySet())
 }
 
 @Composable
@@ -146,8 +133,8 @@ internal fun SystemShortcuts(targets: List<SystemTarget>, snapshotComplete: Bool
         resume++
         onPauseOrDispose { }
     }
-    LaunchedEffect(context, targets, share, resume, snapshotComplete) {
-        val priority = shortcutPriority(context)
+    val priority = rememberShortcutPriority()
+    LaunchedEffect(context, targets, share, priority, resume, snapshotComplete, preserveServers) {
         withSystemShortcutService { if (snapshotComplete) updateWidgetTargets(context, targets, preserveServers) }
         withSystemShortcutService { reconcileShortcuts(context, targets, share, priority, snapshotComplete, preserveServers) }
     }
@@ -172,22 +159,27 @@ private fun reconcileShortcuts(
     val pinned = manager.pinnedShortcuts.associateBy { it.id }
     val other = dynamic.values.count { it.activity == activity && !ownedShortcut(it.id) }
     val manifest = manager.manifestShortcuts.count { it.activity == activity }
-    val plan = systemShortcutPlan(
-        targets, shareEnabled,
-        manager.maxShortcutCountPerActivity - manifest - other,
-        pinned.keys, dynamic.keys, priorityIds, allowRemovals = completeSnapshot,
-        preserveServers = preserveServers,
-    )
-
+    // Opting out is independent of roster readiness. Keep launcher pins, remove sharing metadata.
+    if (!shareEnabled) {
+        val names = dynamic.keys.filter { directShareTarget(it) != null }
+        if (names.isNotEmpty()) manager.removeDynamicShortcuts(names)
+        val pins = pinned.values.filter { directShareTarget(it.id) != null && it.categories.orEmpty() != homeOnly }
+        if (pins.isNotEmpty() && !manager.updateShortcuts(pins.map {
+                ShortcutInfo.Builder(context, it.id).setCategories(homeOnly).build()
+            })) Log.w("Dalapp", "Pinned shortcut updates are rate limited")
+    }
+    if (!completeSnapshot) return
+    fun preserve(id: String) = shareEnabled && com.henry.dalapp.host.HostedId.parse(directShareTarget(id))?.server in preserveServers &&
+        targets.none { PREFIX + it.id == id }
+    val reserved = dynamic.keys.count(::preserve)
+    val plan = systemShortcutPlan(targets, shareEnabled, manager.maxShortcutCountPerActivity - manifest - other - reserved,
+        pinned.keys, dynamic.keys, priorityIds, preserveServers = preserveServers)
     val removed = plan.removed.filter { id -> (pinned[id] ?: dynamic[id])?.isEnabled == true }
     if (removed.isNotEmpty()) manager.disableShortcuts(removed, context.getString(R.string.system_shortcut_target_removed))
-
     val keep = plan.dynamic.mapTo(mutableSetOf()) { it.id }
-    val displaced = if (completeSnapshot) dynamic.keys.filter { id ->
-        val target = directShareTarget(id)
-        ownedShortcut(id) && id !in keep && id !in plan.removed &&
-            com.henry.dalapp.host.HostedId.parse(target)?.server !in preserveServers
-    } else emptyList()
+    val displaced = dynamic.keys.filter { id ->
+        ownedShortcut(id) && id !in keep && id !in plan.removed && !preserve(id) && (shareEnabled || directShareTarget(id) == null)
+    }
     if (displaced.isNotEmpty()) manager.removeDynamicShortcuts(displaced)
 
     val revived = (plan.dynamic + plan.pinnedOnly).map { it.id }.filter { pinned[it]?.isEnabled == false }

@@ -128,7 +128,7 @@ internal class ReplyNotifications(
         }
         val updated = Notification.Builder.recoverBuilder(app, original).setDeleteIntent(null)
         if (status != null) updated.setContentText(app.getString(status))
-        if (status != null && status != R.string.notification_reply_sent) {
+        if (status != R.string.notification_reply_sent) {
             updated.addAction(Notification.Action.Builder(null, app.getString(R.string.notification_reply_open), notice.contentIntent).build())
         }
         try {

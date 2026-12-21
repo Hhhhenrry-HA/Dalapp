@@ -270,8 +270,10 @@ class MainActivity : ComponentActivity() {
             systemTargets(shellState.conversations, devices.values, groupThreads)
         }
         val fleetLoaded by fleet.storageReady.collectAsStateWithLifecycle()
-        if (chatState.ready && groupRoster != null && shellState.rosterLoaded && fleetLoaded && !storageIssue &&
-            devices == fleet.devices.value && !fleet.storageFailed.value) SystemShortcuts(targets)
+        val completeRoster = chatState.ready && groupRoster != null && shellState.rosterLoaded && fleetLoaded &&
+            !storageIssue && devices == fleet.devices.value && !fleet.storageFailed.value
+        SystemShortcuts(targets, snapshotComplete = completeRoster,
+            preserveServers = devices.values.filter { it.paired && !it.online }.mapTo(mutableSetOf()) { it.serverId })
         LaunchedEffect(nav.current) {
             if (nav.current != Route.Backup && nav.current != Route.Skills) entries.leaveImport()
         }

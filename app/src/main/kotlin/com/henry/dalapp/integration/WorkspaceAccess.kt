@@ -54,16 +54,28 @@ internal class WorkspaceAccess internal constructor(private val app: Context) {
     val grant = state.asStateFlow()
 
     /** Read leases never return an underlying descriptor to another app, and serialize with revocation. */
+    fun <T> read(token: String? = null, block: (WorkspaceGrant, WorkspaceDisk.Root) -> T): T = withCurrentRoot(
+        token,
+        open = { grant, read -> WorkspaceDisk(app.filesDir, grant.placement).atRoot(read) },
+        key = { it.key },
+        block = block,
+    )
+
     @Synchronized
-    fun <T> read(token: String? = null, block: (WorkspaceGrant, WorkspaceDisk.Root) -> T): T {
+    internal fun <R, T> withCurrentRoot(
+        token: String?,
+        open: (WorkspaceGrant, (R) -> T) -> T,
+        key: (R) -> WorkspaceDiskKey,
+        block: (WorkspaceGrant, R) -> T,
+    ): T {
         if (withdrawalPending) missingDocument()
         val current = state.value ?: missingDocument()
         if (token != null && token != current.token) missingDocument()
         var reachedRoot = false
         try {
-            return WorkspaceDisk(app.filesDir, current.placement).atRoot { root ->
+            return open(current) { root ->
                 reachedRoot = true
-                if (current.rootKey != root.key) invalidate(current)
+                if (current.rootKey != key(root)) invalidate(current)
                 block(current, root)
             }
         } catch (e: ErrnoException) {

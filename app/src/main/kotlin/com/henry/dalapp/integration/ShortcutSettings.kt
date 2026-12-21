@@ -38,7 +38,8 @@ internal fun ShortcutSettings(targets: List<SystemTarget>) {
     val directShare = rememberDirectShareEnabled()
     val manager = context.getSystemService(ShortcutManager::class.java)
     val pinSupported = withSystemShortcutService { manager?.isRequestPinShortcutSupported } == true
-    var priority by rememberSaveable { mutableStateOf(shortcutPriority(context)) }
+    var picking by rememberSaveable { mutableStateOf(false) }
+    val priority = rememberShortcutPriority()
     Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
         if (Build.VERSION.SDK_INT >= 29) {
             Row(
@@ -61,7 +62,7 @@ internal fun ShortcutSettings(targets: List<SystemTarget>) {
         if (!pinSupported) IntegrationHint(R.string.system_shortcut_pin_unsupported)
         else if (targets.isEmpty()) IntegrationHint(R.string.system_shortcut_no_targets)
 
-        if (targets.isNotEmpty()) {
+        if (directShare && targets.isNotEmpty()) {
             Text(stringResource(R.string.system_shortcut_priority_title), style = MaterialTheme.typography.titleMedium)
             IntegrationHint(R.string.system_shortcut_priority_help)
             targets.distinctBy { it.id }.forEach { target ->
@@ -70,7 +71,6 @@ internal fun ShortcutSettings(targets: List<SystemTarget>) {
                     Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox) {
                         val next = if (checked) priority.filterNot { it == target.id }
                         else priority + target.id
-                        priority = next
                         setShortcutPriority(context, next)
                     }.padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,

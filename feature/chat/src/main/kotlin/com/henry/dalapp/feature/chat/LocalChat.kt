@@ -676,7 +676,6 @@ class LocalChat(
                 draft.saved()
                 id
             } else {
-                if (owner != activeConvId.value || !stillAuthorized()) throw SelectionChanged()
                 // Once committed, report saved even if the original broadcast or panel went away.
                 withContext(NonCancellable) {
                     repo.saveQuestion(owner, question, preset.id, checkpoint, fromComposer = false).also { quick.complete(true) }

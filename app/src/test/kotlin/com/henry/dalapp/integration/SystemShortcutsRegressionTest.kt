@@ -1,5 +1,6 @@
 package com.henry.dalapp.integration
 
+import com.henry.dalapp.feature.chat.SystemDestination
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -9,15 +10,15 @@ import org.junit.Test
 class SystemShortcutsRegressionTest {
     private val phone = SystemTarget("local-id", "助手", "手机", SystemDestination.PHONE)
     private val group = SystemTarget("group:g", "群", "群聊", SystemDestination.GROUP)
-    private val host = SystemTarget("server:agent", "远程", "VPS", SystemDestination.HOST)
+    private val host = SystemTarget("host:00000000-0000-0000-0000-000000000001:00000000-0000-0000-0000-000000000002", "远程", "VPS", SystemDestination.HOST)
 
     @Test
     fun namedTargetsAreOptInAndOptOutPreservesUserPins() {
         val targets = listOf(phone, group, host)
         val ids = targets.map { SystemShortcutSpec(it).id }.toSet()
-        val enabled = systemShortcutPlan(targets, true, 5, ids, ids)
+        val enabled = systemShortcutPlan(targets, true, 6, ids, ids)
         assertEquals(listOf(WidgetAction.Choose, WidgetAction.Camera, WidgetAction.Voice), enabled.dynamic.take(3).map { it.action })
-        assertEquals(targets.map { it.id }.take(2), enabled.dynamic.drop(3).mapNotNull { directShareTarget(it.id) })
+        assertEquals(targets.map { it.id }, enabled.dynamic.drop(3).mapNotNull { directShareTarget(it.id) })
         assertEquals(setOf(SHARE_TEXT, SHARE_FILES), enabled.dynamic.first { it.target == group }.categories)
         assertEquals(setOf(SHARE_TEXT), enabled.dynamic.first { it.target == host }.categories)
 
@@ -64,8 +65,16 @@ class SystemShortcutsRegressionTest {
             allowRemovals = true, preserveServers = setOf(com.henry.dalapp.host.HostedId.parse(host.id)!!.server),
         )
         assertTrue(plan.removed.isEmpty())
+        val disabled = systemShortcutPlan(
+            listOf(phone), false, 4, setOf(removed), setOf(removed),
+            allowRemovals = true, preserveServers = setOf(com.henry.dalapp.host.HostedId.parse(host.id)!!.server),
+        )
+        assertTrue(disabled.removed.isEmpty())
+        assertTrue(disabled.dynamic.none { it.target != null })
     }
 
+    @Test
+    fun widgetNeverPerformsAnUnavailableOrWrongTargetsAction() {
         val target = WidgetTarget(phone.id, phone.name, phone.device, phone.phone)
         assertEquals(WidgetSelection(phone.id, WidgetAction.Voice), WidgetSelection(phone.id, WidgetAction.Voice).resolve(target))
         assertEquals(WidgetSelection(phone.id, WidgetAction.Compose), WidgetSelection(phone.id, WidgetAction.Voice).resolve(target.copy(phone = false)))

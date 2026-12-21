@@ -7,4 +7,12 @@
             android:targetPackage="com.henry.dalapp.debug"
             android:targetClass="com.henry.dalapp.MainActivity" />
     </shortcut>
+    <share-target android:targetClass="com.henry.dalapp.MainActivity">
+        <data android:mimeType="text/*" />
+        <category android:name="com.henry.dalapp.integration.SHARE_TEXT" />
+    </share-target>
+    <share-target android:targetClass="com.henry.dalapp.MainActivity">
+        <data android:mimeType="*/*" />
+        <category android:name="com.henry.dalapp.integration.SHARE_FILES" />
+    </share-target>
 </shortcuts>

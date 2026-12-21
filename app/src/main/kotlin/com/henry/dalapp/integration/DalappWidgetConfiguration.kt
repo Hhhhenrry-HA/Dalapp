@@ -107,7 +107,7 @@ private fun WidgetConfiguration(targets: List<WidgetTarget>, stored: WidgetSelec
 private fun SelectWidgetOption(title: String, detail: String?, selected: Boolean, onClick: () -> Unit) {
     ListItem(
         headlineContent = { Text(title) },
-        supportingContent = detail?.let { { Text(it) } },
+        supportingContent = if (detail == null) null else ({ Text(detail) }),
         leadingContent = { RadioButton(selected, onClick = null) },
         modifier = Modifier.selectable(selected, role = Role.RadioButton, onClick = onClick),
     )

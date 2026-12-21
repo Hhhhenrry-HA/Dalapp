@@ -82,9 +82,10 @@ internal fun ShortcutSettings(targets: List<SystemTarget>) {
                             supportingContent = { Text(target.device) },
                             modifier = Modifier.clickable {
                                 picking = false
-                                val shortcut = manager?.dynamicShortcuts?.firstOrNull { directShareTarget(it.id) == target.id }
-                                    ?: SystemShortcutSpec(target).build(context)
-                                if (manager?.requestPinShortcut(shortcut, null) != true) {
+                                val accepted = withSystemShortcutService {
+                                    manager?.requestPinShortcut(SystemShortcutSpec(target).build(context), null)
+                                }
+                                if (accepted != true) {
                                     Toast.makeText(context, R.string.system_shortcut_pin_rejected, Toast.LENGTH_SHORT).show()
                                 }
                             },

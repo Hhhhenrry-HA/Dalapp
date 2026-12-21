@@ -155,6 +155,5 @@ private fun reconcileShortcuts(context: Context, targets: List<SystemTarget>, sh
         .filter { changed(dynamic[it.id], it, true) }
     if (publications.isNotEmpty() && !manager.addDynamicShortcuts(publications)) {
         Log.w("Dalapp", "Dynamic shortcut updates are rate limited")
-        if (!shareEnabled) manager.removeDynamicShortcuts(publications.map { it.id })
     }
 }

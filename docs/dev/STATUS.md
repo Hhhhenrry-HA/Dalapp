@@ -1,6 +1,12 @@
 # 当前状态
 
-最后更新于 2026-12-21（Android 系统集成开发分支）
+最后更新于 2026-12-21（手机与 VPS 助手对等开发分支）
+
+## 2026-12-21 · 两端助手聊天（`dev/assistant-parity`，未合并、未发布、未更新线上 VPS）
+
+- 基于 `dev/android-integration` 的 `29ee84a`。[用户旅程与实现对照](ARCHITECTURE.md#两端助手聊天2026-12-21) · [交互决策](DECISIONS.md#131-助手不按部署位置分叉2026-12-21) · [协议、文件与授权](DECISIONS.md#132-同一聊天入口下的文件归属与授权2026-12-21)。完成阶段 1–7 的开发与云端验证。已复核助手切换与系统采集、分享草稿持久化、群上传清理、断线后的删除与文件导入核对、历史分页与版本、授权模型的上下文和翻译。
+- 已核对代码 `76281bc0f10bbfd01521237a6e3de48778284424` 的 [Verify Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50790541554)：WebView 通知检查、Debug、未签名 Release 通过；[JUnit 报告](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50790541554/artifacts/17434320992) 121 组、712 项，失败/错误/跳过均为 0。[Debug 调试包](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50790541554/artifacts/17433723405)。工作树收尾仅更新文档。
+- 下一步是实机配合独立测试服务器验收，不能拿线上旧服务冒充新协议：切换两台同名助手，检查右上角、＋、系统分享、相机与听写归属；测试附件发送断网再连、重启恢复、群聊逐成员确认、工作区导入丢回包、删除重答与历史定位、模型撤权及压缩停止。VPS 聊天媒体存储要求非空文件；空文件可直接导入工作区。未做真机和线上端到端验证。
 
 ## 2026-12-21 · Android 系统集成（`dev/android-integration`，未合并、未发布）
 

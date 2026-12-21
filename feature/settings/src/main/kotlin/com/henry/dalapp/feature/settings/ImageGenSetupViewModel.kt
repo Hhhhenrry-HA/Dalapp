@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.settings
 
+import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.henry.dalapp.agent.DirectLlmClient
@@ -18,14 +19,14 @@ import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
 
 /** 试画状态只活在设置页里；离开页面即删除试画图片。 */
 sealed interface TestDraw {
@@ -48,25 +49,30 @@ sealed interface ModelFetch {
 class ImageGenSetupViewModel(
     private val imageGen: ImageGenClient,
     private val llm: DirectLlmClient,
+    app: Application,
 ) : ViewModel() {
     private val _testDraw = MutableStateFlow<TestDraw>(TestDraw.Idle)
     val testDraw: StateFlow<TestDraw> = _testDraw.asStateFlow()
     private val _models = MutableStateFlow<ModelFetch>(ModelFetch.Idle)
     val models: StateFlow<ModelFetch> = _models.asStateFlow()
+    private val cacheDir = app.cacheDir
     private var drawJob: Job? = null
 
     fun draw(config: ImageGenConfig, prompt: String) {
-        if (drawJob?.isActive == true) return
-        discardTestImages()
+        if (_testDraw.value == TestDraw.Running) return
+        drawJob?.cancel()
         _testDraw.value = TestDraw.Running
         drawJob = viewModelScope.launch {
-            _testDraw.value = try {
-                val result = imageGen.generate(config, ImageGenRequest(prompt = prompt))
-                TestDraw.Done(result.attachments, result.revisedPrompt)
+            try {
+                imageGen.withPreview(config, ImageGenRequest(prompt = prompt), cacheDir) { result ->
+                    _testDraw.value = TestDraw.Done(result.attachments, result.revisedPrompt)
+                    awaitCancellation()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                TestDraw.Failed((e as? ImageServiceFailure)?.message ?: "请检查网络、绘图设置和设备存储。")
+                currentCoroutineContext().ensureActive()
+                _testDraw.value = TestDraw.Failed((e as? ImageServiceFailure)?.message ?: "请检查网络、绘图设置和设备存储。")
             }
         }
     }
@@ -76,10 +82,7 @@ class ImageGenSetupViewModel(
         _testDraw.value = TestDraw.Idle
     }
 
-    fun dismissResult() {
-        discardTestImages()
-        _testDraw.value = TestDraw.Idle
-    }
+    fun dismissResult() = cancelDraw()
 
     /** 拉取接口提供的模型 ID；只支持有标准模型列表的渠道。 */
     fun fetchModels(config: ImageGenConfig) {
@@ -110,16 +113,5 @@ class ImageGenSetupViewModel(
 
     fun closeModels() {
         _models.value = ModelFetch.Idle
-    }
-
-    private fun discardTestImages() {
-        val done = _testDraw.value as? TestDraw.Done ?: return
-        val files = done.images.map { File(it.localPath) }
-        viewModelScope.launch(Dispatchers.IO) { files.forEach(File::delete) }
-    }
-
-    override fun onCleared() {
-        // viewModelScope 已取消，直接同步删除少量试画文件。
-        (_testDraw.value as? TestDraw.Done)?.images?.forEach { File(it.localPath).delete() }
     }
 }

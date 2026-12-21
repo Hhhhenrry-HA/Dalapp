@@ -237,6 +237,8 @@ data class AgentMessage(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val delegationSource: DelegationSource? = null,
+    /** Request-only: generated group images may be represented by an omission note when the budget is full. */
+    @kotlinx.serialization.Transient val optionalImages: Boolean = false,
 ) {
     fun hasVisibleText(): Boolean = content.isNotBlank()
 }

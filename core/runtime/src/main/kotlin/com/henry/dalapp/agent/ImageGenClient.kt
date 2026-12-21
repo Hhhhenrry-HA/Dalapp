@@ -2,6 +2,7 @@ package com.henry.dalapp.agent
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -261,6 +262,28 @@ class ImageGenClient(
     private val httpClient = httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
     private val downloads = downloadClient?.newBuilder()?.followRedirects(false)?.followSslRedirects(false)?.build() ?: this.httpClient
     private val secureRandom = SecureRandom()
+
+    /** A preview owns its files until [display] exits, even if generation never returns a result. */
+    suspend fun withPreview(
+        config: ImageGenConfig,
+        request: ImageGenRequest,
+        cacheDir: File,
+        display: suspend (GeneratedImageResult) -> Unit,
+    ) {
+        val directory = File(cacheDir, "image-preview-${UUID.randomUUID()}")
+        try {
+            val preview = ImageGenClient(directory, httpClient, downloads)
+            val result = preview.generate(config, request)
+            currentCoroutineContext().ensureActive()
+            display(result)
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                if (!directory.deleteRecursively()) {
+                    java.util.logging.Logger.getLogger(ImageGenClient::class.java.name).warning("Could not remove preview images")
+                }
+            }
+        }
+    }
 
     suspend fun generate(config: ImageGenConfig, prompt: String, sizeOverride: String? = null): GeneratedImageResult =
         generate(config, ImageGenRequest(prompt = prompt, size = sizeOverride))

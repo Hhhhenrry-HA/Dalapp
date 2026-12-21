@@ -142,7 +142,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
             when (msg.role) {
                 MessageRole.USER -> out += buildJsonObject {
                     put("role", JsonPrimitive("user"))
-                    val text = ProviderContent.userText(msg, supportsVision)
+                    val text = replay.userText(index)
                     val images = replay.userImages(index)
                     if (images.isEmpty()) {
                         put("content", textContent(text, arrayContent))

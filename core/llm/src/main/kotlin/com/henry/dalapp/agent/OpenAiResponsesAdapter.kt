@@ -90,7 +90,7 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
                     MessageRole.USER -> add(
                         buildJsonObject {
                             put("role", JsonPrimitive("user"))
-                            val text = ProviderContent.userText(msg, supportsVision)
+                            val text = replay.userText(index)
                             val images = replay.userImages(index)
                             if (images.isEmpty()) {
                                 put("content", JsonPrimitive(text))

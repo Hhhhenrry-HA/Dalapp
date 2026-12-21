@@ -36,6 +36,29 @@ class ModelRetryTest {
                 override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean { approvals++; return true }
             }, beforeRequest = { prepared++; null }, onStreamDraft = { drafts += it }, onEvent = { events += it })
 
+    @Test fun completedGroupMediaNeedsNoTextRetryOrEmptyAssistantHistoryRow() = runTest {
+        val member = GroupMember("a", "A", "phone")
+        val trigger = GroupEvent(text = "Draw", mentions = listOf(member.id))
+        val thread = GroupThread("room", listOf(GroupEvent(profile = GroupProfile("G", listOf(member))), trigger))
+        val turn = GroupTurn(GroupInput(thread, member.id, trigger.id))
+        val picture = MessageAttachment(name = "draw.png", mimeType = "image/png", localPath = "draw", kind = AttachmentKind.IMAGE)
+        val draw = object : AgentTool {
+            override val definition = ToolDefinition(IMAGE_GENERATE_TOOL_NAME, "", JsonObject(emptyMap()), readOnly = false)
+            override suspend fun execute(arguments: JsonObject) = ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}", attachments = listOf(picture))
+        }
+        var calls = 0
+        val produced = run(adapter { _, _ ->
+            when (++calls) {
+                1 -> LlmChatResult("", toolCalls = listOf(ToolCall("draw", IMAGE_GENERATE_TOOL_NAME, "{}")), requestLog = log(200))
+                2 -> LlmChatResult("", requestLog = log(200))
+                else -> error("No retry after successful media")
+            }
+        }, tools = ToolRegistry(listOf(draw, turn.tool())))
+        assertEquals(1, approvals)
+        assertEquals(listOf(MessageRole.ASSISTANT, MessageRole.TOOL), produced.map { it.role })
+        assertEquals(GroupOutput("", emptyList(), trigger.id, listOf(picture)), turn.result(produced))
+    }
+
     @Test fun httpAndProxyFailuresUseExactlyOnePostPerAttemptAndOneDraft() = runTest {
         val posts = CopyOnWriteArrayList<String>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)

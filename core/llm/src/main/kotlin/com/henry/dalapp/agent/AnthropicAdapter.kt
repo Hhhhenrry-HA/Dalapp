@@ -140,7 +140,7 @@ internal object AnthropicAdapter : ProviderAdapter {
             val msg = projected[i]
             when (msg.role) {
                 MessageRole.USER -> {
-                    val text = ProviderContent.userText(msg, supportsVision)
+                    val text = replay.userText(i)
                     val blocks = buildJsonArray {
                         replay.userImages(i).forEach { add(imageBlock(it.encode())) }
                         if (text.isNotBlank()) add(textBlock(text))

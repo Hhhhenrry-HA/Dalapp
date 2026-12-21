@@ -103,7 +103,7 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
             val msg = projected[i]
             when (msg.role) {
                 MessageRole.USER -> {
-                    val text = ProviderContent.userText(msg, supportsVision)
+                    val text = replay.userText(i)
                     val images = replay.userImages(i)
                     add(
                         content(

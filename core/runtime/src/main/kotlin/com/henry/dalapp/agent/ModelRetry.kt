@@ -44,6 +44,7 @@ private fun joinReply(prefix: String, text: String): String = when {
 internal suspend fun LlmAdapter.requestWithRetry(
     request: LlmChatRequest,
     onEvent: suspend (AgentRunEvent) -> Unit,
+    allowMediaOnly: Boolean,
     onDraft: (StreamDraft) -> Unit,
 ): LlmChatResult {
     var retries = 0
@@ -66,6 +67,7 @@ internal suspend fun LlmAdapter.requestWithRetry(
         }
         currentCoroutineContext().ensureActive()
         val issue = result?.issue() ?: failure?.issue
+        if (result != null && allowMediaOnly && !continued && (issue == ReplyIssue.EMPTY || issue == ReplyIssue.THOUGHT_ONLY)) return result
         if (result != null && issue == null) {
             if (prefix.isEmpty()) return result
             // A native text-only payload contains just the suffix. Rebuild it from the joined text.

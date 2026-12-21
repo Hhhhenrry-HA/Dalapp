@@ -431,6 +431,20 @@ class GenerationServiceTest {
         assertTrue(androidNotices().isEmpty())
     }
 
+    @Test fun pendingGroupApprovalDoesNotReleaseWakeLockUntilOtherMemberFinishes() = runTest {
+        val owner = "group:example"
+        val operation = backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress(owner)) { awaitCancellation() }
+        }
+        start()
+        assertTrue(ShadowPowerManager.getLatestWakeLock().isHeld)
+        host.update(GenerationProgress(owner, GenerationPhase.APPROVAL, keepsAwake = true))
+        assertTrue(ShadowPowerManager.getLatestWakeLock().isHeld)
+        host.update(GenerationProgress(owner, GenerationPhase.APPROVAL, keepsAwake = false))
+        assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
+        assertTrue(operation.isActive)
+    }
+
     @Test fun duplicateOwnerCannotEnterOrReplaceAnExistingForegroundOperation() = runTest {
         val existing = backgroundScope.launch(Dispatchers.Main) {
             host.run(GenerationProgress("existing")) { awaitCancellation() }

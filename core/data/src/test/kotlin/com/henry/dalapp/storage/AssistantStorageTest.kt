@@ -621,11 +621,14 @@ class AssistantStorageTest {
             } }.isFailure)
             assertEquals(trigger, repo.groups.get(group)!!.events.last())
             assertTrue(repo.attachmentStore.root.listFiles().orEmpty().isEmpty())
+            // A killed process never reaches the download finally block.
+            File(repo.attachmentStore.root, "group-${pending.runId}_partial.png").writeBytes(data)
             pending
         }
         withFileRepository(root) { repo ->
             repo.openStorage()
             assertEquals(run, repo.groups.pending().single())
+            assertTrue(repo.attachmentStore.root.listFiles().orEmpty().isEmpty())
             repo.groups.publishHosted(run, reply) { chunk }
             assertTrue(repo.groups.pending().isEmpty())
             val committed = repo.groups.get(run.groupId)!!.events.single { it.id == reply.id }

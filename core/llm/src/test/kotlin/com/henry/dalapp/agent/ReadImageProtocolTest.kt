@@ -54,6 +54,18 @@ class ReadImageProtocolTest {
         }
     }
 
+    @Test fun `group media overflow preserves user input and newest generated image without reading omitted bytes`() {
+        val file = tmp.newFile().apply { writeBytes(byteArrayOf(42)) }
+        val image = MessageAttachment(name = "new.png", mimeType = "image/png", localPath = file.path, kind = AttachmentKind.IMAGE)
+        val peer = user.copy(attachments = listOf(image.copy(name = "peer.png")), optionalImages = true)
+        val tool = other.copy(attachments = listOf(image), optionalImages = true)
+        val plan = RequestImages(listOf(peer, tool, user.copy(attachments = listOf(image))), true, maxBase64Bytes = 8)
+        assertTrue(plan.userImages(0).isEmpty())
+        assertTrue(plan.userText(0).contains("peer.png"))
+        assertEquals("Kg==", plan.toolImages(1, 2).single().encoded?.base64)
+        assertEquals("Kg==", plan.userImages(2).single().encode().base64)
+    }
+
     @Test fun `budget covers the whole request including padding repeated files and user attachments`() {
         val file = tmp.newFile().apply { writeBytes(byteArrayOf(42)) }
         val image = MessageAttachment(name = "shot.png", mimeType = "image/png", localPath = file.path, kind = AttachmentKind.IMAGE)

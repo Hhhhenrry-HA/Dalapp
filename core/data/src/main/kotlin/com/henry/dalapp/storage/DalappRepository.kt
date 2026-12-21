@@ -135,6 +135,7 @@ class DalappRepository internal constructor(
     suspend fun openStorage() = withContext(Dispatchers.IO) {
         writeMutex.withLock {
             if (storageOpened) return@withLock
+            groups.discardInterruptedDownloadsLocked()
             // Opening the business DB finishes the one-off split before any service reads.
             val owners = assistants.all().mapTo(hashSetOf()) { it.conversationId }
             readProfiles(includeSecrets = true)

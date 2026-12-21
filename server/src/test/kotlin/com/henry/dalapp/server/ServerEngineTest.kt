@@ -1160,6 +1160,11 @@ class ServerEngineTest {
         assertTrue(next.request(newRun).ok)
         assertEquals("Done", awaitRun(next, newRun, "SUCCEEDED").groupOutput?.text)
         assertEquals(1, calls.get())
+        assertTrue(next.request(assistant.copy(action = "delete")).ok)
+        val retired = stopped.copy(id = newRun.runId)
+        assertEquals(retired, next.request(query.copy(runId = newRun.runId)).run)
+        assertEquals(retired, next.request(stop.copy(runId = newRun.runId)).run)
+        assertEquals("NOT_FOUND", next.request(newRun).error)
     }
 
     @Test fun `approved group mention returns a structured response for the phone without dispatching peers`() = runTest {

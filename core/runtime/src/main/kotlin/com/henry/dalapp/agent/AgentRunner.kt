@@ -96,6 +96,8 @@ class AgentRunner(
         val produced = ArrayList<AgentMessage>()
 
         val feedback = ToolLoopFeedback()
+        val group = toolRegistry.find(GROUP_REPLY) != null
+        var hasGroupMedia = false
         while (true) {
             currentCoroutineContext().ensureActive()
             val request = LlmChatRequest(preset, systemPrompt, working.toList(), toolRegistry.definitions(), conversationId, reasoningLevel)
@@ -109,6 +111,7 @@ class AgentRunner(
             val prepared = if (marker == null) request else request.copy(messages = working.toList())
             val result = adapter.requestWithRetry(
                 request = prepared,
+                allowMediaOnly = hasGroupMedia,
                 onEvent = onEvent,
             ) { draft ->
                 onStreamDraft(
@@ -130,6 +133,9 @@ class AgentRunner(
                 // A disconnected stream may still contain perfectly parseable tool arguments.
                 throw InterruptedReply(result.completionState)
             }
+
+            // The successful media receipts are the reply. Do not replay a blank assistant row.
+            if (hasGroupMedia && result.text.isBlank() && result.toolCalls.isEmpty()) return produced
 
             // requestWithRetry validated the whole batch. Record the original route before any side
             // effects, including when the model omitted the workspace and the process dies mid-call.
@@ -160,8 +166,10 @@ class AgentRunner(
                 currentCoroutineContext().ensureActive()
                 onEvent(AgentRunEvent.ToolStarted(call))
                 val toolMsg = executeSingleTool(call, arguments[index], toolRegistry, approvalMode, approvalRequester)
-                working.add(feedback.forModel(call, toolMsg))
+                val replay = feedback.forModel(call, toolMsg)
+                working.add(if (group) replay.forGroupReplay() else replay)
                 produced.add(toolMsg)
+                if (group && toolMsg.groupMedia().isNotEmpty()) hasGroupMedia = true
                 onEvent(AgentRunEvent.ToolFinished(toolMsg))
                 if (toolMsg.toolStatus == ToolOutcomeStatus.SUCCEEDED &&
                     toolRegistry.find(call.name)?.concludesTurn == true

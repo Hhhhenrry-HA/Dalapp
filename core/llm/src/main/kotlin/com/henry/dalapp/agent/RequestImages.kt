@@ -20,7 +20,7 @@ internal fun checkRequestSize(bytes: Long) {
 /** Plan once, after history pairing. Charge each occurrence, even for repeated paths or reused call IDs. */
 internal class RequestImages(
     private val projected: List<AgentMessage>,
-    supportsVision: Boolean,
+    private val supportsVision: Boolean,
     maxBase64Bytes: Long = IMAGE_BASE64_BYTES,
 ) {
     private val parts = projected.map { message ->
@@ -31,11 +31,10 @@ internal class RequestImages(
 
     init {
         var remaining = maxBase64Bytes
-        // Never silently remove a user attachment or a generated image. For read_image, prefer
-        // the most recent reads while preserving their positions in the original tool batches.
+        // Reserve user input first. Prefer the newest optional images and note every omission.
         for (optional in listOf(false, true)) {
             for (index in projected.indices.reversed()) {
-                if (isRead(index) != optional) continue
+                if (isOptional(index) != optional) continue
                 for (part in parts[index].asReversed()) {
                     val size = part.size
                     if (size <= 0 && optional) continue
@@ -52,15 +51,21 @@ internal class RequestImages(
         }
     }
 
-    private fun isRead(index: Int) = projected[index].role == MessageRole.TOOL && projected[index].toolName == READ_IMAGE_TOOL_NAME
+    private fun isOptional(index: Int) = projected[index].optionalImages ||
+        (projected[index].role == MessageRole.TOOL && projected[index].toolName == READ_IMAGE_TOOL_NAME)
 
-    fun userImages(index: Int) = parts[index]
+    fun userText(index: Int): String = buildString {
+        append(ProviderContent.userText(projected[index], supportsVision))
+        for (part in parts[index]) if (!part.included) append("\n").append(part.omission().text)
+    }
+
+    fun userImages(index: Int) = parts[index].filter { it.included }
 
     fun toolImages(start: Int, endExclusive: Int): List<ToolImage> = buildList {
         for (index in start until endExclusive) {
             for (part in parts[index]) {
                 val label = "${projected[index].toolName.orEmpty()}: ${part.name}"
-                add(if (isRead(index)) part.workspaceImage(label) else ToolImage(label, part.encode()))
+                add(if (isOptional(index)) part.optionalImage(label) else ToolImage(label, part.encode()))
             }
         }
     }
@@ -71,10 +76,11 @@ internal class RequestImages(
         val size = if (attachment.imageSource != null) attachment.sizeBytes else if (file.isFile) file.length() else -1L
         var included = false
 
-        fun workspaceImage(label: String): ToolImage {
-            fun unavailable() = ToolImage("$name: image unavailable; it has not been supplied in this request.")
-            if (size <= 0) return unavailable()
-            if (!included) return ToolImage("$name: image too large to send; it has not been supplied in this request.")
+        private fun unavailable() = ToolImage("$name: image unavailable; it has not been supplied in this request.")
+        fun omission() = if (size <= 0) unavailable() else ToolImage("$name: image too large to send; it has not been supplied in this request.")
+
+        fun optionalImage(label: String): ToolImage {
+            if (!included) return omission()
             return try {
                 ToolImage(label, encode())
             } catch (e: FileNotFoundException) {

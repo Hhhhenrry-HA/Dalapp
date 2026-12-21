@@ -6,6 +6,7 @@ import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
+import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostWire
 import kotlinx.coroutines.CoroutineScope
 import java.util.UUID
@@ -69,7 +70,15 @@ internal class ServerEngine(
             "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask",
             "chat", "download", "handoff", "run", "update", "delete", "send", "approve", "stop",
             "delegationLog", "delegationRuns", "cancelContinuations", "groupSend", "groupRun", "groupDelete" -> {
-                val lane = assistants[req.assistantId] ?: return error("NOT_FOUND")
+                val lane = assistants[req.assistantId] ?: run {
+                    // A permanently retired identity cannot accept even a delayed group send.
+                    if ((req.action == "stop" || req.action == "groupRun") && validUuid(req.groupId) &&
+                        validUuid(req.runId) && req.assistantId in store.retired()) {
+                        return HostReply(true, serverId = sharing.config.serverId,
+                            run = HostRun(req.runId, STOPPED, groupId = req.groupId))
+                    }
+                    return error("NOT_FOUND")
+                }
                 if (req.action == "delete") {
                     try { lane.delete() } finally {
                         if (lane.view == null) assistants.remove(req.assistantId, lane)

@@ -5,7 +5,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 
-private const val GROUP_REPLY = "group_reply"
+internal const val GROUP_REPLY = "group_reply"
 private const val EVENT = "group-event-"
 private const val TURN = "group-turn-"
 internal val AgentMessage.isGroupInput get() = id.startsWith(EVENT) || id.startsWith(TURN)
@@ -59,11 +59,13 @@ class GroupTurn(val input: GroupInput) {
                     if (event.attachmentNames.isNotEmpty()) put("filenamesOnly", AgentJson.encodeToJsonElement(event.attachmentNames))
                 }.toString()
                 add(AgentMessage(id = EVENT + event.id, role = if (mine && !delivered) MessageRole.ASSISTANT else MessageRole.USER,
-                    content = body, attachments = if (delivered) emptyList() else event.attachments, createdAt = event.createdAt))
+                    content = body, attachments = if (delivered) emptyList() else event.attachments,
+                    optionalImages = event.sender != null && !delivered && event.attachments.any { it.kind == AttachmentKind.IMAGE },
+                    createdAt = event.createdAt))
                 for (batch in anchored[event.id].orEmpty()) {
                     for (row in batch.records) {
                         if (row.id.startsWith(TURN)) seen.add(row.id.removePrefix(TURN))
-                        add(row)
+                        add(row.forGroupReplay())
                     }
                 }
             }
@@ -128,18 +130,23 @@ class GroupTurn(val input: GroupInput) {
 
     fun result(produced: List<AgentMessage>): GroupOutput {
         // Never publish workspace previews, reference images or attachments from private tools.
-        val media = produced.asSequence().filter {
-            it.role == MessageRole.TOOL && it.toolStatus == ToolOutcomeStatus.SUCCEEDED
-        }.flatMap { row ->
-            when (row.toolName) {
-                IMAGE_GENERATE_TOOL_NAME -> row.attachments.filter { it.kind == AttachmentKind.IMAGE }
-                GENERATE_SPEECH_TOOL -> row.attachments.filter { it.kind == AttachmentKind.BINARY && it.transcript.isNotBlank() }
-                else -> emptyList()
-            }
-        }.distinctBy { it.id }.toList()
+        val media = produced.flatMap { it.groupMedia() }.distinctBy { it.id }
         outgoing?.let { return it.copy(attachments = media) }
         val final = produced.last()
+        if (final.role == MessageRole.TOOL && media.isNotEmpty()) return GroupOutput("", emptyList(), trigger.id, media)
         check(final.role == MessageRole.ASSISTANT && final.toolCalls.isEmpty() && (final.content.isNotBlank() || media.isNotEmpty()))
         return GroupOutput(final.content, emptyList(), trigger.id, media)
+    }
+}
+
+internal fun AgentMessage.forGroupReplay() = if (toolName == IMAGE_GENERATE_TOOL_NAME && attachments.isNotEmpty())
+    copy(optionalImages = true) else this
+
+internal fun AgentMessage.groupMedia(): List<MessageAttachment> {
+    if (role != MessageRole.TOOL || toolStatus != ToolOutcomeStatus.SUCCEEDED) return emptyList()
+    return when (toolName) {
+        IMAGE_GENERATE_TOOL_NAME -> attachments.filter { it.kind == AttachmentKind.IMAGE }
+        GENERATE_SPEECH_TOOL -> attachments.filter { it.kind == AttachmentKind.BINARY && it.transcript.isNotBlank() }
+        else -> emptyList()
     }
 }

@@ -30,6 +30,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -66,6 +67,10 @@ fun ImageGenerationScreen(
     onBack: () -> Unit,
     retryRead: (() -> Unit)? = null,
 ) {
+    DisposableEffect(setup) {
+        onDispose { setup.cancelDraw() }
+    }
+
     fun editProfile(change: (ImageGenProviderProfile) -> ImageGenProviderProfile) =
         onUpdate { it.updateProfile(img.provider, change) }
 

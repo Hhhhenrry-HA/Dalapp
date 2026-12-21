@@ -656,7 +656,10 @@ class HostFleet(
             checkPairing(row)
             val roster = list.assistants.map { HostAssistant(it.id, it.name, it.modelId, it.mode) }
             if (roster != row.roster) { row = row.copy(roster = roster); persist(row) }
-            live.update { it + (id to row.view().copy(assistants = list.assistants, online = true, unsupported = unsupported, memorySyncFailed = memoryFailed)) }
+            live.update { hosts ->
+                hosts + (id to row.view(hosts[id]).copy(assistants = list.assistants, online = true,
+                    outdated = false, unsupported = unsupported, memorySyncFailed = memoryFailed))
+            }
         }
     }
 

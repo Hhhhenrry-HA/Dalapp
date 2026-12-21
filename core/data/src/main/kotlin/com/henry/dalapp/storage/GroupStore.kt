@@ -114,6 +114,17 @@ class GroupStore internal constructor(
         id
     }
 
+    // Publication removes the pending row atomically. A pending run cannot own a published file.
+    internal suspend fun discardInterruptedDownloadsLocked() {
+        val pending = readPending().mapTo(hashSetOf()) { it.runId }
+        if (pending.isEmpty()) return
+        for (file in attachments.root.listFiles().orEmpty()) {
+            if (file.name.startsWith("group-") && file.name.removePrefix("group-").substringBefore('_') in pending) {
+                java.nio.file.Files.deleteIfExists(file.toPath())
+            }
+        }
+    }
+
     /** Only publish after every attachment is complete. A lost connection keeps the run recoverable. */
     suspend fun publishHosted(run: PendingGroupRun, event: GroupEvent, fetch: suspend (HostFileRequest) -> HostFileChunk) =
         withContext(Dispatchers.IO) {
@@ -124,7 +135,7 @@ class GroupStore internal constructor(
             try {
                 val files = event.attachments.map { descriptor ->
                     currentCoroutineContext().ensureActive()
-                    val file = File.createTempFile("group-", ".${descriptor.hostedMediaExtension()}", attachments.root)
+                    val file = File.createTempFile("group-${run.runId}_", ".${descriptor.hostedMediaExtension()}", attachments.root)
                     staged.add(file)
                     file.outputStream().use { HostFileRequest(attachmentId = descriptor.id).copyTo(it, descriptor.sizeBytes, fetch) }
                     descriptor.copy(localPath = file.absolutePath)

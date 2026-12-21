@@ -197,6 +197,10 @@ class MainActivity : ComponentActivity() {
         val updateCheckState by shell.updateChecker.checkState.collectAsStateWithLifecycle()
         val context = LocalContext.current
         val nav = shell.navigator
+        val inLocalChat = nav.current == Route.Chat && hosted == null && selectedGroup == null
+        LaunchedEffect(inLocalChat) {
+            if (!inLocalChat) chat.speech.cancelInput()
+        }
         val drawerState = androidx.compose.runtime.key(nav.chatReset) { rememberDrawerState(DrawerValue.Closed) }
         val focus = androidx.compose.ui.platform.LocalFocusManager.current
         val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current

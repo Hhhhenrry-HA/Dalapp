@@ -34,6 +34,8 @@ class ChatSpeech internal constructor(
     private var target: ChatDraft? = null
     private var recognition: Job? = null
     private var editor: Pair<ChatDraft, ChatVoiceOutput>? = null
+    // Android delivers the external recognizer result even if the Activity is recreated.
+    // Only a result or cancelInput() ends it; route lifecycle cleanup stops the in-app recorder only.
     private var systemInput: ChatDraft? = null
     var ready by mutableStateOf(false)
         private set
@@ -160,9 +162,6 @@ internal fun rememberVoiceAction(speech: ChatSpeech, draft: ChatDraft, systemInp
     if (output != null) LifecycleStartEffect(draft, output) {
         speech.enter(draft, output)
         onStopOrDispose { speech.leave(draft, output) }
-    }
-    if (output != null) DisposableEffect(draft, output) {
-        onDispose { speech.finishSystemInput(draft) }
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val recipient = requested

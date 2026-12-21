@@ -5,7 +5,7 @@
 ## 项目群聊（2026-12-20）
 
 - [交互和上下文规则](DECISIONS.md#116-项目群聊与点名回应2026-12-20)。`GroupHistory` 在手机和服务器共用同一套事件校验。`GroupStore` 复用隐藏 Room 日志：`group:` 保存公开事件，`group-work:` 保存按群、成员和可见历史末尾定位的本机工作，`group-pending:` 仅供本机核对远端任务，不随备份迁移。群内搜索只读公开事件。
-- `GroupChat` 按群串行消费新点名，借用各助手的运行槽；`GroupTurn` 将个人工作穿插回当时看过的公开历史，直接回答或以 `group_reply` 结束。`RemoteGroup` 通过 `groupSend` 提交当前快照，`groupRun` 查询同一次执行，`groupDelete` 清除该成员对应的工作。服务器 `group_work` 关联运行、历史锚点和请求摘要，不另建群公开历史。群快照上限 3 MiB，手机附件只传名称。恢复较旧备份缺失服务器已有锚点时拒绝新运行。
+- `GroupChat` 通过 `GroupRounds` [按消息分轮、同轮并行](DECISIONS.md#126-同一条群消息并行回答2026-12-21)，借用各助手的运行槽；`GroupTurn` 将个人工作穿插回当时看过的公开历史，直接回答或以 `group_reply` 结束。`RemoteGroup` 通过 `groupSend` 提交当前快照，`groupRun` 查询同一次执行，`groupDelete` 清除该成员对应的工作。服务器 `group_work` 关联运行、历史锚点和请求摘要，不另建群公开历史。群快照上限 3 MiB，手机附件只传名称。恢复较旧备份缺失服务器已有锚点时拒绝新运行。
 
 ## Dalapp 服务器上的助手（2026-12-19）
 

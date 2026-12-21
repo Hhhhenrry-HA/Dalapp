@@ -60,7 +60,7 @@ internal fun HostedFileDeliveries(
         }
         if (selected == request) androidx.compose.runtime.key(request) {
             FileDeliveryDialog(path, {
-                FileDelivery.stage(context, path) { output -> request.copyTo(output, fetch) }
+                FileDelivery.stage(context, path) { output -> request.copyTo(output, fetch = fetch) }
             }) { selected = null }
         }
     }

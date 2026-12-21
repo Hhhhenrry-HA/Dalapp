@@ -356,6 +356,7 @@ private fun HostGrantToggle(
     online: Boolean,
     enabled: Boolean,
     syncError: Boolean = false,
+    hint: Int? = null,
     onChange: (Boolean) -> Unit,
 ) {
     val shared = grant?.shared == true

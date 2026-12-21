@@ -913,13 +913,14 @@ class LocalChat(
         check(preset.model.isNotBlank())
         val history = group.history(repo.groups.work(id, owner))
         val env = environments.forStoredTurn(owner)
+        val snapshots = WorkspaceImageSnapshot(repo.attachmentStore)
         suspend fun save(message: AgentMessage) = withContext(NonCancellable) {
             repo.groups.record(id, owner, anchor, message)
         }
         try {
             val persona = persona(owner)
             val images = history.flatMap { it.attachments }.filter { it.kind == AttachmentKind.IMAGE }.toMutableList()
-            val registry = toolsFor(preset, env, images, current, persona, approval = target.approvalMode, group = group)
+            val registry = toolsFor(preset, env, images, current, persona, snapshots = snapshots, approval = target.approvalMode, group = group)
             val prompt = group.prompt(promptFor(history, preset, env, current, persona), preset.supportsTools)
             val compression = compactor.newRun(current.autoCompactPercent, summaryPreset(current, preset, profiles),
                 repo::recordRequestLog) { active ->
@@ -936,6 +937,7 @@ class LocalChat(
                         is AgentRunEvent.AssistantCommitted -> save(event.message)
                         is AgentRunEvent.ToolFinished -> {
                             save(event.message)
+                            snapshots.receiptStored(event.message.attachments)
                             images.addAll(event.message.attachments.filter { it.kind == AttachmentKind.IMAGE })
                         }
                         is AgentRunEvent.RequestLogged -> repo.recordRequestLog(event.log)
@@ -943,7 +945,9 @@ class LocalChat(
                     }
                 })
             return group.result(produced)
-        } finally { withContext(NonCancellable + Dispatchers.IO) { env.close() } }
+        } finally {
+            try { snapshots.discardPending() } finally { withContext(NonCancellable + Dispatchers.IO) { env.close() } }
+        }
     }
 
     private suspend fun requestFor(

@@ -40,12 +40,16 @@
     <string name="group_import_error">有附件无法读取，请重新选择。</string>
     <string name="group_importing">正在添加附件…</string>
     <string name="group_sending">正在发送…</string>
-    <string name="group_active">%1$s 正在回答</string>
+    <string name="group_active">%1$s 正在回答…</string>
+    <string name="group_multiple">%1$d 位助手正在回答…</string>
+    <string name="group_discussing">%1$s 正在讨论…</string>
     <string name="group_waiting">等待：%1$s</string>
-    <string name="group_stop">停止接力</string>
+    <string name="group_stop">停止回答</string>
+    <string name="group_stop_all">全部停止</string>
+    <string name="group_stop_discussion">停止讨论</string>
     <string name="group_reconnect">重新核对</string>
     <string name="group_approval">%1$s 在「%2$s」请求批准</string>
-    <string name="group_approval_unknown">助手</string>
+
     <string name="group_approve">批准</string>
     <string name="group_deny">拒绝</string>
 </resources>

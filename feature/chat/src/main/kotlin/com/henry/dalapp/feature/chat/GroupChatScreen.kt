@@ -238,7 +238,7 @@ fun GroupChatScreen(
             )
         }
     }
-    val editable = activity?.let { it.active == null && it.waiting.isEmpty() && it.approval == null && !it.canReconnect } ?: true
+    val editable = activity?.let { it.responders.isEmpty() && it.waiting.isEmpty() && !it.canReconnect } ?: true
     if (settings) GroupProfileDialog(candidates, profile, { settings = false }, { next ->
         if (next != profile) groups.update(thread.id, next)
         settings = false
@@ -369,27 +369,43 @@ private fun GroupRunStatus(
     activity: GroupActivity?, title: String, onStop: () -> Unit, onReconnect: () -> Unit, onApprove: (String, Boolean) -> Unit,
 ) {
     if (activity == null) return
-    val active = activity.active
+    val active = activity.responders
     val waiting = activity.waiting
+    val reviewing = activity.approvals.entries.firstOrNull()
+    val discussion = activity.discussing && active.isNotEmpty()
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-        activity.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        activity.error?.let { Text(it, Modifier.heightIn(max = 80.dp).verticalScroll(rememberScrollState()), color = MaterialTheme.colorScheme.error) }
         if (activity.canReconnect) TextButton(onClick = onReconnect) { Text(stringResource(R.string.group_reconnect)) }
-        if (active != null || waiting.isNotEmpty() || activity.approval != null || activity.canReconnect) {
+        if (active.isNotEmpty() || waiting.isNotEmpty() || activity.canReconnect) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    if (active != null) Text(stringResource(R.string.group_active, active.name))
+                    if (active.isNotEmpty()) Text(when {
+                        discussion -> stringResource(R.string.group_discussing, active.joinToString("、") { it.member.name })
+                        active.size > 1 -> stringResource(R.string.group_multiple, active.size)
+                        else -> stringResource(R.string.group_active, active.single().member.name)
+                    }, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (waiting.isNotEmpty()) Text(stringResource(R.string.group_waiting, waiting.joinToString("、") { it.name }),
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
-                TextButton(onClick = onStop) { Text(stringResource(R.string.group_stop)) }
+                TextButton(onClick = onStop) { Text(stringResource(when {
+                    discussion -> R.string.group_stop_discussion
+                    active.size == 1 && waiting.isEmpty() -> R.string.group_stop
+                    else -> R.string.group_stop_all
+                })) }
             }
         }
-        if (activity.draft.isNotEmpty()) SelectionContainer {
-            Text(activity.draft, Modifier.fillMaxWidth().heightIn(max = 120.dp).verticalScroll(rememberScrollState()))
+        if (reviewing == null && active.any { it.draft.isNotEmpty() }) SelectionContainer {
+            Column(Modifier.fillMaxWidth().heightIn(max = 120.dp).verticalScroll(rememberScrollState())) {
+                for (reply in active) if (reply.draft.isNotEmpty()) {
+                    if (active.size > 1) Text(reply.member.name, style = MaterialTheme.typography.labelLarge)
+                    Text(reply.draft)
+                }
+            }
         }
-        activity.approval?.let { approval ->
+        if (reviewing != null) androidx.compose.runtime.key(reviewing.value.id) {
+            val (member, approval) = reviewing
             Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(stringResource(R.string.group_approval, active?.let { stringResource(R.string.group_sender_at_device, it.name, it.device) } ?: stringResource(R.string.group_approval_unknown), title),
+                Text(stringResource(R.string.group_approval, stringResource(R.string.group_sender_at_device, member.name, member.device), title),
                     style = MaterialTheme.typography.titleSmall)
                 Text(approval.tool, style = MaterialTheme.typography.labelLarge)
                 SelectionContainer {

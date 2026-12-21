@@ -166,7 +166,9 @@ class GroupStore internal constructor(
         } else {
             // A late stop must not resurrect an admission that was already reconciled.
             if (run.stopping) return@withLock
-            check(pending.none { it.groupId == run.groupId }) { "Group already has an unconfirmed remote run" }
+            check(pending.none { it.groupId == run.groupId && it.memberId == run.memberId }) {
+                "Member already has an unconfirmed run in this group"
+            }
             val history = requireEvents(publicJournal(run.groupId))
             require(run.memberId in history.firstOrNull { it.id == run.triggerId }?.mentions.orEmpty())
             require(history.asReversed().firstNotNullOfOrNull { it.profile }?.members?.any { it.id == run.memberId } == true)

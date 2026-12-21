@@ -601,21 +601,26 @@ class AssistantStorageTest {
         val root = context.cacheDir.resolve(UUID.randomUUID().toString())
         val member = GroupMember(HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString()).key, "Review", "VPS")
         val archive = ByteArrayOutputStream()
-        val pending = withFileRepository(root) { repo ->
+        val (pending, peerRun) = withFileRepository(root) { repo ->
             repo.openStorage()
-            val id = repo.groups.create(GroupProfile("Remote project", listOf(member)))
-            val trigger = GroupEvent(text = "Review", mentions = listOf(member.id))
+            val peer = member.copy(id = HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString()).key)
+            val id = repo.groups.create(GroupProfile("Remote project", listOf(member, peer)))
+            val trigger = GroupEvent(text = "Review", mentions = listOf(member.id, peer.id))
             repo.groups.append(id, trigger)
             val run = PendingGroupRun(id, member.id, UUID.randomUUID().toString(), trigger.id)
             repo.groups.track(run)
             assertTrue(runCatching { repo.groups.track(run.copy(runId = UUID.randomUUID().toString())) }.isFailure)
+            val other = run.copy(memberId = peer.id, runId = UUID.randomUUID().toString())
+            repo.groups.track(other)
             val stopping = run.copy(stopping = true)
             repo.groups.track(stopping)
             repo.backupManager.export(archive, includeSecrets = false)
-            stopping
+            stopping to other
         }
         withFileRepository(root) { repo ->
             repo.openStorage()
+            assertEquals(setOf(pending, peerRun), repo.groups.pending().toSet())
+            repo.groups.forget(peerRun.runId)
             assertEquals(listOf(pending), repo.groups.pending())
             assertTrue(runCatching { repo.groups.delete(pending.groupId) }.isFailure)
             assertTrue(runCatching { repo.backupManager.import(archive.toByteArray().inputStream()) }

@@ -11,17 +11,18 @@ import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.JsonObject
 import java.util.UUID
 
-data class GroupApproval(val id: String, val tool: String, val arguments: String)
+data class GroupApproval(val tool: String, val arguments: String, val id: String = UUID.randomUUID().toString())
+data class GroupResponder(val member: GroupMember, val draft: String = "")
 data class GroupActivity(
-    val active: GroupMember? = null,
+    val responders: List<GroupResponder> = emptyList(),
+    val approvals: Map<GroupMember, GroupApproval> = emptyMap(),
+    val discussing: Boolean = false,
     val waiting: List<GroupMember> = emptyList(),
-    val approval: GroupApproval? = null,
-    val draft: String = "",
     val error: String? = null,
     val canReconnect: Boolean = false,
 )
 
-/** Main-confined FIFO per group. Only newly committed mentions enter it; opening history never does. */
+/** Main-confined group lifetime. Only newly committed mentions schedule replies. */
 class GroupChat internal constructor(
     private val scope: CoroutineScope,
     private val repo: DalappRepository,
@@ -49,7 +50,7 @@ class GroupChat internal constructor(
         scope.launch {
             try {
                 for (run in store.pending()) if (run.groupId !in lanes) {
-                    change(run.groupId) { it.copy(error = "有一项服务器工作待核对，不会重新派发。", canReconnect = true) }
+                    change(run.groupId) { it.copy(error = "有服务器任务待核对，不会重复发送。", canReconnect = true) }
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { messages.error("无法读取群聊中的服务器任务。") }
@@ -166,72 +167,56 @@ class GroupChat internal constructor(
     }
 
     fun approve(id: String, approvalId: String, approved: Boolean) {
-        if (states.value[id]?.approval?.id == approvalId) lanes[id]?.answer?.complete(approved)
+        lanes[id]?.answers?.get(approvalId)?.complete(approved)
     }
 
-    private data class Wake(val member: String, val trigger: String)
-
     private inner class Lane(val id: String) {
-        val queue = ArrayDeque<Wake>()
+        private val rounds = GroupRounds()
         var job: Job? = null
         var closing = false
-        var answer: CompletableDeferred<Boolean>? = null
-        val owner = "group:$id"
+        val answers = mutableMapOf<String, CompletableDeferred<Boolean>>()
+        private val owner = "group:$id"
         fun enqueue(event: GroupEvent) {
-            for (member in event.mentions) queue.addLast(Wake(member, event.id))
+            rounds.enqueue(event)
             val roster = threads.value.firstOrNull { it.id == id }?.profile?.members.orEmpty()
-            change(id) { it.copy(waiting = waiting(roster)) }
+            change(id) { it.copy(waiting = roster.filter { member -> member.id in rounds.waiting }) }
         }
-        private fun waiting(roster: List<GroupMember>) = queue.mapNotNull { key -> roster.find { it.id == key.member } }
-        private suspend fun pending() = store.pending().singleOrNull { it.groupId == id }
+        private suspend fun pending() = store.pending().filter { it.groupId == id }
         fun start(stopOnly: Boolean = false) {
             if (job != null) return
             val worker = scope.launch(start = CoroutineStart.LAZY) {
                 var release: (() -> Unit)? = null
-                var stopped = false
+                var stopped = stopOnly
                 try {
                     release = generation.acquireChatOperationWhenFree(owner)
                     change(id) { it.copy(error = null, canReconnect = false) }
                     host.run(GenerationProgress(owner)) {
-                        val prior = pending()
-                        if (prior != null) execute(Wake(prior.memberId, prior.triggerId),
-                            if (stopOnly) prior.copy(stopping = true) else prior)
-                        while (queue.isNotEmpty()) {
-                            currentCoroutineContext().ensureActive()
-                            val wake = queue.removeFirst()
-                            try { execute(wake, null) }
-                            catch (e: CancellationException) { throw e }
-                            catch (e: Exception) {
-                                if (pending() != null) throw e
-                                val name = states.value[id]?.active?.name.orEmpty()
-                                val reason = (e as? GroupIssue)?.reason ?: "未能完成回复，请检查助手的模型和权限。"
-                                change(id) { it.copy(error = "$name：$reason") }
+                        if (!stopOnly) {
+                            val prior = pending()
+                            if (prior.isNotEmpty()) {
+                                val thread = snapshot(refresh = false)
+                                respond(prior.map { GroupInput(thread, it.memberId, it.triggerId) }, false,
+                                    prior.associateBy { it.memberId })
+                            }
+                            rounds.drain({ snapshot(refresh = true) }) { inputs, discussion ->
+                                respond(inputs, discussion, emptyMap())
                             }
                         }
                         closing = true
                     }
                 } catch (e: CancellationException) {
-                    stopped = e is GenerationStopped
+                    stopped = stopped || e is GenerationStopped
                     throw e
                 } catch (e: Exception) {
-                    change(id) { it.copy(error = (e as? GroupIssue)?.reason ?: "群内接力已暂停，请检查连接和运行权限。") }
+                    change(id) { it.copy(error = (e as? GroupIssue)?.reason ?: "未能继续回答，请检查连接和运行权限。") }
                 } finally {
                     closing = true
                     withContext(NonCancellable) {
                         try {
-                            val activeRun = pending()
-                            if (activeRun != null && stopped) {
-                                withTimeout(20_000) {
-                                    remote.await(activeRun.copy(stopping = true), {}, { false })
-                                    store.forget(activeRun.runId)
-                                }
-                            }
-                            val run = pending()
-                            change(id) { GroupActivity(error = when {
-                                run != null -> "请核对服务器上的任务，不会重复派发。"
-                                stopped -> "已停止群内接力。"
-                                else -> it.error
-                            }, canReconnect = run != null) }
+                            if (stopped) stopRemote()
+                            val unresolved = pending().isNotEmpty()
+                            change(id) { GroupActivity(error = if (unresolved) "请核对服务器上的任务，不会重复发送。" else it.error,
+                                canReconnect = unresolved) }
                         } catch (_: Exception) {
                             change(id) { GroupActivity(error = "未能确认服务器任务状态，请恢复连接后核对。", canReconnect = true) }
                         } finally {
@@ -245,27 +230,50 @@ class GroupChat internal constructor(
             worker.start()
         }
 
-        private suspend fun ask(card: GroupApproval): Boolean {
-            val result = CompletableDeferred<Boolean>()
-            answer = result
-            change(id) { it.copy(approval = card) }
-            host.update(GenerationProgress(owner, GenerationPhase.APPROVAL))
-            try { return result.await() } finally {
-                answer = null
-                change(id) { it.copy(approval = null) }
-                host.update(GenerationProgress(owner, GenerationPhase.GENERATING))
+        private suspend fun stopRemote() = coroutineScope {
+            for (run in pending()) launch {
+                try {
+                    withTimeout(20_000) {
+                        remote.await(run.copy(stopping = true), {}, sharedChannel = true) { false }
+                        store.forget(run.runId)
+                    }
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    // Any unconfirmed stop stays in pending() for explicit reconciliation.
+                }
             }
         }
-        private val approvals = object : ApprovalRequester {
-            override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) =
-                ask(GroupApproval(UUID.randomUUID().toString(), call.name, call.argumentsJson))
-            override suspend fun requestPreparedApproval(call: ToolCall, tool: ToolDefinition, preview: JsonObject) =
-                ask(GroupApproval(UUID.randomUUID().toString(), call.name, call.argumentsJson + "\n" + preview))
+
+        private fun update(member: String, transform: (GroupResponder) -> GroupResponder) {
+            change(id) { state -> state.copy(responders = state.responders.map {
+                if (it.member.id == member) transform(it) else it
+            }) }
         }
-        private fun draft(text: String) = change(id) { it.copy(draft = text) }
-        private suspend fun execute(wake: Wake, prior: PendingGroupRun?) {
+
+        private fun progress() = host.update(GenerationProgress(owner,
+            if (answers.isEmpty()) GenerationPhase.GENERATING else GenerationPhase.APPROVAL))
+
+        private suspend fun ask(member: GroupMember, card: GroupApproval): Boolean {
+            // A server approval id is only unique in its own run. Route UI answers by a local ticket.
+            val result = CompletableDeferred<Boolean>()
+            answers[card.id] = result
+            change(id) { it.copy(approvals = it.approvals + (member to card)) }
+            progress()
+            try { return result.await() } finally {
+                answers.remove(card.id)
+                change(id) { it.copy(approvals = it.approvals - member) }
+                progress()
+            }
+        }
+        private fun approvals(member: GroupMember) = object : ApprovalRequester {
+            override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) =
+                ask(member, GroupApproval(call.name, call.argumentsJson))
+            override suspend fun requestPreparedApproval(call: ToolCall, tool: ToolDefinition, preview: JsonObject) =
+                ask(member, GroupApproval(call.name, call.argumentsJson + "\n" + preview))
+        }
+        private suspend fun snapshot(refresh: Boolean): GroupThread {
             var thread = checkNotNull(store.get(id))
-            if (prior == null) {
+            if (refresh) {
                 val profile = thread.profile
                 val current = profile.members.map { member ->
                     val key = HostedId.parse(member.id)
@@ -283,26 +291,47 @@ class GroupChat internal constructor(
                     thread = checkNotNull(store.get(id))
                 }
             }
-            val roster = thread.profile.members
-            val sender = roster.single { it.id == wake.member }
-            change(id) { it.copy(active = sender, waiting = waiting(roster), draft = "") }
-            if (prior != null && thread.events.any { it.id == prior.runId }) {
+            return thread
+        }
+
+        private suspend fun respond(inputs: List<GroupInput>, discussion: Boolean, prior: Map<String, PendingGroupRun>) {
+            val roster = inputs.first().thread.profile.members.associateBy { it.id }
+            change(id) { state -> state.copy(responders = inputs.map { GroupResponder(roster.getValue(it.memberId)) },
+                discussing = discussion, waiting = rounds.waiting.mapNotNull(roster::get)) }
+            progress()
+            val servers = inputs.mapNotNull { HostedId.parse(it.memberId)?.server }.groupingBy { it }.eachCount()
+            runGroupRound(inputs, { input, e ->
+                val name = roster.getValue(input.memberId).name
+                val reason = (e as? GroupIssue)?.reason ?: "未能完成回复，请检查助手的模型和权限。"
+                change(id) { it.copy(error = listOfNotNull(it.error, "$name：$reason").joinToString("\n")) }
+            }) { input ->
+                val member = input.memberId
+                val sharedChannel = (HostedId.parse(member)?.server?.let(servers::get) ?: 0) > 1
+                try { execute(input, roster.getValue(member), prior[member], sharedChannel) }
+                finally { change(id) { state -> state.copy(responders = state.responders.filterNot { it.member.id == member }) } }
+            }
+        }
+
+        private suspend fun execute(input: GroupInput, sender: GroupMember, prior: PendingGroupRun?, sharedChannel: Boolean) {
+            if (prior != null && input.thread.events.any { it.id == prior.runId }) {
                 store.forget(prior.runId)
                 return
             }
-            val input = GroupInput(thread, sender.id, wake.trigger)
             val release = generation.tryAcquireChatOperation(sender.id) ?: throw GroupIssue("正在忙，请稍后再点名。")
             try {
-                host.update(GenerationProgress(owner, GenerationPhase.GENERATING))
+                val draft: (String) -> Unit = { text -> update(sender.id) { it.copy(draft = text) } }
                 val run = prior ?: if (HostedId.parse(sender.id) == null) null else remote.start(input)
-                val output = if (run == null) local(input, approvals, ::draft) else remote.await(run, ::draft, ::ask)
+                val output = if (run == null) local(input, approvals(sender), draft)
+                    else remote.await(run, draft, sharedChannel = sharedChannel) { ask(sender, it) }
                 currentCoroutineContext().ensureActive()
                 if (output != null) {
                     require(output.text.isNotBlank() && sender.id !in output.mentions)
                     val event = GroupEvent(id = run?.runId ?: UUID.randomUUID().toString(), sender = sender,
-                        text = output.text, mentions = output.mentions.distinct(), replyTo = output.replyTo, triggerId = wake.trigger)
+                        text = output.text, mentions = output.mentions.distinct(), replyTo = output.replyTo, triggerId = input.triggerId)
                     store.append(id, event)
-                    if (prior == null) enqueue(event) else if (event.mentions.isNotEmpty()) change(id) { it.copy(error = "已取回回复。接力此前已中断，请重新点名需要回应的成员。") }
+                    if (prior == null) enqueue(event) else if (event.mentions.isNotEmpty()) change(id) {
+                        it.copy(error = "已取回回复。如需其他成员回答，请重新点名。")
+                    }
                 }
                 if (run != null) store.forget(run.runId)
             } finally { release() }

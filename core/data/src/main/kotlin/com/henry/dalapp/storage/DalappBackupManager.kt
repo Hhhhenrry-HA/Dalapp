@@ -127,8 +127,18 @@ private fun ConversationBackupItem.backupAttachmentNames(): Sequence<String> =
 object DalappBackupCodec {
     private val json = Json(AgentJson) { ignoreUnknownKeys = false }
 
-    fun write(payload: DalappBackupPayload, output: OutputStream): BackupSummary {
+    fun write(payload: DalappBackupPayload, output: OutputStream, password: String = ""): BackupSummary {
         validate(payload)
+        if ((payload.includeSecrets || password.isNotEmpty()) && password.trim().length < 12) {
+            throw BackupFormatException("请设置至少 12 位的备份密码。")
+        }
+        if (password.isEmpty() && (payload.profiles.any { it.baseUrl.hasPrivateUrlParts() } ||
+            payload.mcpServers.any { it.url.hasPrivateUrlParts() } ||
+            payload.settings.imageGen.syncedProfiles().values.any { it.baseUrl.hasPrivateUrlParts() } ||
+            payload.settings.webSearch.syncedProfiles().values.any { it.endpointOverride.hasPrivateUrlParts() })) {
+            throw BackupFormatException("服务地址含有可能泄露凭据的参数，请开启加密备份后再导出。")
+        }
+        val protection = password.takeIf { it.isNotEmpty() }?.let { BackupProtection(it) }
         val profiles = if (payload.includeSecrets) payload.profiles else payload.profiles.map { it.copy(apiKey = "") }
         val mcps = if (payload.includeSecrets) payload.mcpServers else payload.mcpServers.map { it.copy(headers = emptyMap()) }
         val sshes = payload.sshEnvironments.map { ssh ->
@@ -174,20 +184,25 @@ object DalappBackupCodec {
             throw BackupFormatException("备份文件过大")
         }
         ZipOutputStream(output).use { zos ->
-            zos.putNextEntry(ZipEntry(ENTRY_MANIFEST))
-            zos.write(manifestBytes)
-            zos.closeEntry()
-            for ((name, bytes) in entries) {
-                zos.putNextEntry(ZipEntry(name))
-                zos.write(bytes)
+            if (protection != null) {
+                zos.setLevel(java.util.zip.Deflater.NO_COMPRESSION)
+                zos.putNextEntry(ZipEntry(BackupProtection.HEADER))
+                zos.write(protection.salt)
                 zos.closeEntry()
             }
+            fun writeEntry(name: String, bytes: ByteArray) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(protection?.encrypt(name, bytes) ?: bytes)
+                zos.closeEntry()
+            }
+            writeEntry(ENTRY_MANIFEST, manifestBytes)
+            entries.forEach { (name, bytes) -> writeEntry(name, bytes) }
         }
         return payload.summary()
     }
 
-    fun read(input: InputStream): DalappBackupPayload {
-        val files = readZipEntries(input)
+    fun read(input: InputStream, password: String = ""): DalappBackupPayload {
+        val files = readZipEntries(input, password)
 
         val manifestBytes = files.remove(ENTRY_MANIFEST)
             ?: throw BackupFormatException("不是 Dalapp 备份文件（缺少清单）")
@@ -393,9 +408,10 @@ object DalappBackupCodec {
         }
     }
 
-    private fun readZipEntries(input: InputStream): MutableMap<String, ByteArray> {
+    private fun readZipEntries(input: InputStream, password: String): MutableMap<String, ByteArray> {
         val files = LinkedHashMap<String, ByteArray>()
         var total = 0L
+        var protection: BackupProtection? = null
         ZipInputStream(input).use { zis ->
             val buf = ByteArray(8192)
             while (true) {
@@ -406,17 +422,29 @@ object DalappBackupCodec {
                     throw BackupFormatException("非法备份路径：$name")
                 }
                 if (files.containsKey(name)) throw BackupFormatException("重复的备份条目：$name")
+                val header = name == BackupProtection.HEADER
+                if (header && (protection != null || files.isNotEmpty())) throw BackupFormatException("加密备份的文件头无效。")
+                if (!header && protection == null && password.isNotEmpty()) throw BackupFormatException("这份备份没有加密，请留空密码。")
+                val overhead = if (protection != null) BackupProtection.OVERHEAD else 0
+                val limit = if (header) 16L else MAX_ENTRY_BYTES + overhead
                 val out = ByteArrayOutputStream()
                 var size = 0L
                 while (true) {
                     val n = zis.read(buf)
                     if (n < 0) break
                     size += n
-                    total += n
-                    if (size > MAX_ENTRY_BYTES || total > MAX_TOTAL_BYTES) throw BackupFormatException("备份文件过大")
+                    if (size > limit || total + size - overhead > MAX_TOTAL_BYTES) throw BackupFormatException("备份文件过大")
                     out.write(buf, 0, n)
                 }
-                files[name] = out.toByteArray()
+                if (header) {
+                    if (password.isEmpty()) throw BackupFormatException("请输入导出时设置的备份密码。")
+                    protection = BackupProtection(password, out.toByteArray())
+                } else {
+                    val data = out.toByteArray()
+                    val plain = protection?.decrypt(name, data) ?: data
+                    total += plain.size
+                    files[name] = plain
+                }
             }
         }
         return files
@@ -456,13 +484,13 @@ object DalappBackupCodec {
 class DalappBackupManager internal constructor(
     private val repo: DalappRepository,
 ) {
-    suspend fun export(output: OutputStream, includeSecrets: Boolean): BackupSummary = withContext(Dispatchers.IO) {
-        DalappBackupCodec.write(repo.snapshotForBackup(includeSecrets), output)
+    suspend fun export(output: OutputStream, includeSecrets: Boolean, password: String = ""): BackupSummary = withContext(Dispatchers.IO) {
+        DalappBackupCodec.write(repo.snapshotForBackup(includeSecrets), output, password)
     }
 
     /** Verify the archive before restore. A failed compensation is reported separately. */
-    suspend fun import(input: InputStream): BackupSummary = withContext(Dispatchers.IO) {
-        val payload = DalappBackupCodec.read(input)
+    suspend fun import(input: InputStream, password: String = ""): BackupSummary = withContext(Dispatchers.IO) {
+        val payload = DalappBackupCodec.read(input, password)
         repo.restoreFromBackup(payload)
         payload.summary()
     }

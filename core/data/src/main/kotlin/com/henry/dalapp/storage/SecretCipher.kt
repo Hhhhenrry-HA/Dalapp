@@ -63,3 +63,16 @@ object SecretCipher {
         return String(cipher.doFinal(combined, IV_LENGTH, combined.size - IV_LENGTH), Charsets.UTF_8)
     }
 }
+// An endpoint can itself carry credentials (signed queries, URL user info or fragments).
+internal fun String.hasPrivateUrlParts() = any { it == '?' || it == '@' || it == '#' }
+
+internal fun String.storeEndpoint(): String = if (hasPrivateUrlParts() || startsWith("private-url:")) {
+    "private-url:" + SecretCipher.encrypt("url:$this")
+} else this
+
+internal fun String.readEndpoint(): String {
+    if (!startsWith("private-url:")) return this
+    val decoded = SecretCipher.decrypt(removePrefix("private-url:"))
+    require(decoded.startsWith("url:"))
+    return decoded.removePrefix("url:")
+}

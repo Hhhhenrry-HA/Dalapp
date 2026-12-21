@@ -14,7 +14,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -27,7 +26,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -96,7 +94,7 @@ fun DiagnosticsScreen(
             }
 
             item {
-                Text("脱敏请求日志（所有密钥均已自动隐藏）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text("请求记录（不保存地址和请求、响应正文）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             }
 
             if (logs.isEmpty()) {
@@ -131,14 +129,14 @@ fun DiagnosticsScreen(
                                 )
                             }
                             Text(
-                                text = "${fmt.format(Date(log.createdAt))} · ${log.url}",
+                                text = fmt.format(Date(log.createdAt)),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            log.errorMessage?.let { err ->
-                                Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 2)
+                            if (log.errorMessage != null) {
+                                Text("请求未成功完成", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                             }
                         }
                     }
@@ -155,7 +153,7 @@ fun DiagnosticsScreen(
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     item {
                         Text(log.model, style = MaterialTheme.typography.titleMedium)
-                        Text("URL: ${log.url}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+
                         Text("状态: HTTP ${log.statusCode ?: "-"} | 耗时: ${log.durationMs} ms", style = MaterialTheme.typography.bodySmall)
                         log.usage?.let { u ->
                             Text(
@@ -163,12 +161,7 @@ fun DiagnosticsScreen(
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
-                        HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                        Text("脱敏请求体预览：", style = MaterialTheme.typography.labelMedium)
-                        Text(log.requestBodyPreview.take(1500), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                        HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                        Text("响应预览：", style = MaterialTheme.typography.labelMedium)
-                        Text(log.responsePreview.take(1500), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+
                     }
                 }
             },

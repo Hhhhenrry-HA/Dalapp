@@ -3,6 +3,10 @@ package com.henry.dalapp.feature.settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -33,13 +37,23 @@ private const val RESTORE_SCOPE = "同一助手的对话和同一模型服务的
 @Composable
 fun BackupScreen(
     busy: Boolean,
-    onExport: (android.net.Uri, Boolean) -> Unit,
-    onImport: (android.net.Uri) -> Unit,
+    onExport: (android.net.Uri, Boolean, String?) -> Unit,
+    onImport: (android.net.Uri, String) -> Unit,
     onBack: () -> Unit,
 ) {
-    var includeSecrets by remember { mutableStateOf(false) }
+    var includeSecrets by rememberSaveable { mutableStateOf(false) }
+    var encryptBackup by rememberSaveable { mutableStateOf(false) }
+    val encrypted = includeSecrets || encryptBackup
+    // Passwords never enter saved instance state. If Android recreates the picker, fail closed.
+    var password by remember { mutableStateOf("") }
+    var repeatPassword by remember { mutableStateOf("") }
+    val ready = !encrypted || (password.trim().length >= 12 && repeatPassword == password)
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        if (uri != null) onExport(uri, includeSecrets)
+        if (uri != null) {
+            onExport(uri, includeSecrets, if (!ready) null else if (encrypted) password else "")
+            password = ""
+            repeatPassword = ""
+        }
     }
     var pendingImport by remember { mutableStateOf<android.net.Uri?>(null) }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -63,14 +77,28 @@ fun BackupScreen(
                 ) {
                     DalappSwitchRow(
                         title = "包含 API Key 与登录凭据",
-                        subtitle = if (includeSecrets) "备份文件不加密，请妥善保管。" else "恢复时，只保留同一条目、连接目标未变的本机凭据。",
+                        subtitle = if (includeSecrets) "包含凭据时必须加密。" else "不导出单独保存的 API Key、密码和私钥。",
                         checked = includeSecrets,
-                        onCheckedChange = { includeSecrets = it },
+                        onCheckedChange = { includeSecrets = it; password = ""; repeatPassword = "" },
                         subtitleColor = if (includeSecrets) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (!includeSecrets) DalappSwitchRow(
+                        title = "加密备份",
+                        subtitle = "聊天、附件和服务地址也可能含有敏感内容。",
+                        checked = encryptBackup,
+                        onCheckedChange = { encryptBackup = it; password = ""; repeatPassword = "" },
+                    )
+                    if (encrypted) {
+                        Text("密码至少 12 位，恢复时需要它，忘记后无法找回。ZIP 内的文件名仍可见。", style = MaterialTheme.typography.bodySmall)
+                        SecretField("设置备份密码", password) { password = it }
+                        SecretField("再次输入密码", repeatPassword) { repeatPassword = it }
+                        if (repeatPassword.isNotEmpty() && repeatPassword != password) {
+                            Text("两次密码不一致", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
                     Button(
                         onClick = { exportLauncher.launch("dalapp-backup-$stamp.zip") },
-                        enabled = !busy,
+                        enabled = !busy && ready,
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(if (busy) "处理中…" else "选择保存位置并导出") }
                 }
@@ -91,12 +119,18 @@ fun BackupScreen(
     }
 
     pendingImport?.let { uri ->
+        var restorePassword by remember(uri) { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { pendingImport = null },
             title = { Text("用此备份恢复？") },
-            text = { Text(RESTORE_SCOPE) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
+                    Text(RESTORE_SCOPE)
+                    SecretField("备份密码（未加密请留空）", restorePassword) { restorePassword = it }
+                }
+            },
             confirmButton = {
-                TextButton(onClick = { pendingImport = null; onImport(uri) }) {
+                TextButton(onClick = { pendingImport = null; onImport(uri, restorePassword) }) {
                     Text("恢复", color = MaterialTheme.colorScheme.error)
                 }
             },

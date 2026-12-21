@@ -85,6 +85,8 @@ data class ProviderProfile(
     val models: List<ProviderModel> = emptyList(),
     val updatedAt: Long = System.currentTimeMillis(),
 ) {
+    override fun toString() = "ProviderProfile(id=$id, provider=$provider)"
+
     fun effectiveName(): String = name.trim().ifBlank { provider.label }
 
     fun toPreset(model: ProviderModel): ModelPreset = ModelPreset(
@@ -129,7 +131,9 @@ data class ModelPreset(
     val updatedAt: Long = System.currentTimeMillis(),
     val providerProfileId: String? = null,
     val providerName: String = "",
-)
+) {
+    override fun toString() = "ModelPreset(id=$id, provider=$provider)"
+}
 
 @Serializable
 enum class MessageRole {

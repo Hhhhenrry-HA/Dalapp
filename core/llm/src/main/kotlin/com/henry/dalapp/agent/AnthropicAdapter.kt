@@ -318,8 +318,7 @@ internal object AnthropicAdapter : ProviderAdapter {
                 }
                 "error" -> {
                     val err = obj["error"].obj()
-                    val detail = listOfNotNull(err?.get("type").str(), err?.get("message").str()).joinToString(": ")
-                    throw streamFailure(detail.ifBlank { obj.toString() }, err)
+                    throw streamFailure(err)
                 }
             }
         }

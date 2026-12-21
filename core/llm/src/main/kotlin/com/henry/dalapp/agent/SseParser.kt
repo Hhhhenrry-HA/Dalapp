@@ -49,28 +49,3 @@ object SseParser {
         dispatch()
     }
 }
-
-object RequestRedactor {
-    private val secretPatterns = listOf(
-        Regex("""("?(?:api[_-]?key|authorization|x-api-key|x-goog-api-key|token|secret)"?\s*[:=]\s*"?)(?:Bearer\s+)?([^"\s,}]+)""", RegexOption.IGNORE_CASE),
-        Regex("""(Bearer\s+)([A-Za-z0-9._\-]{8,})""", RegexOption.IGNORE_CASE),
-    )
-
-    fun redact(text: String, maxLength: Int = 4_000): String {
-        var cleaned = text
-        for (pattern in secretPatterns) {
-            cleaned = pattern.replace(cleaned) { match ->
-                "${match.groupValues[1]}***"
-            }
-        }
-        return if (cleaned.length > maxLength) {
-            cleaned.take(maxLength) + "\n...[truncated ${cleaned.length - maxLength} chars]"
-        } else {
-            cleaned
-        }
-    }
-
-    fun redactUrl(url: String): String {
-        return url.replace(Regex("""([?&](?:key|api_key|token)=)[^&]+""", RegexOption.IGNORE_CASE), "$1***")
-    }
-}

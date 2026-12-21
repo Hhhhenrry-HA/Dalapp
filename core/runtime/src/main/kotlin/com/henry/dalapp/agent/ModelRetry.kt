@@ -74,8 +74,7 @@ internal suspend fun LlmAdapter.requestWithRetry(
         }
         if (result != null) {
             partial = StreamDraft(result.text, result.thoughts, result.toolCalls)
-            val reason = result.finishReason?.takeIf { it.matches(Regex("[a-zA-Z_]{1,48}")) }
-            val detail = requireNotNull(issue).label + (reason?.let { " ($it)" } ?: "")
+            val detail = requireNotNull(issue).label
             onEvent(AgentRunEvent.RequestLogged(result.requestLog.copy(errorMessage = detail)))
         } else {
             val error = requireNotNull(failure)

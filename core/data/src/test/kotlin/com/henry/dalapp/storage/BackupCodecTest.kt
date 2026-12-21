@@ -16,6 +16,7 @@ import com.henry.dalapp.agent.WebSearchConfig
 import com.henry.dalapp.agent.WebSearchProvider
 import com.henry.dalapp.env.SshEnvironmentConfig
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -81,8 +82,9 @@ class BackupCodecTest {
         includeSecrets = includeSecrets,
     )
 
+    private val password = "only a test password"
     private fun encode(payload: DalappBackupPayload): ByteArray =
-        ByteArrayOutputStream().also { DalappBackupCodec.write(payload, it) }.toByteArray()
+        ByteArrayOutputStream().also { DalappBackupCodec.write(payload, it, if (payload.includeSecrets) password else "") }.toByteArray()
 
     @Test
     fun importedAttributionMustDescribeOneIncomingPhoneQuestion() {
@@ -116,7 +118,7 @@ class BackupCodecTest {
                 assistantHostKey = "SHA256:${"A".repeat(43)}", assistantIds = setOf("assistant-a", "assistant-b"),
             )
             val bytes = encode(payload.copy(sshEnvironments = listOf(ssh)))
-            val restored = DalappBackupCodec.read(ByteArrayInputStream(bytes)).sshEnvironments.single()
+            val restored = DalappBackupCodec.read(ByteArrayInputStream(bytes), if (secrets) password else "").sshEnvironments.single()
             assertEquals(ssh.copy(assistantHostKey = null, assistantIds = emptySet(), password = if (secrets) ssh.password else ""), restored)
         }
     }
@@ -124,7 +126,7 @@ class BackupCodecTest {
     @Test
     fun roundTripPreservesAllContentIncludingAttachments() {
         val original = samplePayload(includeSecrets = true)
-        val decoded = DalappBackupCodec.read(ByteArrayInputStream(encode(original)))
+        val decoded = DalappBackupCodec.read(ByteArrayInputStream(encode(original)), if (original.includeSecrets) password else "")
         assertEquals("hi", decoded.conversations.single().messages.single().content)
         assertEquals("a.png", decoded.conversations.single().messages.single().attachments.single().name)
         assertEquals(original.profiles, decoded.profiles)
@@ -140,9 +142,38 @@ class BackupCodecTest {
     }
 
     @Test
+    fun ordinaryBackupsCannotLeakCredentialsInEndpointParameters() {
+        val sample = samplePayload(false)
+        val payload = sample.copy(mcpServers = sample.mcpServers.map { it.copy(url = "https://example.org?access_token=private") })
+        assertTrue(runCatching { encode(payload) }.exceptionOrNull() is BackupFormatException)
+        val bytes = ByteArrayOutputStream().also { DalappBackupCodec.write(payload, it, password) }.toByteArray()
+        val server = DalappBackupCodec.read(bytes.inputStream(), password).mcpServers.single()
+        assertEquals(payload.mcpServers.single().url, server.url)
+        assertTrue(server.headers.isEmpty())
+    }
+
+    @Test
+    fun credentialsRequirePasswordAndAuthenticatedContents() {
+        val payload = samplePayload(true)
+        val output = ByteArrayOutputStream()
+        assertTrue(runCatching { DalappBackupCodec.write(payload, output) }.exceptionOrNull() is BackupFormatException)
+        assertEquals(0, output.size())
+        val bytes = encode(payload)
+        for (wrong in listOf("", "another password")) {
+            assertTrue(runCatching { DalappBackupCodec.read(bytes.inputStream(), wrong) }.exceptionOrNull() is BackupFormatException)
+        }
+        val modified = rewrite(bytes) { name, value ->
+            assertFalse(value.decodeToString().contains("tvly-secret"))
+            if (name == "settings.json") value[0] = (value[0].toInt() xor 1).toByte()
+            value
+        }
+        assertTrue(runCatching { DalappBackupCodec.read(modified.inputStream(), password) }.exceptionOrNull() is BackupFormatException)
+    }
+
+    @Test
     fun secretsAreStrippedWhenNotIncluded() {
         val original = samplePayload(includeSecrets = false)
-        val decoded = DalappBackupCodec.read(ByteArrayInputStream(encode(original)))
+        val decoded = DalappBackupCodec.read(ByteArrayInputStream(encode(original)), if (original.includeSecrets) password else "")
         assertEquals(original.profiles.map { it.copy(apiKey = "") }, decoded.profiles)
         assertTrue(decoded.mcpServers.single().headers.isEmpty())
         assertEquals("", decoded.sshEnvironments.single().password)
@@ -179,19 +210,19 @@ class BackupCodecTest {
 
     @Test(expected = BackupFormatException::class)
     fun tamperedEntryIsRejected() {
-        DalappBackupCodec.read(ByteArrayInputStream(rewrite(encode(samplePayload(true))) { name, bytes ->
+        DalappBackupCodec.read(ByteArrayInputStream(rewrite(encode(samplePayload(false))) { name, bytes ->
             if (name == "conversations.json") String(bytes).replace("\"hi\"", "\"HI\"").toByteArray() else bytes
         }))
     }
 
     @Test(expected = BackupFormatException::class)
     fun extraUnlistedEntryIsRejected() {
-        DalappBackupCodec.read(ByteArrayInputStream(rewrite(encode(samplePayload(true)), extra = "memories/evil.md" to "x".toByteArray())))
+        DalappBackupCodec.read(ByteArrayInputStream(rewrite(encode(samplePayload(false)), extra = "memories/evil.md" to "x".toByteArray())))
     }
 
     @Test(expected = BackupFormatException::class)
     fun pathTraversalEntryIsRejected() {
-        DalappBackupCodec.read(ByteArrayInputStream(rewrite(encode(samplePayload(true)), extra = "memories/../../etc.md" to "x".toByteArray())))
+        DalappBackupCodec.read(ByteArrayInputStream(rewrite(encode(samplePayload(false)), extra = "memories/../../etc.md" to "x".toByteArray())))
     }
 
     @Test(expected = BackupFormatException::class)

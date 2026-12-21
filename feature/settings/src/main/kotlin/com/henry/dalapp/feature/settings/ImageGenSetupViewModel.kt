@@ -7,8 +7,10 @@ import com.henry.dalapp.agent.ImageGenClient
 import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.ImageGenProvider
 import com.henry.dalapp.agent.ImageGenRequest
+import com.henry.dalapp.agent.ImageServiceFailure
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ModelListAuth
+import com.henry.dalapp.agent.ModelListException
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ProviderType
 import dev.zacsweers.metro.AppScope
@@ -64,7 +66,7 @@ class ImageGenSetupViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                TestDraw.Failed(e.message ?: e.javaClass.simpleName)
+                TestDraw.Failed((e as? ImageServiceFailure)?.message ?: "请检查网络、绘图设置和设备存储。")
             }
         }
     }
@@ -101,7 +103,7 @@ class ImageGenSetupViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                ModelFetch.Failed(e.message ?: e.javaClass.simpleName)
+                ModelFetch.Failed((e as? ModelListException)?.message ?: "请检查模型服务配置和网络连接。")
             }
         }
     }

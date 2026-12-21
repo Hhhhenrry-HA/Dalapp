@@ -185,6 +185,12 @@ interface RequestLogDao {
     @Query("DELETE FROM request_logs WHERE instr(conversationId, :prefix) = 1")
     suspend fun deleteGroupRequests(prefix: String)
 
+    // Older builds kept body previews and upstream text. Retain counters and success/failure only.
+    @Query("""UPDATE request_logs SET url='', requestBodyPreview='', responsePreview='',
+        errorMessage=CASE WHEN errorMessage IS NULL THEN NULL ELSE '' END
+        WHERE url!='' OR requestBodyPreview!='' OR responsePreview!='' OR errorMessage!=''""")
+    suspend fun removeDiagnosticContent()
+
     @Query("DELETE FROM request_logs")
     suspend fun clearAll()
 }

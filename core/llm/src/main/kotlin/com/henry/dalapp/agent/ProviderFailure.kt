@@ -30,7 +30,7 @@ internal fun permanentHttpError(body: String): Boolean {
     }
 }
 
-internal fun streamFailure(detail: String, error: JsonObject?): ProviderProtocolException {
+internal fun streamFailure(error: JsonObject?): ProviderProtocolException {
     val fields = error?.errorFields().orEmpty()
     val numeric = fields.firstNotNullOfOrNull { it.toIntOrNull()?.takeIf { code -> code in 400..599 } }
     val status = when {
@@ -41,7 +41,7 @@ internal fun streamFailure(detail: String, error: JsonObject?): ProviderProtocol
         "server_error" in fields || "internal_server_error" in fields || "internal" in fields -> 500
         else -> null
     }
-    return ProviderProtocolException(ProviderMessages.streamError(detail), status)
+    return ProviderProtocolException(ProviderMessages.STREAM_ERROR, status)
 }
 
 internal fun retryAfterMillis(headers: Headers, nowMillis: Long = System.currentTimeMillis()): Long? {

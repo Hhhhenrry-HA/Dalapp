@@ -210,7 +210,8 @@ internal object ProviderProtocolRules {
     fun completion(protocol: Protocol, reason: String?, refused: Boolean = false): CompletionState {
         if (protocol == Protocol.OPENAI && reason != null && !refused) {
             PROXY_FAILURE.matchEntire(reason)?.let { match ->
-                throw ProviderProtocolException(ProviderMessages.proxyFailure(reason), match.groupValues[1].toInt())
+                val status = match.groupValues[1].toInt()
+                throw ProviderProtocolException(ProviderMessages.proxyFailure(status), status)
             }
         }
         if (refused || (reason != null && reason in REFUSED.getValue(protocol))) {

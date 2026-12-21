@@ -89,6 +89,24 @@ class BackupRestoreTest {
     }
 
     @Test
+    fun diagnosticsKeepStatsButDropLegacyAndIncomingSecrets() = runTest {
+        val raw = "sensitive-fixture"
+        val event = com.henry.dalapp.agent.RequestLogEntry(provider = com.henry.dalapp.agent.ProviderType.OPENAI_COMPATIBLE,
+            model = "m", url = raw, requestBodyPreview = raw, responsePreview = raw, errorMessage = raw, statusCode = 403)
+        val dao = db.main.requestLogDao()
+        dao.insert(event.toEntity().copy(url = raw, requestBodyPreview = raw, responsePreview = raw, errorMessage = raw))
+        repo.openStorage()
+        repo.recordRequestLog(event.copy(id = "new"))
+        val logs = dao.observeRecent().first()
+        assertEquals(2, logs.size)
+        for (row in logs) {
+            assertFalse(row.toString().contains(raw))
+            assertEquals(403, row.statusCode)
+            assertTrue(row.errorMessage != null)
+        }
+    }
+
+    @Test
     fun restoreAndChatExcludeEachOtherUntilTheirOwnLeaseIsReleased() {
         val generation = GenerationState()
         val caller = checkNotNull(generation.tryAcquireChatOperation("caller"))

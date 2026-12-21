@@ -101,14 +101,18 @@ class BackupViewModel(
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
 
-    fun export(uri: Uri, includeSecrets: Boolean) {
+    fun export(uri: Uri, includeSecrets: Boolean, password: String?) {
+        if (password == null) {
+            messages.toast("请重新输入备份密码，再选择保存位置。")
+            return
+        }
         if (_busy.value) return
         _busy.value = true
         viewModelScope.launch {
             try {
                 val summary = withContext(Dispatchers.IO) {
                     val out = contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入所选位置")
-                    out.use { repo.backupManager.export(it, includeSecrets) }
+                    out.use { repo.backupManager.export(it, includeSecrets, password) }
                 }
                 messages.toast("备份完成：${summary.conversations} 位助手、${summary.profiles} 个模型服务、${summary.attachments} 份附件")
             } catch (e: CancellationException) {
@@ -123,7 +127,7 @@ class BackupViewModel(
         }
     }
 
-    fun import(uri: Uri) {
+    fun import(uri: Uri, password: String) {
         if (_busy.value) return
         val release = generation.tryAcquireBackupRestore() ?: run {
             messages.toast("请等当前聊天操作结束后再恢复备份")
@@ -135,7 +139,7 @@ class BackupViewModel(
                 val summary = withContext(Dispatchers.IO) {
                     val input = contentResolver.openInputStream(uri) ?: throw java.io.IOException("无法读取所选文件")
                     // The codec closes the input before the repository begins the restore.
-                    repo.backupManager.import(input)
+                    repo.backupManager.import(input, password)
                 }
                 try {
                     withContext(Dispatchers.IO) { skills.refresh() }

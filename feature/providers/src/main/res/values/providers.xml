@@ -13,6 +13,8 @@
     <string name="providers_step_models">选择聊天模型</string>
     <string name="providers_type">服务类型</string>
     <string name="providers_address">连接地址</string>
+    <string name="providers_http_network">HTTP 不加密，网络上的人可能看到密钥和请求内容。若同步到 VPS，手机到 VPS 的同步仍加密；VPS 调用该 API 时仍走明文 HTTP。</string>
+    <string name="providers_http_loopback">这是调用设备自己的本机地址。手机上指这台手机；同步后由 VPS 调用时，指 VPS 自己，不会连回手机。</string>
     <string name="providers_address_hint">留空使用默认地址</string>
     <string name="providers_address_invalid">请输入完整的 HTTPS 或 HTTP 地址，密钥请单独填写。</string>
     <string name="providers_key">密钥（按需填写）</string>

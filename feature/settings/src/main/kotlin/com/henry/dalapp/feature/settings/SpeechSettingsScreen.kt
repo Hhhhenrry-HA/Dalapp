@@ -498,6 +498,7 @@ private fun SpeechConnectionFields(
     modelChoices: List<String>?,
 ) {
     SpeechField(value, R.string.speech_settings_endpoint, R.string.speech_settings_endpoint_hint, enabled, keyboard = KeyboardType.Uri, onChange = onUrl)
+    ApiHttpNotice(com.henry.dalapp.speech.speechApiHttpRisk(value), networkHttpSupported = false)
     val supportingText: (@Composable () -> Unit)? = if (keyError != null) {
         { Text(keyError) }
     } else {

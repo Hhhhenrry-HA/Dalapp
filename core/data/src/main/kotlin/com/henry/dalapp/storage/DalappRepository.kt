@@ -138,13 +138,22 @@ class DalappRepository internal constructor(
             // Opening the business DB finishes the one-off split before any service reads.
             val owners = assistants.all().mapTo(hashSetOf()) { it.conversationId }
             readProfiles(includeSecrets = true)
-            mcpDao.getAll().forEach { it.toDomain() }
+            services.withTransaction {
+                for (profile in providerDao.getProfiles()) {
+                    if (profile.baseUrl.hasPrivateUrlParts()) providerDao.upsertProfile(profile.copy(baseUrl = profile.baseUrl.storeEndpoint()))
+                }
+                for (server in mcpDao.getAll()) {
+                    server.toDomain()
+                    if (server.url.hasPrivateUrlParts()) mcpDao.upsert(server.copy(url = server.url.storeEndpoint()))
+                }
+            }
             val devices = sshDao.getAll()
             devices.forEach { it.toDomain() }
             preferences.settings.first()
             // A fresh business DB must never grant access to an assistant later imported with an old ID.
             val revoked = devices.mapNotNull { row -> row.retainingGrants(owners::contains).takeIf { it != row } }
             if (revoked.isNotEmpty()) services.withTransaction { for (row in revoked) sshDao.upsert(row) }
+            logDao.removeDiagnosticContent()
             // Install bundled skills only after the persisted configuration has opened successfully.
             skillRepo
             storageOpened = true

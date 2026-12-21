@@ -223,12 +223,9 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
                 "response.completed", "response.incomplete" -> terminal = obj["response"].obj()
                 "response.failed" -> {
                     val err = obj["response"].obj()?.get("error").obj()
-                    throw streamFailure(err?.get("message").str() ?: ProviderMessages.RESPONSES_FAILED, err)
+                    throw streamFailure(err)
                 }
-                "error" -> throw streamFailure(
-                    obj["message"].str() ?: obj["error"].obj()?.get("message").str() ?: obj.toString(),
-                    obj["error"].obj() ?: obj,
-                )
+                "error" -> throw streamFailure(obj["error"].obj() ?: obj)
             }
         }
 

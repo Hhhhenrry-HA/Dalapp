@@ -125,18 +125,6 @@ class AgentCoreContractTest {
     }
 
     @Test
-    fun requestRedactorMasksApiKeysAndQueryTokens() {
-        val raw = """{"Authorization":"Bearer sk-1234567890abcdef","x-api-key":"ant-secret-key"}"""
-        val redacted = RequestRedactor.redact(raw)
-        assertFalse(redacted.contains("sk-1234567890abcdef"))
-        assertFalse(redacted.contains("ant-secret-key"))
-
-        val url = RequestRedactor.redactUrl("https://example.com/v1beta/models?key=AIzaSecret123&alt=sse")
-        assertFalse(url.contains("AIzaSecret123"))
-        assertTrue(url.contains("key=***"))
-    }
-
-    @Test
     fun providerBodyBuildersPreserveNativeReplayAndReasoningParameters() {
         val client = DirectLlmClient()
         assertEquals("https://api.deepseek.com/v1", ProviderEndpoints.openAiBase("https://api.deepseek.com"))

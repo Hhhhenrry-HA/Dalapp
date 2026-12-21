@@ -1,5 +1,6 @@
 package com.henry.dalapp.agent
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -34,6 +35,10 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+/** Provider payloads and raw transport exceptions must never reach the UI or tool receipts. */
+class ImageServiceFailure internal constructor(message: String) : IOException(message)
+
+private const val IMAGE_CONFIG_ERROR = "绘图配置或响应格式异常，请检查地址、密钥和绘图参数。"
 private val IMG_JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 private val RAW_JSON_MEDIA = "application/json".toMediaType()
 private const val NOVELAI_UA =
@@ -79,6 +84,8 @@ data class ImageGenProviderProfile(
     /** GPT 绘图与 OpenAI Images 的默认输出格式；空表示 png/服务端默认。 */
     val outputFormat: String = "",
 ) {
+    override fun toString() = "ImageGenProviderProfile(redacted)"
+
     companion object {
         fun defaultsFor(provider: ImageGenProvider): ImageGenProviderProfile = ImageGenProviderProfile(
             baseUrl = provider.defaultBaseUrl,
@@ -111,6 +118,8 @@ data class ImageGenConfig(
     val comflyNodeMapJson: String = DEFAULT_COMFLY_NODE_MAP,
     val profiles: Map<ImageGenProvider, ImageGenProviderProfile> = emptyMap(),
 ) {
+    override fun toString() = "ImageGenConfig(provider=$provider)"
+
     fun selectProvider(target: ImageGenProvider): ImageGenConfig =
         if (provider == target) this else applyProfiles(target, syncedProfiles())
 
@@ -215,14 +224,13 @@ const val IMAGE_GENERATE_TOOL_NAME = "image_generate"
 
 class ImageGenClient(
     private val outputDir: File,
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(360, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
-        .followRedirects(false)
-        .followSslRedirects(false)
         .build(),
 ) {
+    private val httpClient = httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
     private val secureRandom = SecureRandom()
 
     suspend fun generate(config: ImageGenConfig, prompt: String, sizeOverride: String? = null): GeneratedImageResult =
@@ -245,13 +253,29 @@ class ImageGenClient(
                 )
             }
 
-            when (config.provider) {
-                ImageGenProvider.NONE -> throw IllegalStateException("请先在「设置 → 图片生成」中选择绘图服务。")
-                ImageGenProvider.OPENAI -> generateOpenAiImages(config, normalized)
-                ImageGenProvider.GPT_RESPONSES -> generateGptResponses(config, normalized)
-                ImageGenProvider.GEMINI -> generateGemini(config, normalized)
-                ImageGenProvider.NOVELAI -> generateNovelAi(config, normalized)
-                ImageGenProvider.COMFLY -> generateComfly(config, normalized)
+            try {
+                when (config.provider) {
+                    ImageGenProvider.NONE -> throw ImageServiceFailure("请先在「设置 → 图片生成」中选择绘图服务。")
+                    ImageGenProvider.OPENAI -> generateOpenAiImages(config, normalized)
+                    ImageGenProvider.GPT_RESPONSES -> generateGptResponses(config, normalized)
+                    ImageGenProvider.GEMINI -> generateGemini(config, normalized)
+                    ImageGenProvider.NOVELAI -> generateNovelAi(config, normalized)
+                    ImageGenProvider.COMFLY -> generateComfly(config, normalized)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ImageServiceFailure) {
+                throw e
+            } catch (_: javax.net.ssl.SSLException) {
+                throw ImageServiceFailure("无法验证绘图服务的安全连接，请检查地址和证书。")
+            } catch (_: java.net.SocketTimeoutException) {
+                throw ImageServiceFailure("连接绘图服务超时，请稍后再试。")
+            } catch (_: IOException) {
+                throw ImageServiceFailure("绘图服务连接或读取失败，请检查网络和地址。")
+            } catch (_: IllegalArgumentException) {
+                throw ImageServiceFailure(IMAGE_CONFIG_ERROR)
+            } catch (_: IllegalStateException) {
+                throw ImageServiceFailure(IMAGE_CONFIG_ERROR)
             }
         }
 
@@ -283,18 +307,18 @@ class ImageGenClient(
         }
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw ImageServiceFailure("OpenAI 生图失败 HTTP ${resp.code}")
             val raw = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("OpenAI 生图失败 HTTP ${resp.code}: ${raw.take(280)}")
             val obj = AgentJson.parseToJsonElement(raw).jsonObject
             val item = obj["data"]?.jsonArray?.firstOrNull()?.jsonObject
-                ?: throw IOException("生图响应缺少 data 字段")
+                ?: throw ImageServiceFailure("生图响应缺少 data 字段")
             val revised = item["revised_prompt"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val b64 = item["b64_json"]?.jsonPrimitive?.contentOrNull
             val bytes = if (!b64.isNullOrBlank()) {
                 decodeStrictBase64(b64)
             } else {
                 val imgUrl = item["url"]?.jsonPrimitive?.contentOrNull
-                    ?: throw IOException("生图响应缺少 b64_json 或 url")
+                    ?: throw ImageServiceFailure("生图响应缺少 b64_json 或 url")
                 downloadBytes(imgUrl)
             }
             val detected = detectAndVerifyImageType(bytes, request.outputFormat)
@@ -320,8 +344,8 @@ class ImageGenClient(
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw ImageServiceFailure("GPT 绘图失败 HTTP ${resp.code}")
             val raw = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("GPT 绘图失败 HTTP ${resp.code}: ${raw.take(280)}")
             val source = extractResponsesImageSource(raw)
             val bytes = if (source.startsWith("http://") || source.startsWith("https://")) {
                 downloadBytes(source)
@@ -355,8 +379,8 @@ class ImageGenClient(
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw ImageServiceFailure("Gemini 生图失败 HTTP ${resp.code}")
             val raw = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("Gemini 生图失败 HTTP ${resp.code}: ${raw.take(280)}")
             val (images, note) = extractGeminiImages(raw, request.outputFormat?.lowercase(Locale.ROOT))
             val attachments = images.map { (bytes, detected) -> saveAttachment(bytes, detected) }
             return GeneratedImageResult(attachments = attachments, revisedPrompt = note)
@@ -386,8 +410,7 @@ class ImageGenClient(
 
         httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                val errText = resp.body.string().take(240)
-                throw IOException("NovelAI 生图失败 HTTP ${resp.code}: $errText")
+                throw ImageServiceFailure("NovelAI 生图失败 HTTP ${resp.code}")
             }
             val pngBytes = MsgPackDecoder.extractNovelAiFinalPng(resp.body.byteStream())
             val detected = detectAndVerifyImageType(pngBytes, expectedFormat = "png")
@@ -424,10 +447,10 @@ class ImageGenClient(
             .build()
 
         val promptId = httpClient.newCall(submitReq).execute().use { resp ->
+            if (!resp.isSuccessful) throw ImageServiceFailure("Comfly 提交任务失败 HTTP ${resp.code}")
             val raw = resp.body.string()
-            if (!resp.isSuccessful) throw IOException("Comfly 提交任务失败 HTTP ${resp.code}: ${raw.take(240)}")
             AgentJson.parseToJsonElement(raw).jsonObject["prompt_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                ?: throw IOException("Comfly 未返回 prompt_id")
+                ?: throw ImageServiceFailure("Comfly 未返回 prompt_id")
         }
 
         val deadlineMs = System.currentTimeMillis() + 300_000L
@@ -440,14 +463,14 @@ class ImageGenClient(
                 .get()
                 .build()
             val histObj = httpClient.newCall(histReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw ImageServiceFailure("Comfly 查询进度失败 HTTP ${resp.code}")
                 val raw = resp.body.string()
-                if (!resp.isSuccessful) throw IOException("Comfly 查询进度失败 HTTP ${resp.code}")
                 AgentJson.parseToJsonElement(raw).jsonObject
             }
             val item = histObj[promptId]?.jsonObject ?: continue
             val status = item["status"]?.jsonObject
             if (status?.get("status_str")?.jsonPrimitive?.contentOrNull == "error") {
-                throw IOException("Comfly 工作流执行报错")
+                throw ImageServiceFailure("Comfly 工作流执行报错")
             }
             val imagesArr = item["outputs"]?.jsonObject
                 ?.get(saveNodeId)?.jsonObject
@@ -456,7 +479,7 @@ class ImageGenClient(
                 val attachments = imagesArr.map { elem ->
                     val imgObj = elem.jsonObject
                     val filename = imgObj["filename"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                        ?: throw IOException("Comfly 输出缺少 filename")
+                        ?: throw ImageServiceFailure("Comfly 输出缺少 filename")
                     val subfolder = imgObj["subfolder"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     val type = imgObj["type"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "output"
                     val viewUrl = "$base/view".toHttpUrlOrNull()!!.newBuilder()
@@ -470,7 +493,7 @@ class ImageGenClient(
                         .get()
                         .build()
                     val bytes = httpClient.newCall(viewReq).execute().use { r ->
-                        if (!r.isSuccessful) throw IOException("Comfly 下载成图失败 HTTP ${r.code}")
+                        if (!r.isSuccessful) throw ImageServiceFailure("Comfly 下载成图失败 HTTP ${r.code}")
                         r.body.bytes()
                     }
                     val detected = detectAndVerifyImageType(bytes, expectedFormat = null)
@@ -479,10 +502,10 @@ class ImageGenClient(
                 return GeneratedImageResult(attachments = attachments)
             }
             if (status?.get("completed")?.jsonPrimitive?.booleanOrNull == true) {
-                throw IOException("Comfly 任务已完成，但指定 save_image 节点（$saveNodeId）未产出图片")
+                throw ImageServiceFailure("Comfly 任务已完成，但指定 save_image 节点（$saveNodeId）未产出图片")
             }
         }
-        throw IOException("等待 Comfly 出图超时（300 秒）")
+        throw ImageServiceFailure("等待 Comfly 出图超时（300 秒）")
     }
 
     // ---------- Helpers ----------
@@ -503,7 +526,7 @@ class ImageGenClient(
     private fun downloadBytes(url: String): ByteArray {
         val req = Request.Builder().url(url).get().build()
         httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("下载生成图片失败 HTTP ${resp.code}")
+            if (!resp.isSuccessful) throw ImageServiceFailure("下载生成图片失败 HTTP ${resp.code}")
             return resp.body.bytes()
         }
     }
@@ -729,10 +752,10 @@ class ImageGenClient(
             if (trimmed.startsWith("{")) {
                 val obj = AgentJson.parseToJsonElement(trimmed).jsonObject
                 if (obj["error"] != null && obj["error"] !is kotlinx.serialization.json.JsonNull) {
-                    throw IOException("GPT 绘图响应返回错误")
+                    throw ImageServiceFailure("GPT 绘图响应返回错误")
                 }
                 val found = collectImageStrings(obj).lastOrNull()
-                    ?: throw IOException("GPT 绘图响应未包含成图")
+                    ?: throw ImageServiceFailure("GPT 绘图响应未包含成图")
                 return found
             }
             var completed = false
@@ -749,19 +772,19 @@ class ImageGenClient(
                     continue
                 }
                 val event = runCatching { AgentJson.parseToJsonElement(data).jsonObject }
-                    .getOrElse { throw IOException("GPT 绘图流数据解析失败") }
+                    .getOrElse { throw ImageServiceFailure("GPT 绘图流数据解析失败") }
                 val type = event["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val respStatus = event["response"]?.jsonObject?.get("status")?.jsonPrimitive?.contentOrNull
                 val hasError = event["error"] != null && event["error"] !is kotlinx.serialization.json.JsonNull
                 if (hasError || type in setOf("error", "response.failed", "response.incomplete") || respStatus in setOf("failed", "incomplete")) {
-                    throw IOException("GPT 绘图流中断或失败，未自动重试")
+                    throw ImageServiceFailure("GPT 绘图流中断或失败，未自动重试")
                 }
                 if (type == "response.completed") completed = true
                 if ("partial_image" in type) continue
                 collectImageStrings(event).lastOrNull()?.let { latestImage = it }
             }
             if (!completed || latestImage.isNullOrBlank()) {
-                throw IOException("GPT 绘图流未完整结束或缺少成图，未自动重试")
+                throw ImageServiceFailure("GPT 绘图流未完整结束或缺少成图，未自动重试")
             }
             return latestImage!!
         }
@@ -898,18 +921,18 @@ class ImageGenClient(
 
         internal fun extractGeminiImages(raw: String, expectedFormat: String?): Pair<List<Pair<ByteArray, DetectedImageType>>, String> {
             val obj = runCatching { AgentJson.parseToJsonElement(raw).jsonObject }
-                .getOrElse { throw IOException("Gemini 响应无法解析") }
+                .getOrElse { throw ImageServiceFailure("Gemini 响应无法解析") }
             if (obj["error"] != null && obj["error"] !is kotlinx.serialization.json.JsonNull) {
-                throw IOException("Gemini 生图返回错误")
+                throw ImageServiceFailure("Gemini 生图返回错误")
             }
             val candidate = obj["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
-                ?: throw IOException("Gemini 响应缺少候选内容")
+                ?: throw ImageServiceFailure("Gemini 响应缺少候选内容")
             val finishReason = candidate["finishReason"]?.jsonPrimitive?.contentOrNull
             if (finishReason != null && finishReason != "STOP") {
-                throw IOException("Gemini 生图未正常完成（finishReason=$finishReason）")
+                throw ImageServiceFailure("Gemini 生图未正常完成")
             }
             val parts = candidate["content"]?.jsonObject?.get("parts")?.jsonArray
-                ?: throw IOException("Gemini 响应缺少内容分片")
+                ?: throw ImageServiceFailure("Gemini 响应缺少内容分片")
 
             val note = StringBuilder()
             val images = mutableListOf<Pair<ByteArray, DetectedImageType>>()
@@ -923,7 +946,7 @@ class ImageGenClient(
                 val detected = detectAndVerifyImageType(bytes, expectedFormat)
                 images.add(bytes to detected)
             }
-            if (images.isEmpty()) throw IOException("Gemini 响应未包含图片数据")
+            if (images.isEmpty()) throw ImageServiceFailure("Gemini 响应未包含图片数据")
             return images to note.toString().trim()
         }
 
@@ -1093,11 +1116,11 @@ class ImageGenClient(
 
         internal fun detectAndVerifyImageType(bytes: ByteArray, expectedFormat: String?): DetectedImageType {
             if (expectedFormat == "gif") {
-                if (countGifFrames(bytes) < 2) throw IOException("返回的 GIF 不完整或不足 2 帧")
+                if (countGifFrames(bytes) < 2) throw ImageServiceFailure("返回的 GIF 不完整或不足 2 帧")
                 return DetectedImageType(ext = "gif", mime = "image/gif")
             }
             val detected = if (isGifHeader(bytes)) {
-                if (countGifFrames(bytes) < 2) throw IOException("返回的 GIF 不完整或不足 2 帧")
+                if (countGifFrames(bytes) < 2) throw ImageServiceFailure("返回的 GIF 不完整或不足 2 帧")
                 DetectedImageType(ext = "gif", mime = "image/gif")
             } else {
                 detectStaticImageType(bytes)
@@ -1105,7 +1128,7 @@ class ImageGenClient(
             if (expectedFormat != null) {
                 val expectedExt = if (expectedFormat == "jpeg") "jpg" else expectedFormat
                 if (detected.ext != expectedExt) {
-                    throw IOException("返回图片格式（${detected.ext}）与要求的格式（$expectedFormat）不符")
+                    throw ImageServiceFailure("返回图片格式（${detected.ext}）与要求的格式（$expectedFormat）不符")
                 }
             }
             return detected
@@ -1127,7 +1150,7 @@ class ImageGenClient(
             ) {
                 return DetectedImageType("webp", "image/webp")
             }
-            throw IOException("响应内容不是有效的 PNG/JPEG/WebP 图片")
+            throw ImageServiceFailure("响应内容不是有效的 PNG/JPEG/WebP 图片")
         }
 
         private fun isGifHeader(bytes: ByteArray): Boolean {
@@ -1141,7 +1164,7 @@ class ImageGenClient(
             if (!isGifHeader(bytes)) return 0
             var pos = 6
             fun take(n: Int): Int {
-                if (pos + n > bytes.size) throw IOException("GIF 数据截断")
+                if (pos + n > bytes.size) throw ImageServiceFailure("GIF 数据截断")
                 val start = pos
                 pos += n
                 return start
@@ -1178,17 +1201,17 @@ class ImageGenClient(
                         frames++
                     }
 
-                    else -> throw IOException("GIF 结构损坏")
+                    else -> throw ImageServiceFailure("GIF 结构损坏")
                 }
             }
-            throw IOException("GIF 缺少结束标记")
+            throw ImageServiceFailure("GIF 缺少结束标记")
         }
 
         private fun decodeStrictBase64(raw: String): ByteArray {
             val cleaned = raw.replace(Regex("[ \t\r\n]"), "")
-            if (cleaned.isEmpty()) throw IOException("图片 Base64 数据为空")
+            if (cleaned.isEmpty()) throw ImageServiceFailure("图片 Base64 数据为空")
             return runCatching { Base64.getDecoder().decode(cleaned) }
-                .getOrElse { throw IOException("图片 Base64 解码失败") }
+                .getOrElse { throw ImageServiceFailure("图片 Base64 解码失败") }
         }
     }
 }

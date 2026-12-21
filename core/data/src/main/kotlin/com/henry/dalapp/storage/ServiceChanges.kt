@@ -54,7 +54,7 @@ internal class ServiceChanges(db: ServiceDatabase) {
                 if (old == null) providers.deleteProfileById(profile.id) else providers.saveProfileWithModels(old, models)
             }
             val entity = (if (secrets) profile else profile.copy(apiKey = "")).toEntity()
-            val sameService = old?.takeIf { it.provider == entity.provider && it.baseUrl == entity.baseUrl }
+            val sameService = old?.takeIf { it.provider == entity.provider && it.baseUrl.readEndpoint() == entity.baseUrl.readEndpoint() }
             providers.saveProfileWithModels(
                 if (secrets) entity else entity.copy(apiKey = sameService?.apiKey.orEmpty()),
                 profile.models.mapIndexed { index, model -> model.toEntity(profile.id, index) },
@@ -64,7 +64,7 @@ internal class ServiceChanges(db: ServiceDatabase) {
             val old = mcp.findById(server.id)
             undo.add { if (old == null) mcp.deleteById(server.id) else mcp.upsert(old) }
             val entity = (if (secrets) server else server.copy(headers = emptyMap())).toEntity()
-            val sameServer = old?.takeIf { it.url == entity.url }
+            val sameServer = old?.takeIf { it.url.readEndpoint() == entity.url.readEndpoint() }
             mcp.upsert(if (secrets) entity else entity.copy(encryptedHeadersJson = sameServer?.encryptedHeadersJson.orEmpty()))
         }
         for (ssh in payload.sshEnvironments) {

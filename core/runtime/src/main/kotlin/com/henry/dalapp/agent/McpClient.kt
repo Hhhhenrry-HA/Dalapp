@@ -1,5 +1,6 @@
 package com.henry.dalapp.agent
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -22,6 +23,8 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
+private class McpFailure(message: String) : IOException(message)
+
 private val MCP_JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
 @Serializable
@@ -32,7 +35,9 @@ data class McpServerConfig(
     val headers: Map<String, String> = emptyMap(),
     val enabled: Boolean = true,
     val updatedAt: Long = System.currentTimeMillis(),
-)
+) {
+    override fun toString() = "McpServerConfig(id=$id, enabled=$enabled)"
+}
 
 @Serializable
 data class McpToolDescriptor(
@@ -49,16 +54,17 @@ data class McpToolDescriptor(
  * 零第三方 fork 依赖：复用 OkHttp 完成 initialize -> notifications/initialized -> tools/list -> tools/call。
  */
 class McpHttpClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build(),
 ) {
+    private val httpClient = httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
     private val idCounter = AtomicInteger(1)
     private val sessionIds = LinkedHashMap<String, String>()
 
-    suspend fun discoverTools(server: McpServerConfig): List<McpToolDescriptor> = withContext(Dispatchers.IO) {
+    suspend fun discoverTools(server: McpServerConfig): List<McpToolDescriptor> = mcpOperation {
         initializeSession(server)
         val result = rpcCall(
             server = server,
@@ -87,9 +93,15 @@ class McpHttpClient(
         server: McpServerConfig,
         remoteName: String,
         arguments: JsonObject,
-    ): ToolExecutionResult = withContext(Dispatchers.IO) {
+    ): ToolExecutionResult = mcpOperation {
         if (!sessionIds.containsKey(server.id)) {
-            runCatching { initializeSession(server) }
+            try {
+                initializeSession(server)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: McpFailure) {
+                // Some legacy servers accept tool calls without a session.
+            }
         }
         val result = rpcCall(
             server = server,
@@ -113,9 +125,9 @@ class McpHttpClient(
                 put("ok", JsonPrimitive(!isError))
                 put("server", JsonPrimitive(server.name))
                 put("tool", JsonPrimitive(remoteName))
-                if (textSummary.isNotBlank()) {
+                if (!isError && textSummary.isNotBlank()) {
                     put("content", JsonPrimitive(textSummary.take(40_000)))
-                } else {
+                } else if (!isError) {
                     put("raw", result)
                 }
             }.toString(),
@@ -177,20 +189,13 @@ class McpHttpClient(
 
         val httpReq = buildPostRequest(server, payload)
         httpClient.newCall(httpReq).execute().use { resp ->
+            if (!resp.isSuccessful) throw McpFailure("MCP HTTP ${resp.code} ($method)")
             resp.header("Mcp-Session-Id")?.takeIf { it.isNotBlank() }?.let { sid ->
                 sessionIds[server.id] = sid
             }
             val contentType = resp.header("Content-Type").orEmpty().lowercase()
-            val rawText = resp.body.string()
-            if (!resp.isSuccessful) {
-                throw IOException("MCP HTTP ${resp.code} ($method): ${rawText.take(300)}")
-            }
-            val jsonObj = parseRpcResponseBody(rawText, contentType)
-            val errObj = jsonObj["error"]?.jsonObject
-            if (errObj != null) {
-                val msg = errObj["message"]?.jsonPrimitive?.contentOrNull ?: errObj.toString()
-                throw IOException("MCP RPC error ($method): $msg")
-            }
+            val jsonObj = parseRpcResponseBody(resp.body.string(), contentType)
+            if (jsonObj["error"] is JsonObject) throw McpFailure("MCP RPC error ($method)")
             return jsonObj["result"]?.jsonObject ?: buildJsonObject {}
         }
     }
@@ -205,6 +210,24 @@ class McpHttpClient(
             if (k.isNotBlank()) builder.header(k.trim(), v.trim())
         }
         return builder.build()
+    }
+
+    private suspend fun <T> mcpOperation(block: suspend () -> T): T = withContext(Dispatchers.IO) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: McpFailure) {
+            throw e
+        } catch (_: javax.net.ssl.SSLException) {
+            throw McpFailure("MCP TLS connection failed")
+        } catch (_: IOException) {
+            throw McpFailure("MCP connection failed")
+        } catch (_: IllegalArgumentException) {
+            throw McpFailure("Invalid MCP configuration or response")
+        } catch (_: IllegalStateException) {
+            throw McpFailure("Invalid MCP configuration or response")
+        }
     }
 
     companion object {

@@ -1,5 +1,6 @@
 package com.henry.dalapp.speech
 
+import com.henry.dalapp.agent.ApiHttpRisk
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -28,6 +29,14 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+private val speechHttpLoopbackHosts = setOf("127.0.0.1", "localhost", "::1")
+
+fun speechApiHttpRisk(address: String): ApiHttpRisk? {
+    val url = address.trim().toHttpUrlOrNull() ?: return null
+    if (url.isHttps) return null
+    return if (url.host in speechHttpLoopbackHosts) ApiHttpRisk.LOOPBACK else ApiHttpRisk.NETWORK
+}
 
 internal class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
     private class Attempt(val sent: AtomicBoolean = AtomicBoolean())
@@ -207,7 +216,7 @@ internal class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
         private fun endpoint(raw: String, default: String, operation: String, fishDirectory: Boolean = false): HttpUrl {
             val url = raw.trim().ifEmpty { default }.toHttpUrlOrNull() ?: throw SpeechException(SpeechError.INVALID_ENDPOINT)
             if (url.username.isNotEmpty() || url.password.isNotEmpty() || url.encodedQuery != null ||
-                url.encodedFragment != null || (!url.isHttps && url.host !in setOf("127.0.0.1", "localhost", "::1"))) {
+                url.encodedFragment != null || (!url.isHttps && url.host !in speechHttpLoopbackHosts)) {
                 throw SpeechException(SpeechError.INVALID_ENDPOINT)
             }
             val segments = url.encodedPath.trimEnd('/')

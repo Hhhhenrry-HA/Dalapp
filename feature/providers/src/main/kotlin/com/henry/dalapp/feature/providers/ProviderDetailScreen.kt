@@ -62,12 +62,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import java.net.ConnectException
-import java.net.NoRouteToHostException
-import java.net.SocketTimeoutException
+import com.henry.dalapp.agent.ApiHttpRisk
+import com.henry.dalapp.agent.ModelListException
+import com.henry.dalapp.agent.ModelListIssue
 import java.net.URI
-import java.net.UnknownHostException
-import javax.net.ssl.SSLException
 
 @Composable
 internal fun ProviderDetailScreen(
@@ -387,6 +385,15 @@ private fun ConnectionForm(
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
     )
+    if (!invalidAddress) {
+        val warning = when (ApiHttpRisk.of(draft.baseUrl)) {
+            ApiHttpRisk.NETWORK -> R.string.providers_http_network
+            ApiHttpRisk.LOOPBACK -> R.string.providers_http_loopback
+            null -> null
+        }
+        if (warning != null) Text(stringResource(warning), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
     SecretField(label = stringResource(R.string.providers_key), value = draft.apiKey, onChange = { if (enabled) onChange(draft.copy(apiKey = it)) })
     OutlinedTextField(
         value = draft.name,
@@ -438,9 +445,10 @@ private fun defaultListAuth(provider: ProviderType, address: String): ModelListA
         address.trim().trimEnd('/').let { it.isEmpty() || it == provider.defaultBaseUrl }
     ) ModelListAuth.NATIVE else ModelListAuth.BEARER
 
-private fun modelListFailure(error: Exception): Int = when (error) {
-    is SocketTimeoutException -> R.string.providers_fetch_timeout
-    is UnknownHostException, is ConnectException, is NoRouteToHostException -> R.string.providers_fetch_offline
-    is SSLException -> R.string.providers_fetch_tls
+private fun modelListFailure(error: Exception): Int = when ((error as? ModelListException)?.issue) {
+    ModelListIssue.TIMEOUT -> R.string.providers_fetch_timeout
+    ModelListIssue.CONNECTION -> R.string.providers_fetch_offline
+    ModelListIssue.TLS -> R.string.providers_fetch_tls
+    ModelListIssue.EMPTY -> R.string.providers_fetch_empty
     else -> R.string.providers_fetch_failed
 }

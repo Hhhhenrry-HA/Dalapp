@@ -46,7 +46,9 @@ data class WebSearchProviderProfile(
     val apiKey: String = "",
     val endpointOverride: String = "",
     val maxResults: Int = DEFAULT_SEARCH_RESULTS,
-)
+) {
+    override fun toString() = "WebSearchProviderProfile(redacted)"
+}
 
 @Serializable
 data class WebSearchConfig(
@@ -56,6 +58,8 @@ data class WebSearchConfig(
     val maxResults: Int = DEFAULT_SEARCH_RESULTS,
     val profiles: Map<WebSearchProvider, WebSearchProviderProfile> = emptyMap(),
 ) {
+    override fun toString() = "WebSearchConfig(provider=$provider)"
+
     fun selectProvider(target: WebSearchProvider): WebSearchConfig =
         if (provider == target) this else applyProfiles(target, syncedProfiles())
 

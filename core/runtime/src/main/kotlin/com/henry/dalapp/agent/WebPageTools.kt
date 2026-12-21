@@ -65,7 +65,7 @@ internal class WebPageTools(private val http: OkHttpClient) {
             val url = target.toHttpUrlOrNull()
             if (url == null || url.username.isNotEmpty() || url.password.isNotEmpty()) {
                 failures += buildJsonObject {
-                    put("url", if (url == null) target else url.redact())
+                    url?.let { put("url", it.redact()) }
                     put("error", "Expected an HTTP(S) URL without credentials.")
                 }
             } else {
@@ -94,8 +94,8 @@ internal class WebPageTools(private val http: OkHttpClient) {
         val pages = urls.zip(reads).mapNotNull { (url, read) ->
             read.getOrElse { error ->
                 failures += buildJsonObject {
-                    put("url", url.toString())
-                    put("error", error.message ?: "Page read failed.")
+                    put("url", url.redact())
+                    put("error", (error as? WebHttpFailure)?.message ?: "Page read failed.")
                 }
                 return@mapNotNull null
             }

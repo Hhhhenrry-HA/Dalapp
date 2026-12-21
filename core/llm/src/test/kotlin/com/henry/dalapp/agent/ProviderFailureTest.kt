@@ -31,7 +31,7 @@ class ProviderFailureTest {
     }
 
     @Test fun structuredProviderEventsOnlyAllowKnownTemporaryFailures() {
-        fun status(json: String) = streamFailure("status 502", parseJsonObject(json)).failureStatus
+        fun status(json: String) = streamFailure(parseJsonObject(json)).failureStatus
         assertEquals(503, status("""{"type":"overloaded_error"}"""))
         assertEquals(429, status("""{"code":"rate_limit_exceeded"}"""))
         assertEquals(504, status("""{"code":504}"""))
@@ -48,7 +48,7 @@ class ProviderFailureTest {
             .exceptionOrNull() as ProviderRequestException
         assertTrue(error.retryable)
         assertNull(error.failureStatus)
-        assertTrue(error.cause is UnknownHostException)
+        assertNull(error.cause)
         assertFalse(error.requestLog.errorMessage.orEmpty().contains("private host details"))
     }
 }

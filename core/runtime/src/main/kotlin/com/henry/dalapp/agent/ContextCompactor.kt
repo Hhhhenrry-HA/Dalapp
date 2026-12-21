@@ -165,7 +165,7 @@ class CompactionRun internal constructor(
                     else -> "未能完成压缩，请检查模型配置和网络连接。"
                 }
                 val failure = marker(CompactionRecord(before, before, oldBoundary, error = reason))
-                throw CompactionFailure(reason, failure).apply { initCause(e) }
+                throw CompactionFailure(reason, failure)
             } finally {
                 onProgress(false)
             }

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_http_loopback">这是本机地址，服务需要运行在这台手机上。</string>
+    <string name="settings_http_network">HTTP 不加密，网络上的人可能看到密钥和请求内容。如服务支持，建议用 HTTPS。</string>
+    <string name="settings_http_speech_network">语音服务只允许本机使用 HTTP；连接其他设备上的语音服务请填写 HTTPS 地址。</string>
+</resources>

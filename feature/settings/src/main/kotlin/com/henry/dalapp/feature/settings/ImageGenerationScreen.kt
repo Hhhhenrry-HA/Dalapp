@@ -122,11 +122,17 @@ private fun ProviderFields(
         setup.fetchModels(img)
     }
 
+    @Composable
+    fun Endpoint(label: String) {
+        PlainField(label, img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
+        ApiHttpNotice(com.henry.dalapp.agent.ApiHttpRisk.of(img.baseUrl.ifBlank { img.provider.defaultBaseUrl }))
+    }
+
     when (img.provider) {
         ImageGenProvider.NONE -> Unit
 
         ImageGenProvider.GPT_RESPONSES -> {
-            PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
+            Endpoint("接口地址")
             SecretField("API Key", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
             PlainField("外层主模型", img.mainModel) { v -> onUpdate { it.copy(mainModel = v) } }
             Model("图像模型")
@@ -141,7 +147,7 @@ private fun ProviderFields(
         }
 
         ImageGenProvider.GEMINI -> {
-            PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
+            Endpoint("接口地址")
             SecretField("API Key", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
             Model("模型")
             ChoiceField("默认画面比例", img.aspectRatio, listOf("" to "由模型决定") + ImageGenChoices.GEMINI_ASPECT_RATIOS.map { it to it }) { v ->
@@ -180,18 +186,18 @@ private fun ProviderFields(
             ChoiceField("调度器", img.novelAiScheduler, ImageGenChoices.NOVELAI_SCHEDULERS.map { it to schedulerLabel(it) }, custom = TextCustom) { v ->
                 onUpdate { it.copy(novelAiScheduler = v) }
             }
-            PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
+            Endpoint("接口地址")
         }
 
         ImageGenProvider.COMFLY -> {
-            PlainField("服务地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
+            Endpoint("服务地址")
             SecretField("登录凭据（可选）", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
             Hint("格式为 用户名:密码")
             ChoiceField("默认尺寸", img.size, sizeOptions(ImageGenChoices.DIFFUSION_SIZES), custom = WxhCustom) { v -> editProfile { it.copy(size = v) } }
         }
 
         ImageGenProvider.OPENAI -> {
-            PlainField("接口地址", img.baseUrl) { v -> editProfile { it.copy(baseUrl = v) } }
+            Endpoint("接口地址")
             SecretField("API Key", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
             Model("模型")
             ChoiceField("默认尺寸", img.size, sizeOptions(ImageGenChoices.GPT_SIZES), custom = WxhCustom) { v -> editProfile { it.copy(size = v) } }
@@ -228,8 +234,8 @@ private fun ComflySection(img: ImageGenConfig, onUpdate: ((ImageGenConfig) -> Im
                 importError = null
                 // 新工作流的节点 ID 与旧映射无关，导入时按结构重新推断。
                 onUpdate { it.copy(comflyWorkflowJson = json, comflyNodeMapJson = ComflyWorkflow.writeMap(ComflyWorkflow.guess(nodes))) }
-            }.onFailure { err ->
-                importError = "导入失败：${err.message ?: "不是有效的 API 格式工作流"}"
+            }.onFailure {
+                importError = "无法读取或识别所选工作流，请选择 ComfyUI 导出的 API 格式 JSON。"
             }
         }
     }
@@ -247,7 +253,7 @@ private fun ComflySection(img: ImageGenConfig, onUpdate: ((ImageGenConfig) -> Im
             Text(if (img.comflyWorkflowJson.isBlank()) "导入工作流" else "重新导入工作流")
         }
         importError?.let { ErrorText(it) }
-        parsed?.exceptionOrNull()?.let { ErrorText("当前工作流无法读取：${it.message}") }
+        parsed?.exceptionOrNull()?.let { ErrorText("当前工作流无法读取，请重新导入 API 格式工作流。") }
         if (nodes != null) {
             ComflyRole.entries.forEach { role ->
                 val options = ComflyWorkflow.candidates(nodes, role)

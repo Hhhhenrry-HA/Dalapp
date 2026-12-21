@@ -83,22 +83,20 @@ class ProviderRequestException(
 
 /** 供应商层所有用户可见文案的唯一定义处。 */
 internal object ProviderMessages {
-    fun httpFailure(status: Int, body: String) = "请求失败 (HTTP $status): ${body.take(240)}"
-    fun httpFailureLog(status: Int, body: String) = "HTTP $status: ${body.take(300)}"
-    fun streamError(detail: String) = "供应商在生成过程中返回错误：$detail"
-    fun proxyFailure(reason: String) = "中转站报告上游请求失败：$reason"
+    fun httpFailure(status: Int) = "请求失败 (HTTP $status)"
+    const val STREAM_ERROR = "供应商在生成过程中返回错误"
+    fun proxyFailure(status: Int) = "中转站报告上游请求失败 (HTTP $status)"
     const val REFUSED = "模型拒绝了这次请求（供应商内容策略拦截）"
-    const val RESPONSES_FAILED = "Responses 生成失败"
     const val TOOL_CALL_IDENTITY_INVALID = "流式工具调用分片无法对应到唯一的调用，本轮已停止，未执行任何工具"
     fun signedToolCallCorrupted(name: String, defect: SignedCallDefect) =
         "带思维签名的工具调用批次已损坏（${name.ifBlank { "未命名工具" }}：${defect.labelZh}），本轮已停止，未执行任何工具"
     fun toolArgumentsInvalid(name: String) = "工具「$name」的参数不是完整的 JSON 对象，本轮已停止，未执行任何工具"
     fun visionDisabled(modelName: String) = "当前模型「$modelName」未开启识图能力，请切换支持识图的模型或在模型设置中开启识图"
     fun attachmentMissing(name: String) = "附件「$name」的文件已不存在"
-    fun modelListFailure(status: Int, url: String, body: String) = "拉取模型失败 (HTTP $status) [$url]: ${body.take(300)}"
+    const val INVALID_REQUEST_CONFIG = "模型服务配置或响应格式异常，请检查地址和密钥。"
     const val INPUT_TOO_LARGE = "本次要发送的内容过大，请减少图片、缩短消息或压缩历史后再试。"
     const val EMPTY_MODEL_LIST = "接口返回成功，但模型列表为空"
-    fun modelListPagingStuck(cursor: String) = "拉取模型时分页游标重复（$cursor），接口翻页异常"
+    const val MODEL_LIST_PAGING_STUCK = "拉取模型时分页游标重复，接口翻页异常"
     fun thinkingCannotBeDisabled(model: String) = "「$model」不支持关闭思考，请改选「自动」或某个思考强度"
 }
 
@@ -226,11 +224,10 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
     suspend fun stream(
         request: LlmChatRequest,
         httpRequest: Request,
-        requestBody: String,
         accumulator: StreamAccumulator,
         onDraft: (StreamDraft) -> Unit,
     ): LlmChatResult {
-        val url = httpRequest.url.toString()
+        val url = httpRequest.url.redact()
         val startMs = System.currentTimeMillis()
         // A 503 with Retry-After: 0 permits an OkHttp follow-up even with connection retries off.
         val body = requireNotNull(httpRequest.body)
@@ -248,17 +245,17 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
         var status: Int? = null
         var retryAfter: Long? = null
 
-        fun log(usage: TokenUsage?, responseText: String, error: String? = null) = RequestLogEntry(
+        fun log(usage: TokenUsage?, error: String? = null) = RequestLogEntry(
             conversationId = request.conversationId,
             provider = request.preset.provider,
-            model = request.preset.model,
-            url = RequestRedactor.redactUrl(url),
+            model = request.preset.model.let { model ->
+                request.preset.apiKey.trim().takeIf(String::isNotEmpty)?.let { model.replace(it, "***") } ?: model
+            },
+            url = url,
             statusCode = status,
             durationMs = System.currentTimeMillis() - startMs,
             usage = usage,
-            requestBodyPreview = RequestRedactor.redact(requestBody),
-            responsePreview = RequestRedactor.redact(responseText),
-            errorMessage = error?.let { RequestRedactor.redact(it) },
+            errorMessage = error,
         )
 
         // This child has no work to drain. It completes on parent cancellation even if the
@@ -278,8 +275,8 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
                         ""
                     }
                     throw ProviderRequestException(
-                        ProviderMessages.httpFailure(response.code, errText),
-                        log(null, errText, ProviderMessages.httpFailureLog(response.code, errText)),
+                        ProviderMessages.httpFailure(response.code),
+                        log(null, ProviderMessages.httpFailure(response.code)),
                         retryAfterMillis = retryAfter,
                         retryable = transientStatus(status) && !permanentHttpError(errText),
                     )
@@ -300,12 +297,12 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
                 usage = turn.usage,
                 finishReason = turn.finishReason,
                 completionState = turn.completionState,
-                requestLog = log(turn.usage, turn.text),
+                requestLog = log(turn.usage),
             )
         } catch (e: ProviderRequestException) {
             throw e
         } catch (e: ProviderProtocolException) {
-            throw ProviderRequestException(e.message.orEmpty(), log(null, accumulator.draft().text, e.message),
+            throw ProviderRequestException(e.issue.label, log(null, e.issue.label),
                 retryAfterMillis = retryAfter, failureStatus = e.failureStatus, issue = e.issue,
                 retryable = transientStatus(e.failureStatus) || e.issue == ReplyIssue.TOOL_ARGUMENTS)
         } catch (e: IOException) {
@@ -322,9 +319,9 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
                 (issue == ReplyIssue.CONNECTION && (e is java.net.SocketException ||
                     e is java.net.UnknownHostException || e is java.net.SocketTimeoutException))
             throw ProviderRequestException(issue.label,
-                log(null, accumulator.draft().text, "${issue.label} (${e.javaClass.simpleName})"),
+                log(null, issue.label),
                 retryAfterMillis = retryAfter, failureStatus = null, retryable = retry, issue = issue,
-            ).also { it.initCause(e) }
+            )
         } finally {
             cancellation.complete()
         }

@@ -1,5 +1,6 @@
 package com.henry.dalapp.agent
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
@@ -13,9 +14,25 @@ import okio.utf8Size
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+enum class ModelListIssue {
+    TLS, TIMEOUT, CONNECTION, HTTP, INVALID_RESPONSE_OR_CONFIG, PAGING, EMPTY,
+}
+
+class ModelListException(val issue: ModelListIssue, val status: Int? = null) : IOException(
+    when (issue) {
+        ModelListIssue.TLS -> ReplyIssue.TLS.label
+        ModelListIssue.TIMEOUT -> ReplyIssue.TIMEOUT.label
+        ModelListIssue.CONNECTION -> ReplyIssue.CONNECTION.label
+        ModelListIssue.HTTP -> ProviderMessages.httpFailure(requireNotNull(status))
+        ModelListIssue.INVALID_RESPONSE_OR_CONFIG -> ProviderMessages.INVALID_REQUEST_CONFIG
+        ModelListIssue.PAGING -> ProviderMessages.MODEL_LIST_PAGING_STUCK
+        ModelListIssue.EMPTY -> ProviderMessages.EMPTY_MODEL_LIST
+    },
+)
+
 /** 按供应商类型分派到各自的协议适配器；HTTP / SSE / 日志由 [ProviderTransport] 统一处理。 */
 class DirectLlmClient(
-    private val httpClient: OkHttpClient = defaultHttpClient(),
+    httpClient: OkHttpClient = defaultHttpClient(),
 ) : LlmAdapter {
 
     companion object {
@@ -33,7 +50,10 @@ class DirectLlmClient(
         }
     }
 
-    private val transport = ProviderTransport(httpClient)
+    // Custom provider credentials are not necessarily Authorization headers. Do not forward
+    // them to a redirect destination or allow an HTTPS request to downgrade to HTTP.
+    private val httpClient = httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
+    private val transport = ProviderTransport(this.httpClient)
 
     override suspend fun streamChat(
         request: LlmChatRequest,
@@ -43,7 +63,13 @@ class DirectLlmClient(
         val adapter = adapterFor(request.preset.provider)
         val body = adapter.buildBody(request).toString()
         checkRequestSize(body.utf8Size())
-        transport.stream(request, adapter.httpRequest(request, body), body, adapter.newAccumulator(request), onDraft)
+        val httpRequest = try {
+            adapter.httpRequest(request, body)
+        } catch (_: IllegalArgumentException) {
+            // OkHttp argument errors can include the invalid URL or header value.
+            throw IOException(ProviderMessages.INVALID_REQUEST_CONFIG)
+        }
+        transport.stream(request, httpRequest, adapter.newAccumulator(request), onDraft)
     }
 
     internal fun assertVisionForRequest(request: LlmChatRequest) {
@@ -55,6 +81,24 @@ class DirectLlmClient(
     }
 
     override suspend fun fetchModels(preset: ModelPreset): List<String> = withContext(Dispatchers.IO) {
+        try {
+            fetchModelPages(preset)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ModelListException) {
+            throw e
+        } catch (e: Exception) {
+            val issue = when (e) {
+                is javax.net.ssl.SSLException -> ModelListIssue.TLS
+                is java.net.SocketTimeoutException -> ModelListIssue.TIMEOUT
+                is IOException -> ModelListIssue.CONNECTION
+                else -> ModelListIssue.INVALID_RESPONSE_OR_CONFIG
+            }
+            throw ModelListException(issue)
+        }
+    }
+
+    private fun fetchModelPages(preset: ModelPreset): List<String> {
         val bearer = preset.modelListAuth == ModelListAuth.BEARER || preset.provider.nativeModelListAuthLabel == null
         val base = preset.baseUrl.ifBlank { preset.provider.defaultBaseUrl }
         val url = when (preset.provider) {
@@ -73,22 +117,19 @@ class DirectLlmClient(
             if (preset.provider == ProviderType.ANTHROPIC) builder.header("anthropic-version", AnthropicAdapter.API_VERSION)
             val httpRequest = (if (bearer) builder.bearerAuth(preset.apiKey) else builder.providerAuth(preset.provider, preset.apiKey)).build()
             val page = httpClient.newCall(httpRequest).execute().use { resp ->
-                val bodyText = resp.body.string()
-                if (!resp.isSuccessful) {
-                    throw IOException(ProviderMessages.modelListFailure(resp.code, RequestRedactor.redactUrl(httpRequest.url.toString()), bodyText))
-                }
-                parseModelListPage(bodyText)
+                if (!resp.isSuccessful) throw ModelListException(ModelListIssue.HTTP, resp.code)
+                parseModelListPage(resp.body.string())
             }
             models += page.ids
             // 只有 Anthropic 官方格式带 has_more；游标优先 last_id，部分网关只回 has_more 时取本页最后一个 id。
             val cursor = page.nextCursor
             pageUrl = when {
                 cursor == null -> null
-                !seenCursors.add(cursor) -> throw IOException(ProviderMessages.modelListPagingStuck(cursor))
+                !seenCursors.add(cursor) -> throw ModelListException(ModelListIssue.PAGING)
                 else -> url.newBuilder().setQueryParameter("after_id", cursor).build()
             }
         }
-        models.sorted().ifEmpty { throw IOException(ProviderMessages.EMPTY_MODEL_LIST) }
+        return models.sorted().ifEmpty { throw ModelListException(ModelListIssue.EMPTY) }
     }
 
     internal class ModelListPage(val ids: List<String>, val nextCursor: String?)

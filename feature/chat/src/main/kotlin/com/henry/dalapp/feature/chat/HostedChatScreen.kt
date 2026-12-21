@@ -749,7 +749,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                                 for (card in delegation.cards) key(card.id) { HostedHandoff(session, card, verified, onOpenRecipient) }
                                 delegation.otherTools?.let { ToolHistory(it) }
                                 HostedFileDeliveries(activity.steps, session.manageable, session::download)
-                                ChatAttachments(activity.steps.flatMap { it.receipt?.attachments.orEmpty() }.distinctBy { it.id })
+                                ChatAttachments(activity.hostedMedia)
                             }
                         }
                         if (row.role == MessageRole.ASSISTANT) {

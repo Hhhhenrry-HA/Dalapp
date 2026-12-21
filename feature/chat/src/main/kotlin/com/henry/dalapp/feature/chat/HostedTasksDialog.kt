@@ -520,6 +520,7 @@ private fun JournalRow(row: AgentMessage, timeline: ToolTimeline, files: @Compos
         if (activity != null) {
             ToolHistory(activity)
             files(activity)
+            ChatAttachments(activity.hostedMedia)
         }
         if (row.role != MessageRole.TOOL && row.content.isNotBlank()) MarkdownText(row.content)
         timeline.deliveredBody(row)?.let { MarkdownText(it) }

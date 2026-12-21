@@ -12,7 +12,7 @@
     <string name="speech_settings_fish">Fish Audio</string>
     <string name="speech_settings_disabled">关闭朗读</string>
     <string name="speech_settings_asr_cloud_help">停止录音后，音频会发送给所选服务进行转写。</string>
-    <string name="speech_settings_tts_cloud_help">朗读时，文字会发送给所选服务生成语音。</string>
+    <string name="speech_settings_tts_cloud_help">配置后，助手就能发送语音消息。朗读和生成语音都会把文字发给所选服务，可能产生费用。重播语音消息不再合成。</string>
     <string name="speech_settings_endpoint">接口地址</string>
     <string name="speech_settings_endpoint_hint">留空使用供应商默认地址</string>
     <string name="speech_settings_model">模型</string>

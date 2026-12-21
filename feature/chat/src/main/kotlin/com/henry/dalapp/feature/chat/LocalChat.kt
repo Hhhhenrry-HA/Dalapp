@@ -883,7 +883,8 @@ class LocalChat(
         } },
         serviceTools = { buildList {
             val voiceConfig = speechStore.config.value.tts
-            if (voiceConfig.canGenerateVoice) {
+            // Group work and delegated replies do not publish voice attachments to the recipient.
+            if (group == null && turn?.delegation == null && voiceConfig.canGenerateVoice) {
                 add(com.henry.dalapp.agent.SpeechTool(voiceConfig, { speechStore.config.value.tts }, snapshots::saveVoice))
             }
             addAll(webTools.createTools { turn?.continuation?.execution?.webSearch ?: settings.value.webSearch })

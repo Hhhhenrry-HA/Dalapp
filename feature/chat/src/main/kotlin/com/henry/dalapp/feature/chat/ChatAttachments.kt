@@ -34,6 +34,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.host.hostedMediaExtension
 import com.henry.dalapp.speech.PlaybackPhase
 import com.henry.dalapp.ui.components.DalappIconButton
 import com.henry.dalapp.ui.components.FileDelivery
@@ -48,7 +49,7 @@ internal val MessageAttachment.isVoiceMessage: Boolean
 
 /** Only recognized generated media refs can be fetched over the hosted media lane. */
 internal val MessageAttachment.isHostedMedia: Boolean
-    get() = localPath.isEmpty() && (kind == AttachmentKind.IMAGE || isVoiceMessage)
+    get() = localPath.isEmpty() && hostedMediaExtension() != null
 
 @Composable
 internal fun ChatAttachments(

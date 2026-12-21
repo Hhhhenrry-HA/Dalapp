@@ -173,6 +173,10 @@ private fun JsonObject.objectCount(key: String): Int? =
     (this[key] as? JsonArray)?.takeIf { it.isNotEmpty() && it.all { item -> item is JsonObject } }?.size
 
 internal class ToolActivity(val steps: List<ToolStep>, val rounds: Int) {
+    val hostedMedia by lazy {
+        steps.flatMap { it.receipt?.attachments.orEmpty() }.filter { it.isHostedMedia }.distinctBy { it.id }
+    }
+
     // Wall time includes model turns between batches and time spent waiting for approval.
     val elapsedMs: Long? by lazy { duration() }
 

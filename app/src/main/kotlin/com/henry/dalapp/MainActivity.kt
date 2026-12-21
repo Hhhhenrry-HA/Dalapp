@@ -278,7 +278,8 @@ class MainActivity : ComponentActivity() {
         val targets = androidx.compose.runtime.remember(shellState.conversations, devices, groupThreads) {
             systemTargets(shellState.conversations, devices.values, groupThreads)
         }
-        if (chatState.ready) SystemShortcuts(targets)
+        val groupsLoaded by groups.rosterLoaded.collectAsStateWithLifecycle()
+        if (chatState.ready && groupsLoaded && !storageIssue) SystemShortcuts(targets)
         entries.firstOrNull()?.let { incoming ->
             androidx.compose.runtime.key(incoming) {
                 IncomingDialog(incoming, targets, chatState.ready, { entries.remove(incoming) },

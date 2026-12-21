@@ -72,7 +72,11 @@ import kotlinx.coroutines.withContext
 private fun GroupMember.labelIn(roster: List<GroupMember>): String =
     if (roster.any { it.id != id && it.name == name }) "$name · $device" else name
 
-private class GroupAttachments {
+internal class GroupAttachments {
+    val input = mutableStateOf(TextFieldValue())
+    val mentions = mutableStateOf(arrayListOf<String>())
+    val everyone = mutableStateOf(false)
+    val replyTo = mutableStateOf<String?>(null)
     var files by mutableStateOf(emptyList<MessageAttachment>())
     var importing by mutableStateOf(false)
     var failed by mutableStateOf(false)
@@ -104,66 +108,28 @@ fun GroupChatScreen(
     val memberIds = profile.members.map { it.id }
     val list = rememberLazyListState(initialFirstVisibleItemIndex = events.lastIndex.coerceAtLeast(0))
     val scope = rememberCoroutineScope()
-    val draft = remember { GroupAttachments() }
-    var input by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
-    var mentions by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    var everyone by rememberSaveable { mutableStateOf(false) }
+    val draft = remember(groups, thread.id) { groups.composer(thread.id) }
+    var input by draft.input
+    var mentions by draft.mentions
+    var everyone by draft.everyone
     val recipients = if (everyone) memberIds else mentions.filter { it in memberIds }
-    var replyTo by rememberSaveable { mutableStateOf<String?>(null) }
+    var replyTo by draft.replyTo
     var search by rememberSaveable { mutableStateOf(false) }
     var settings by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var follow by remember { mutableStateOf(true) }
     var jumpingTo by remember { mutableStateOf<Int?>(null) }
-    val importPicked: (List<android.net.Uri>) -> Unit = importPicked@{ uris ->
-        if (uris.isEmpty() || draft.sending || draft.importing) return@importPicked
-        draft.importing = true
-        draft.failed = false
-        scope.launch {
-            try {
-                for (uri in uris.distinct()) {
-                    try {
-                        coroutineContext.ensureActive()
-                        // Transfer ownership even if the screen closes while the importer copies bytes.
-                        withContext(NonCancellable) {
-                            val file = groups.importAttachment(uri)
-                            if (draft.disposed) groups.discardAttachment(file) else draft.files = draft.files + file
-                        }
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (_: Exception) {
-                        draft.failed = true
-                    }
-                }
-            } finally {
-                draft.importing = false
-            }
-        }
-    }
-    var startedSystemDraftId by remember { mutableStateOf<String?>(null) }
+    val importPicked: (List<android.net.Uri>) -> Unit = { groups.importInto(draft, it) }
     LaunchedEffect(systemDraft?.id, draft.sending, draft.importing) {
         val offered = systemDraft ?: return@LaunchedEffect
-        if (draft.sending || draft.importing) return@LaunchedEffect
-        if (offered.text.isNotBlank() && startedSystemDraftId != offered.id) {
-            input = if (input.text.isBlank()) TextFieldValue(offered.text) else TextFieldValue(input.text + "\n" + offered.text)
-        }
-        if (offered.files.isNotEmpty() && startedSystemDraftId != offered.id) {
-            startedSystemDraftId = offered.id
-            importPicked(offered.files)
-            return@LaunchedEffect
-        }
+        if (draft.sending || draft.importing || offered.target != "group:${thread.id}") return@LaunchedEffect
+        if (offered.text.isNotBlank()) input = TextFieldValue(listOf(input.text, offered.text).filter { it.isNotBlank() }.joinToString("\n"))
+        importPicked(offered.files)
         onSystemDraftConsumed(offered.id)
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), importPicked)
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), importPicked)
-    DisposableEffect(draft) {
-        onDispose {
-            draft.disposed = true
-            // GroupChat protects the files owned by an in-flight send and checks saved references.
-            draft.discard(groups::discardAttachment)
-        }
-    }
     LaunchedEffect(events.lastOrNull()?.id, search) {
         if (!search && jumpingTo == null && follow && events.isNotEmpty() && !list.isScrollInProgress) list.scrollToItem(events.lastIndex)
     }

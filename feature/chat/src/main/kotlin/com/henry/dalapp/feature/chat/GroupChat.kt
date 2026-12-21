@@ -72,7 +72,9 @@ class GroupChat internal constructor(
 ) {
     private val store = repo.groups
     private val remote = RemoteGroup(fleet, store)
-    val threads = store.threads.flowOn(Dispatchers.IO).catch { messages.error("读取群聊失败，请重新打开应用。") }
+    private val loaded = MutableStateFlow(false)
+    val rosterLoaded = loaded.asStateFlow()
+    val threads = store.threads.flowOn(Dispatchers.IO).onEach { loaded.value = true }.catch { messages.error("读取群聊失败，请重新打开应用。") }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
     private val states = MutableStateFlow<Map<String, GroupActivity>>(emptyMap())
     val activity = states.asStateFlow()
@@ -98,7 +100,27 @@ class GroupChat internal constructor(
         states.value += id to block(states.value[id] ?: GroupActivity())
     }
 
-    suspend fun importAttachment(uri: Uri): MessageAttachment = importer.import(uri)
+    // Draft ownership follows the group, not the currently visible navigation entry.
+    private val composers = mutableMapOf<String, GroupAttachments>()
+    internal fun composer(id: String) = composers.getOrPut(id) { GroupAttachments() }
+    internal fun importInto(draft: GroupAttachments, uris: List<Uri>) {
+        if (uris.isEmpty() || draft.disposed || draft.sending || draft.importing) return
+        draft.importing = true
+        draft.failed = false
+        scope.launch {
+            try {
+                for (uri in uris.distinct()) {
+                    if (draft.disposed) break
+                    try {
+                        val file = importer.import(uri)
+                        if (draft.disposed) discardAttachment(file) else draft.files = draft.files + file
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { draft.failed = true }
+                }
+            } finally { draft.importing = false }
+        }
+    }
+
     fun discardAttachment(attachment: MessageAttachment) {
         if (attachment.localPath in saving) { abandoned += attachment.localPath; return }
         scope.launch {
@@ -148,6 +170,7 @@ class GroupChat internal constructor(
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { throw GroupIssue("未能清除服务器工作记录，群聊仍保留。请连接原设备后重试。") }
         store.delete(id)
+        composers.remove(id)?.let { it.disposed = true; it.discard(::discardAttachment) }
         states.value -= id
         onDeleted()
     }

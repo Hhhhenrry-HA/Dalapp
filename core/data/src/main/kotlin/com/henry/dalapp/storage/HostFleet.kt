@@ -115,6 +115,8 @@ private class PairedTransport(private val connection: DalappSshHost.RpcConnectio
         return connection
     }
 
+    fun openSibling() = connection.openSibling()?.let(::PairedTransport)
+
     override fun close() = connection.close()
 }
 
@@ -297,9 +299,9 @@ class HostFleet(
             else -> DalappConnectionPool.Lane.RPC
         }
         suspend fun send(admit: suspend (suspend () -> Unit) -> Unit): HostReply = connections.use(binding, lane,
-            open = {
+            open = { sibling ->
                 checkPairing(row)
-                PairedTransport(DalappSshHost(config, row.key).openRpc())
+                sibling?.openSibling() ?: PairedTransport(DalappSshHost(config, row.key).openRpc())
             }) { transport, checkCurrent ->
             val startChecked: suspend (suspend () -> Unit) -> Unit = { start ->
                 admit {

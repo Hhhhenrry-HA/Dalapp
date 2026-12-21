@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
 import java.io.Closeable
 import java.io.IOException
 
-/** Per-process, RPC-only sessions. Chat never shares the transport that carries writes and sync. */
+/** Distinct exec channels share a login only while the full pairing binding matches. */
 internal class DalappConnectionPool<T : Closeable>(
     private val scope: CoroutineScope,
     private val idleMillis: Long = 25_000L,
@@ -45,7 +45,7 @@ internal class DalappConnectionPool<T : Closeable>(
     }
 
     suspend fun <R> use(
-        binding: Binding, lane: Lane, open: () -> T,
+        binding: Binding, lane: Lane, open: (sibling: T?) -> T,
         action: suspend (T, checkCurrent: () -> Unit) -> R,
     ): R {
         val slot = Slot(binding.sshId, lane)
@@ -53,7 +53,7 @@ internal class DalappConnectionPool<T : Closeable>(
         val (entry, replaced) = synchronized(guard) {
             check(!closed && slot.sshId !in deploying)
             val previous = entries[slot]?.takeIf { it.binding == binding }
-            val entry = previous ?: Entry(binding, open())
+            val entry = previous ?: Entry(binding, open(entries.values.firstOrNull { it.binding == binding }?.connection))
             val retired = entries.filter { (key, value) -> key.sshId == slot.sshId && value.binding != binding }
             retired.keys.forEach(entries::remove)
             entries[slot] = entry

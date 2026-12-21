@@ -521,7 +521,7 @@ class SshRemoteWorkspace(
         try {
             channel.setCommand(DalappHostScripts.rpc)
             channel.setErrStream(DalappOutput(discard = true))
-            val bridge = DalappBridge(channel.inputStream, channel.outputStream)
+            val bridge = DalappBridge(channel.inputStream, channel.outputStream, channel::disconnect)
             channel.connect(connectTimeoutMs)
             return bridge
         } catch (failure: Throwable) {

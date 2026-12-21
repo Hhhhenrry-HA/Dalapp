@@ -58,6 +58,44 @@ class DalappSshHostTest {
         assertEquals(1, retired)
     }
 
+    @Test(timeout = 10_000L) fun cancellingPollClosesOnlyItsChannelAndLastLaneReleasesLogin() = runBlocking {
+        val reading = CompletableDeferred<Unit>()
+        val blocked = object : InputStream() {
+            override fun read(): Int {
+                reading.complete(Unit)
+                java.util.concurrent.CountDownLatch(1).await()
+                return -1
+            }
+        }
+        var opened = 0
+        var retired = 0
+        val closed = mutableListOf<Int>()
+        val chat = DalappSshHost.RpcConnection({
+            val id = ++opened
+            val replies = if (id == 1) blocked else object : ByteArrayInputStream("{}\n".encodeToByteArray()) {
+                override fun available() = 0
+            }
+            DalappBridge(replies, ByteArrayOutputStream()) { closed.add(id) }
+        }, { retired++ })
+        val request = JsonObject(emptyMap())
+        val poll = launch { chat.rpc(request) }
+        reading.await()
+        val writer = checkNotNull(chat.openSibling())
+        assertEquals(request, writer.rpc(request))
+        poll.cancelAndJoin()
+        assertEquals(listOf(1), closed)
+        assertEquals(0, retired)
+        val download = checkNotNull(writer.openSibling())
+        writer.close()
+        assertEquals(request, download.rpc(request))
+        assertEquals(0, retired)
+        download.close()
+        download.close()
+        assertEquals(listOf(1, 2, 3), closed)
+        assertEquals(1, retired)
+        assertTrue(download.openSibling() == null)
+    }
+
     @Test(timeout = 10_000L) fun cancellingAReadInvalidatesTheBridgeBeforeAnyNextWrite() = runBlocking {
         val reading = CompletableDeferred<Unit>()
         val replies = object : InputStream() {

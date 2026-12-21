@@ -20,7 +20,8 @@ import java.io.IOException
 class DalappConnectionPoolTest {
     @get:Rule val tmp = TemporaryFolder()
 
-    private class Transport : Closeable {
+    private class Transport(sibling: Transport? = null) : Closeable {
+        val session: Any = sibling?.session ?: Any()
         var closed = false
         override fun close() { closed = true }
     }
@@ -38,6 +39,9 @@ class DalappConnectionPoolTest {
         val otherDevice = read(device.copy(sshId = "other-device"))
         assertSame(first, read())
         assertNotSame(first, chatTransport)
+        assertSame(first.session, chatTransport.session)
+        assertSame(first.session, read(lane = DalappConnectionPool.Lane.DOWNLOAD).session)
+        assertNotSame(first.session, otherDevice.session)
         assertNotSame(first, otherDevice)
         var current = first
         for (binding in listOf(device.copy(serverId = "other-server"), device.copy(key = "other-pin"),
@@ -45,6 +49,7 @@ class DalappConnectionPoolTest {
             val replacement = read(binding)
             assertTrue(current.closed)
             assertNotSame(current, replacement)
+            assertNotSame(current.session, replacement.session)
             current = replacement
         }
         assertTrue(chatTransport.closed)
@@ -89,6 +94,7 @@ class DalappConnectionPoolTest {
         val chatTransport = started.await()
         val writer = pool.use(device, rpc, ::Transport) { transport, _ -> transport }
         assertNotSame(chatTransport, writer)
+        assertSame(chatTransport.session, writer.session)
         val deployed = CompletableDeferred<Unit>()
         val upgrade = async {
             pool.exclusive(device.sshId) {

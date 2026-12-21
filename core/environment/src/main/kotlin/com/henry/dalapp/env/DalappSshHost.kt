@@ -80,12 +80,30 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
         return RpcConnection(host::openDalappBridge, host::retireDalappConnection)
     }
 
-    class RpcConnection internal constructor(
-        private val open: () -> DalappBridge,
-        private val retire: () -> Unit,
-    ) : java.io.Closeable {
+    // One pinned SSH login; each lane owns its exec channel and verifies its own server handshake.
+    class RpcConnection private constructor(private val session: SharedSession) : java.io.Closeable {
+        internal constructor(open: () -> DalappBridge, retire: () -> Unit) : this(SharedSession(open, retire))
+
+        private class SharedSession(val open: () -> DalappBridge, val retire: () -> Unit) {
+            private val references = java.util.concurrent.atomic.AtomicInteger(1)
+
+            fun retain(): Boolean {
+                while (true) {
+                    val current = references.get()
+                    if (current == 0) return false
+                    if (references.compareAndSet(current, current + 1)) return true
+                }
+            }
+
+            fun release() {
+                if (references.decrementAndGet() == 0) retire()
+            }
+        }
+
+        fun openSibling(): RpcConnection? = if (session.retain()) RpcConnection(session) else null
+
         private val exchange = Mutex()
-        private var bridge: DalappBridge? = null
+        private val bridge = java.util.concurrent.atomic.AtomicReference<DalappBridge?>()
         private val closed = java.util.concurrent.atomic.AtomicBoolean()
 
         suspend fun rpc(request: JsonObject, responseTimeoutMs: Long = 120_000L): JsonObject =
@@ -103,12 +121,16 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
                     // Recheck the lease even on a warm bridge, immediately before writing.
                     admit {
                         runInterruptible(Dispatchers.IO) {
-                            val current = bridge ?: open().also { bridge = it }
-                            if (closed.get()) throw DalappHostOperationUnconfirmed()
+                            val current = bridge.get() ?: session.open().also { bridge.set(it) }
+                            if (closed.get()) {
+                                // Invalidation may win while JSch is still opening this channel.
+                                bridge.getAndSet(null)?.close()
+                                throw DalappHostOperationUnconfirmed()
+                            }
                             current.send(input)
                         }
                     }
-                    runInterruptible(Dispatchers.IO) { checkNotNull(bridge).receive() }
+                    runInterruptible(Dispatchers.IO) { (bridge.get() ?: throw DalappHostOperationUnconfirmed()).receive() }
                 } ?: throw DalappHostOperationUnconfirmed()
             } catch (failure: Throwable) {
                 // Never let a late reply become the next command's acknowledgment.
@@ -120,7 +142,9 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
         }
 
         override fun close() {
-            if (closed.compareAndSet(false, true)) retire()
+            if (closed.compareAndSet(false, true)) {
+                try { bridge.getAndSet(null)?.close() } finally { session.release() }
+            }
         }
     }
 
@@ -227,7 +251,13 @@ fun readDalappFrame(input: InputStream, maximum: Int): ByteArrayOutputStream? {
     }
 }
 
-internal class DalappBridge(private val replies: InputStream, private val requests: OutputStream) {
+internal class DalappBridge(
+    private val replies: InputStream,
+    private val requests: OutputStream,
+    private val disconnect: () -> Unit = {},
+) : java.io.Closeable {
+    override fun close() = disconnect()
+
     fun send(frame: ByteArray) {
         if (replies.available() != 0) throw DalappHostOperationUnconfirmed()
         requests.write(frame)

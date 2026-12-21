@@ -1131,6 +1131,37 @@ class ServerEngineTest {
         assertTrue(Files.exists(file))
     }
 
+    @Test fun `stop before group admission fences delayed sends across a restart`() = runTest {
+        val root = folder.newFolder().toPath()
+        val store = open(root)
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val adapter = fake { request -> calls.incrementAndGet(); response(request, "Done") }
+        val engine = ServerEngine(store, worker, adapter)
+        val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
+        assertTrue(engine.request(assistant).ok)
+        val delayed = groupRequest(assistant)
+        val query = delayed.copy(action = "groupRun", group = null)
+        assertEquals("NOT_FOUND", engine.request(query).error)
+        val stop = query.copy(action = "stop")
+        val stopped = HostRun(delayed.runId, "STOPPED", groupId = delayed.groupId)
+        assertEquals(stopped, engine.request(stop).run)
+        assertEquals("NOT_FOUND", engine.request(delayed).error)
+        assertTrue(store.groupWork(assistant.assistantId, delayed.groupId, "").isEmpty())
+        assertEquals(0, calls.get())
+
+        store.close()
+        val reopened = open(root)
+        val next = ServerEngine(reopened, worker, adapter)
+        assertEquals("NOT_FOUND", next.request(delayed).error)
+        assertEquals(stopped, next.request(stop).run) // An acknowledgement lost in transit can be recovered.
+        assertEquals(0, calls.get())
+        val newRun = delayed.copy(runId = uuid())
+        assertTrue(next.request(newRun).ok)
+        assertEquals("Done", awaitRun(next, newRun, "SUCCEEDED").groupOutput?.text)
+        assertEquals(1, calls.get())
+    }
+
     @Test fun `approved group mention returns a structured response for the phone without dispatching peers`() = runTest {
         val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
         var peer = ""

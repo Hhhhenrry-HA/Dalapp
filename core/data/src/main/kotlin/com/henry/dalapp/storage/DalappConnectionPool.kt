@@ -7,8 +7,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.Closeable
 import java.io.IOException
 
@@ -24,6 +27,7 @@ internal class DalappConnectionPool<T : Closeable>(
     private class Retired : IOException("Dalapp SSH connection was retired")
     private data class Slot(val sshId: String, val lane: Lane)
     private class Entry<T>(val binding: Binding, val connection: T) {
+        val exchange = Mutex()
         var users = 0
         var idle: Job? = null
     }
@@ -70,12 +74,19 @@ internal class DalappConnectionPool<T : Closeable>(
         }
         try {
             replaced.forEach { it.idle?.cancel(); it.connection.close() }
-            val result = action(entry.connection, ::checkCurrent)
-            checkCurrent()
-            return result
-        } catch (e: Throwable) {
-            if (e !is Retired) retire(slot, entry)
-            throw e // Never replay a request after dispatch, even if there was no response.
+            // Queue before the failure boundary: a cancelled waiter has not touched this channel.
+            return entry.exchange.withLock {
+                currentCoroutineContext().ensureActive()
+                checkCurrent()
+                try {
+                    val result = action(entry.connection, ::checkCurrent)
+                    checkCurrent()
+                    result
+                } catch (e: Throwable) {
+                    if (e !is Retired) retire(slot, entry)
+                    throw e // Never replay a request after dispatch, even if there was no response.
+                }
+            }
         } finally {
             synchronized(guard) {
                 active[slot.sshId]?.let { users ->

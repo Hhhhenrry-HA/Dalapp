@@ -86,7 +86,7 @@ class GenerationService : Service() {
             return
         }
         // Waiting for a person must not keep the CPU awake, but another active operation can.
-        setAwake(works.any { it.progress.phase != GenerationPhase.APPROVAL })
+        setAwake(works.any { it.progress.keepsAwake })
         val first = noticeFor(works.first())
         if (primary != first) {
             primary = first

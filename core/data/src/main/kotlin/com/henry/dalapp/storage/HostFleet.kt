@@ -60,6 +60,7 @@ data class HostDevice(
     val memory: ServiceGrant? = null,
     val outdated: Boolean = false,
     val services: Map<HostServiceKind, ServiceGrant> = emptyMap(),
+    val serviceFailures: Map<HostServiceKind, HostServiceSyncFailure> = emptyMap(),
 ) {
     val needsUpgrade get() = outdated || unsupported.any { grants[it]?.shared == true }
 
@@ -140,7 +141,7 @@ data class HostExtension(val key: String, val name: String, val kind: String)
 class HostFleet(
     private val context: Context, private val repo: DalappRepository, private val scope: CoroutineScope,
     private val catalog: com.henry.dalapp.session.SkillCatalog,
-    speech: Flow<TtsConfig>,
+    speech: Flow<TtsConfig?>,
 ) {
     val extensions = combine(catalog.skills, repo.observeMcpServers()) { skills, mcp ->
         skills.map { HostExtension("skill:${it.id}", it.name, "skill") } +
@@ -155,13 +156,10 @@ class HostFleet(
             for (item in mcp) put("mcp:${item.id}", HostWire.json.encodeToString(item))
         }
     }
-    private val serviceSources = combine(repo.preferences.settings, speech) { app, tts ->
-        HostService(speech = tts, image = app.imageGen.takeUnless { app.imageGenUnavailable },
-            search = app.webSearch.takeUnless { app.webSearchUnavailable }, web = true)
-    }.distinctUntilChanged()
-    val availableServices = serviceSources.map { source ->
-        HostServiceKind.entries.filter { it.project(source) != null }.toSet()
-    }.stateIn(scope, SharingStarted.Eagerly, emptySet())
+    private val serviceSources = combine(repo.preferences.settings, speech, ::HostServiceInputs).distinctUntilChanged()
+    val serviceAvailability = serviceSources.map { source ->
+        HostServiceKind.entries.associateWith(source::availability)
+    }.stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
     private val pairingFile = File(context.noBackupFilesDir, "dalapp-pairings.json")
     private val mediaCache = HostedMediaCache(File(context.cacheDir, "hosted-media"))
@@ -250,7 +248,9 @@ class HostFleet(
     }
 
     private fun Pairing.view(previous: HostDevice? = null) = HostDevice(sshId, name, serverId, paired, grants, user,
-        previous?.assistants ?: roster, previous?.online == true, previous?.unsupported.orEmpty(), previous?.memorySyncFailed == true, extensions, memory, previous?.outdated == true, services)
+        previous?.assistants ?: roster, previous?.online == true, previous?.unsupported.orEmpty(),
+        previous?.memorySyncFailed == true, extensions, memory, previous?.outdated == true, services,
+        previous?.serviceFailures.orEmpty().filterKeys { previous?.services?.get(it) == services[it] })
 
     private fun storePairings(rows: List<Pairing>) {
         try {
@@ -474,7 +474,7 @@ class HostFleet(
     suspend fun shareService(id: String, kind: HostServiceKind, allow: Boolean) = serial(id) {
         val row = saved.value.getValue(id)
         require(row.paired)
-        val digest = if (allow) contentDigest(HostWire.json.encodeToString(checkNotNull(kind.project(serviceSources.first())))) else null
+        val digest = if (allow) contentDigest(checkNotNull(serviceSources.first().payload(kind))) else null
         val grant = row.services[kind]?.change(digest) ?: ServiceGrant(1L, digest)
         persist(row.copy(services = row.services + (kind to grant)))
         syncLocked(id)
@@ -567,29 +567,27 @@ class HostFleet(
         var row = saved.value.getValue(id)
         check(row.paired)
         val base = HostRequest("list", row.serverId, row.token)
-        suspend fun syncServices(payloads: Map<HostServiceKind, String>, sharing: Boolean) {
-            for ((kind, grant) in row.services) {
-                if (!grant.pending || grant.shared != sharing) continue
-                val reply = exchange(row, base.copy(action = "service", itemId = kind.wireId,
-                    text = if (sharing) payloads.getValue(kind) else "", revision = grant.revision))
-                check(reply.revision == grant.revision)
-                row = row.copy(services = row.services + (kind to grant.confirmed(reply.revision)))
-                persist(row)
-            }
+        val rejectedServices = mutableSetOf<HostServiceKind>()
+        fun publishServiceFailure(kind: HostServiceKind, failure: HostServiceSyncFailure) = live.update { hosts ->
+            val device = hosts[id] ?: return@update hosts
+            hosts + (id to device.copy(serviceFailures = device.serviceFailures + (kind to failure)))
         }
-        // Recover explicit revocations even if loading another service fails.
+        suspend fun syncServices(payloads: Map<HostServiceKind, String>, sharing: Boolean) {
+            syncPendingHostServices(row.services, payloads, sharing, rejectedServices,
+                exchange = { kind, payload, revision ->
+                    exchange(row, base.copy(action = "service", itemId = kind.wireId, text = payload, revision = revision)).revision
+                }, confirmed = { kind, grant ->
+                    row = row.copy(services = row.services + (kind to grant))
+                    persist(row)
+                }, reject = ::publishServiceFailure)
+        }
+        // Explicit revocations need no local configuration; attempt them first.
         syncServices(emptyMap(), sharing = false)
         val services = if (row.services.values.any { it.shared }) {
-            val source = serviceSources.first()
-            // Never encode a capability that has not been authorized for this particular device.
-            row.services.filterValues { it.shared }.keys.mapNotNull { kind ->
-                kind.project(source)?.let { kind to HostWire.json.encodeToString(it) }
-            }.toMap()
+            val plan = serviceSources.first().reconcile(row.services)
+            if (plan.grants != row.services) { row = row.copy(services = plan.grants); persist(row) }
+            plan.payloads
         } else emptyMap()
-        val grants = row.services.mapValues { (kind, grant) ->
-            if (grant.shared) grant.change(services[kind]?.let(::contentDigest)) else grant
-        }
-        if (grants != row.services) { row = row.copy(services = grants); persist(row) }
         syncServices(emptyMap(), sharing = false)
 
         val profiles = repo.getProviderProfiles().associateBy { it.id }

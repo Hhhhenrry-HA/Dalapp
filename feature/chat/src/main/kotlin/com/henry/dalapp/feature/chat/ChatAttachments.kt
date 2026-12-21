@@ -56,6 +56,7 @@ internal fun ChatAttachments(
     attachments: List<MessageAttachment>,
     alignEnd: Boolean = false,
     onSaveImage: ((MessageAttachment) -> Unit)? = null,
+    shareImages: Boolean = false,
 ) {
     if (attachments.isEmpty()) return
     val hostedLoader = LocalHostedMedia.current
@@ -68,7 +69,10 @@ internal fun ChatAttachments(
                 loader == null -> Unit // Hosted media without a resolver (e.g. mixed-device group history).
                 attachment.isVoiceMessage && player != null -> VoiceBubble(attachment, player, loader)
                 attachment.isHostedMedia -> HostedImage(attachment, loader)
-                else -> MessageAttachmentsView(listOf(attachment), alignEnd, onSaveImage)
+                else -> {
+                    MessageAttachmentsView(listOf(attachment), alignEnd, onSaveImage)
+                    if (shareImages && attachment.kind == AttachmentKind.IMAGE) AttachmentFileActions(attachment, loader)
+                }
             }
         }
     }

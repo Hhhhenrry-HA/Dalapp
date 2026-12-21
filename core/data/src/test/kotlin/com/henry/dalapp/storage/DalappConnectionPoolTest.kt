@@ -5,6 +5,8 @@ import com.henry.dalapp.host.HostWire
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -76,6 +78,60 @@ class DalappConnectionPoolTest {
         assertTrue(first.closed)
         val next = pool.use(device, rpc, ::Transport) { transport, _ -> transport }
         assertNotSame(first, next)
+    }
+
+    @Test fun cancellingAQueuedDownloadLeavesTheActiveExchangeAndTransportIntact() = runTest {
+        val pool = DalappConnectionPool<Transport>(backgroundScope)
+        val download = DalappConnectionPool.Lane.DOWNLOAD
+        val started = CompletableDeferred<Transport>()
+        val release = CompletableDeferred<Unit>()
+        val active = async {
+            pool.use(device, download, ::Transport) { transport, _ ->
+                started.complete(transport)
+                release.await()
+                transport
+            }
+        }
+        val first = started.await()
+        var dispatched = false
+        val waiter = async {
+            pool.use(device, download, ::Transport) { transport, _ ->
+                dispatched = true
+                transport
+            }
+        }
+        testScheduler.runCurrent()
+        assertFalse(waiter.isCompleted)
+        waiter.cancelAndJoin()
+        assertFalse(dispatched)
+        assertFalse(first.closed)
+        release.complete(Unit)
+        assertSame(first, active.await())
+        assertSame(first, pool.use(device, download, ::Transport) { transport, _ -> transport })
+    }
+
+    @Test fun cancellingTheActiveExchangeRetiresItsChannelWithoutDispatchingQueuedWorkOnIt() = runTest {
+        val pool = DalappConnectionPool<Transport>(backgroundScope)
+        val started = CompletableDeferred<Transport>()
+        val active = async {
+            pool.use(device, chat, ::Transport) { transport, _ ->
+                started.complete(transport)
+                awaitCancellation()
+            }
+        }
+        val first = started.await()
+        var dispatched = false
+        val waiter = async {
+            runCatching {
+                pool.use(device, chat, ::Transport) { _, _ -> dispatched = true }
+            }
+        }
+        testScheduler.runCurrent()
+        active.cancelAndJoin()
+        assertTrue(first.closed)
+        assertTrue(waiter.await().exceptionOrNull() is IOException)
+        assertFalse(dispatched)
+        assertNotSame(first, pool.use(device, chat, ::Transport) { transport, _ -> transport })
     }
 
     @Test fun longChatDoesNotQueueWritesAndOldChatCannotEscapeRetirement() = runTest {

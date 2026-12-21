@@ -33,12 +33,14 @@ class ChatSpeech internal constructor(
 ) {
     private var target: ChatDraft? = null
     private var recognition: Job? = null
-    private var visible: ChatDraft? = null
+    private var editor: Pair<ChatDraft, ChatVoiceOutput>? = null
+    private var systemInput: ChatDraft? = null
     var ready by mutableStateOf(false)
         private set
-    val busy get() = target != null && (recognition != null || engine.recording.value.phase != RecordingPhase.IDLE)
+    val busy get() = systemInput != null || recognition != null || engine.recording.value.phase != RecordingPhase.IDLE
+    internal val audio = ChatAudioCoordinator({ busy }, ::readingActive, ::stopReading, ::cancelRecording)
     val speakingId = combine(system.speakingId, engine.playback) { id, audio ->
-        id ?: audio.sourceId?.takeIf { audio.phase == PlaybackPhase.PLAYING || audio.phase == PlaybackPhase.PAUSED || audio.phase == PlaybackPhase.LOADING }
+        id ?: audio.sourceId?.takeIf { audio.phase.holdsPlayback }
     }.distinctUntilChanged()
 
     init {
@@ -50,23 +52,45 @@ class ChatSpeech internal constructor(
         }
     }
 
-    fun enter(draft: ChatDraft) { visible = draft }
-    fun leave(draft: ChatDraft) {
-        if (visible !== draft) return
-        visible = null
-        cancelInput()
-        stop()
+    internal fun enter(draft: ChatDraft, output: ChatVoiceOutput) { editor = draft to output }
+    internal fun leave(draft: ChatDraft, output: ChatVoiceOutput) {
+        val current = editor ?: return
+        if (current.first === draft && current.second === output) {
+            editor = null
+            if (target === draft) cancelRecording()
+        }
     }
-    fun stop() {
+
+    fun stop() = audio.stopPlayback()
+    internal fun stopReading() {
         engine.stopPlayback()
         system.stop()
     }
+    private fun readingActive() = engine.playback.value.phase.holdsPlayback || system.speakingId.value != null
+
+    private fun canStartInput(draft: ChatDraft): Boolean {
+        val current = editor ?: return false
+        return ready && current.first === draft && !draft.saving && isCurrent(draft) && audio.beforeInput(current.second)
+    }
     fun start(draft: ChatDraft) {
-        if (!isCurrent(draft) || draft.saving || draft !== visible || busy) return
-        stop()
+        if (!canStartInput(draft)) return
         if (engine.startRecording()) target = draft else draft.error = "无法开始录音，请检查麦克风权限和语音服务。"
     }
+    internal fun beginSystemInput(draft: ChatDraft): Boolean {
+        if (!canStartInput(draft)) return false
+        systemInput = draft
+        return true
+    }
+    internal fun finishSystemInput(draft: ChatDraft): Boolean {
+        if (systemInput !== draft) return false
+        systemInput = null
+        return isCurrent(draft)
+    }
     fun cancelInput() {
+        systemInput = null
+        cancelRecording()
+    }
+    private fun cancelRecording() {
         target = null
         recognition?.cancel()
         recognition = null
@@ -94,23 +118,35 @@ class ChatSpeech internal constructor(
         job.start()
     }
     fun autoRead(id: String, message: AgentMessage, text: String = message.content) {
-        if (visible?.owner == id) autoReadVisible(message, text)
+        val (draft, output) = editor ?: return
+        if (draft.owner == id && isCurrent(draft)) autoReadVisible(output, message, text)
     }
-    internal fun autoReadVisible(message: AgentMessage, text: String) {
-        if (!store.config.value.autoSpeak || busy || !ready) return
-        if (engine.playback.value.phase in listOf(PlaybackPhase.LOADING, PlaybackPhase.PLAYING, PlaybackPhase.PAUSED) || system.speakingId.value != null) return
-        if (text.isNotBlank() && store.config.value.tts.provider != TtsProvider.DISABLED) toggle(message, text)
+    internal fun autoReadVisible(output: ChatVoiceOutput, message: AgentMessage, text: String) {
+        if (store.config.value.autoSpeak) {
+            read(message, text, automatic = true, output = output)
+        }
     }
-    fun toggle(message: AgentMessage, text: String = message.content) {
-        if (busy || !ready) return
-        val audio = engine.playback.value
-        val playing = system.speakingId.value == message.id || (audio.sourceId == message.id &&
-            audio.phase in listOf(PlaybackPhase.LOADING, PlaybackPhase.PLAYING, PlaybackPhase.PAUSED))
-        stop()
-        if (playing || text.isBlank()) return
-        when (store.config.value.tts.provider) {
+    fun toggle(message: AgentMessage, text: String = message.content) = read(message, text, automatic = false)
+
+    internal fun toggleVisible(output: ChatVoiceOutput, message: AgentMessage, text: String) =
+        read(message, text, automatic = false, output = output)
+
+    private fun read(message: AgentMessage, text: String, automatic: Boolean, output: ChatVoiceOutput? = null) {
+        if (!ready || busy || text.isBlank() || (output != null && !audio.isVisible(output))) return
+        val provider = store.config.value.tts.provider
+        if (provider == TtsProvider.DISABLED) {
+            if (!automatic) messages.toast("请先在语音设置中开启朗读。")
+            return
+        }
+        if (!audio.beforeRead(automatic, output)) return
+        val playback = engine.playback.value
+        val playing = system.speakingId.value == message.id ||
+            (playback.sourceId == message.id && playback.phase.holdsPlayback)
+        stopReading()
+        if (playing) return
+        when (provider) {
             TtsProvider.SYSTEM -> if (!system.speak(message.id, text, rate())) messages.toast("系统朗读不可用，请检查文字转语音设置。")
-            TtsProvider.DISABLED -> messages.toast("请先在语音设置中开启朗读。")
+            TtsProvider.DISABLED -> Unit
             else -> if (!engine.speak(text, message.id)) messages.toast("无法朗读这条消息，请检查语音服务。")
         }
     }
@@ -120,9 +156,13 @@ class ChatSpeech internal constructor(
 internal fun rememberVoiceAction(speech: ChatSpeech, draft: ChatDraft, systemInput: () -> Unit): () -> Unit {
     val context = LocalContext.current
     var requested by remember(draft) { mutableStateOf<ChatDraft?>(null) }
-    LifecycleStartEffect(draft, speech) {
-        speech.enter(draft)
-        onStopOrDispose { speech.leave(draft) }
+    val output = LocalVoiceMessages.current?.output
+    if (output != null) LifecycleStartEffect(draft, output) {
+        speech.enter(draft, output)
+        onStopOrDispose { speech.leave(draft, output) }
+    }
+    if (output != null) DisposableEffect(draft, output) {
+        onDispose { speech.finishSystemInput(draft) }
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val recipient = requested
@@ -133,9 +173,9 @@ internal fun rememberVoiceAction(speech: ChatSpeech, draft: ChatDraft, systemInp
     }
     return {
         if (speech.ready && !draft.saving && !speech.busy) {
-            speech.stop()
-            if (speech.store.config.value.asr.provider == AsrProvider.DISABLED) systemInput()
-            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) speech.start(draft)
+            if (speech.store.config.value.asr.provider == AsrProvider.DISABLED) {
+                if (speech.beginSystemInput(draft)) systemInput()
+            } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) speech.start(draft)
             else {
                 requested = draft
                 permission.launch(Manifest.permission.RECORD_AUDIO)
@@ -152,6 +192,6 @@ internal fun ChatAudioBar(speech: ChatSpeech) {
     SpeechRecordingPanel(recording, speech::cancelInput, speech::transcribe)
     if (playback.phase != PlaybackPhase.COMPLETED) {
         SpeechPlaybackControls(playback, speech.engine::pause, speech.engine::resume, speech.engine::seekTo,
-            speech.engine::setSpeed, speech::stop)
+            speech.engine::setSpeed, speech::stopReading)
     }
 }

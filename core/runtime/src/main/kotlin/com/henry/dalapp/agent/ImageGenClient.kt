@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
@@ -21,12 +22,15 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
@@ -34,6 +38,27 @@ import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+/** Keep the call cancellable through body consumption, not just until the headers arrive. */
+private suspend fun <T> OkHttpClient.imageResponse(request: Request, read: (Response) -> T): T =
+    suspendCancellableCoroutine { pending ->
+        val call = newCall(request)
+        pending.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) = pending.resumeWithException(e)
+
+            override fun onResponse(call: Call, response: Response) {
+                val result = try { response.use(read) }
+                catch (e: Exception) {
+                    pending.resumeWithException(e)
+                    return
+                }
+                pending.resume(result)
+            }
+        })
+    }
 
 /** Provider payloads and raw transport exceptions must never reach the UI or tool receipts. */
 class ImageServiceFailure internal constructor(message: String) : IOException(message)
@@ -285,7 +310,7 @@ class ImageGenClient(
 
     // ---------- 1. OpenAI /images/generations ----------
 
-    private fun generateOpenAiImages(config: ImageGenConfig, request: ImageGenRequest): GeneratedImageResult {
+    private suspend fun generateOpenAiImages(config: ImageGenConfig, request: ImageGenRequest): GeneratedImageResult {
         val base = config.baseUrl.trim().ifEmpty { ImageGenProvider.OPENAI.defaultBaseUrl }.trimEnd('/')
         val url = if (base.endsWith("/images/generations")) base else "$base/images/generations"
         val model = config.model.trim().ifEmpty { ImageGenProvider.OPENAI.defaultModel }
@@ -310,30 +335,30 @@ class ImageGenClient(
             reqBuilder.header("Authorization", "Bearer ${config.apiKey.trim()}")
         }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val raw = httpClient.imageResponse(reqBuilder.build()) { resp ->
             if (!resp.isSuccessful) throw ImageServiceFailure("OpenAI 生图失败 HTTP ${resp.code}")
-            val raw = resp.body.string()
-            val obj = AgentJson.parseToJsonElement(raw).jsonObject
-            val item = obj["data"]?.jsonArray?.firstOrNull()?.jsonObject
-                ?: throw ImageServiceFailure("生图响应缺少 data 字段")
-            val revised = item["revised_prompt"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val b64 = item["b64_json"]?.jsonPrimitive?.contentOrNull
-            val bytes = if (!b64.isNullOrBlank()) {
-                decodeStrictBase64(b64)
-            } else {
-                val imgUrl = item["url"]?.jsonPrimitive?.contentOrNull
-                    ?: throw ImageServiceFailure("生图响应缺少 b64_json 或 url")
-                downloadBytes(imgUrl)
-            }
-            val detected = detectAndVerifyImageType(bytes, request.outputFormat)
-            val att = saveAttachment(bytes, detected)
-            return GeneratedImageResult(attachments = listOf(att), revisedPrompt = revised)
+            resp.body.string()
         }
+        val obj = AgentJson.parseToJsonElement(raw).jsonObject
+        val item = obj["data"]?.jsonArray?.firstOrNull()?.jsonObject
+            ?: throw ImageServiceFailure("生图响应缺少 data 字段")
+        val revised = item["revised_prompt"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val b64 = item["b64_json"]?.jsonPrimitive?.contentOrNull
+        val bytes = if (!b64.isNullOrBlank()) {
+            decodeStrictBase64(b64)
+        } else {
+            val imgUrl = item["url"]?.jsonPrimitive?.contentOrNull
+                ?: throw ImageServiceFailure("生图响应缺少 b64_json 或 url")
+            downloadBytes(imgUrl)
+        }
+        val detected = detectAndVerifyImageType(bytes, request.outputFormat)
+        val att = saveAttachment(bytes, detected)
+        return GeneratedImageResult(attachments = listOf(att), revisedPrompt = revised)
     }
 
     // ---------- 2. GPT Responses image_generation tool ----------
 
-    private fun generateGptResponses(config: ImageGenConfig, request: ImageGenRequest): GeneratedImageResult {
+    private suspend fun generateGptResponses(config: ImageGenConfig, request: ImageGenRequest): GeneratedImageResult {
         val base = config.baseUrl.trim().ifEmpty { ImageGenProvider.GPT_RESPONSES.defaultBaseUrl }.trimEnd('/')
         val url = if (base.endsWith("/responses")) base else "$base/responses"
         require(config.apiKey.isNotBlank()) { "GPT 绘图缺少 API Key" }
@@ -347,25 +372,25 @@ class ImageGenClient(
             .post(body.toString().toRequestBody(IMG_JSON_MEDIA))
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        val raw = httpClient.imageResponse(req) { resp ->
             if (!resp.isSuccessful) throw ImageServiceFailure("GPT 绘图失败 HTTP ${resp.code}")
-            val raw = resp.body.string()
-            val source = extractResponsesImageSource(raw)
-            val bytes = if (source.startsWith("http://") || source.startsWith("https://")) {
-                downloadBytes(source)
-            } else {
-                decodeStrictBase64(source.replace(Regex("^data:image/[\\w.+-]+;base64,", RegexOption.IGNORE_CASE), ""))
-            }
-            val expectedFmt = request.outputFormat?.lowercase(Locale.ROOT)
-            val detected = detectAndVerifyImageType(bytes, expectedFmt)
-            val att = saveAttachment(bytes, detected)
-            return GeneratedImageResult(attachments = listOf(att))
+            resp.body.string()
         }
+        val source = extractResponsesImageSource(raw)
+        val bytes = if (source.startsWith("http://") || source.startsWith("https://")) {
+            downloadBytes(source)
+        } else {
+            decodeStrictBase64(source.replace(Regex("^data:image/[\\w.+-]+;base64,", RegexOption.IGNORE_CASE), ""))
+        }
+        val expectedFmt = request.outputFormat?.lowercase(Locale.ROOT)
+        val detected = detectAndVerifyImageType(bytes, expectedFmt)
+        val att = saveAttachment(bytes, detected)
+        return GeneratedImageResult(attachments = listOf(att))
     }
 
     // ---------- 3. Gemini Native (Nano Banana / generateContent) ----------
 
-    private fun generateGemini(config: ImageGenConfig, request: ImageGenRequest): GeneratedImageResult {
+    private suspend fun generateGemini(config: ImageGenConfig, request: ImageGenRequest): GeneratedImageResult {
         val baseRaw = config.baseUrl.trim().ifEmpty { ImageGenProvider.GEMINI.defaultBaseUrl }.trimEnd('/')
         val baseRoot = baseRaw.removeSuffix("/v1")
         val model = config.model.trim().ifEmpty { ImageGenProvider.GEMINI.defaultModel }
@@ -382,18 +407,18 @@ class ImageGenClient(
             .post(body.toString().toRequestBody(IMG_JSON_MEDIA))
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        val raw = httpClient.imageResponse(req) { resp ->
             if (!resp.isSuccessful) throw ImageServiceFailure("Gemini 生图失败 HTTP ${resp.code}")
-            val raw = resp.body.string()
-            val (images, note) = extractGeminiImages(raw, request.outputFormat?.lowercase(Locale.ROOT))
-            val attachments = images.map { (bytes, detected) -> saveAttachment(bytes, detected) }
-            return GeneratedImageResult(attachments = attachments, revisedPrompt = note)
+            resp.body.string()
         }
+        val (images, note) = extractGeminiImages(raw, request.outputFormat?.lowercase(Locale.ROOT))
+        val attachments = images.map { (bytes, detected) -> saveAttachment(bytes, detected) }
+        return GeneratedImageResult(attachments = attachments, revisedPrompt = note)
     }
 
     // ---------- 4. NovelAI V5 (multipart + length-prefixed MessagePack stream) ----------
 
-    private fun generateNovelAi(config: ImageGenConfig, request: ImageGenRequest): GeneratedImageResult {
+    private suspend fun generateNovelAi(config: ImageGenConfig, request: ImageGenRequest): GeneratedImageResult {
         val url = config.baseUrl.trim().ifEmpty { ImageGenProvider.NOVELAI.defaultBaseUrl }
         val token = config.apiKey.trim()
         require(token.isNotEmpty()) { "NovelAI 缺少 Token" }
@@ -412,15 +437,15 @@ class ImageGenClient(
             .post(multipart)
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        val pngBytes = httpClient.imageResponse(req) { resp ->
             if (!resp.isSuccessful) {
                 throw ImageServiceFailure("NovelAI 生图失败 HTTP ${resp.code}")
             }
-            val pngBytes = MsgPackDecoder.extractNovelAiFinalPng(resp.body.byteStream())
-            val detected = detectAndVerifyImageType(pngBytes, expectedFormat = "png")
-            val att = saveAttachment(pngBytes, detected)
-            return GeneratedImageResult(attachments = listOf(att))
+            MsgPackDecoder.extractNovelAiFinalPng(resp.body.byteStream())
         }
+        val detected = detectAndVerifyImageType(pngBytes, expectedFormat = "png")
+        val att = saveAttachment(pngBytes, detected)
+        return GeneratedImageResult(attachments = listOf(att))
     }
 
     // ---------- 5. Comfly / ComfyUI API Workflow ----------
@@ -450,7 +475,7 @@ class ImageGenClient(
             .post(submitBody.toRequestBody(IMG_JSON_MEDIA))
             .build()
 
-        val promptId = httpClient.newCall(submitReq).execute().use { resp ->
+        val promptId = httpClient.imageResponse(submitReq) { resp ->
             if (!resp.isSuccessful) throw ImageServiceFailure("Comfly 提交任务失败 HTTP ${resp.code}")
             val raw = resp.body.string()
             AgentJson.parseToJsonElement(raw).jsonObject["prompt_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
@@ -466,7 +491,7 @@ class ImageGenClient(
                 .apply { if (authHeader != null) header("Authorization", authHeader) }
                 .get()
                 .build()
-            val histObj = httpClient.newCall(histReq).execute().use { resp ->
+            val histObj = httpClient.imageResponse(histReq) { resp ->
                 if (!resp.isSuccessful) throw ImageServiceFailure("Comfly 查询进度失败 HTTP ${resp.code}")
                 val raw = resp.body.string()
                 AgentJson.parseToJsonElement(raw).jsonObject
@@ -496,7 +521,7 @@ class ImageGenClient(
                         .apply { if (authHeader != null) header("Authorization", authHeader) }
                         .get()
                         .build()
-                    val bytes = httpClient.newCall(viewReq).execute().use { r ->
+                    val bytes = httpClient.imageResponse(viewReq) { r ->
                         if (!r.isSuccessful) throw ImageServiceFailure("Comfly 下载成图失败 HTTP ${r.code}")
                         r.body.bytes()
                     }
@@ -528,15 +553,16 @@ class ImageGenClient(
         return file.readBytes()
     }
 
-    private fun downloadBytes(url: String): ByteArray {
+    private suspend fun downloadBytes(url: String): ByteArray {
         val req = Request.Builder().url(url).get().build()
-        downloads.newCall(req).execute().use { resp ->
+        return downloads.imageResponse(req) { resp ->
             if (!resp.isSuccessful) throw ImageServiceFailure("下载生成图片失败 HTTP ${resp.code}")
-            return resp.body.bytes()
+            resp.body.bytes()
         }
     }
 
-    private fun saveAttachment(bytes: ByteArray, detected: DetectedImageType): MessageAttachment {
+    private suspend fun saveAttachment(bytes: ByteArray, detected: DetectedImageType): MessageAttachment {
+        currentCoroutineContext().ensureActive()
         val name = "dalapp_img_${UUID.randomUUID().toString().take(8)}.${detected.ext}"
         saveImage?.let { return it(name, detected.mime, bytes) }
         val file = File(checkNotNull(outputDir), name)

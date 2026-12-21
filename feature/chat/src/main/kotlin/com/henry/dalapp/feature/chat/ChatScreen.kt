@@ -202,7 +202,7 @@ fun ChatScreen(
         currentActivity.conversationId != conversation.id
     val draft = state.media.draft
     val speechConfig by speech.store.config.collectAsStateWithLifecycle()
-    val voiceMessages = LocalVoiceMessages.current
+    val audio = LocalVoiceMessages.current?.output
     val activePreset = state.activePreset?.copy(reasoningLevel = state.activeReasoningLevel)
     val draftCost = remember(activePreset, draft.text, draft.attachments) {
         if (activePreset == null || (draft.text.isBlank() && draft.attachments.isEmpty())) 0
@@ -263,7 +263,7 @@ fun ChatScreen(
     }
     val voiceInput = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
-        onFinishVoice(spoken.takeIf { result.resultCode == Activity.RESULT_OK })
+        if (speech.finishSystemInput(draft)) onFinishVoice(spoken.takeIf { result.resultCode == Activity.RESULT_OK })
     }
     fun pickAttachments(@StringRes unavailable: Int, launch: () -> Unit) {
         leaveEditing()
@@ -284,7 +284,7 @@ fun ChatScreen(
             onBeginPicking(draft)
             voiceInput.launch(intent)
         } catch (e: ActivityNotFoundException) {
-            onFinishVoice(null)
+            if (speech.finishSystemInput(draft)) onFinishVoice(null)
             onShowMessage("这台设备没有可用的语音识别服务")
         }
     }
@@ -475,7 +475,7 @@ fun ChatScreen(
                                                     expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
                                                 }
                                             },
-                                            onSpeak = { voiceMessages?.stop(); onToggleSpeak(msg) },
+                                            onSpeak = { if (audio != null && speech.audio.isVisible(audio)) onToggleSpeak(msg) },
                                             onRegenerate = {
                                                 expandedActionMessageId = null
                                                 regenerate = displayMessages.ownerQuestionBefore(index)

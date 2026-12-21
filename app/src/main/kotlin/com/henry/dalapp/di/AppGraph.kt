@@ -19,10 +19,12 @@ import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.DalappRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.SharingStarted
 import com.henry.dalapp.media.AttachmentImporter
@@ -87,12 +89,15 @@ interface AppGraph : ViewModelGraph {
     @Provides @SingleIn(AppScope::class)
     fun fleet(app: Application, repo: DalappRepository, scope: CoroutineScope, catalog: SkillCatalog,
               speech: com.henry.dalapp.speech.SpeechStore): com.henry.dalapp.storage.HostFleet =
-        com.henry.dalapp.storage.HostFleet(app, repo, scope, catalog, flow {
-            try { speech.load() } catch (_: com.henry.dalapp.speech.SpeechException) {
-                // Keep generation unavailable until the user repairs the encrypted settings.
-                emit(com.henry.dalapp.speech.TtsConfig())
-            }
+        com.henry.dalapp.storage.HostFleet(app, repo, scope, catalog, flow<com.henry.dalapp.speech.TtsConfig?> {
+            speech.load()
             emitAll(speech.config.map { it.tts })
+        }.retryWhen { error, _ ->
+            if (error !is com.henry.dalapp.speech.SpeechException) return@retryWhen false
+            // The initial in-memory defaults do not establish that the stored service was deleted.
+            emit(null)
+            delay(5_000)
+            true
         }.shareIn(scope, SharingStarted.Eagerly, replay = 1))
 
     val storage: DalappRepository

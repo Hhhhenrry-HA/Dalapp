@@ -5,6 +5,8 @@ enum class GenerationPhase { PREPARING, GENERATING, COMPACTING, APPROVAL }
 data class GenerationProgress(
     val conversationId: String,
     val phase: GenerationPhase = GenerationPhase.PREPARING,
+    /** A collective operation may need approval and still have another member actively working. */
+    val keepsAwake: Boolean = phase != GenerationPhase.APPROVAL,
 )
 
 /**

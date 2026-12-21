@@ -6,6 +6,12 @@
     <string name="host_service_search">搜索网页</string>
     <string name="host_service_web">读取网页</string>
     <string name="host_tool_service_unavailable">请先在手机上启用并配置此服务。</string>
+    <string name="host_tool_service_unreadable">暂时无法读取手机上的服务设置，请检查该服务后重试。</string>
+    <string name="host_tool_service_unreadable_shared">暂时无法读取手机上的服务设置，已保留共享选择。</string>
+    <string name="host_tool_service_rejected">服务器拒绝了这项配置，可能仍在使用旧配置。请检查手机设置后重新检查连接。</string>
+    <string name="host_tool_service_unsupported">服务器不支持共享这项服务。请检查服务器版本。</string>
+    <string name="host_tool_service_stale">手机和服务器的共享记录不一致，这项更新未应用。</string>
+    <string name="host_tool_service_revoke_failed">服务器未确认撤销，仍可能使用这项服务。</string>
     <string name="host_tool_service_share_scope">允许 %1$s 上的助手使用手机当前选用的服务。服务器将保存该服务的设置和密钥，服务设置变更也会同步。</string>
     <string name="host_tool_service_web_scope">允许 %1$s 上的助手读取公开网页，不会同步服务密钥。</string>
     <string name="host_tool_service_remove_scope">%1$s 收到撤销后，将删除已同步的配置，并停止使用这项工具。设备离线时，撤销会在下次连接时完成。</string>

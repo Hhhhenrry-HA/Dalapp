@@ -11,6 +11,35 @@ class GroupRoundsTest {
     private val question = GroupEvent(text = "?", mentions = listOf(a.id, b.id))
     private val thread = GroupThread("group", listOf(GroupEvent(profile = GroupProfile("G", listOf(a,b))), question))
 
+    @Test fun stopSuppressesWakeBeforeAndAfterCommitButDoesNotStopASeparateSend() = runBlocking {
+        val old = GroupSendAdmission()
+        val inFlight = GroupSendAdmission()
+        val new = GroupSendAdmission()
+        var wakes = 0
+        old.stop()
+        old.afterCommit({ error("The already stopped message should not wait on another lane") }) { wakes++ }
+        inFlight.afterCommit({ inFlight.stop() }) { wakes++ }
+        assertEquals(0, wakes)
+        new.afterCommit({}) { wakes++ }
+        assertEquals(1, wakes)
+    }
+
+    @Test fun peerWorkKeepsCpuAwakeWithoutHidingAnApprovalNotice() {
+        val approval = GroupApproval("write", "{}")
+        val peerApproval = GroupApproval("draw", "{}")
+        val group = GroupActivity(responders = listOf(GroupResponder(a), GroupResponder(b, compacting = true)),
+            approvals = mapOf(a to approval))
+        fun assertProgress(state: GroupActivity, phase: com.henry.dalapp.session.GenerationPhase, awake: Boolean) {
+            val result = state.foregroundProgress("group:test")
+            assertEquals(phase, result.phase)
+            assertEquals(awake, result.keepsAwake)
+        }
+        assertProgress(group, com.henry.dalapp.session.GenerationPhase.APPROVAL, true)
+        assertProgress(group.copy(responders = group.responders.take(1)), com.henry.dalapp.session.GenerationPhase.APPROVAL, false)
+        assertProgress(group.copy(approvals = mapOf(a to approval, b to peerApproval)), com.henry.dalapp.session.GenerationPhase.APPROVAL, false)
+        assertProgress(group.copy(approvals = emptyMap()), com.henry.dalapp.session.GenerationPhase.COMPACTING, true)
+    }
+
     @Test fun peersStartIndependentlyAndOnlyFollowUpsSeeTheReplies() = runBlocking {
         val rounds = GroupRounds()
         rounds.enqueue(GroupEvent(text = "no mention"))

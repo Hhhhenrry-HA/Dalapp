@@ -32,8 +32,8 @@ internal class ServerServices {
         grant(HostServiceKind.SEARCH)?.search?.let { search ->
             addAll(searches.createTools(allowPages = false) { search })
         }
-        // Private group work and handoffs have no attachment delivery surface.
-        if (run.journal.isNotEmpty() && run.taskId.isEmpty()) return@buildList
+        // Handoffs return a text result; groups publish generated media with the final answer.
+        if (run.issuer.isNotEmpty()) return@buildList
         grant(HostServiceKind.SPEECH)?.speech?.takeIf { it.canGenerateVoice }?.let { speech ->
             add(SpeechTool(speech, { speech }) { name, mime, bytes, text ->
                 store.saveGeneratedMedia(owner, run.id, name, mime, bytes, text)

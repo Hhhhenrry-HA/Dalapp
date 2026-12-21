@@ -41,6 +41,8 @@ import com.henry.dalapp.host.providerDigest
 import com.henry.dalapp.storage.HostDevice
 import com.henry.dalapp.storage.HostExtension
 import com.henry.dalapp.storage.HostFleet
+import com.henry.dalapp.storage.HostServiceAvailability
+import com.henry.dalapp.storage.HostServiceSyncFailure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -92,7 +94,7 @@ internal fun HostManagementDialog(
 ) {
     val scope = rememberCoroutineScope()
     val extensions by fleet.extensions.collectAsStateWithLifecycle()
-    val availableServices by fleet.availableServices.collectAsStateWithLifecycle()
+    val serviceAvailability by fleet.serviceAvailability.collectAsStateWithLifecycle()
     var serviceChange by remember { mutableStateOf<HostServiceChange?>(null) }
     var change by remember { mutableStateOf<HostChange?>(null) }
     var extensionChange by remember { mutableStateOf<HostExtensionChange?>(null) }
@@ -172,7 +174,7 @@ internal fun HostManagementDialog(
                         change = if (allow) HostChange.SHARE_USER else HostChange.REMOVE_USER
                     }
                     HostGrantToggle(stringResource(R.string.host_memory_title), device.memory, device.online, busy == null,
-                        syncError = device.memorySyncFailed) { allow ->
+                        errorLabel = R.string.host_memory_failed.takeIf { device.memorySyncFailed }) { allow ->
                         change = if (allow) HostChange.SHARE_MEMORY else HostChange.REMOVE_MEMORY
                     }
                     Text(stringResource(R.string.host_services), style = MaterialTheme.typography.titleSmall)
@@ -196,10 +198,12 @@ internal fun HostManagementDialog(
                     Text(stringResource(R.string.host_tool_services), style = MaterialTheme.typography.titleSmall)
                     HostServiceKind.entries.forEach { kind ->
                         val grant = device.services[kind]
-                        val available = kind in availableServices
+                        val availability = serviceAvailability[kind]
+                        val available = availability == HostServiceAvailability.AVAILABLE
                         HostGrantToggle(stringResource(kind.label), grant, device.online,
                             enabled = busy == null && (available || grant?.shared == true),
-                            hint = R.string.host_tool_service_unavailable.takeUnless { available }) { allow ->
+                            errorLabel = device.serviceFailures[kind]?.label(grant?.shared == true),
+                            hint = availability?.hint(grant?.shared == true)) { allow ->
                             serviceChange = HostServiceChange(kind, allow)
                         }
                     }
@@ -258,7 +262,8 @@ internal fun HostManagementDialog(
         )
     }
     serviceChange?.let { request ->
-        val available = request.kind in availableServices
+        val availability = serviceAvailability[request.kind]
+        val available = availability == HostServiceAvailability.AVAILABLE
         AlertDialog(
             onDismissRequest = { serviceChange = null },
             title = { Text(stringResource(request.kind.label)) },
@@ -270,7 +275,7 @@ internal fun HostManagementDialog(
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     HostMessage(body, config.name)
-                    if (request.allow && !available) HostMessage(R.string.host_tool_service_unavailable, error = true)
+                    if (request.allow) availability?.hint(shared = false)?.let { HostMessage(it, error = true) }
                 }
             },
             confirmButton = {
@@ -355,7 +360,7 @@ private fun HostGrantToggle(
     grant: ServiceGrant?,
     online: Boolean,
     enabled: Boolean,
-    syncError: Boolean = false,
+    errorLabel: Int? = null,
     hint: Int? = null,
     onChange: (Boolean) -> Unit,
 ) {
@@ -369,13 +374,27 @@ private fun HostGrantToggle(
     ) {
         Column(Modifier.weight(1f)) {
             Text(name)
-            if (syncError) HostMessage(R.string.host_memory_failed, error = true)
+            if (errorLabel != null) HostMessage(errorLabel, error = true)
             else HostMessage(hostGrantState(grant, online))
             hint?.let { HostMessage(it) }
         }
         Switch(checked = shared, onCheckedChange = null, enabled = enabled)
     }
 }
+
+private fun HostServiceAvailability.hint(shared: Boolean): Int? = when (this) {
+    HostServiceAvailability.AVAILABLE -> null
+    HostServiceAvailability.UNCONFIGURED -> R.string.host_tool_service_unavailable
+    HostServiceAvailability.UNREADABLE -> if (shared) R.string.host_tool_service_unreadable_shared
+        else R.string.host_tool_service_unreadable
+}
+
+private fun HostServiceSyncFailure.label(shared: Boolean): Int = if (!shared) R.string.host_tool_service_revoke_failed
+    else when (this) {
+        HostServiceSyncFailure.INVALID_CONFIGURATION -> R.string.host_tool_service_rejected
+        HostServiceSyncFailure.UNSUPPORTED -> R.string.host_tool_service_unsupported
+        HostServiceSyncFailure.STALE -> R.string.host_tool_service_stale
+    }
 
 private fun ServiceGrant?.needsRemovalBeforeUninstall() = this != null && (shared || pending)
 

@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupOutput
 import com.henry.dalapp.host.*
@@ -23,6 +24,14 @@ internal class RemoteGroup(private val fleet: HostFleet, private val store: Grou
             fleet.request(device(key).sshId, HostRequest("groupDelete", key.server, assistantId = key.assistant, groupId = id))
         } catch (e: HostFailure) {
             if (e.code != "NOT_FOUND") throw e
+        }
+    }
+
+    suspend fun publish(run: PendingGroupRun, event: GroupEvent) {
+        val key = checkNotNull(HostedId.parse(run.memberId))
+        val ssh = device(key).sshId
+        store.publishHosted(run, event) { request ->
+            checkNotNull(fleet.request(ssh, HostRequest("download", key.server, assistantId = key.assistant, download = request)).file)
         }
     }
 
@@ -58,22 +67,19 @@ internal class RemoteGroup(private val fleet: HostFleet, private val store: Grou
         return pending
     }
 
-    suspend fun stop(run: PendingGroupRun) {
-        store.track(run.copy(stopping = true))
-        val key = checkNotNull(HostedId.parse(run.memberId))
-        try {
-            fleet.request(device(key).sshId, HostRequest("stop", key.server, assistantId = key.assistant,
-                groupId = run.groupId, runId = run.runId))
-        } catch (e: HostFailure) {
-            if (e.code !in setOf("NOT_FOUND", "STALE")) throw e
-        }
+    private suspend fun stop(run: PendingGroupRun, ssh: String, base: HostRequest): HostRun {
+        val reply = fleet.request(ssh, base.copy(action = "stop"))
+        return checkNotNull(reply.run).also { check(it.id == run.runId && it.groupId == run.groupId) }
     }
 
     suspend fun await(run: PendingGroupRun, draft: (String) -> Unit, sharedChannel: Boolean, ask: suspend (GroupApproval) -> Boolean): GroupOutput? {
         val key = checkNotNull(HostedId.parse(run.memberId))
         val ssh = device(key).sshId
         val base = HostRequest("groupRun", key.server, assistantId = key.assistant, groupId = run.groupId, runId = run.runId)
-        if (run.stopping) stop(run)
+        if (run.stopping) {
+            // An unregistered run only returns a terminal stop receipt after the VPS has fenced the send.
+            if (stop(run, ssh, base).status in setOf("STOPPED", "SUCCEEDED", "FAILED", "INTERRUPTED")) return null
+        }
         // Group readers on one VPS share a serial SSH channel; give peers a turn even during a quiet generation.
         val wait = if (sharedChannel) 1_000 else HostWire.MAX_WAIT_MILLIS
         var token = ""
@@ -83,8 +89,8 @@ internal class RemoteGroup(private val fleet: HostFleet, private val store: Grou
                 fleet.request(ssh, base.copy(changeToken = token, waitMillis = if (token.isEmpty()) 0 else wait))
             } catch (e: HostFailure) {
                 if (e.code != "NOT_FOUND") throw e
-                store.forget(run.runId)
-                throw GroupIssue("服务器上未找到原任务，未自动重发。")
+                // A read may overtake a send on a different bridge; it cannot confirm non-execution.
+                throw GroupIssue("暂未查到原任务。可再次核对，或停止该任务；不会重发。")
             }
             val state = checkNotNull(reply.run)
             check(state.id == run.runId && state.groupId == run.groupId)

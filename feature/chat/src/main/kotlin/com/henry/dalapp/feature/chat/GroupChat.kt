@@ -12,7 +12,7 @@ import kotlinx.serialization.json.JsonObject
 import java.util.UUID
 
 data class GroupApproval(val tool: String, val arguments: String, val id: String = UUID.randomUUID().toString())
-data class GroupResponder(val member: GroupMember, val draft: String = "")
+data class GroupResponder(val member: GroupMember, val draft: String = "", val compacting: Boolean = false)
 data class GroupActivity(
     val responders: List<GroupResponder> = emptyList(),
     val approvals: Map<GroupMember, GroupApproval> = emptyMap(),
@@ -21,6 +21,29 @@ data class GroupActivity(
     val error: String? = null,
     val canReconnect: Boolean = false,
 )
+
+internal fun GroupActivity.foregroundProgress(owner: String) = GenerationProgress(owner,
+    phase = when {
+        approvals.isNotEmpty() -> GenerationPhase.APPROVAL
+        responders.any { it.compacting } -> GenerationPhase.COMPACTING
+        else -> GenerationPhase.GENERATING
+    },
+    keepsAwake = approvals.isEmpty() || responders.any { it.member !in approvals },
+)
+
+/** A sent message may commit even if Stop withdrew its permission to wake assistants. */
+internal class GroupSendAdmission {
+    var stopped = false
+        private set
+
+    fun stop() { stopped = true }
+
+    suspend fun afterCommit(waitForLane: suspend () -> Unit, dispatch: () -> Unit) {
+        if (stopped) return
+        waitForLane()
+        if (!stopped) dispatch()
+    }
+}
 
 /** Main-confined group lifetime. Only newly committed mentions schedule replies. */
 class GroupChat internal constructor(
@@ -31,7 +54,7 @@ class GroupChat internal constructor(
     private val host: GenerationHost,
     private val messages: UiMessages,
     private val importer: AttachmentImporter,
-    private val local: suspend (GroupInput, ApprovalRequester, (String) -> Unit) -> GroupOutput,
+    private val local: suspend (GroupInput, ApprovalRequester, (String) -> Unit, (Boolean) -> Unit) -> GroupOutput,
 ) {
     private val store = repo.groups
     private val remote = RemoteGroup(fleet, store)
@@ -41,7 +64,7 @@ class GroupChat internal constructor(
     val activity = states.asStateFlow()
     private val lanes = mutableMapOf<String, Lane>()
     private val editing = mutableSetOf<String>()
-    private val sending = mutableSetOf<String>()
+    private val sending = mutableMapOf<String, GroupSendAdmission>()
     private var creating = false
     private val saving = mutableSetOf<String>()
     private val abandoned = mutableSetOf<String>()
@@ -117,23 +140,40 @@ class GroupChat internal constructor(
 
     fun send(id: String, text: String, mentions: List<String>, replyTo: String? = null,
              attachments: List<MessageAttachment> = emptyList(), onSent: () -> Unit = {}, onFailure: () -> Unit = {}) {
-        if (id in editing || (text.isBlank() && mentions.isEmpty() && attachments.isEmpty()) || !sending.add(id)) return onFailure()
+        if (id in editing || id in sending || (text.isBlank() && mentions.isEmpty() && attachments.isEmpty())) return onFailure()
+        val admission = GroupSendAdmission().also { sending[id] = it }
         val event = GroupEvent(text = text, mentions = mentions.distinct(), replyTo = replyTo, attachments = attachments)
         saving += attachments.map { it.localPath }
         scope.launch {
             try {
-                // Never append to a queue after its worker has finished draining it.
-                lanes[id]?.takeIf { it.closing || it.job?.isActive == false }?.job?.join()
-                if (event.mentions.isNotEmpty() && id !in lanes && store.pending().any { it.groupId == id }) {
-                    throw GroupIssue("请先核对上一次服务器任务，再点名。")
+                try {
+                    // Never append to a queue after its worker has finished draining it.
+                    lanes[id]?.takeIf { it.closing || it.job?.isActive == false }?.job?.join()
+                    if (!admission.stopped && event.mentions.isNotEmpty() && id !in lanes &&
+                        store.pending().any { it.groupId == id } && !admission.stopped) {
+                        throw GroupIssue("请先核对上一次服务器任务，再点名。")
+                    }
+                    val release = if (id in lanes) null else generation.acquireChatOperationWhenFree("group:$id")
+                    try { store.append(id, event) } finally { release?.invoke() }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    change(id) { it.copy(error = (e as? GroupIssue)?.reason ?: "消息未发送，请核对群成员和附件。") }
+                    onFailure()
+                    return@launch
                 }
-                val release = if (id in lanes) null else generation.acquireChatOperationWhenFree("group:$id")
-                try { store.append(id, event) } finally { release?.invoke() }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                change(id) { it.copy(error = (e as? GroupIssue)?.reason ?: "消息未发送，请核对群成员和附件。") }
-                onFailure()
-                return@launch
+                if (event.mentions.isNotEmpty()) admission.afterCommit(
+                    waitForLane = { lanes[id]?.takeIf { it.closing || it.job?.isActive == false }?.job?.join() },
+                    dispatch = {
+                        if (states.value[id]?.canReconnect == true && id !in lanes) {
+                            change(id) { it.copy(error = "消息已保存。请先核对服务器任务，再重新点名。") }
+                        } else {
+                            val lane = lanes.getOrPut(id) { Lane(id) }
+                            lane.enqueue(event)
+                            lane.start()
+                        }
+                    },
+                )
+                onSent()
             } finally {
                 sending.remove(id)
                 for (file in attachments) {
@@ -141,18 +181,6 @@ class GroupChat internal constructor(
                     if (abandoned.remove(file.localPath)) discardAttachment(file)
                 }
             }
-            if (event.mentions.isNotEmpty()) {
-                lanes[id]?.takeIf { it.closing || it.job?.isActive == false }?.job?.join()
-                if (states.value[id]?.canReconnect == true && id !in lanes) {
-                    change(id) { it.copy(error = "消息已保存。请先核对服务器任务，再重新点名。") }
-                    onSent()
-                    return@launch
-                }
-                val lane = lanes.getOrPut(id) { Lane(id) }
-                lane.enqueue(event)
-                lane.start()
-            }
-            onSent()
         }
     }
 
@@ -161,8 +189,9 @@ class GroupChat internal constructor(
     }
 
     fun stop(id: String) {
+        sending[id]?.stop()
         val lane = lanes[id]
-        if (lane != null) lane.job?.cancel(GenerationStopped())
+        if (lane != null) lane.requestStop()
         else if (states.value[id]?.canReconnect == true) Lane(id).also { lanes[id] = it; it.start(stopOnly = true) }
     }
 
@@ -174,6 +203,11 @@ class GroupChat internal constructor(
         private val rounds = GroupRounds()
         var job: Job? = null
         var closing = false
+        private var stopRequested = false
+        fun requestStop() {
+            stopRequested = true
+            job?.cancel(GenerationStopped())
+        }
         val answers = mutableMapOf<String, CompletableDeferred<Boolean>>()
         private val owner = "group:$id"
         fun enqueue(event: GroupEvent) {
@@ -184,10 +218,11 @@ class GroupChat internal constructor(
         private suspend fun pending() = store.pending().filter { it.groupId == id }
         fun start(stopOnly: Boolean = false) {
             if (job != null) return
-            val worker = scope.launch(start = CoroutineStart.LAZY) {
+            stopRequested = stopOnly
+            val worker = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 var release: (() -> Unit)? = null
-                var stopped = stopOnly
                 try {
+                    currentCoroutineContext().ensureActive()
                     release = generation.acquireChatOperationWhenFree(owner)
                     change(id) { it.copy(error = null, canReconnect = false) }
                     host.run(GenerationProgress(owner)) {
@@ -205,7 +240,10 @@ class GroupChat internal constructor(
                         closing = true
                     }
                 } catch (e: CancellationException) {
-                    stopped = stopped || e is GenerationStopped
+                    if (e is GenerationStopped) {
+                        stopRequested = true
+                        sending[id]?.stop()
+                    }
                     throw e
                 } catch (e: Exception) {
                     change(id) { it.copy(error = (e as? GroupIssue)?.reason ?: "未能继续回答，请检查连接和运行权限。") }
@@ -213,9 +251,13 @@ class GroupChat internal constructor(
                     closing = true
                     withContext(NonCancellable) {
                         try {
-                            if (stopped) stopRemote()
-                            val unresolved = pending().isNotEmpty()
-                            change(id) { GroupActivity(error = if (unresolved) "请核对服务器上的任务，不会重复发送。" else it.error,
+                            // A Stop click can arrive while the closing lane checks for unresolved runs.
+                            var unresolved = pending().isNotEmpty()
+                            if (stopRequested && unresolved) {
+                                stopRemote()
+                                unresolved = pending().isNotEmpty()
+                            }
+                            change(id) { GroupActivity(error = if (unresolved) it.error ?: "请核对服务器上的任务，不会重复发送。" else it.error,
                                 canReconnect = unresolved) }
                         } catch (_: Exception) {
                             change(id) { GroupActivity(error = "未能确认服务器任务状态，请恢复连接后核对。", canReconnect = true) }
@@ -227,14 +269,13 @@ class GroupChat internal constructor(
                 }
             }
             job = worker
-            worker.start()
         }
 
         private suspend fun stopRemote() = coroutineScope {
-            for (run in pending()) launch {
+            for (run in store.stopPending(id)) launch {
                 try {
                     withTimeout(20_000) {
-                        remote.await(run.copy(stopping = true), {}, sharedChannel = true) { false }
+                        remote.await(run, {}, sharedChannel = true) { false }
                         store.forget(run.runId)
                     }
                 } catch (e: Exception) {
@@ -250,8 +291,9 @@ class GroupChat internal constructor(
             }) }
         }
 
-        private fun progress() = host.update(GenerationProgress(owner,
-            if (answers.isEmpty()) GenerationPhase.GENERATING else GenerationPhase.APPROVAL))
+        private fun progress() {
+            states.value[id]?.let { host.update(it.foregroundProgress(owner)) }
+        }
 
         private suspend fun ask(member: GroupMember, card: GroupApproval): Boolean {
             // A server approval id is only unique in its own run. Route UI answers by a local ticket.
@@ -308,7 +350,10 @@ class GroupChat internal constructor(
                 val member = input.memberId
                 val sharedChannel = (HostedId.parse(member)?.server?.let(servers::get) ?: 0) > 1
                 try { execute(input, roster.getValue(member), prior[member], sharedChannel) }
-                finally { change(id) { state -> state.copy(responders = state.responders.filterNot { it.member.id == member }) } }
+                finally {
+                    change(id) { state -> state.copy(responders = state.responders.filterNot { it.member.id == member }) }
+                    progress()
+                }
             }
         }
 
@@ -321,19 +366,23 @@ class GroupChat internal constructor(
             try {
                 val draft: (String) -> Unit = { text -> update(sender.id) { it.copy(draft = text) } }
                 val run = prior ?: if (HostedId.parse(sender.id) == null) null else remote.start(input)
-                val output = if (run == null) local(input, approvals(sender), draft)
+                val output = if (run == null) local(input, approvals(sender), draft) { active ->
+                    update(sender.id) { it.copy(compacting = active) }
+                    progress()
+                }
                     else remote.await(run, draft, sharedChannel = sharedChannel) { ask(sender, it) }
                 currentCoroutineContext().ensureActive()
                 if (output != null) {
-                    require(output.text.isNotBlank() && sender.id !in output.mentions)
+                    require((output.text.isNotBlank() || output.attachments.isNotEmpty()) && sender.id !in output.mentions)
                     val event = GroupEvent(id = run?.runId ?: UUID.randomUUID().toString(), sender = sender,
-                        text = output.text, mentions = output.mentions.distinct(), replyTo = output.replyTo, triggerId = input.triggerId)
-                    store.append(id, event)
+                        text = output.text, mentions = output.mentions.distinct(), replyTo = output.replyTo, triggerId = input.triggerId,
+                        attachments = output.attachments)
+                    if (run == null) store.append(id, event) else remote.publish(run, event)
                     if (prior == null) enqueue(event) else if (event.mentions.isNotEmpty()) change(id) {
                         it.copy(error = "已取回回复。如需其他成员回答，请重新点名。")
                     }
                 }
-                if (run != null) store.forget(run.runId)
+                if (run != null && output == null) store.forget(run.runId)
             } finally { release() }
         }
     }

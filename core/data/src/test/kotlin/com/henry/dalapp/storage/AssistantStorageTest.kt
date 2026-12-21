@@ -597,6 +597,46 @@ class AssistantStorageTest {
         assertFalse(restoredCommon.exists())
     }
 
+    @Test fun failedGroupMediaDownloadCanResumeAfterRestartWithoutPartialPublication() = runTest {
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        val member = GroupMember(HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString()).key, "A", "VPS")
+        val trigger = GroupEvent(text = "Draw and speak", mentions = listOf(member.id))
+        val picture = MessageAttachment(name = "image.png", mimeType = "image/png", localPath = "", kind = AttachmentKind.IMAGE, sizeBytes = 3)
+        val audio = MessageAttachment(name = "voice.mp3", mimeType = "audio/mpeg", localPath = "", sizeBytes = 3, transcript = "hello")
+        val reply = GroupEvent(sender = member, triggerId = trigger.id, attachments = listOf(picture, audio))
+        val data = byteArrayOf(1, 2, 3)
+        val base64 = java.util.Base64.getEncoder()
+        val chunk = com.henry.dalapp.host.HostFileChunk(0, 3, base64.encodeToString(data),
+            base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(data)))
+        val run = withFileRepository(root) { repo ->
+            repo.openStorage()
+            val group = repo.groups.create(GroupProfile("G", listOf(member)))
+            repo.groups.append(group, trigger)
+            val pending = PendingGroupRun(group, member.id, reply.id, trigger.id)
+            repo.groups.track(pending)
+            val forged = reply.copy(attachments = listOf(audio.copy(localPath = "/not-local")))
+            assertTrue(runCatching { repo.groups.publishHosted(pending, forged) { chunk } }.isFailure)
+            assertTrue(runCatching { repo.groups.publishHosted(pending, reply) {
+                if (it.attachmentId == audio.id) chunk.copy(digest = "wrong") else chunk
+            } }.isFailure)
+            assertEquals(trigger, repo.groups.get(group)!!.events.last())
+            assertTrue(repo.attachmentStore.root.listFiles().orEmpty().isEmpty())
+            pending
+        }
+        withFileRepository(root) { repo ->
+            repo.openStorage()
+            assertEquals(run, repo.groups.pending().single())
+            repo.groups.publishHosted(run, reply) { chunk }
+            assertTrue(repo.groups.pending().isEmpty())
+            val committed = repo.groups.get(run.groupId)!!.events.single { it.id == reply.id }
+            assertEquals(reply.attachments, committed.attachments.map { it.copy(localPath = "") })
+            val files = committed.attachments.map { checkNotNull(repo.attachmentStore.resolveOwned(it.localPath)) }
+            files.forEach { assertArrayEquals(data, it.readBytes()) }
+            repo.groups.delete(run.groupId)
+            assertTrue(files.none { it.exists() })
+        }
+    }
+
     @Test fun unconfirmedRemoteRunSurvivesReopenButIsNotRestoredFromBackup() = runTest {
         val root = context.cacheDir.resolve(UUID.randomUUID().toString())
         val member = GroupMember(HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString()).key, "Review", "VPS")
@@ -613,9 +653,11 @@ class AssistantStorageTest {
             val other = run.copy(memberId = peer.id, runId = UUID.randomUUID().toString())
             repo.groups.track(other)
             val stopping = run.copy(stopping = true)
-            repo.groups.track(stopping)
+            val stoppingPeer = other.copy(stopping = true)
+            assertEquals(setOf(stopping, stoppingPeer), repo.groups.stopPending(id).toSet())
+            assertEquals(setOf(stopping, stoppingPeer), repo.groups.stopPending(id).toSet())
             repo.backupManager.export(archive, includeSecrets = false)
-            stopping to other
+            stopping to stoppingPeer
         }
         withFileRepository(root) { repo ->
             repo.openStorage()
@@ -626,7 +668,7 @@ class AssistantStorageTest {
             assertTrue(runCatching { repo.backupManager.import(archive.toByteArray().inputStream()) }
                 .exceptionOrNull() is BackupRestoreBusyException)
             repo.groups.forget(pending.runId)
-            repo.groups.track(pending) // A late stop cannot recreate a confirmed run.
+            assertTrue(repo.groups.stopPending(pending.groupId).isEmpty()) // A late stop cannot recreate a confirmed run.
             assertTrue(repo.groups.pending().isEmpty())
             repo.groups.delete(pending.groupId)
             assertNull(repo.groups.get(pending.groupId))

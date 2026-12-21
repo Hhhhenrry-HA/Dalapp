@@ -332,6 +332,14 @@ internal class ServerStore(root: Path) : AutoCloseable {
         change("INSERT INTO group_work(owner,id,group_id,anchor,digest) VALUES (?,?,?,?,?)", owner, run.id, run.groupId, anchor, digest)
     }
 
+    /** Fence a possibly in-flight group send without keeping a transcript or inventing a turn. */
+    fun fenceGroupSend(owner: String, id: String) = transaction {
+        update("INSERT OR IGNORE INTO group_work(owner,id,group_id,anchor,digest) VALUES (?,?,NULL,NULL,NULL)", owner, id)
+        check(query("SELECT group_id IS NULL FROM group_work WHERE owner=? AND id=?", owner, id) {
+            it.getBoolean(1)
+        }.single())
+    }
+
     @Synchronized fun groupKey(owner: String, id: String) = db.query(
         "SELECT group_id,digest FROM group_work WHERE owner=? AND id=?", owner, id,
     ) { GroupRunKey(it.getString(1), it.getString(2)) }.singleOrNull()

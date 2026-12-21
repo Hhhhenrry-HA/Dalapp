@@ -59,6 +59,34 @@ class GroupTurnTest {
         assertFalse("owner" in row)
     }
 
+    @Test fun onlySuccessfulGeneratedMediaArePublicAndPrivateCopiesAreNotReplayedTwice() = runTest {
+        val image = MessageAttachment(name = "new.png", mimeType = "image/png", localPath = "/local/image", kind = AttachmentKind.IMAGE)
+        val voice = MessageAttachment(name = "voice.mp3", mimeType = "audio/mpeg", localPath = "/local/audio", transcript = "Hi")
+        val draw = AgentMessage(role = MessageRole.TOOL, toolName = IMAGE_GENERATE_TOOL_NAME,
+            toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(image))
+        val speak = draw.copy(toolName = GENERATE_SPEECH_TOOL, attachments = listOf(voice))
+        val hidden = image.copy(id = "private")
+        val work = listOf(draw.copy(toolName = READ_IMAGE_TOOL_NAME, attachments = listOf(hidden)),
+            draw.copy(toolStatus = ToolOutcomeStatus.FAILED, attachments = listOf(hidden)), draw, speak)
+        val turn = GroupTurn(input)
+        val media = listOf(image, voice)
+        val plain = turn.result(work + AgentMessage(role = MessageRole.ASSISTANT))
+        assertEquals(media, plain.attachments)
+        val event = GroupEvent(sender = phone, triggerId = trigger.id, attachments = plain.attachments)
+        val next = GroupEvent(text = "Again", mentions = listOf(phone.id))
+        val again = GroupInput(thread.copy(events = thread.events + event + next), phone.id, next.id)
+        assertTrue(again.forServer().thread.events.all { it.attachments.isEmpty() })
+        val ledger = GroupHistory()
+        assertTrue(again.forServer().thread.events.all(ledger::append))
+        val replay = GroupTurn(again).history(listOf(GroupWork(trigger.id, listOf(turn.question, draw, speak))))
+        assertEquals(media, replay.flatMap { it.attachments })
+        turn.tool().execute(buildJsonObject {
+            put("text", "Review")
+            put("mentions", JsonArray(listOf(JsonPrimitive(server.id))))
+        })
+        assertEquals(GroupOutput("Review", listOf(server.id), trigger.id, media), turn.result(work))
+    }
+
     @Test fun serverSnapshotCarriesNamesOnly() {
         val file = MessageAttachment(name = "review.txt", mimeType = "text/plain", localPath = "/phone/review.txt")
         val local = input.copy(thread = thread.copy(events = listOf(created, trigger.copy(attachments = listOf(file)))))

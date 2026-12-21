@@ -11,6 +11,15 @@ import com.henry.dalapp.agent.GroupThread
 import com.henry.dalapp.agent.GroupWork
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.host.HostFileChunk
+import com.henry.dalapp.host.HostFileRequest
+import com.henry.dalapp.host.copyTo
+import com.henry.dalapp.host.hostedMediaExtension
+import com.henry.dalapp.host.isGroupMediaDescriptor
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -105,13 +114,46 @@ class GroupStore internal constructor(
         id
     }
 
-    suspend fun append(id: String, event: GroupEvent): Unit = writes.withLock {
+    /** Only publish after every attachment is complete. A lost connection keeps the run recoverable. */
+    suspend fun publishHosted(run: PendingGroupRun, event: GroupEvent, fetch: suspend (HostFileRequest) -> HostFileChunk) =
+        withContext(Dispatchers.IO) {
+            require(!run.stopping && event.id == run.runId && event.sender?.id == run.memberId && event.triggerId == run.triggerId)
+            require(event.attachments.all { it.isGroupMediaDescriptor() } &&
+                event.attachments.distinctBy { it.id }.size == event.attachments.size)
+            val staged = mutableListOf<File>()
+            try {
+                val files = event.attachments.map { descriptor ->
+                    currentCoroutineContext().ensureActive()
+                    val file = File.createTempFile("group-", ".${descriptor.hostedMediaExtension()}", attachments.root)
+                    staged.add(file)
+                    file.outputStream().use { HostFileRequest(attachmentId = descriptor.id).copyTo(it, descriptor.sizeBytes, fetch) }
+                    descriptor.copy(localPath = file.absolutePath)
+                }
+                writes.withLock {
+                    currentCoroutineContext().ensureActive()
+                    withContext(NonCancellable) {
+                        db.withTransaction {
+                            check(run in readPending())
+                            appendLocked(run.groupId, event.copy(attachments = files))
+                            dao.deleteMessages(PENDING, listOf(PENDING + run.runId))
+                        }
+                        staged.clear()
+                    }
+                }
+            } finally {
+                for (file in staged) java.nio.file.Files.deleteIfExists(file.toPath())
+            }
+        }
+
+    suspend fun append(id: String, event: GroupEvent): Unit = writes.withLock { appendLocked(id, event) }
+
+    private suspend fun appendLocked(id: String, event: GroupEvent) {
         val journal = publicJournal(id)
         val history = requireEvents(journal)
         val committed = event.copy(attachments = normalize(event.attachments))
         history.firstOrNull { it.id == event.id }?.let { prior ->
             require(prior == committed) { "Group event ID already used" }
-            return@withLock
+            return
         }
         val ledger = GroupHistory()
         check(history.all(ledger::append)) { "Invalid stored group history" }
@@ -156,32 +198,36 @@ class GroupStore internal constructor(
 
     suspend fun pending(): List<PendingGroupRun> = writes.withLock { readPending() }
 
+    /** Record the entire stop intent before retryable or unconfirmed network I/O. */
+    suspend fun stopPending(groupId: String): List<PendingGroupRun> = writes.withLock {
+        val pending = readPending().filter { it.groupId == groupId }
+        if (pending.any { !it.stopping }) db.withTransaction {
+            val rows = dao.getMessages(PENDING).associateBy { it.id }
+            for (run in pending) if (!run.stopping) {
+                val stored = rows.getValue(PENDING + run.runId)
+                dao.upsertMessage(stored.copy(content = AgentJson.encodeToString(run.copy(stopping = true))))
+            }
+        }
+        pending.map { it.copy(stopping = true) }
+    }
+
     suspend fun track(run: PendingGroupRun): Unit = writes.withLock {
-        require(run.runId.isNotBlank())
+        require(run.runId.isNotBlank() && !run.stopping)
         val pending = readPending()
         val prior = pending.firstOrNull { it.runId == run.runId }
         if (prior == run) return@withLock
-        if (prior != null) {
-            require(run == prior.copy(stopping = true) && !prior.stopping) { "Remote run ID already used" }
-        } else {
-            // A late stop must not resurrect an admission that was already reconciled.
-            if (run.stopping) return@withLock
-            check(pending.none { it.groupId == run.groupId && it.memberId == run.memberId }) {
-                "Member already has an unconfirmed run in this group"
-            }
-            val history = requireEvents(publicJournal(run.groupId))
-            require(run.memberId in history.firstOrNull { it.id == run.triggerId }?.mentions.orEmpty())
-            require(history.asReversed().firstNotNullOfOrNull { it.profile }?.members?.any { it.id == run.memberId } == true)
+        require(prior == null) { "Remote run ID already used" }
+        check(pending.none { it.groupId == run.groupId && it.memberId == run.memberId }) {
+            "Member already has an unconfirmed run in this group"
         }
+        val history = requireEvents(publicJournal(run.groupId))
+        require(run.memberId in history.firstOrNull { it.id == run.triggerId }?.mentions.orEmpty())
+        require(history.asReversed().firstNotNullOfOrNull { it.profile }?.members?.any { it.id == run.memberId } == true)
         db.withTransaction {
             if (dao.findById(PENDING) == null) dao.upsert(ConversationEntity(id = PENDING, title = ""))
             val record = row(PENDING, 0, System.currentTimeMillis(), emptyList(), AgentJson.encodeToString(run))
                 .copy(id = PENDING + run.runId)
-            if (prior == null) dao.appendToHistory(PENDING, record)
-            else {
-                val position = dao.getMessages(PENDING).single { it.id == record.id }.position
-                dao.upsertMessage(record.copy(position = position))
-            }
+            dao.appendToHistory(PENDING, record)
         }
     }
 

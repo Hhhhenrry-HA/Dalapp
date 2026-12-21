@@ -29,12 +29,11 @@ class ServerServicesTest {
             assertEquals(setOf(WEB_FETCH_TOOL, WEB_READ_MORE_TOOL), web.map { it.definition.name }.toSet())
             assertEquals(WEB_SEARCH_TOOL, tools(listOf(HostServiceKind.SEARCH)).single().definition.name)
             val media = listOf(HostServiceKind.SPEECH, HostServiceKind.IMAGE)
-            for (run in listOf(main, main.copy(taskId = "scheduled"))) {
+            for (run in listOf(main, main.copy(taskId = "scheduled"), main.copy(groupId = "group"))) {
                 val generated = tools(media, run)
                 assertEquals(setOf(GENERATE_SPEECH_TOOL, IMAGE_GENERATE_TOOL_NAME), generated.map { it.definition.name }.toSet())
                 assertTrue(generated.all { it.requiresApproval(ApprovalMode.ASK) && !it.requiresApproval(ApprovalMode.AUTO) })
             }
-            assertTrue(tools(media, main.copy(groupId = "group")).isEmpty())
             assertTrue(tools(media, main.copy(issuer = "delegated")).isEmpty())
         }
     }

@@ -120,7 +120,13 @@ internal class AssistantLane(
                 "approve" -> approve(current, req)
                 "run", "stop" -> {
                     val active = current.active?.takeIf { it.id == req.runId }
-                    val run = active ?: store.runState(id, req.runId) ?: return error("NOT_FOUND")
+                    val run = active ?: store.runState(id, req.runId) ?: run {
+                        if (req.action != "stop" || !validUuid(req.groupId) || !validUuid(req.runId)) return error("NOT_FOUND")
+                        // Both stop and groupSend hold this lane's mutex. Persist the fence before acknowledging,
+                        // so an earlier request still waiting to enter the lane cannot start later or after reboot.
+                        store.fenceGroupSend(id, req.runId)
+                        return HostReply(true, run = HostRun(req.runId, STOPPED, groupId = req.groupId))
+                    }
                     if (run.groupId != req.groupId || run.isGroup && req.action == "run") return error("NOT_FOUND")
                     if (req.action == "stop") {
                         resumes.remove(req.runId)

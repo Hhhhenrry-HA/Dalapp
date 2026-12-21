@@ -22,7 +22,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
@@ -37,7 +36,6 @@ import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostedId
-import com.henry.dalapp.speech.PlaybackPhase
 import com.henry.dalapp.storage.Delegation
 import com.henry.dalapp.storage.DelegationReceipt
 import com.henry.dalapp.storage.DelegationStatus
@@ -106,7 +104,6 @@ fun HostedChatScreen(
     }
     val models = remember(device, profiles) { device.models(profiles) }
     val media: ChatMediaLoader = remember(session) { session::mediaFile }
-    LifecycleStartEffect(session) { onStopOrDispose { speech.stop() } }
     CompositionLocalProvider(LocalHostedMedia provides media) {
         HostedContent(session, device, models, onOpenDrawer, onOpenProviders, onOpenRecipient, speech)
     }
@@ -693,23 +690,19 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
     run: HostRun?, verified: Boolean, onOpenRecipient: (String) -> Unit, speech: ChatSpeech) {
     val timeline = rememberTranscript(snap.rows, draft?.row)
     val rows = timeline.rows
-    val voiceMessages = LocalVoiceMessages.current
+    val audio = LocalVoiceMessages.current?.output
     val speakingId by speech.speakingId.collectAsStateWithLifecycle(initialValue = null)
     val pages = session.pages
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var spokenThrough by remember(session) { mutableStateOf<Long?>(null) }
-    LaunchedEffect(session, verified, pages.last, pages.hasLater, run) {
+    LaunchedEffect(session, verified, pages.last, pages.hasLater, run, audio) {
         if (!verified) { spokenThrough = null; return@LaunchedEffect }
         if (pages.hasLater) return@LaunchedEffect
         val previous = spokenThrough
         if (previous == null || run == null) spokenThrough = pages.last
-        val playingVoice = when (voiceMessages?.state?.phase) {
-            PlaybackPhase.LOADING, PlaybackPhase.PLAYING, PlaybackPhase.PAUSED -> true
-            else -> false
-        }
-        if (previous != null && run == null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && !playingVoice) {
+        if (previous != null && run == null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && audio != null) {
             hostedAutoRead(pages, previous) { timeline.deliveredBody(it) ?: it.content }?.let { (row, text) ->
-                speech.autoReadVisible(row, text)
+                speech.autoReadVisible(audio, row, text)
             }
         }
     }
@@ -758,8 +751,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                                 val text = delivered ?: row.content
                                 CopyMessageAction(text)
                                 if (text.isNotBlank()) TextButton(onClick = {
-                                    voiceMessages?.stop()
-                                    speech.toggle(row, text)
+                                    if (audio != null) speech.toggleVisible(audio, row, text)
                                 }) { Text(stringResource(if (speakingId == row.id) R.string.chat_speech_stop else R.string.chat_media_read)) }
                             }
                             ChatAttachments(row.attachments)

@@ -73,6 +73,30 @@ class ServerGeneratedMediaTest {
         assertEquals(0, count(root, "generated_media_block"))
     }
 
+    @Test fun groupReplyAndItsMediaSurviveRestartUntilTheGroupIsDeleted() {
+        val root = folder.newFolder().toPath()
+        val group = run.copy(groupId = id())
+        val bytes = "voice data".encodeToByteArray()
+        val published = ServerStore(root).use { store ->
+            store.create(HostAssistant(owner, "Group member", "m"))
+            store.beginGroup(owner, question, group, id(), "snapshot")
+            val voice = store.saveGeneratedMedia(owner, group.id, "reply.mp3", "audio/mpeg", bytes, "Hello")
+            store.publish(owner, group, listOf(AgentMessage(role = MessageRole.TOOL, attachments = listOf(voice))))
+            val output = com.henry.dalapp.agent.GroupOutput("", emptyList(), attachments = listOf(voice))
+            store.finishRun(owner, group.copy(groupOutput = output), "SUCCEEDED", "")
+            output
+        }
+        ServerStore(root).use { store ->
+            val output = checkNotNull(store.runState(owner, group.id)?.groupOutput)
+            assertEquals(published, output)
+            assertTrue(store.history(owner).isEmpty())
+            val media = output.attachments.single()
+            assertArrayEquals(bytes, store.readGeneratedMedia(owner, media))
+            store.deleteGroup(owner, group.groupId)
+            assertNull(store.generatedMediaChunk(owner, HostFileRequest(attachmentId = media.id)))
+        }
+    }
+
     @Test fun endingInterruptedRunDropsStagingAndDeletingTaskDropsPublishedMedia() {
         val root = folder.newFolder().toPath()
         lateinit var receipt: MessageAttachment

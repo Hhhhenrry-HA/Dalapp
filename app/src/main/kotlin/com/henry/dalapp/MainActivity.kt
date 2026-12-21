@@ -400,7 +400,7 @@ class MainActivity : ComponentActivity() {
                     chatDrawer {
                         androidx.compose.runtime.key(activeHost?.key, activeGroup?.id,
                             chatState.currentConversation?.id.takeIf { activeHost == null && activeGroup == null }) {
-                            com.henry.dalapp.feature.chat.ChatMediaHost(chat.speech) {
+                            com.henry.dalapp.feature.chat.ChatMediaHost(chat.speech, active = nav.current == Route.Chat) {
                                 if (activeGroup != null) {
                                     androidx.compose.runtime.key(activeGroup.id) {
                                         com.henry.dalapp.feature.chat.GroupChatScreen(
@@ -481,8 +481,10 @@ class MainActivity : ComponentActivity() {
                                 shell.navigateBack()
                             }
                         }
-                    } else LocalChatEntry(chat, state, shell, onOpenDrawer = shell::navigateBack,
-                        onCreateAssistant = openCreate, onOpenConversation = openRecipient)
+                    } else com.henry.dalapp.feature.chat.ChatMediaHost(chat.speech, active = nav.current == route) {
+                        LocalChatEntry(chat, state, shell, onOpenDrawer = shell::navigateBack,
+                            onCreateAssistant = openCreate, onOpenConversation = openRecipient)
+                    }
                 }
                 entry<Route.Tasks> { taskRoute ->
                     val graph = (application as DalappApplication).graph

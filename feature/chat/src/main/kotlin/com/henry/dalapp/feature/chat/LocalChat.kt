@@ -883,8 +883,7 @@ class LocalChat(
         } },
         serviceTools = { buildList {
             val voiceConfig = speechStore.config.value.tts
-            // Group work and delegated replies do not publish voice attachments to the recipient.
-            if (group == null && turn?.delegation == null && voiceConfig.canGenerateVoice) {
+            if (turn?.delegation == null && voiceConfig.canGenerateVoice) {
                 add(com.henry.dalapp.agent.SpeechTool(voiceConfig, { speechStore.config.value.tts }, snapshots::saveVoice))
             }
             addAll(webTools.createTools { turn?.continuation?.execution?.webSearch ?: settings.value.webSearch })
@@ -901,7 +900,9 @@ class LocalChat(
     )
 
     /** The group owns the transcript. Reuse this assistant's capabilities, never its private chat. */
-    private suspend fun runGroupMember(input: GroupInput, approvals: ApprovalRequester, draft: (String) -> Unit): GroupOutput {
+    private suspend fun runGroupMember(input: GroupInput, approvals: ApprovalRequester, draft: (String) -> Unit,
+        compacting: (Boolean) -> Unit,
+    ): GroupOutput {
         val group = GroupTurn(input)
         val owner = input.memberId
         val id = input.thread.id
@@ -924,9 +925,7 @@ class LocalChat(
             val registry = toolsFor(preset, env, images, current, persona, snapshots = snapshots, approval = target.approvalMode, group = group)
             val prompt = group.prompt(promptFor(history, preset, env, current, persona), preset.supportsTools)
             val compression = compactor.newRun(current.autoCompactPercent, summaryPreset(current, preset, profiles),
-                repo::recordRequestLog) { active ->
-                host.update(GenerationProgress("group:$id", if (active) GenerationPhase.COMPACTING else GenerationPhase.GENERATING))
-            }
+                repo::recordRequestLog, compacting)
             currentCoroutineContext().ensureActive()
             save(group.question)
             val produced = runner.run(preset, prompt, history, registry, target.approvalMode, approvals,

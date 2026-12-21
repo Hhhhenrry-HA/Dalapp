@@ -3,6 +3,7 @@ package com.henry.dalapp.server
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupOutput
 import com.henry.dalapp.host.HostWire
+import com.henry.dalapp.host.isGroupMediaDescriptor
 import com.henry.dalapp.host.contentDigest
 
 /** An authenticated phone supplies the public transcript, never server attachment paths. */
@@ -26,7 +27,8 @@ internal fun GroupInput.snapshotDigest(): String? {
 
 internal fun GroupOutput.validFor(input: GroupInput): Boolean {
     val members = input.thread.profile.members.mapTo(hashSetOf()) { it.id }
-    return text.isNotBlank() && mentions.distinct().size == mentions.size &&
+    return (text.isNotBlank() || attachments.isNotEmpty()) && mentions.distinct().size == mentions.size &&
+        attachments.all { it.isGroupMediaDescriptor() } && attachments.distinctBy { it.id }.size == attachments.size &&
         mentions.all { it != input.memberId && it in members } &&
         (replyTo == null || input.thread.events.any { it.id == replyTo }) &&
         HostWire.json.encodeToString(this).encodeToByteArray().size <= MAX_GROUP_OUTPUT_BYTES

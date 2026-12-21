@@ -43,7 +43,12 @@ data class GroupInput(val thread: GroupThread, val memberId: String, val trigger
 }
 
 @Serializable
-data class GroupOutput(val text: String, val mentions: List<String>, val replyTo: String? = null)
+data class GroupOutput(
+    val text: String,
+    val mentions: List<String>,
+    val replyTo: String? = null,
+    val attachments: List<MessageAttachment> = emptyList(),
+)
 
 fun GroupProfile.isValid() = title.isNotBlank() && members.isNotEmpty() &&
     members.all { it.id.isNotBlank() && it.name.isNotBlank() && it.device.isNotBlank() } &&
@@ -72,7 +77,8 @@ class GroupHistory {
             if (sender == null) {
                 if (trigger != null) return false
             } else {
-                if (sender != roster[sender.id] || sender.id in event.mentions || event.text.isBlank() || trigger == null ||
+                if (sender != roster[sender.id] || sender.id in event.mentions || trigger == null ||
+                    (event.text.isBlank() && event.attachments.isEmpty() && event.attachmentNames.isEmpty()) ||
                     sender.id !in seen[trigger]?.mentions.orEmpty() || !answered.add(sender.id to trigger)) return false
             }
         }

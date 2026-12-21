@@ -315,7 +315,7 @@ private fun GroupTranscript(
                                 style = MaterialTheme.typography.labelLarge,
                             )
                             if (event.text.isNotBlank()) SelectionContainer { Text(event.text) }
-                            ChatAttachments(event.attachments, alignEnd = isOwner)
+                            ChatAttachments(event.attachments, alignEnd = isOwner, shareImages = !isOwner)
                         }
                     }
                     TextButton(onClick = { onQuote(event.id) }) { Text(stringResource(R.string.group_reply)) }

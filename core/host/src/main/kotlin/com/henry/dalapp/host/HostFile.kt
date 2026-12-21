@@ -37,6 +37,12 @@ fun MessageAttachment.hostedMediaExtension(): String? = when (kind) {
     else -> null
 }
 
+/** Group replies carry only generated media descriptors. A server path must never become a phone path. */
+fun MessageAttachment.isGroupMediaDescriptor(): Boolean = localPath.isEmpty() && hostedMediaExtension() != null &&
+    sizeBytes in 1L..MessageAttachment.MAX_BYTES && runCatching { java.util.UUID.fromString(id).toString() == id }.getOrDefault(false) &&
+    name.isNotBlank() && name.length <= 255 && name.none { it.isISOControl() || it == '/' || it == '\\' } &&
+    (if (kind == AttachmentKind.IMAGE) transcript.isEmpty() else transcript.isNotBlank())
+
 @Serializable
 data class HostFileChunk(val offset: Long, val size: Long, val data: String, val digest: String? = null) {
     companion object { const val BYTES = 1024 * 1024 }

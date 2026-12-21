@@ -38,14 +38,16 @@ internal typealias ChatMediaLoader = suspend (MessageAttachment) -> File
 
 internal val LocalVoiceMessages = staticCompositionLocalOf<VoiceMessages?> { null }
 internal val LocalHostedMedia = staticCompositionLocalOf<ChatMediaLoader?> { null }
+internal val PlaybackPhase.holdsPlayback: Boolean
+    get() = this == PlaybackPhase.LOADING || this == PlaybackPhase.PLAYING || this == PlaybackPhase.PAUSED
 
 /** One inline player per visible chat, shared by rows and dialogs. */
 @Composable
-fun ChatMediaHost(speech: ChatSpeech, content: @Composable () -> Unit) {
+fun ChatMediaHost(speech: ChatSpeech, active: Boolean = true, content: @Composable () -> Unit) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
-    val player = remember(context, scope, speech) { VoiceMessages(context, scope, speech::stop) }
-    LifecycleStartEffect(player) {
+    val player = remember(context, scope, speech) { VoiceMessages(context, scope, speech.audio::beforeVoice) }
+    if (active) LifecycleStartEffect(player) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) player.pause()
@@ -53,12 +55,13 @@ fun ChatMediaHost(speech: ChatSpeech, content: @Composable () -> Unit) {
         }
         ContextCompat.registerReceiver(context, receiver,
             IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
+        speech.audio.enter(player.output)
         onStopOrDispose {
             context.unregisterReceiver(receiver)
-            player.stop()
+            speech.audio.leave(player.output)
         }
     }
-    CompositionLocalProvider(LocalVoiceMessages provides player, content = content)
+    CompositionLocalProvider(LocalVoiceMessages provides player.takeIf { active }, content = content)
 }
 
 internal suspend fun localMediaFile(attachment: MessageAttachment): File = withContext(Dispatchers.IO) {
@@ -66,7 +69,7 @@ internal suspend fun localMediaFile(attachment: MessageAttachment): File = withC
     File(attachment.localPath).takeIf { it.isFile && it.canRead() } ?: throw IOException()
 }
 
-internal class VoiceMessages(context: Context, private val scope: CoroutineScope, private val beforePlay: () -> Unit) {
+internal class VoiceMessages(context: Context, private val scope: CoroutineScope, private val beforePlay: (ChatVoiceOutput) -> Boolean) {
     private val manager = context.getSystemService(AudioManager::class.java)
     private val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
@@ -76,16 +79,17 @@ internal class VoiceMessages(context: Context, private val scope: CoroutineScope
     private var ticker: Job? = null
     var state by mutableStateOf(PlaybackState())
         private set
+    val output = ChatVoiceOutput({ state.phase.holdsPlayback }, ::stop)
 
     fun toggle(attachment: MessageAttachment, load: ChatMediaLoader) {
         if (state.sourceId == attachment.id) when (state.phase) {
             PlaybackPhase.PLAYING -> { pause(); return }
-            PlaybackPhase.PAUSED -> { beforePlay(); start(); return }
+            PlaybackPhase.PAUSED -> { if (beforePlay(output)) start(); return }
             PlaybackPhase.LOADING -> { stop(); return }
             else -> Unit
         }
+        if (!beforePlay(output)) return
         stop()
-        beforePlay()
         state = PlaybackState(PlaybackPhase.LOADING, attachment.id)
         loading = scope.launch {
             try {

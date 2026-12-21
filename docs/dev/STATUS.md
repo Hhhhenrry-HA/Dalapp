@@ -1,6 +1,10 @@
 # 当前状态
 
-最后更新于 2026-12-21（连接与凭据保护）
+最后更新于 2026-12-21（SSH 登录复用）
+
+## 2026-12-21 · SSH 登录复用（`dev/group-chat`，未合入 `main`，未发布）
+
+- [决策 #124](DECISIONS.md#124-同一配对共用-ssh-登录2026-12-21)。手机端 `94390be` [Verify Dalapp 通过](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50713836229)：单测、WebView 通知、Debug 和未签名 Release 构建；已上传调试包。覆盖配对隔离、并发、取消和最后通道回收。未连接真实 VPS。实测请对照 sshd 的认证成功记录，而非每条 exec 的 session opened；检查冷启动、边聊天边同步和下载、空闲关闭、断网重连。
 
 ## 2026-12-21 · 连接与凭据保护（`dev/group-chat`，未合入 `main`，未发布）
 

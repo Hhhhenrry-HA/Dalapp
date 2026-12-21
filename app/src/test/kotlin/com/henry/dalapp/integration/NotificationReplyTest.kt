@@ -124,7 +124,7 @@ class NotificationReplyTest {
         notices.localCompleted("phone", "old")
         val old = reply("phone", "draft")
         assertEquals(R.string.notification_reply_not_saved, notices.receiveReply(old) { _, _, _ ->
-            notices.localCompleted("phone", "new completion")
+            notices.localCompleted("phone", "new-completion")
             false
         })
         assertExpired(old)

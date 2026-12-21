@@ -32,10 +32,11 @@ data class HostHistoryVersion(val id: String, val sequence: Long, val interrupte
 object HostHistoryActions {
     const val SEARCH = "historySearch"
     const val LOCATE = "historyLocate"
+    const val DELETE_RECEIPT = "historyDeleteReceipt"
     const val DELETE = "historyDelete"
     const val RESUBMIT = "historyResubmit"
     const val REGENERATE = "historyRegenerate"
     const val VERSIONS = "historyVersions"
     const val VERSION = "historyVersion"
-    val all = setOf(SEARCH, LOCATE, DELETE, RESUBMIT, REGENERATE, VERSIONS, VERSION)
+    val all = setOf(SEARCH, LOCATE, DELETE_RECEIPT, DELETE, RESUBMIT, REGENERATE, VERSIONS, VERSION)
 }

@@ -1,0 +1,7 @@
+<resources>
+    <string name="host_share_capacity">这次分享未加入草稿。请缩短草稿或移除部分附件后重试，也可取消这次分享。</string>
+    <string name="host_share_copy_failed">无法复制这次分享的附件，原草稿未变。你可以重试，或取消后从原应用重新分享。</string>
+    <string name="host_share_save_failed">无法保存这次分享，原草稿未变。请重试或取消这次分享。</string>
+    <string name="host_share_retry">重试分享</string>
+    <string name="host_share_cancel">取消这次分享</string>
+</resources>

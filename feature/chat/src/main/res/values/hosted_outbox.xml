@@ -6,4 +6,5 @@
     <string name="host_upload_destination">发送后，附件会保存到 %1$s 上的 %2$s。</string>
     <string name="host_context_failed">暂时无法取得上下文用量，请刷新后重试。</string>
     <string name="host_translation_failed">翻译失败，请检查服务器连接和模型授权后重试。</string>
+    <string name="host_no_compaction">已保留最近一轮，暂时没有更早的内容可压缩。</string>
 </resources>

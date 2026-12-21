@@ -439,6 +439,9 @@ internal class ServerStore(root: Path) : AutoCloseable {
         if (finished) {
             if (regeneration != null) finishRegeneration(owner, run.id, regeneration, run.status == SUCCEEDED)
             update("DELETE FROM generated_media WHERE owner=? AND run_id=? AND receipt IS NULL", owner, run.id)
+            // The journal retains attachment names and the group key retains the retry digest, not the file bytes.
+            if (run.isGroup) update("""DELETE FROM generated_media AS m
+                WHERE m.owner=? AND m.run_id=? AND EXISTS ($GROUP_QUESTION_MEDIA)""", owner, run.id)
             // Only a peer admission records a sender. A phone-provided display name is never an owner.
             val sender = query("SELECT sender FROM runs WHERE owner=? AND id=?", owner, run.id) { it.getString(1) }.single()
             if (sender != null) {

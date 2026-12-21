@@ -151,6 +151,42 @@ class ServerGeneratedMediaTest {
         assertEquals(0, count(root, "generated_media_block"))
     }
 
+    @Test fun groupFinishingRemovesOnlyUploadedBytesAndRetainsTheQuestionAndRetryKey() {
+        for (status in listOf("SUCCEEDED", "STOPPED", "FAILED", "INTERRUPTED")) {
+            val root = folder.newFolder().toPath()
+            val group = run.copy(groupId = id())
+            val bytes = "group input".encodeToByteArray()
+            val ref = com.henry.dalapp.host.HostAttachmentRef(id(), "input.txt", "text/plain", bytes.size.toLong(),
+                bytes.inputStream().use(::uploadDigest))
+            val questionWithFile = question.copy(attachments = listOf(ref.attachment()))
+            val replyBytes = byteArrayOf(42)
+            val saved = ServerStore(root).use { store ->
+                assertTrue(store.create(HostAssistant(owner, "Group member", "m")))
+                val upload = com.henry.dalapp.host.HostUpload(ref, data = java.util.Base64.getEncoder().encodeToString(bytes))
+                assertEquals(true, store.uploads.receive(owner, group.id, upload)?.complete)
+                store.beginGroup(owner, questionWithFile, group, id(), "snapshot", incoming = listOf(ref))
+                store.uploads.discard(owner, group.id)
+                val reply = store.saveGeneratedMedia(owner, group.id, "reply.mp3", "audio/mpeg", replyBytes, "Hello")
+                store.publish(owner, group, listOf(AgentMessage(role = MessageRole.TOOL, attachments = listOf(reply))))
+                assertEquals(2, count(root, "generated_media_block"))
+                if (status != "INTERRUPTED") store.finishRun(owner, group, status, "")
+                reply
+            }
+            ServerStore(root).use { store ->
+                if (status == "INTERRUPTED") {
+                    // Same recovery entry point the engine takes after reopening the process.
+                    val (activeOwner, activeRun) = store.activeRuns().single()
+                    store.finishRun(activeOwner, activeRun, status, "")
+                }
+                assertEquals(status, store.runState(owner, group.id)?.status)
+                assertEquals(GroupRunKey(group.groupId, "snapshot"), store.groupKey(owner, group.id))
+                assertEquals(listOf(ref.name), store.history(owner, group.journal).first().attachments.map { it.name })
+                assertArrayEquals(replyBytes, store.readGeneratedMedia(owner, saved))
+                assertEquals(1, count(root, "generated_media_block"))
+            }
+        }
+    }
+
     private fun count(root: Path, table: String): Int =
         DriverManager.getConnection("jdbc:sqlite:${root.resolve("server.sqlite").toUri().toASCIIString()}").use { db ->
             db.createStatement().use { sql -> sql.executeQuery("SELECT count(*) FROM $table").use { rows ->

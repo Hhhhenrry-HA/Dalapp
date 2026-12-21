@@ -130,7 +130,12 @@ class ServerChatHistoryTest {
             assertArrayEquals(bytes, store.readGeneratedMedia(owner.id, copied))
             val delete = HostRequest(HostHistoryActions.DELETE, runId = id(),
                 history = HostHistoryRequest(messageId = original.id, epoch = requests.metadata().epoch))
+            val receipt = delete.copy(action = HostHistoryActions.DELETE_RECEIPT)
+            assertEquals("NOT_FOUND", exchange(requests, owner, receipt).error)
             assertTrue(exchange(requests, owner, delete).ok)
+            assertTrue(exchange(requests, owner, receipt).ok)
+            assertEquals("NOT_FOUND", exchange(requests, owner, receipt.copy(runId = id())).error)
+            assertEquals("INVALID", exchange(requests, owner, receipt.copy(history = delete.history!!.copy(messageId = replacement.id))).error)
             assertNull(store.generatedMediaChunk(owner.id, HostFileRequest(attachmentId = ref.id)))
             assertArrayEquals(bytes, store.readGeneratedMedia(owner.id, copied))
         }

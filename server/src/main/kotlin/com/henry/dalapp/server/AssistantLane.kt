@@ -108,7 +108,8 @@ internal class AssistantLane(
                             continuation = question, history = operation)
                     }, changed = { changed() })
                 com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_WORKSPACE_WRITE ->
-                    if (current.active != null) error("BUSY") else store.workspace(id, req)
+                    if (current.active != null && req.workspace?.op != com.henry.dalapp.host.WorkspaceAction.IMPORT_STATUS) error("BUSY")
+                    else store.workspace(id, req)
                 "upload" -> {
                     if (store.runState(id, req.runId) != null || store.groupKey(id, req.runId) != null) return error("STALE")
                     val upload = req.upload ?: return error("INVALID")
@@ -366,7 +367,7 @@ internal class AssistantLane(
     }
 
     private fun send(current: HostAssistant, req: HostRequest): HostReply {
-        if (!validUuid(req.runId) || req.text.isBlank() && req.attachments.isEmpty() || req.text.length > 512 * 1024) return error("INVALID")
+        if (!validUuid(req.runId) || req.text.isBlank() && req.attachments.isEmpty() || req.text.length > com.henry.dalapp.host.HostWire.MAX_CHAT_CHARS) return error("INVALID")
         val source = req.delegationSource
         if (source != null && req.attachments.isNotEmpty()) return error("INVALID")
         if (req.delegationTitle.length > 100 || req.delegationTitle.any(Char::isISOControl) ||

@@ -27,8 +27,8 @@ class ChatSpeech internal constructor(
     private var target: ChatVoiceEditor? = null
     private var recognition: Job? = null
     private var editor: Pair<ChatVoiceEditor, ChatVoiceOutput>? = null
-    // The external activity may outlive recreation of the visible chat, but owns one editor only.
-    private val systemInput = ComposerCaptureSlot<Any, Unit>()
+    private val systemInput = SystemVoiceCapture()
+    internal val captureRuntime get() = systemInput.runtime
     var ready by mutableStateOf(false)
         private set
     val busy get() = systemInput.pending || recognition != null || engine.recording.value.phase != RecordingPhase.IDLE
@@ -46,8 +46,8 @@ class ChatSpeech internal constructor(
         }
     }
 
-    internal fun enter(draft: ChatVoiceEditor, output: ChatVoiceOutput) {
-        systemInput.clearUnlessOwnedBy(draft.owner)
+    internal fun enter(draft: ChatVoiceEditor, output: ChatVoiceOutput, ownerKey: String) {
+        systemInput.select(ownerKey)
         editor = draft to output
     }
     internal fun leave(draft: ChatVoiceEditor, output: ChatVoiceOutput) {
@@ -74,17 +74,22 @@ class ChatSpeech internal constructor(
         val current = editor ?: return false
         return ready && current.first === draft && canEdit(draft) && audio.beforeInput(current.second)
     }
-    internal fun start(draft: ChatVoiceEditor) {
-        if (!canStartInput(draft)) return
-        if (engine.startRecording()) target = draft else draft.onError(R.string.chat_speech_recording_error)
+    internal fun start(draft: ChatVoiceEditor): Boolean {
+        if (!canStartInput(draft)) {
+            draft.onError(R.string.composer_retry_voice_capture)
+            return false
+        }
+        if (!engine.startRecording()) {
+            draft.onError(R.string.chat_speech_recording_error)
+            return false
+        }
+        target = draft
+        return true
     }
-    internal fun beginSystemInput(draft: ChatVoiceEditor): Boolean =
-        canStartInput(draft) && systemInput.begin(draft.owner, Unit)
+    internal fun beginSystemInput(draft: ChatVoiceEditor, request: ComposerCaptureRequest): Boolean =
+        canStartInput(draft) && systemInput.begin(request)
 
-    internal fun finishSystemInput(draft: ChatVoiceEditor, text: String?) {
-        if (systemInput.take(draft.owner) == null || !canEdit(draft) || text.isNullOrBlank()) return
-        draft.append(text)
-    }
+    internal fun finishSystemInput(request: ComposerCaptureRequest): Boolean = systemInput.finish(request)
     fun cancelInput() {
         systemInput.clear()
         cancelRecording()

@@ -494,8 +494,9 @@ class ServerEngineTest {
             assertFalse(request.messages.any { it.role == MessageRole.USER && it.content == "latest question" })
             count.incrementAndGet()
             started.complete(Unit)
+            assertTrue(request.tools.any { it.name == "submit_summary" })
             finish.await()
-            response(request, "short archive")
+            response(request, "", listOf(ToolCall("summary-result", "submit_summary", """{"content":"short archive"}""")))
         })
         val base = setup(engine)
         val owner = uuid()
@@ -529,9 +530,14 @@ class ServerEngineTest {
         val terminal = awaitRun(engine, retry, "SUCCEEDED")
         assertEquals(terminal, engine.request(retry).run)
         assertEquals(2, count.get())
-        assertTrue(store.history(owner).contains(prior))
-        assertEquals(listOf("Prior question", latest.content), store.history(owner).filter { it.role == MessageRole.USER }.map { it.content })
-        assertNotNull(HistoryProjector.currentCheckpoint(store.history(owner)))
+        val after = store.history(owner)
+        assertTrue(after.contains(prior))
+        assertEquals(listOf("Prior question", latest.content), after.filter { it.role == MessageRole.USER }.map { it.content })
+        assertEquals("short archive", HistoryProjector.currentCheckpoint(after)?.content)
+        val projected = HistoryProjector.projectForModel(after)
+        assertFalse(projected.any { it.id == prior.id })
+        assertTrue(projected.any { it.id == latest.id })
+        assertTrue(projected.any { it.role == MessageRole.ASSISTANT && it.content == "latest answer" })
         assertTrue(checkNotNull(engine.request(read).context?.estimate) < checkNotNull(before.estimate))
     }
 
@@ -1454,8 +1460,9 @@ class ServerEngineTest {
         assertTrue(engine.request(base.copy(action = "create", name = "Translation test")).ok)
         val other = uuid()
         assertTrue(engine.request(base.copy(action = "create", assistantId = other, name = "Other assistant")).ok)
-        assertTrue(engine.request(base.copy(action = "send", text = "User private question", runId = uuid())).ok)
-        runCurrent()
+        val send = base.copy(action = "send", text = "User private question", runId = uuid())
+        assertTrue(engine.request(send).ok)
+        awaitRun(engine, send, "SUCCEEDED")
         val chat = base.copy(action = "chat")
         val page = engine.request(chat).messages
         val question = page.single { it.role == MessageRole.USER }
@@ -1492,8 +1499,9 @@ class ServerEngineTest {
         })
         val base = setup(engine).copy(assistantId = uuid(), modelId = model.id)
         assertTrue(engine.request(base.copy(action = "create", name = "Withdrawal test")).ok)
-        assertTrue(engine.request(base.copy(action = "send", text = "Question", runId = uuid())).ok)
-        runCurrent()
+        val send = base.copy(action = "send", text = "Question", runId = uuid())
+        assertTrue(engine.request(send).ok)
+        awaitRun(engine, send, "SUCCEEDED")
         val chat = base.copy(action = "chat")
         val row = engine.request(chat).messages.single { it.role == MessageRole.USER }
         val translation = async { engine.request(base.copy(action = com.henry.dalapp.host.HOST_TRANSLATE_ACTION, itemId = row.id)) }

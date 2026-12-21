@@ -43,6 +43,12 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
         val epoch = store.readHistory { historyEpoch(id) }
         val op = HistoryOperation(req.action, address.messageId, address.epoch, address.expectedTail)
         when (req.action) {
+            HostHistoryActions.DELETE_RECEIPT -> {
+                if (!validUuid(req.runId) || address.epoch.isBlank()) return error("INVALID")
+                val previous = store.readHistory { historyOperation(id, req.runId) } ?: return error("NOT_FOUND")
+                if (previous != op.copy(action = HostHistoryActions.DELETE)) return error("INVALID")
+                return HostReply(true, history = HostHistoryReply(epoch))
+            }
             HostHistoryActions.LOCATE -> {
                 val sequence = store.readHistory { historySequence(id, address.messageId) } ?: return error("NOT_FOUND")
                 val page = store.page(id, null, sequence + 1, store.tail(id))
@@ -74,7 +80,7 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
             req.task != null || req.delegationTitle.isNotEmpty()) return error("INVALID")
         val text = req.text.trim()
         if (req.action == HostHistoryActions.RESUBMIT) {
-            if (text.isBlank() || text.length > 512 * 1024) return error("INVALID")
+            if (text.isBlank() || text.length > com.henry.dalapp.host.HostWire.MAX_CHAT_CHARS) return error("INVALID")
         } else if (req.text.isNotEmpty()) return error("INVALID")
         store.readHistory { historyOperation(id, req.runId) }?.let { previous ->
             if (previous != op) return error("INVALID")

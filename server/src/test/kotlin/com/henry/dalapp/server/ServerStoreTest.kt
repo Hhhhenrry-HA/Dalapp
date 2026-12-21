@@ -95,6 +95,7 @@ class ServerStoreTest {
         DriverManager.getConnection(url).use { it.createStatement().use { s ->
             s.execute("UPDATE assistants SET profile=json_set(profile,'$.commands',json('$grant'))")
             s.execute("UPDATE tasks SET spec=json_set(spec,'$.commands',json('$grant'))")
+            s.execute("DROP TABLE provider_vault")
             s.execute("PRAGMA user_version=4")
         } }
         ServerStore(root).use { db ->

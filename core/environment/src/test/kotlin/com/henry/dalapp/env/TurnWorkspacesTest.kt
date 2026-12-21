@@ -130,6 +130,17 @@ class TurnWorkspacesTest {
         assertEquals(listOf("x.md"), local.outputs())
     }
 
+    @Test fun manualConnectionsFailClosedBeforeLoadingAnyCredential() = runTest {
+        val ssh = SshEnvironmentConfig(name = "manual", host = "unused.invalid", username = "u",
+            authType = SshAuthType.PRIVATE_KEY, privateKeyPem = "invalid-private-key")
+        assertFalse(ssh.toString().contains(ssh.privateKeyPem))
+        val failure = runCatching { SshRemoteWorkspace(ssh).use { it.testConnection() } }.exceptionOrNull()
+        assertTrue(failure is SshHostUnverified)
+        val pinned = ssh.copy(assistantHostKey = "SHA256:${"A".repeat(43)}")
+        assertFalse(pinned.assistantAllowed)
+        assertTrue(runCatching { DalappSshHost(pinned, "SHA256:${"B".repeat(43)}") }.exceptionOrNull() is SshHostChanged)
+    }
+
     @Test fun enrollmentRejectsLoginAndOnlyTheConfirmedKeyCanAuthenticate() {
         val key = byteArrayOf(1, 2, 3)
         val probe = AssistantHostKeys(JSch(), null)

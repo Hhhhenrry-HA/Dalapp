@@ -76,9 +76,10 @@ internal suspend fun applyAndReinspect(apply: suspend () -> Boolean, recheck: su
     recheck(confirmed)
 }
 
-private fun pinnedWorkspace(config: SshEnvironmentConfig, fingerprint: String) = SshRemoteWorkspace(
-    config.copy(assistantHostKey = fingerprint, remoteRootDir = "", assistantIds = emptySet()),
-)
+private fun pinnedWorkspace(config: SshEnvironmentConfig, fingerprint: String): SshRemoteWorkspace {
+    if (config.assistantHostKey != fingerprint) throw SshHostChanged()
+    return SshRemoteWorkspace(config.copy(remoteRootDir = "", assistantIds = emptySet()))
+}
 
 private val offeredPreparationOrder = listOf(JAVA_17_REQUIRED, REQUIRED_TOOLS_MISSING, LINGER_REQUIRED)
 private val protectedBlockers = setOf(UNSUPPORTED_OS, UNSUPPORTED_ARCHITECTURE, INSTALL_PATH_CONFLICT,

@@ -104,9 +104,13 @@ data class SshEnvironmentConfig(
     @kotlinx.serialization.Transient val assistantHostKey: String? = null,
     @kotlinx.serialization.Transient val assistantIds: Set<String> = emptySet(),
 ) {
+    // Host identity is independent of which assistants may use this device.
+    val hostVerified: Boolean get() = assistantHostKey?.matches(assistantHostKeyPattern) == true
+    override fun toString() = "SshEnvironmentConfig($id)"
+
     val assistantAllowed: Boolean
         get() = id.isNotBlank() && id != LOCAL_WORKSPACE_ID &&
-            assistantHostKey?.matches(assistantHostKeyPattern) == true &&
+            hostVerified &&
             assistantIds.isNotEmpty() && assistantIds.none { it.isBlank() }
 
     fun allowsAssistant(id: String): Boolean = assistantAllowed && id in assistantIds
@@ -330,6 +334,7 @@ class SshRemoteWorkspace(
             val existing = session
             if (existing != null && existing.isConnected) return existing
 
+            if (!config.hostVerified) throw SshHostUnverified()
             val jsch = JSch()
             if (config.authType == SshAuthType.PRIVATE_KEY && config.privateKeyPem.isNotBlank()) {
                 val keyBytes = config.privateKeyPem.toByteArray(StandardCharsets.UTF_8)
@@ -337,15 +342,14 @@ class SshRemoteWorkspace(
                 jsch.addIdentity("dalapp-${config.id}", keyBytes, null, passBytes)
             }
 
-            val keys = config.assistantHostKey?.let { AssistantHostKeys(jsch, it) }
-            if (keys != null) jsch.setHostKeyRepository(keys)
+            val keys = AssistantHostKeys(jsch, checkNotNull(config.assistantHostKey))
+            jsch.setHostKeyRepository(keys)
             val newSession = jsch.getSession(config.username.trim(), config.host.trim(), config.port)
             if (config.authType == SshAuthType.PASSWORD && config.password.isNotEmpty()) {
                 newSession.setPassword(config.password)
             }
             val props = Properties().apply {
-                // Manual-only profiles keep the prior behavior. Enrolled devices must match before authentication.
-                put("StrictHostKeyChecking", if (keys == null) "no" else "yes")
+                put("StrictHostKeyChecking", "yes")
                 put("PreferredAuthentications", "publickey,keyboard-interactive,password")
             }
             newSession.setConfig(props)
@@ -355,11 +359,10 @@ class SshRemoteWorkspace(
                 newSession.connect(connectTimeoutMs)
             } catch (error: Exception) {
                 newSession.disconnect()
-                if (keys != null && keys.observed != null && keys.observed != config.assistantHostKey) {
+                if (keys.observed != null && keys.observed != config.assistantHostKey) {
                     throw SshHostChanged()
                 }
-                if (keys != null) throw java.io.IOException("SSH connection failed", error)
-                throw error
+                throw java.io.IOException("SSH 连接失败，请检查网络和登录凭据。")
             }
             val accepted = synchronized(sessionState) {
                 if (dalappClosed) false else { session = newSession; true }

@@ -75,7 +75,11 @@ internal class ServiceChanges(db: ServiceDatabase) {
             val sameDevice = old?.takeIf {
                 it.host == entity.host && it.port == entity.port && it.username == entity.username && it.authType == entity.authType
             }
-            devices.upsert(if (secrets) entity else entity.copy(
+            // Only retain the local identity for the same endpoint; never import grants.
+            val localPin = old?.takeIf { it.host == entity.host && it.port == entity.port }
+                ?.retainingGrants { false }?.assistantGrant
+            val restored = entity.copy(assistantGrant = localPin)
+            devices.upsert(if (secrets) restored else restored.copy(
                 encryptedPassword = sameDevice?.encryptedPassword.orEmpty(),
                 encryptedPrivateKeyPem = sameDevice?.encryptedPrivateKeyPem.orEmpty(),
                 encryptedPassphrase = sameDevice?.encryptedPassphrase.orEmpty(),

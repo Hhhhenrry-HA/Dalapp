@@ -36,6 +36,10 @@ fun main(args: Array<String>) {
         System.err.println("Usage: dalapp-server serve | rpc")
         exitProcess(2)
     }
+    Thread.setDefaultUncaughtExceptionHandler { _, _ ->
+        // A library worker's exception may include request URLs or provider response bodies.
+        System.err.println("Dalapp worker failed.")
+    }
     try {
         check(System.getProperty("os.name") == "Linux")
         val data = Path.of(System.getProperty("user.home"), ".local", "share", "dalapp-server", "data")
@@ -93,7 +97,8 @@ private fun serve(root: Path) {
             val socket = root.resolve(SOCKET_FILE)
             ServerStore(root).use { store ->
                 removeSocket(socket)
-                val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+                val safeErrors = CoroutineExceptionHandler { _, _ -> System.err.println("Dalapp background operation failed.") }
+                val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() + safeErrors)
                 val slots = Semaphore(40)
                 try {
                     val engine = ServerEngine(store, scope, DirectLlmClient())

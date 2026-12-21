@@ -24,7 +24,9 @@ import java.sql.ResultSet
 import java.util.UUID
 
 private const val PAGE_BYTES = 3 * 1024 * 1024
-private const val SCHEMA = 5
+private const val PRE_VAULT_SCHEMA = 5
+private const val SCHEMA = 6
+private const val VAULT_CHECK = "provider vault ready"
 private const val APPLICATION_ID = 0x44414c50 // DALP
 
 internal data class Revision<T>(val revision: Long, val item: T?)
@@ -64,6 +66,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
     private val file = privateDirectory(root).resolve("server.sqlite")
     private val url = "jdbc:sqlite:${file.toUri().toASCIIString()}"
     private val db: Connection
+    private val vault: ProviderVault
+    private val serverId: String
 
     init {
         val fresh = Files.notExists(file, NOFOLLOW_LINKS)
@@ -83,13 +87,10 @@ internal class ServerStore(root: Path) : AutoCloseable {
         }
         db = DriverManager.getConnection(url)
         try {
-            if (fresh) initialize() else {
+            val existingSchema = if (fresh) null else {
                 check(db.query("PRAGMA application_id") { it.getInt(1) }.single() == APPLICATION_ID) { "Unsupported server storage" }
-                when (db.query("PRAGMA user_version") { it.getInt(1) }.single()) {
-                    3 -> transaction { createGroupWork(); dropCommandGrants() }
-                    4 -> transaction { dropCommandGrants() }
-                    SCHEMA -> Unit
-                    else -> error("Unsupported server storage")
+                db.query("PRAGMA user_version") { it.getInt(1) }.single().also {
+                    check(it in 3..SCHEMA) { "Unsupported server storage" }
                 }
             }
             restrict(file, "rw-------")
@@ -99,6 +100,16 @@ internal class ServerStore(root: Path) : AutoCloseable {
                 it.execute("PRAGMA synchronous=FULL")
                 it.execute("PRAGMA secure_delete=ON")
             }
+            if (fresh) initialize()
+            val schema = existingSchema ?: PRE_VAULT_SCHEMA
+            serverId = db.query("SELECT id FROM device WHERE singleton=1") { it.getString(1) }.single().also { check(validUuid(it)) }
+            vault = ProviderVault.load(root, allowCreate = schema < SCHEMA)
+            if (schema < SCHEMA) migrateProviderVault(schema)
+            val verifier = db.query("SELECT verifier FROM provider_vault WHERE singleton=1") { it.getString(1) }.singleOrNull()
+                ?: throw ProviderStorageKeyUnavailable()
+            if (vault.open(providerVaultAad("check", serverId), verifier) != VAULT_CHECK) throw ProviderStorageKeyUnavailable()
+            // Make the pre-upgrade WAL inaccessible even if the prior process died after the migration commit.
+            check(db.query("PRAGMA wal_checkpoint(TRUNCATE)") { it.getInt(1) }.single() == 0) { "Server checkpoint unavailable" }
             check(db.query("PRAGMA foreign_key_check") { true }.isEmpty()) { "Broken server storage" }
         } catch (e: Throwable) {
             db.close()
@@ -132,6 +143,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
         }
         createGroupWork()
         change("INSERT INTO device VALUES (1,?,'','',0)", UUID.randomUUID().toString())
+        createStatement().use { it.execute("PRAGMA user_version=$PRE_VAULT_SCHEMA") }
     }
 
     /** A run is ordered by local admission, not by device clocks. A deleted row retains only its routing key. */
@@ -141,14 +153,28 @@ internal class ServerStore(root: Path) : AutoCloseable {
             CHECK((group_id IS NULL AND anchor IS NULL AND digest IS NULL) OR
                 (group_id IS NOT NULL AND anchor IS NOT NULL AND digest IS NOT NULL)))""")
         sql.execute("CREATE INDEX group_work_route ON group_work(owner,group_id)")
-        sql.execute("PRAGMA user_version=$SCHEMA")
     }
 
     /** Upgrade from schemas 3 and 4 only: per-assistant command grants were folded into the approval mode. */
     private fun Connection.dropCommandGrants() = createStatement().use { sql ->
         sql.execute("UPDATE assistants SET profile=json_remove(profile,'$.commands') WHERE profile IS NOT NULL")
         sql.execute("UPDATE tasks SET spec=json_remove(spec,'$.commands') WHERE spec IS NOT NULL")
-        sql.execute("PRAGMA user_version=$SCHEMA")
+    }
+
+    /** Upgrade once, under the process lock. A crash leaves either all legacy rows or all sealed rows. */
+    private fun migrateProviderVault(schema: Int) = transaction {
+        if (schema == 3) createGroupWork()
+        if (schema <= 4) dropCommandGrants()
+        val rows = query("SELECT id,revision,payload FROM sharing WHERE kind='sync'") {
+            Triple(it.getString(1), it.getLong(2), it.getString(3))
+        }
+        for ((id, revision, payload) in rows) {
+            change("UPDATE sharing SET payload=? WHERE kind='sync' AND id=? AND revision=?",
+                vault.seal(providerVaultAad("sync", serverId, id, revision), payload.orEmpty()), id, revision)
+        }
+        createStatement().use { it.execute("CREATE TABLE provider_vault(singleton INTEGER PRIMARY KEY CHECK(singleton=1), verifier TEXT NOT NULL)") }
+        change("INSERT INTO provider_vault VALUES (1,?)", vault.seal(providerVaultAad("check", serverId), VAULT_CHECK))
+        createStatement().use { it.execute("PRAGMA user_version=$SCHEMA") }
     }
 
     @Synchronized fun config(): ServerConfig = db.query("SELECT * FROM device WHERE singleton=1") { row ->
@@ -158,7 +184,17 @@ internal class ServerStore(root: Path) : AutoCloseable {
 
     private inline fun <reified T : Any> revisions(kind: String) = db.query(
         "SELECT id,revision,payload FROM sharing WHERE kind=? ORDER BY id", kind,
-    ) { row -> row.getString(1) to Revision(row.getLong(2), row.getString(3)?.let { HostWire.json.decodeFromString<T>(it) }) }.toMap()
+    ) { row ->
+        val id = row.getString(1)
+        val revision = row.getLong(2)
+        val payload = row.getString(3)
+        val plaintext = if (kind == "sync") {
+            vault.open(providerVaultAad(kind, serverId, id, revision), payload ?: throw ProviderStorageKeyUnavailable())
+                .takeIf { it.isNotEmpty() } // Authenticated provider revocations have an empty body.
+        } else payload
+        val item = plaintext?.let { HostWire.json.decodeFromString<T>(it) }
+        id to Revision(revision, item)
+    }.toMap()
 
     @Synchronized fun replica() = revisions<ReplicaState>("memory")["shared"] ?: Revision<ReplicaState>(0, null)
 
@@ -167,8 +203,12 @@ internal class ServerStore(root: Path) : AutoCloseable {
         "UPDATE device SET user=?,user_revision=? WHERE singleton=1 AND user_revision<?", text, revision, revision)
 
     fun share(kind: String, id: String, revision: Long, payload: String?, changedModels: Set<String>) = transaction {
+        val stored = if (kind == "sync") {
+            vault.checkKeyFile()
+            vault.seal(providerVaultAad(kind, serverId, id, revision), payload.orEmpty())
+        } else payload
         change("""INSERT INTO sharing VALUES (?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET
-            revision=excluded.revision,payload=excluded.payload WHERE sharing.revision<excluded.revision""", kind, id, revision, payload)
+            revision=excluded.revision,payload=excluded.payload WHERE sharing.revision<excluded.revision""", kind, id, revision, stored)
         if (changedModels.isNotEmpty()) for (assistant in assistants()) {
             if (assistant.modelId in changedModels) for (task in tasks(assistant.id)) {
                 if (task.nextAt != null) replaceTask(assistant.id, task, task.pause())

@@ -8,7 +8,8 @@ import kotlinx.coroutines.runInterruptible
 import java.security.MessageDigest
 import java.util.Base64
 
-class SshHostChanged : java.io.IOException("SSH host key changed")
+class SshHostUnverified : java.io.IOException("请先在设备管理中核对这台服务器的指纹。")
+class SshHostChanged : java.io.IOException("服务器指纹已变化，已停止连接。请通过服务器控制台核实身份。")
 
 /** JSch calls check after key exchange and before authentication. A probe always rejects the key. */
 internal class AssistantHostKeys(jsch: JSch, private val expected: String?) : HostKeyRepository by jsch.hostKeyRepository {

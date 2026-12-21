@@ -17,9 +17,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import com.henry.dalapp.env.SshRemoteWorkspace
+import com.henry.dalapp.env.SshEnvironmentConfig
+import com.henry.dalapp.env.SshHostChanged
+import com.henry.dalapp.storage.HostFleet
 import kotlinx.coroutines.CancellationException
 
-/** Only an explicit switch-on opens this dialog; leaving it cancels the unauthenticated check. */
+/** Probe without credentials. The caller must pin this exact key before login. */
 @Composable
 internal fun VerifySshHost(host: String, port: Int, dismiss: () -> Unit, confirm: (String) -> Unit) {
     var result by remember(host, port) { mutableStateOf<Result<String>?>(null) }
@@ -51,4 +54,26 @@ internal fun VerifySshHost(host: String, port: Int, dismiss: () -> Unit, confirm
         },
         dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.workspace_ssh_verify_cancel)) } },
     )
+}
+
+/** Wait for the saved identity to reach observers before navigating to a terminal or workspace. */
+@Composable
+internal fun VerifySavedHost(fleet: HostFleet, config: SshEnvironmentConfig, dismiss: () -> Unit) {
+    var accepted by remember(config) { mutableStateOf<String?>(null) }
+    var failure by remember(config) { mutableStateOf<Int?>(null) }
+    val key = accepted
+    val problem = failure
+    if (key == null) {
+        VerifySshHost(config.host, config.port, dismiss) { accepted = it }
+    } else if (problem != null) {
+        AlertDialog(onDismissRequest = dismiss, text = { Text(stringResource(problem)) },
+            confirmButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.host_close)) } })
+    } else {
+        LaunchedEffect(config, key) {
+            try { fleet.verifyIdentity(config, key) }
+            catch (e: CancellationException) { throw e }
+            catch (_: SshHostChanged) { failure = R.string.host_fingerprint_changed }
+            catch (_: Exception) { failure = R.string.workspace_ssh_verify_save_failed }
+        }
+    }
 }

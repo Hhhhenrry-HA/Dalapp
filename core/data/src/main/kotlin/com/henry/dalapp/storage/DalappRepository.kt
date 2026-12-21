@@ -951,7 +951,11 @@ class DalappRepository internal constructor(
         // A draft opened before a restore, deletion or revocation cannot resurrect consent.
         if (sshDao.findById(config.id)?.toDomain() != original) throw SshEditConflict()
         val next = config.copy(assistantIds = config.assistantIds.toSet(), updatedAt = System.currentTimeMillis())
-        require((next.assistantHostKey == null && next.assistantIds.isEmpty()) || next.assistantAllowed)
+        require(next.assistantHostKey == null || next.hostVerified)
+        require(next.assistantIds.isEmpty() || next.assistantAllowed)
+        if (original?.hostVerified == true && original.host.trim().equals(next.host.trim(), true) && original.port == next.port) {
+            if (original.assistantHostKey != next.assistantHostKey) throw com.henry.dalapp.env.SshHostChanged()
+        }
         for (assistantId in next.assistantIds) require(assistants.find(assistantId) != null)
         sshDao.upsert(next.toEntity())
         true

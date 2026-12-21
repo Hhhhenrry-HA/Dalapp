@@ -36,7 +36,7 @@ import com.henry.dalapp.env.DalappHostNotReady
 import com.henry.dalapp.env.DalappHostOperationUnconfirmed
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.env.SshHostChanged
-import com.henry.dalapp.env.SshRemoteWorkspace
+import androidx.compose.runtime.LaunchedEffect
 import com.henry.dalapp.storage.HostAlreadyPaired
 import com.henry.dalapp.storage.HostFleet
 import kotlinx.coroutines.CancellationException
@@ -79,6 +79,7 @@ fun HostSetupDialog(
                 text = { Text(stringResource(R.string.host_storage_failed)) },
                 confirmButton = { HostDialogButton(R.string.host_close, onDismiss) },
             )
+            !config.hostVerified -> VerifySavedHost(fleet, config, onDismiss)
             !setupStarted && (managing || device?.paired == true) && device != null -> HostManagementDialog(
                 fleet = fleet,
                 config = config,
@@ -130,8 +131,7 @@ private fun EnrollmentDialog(
     val assets = context.assets
     val devices by fleet.devices.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    var candidate by remember { mutableStateOf<String?>(null) }
-    var verifiedKey by remember { mutableStateOf<String?>(null) }
+    val verifiedKey = checkNotNull(config.assistantHostKey)
     var inspection by remember { mutableStateOf<DalappHostInspection?>(null) }
     var busy by remember { mutableStateOf<Int?>(null) }
     var notice by remember { mutableStateOf<Int?>(null) }
@@ -168,8 +168,6 @@ private fun EnrollmentDialog(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: SshHostChanged) {
-                candidate = null
-                verifiedKey = null
                 inspection = null
                 notice = R.string.host_fingerprint_changed
             } catch (e: DalappHostNotReady) {
@@ -199,6 +197,8 @@ private fun EnrollmentDialog(
         stuck = null
         refreshInspection(fingerprint)
     }
+
+    LaunchedEffect(verifiedKey) { inspect(verifiedKey) }
 
     fun fix(fingerprint: String, wanted: Set<DalappHostBlocker>) = run(R.string.host_fixing, R.string.host_inspect_failed) {
         val helper = checkNotNull(assistance)
@@ -259,11 +259,6 @@ private fun EnrollmentDialog(
                     ready -> HostMessage(R.string.host_ready_body)
                     incompatible -> HostMessage(R.string.host_setup_needs_upgrade)
                     enrollmentReturned -> HostMessage(R.string.host_setup_waiting_sync)
-                    verifiedKey == null -> {
-                        val fingerprint = candidate
-                        HostMessage(if (fingerprint == null) R.string.host_fingerprint_intro else R.string.host_fingerprint_note)
-                        if (fingerprint != null) SelectionContainer { Text(fingerprint, fontFamily = FontFamily.Monospace) }
-                    }
                     result != null -> {
                         HostInspectionSummary(result)
                         if (insufficientSpace) HostMessage(R.string.host_space_insufficient, error = true)
@@ -296,7 +291,7 @@ private fun EnrollmentDialog(
                         }
                     }
                 }
-                if (!ready && !enrollmentReturned && (notice == R.string.host_inspect_failed || notice == R.string.host_probe_failed) && onEditConnection != null) {
+                if (!ready && !enrollmentReturned && notice == R.string.host_inspect_failed && onEditConnection != null) {
                     HostDialogButton(R.string.host_edit_connection, onEditConnection, enabled = busy == null)
                 }
                 if (!ready && !enrollmentReturned && device?.paired == true) {
@@ -316,16 +311,6 @@ private fun EnrollmentDialog(
                         }
                     })
                     enrollmentReturned -> HostDialogButton(R.string.host_manage, onManage)
-                    fingerprint == null && candidate == null -> HostDialogButton(R.string.host_probe_fingerprint, {
-                        run(R.string.host_probing_fingerprint, R.string.host_probe_failed) {
-                            val observed = SshRemoteWorkspace.hostFingerprint(config.host, config.port)
-                            if (config.assistantHostKey?.let { it != observed } == true) throw SshHostChanged()
-                            candidate = observed
-                        }
-                    })
-                    fingerprint == null -> HostDialogButton(R.string.host_confirm_fingerprint, {
-                        candidate?.let { verifiedKey = it; inspect(it) }
-                    })
                     needsRecovery -> HostDialogButton(R.string.host_recover, { confirmRecovery = true })
                     !canEnroll || notice != null -> HostDialogButton(R.string.host_check_again, { inspect(fingerprint) })
                     usableProfiles.isNotEmpty() && result != null -> HostDialogButton(
@@ -361,7 +346,7 @@ private fun EnrollmentDialog(
     if (confirmFix && assistance != null) {
         HostPreparationApproval(config, offered, onDismiss = { confirmFix = false }, onApprove = {
             confirmFix = false
-            verifiedKey?.let { fix(it, offered) }
+            fix(verifiedKey, offered)
         })
     }
     if (confirmRecovery) {
@@ -372,7 +357,7 @@ private fun EnrollmentDialog(
             confirmButton = {
                 HostDialogButton(R.string.host_confirm_recovery, {
                     confirmRecovery = false
-                    val fingerprint = verifiedKey ?: return@HostDialogButton
+                    val fingerprint = verifiedKey
                     run(R.string.host_recovering, R.string.host_operation_unconfirmed) {
                         inspection = null
                         fleet.recoverDeployment(config, fingerprint)

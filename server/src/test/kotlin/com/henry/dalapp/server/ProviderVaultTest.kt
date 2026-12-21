@@ -1,0 +1,108 @@
+package com.henry.dalapp.server
+
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.nio.charset.StandardCharsets.ISO_8859_1
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
+import java.sql.Connection
+import java.sql.DriverManager
+
+class ProviderVaultTest {
+    @get:Rule val folder = TemporaryFolder()
+    private val secret = "dalapp-test-key-only-not-credentials-01"
+    // Frozen v5 sharing payload, not serialization through the current ProviderProfile implementation.
+    private val payload = """{"id":"a","name":"Personal API","apiKey":"$secret"}"""
+
+    @Test fun `updates and restarts use the same key and the database and WAL omit the secret`() {
+        val root = folder.newFolder().toPath()
+        val path = root.resolve(ProviderVault.KEY_FILE)
+        val key = ServerStore(root).use { store ->
+            store.share("sync", "a", 1, payload, emptySet())
+            store.share("sync", "a", 2, payload, emptySet())
+            assertEquals(2L, store.config().providers.getValue("a").revision)
+            assertFilesDoNotContainSecret(root)
+            if (Files.getFileStore(root).supportsFileAttributeView("posix")) {
+                assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(path))
+            }
+            Files.readAllBytes(path)
+        }
+        ServerStore(root).use { store ->
+            assertEquals(secret, store.config().providers.getValue("a").item?.apiKey)
+            assertArrayEquals(key, Files.readAllBytes(path))
+            store.share("sync", "a", 3, null, emptySet())
+            assertNull(store.config().providers.getValue("a").item)
+        }
+        assertFilesDoNotContainSecret(root)
+    }
+
+    @Test fun `missing or wrong key cannot overwrite credentials in a running or restarted daemon`() {
+        val root = folder.newFolder().toPath()
+        val path = root.resolve(ProviderVault.KEY_FILE)
+        val key = ServerStore(root).use { store ->
+            store.share("sync", "a", 1, payload, emptySet())
+            Files.readAllBytes(path).also { key ->
+                Files.write(path, key.map { (it.toInt() xor 1).toByte() }.toByteArray())
+                assertThrows(ProviderStorageKeyUnavailable::class.java) { store.share("sync", "a", 2, null, emptySet()) }
+            }
+        }
+        assertThrows(ProviderStorageKeyUnavailable::class.java) { ServerStore(root).close() }
+        Files.delete(path)
+        assertThrows(ProviderStorageKeyUnavailable::class.java) { ServerStore(root).close() }
+        assertFalse(Files.exists(path))
+        if (Files.getFileStore(root).supportsFileAttributeView("posix")) {
+            Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+        }
+        Files.write(path, key)
+        ServerStore(root).use { store ->
+            val restored = store.config().providers.getValue("a")
+            assertEquals(1L, restored.revision)
+            assertEquals(secret, restored.item?.apiKey)
+        }
+    }
+
+    @Test fun `legacy migration resumes with its staged key preserves revisions and rejects row substitution`() {
+        val root = folder.newFolder().toPath()
+        val path = root.resolve(ProviderVault.KEY_FILE)
+        val serverId = ServerStore(root).use { it.config().serverId }
+        // Recreate the persisted v5 shape; leave the published key in place to model interruption before migration commit.
+        sql(root) { db ->
+            db.createStatement().use {
+                it.execute("DROP TABLE provider_vault")
+                it.execute("PRAGMA user_version=5")
+                it.execute("INSERT INTO sharing VALUES ('sync','revoked',9,NULL)")
+            }
+            db.prepareStatement("INSERT INTO sharing VALUES ('sync','a',7,?)").use {
+                it.setString(1, payload)
+                it.executeUpdate()
+            }
+        }
+        val staged = Files.readAllBytes(path)
+        assertTrue(Files.readAllBytes(root.resolve("server.sqlite")).toString(ISO_8859_1).contains(secret))
+        ServerStore(root).use { store ->
+            val config = store.config()
+            assertEquals(serverId, config.serverId)
+            assertEquals(7L, config.providers.getValue("a").revision)
+            assertEquals(secret, config.providers.getValue("a").item?.apiKey)
+            assertEquals(Revision<Nothing>(9L, null), config.providers.getValue("revoked"))
+            assertFilesDoNotContainSecret(root)
+        }
+        assertArrayEquals(staged, Files.readAllBytes(path))
+        sql(root) { db -> db.createStatement().use { it.execute("UPDATE sharing SET revision=8 WHERE kind='sync' AND id='a'") } }
+        ServerStore(root).use { store -> assertThrows(ProviderStorageKeyUnavailable::class.java) { store.config() } }
+    }
+
+    private fun assertFilesDoNotContainSecret(root: Path) {
+        for (name in listOf("server.sqlite", "server.sqlite-wal", "server.sqlite-journal")) {
+            val path = root.resolve(name)
+            assertFalse(Files.exists(path) && Files.readAllBytes(path).toString(ISO_8859_1).contains(secret))
+        }
+    }
+
+    private fun sql(root: Path, action: (Connection) -> Unit) {
+        DriverManager.getConnection("jdbc:sqlite:${root.resolve("server.sqlite").toUri().toASCIIString()}").use(action)
+    }
+}

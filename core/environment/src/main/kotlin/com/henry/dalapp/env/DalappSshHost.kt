@@ -47,7 +47,10 @@ enum class BackendInstallStep { UPLOAD, ACTIVATE, VERIFY, PAIR, SYNC }
 
 /** Explicitly pinned device management. This is not a model tool and never uses the SSH workspace root. */
 class DalappSshHost(private val config: SshEnvironmentConfig, private val expectedHostKey: String) {
-    init { require(Regex("SHA256:[A-Za-z0-9+/]{43}").matches(expectedHostKey)) }
+    init {
+        if (!config.hostVerified) throw SshHostUnverified()
+        if (config.assistantHostKey != expectedHostKey) throw SshHostChanged()
+    }
 
     suspend fun inspect(): DalappHostInspection = connect { inspect(it) }
     suspend fun install(archive: File, sha256: String, progress: (BackendInstallStep) -> Unit, validatePing: (JsonObject) -> Unit) =
@@ -192,7 +195,7 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
     }
 
     private fun workspace() =
-        SshRemoteWorkspace(config.copy(assistantHostKey = expectedHostKey, assistantIds = emptySet(), remoteRootDir = ""),
+        SshRemoteWorkspace(config.copy(assistantIds = emptySet(), remoteRootDir = ""),
             sftpRequestTimeoutMs = 180_000)
 
     private suspend fun <T> connect(action: suspend (SshRemoteWorkspace) -> T): T = workspace().use { action(it) }

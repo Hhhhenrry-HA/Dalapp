@@ -172,10 +172,25 @@ class HostFleet(
     val storageReady = initialized.asStateFlow()
     private val loaded = scope.async(Dispatchers.IO) {
         try {
-            val rows = if (pairingFileAbsent(pairingFile)) emptyList() else
-                decodePairings(storage.readFully().decodeToString(throwOnInvalidSequence = true))
+            val raw = if (pairingFileAbsent(pairingFile)) null else storage.readFully().decodeToString(throwOnInvalidSequence = true)
+            // The previous pairing file was a JSON array. Upgrade it before any transport starts.
+            val legacy = raw?.trimStart()?.startsWith("[") == true
+            val rows = when {
+                raw == null -> emptyList()
+                legacy -> decodePairings(raw)
+                else -> decodePairings(SecretCipher.decrypt(raw))
+            }
             val indexed = rows.associateBy { it.sshId }
             check(indexed.size == rows.size && rows.filter { it.paired }.groupBy { it.serverId }.values.none { it.size > 1 })
+            if (legacy) {
+                for (config in repo.observeSshEnvironments().first()) {
+                    val row = indexed[config.id] ?: continue
+                    if (config.assistantHostKey == null && config.dalappBinding() == row.endpoint) {
+                        check(repo.saveSshEnvironment(config.copy(assistantHostKey = row.key), config))
+                    }
+                }
+                storePairings(rows)
+            }
             saved.value = indexed
             live.value = rows.associate { it.sshId to it.view() }
         } catch (e: CancellationException) { throw e }
@@ -216,11 +231,9 @@ class HostFleet(
     private fun Pairing.view(previous: HostDevice? = null) = HostDevice(sshId, name, serverId, paired, grants, user,
         previous?.assistants ?: roster, previous?.online == true, previous?.unsupported.orEmpty(), previous?.memorySyncFailed == true, extensions, memory, previous?.outdated == true)
 
-    private fun writePairing(row: Pairing) {
-        check(!storageFailed.value)
-        val next = saved.value + (row.sshId to row)
-        val bytes = HostWire.json.encodeToString(next.values.toList()).encodeToByteArray()
+    private fun storePairings(rows: List<Pairing>) {
         try {
+            val bytes = SecretCipher.encrypt(HostWire.json.encodeToString(rows)).encodeToByteArray()
             val stream = storage.startWrite()
             try {
                 stream.write(bytes)
@@ -234,6 +247,12 @@ class HostFleet(
             connections.invalidate { true }
             throw e
         }
+    }
+
+    private fun writePairing(row: Pairing) {
+        check(!storageFailed.value)
+        val next = saved.value + (row.sshId to row)
+        storePairings(next.values.toList())
         saved.value = next
         live.update { it + (row.sshId to row.view(it[row.sshId])) }
     }
@@ -251,6 +270,7 @@ class HostFleet(
     private suspend fun currentConfig(row: Pairing): SshEnvironmentConfig = try {
         repo.observeSshEnvironments().first().single { it.id == row.sshId }.also {
             check(it.dalappBinding() == row.endpoint)
+            if (it.assistantHostKey != row.key) throw com.henry.dalapp.env.SshHostChanged()
         }
     } catch (e: CancellationException) { throw e }
     catch (e: Exception) {
@@ -321,6 +341,12 @@ class HostFleet(
             } else if (syncing || e !is HostFailure || e.code == "AUTH") markOffline(id)
             throw e
         }
+
+    suspend fun verifyIdentity(config: SshEnvironmentConfig, fingerprint: String) = serial(config.id) {
+        val pairing = saved.value[config.id]
+        if (pairing != null && pairing.key != fingerprint) throw com.henry.dalapp.env.SshHostChanged()
+        check(repo.saveSshEnvironment(config.copy(assistantHostKey = fingerprint), config))
+    }
 
     suspend fun inspect(config: SshEnvironmentConfig, key: String) = repo.useHostConnection(config) {
         DalappSshHost(config, key).inspect()

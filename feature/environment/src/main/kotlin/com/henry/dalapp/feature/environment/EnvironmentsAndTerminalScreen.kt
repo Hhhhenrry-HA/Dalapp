@@ -117,6 +117,22 @@ fun EnvironmentsScreen(
         reopenSetupAfterEdit = selectingBackendForCreation
         editingSsh = SshEnvironmentConfig(name = defaultServerName, host = "", port = 22, username = "root")
     }
+    var pendingSsh by remember { mutableStateOf<Pair<SshEnvironmentConfig, (SshEnvironmentConfig) -> Unit>?>(null) }
+    fun withIdentity(ssh: SshEnvironmentConfig, action: (SshEnvironmentConfig) -> Unit) {
+        if (ssh.hostVerified) action(ssh) else pendingSsh = ssh to action
+    }
+    pendingSsh?.let { (before, action) ->
+        val current = sshEnvironments.firstOrNull { it.id == before.id }
+        if (current == before && hostStorageReady) {
+            VerifySavedHost(fleet, before) { pendingSsh = null }
+        } else if (current != before) {
+            LaunchedEffect(current) {
+                pendingSsh = null
+                if (current != null && current.hostVerified &&
+                    current.copy(assistantHostKey = null, updatedAt = before.updatedAt) == before) action(current)
+            }
+        }
+    }
     var testingId by remember { mutableStateOf<String?>(null) }
     var testFeedback by remember { mutableStateOf<SshTestFeedback?>(null) }
     var deletingSsh by remember { mutableStateOf<SshEnvironmentConfig?>(null) }
@@ -189,8 +205,8 @@ fun EnvironmentsScreen(
                             }
                         }
                         DeviceFileTerminalActions(
-                            onOpenFiles = { onOpenFiles(null, ssh.id) },
-                            onOpenTerminal = { onOpenTerminal(null, ssh.id) },
+                            onOpenFiles = { withIdentity(ssh) { onOpenFiles(null, it.id) } },
+                            onOpenTerminal = { withIdentity(ssh) { onOpenTerminal(null, it.id) } },
                         )
 
                         val feedback = testFeedback?.takeIf { it.id == ssh.id }
@@ -221,13 +237,15 @@ fun EnvironmentsScreen(
                             TextButton(
                                 enabled = testingId == null,
                                 onClick = {
-                                    testingId = ssh.id
-                                    onTestSsh(ssh) { res ->
-                                        testingId = null
-                                        testFeedback = res.fold(
-                                            onSuccess = { SshTestFeedback(ssh.id, true, testSuccess.format(it)) },
-                                            onFailure = { SshTestFeedback(ssh.id, false, testFailure.format(it.message ?: unknownError)) },
-                                        )
+                                    withIdentity(ssh) { trusted ->
+                                        testingId = trusted.id
+                                        onTestSsh(trusted) { res ->
+                                            testingId = null
+                                            testFeedback = res.fold(
+                                                onSuccess = { SshTestFeedback(ssh.id, true, testSuccess.format(it)) },
+                                                onFailure = { SshTestFeedback(ssh.id, false, testFailure.format(it.message ?: unknownError)) },
+                                            )
+                                        }
                                     }
                                 },
                             ) {
@@ -320,11 +338,11 @@ fun EnvironmentsScreen(
         var keyPending by remember(initial) { mutableStateOf(false) }
         val credentialReady = authType == SshAuthType.PASSWORD || (!keyPending && privateKey.isNotBlank())
         var rootDir by remember(initial) { mutableStateOf(initial.remoteRootDir) }
-        var assistantKey by remember(initial) { mutableStateOf(initial.assistantHostKey.takeIf { initial.assistantAllowed }) }
+        var assistantKey by remember(initial) { mutableStateOf(initial.assistantHostKey) }
         var selectedAssistants by remember(initial) {
             mutableStateOf(initial.assistantIds.takeIf { initial.assistantAllowed }.orEmpty())
         }
-        var pendingAssistant by remember(initial) { mutableStateOf<String?>(null) }
+        var afterVerification by remember(initial) { mutableStateOf<((String) -> Unit)?>(null) }
         val authorizedAssistants = selectedAssistants.intersect(localAssistants.keys)
         val port = portText.toIntOrNull()?.takeIf { it in 1..65535 }
         val validServer = host.isNotBlank() && port != null && username.isNotBlank()
@@ -346,15 +364,26 @@ fun EnvironmentsScreen(
             testRun++
             draftTesting = false
             draftTest = null
-            pendingAssistant = null
+            afterVerification = null
+            val previousHost = host.trim()
+            val previousPort = portText.toIntOrNull()
             update()
+            if (!host.trim().equals(previousHost, true) || portText.toIntOrNull() != previousPort) {
+                assistantKey = initial.assistantHostKey.takeIf {
+                    initial.host.trim().equals(host.trim(), true) && initial.port == portText.toIntOrNull()
+                }
+            }
             reconnectAuthorization = reconnectAuthorization || selectedAssistants.isNotEmpty()
-            assistantKey = null
             selectedAssistants = emptySet()
         }
 
+        fun verified(action: (String) -> Unit) {
+            val key = assistantKey
+            if (key != null) action(key) else afterVerification = action
+        }
+
         val dismissEditor = {
-            if (!saving && pendingAssistant == null) {
+            if (!saving && afterVerification == null) {
                 if (isDirty) confirmDiscard = true else editingSsh = null
             }
         }
@@ -430,19 +459,22 @@ fun EnvironmentsScreen(
                         OutlinedButton(
                             enabled = !saving && !draftTesting && validServer && credentialReady,
                             onClick = {
-                                val run = ++testRun
-                                draftTesting = true
-                                draftTest = null
-                                onTestSsh(
-                                    initial.copy(
-                                        host = host.trim(), port = port ?: initial.port, username = username.trim(),
-                                        authType = authType, password = password, privateKeyPem = privateKey,
-                                        passphrase = passphrase, remoteRootDir = rootDir.trim(),
-                                    ),
-                                ) { res ->
-                                    if (run == testRun) {
-                                        draftTesting = false
-                                        draftTest = res
+                                verified { pin ->
+                                    val run = ++testRun
+                                    draftTesting = true
+                                    draftTest = null
+                                    onTestSsh(
+                                        initial.copy(
+                                            host = host.trim(), port = port ?: initial.port, username = username.trim(),
+                                            authType = authType, password = password, privateKeyPem = privateKey,
+                                            passphrase = passphrase, remoteRootDir = rootDir.trim(),
+                                            assistantHostKey = pin, assistantIds = emptySet(),
+                                        ),
+                                    ) { res ->
+                                        if (run == testRun) {
+                                            draftTesting = false
+                                            draftTest = res
+                                        }
                                     }
                                 }
                             },
@@ -465,17 +497,18 @@ fun EnvironmentsScreen(
                     }
                     for ((id, _) in localAssistants.orderedEntries()) {
                         val checked = id in authorizedAssistants
-                        val canChange = !saving && pendingAssistant == null && (checked || (validServer && credentialReady))
+                        val canChange = !saving && afterVerification == null && (checked || (validServer && credentialReady))
                         Row(
                             modifier = Modifier.fillMaxWidth()
                                 .toggleable(checked, enabled = canChange, role = Role.Checkbox) { grant ->
                                     when {
                                         !grant -> {
                                             selectedAssistants = authorizedAssistants - id
-                                            if (selectedAssistants.isEmpty()) assistantKey = null
                                         }
-                                        assistantKey.isNullOrBlank() || authorizedAssistants.isEmpty() -> pendingAssistant = id
-                                        else -> selectedAssistants = authorizedAssistants + id
+                                        else -> verified {
+                                            selectedAssistants = authorizedAssistants + id
+                                            reconnectAuthorization = false
+                                        }
                                     }
                                 }
                                 .heightIn(min = DalappSpacing.TouchTarget),
@@ -487,7 +520,7 @@ fun EnvironmentsScreen(
                         }
                     }
                     if (port == null) Text(stringResource(R.string.workspace_ssh_invalid_port), color = MaterialTheme.colorScheme.error)
-                    assistantKey?.takeIf { authorizedAssistants.isNotEmpty() }?.let { key ->
+                    assistantKey?.let { key ->
                         SelectionContainer { Text(key, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
                     }
                     Text(stringResource(R.string.devices_ssh_assistant_note), style = MaterialTheme.typography.bodySmall)
@@ -502,9 +535,9 @@ fun EnvironmentsScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = !saving && pendingAssistant == null && name.isNotBlank() && validServer && credentialReady,
+                    enabled = !saving && afterVerification == null && name.isNotBlank() && validServer && credentialReady,
                     onClick = {
-                        if (!saving && pendingAssistant == null && port != null && credentialReady) {
+                        if (!saving && afterVerification == null && port != null && credentialReady) {
                             saving = true
                             onSaveSsh(
                                 initial.copy(
@@ -517,7 +550,7 @@ fun EnvironmentsScreen(
                                     privateKeyPem = privateKey,
                                     passphrase = passphrase,
                                     remoteRootDir = rootDir.trim(),
-                                    assistantHostKey = assistantKey.takeIf { authorizedAssistants.isNotEmpty() },
+                                    assistantHostKey = assistantKey,
                                     assistantIds = if (assistantKey.isNullOrBlank()) emptySet() else authorizedAssistants,
                                 ),
                                 initial.takeIf { editingExisting },
@@ -538,17 +571,15 @@ fun EnvironmentsScreen(
             },
         )
 
-        val candidate = pendingAssistant
-        if (candidate != null && port != null) {
+        val pending = afterVerification
+        if (pending != null && port != null) {
             val verifiedHost = host.trim()
-            VerifySshHost(verifiedHost, port, dismiss = { pendingAssistant = null }) { key ->
-                if (pendingAssistant == candidate && candidate in localAssistants &&
-                    host.trim() == verifiedHost && portText.toIntOrNull() == port) {
+            VerifySshHost(verifiedHost, port, dismiss = { afterVerification = null }) { key ->
+                if (afterVerification === pending && host.trim() == verifiedHost && portText.toIntOrNull() == port) {
                     assistantKey = key
-                    selectedAssistants = setOf(candidate)
-                    reconnectAuthorization = false
+                    pending(key)
                 }
-                pendingAssistant = null
+                afterVerification = null
             }
         }
         // 放在表单之后，确保确认框叠在表单上方。

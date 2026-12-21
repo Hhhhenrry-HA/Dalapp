@@ -321,7 +321,7 @@ internal fun SshEnvironmentEntity.retainingGrants(keep: (String) -> Boolean): Ss
     val grant = assistantGrant.decodeAssistantGrant() ?: return this
     val remaining = grant.assistantIds.filterTo(sortedSetOf(), keep)
     if (remaining == grant.assistantIds) return this
-    return copy(assistantGrant = if (remaining.isEmpty()) null else Json.encodeToString(grant.copy(assistantIds = remaining)))
+    return copy(assistantGrant = Json.encodeToString(grant.copy(assistantIds = remaining)))
 }
 
 fun SshEnvironmentEntity.toDomain(): SshEnvironmentConfig {
@@ -341,7 +341,7 @@ fun SshEnvironmentEntity.toDomain(): SshEnvironmentConfig {
         assistantHostKey = grant?.hostKey,
         assistantIds = grant?.assistantIds.orEmpty(),
     )
-    return if (grant == null || config.assistantAllowed) config else config.copy(assistantHostKey = null, assistantIds = emptySet())
+    return if (grant == null || (config.hostVerified && (config.assistantIds.isEmpty() || config.assistantAllowed))) config else config.copy(assistantHostKey = null, assistantIds = emptySet())
 }
 
 fun SshEnvironmentConfig.toEntity(): SshEnvironmentEntity = SshEnvironmentEntity(
@@ -356,7 +356,7 @@ fun SshEnvironmentConfig.toEntity(): SshEnvironmentEntity = SshEnvironmentEntity
     encryptedPassphrase = SecretCipher.encrypt(passphrase),
     remoteRootDir = remoteRootDir,
     updatedAt = updatedAt,
-    assistantGrant = if (assistantAllowed) Json.encodeToString(SshAssistantGrant(
+    assistantGrant = if (hostVerified) Json.encodeToString(SshAssistantGrant(
         version = 1, hostKey = checkNotNull(assistantHostKey), assistantIds = assistantIds.toSortedSet(),
     )) else null,
 )

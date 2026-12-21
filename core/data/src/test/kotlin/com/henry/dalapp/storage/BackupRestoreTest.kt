@@ -218,7 +218,7 @@ class BackupRestoreTest {
             repo.releaseAssistantSsh(original.id)
         }
         repo.restoreFromBackup(backup)
-        assertNull(checkNotNull(db.services.sshEnvironmentDao().findById(original.id)).assistantGrant)
+        assertEquals(original.assistantHostKey, repo.observeSshEnvironments().first().single { it.id == original.id }.assistantHostKey)
         val restored = repo.observeSshEnvironments().first().single { it.id == original.id }
         assertFalse(restored.assistantAllowed)
         assertTrue(restored.assistantIds.isEmpty())
@@ -241,8 +241,7 @@ class BackupRestoreTest {
             assertEquals(manual, stored)
             assertNull(repo.reserveAssistantSsh(stored, owner))
         }
-        assertTrue(runCatching { repo.saveSshEnvironment(manual.copy(assistantHostKey = hostKey), manual) }
-            .exceptionOrNull() is IllegalArgumentException)
+
         assertTrue(runCatching { repo.saveSshEnvironment(manual.copy(assistantHostKey = "invalid", assistantIds = setOf(owner)), manual) }
             .exceptionOrNull() is IllegalArgumentException)
 
@@ -273,7 +272,13 @@ class BackupRestoreTest {
 
         repo.deleteConversation(other)
         val manual = repo.observeSshEnvironments().first().single()
-        assertEquals(remaining.copy(assistantHostKey = null, assistantIds = emptySet()), manual)
+        assertEquals(remaining.copy(assistantIds = emptySet()), manual)
+        assertFalse(manual.assistantAllowed)
+        assertTrue(manual.hostVerified)
+        for (pin in listOf(null, "SHA256:${"B".repeat(43)}")) {
+            assertTrue(runCatching { repo.saveSshEnvironment(manual.copy(assistantHostKey = pin), manual) }
+                .exceptionOrNull() is com.henry.dalapp.env.SshHostChanged)
+        }
     }
 
     @Test

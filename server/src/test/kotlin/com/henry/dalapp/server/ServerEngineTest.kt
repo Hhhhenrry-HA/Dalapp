@@ -457,7 +457,8 @@ class ServerEngineTest {
             }
             override suspend fun fetchModels(preset: ModelPreset) = emptyList<String>()
         }
-        val engine = ServerEngine(open(), backgroundScope, adapter, factory)
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(open(), worker, adapter, factory)
         val base = setup(engine)
         val mcp = McpServerConfig(id = "context-gate", name = "Context gate", url = "https://mcp.example/rpc")
         assertTrue(engine.request(base.copy(action = "mcp", itemId = mcp.id, revision = 1,
@@ -467,7 +468,8 @@ class ServerEngineTest {
         val send = create.copy(action = "send", runId = uuid(), text = "Question")
         assertTrue(engine.request(send).ok)
         try {
-            withTimeout(5_000) {
+            // Server work crosses real IO dispatchers; a virtual deadline can expire before it starts.
+            withContext(Dispatchers.Default) { withTimeout(5_000) {
                 modelStarted.await()
                 val read = create.copy(action = "chat")
                 val before = engine.request(read)
@@ -481,7 +483,7 @@ class ServerEngineTest {
                 assertEquals("not committed", after.draft?.content)
                 finishContext.complete(Unit)
                 assertNotNull(request.await().context?.estimate)
-            }
+            } }
         } finally {
             finishContext.complete(Unit)
             finishModel.complete(Unit)

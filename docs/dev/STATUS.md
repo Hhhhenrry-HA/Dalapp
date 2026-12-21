@@ -1,6 +1,12 @@
 # 当前状态
 
-最后更新于 2026-12-21（审批响应与助手列表）
+最后更新于 2026-12-21（助手状态、委托、移动表格与轻量通信）
+
+## 2026-12-21 · 助手状态与服务器通信（`dev/assistant-parity`）
+
+- 已完成[活动状态与委托交互、移动表格](DECISIONS.md#134-助手的活动与可委托性分开2026-12-21)和[原生通信桥](DECISIONS.md#135-ssh-通道不再启动中转-jvm2026-12-21)。需要用户主动在设备管理升级配对后端；不要在任务或审批未结束时切换版本。未合并、未发布、未连接或更新线上 VPS。
+- [Verify Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50814256804) 验证代码 `248d27f68a76916579d8c229197965e7bbfcadbd`：[JUnit](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50814256804/artifacts/17443636869) 124 组 728 项，错误、失败、跳过均为 0；[Debug 包](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/50814256804/artifacts/17443122969)和未签名 Release 构建成功。覆盖名单真实状态和授权撤销、自动事件隔断、列宽、发行包重启及部署互斥。
+- `ServerDistributionTest` 在 Linux runner 启动发行包内的原生桥，单次冷启动加本机 Unix 套接字首次 ping 16 ms，随后桥进程 RSS 2668 KiB。不是守护进程或整机用量，不含手机网络与 SSH 握手，未测同机旧版基线。仍需真机核对窄屏及大字体、跨设备查看审批后返回、实际 VPS 资源与端到端时延。
 
 ## 2026-12-21 · 审批响应与界面减法（`dev/assistant-parity`）
 

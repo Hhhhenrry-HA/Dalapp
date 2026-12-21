@@ -11,7 +11,7 @@ import kotlinx.serialization.json.Json
 
 /** Sequential request/reply frames per SSH exec. Only ping is public. */
 object HostWire {
-    const val VERSION = 11
+    const val VERSION = 12
     // Reserve room in the SSH frame for admission metadata and credentials.
     const val MAX_GROUP_INPUT_BYTES = 3 * 1024 * 1024
     const val MAX_WAIT_MILLIS = 12_000

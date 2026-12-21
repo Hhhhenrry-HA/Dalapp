@@ -263,6 +263,10 @@ class ImageGenClient(
     private val downloads = downloadClient?.newBuilder()?.followRedirects(false)?.followSslRedirects(false)?.build() ?: this.httpClient
     private val secureRandom = SecureRandom()
 
+    /** Use the same provider transports, but let the receiving run own its attachments. */
+    fun withImageStorage(save: (String, String, ByteArray) -> MessageAttachment): ImageGenClient =
+        ImageGenClient(httpClient = httpClient, downloadClient = downloads, saveImage = save)
+
     /** A preview owns its files until [display] exits, even if generation never returns a result. */
     suspend fun withPreview(
         config: ImageGenConfig,
@@ -689,7 +693,6 @@ class ImageGenClient(
                     put("fileNames", buildJsonArray { names.forEach { add(JsonPrimitive(it)) } })
                     put("count", JsonPrimitive(result.attachments.size))
                     put("mimeType", JsonPrimitive(result.attachment.mimeType))
-                    put("shownToUser", JsonPrimitive(true))
                     if (result.revisedPrompt.isNotBlank()) put("revisedPrompt", JsonPrimitive(result.revisedPrompt))
                 }.toString(),
                 summary = if (result.attachments.size == 1) {

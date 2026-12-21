@@ -26,7 +26,7 @@ internal class DalappConnectionPool<T : Closeable>(
     enum class Lane { RPC, CHAT, DOWNLOAD }
     private class Retired : IOException("Dalapp SSH connection was retired")
     private data class Slot(val sshId: String, val lane: Lane)
-    private class Entry<T>(val binding: Binding, val connection: T) {
+    private class Entry<T>(val binding: Binding, var connection: T?) {
         val exchange = Mutex()
         var users = 0
         var idle: Job? = null
@@ -73,18 +73,31 @@ internal class DalappConnectionPool<T : Closeable>(
             }
         }
         try {
-            replaced.forEach { it.idle?.cancel(); it.connection.close() }
-            // Queue before the failure boundary: a cancelled waiter has not touched this channel.
+            replaced.forEach { it.idle?.cancel(); it.connection?.close() }
             return entry.exchange.withLock {
                 currentCoroutineContext().ensureActive()
                 checkCurrent()
+                val connection = synchronized(guard) {
+                    checkCurrent()
+                    entry.connection ?: open(entries.values.firstOrNull { it.binding == binding && it !== entry }?.connection)
+                        .also { entry.connection = it }
+                }
                 try {
-                    val result = action(entry.connection, ::checkCurrent)
+                    val result = action(connection, ::checkCurrent)
                     checkCurrent()
                     result
-                } catch (e: Throwable) {
-                    if (e !is Retired) retire(slot, entry)
-                    throw e // Never replay a request after dispatch, even if there was no response.
+                } catch (error: Throwable) {
+                    // Keep the entry as the queue's identity, but never let a later waiter use
+                    // a channel whose response/dispatch state is unknown. It may reopen only
+                    // while this entry remains current; explicit invalidation removes the queue.
+                    val close = synchronized(guard) {
+                        if (entries[slot] === entry && entry.connection === connection) {
+                            entry.connection = null
+                            true
+                        } else false
+                    }
+                    if (close) connection.close()
+                    throw error
                 }
             }
         } finally {
@@ -115,16 +128,11 @@ internal class DalappConnectionPool<T : Closeable>(
         expired?.connection?.close()
     }
 
-    private fun retire(slot: Slot, entry: Entry<T>) {
-        val retired = synchronized(guard) { if (entries[slot] === entry) entries.remove(slot) else null }
-        retired?.let { it.idle?.cancel(); it.connection.close() }
-    }
-
     fun invalidate(matches: (Binding) -> Boolean) {
         val retired = synchronized(guard) {
             entries.filterValues { matches(it.binding) }.also { removed -> removed.keys.forEach(entries::remove) }.values
         }
-        retired.forEach { it.idle?.cancel(); it.connection.close() }
+        retired.forEach { it.idle?.cancel(); it.connection?.close() }
     }
 
     /** Reject new reads, drain started execs (which hold the remote shared flock), then deploy unpooled. */

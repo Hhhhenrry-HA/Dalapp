@@ -53,7 +53,11 @@ class GroupTurn(val input: GroupInput) {
                         sender == null -> put("owner", true)
                         else -> put("assistant", AgentJson.encodeToJsonElement(sender))
                     }
-                    if (!delivered) put("text", event.text)
+                    if (!delivered) {
+                        put("text", event.text)
+                        val transcripts = event.publicVoiceTranscripts()
+                        if (transcripts.isNotEmpty()) put("voiceTranscripts", AgentJson.encodeToJsonElement(transcripts))
+                    }
                     if (event.mentions.isNotEmpty()) put("mentions", AgentJson.encodeToJsonElement(event.mentions))
                     event.replyTo?.let { put("replyTo", it) }
                     if (event.attachmentNames.isNotEmpty()) put("filenamesOnly", AgentJson.encodeToJsonElement(event.attachmentNames))
@@ -128,9 +132,17 @@ class GroupTurn(val input: GroupInput) {
         }
     }
 
+    /** Local work may contain several turns at the same history anchor. Only recover this question. */
+    fun recoverMedia(work: List<GroupWork>): GroupOutput? {
+        val records = work.singleOrNull { batch -> batch.records.any { it.id == question.id } }?.records ?: return null
+        val start = records.indexOfFirst { it.id == question.id }
+        val rows = records.drop(start + 1).takeWhile { !it.id.startsWith(TURN) }
+        return recoveredGroupOutput(rows)?.copy(replyTo = trigger.id)
+    }
+
     fun result(produced: List<AgentMessage>): GroupOutput {
         // Never publish workspace previews, reference images or attachments from private tools.
-        val media = produced.flatMap { it.groupMedia() }.distinctBy { it.id }
+        val media = recoveredGroupOutput(produced)?.attachments.orEmpty()
         outgoing?.let { return it.copy(attachments = media) }
         val final = produced.last()
         if (final.role == MessageRole.TOOL && media.isNotEmpty()) return GroupOutput("", emptyList(), trigger.id, media)
@@ -142,7 +154,12 @@ class GroupTurn(val input: GroupInput) {
 internal fun AgentMessage.forGroupReplay() = if (toolName == IMAGE_GENERATE_TOOL_NAME && attachments.isNotEmpty())
     copy(optionalImages = true) else this
 
-internal fun AgentMessage.groupMedia(): List<MessageAttachment> {
+fun recoveredGroupOutput(records: List<AgentMessage>): GroupOutput? {
+    val media = records.flatMap { it.groupMedia() }.distinctBy { it.id }
+    return if (media.isEmpty()) null else GroupOutput("", emptyList(), attachments = media)
+}
+
+fun AgentMessage.groupMedia(): List<MessageAttachment> {
     if (role != MessageRole.TOOL || toolStatus != ToolOutcomeStatus.SUCCEEDED) return emptyList()
     return when (toolName) {
         IMAGE_GENERATE_TOOL_NAME -> attachments.filter { it.kind == AttachmentKind.IMAGE }

@@ -11,6 +11,18 @@ class GroupRoundsTest {
     private val question = GroupEvent(text = "?", mentions = listOf(a.id, b.id))
     private val thread = GroupThread("group", listOf(GroupEvent(profile = GroupProfile("G", listOf(a,b))), question))
 
+    @Test fun recoveryRequiresConfirmationAndCannotPublishDraftOrWakePeers() = runBlocking {
+        val file = MessageAttachment(name = "voice.mp3", mimeType = "audio/mpeg", localPath = "", transcript = "Hi")
+        val partial = GroupOutput("draft", listOf(b.id), "other", listOf(file))
+        assertNull(confirmGroupMedia(partial, question.id) { false })
+        val approved = confirmGroupMedia(partial, question.id) { card ->
+            assertTrue(card.recovering)
+            assertEquals(file.name, card.arguments)
+            true
+        }
+        assertEquals(GroupOutput("", emptyList(), question.id, listOf(file)), approved)
+    }
+
     @Test fun stopSuppressesWakeBeforeAndAfterCommitButDoesNotStopASeparateSend() = runBlocking {
         val old = GroupSendAdmission()
         val inFlight = GroupSendAdmission()
@@ -22,6 +34,23 @@ class GroupRoundsTest {
         assertEquals(0, wakes)
         new.afterCommit({}) { wakes++ }
         assertEquals(1, wakes)
+    }
+
+    @Test fun firstMentionCanBeStoppedWhileItsMessageIsWaitingToCommit() = runBlocking {
+        val admission = GroupSendAdmission()
+        val writing = GroupActivity(admitting = true)
+        val committed = CompletableDeferred<Unit>()
+        var wokeAssistant = false
+        assertTrue(writing.canStop)
+        val send = launch {
+            committed.await()
+            admission.afterCommit(waitForLane = {}) { wokeAssistant = true }
+        }
+        admission.stop()
+        committed.complete(Unit)
+        send.join()
+        assertFalse(wokeAssistant)
+        assertFalse(writing.copy(admitting = false).canStop)
     }
 
     @Test fun peerWorkKeepsCpuAwakeWithoutHidingAnApprovalNotice() {

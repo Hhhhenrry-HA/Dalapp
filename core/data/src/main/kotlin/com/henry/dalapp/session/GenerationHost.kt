@@ -15,7 +15,8 @@ data class GenerationProgress(
  * while the originating run is still attached. The conversation exists before submission.
  */
 interface GenerationHost {
-    suspend fun <T> run(progress: GenerationProgress, block: suspend () -> T): T
+    /** [requestStop] may cancel the work while keeping its foreground operation alive for cleanup. */
+    suspend fun <T> run(progress: GenerationProgress, requestStop: (() -> Unit)? = null, block: suspend () -> T): T
     fun update(progress: GenerationProgress)
 }
 

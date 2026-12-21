@@ -108,6 +108,11 @@ internal class RemoteGroup(private val fleet: HostFleet, private val store: Grou
                     token = ""
                 }
                 "FAILED", "STOPPED", "INTERRUPTED" -> {
+                    val media = state.groupOutput
+                    if (!run.stopping && state.status != "STOPPED" && media != null && media.attachments.isNotEmpty() &&
+                        media.attachments.all { it.isGroupMediaDescriptor() }) {
+                        return confirmGroupMedia(media, run.triggerId, ask)
+                    }
                     store.forget(run.runId)
                     if (run.stopping) return null
                     throw GroupIssue("服务器上的任务未完成，请核对已执行的操作。")

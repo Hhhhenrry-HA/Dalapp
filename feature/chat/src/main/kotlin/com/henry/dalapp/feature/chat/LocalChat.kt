@@ -2,6 +2,7 @@ package com.henry.dalapp.feature.chat
 import android.net.Uri
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupTurn
+import com.henry.dalapp.storage.PendingGroupRun
 import com.henry.dalapp.agent.GroupOutput
 import com.henry.dalapp.agent.ContextBudget
 import com.henry.dalapp.session.TaskAlerts
@@ -889,7 +890,7 @@ class LocalChat(
             addAll(webTools.createTools { turn?.continuation?.execution?.webSearch ?: settings.value.webSearch })
             if (currentSettings.imageGen.provider != ImageGenProvider.NONE) {
                 add(
-                    imageGen.createTool(
+                    imageGen.withImageStorage(snapshots::saveGeneratedImage).createTool(
                         configProvider = { turn?.continuation?.execution?.imageGen ?: settings.value.imageGen },
                         conversationImagesProvider = { conversationImages.toList() },
                     ),
@@ -900,7 +901,7 @@ class LocalChat(
     )
 
     /** The group owns the transcript. Reuse this assistant's capabilities, never its private chat. */
-    private suspend fun runGroupMember(input: GroupInput, approvals: ApprovalRequester, draft: (String) -> Unit,
+    private suspend fun runGroupMember(input: GroupInput, delivery: PendingGroupRun, approvals: ApprovalRequester, draft: (String) -> Unit,
         compacting: (Boolean) -> Unit,
     ): GroupOutput {
         val group = GroupTurn(input)
@@ -917,7 +918,7 @@ class LocalChat(
         val env = environments.forStoredTurn(owner)
         val snapshots = WorkspaceImageSnapshot(repo.attachmentStore)
         suspend fun save(message: AgentMessage) = withContext(NonCancellable) {
-            repo.groups.record(id, owner, anchor, message)
+            repo.groups.record(id, owner, anchor, message, delivery)
         }
         try {
             val persona = persona(owner)

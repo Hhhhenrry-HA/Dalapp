@@ -107,6 +107,39 @@ class GenerationServiceTest {
         assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
     }
 
+    @Test fun groupNoticeStopsAnsweringButKeepsForegroundUntilRemoteStopIsConfirmed() = runTest {
+        val owner = "group:remote-stop"
+        val answer = CompletableDeferred<Unit>()
+        val stopRecorded = CompletableDeferred<Unit>()
+        val confirmed = CompletableDeferred<Unit>()
+        val job = backgroundScope.launch(Dispatchers.Main) {
+            host.run(GenerationProgress(owner), requestStop = {
+                host.update(GenerationProgress(owner))
+                answer.complete(Unit)
+            }) {
+                answer.await()
+                stopRecorded.complete(Unit)
+                confirmed.await()
+            }
+        }
+        val service = start()
+        host.update(GenerationProgress(owner, GenerationPhase.APPROVAL))
+        assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
+        service.onStartCommand(stopIntent(shadowOf(service).lastForegroundNotification), 0, 2)
+        runCurrent()
+        assertTrue(stopRecorded.isCompleted)
+        assertTrue(job.isActive)
+        assertTrue(host.attachedTo(service))
+        assertTrue(ShadowPowerManager.getLatestWakeLock().isHeld)
+        confirmed.complete(Unit)
+        job.join()
+        runCurrent()
+        assertFalse(job.isCancelled)
+        assertFalse(host.attachedTo(service))
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertFalse(ShadowPowerManager.getLatestWakeLock().isHeld)
+    }
+
     @Test fun foregroundResultsAreNotReplayedAndReturningClearsOnlyTheOpenedChat() {
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         alerts.setEnabled(true)

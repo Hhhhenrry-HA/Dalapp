@@ -110,7 +110,7 @@ class DalappConnectionPoolTest {
         assertSame(first, pool.use(device, download, ::Transport) { transport, _ -> transport })
     }
 
-    @Test fun cancellingTheActiveExchangeRetiresItsChannelWithoutDispatchingQueuedWorkOnIt() = runTest {
+    @Test fun cancellingTheActiveExchangeRebindsAQueuedRequestBeforeDispatch() = runTest {
         val pool = DalappConnectionPool<Transport>(backgroundScope)
         val started = CompletableDeferred<Transport>()
         val active = async {
@@ -120,18 +120,44 @@ class DalappConnectionPoolTest {
             }
         }
         val first = started.await()
-        var dispatched = false
+        var dispatched = 0
         val waiter = async {
-            runCatching {
-                pool.use(device, chat, ::Transport) { _, _ -> dispatched = true }
+            pool.use(device, chat, ::Transport) { transport, _ ->
+                dispatched++
+                transport
             }
         }
         testScheduler.runCurrent()
         active.cancelAndJoin()
+        val rebound = waiter.await()
         assertTrue(first.closed)
+        assertEquals(1, dispatched)
+        assertNotSame(first, rebound)
+        assertSame(rebound, pool.use(device, chat, ::Transport) { transport, _ -> transport })
+    }
+
+    @Test fun explicitInvalidationRejectsAQueuedRequestInsteadOfRebindingIt() = runTest {
+        val pool = DalappConnectionPool<Transport>(backgroundScope)
+        val started = CompletableDeferred<Transport>()
+        val release = CompletableDeferred<Unit>()
+        val active = async {
+            runCatching {
+                pool.use(device, chat, ::Transport) { transport, _ ->
+                    started.complete(transport)
+                    release.await()
+                }
+            }
+        }
+        started.await()
+        val waiter = async {
+            runCatching { pool.use(device, chat, ::Transport) { _, _ -> error("must not dispatch") } }
+        }
+        testScheduler.runCurrent()
+        pool.invalidate { it.sshId == device.sshId }
+        release.complete(Unit)
+        val activeResult = active.await()
+        assertTrue(activeResult.exceptionOrNull() is IOException)
         assertTrue(waiter.await().exceptionOrNull() is IOException)
-        assertFalse(dispatched)
-        assertNotSame(first, pool.use(device, chat, ::Transport) { transport, _ -> transport })
     }
 
     @Test fun longChatDoesNotQueueWritesAndOldChatCannotEscapeRetirement() = runTest {

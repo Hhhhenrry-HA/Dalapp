@@ -4,15 +4,28 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import com.henry.dalapp.agent.AttachmentKind
+import com.henry.dalapp.agent.ImageGenClient
+import com.henry.dalapp.agent.ImageGenConfig
+import com.henry.dalapp.agent.ImageGenProvider
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.env.ImageSnapshot
 import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.storage.AttachmentStore
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -27,6 +40,9 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 @RunWith(RobolectricTestRunner::class)
@@ -116,6 +132,57 @@ class WorkspaceImageSnapshotTest {
         assertTrue(task.isCancelled)
         assertEquals(listOf(owned(store, committed)), store.root.listFiles().orEmpty().toList())
         assertArrayEquals(source.readBytes(), owned(store, committed).readBytes())
+    }
+
+    @Test fun `cancelling a multi-image generation discards the partial batch but keeps images with receipts`() = runBlocking {
+        val store = AttachmentStore(temporary.newFolder("generated"))
+        val snapshots = WorkspaceImageSnapshot(store)
+        val png = encode(12, 10, Bitmap.CompressFormat.PNG) { eraseColor(Color.GREEN) }
+        val committed = snapshots.saveGeneratedImage("committed.png", "image/png", png)
+        snapshots.receiptStored(listOf(committed))
+
+        val secondStarted = CompletableDeferred<Unit>()
+        val cancelled = CountDownLatch(1)
+        val http = OkHttpClient.Builder().eventListener(object : EventListener() {
+            override fun canceled(call: Call) { cancelled.countDown() }
+        }).addInterceptor { chain ->
+            val request = chain.request()
+            val body = when (request.url.encodedPath) {
+                "/prompt" -> """{"prompt_id":"fixture"}""".toResponseBody()
+                "/history" -> """{"fixture":{"outputs":{"5":{"images":[{"filename":"first.png"},{"filename":"second.png"}]}}}}""".toResponseBody()
+                "/view" -> {
+                    if (request.url.queryParameter("filename") == "second.png") {
+                        secondStarted.complete(Unit)
+                        check(cancelled.await(5, TimeUnit.SECONDS)) { "Second download was not cancelled" }
+                        throw IOException("cancelled fixture")
+                    }
+                    png.toResponseBody()
+                }
+                else -> error("Unexpected image request")
+            }
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(body).build()
+        }.build()
+        val generator = ImageGenClient(store.root, http).withImageStorage(snapshots::saveGeneratedImage)
+        val config = ImageGenConfig(provider = ImageGenProvider.COMFLY, baseUrl = "https://image-fixture.invalid",
+            comflyWorkflowJson = """{"1":{"inputs":{"text":""}},"3":{"inputs":{"seed":1}},
+                "4":{"inputs":{"width":512,"height":512}},"5":{"inputs":{}}}""")
+        val work = launch {
+            try {
+                generator.generate(config, "sample")
+                error("An incomplete batch must not produce a result")
+            } finally {
+                snapshots.discardPending()
+            }
+        }
+        withTimeout(5_000) { secondStarted.await() }
+        try {
+            assertEquals(2, store.root.listFiles().orEmpty().size)
+        } finally {
+            withTimeout(5_000) { work.cancelAndJoin() }
+        }
+        assertTrue(work.isCancelled)
+        assertEquals(listOf(owned(store, committed)), store.root.listFiles().orEmpty().toList())
+        assertArrayEquals(png, owned(store, committed).readBytes())
     }
 
     @Test fun `animated GIF is sent as the first frame with matching MIME`() {

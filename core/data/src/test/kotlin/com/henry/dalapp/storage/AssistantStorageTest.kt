@@ -597,6 +597,34 @@ class AssistantStorageTest {
         assertFalse(restoredCommon.exists())
     }
 
+    @Test fun inaccessibleGroupDownloadDoesNotPreventStorageOpeningOrCleaningOtherFragments() = runTest {
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        val member = GroupMember(HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString()).key, "A", "VPS")
+        val partial = withFileRepository(root) { repo ->
+            repo.openStorage()
+            val group = repo.groups.create(GroupProfile("G", listOf(member)))
+            val trigger = GroupEvent(text = "Draw", mentions = listOf(member.id))
+            repo.groups.append(group, trigger)
+            val run = PendingGroupRun(group, member.id, UUID.randomUUID().toString(), trigger.id)
+            repo.groups.track(run)
+            val prefix = "group-${run.runId}_"
+            val blocked = File(repo.attachmentStore.root, "${prefix}blocked").apply {
+                check(mkdir())
+                resolve("content").writeText("not an empty directory")
+            }
+            val removable = File(repo.attachmentStore.root, "${prefix}partial.png").apply { writeBytes(byteArrayOf(1)) }
+            Triple(run, blocked, removable)
+        }
+        val (run, blocked, removable) = partial
+        withFileRepository(root) { repo ->
+            repo.openStorage()
+            assertTrue(blocked.resolve("content").isFile)
+            assertFalse(removable.exists())
+            assertEquals(listOf(run), repo.groups.pending())
+            assertNotNull(repo.groups.get(run.groupId))
+        }
+    }
+
     @Test fun failedGroupMediaDownloadCanResumeAfterRestartWithoutPartialPublication() = runTest {
         val root = context.cacheDir.resolve(UUID.randomUUID().toString())
         val member = GroupMember(HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString()).key, "A", "VPS")
@@ -637,6 +665,52 @@ class AssistantStorageTest {
             files.forEach { assertArrayEquals(data, it.readBytes()) }
             repo.groups.delete(run.groupId)
             assertTrue(files.none { it.exists() })
+        }
+    }
+
+    @Test fun localGroupMediaIsRecoverableAfterProcessDeathAndStopsWithoutAnRpc() = runTest {
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        val member = GroupMember("phone", "A", "Phone")
+        val trigger = GroupEvent(text = "Draw", mentions = listOf(member.id))
+        val run = withFileRepository(root) { repo ->
+            repo.openStorage()
+            val id = repo.groups.create(GroupProfile("G", listOf(member)))
+            repo.groups.append(id, trigger)
+            val pending = PendingGroupRun(id, member.id, UUID.randomUUID().toString(), trigger.id)
+            val turn = com.henry.dalapp.agent.GroupTurn(com.henry.dalapp.agent.GroupInput(repo.groups.get(id)!!, member.id, trigger.id))
+            repo.groups.record(id, member.id, trigger.id, turn.question, pending)
+            val file = repo.attachmentStore.fileFor("picture.png").apply { writeBytes(byteArrayOf(1, 2)) }
+            val picture = MessageAttachment(name = file.name, mimeType = "image/png", localPath = file.path, kind = AttachmentKind.IMAGE)
+            val row = AgentMessage(role = MessageRole.TOOL, toolName = com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME,
+                toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(picture))
+            repo.groups.record(id, member.id, trigger.id, row.copy(id = "preview", toolName = "read_image"), pending)
+            assertTrue(repo.groups.pending().isEmpty())
+            repo.groups.record(id, member.id, trigger.id, row, pending)
+            assertEquals(trigger, repo.groups.get(id)!!.events.last())
+            pending
+        }
+        withFileRepository(root) { repo ->
+            repo.openStorage()
+            assertEquals(run, repo.groups.pending().single())
+            val thread = repo.groups.get(run.groupId)!!
+            val turn = com.henry.dalapp.agent.GroupTurn(com.henry.dalapp.agent.GroupInput(thread, member.id, trigger.id))
+            val media = checkNotNull(turn.recoverMedia(repo.groups.work(run.groupId, member.id)))
+            assertEquals("picture.png", media.attachments.single().name)
+            val event = GroupEvent(id = run.runId, sender = member, triggerId = trigger.id, attachments = media.attachments)
+            repo.groups.publishLocal(run, event)
+            assertTrue(repo.groups.pending().isEmpty())
+            assertEquals(event, repo.groups.get(run.groupId)!!.events.last())
+            val next = trigger.copy(id = UUID.randomUUID().toString())
+            repo.groups.append(run.groupId, next)
+            val interrupted = run.copy(runId = UUID.randomUUID().toString(), triggerId = next.id)
+            repo.groups.record(run.groupId, member.id, next.id, AgentMessage(role = MessageRole.TOOL,
+                toolName = com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME, toolStatus = ToolOutcomeStatus.SUCCEEDED,
+                attachments = media.attachments), interrupted)
+            assertEquals(interrupted, repo.groups.pending().single())
+            assertTrue(repo.groups.stopPending(run.groupId).isEmpty())
+            assertTrue(repo.groups.pending().isEmpty())
+            assertTrue(runCatching { repo.groups.publishLocal(interrupted, event.copy(id = interrupted.runId, triggerId = next.id)) }.isFailure)
+            assertEquals(next, repo.groups.get(run.groupId)!!.events.last())
         }
     }
 

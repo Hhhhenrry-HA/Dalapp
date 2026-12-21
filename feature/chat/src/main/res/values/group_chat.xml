@@ -50,6 +50,9 @@
     <string name="group_reconnect">重新核对</string>
     <string name="group_approval">%1$s 在「%2$s」请求批准</string>
 
+    <string name="group_recover_media">回复中断了。要把已经生成的文件发到群里吗？不会重新生成。其他操作请另行核对。</string>
+    <string name="group_skip_media">不发送</string>
+    <string name="group_publish_media">发到群里</string>
     <string name="group_approve">批准</string>
     <string name="group_deny">拒绝</string>
 </resources>

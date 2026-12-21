@@ -11,12 +11,17 @@ import com.henry.dalapp.agent.GroupThread
 import com.henry.dalapp.agent.GroupWork
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.groupMedia
+import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.host.HostFileChunk
 import com.henry.dalapp.host.HostFileRequest
 import com.henry.dalapp.host.copyTo
 import com.henry.dalapp.host.hostedMediaExtension
 import com.henry.dalapp.host.isGroupMediaDescriptor
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.util.logging.Logger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -59,7 +64,7 @@ data class GroupBackupItem(
 @Serializable
 data class GroupWorkRecord(val after: String, val message: AgentMessage)
 
-/** Admission/stop reconciliation, not a runnable turn and not portable to another installation. */
+/** Remote admission or a local media receipt awaiting publication. Never replay a model call. */
 @Serializable
 data class PendingGroupRun(
     val groupId: String,
@@ -118,9 +123,23 @@ class GroupStore internal constructor(
     internal suspend fun discardInterruptedDownloadsLocked() {
         val pending = readPending().mapTo(hashSetOf()) { it.runId }
         if (pending.isEmpty()) return
-        for (file in attachments.root.listFiles().orEmpty()) {
-            if (file.name.startsWith("group-") && file.name.removePrefix("group-").substringBefore('_') in pending) {
-                java.nio.file.Files.deleteIfExists(file.toPath())
+        val files = try {
+            attachments.root.listFiles()
+        } catch (_: SecurityException) {
+            null
+        }
+        if (files == null) {
+            Logger.getLogger(GroupStore::class.java.name).warning("Could not list interrupted group downloads")
+            return
+        }
+        for (file in files) {
+            if (!file.name.startsWith("group-") || file.name.removePrefix("group-").substringBefore('_') !in pending) continue
+            try {
+                Files.deleteIfExists(file.toPath())
+            } catch (e: IOException) {
+                Logger.getLogger(GroupStore::class.java.name).warning("Could not discard interrupted group download (${e.javaClass.simpleName})")
+            } catch (e: SecurityException) {
+                Logger.getLogger(GroupStore::class.java.name).warning("Could not discard interrupted group download (${e.javaClass.simpleName})")
             }
         }
     }
@@ -184,7 +203,8 @@ class GroupStore internal constructor(
         }
     }
 
-    suspend fun record(id: String, memberId: String, after: String, message: AgentMessage): Unit = writes.withLock {
+    suspend fun record(id: String, memberId: String, after: String, message: AgentMessage,
+                       localRun: PendingGroupRun? = null): Unit = writes.withLock {
         val history = requireEvents(publicJournal(id))
         val anchor = history.indexOfFirst { it.id == after }
         require(anchor >= 0 && message.id.isNotBlank())
@@ -199,6 +219,20 @@ class GroupStore internal constructor(
         db.withTransaction {
             if (dao.findById(journal) == null) dao.upsert(ConversationEntity(id = journal, title = ""))
             dao.appendToHistory(journal, committed.row(journal, 0))
+            if (localRun != null && message.groupMedia().isNotEmpty()) {
+                require(localRun.groupId == id && localRun.memberId == memberId && HostedId.parse(memberId) == null)
+                trackLocked(localRun)
+            }
+        }
+    }
+
+    suspend fun publishLocal(run: PendingGroupRun, event: GroupEvent) = writes.withLock {
+        require(HostedId.parse(run.memberId) == null && !run.stopping && run.runId == event.id &&
+            run.memberId == event.sender?.id && run.triggerId == event.triggerId)
+        db.withTransaction {
+            if (event.attachments.isNotEmpty()) check(run in readPending())
+            appendLocked(run.groupId, event)
+            dao.deleteMessages(PENDING, listOf(PENDING + run.runId))
         }
     }
 
@@ -215,18 +249,24 @@ class GroupStore internal constructor(
         if (pending.any { !it.stopping }) db.withTransaction {
             val rows = dao.getMessages(PENDING).associateBy { it.id }
             for (run in pending) if (!run.stopping) {
+                if (HostedId.parse(run.memberId) == null) {
+                    dao.deleteMessages(PENDING, listOf(PENDING + run.runId))
+                    continue
+                }
                 val stored = rows.getValue(PENDING + run.runId)
                 dao.upsertMessage(stored.copy(content = AgentJson.encodeToString(run.copy(stopping = true))))
             }
         }
-        pending.map { it.copy(stopping = true) }
+        pending.filter { HostedId.parse(it.memberId) != null }.map { it.copy(stopping = true) }
     }
 
-    suspend fun track(run: PendingGroupRun): Unit = writes.withLock {
+    suspend fun track(run: PendingGroupRun): Unit = writes.withLock { trackLocked(run) }
+
+    private suspend fun trackLocked(run: PendingGroupRun) {
         require(run.runId.isNotBlank() && !run.stopping)
         val pending = readPending()
         val prior = pending.firstOrNull { it.runId == run.runId }
-        if (prior == run) return@withLock
+        if (prior == run) return
         require(prior == null) { "Remote run ID already used" }
         check(pending.none { it.groupId == run.groupId && it.memberId == run.memberId }) {
             "Member already has an unconfirmed run in this group"
@@ -267,7 +307,7 @@ class GroupStore internal constructor(
         if (items.isEmpty()) return
         val pendingGroups = readPending().mapTo(hashSetOf()) { it.groupId }
         if (items.any { it.id in pendingGroups }) {
-            throw BackupRestoreBusyException("该群有尚未确认结束的服务器运行，暂时无法恢复。")
+            throw BackupRestoreBusyException("该群还有待核对的回复，暂时无法恢复。")
         }
         for (item in items) {
             for (journal in listOf(publicJournal(item.id)) + item.work.keys.map { workJournal(item.id, it) }) {

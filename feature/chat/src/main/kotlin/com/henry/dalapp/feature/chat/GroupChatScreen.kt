@@ -60,6 +60,7 @@ import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupMember
 import com.henry.dalapp.agent.GroupThread
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.publicVoiceTranscripts
 import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.ui.components.ComposerAttachmentStrip
 import kotlinx.coroutines.CancellationException
@@ -238,7 +239,7 @@ fun GroupChatScreen(
             )
         }
     }
-    val editable = activity?.let { it.responders.isEmpty() && it.waiting.isEmpty() && !it.canReconnect } ?: true
+    val editable = activity?.canStop != true
     if (settings) GroupProfileDialog(candidates, profile, { settings = false }, { next ->
         if (next != profile) groups.update(thread.id, next)
         settings = false
@@ -325,10 +326,25 @@ private fun GroupTranscript(
     }
 }
 
-@Composable
-private fun groupExcerpt(event: GroupEvent): String = event.text.ifBlank {
-    stringResource(R.string.group_file_summary, event.attachments.size)
+internal fun GroupEvent.groupExcerptText(): String? = text.takeIf(String::isNotBlank)
+    ?: publicVoiceTranscripts().firstOrNull()
+
+/** Returns the matching text itself when the match is not in the written body. */
+internal fun GroupEvent.groupSearchExcerpt(keyword: String): String? {
+    if (profile != null || keyword.isBlank()) return null
+    fun String.matches() = contains(keyword, ignoreCase = true)
+    return when {
+        text.matches() -> text
+        else -> publicVoiceTranscripts().firstOrNull { it.matches() }
+            ?: if (sender?.name?.matches() == true || attachments.any { it.name.matches() }) {
+                groupExcerptText().orEmpty()
+            } else null
+    }
 }
+
+@Composable
+private fun groupExcerpt(event: GroupEvent): String = event.groupExcerptText()
+    ?: stringResource(R.string.group_file_summary, event.attachments.size)
 
 @Composable
 private fun GroupSearch(
@@ -337,10 +353,8 @@ private fun GroupSearch(
 ) {
     val matches = remember(events, query) {
         val keyword = query.trim()
-        if (keyword.isEmpty()) emptyList() else events.withIndex().filter { (_, event) ->
-            event.profile == null && (event.text.contains(keyword, ignoreCase = true) ||
-                event.sender?.name?.contains(keyword, ignoreCase = true) == true ||
-                event.attachments.any { it.name.contains(keyword, ignoreCase = true) })
+        events.mapIndexedNotNull { index, event ->
+            event.groupSearchExcerpt(keyword)?.let { Triple(index, event, it) }
         }.asReversed()
     }
     Column(modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
@@ -353,10 +367,10 @@ private fun GroupSearch(
             if (query.isNotBlank() && matches.isEmpty()) item {
                 Text(stringResource(R.string.group_search_empty), Modifier.padding(12.dp))
             }
-            items(matches, key = { it.value.id }) { (index, event) ->
+            items(matches, key = { it.second.id }) { (index, event, excerpt) ->
                 Column(Modifier.fillMaxWidth().clickable { onResult(index) }.padding(12.dp)) {
                     Text(event.sender?.name ?: stringResource(R.string.group_owner), style = MaterialTheme.typography.labelLarge)
-                    Text(groupExcerpt(event), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(excerpt.ifBlank { groupExcerpt(event) }, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 HorizontalDivider()
             }
@@ -376,7 +390,7 @@ private fun GroupRunStatus(
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
         activity.error?.let { Text(it, Modifier.heightIn(max = 80.dp).verticalScroll(rememberScrollState()), color = MaterialTheme.colorScheme.error) }
         if (activity.canReconnect) TextButton(onClick = onReconnect) { Text(stringResource(R.string.group_reconnect)) }
-        if (active.isNotEmpty() || waiting.isNotEmpty() || activity.canReconnect) {
+        if (activity.canStop) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     if (active.isNotEmpty()) Text(when {
@@ -407,17 +421,18 @@ private fun GroupRunStatus(
             Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stringResource(R.string.group_approval, stringResource(R.string.group_sender_at_device, member.name, member.device), title),
                     style = MaterialTheme.typography.titleSmall)
-                Text(approval.tool, style = MaterialTheme.typography.labelLarge)
+                Text(if (approval.recovering) stringResource(R.string.group_recover_media) else approval.tool,
+                    style = MaterialTheme.typography.labelLarge)
                 SelectionContainer {
                     Text(approval.arguments, Modifier.fillMaxWidth().heightIn(max = 128.dp).verticalScroll(rememberScrollState()))
                 }
                 var submitted by remember(approval.id, activity.error) { mutableStateOf(false) }
                 Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                     TextButton(enabled = !submitted, onClick = { submitted = true; onApprove(approval.id, false) }) {
-                        Text(stringResource(R.string.group_deny))
+                        Text(stringResource(if (approval.recovering) R.string.group_skip_media else R.string.group_deny))
                     }
                     Button(enabled = !submitted, onClick = { submitted = true; onApprove(approval.id, true) }) {
-                        Text(stringResource(R.string.group_approve))
+                        Text(stringResource(if (approval.recovering) R.string.group_publish_media else R.string.group_approve))
                     }
                 }
             }

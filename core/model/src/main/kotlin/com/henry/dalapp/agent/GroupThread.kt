@@ -23,7 +23,18 @@ data class GroupEvent(
     val attachments: List<MessageAttachment> = emptyList(),
     val attachmentNames: List<String> = emptyList(),
     val triggerId: String? = null,
+    /** Public voice text in the VPS projection, where the attachments themselves are absent. */
+    val voiceTranscripts: List<String> = emptyList(),
 )
+
+fun GroupEvent.publicVoiceTranscripts(): List<String> = when {
+    sender == null || profile != null -> emptyList()
+    attachments.isEmpty() -> voiceTranscripts
+    else -> attachments.mapNotNull { file ->
+        file.transcript.takeIf { it.isNotBlank() && file.kind == AttachmentKind.BINARY &&
+            (file.mimeType == "audio/mpeg" || file.mimeType == "audio/wav") }
+    }.distinct()
+}
 
 @Serializable
 data class GroupThread(val id: String, val events: List<GroupEvent>) {
@@ -38,7 +49,7 @@ data class GroupWork(val after: String, val records: List<AgentMessage>)
 data class GroupInput(val thread: GroupThread, val memberId: String, val triggerId: String) {
     fun forServer() = copy(thread = thread.copy(events = thread.events.map { event ->
         if (event.attachments.isEmpty()) event else event.copy(attachments = emptyList(),
-            attachmentNames = event.attachments.map { it.name })
+            attachmentNames = event.attachments.map { it.name }, voiceTranscripts = event.publicVoiceTranscripts())
     }))
 }
 
@@ -66,6 +77,9 @@ class GroupHistory {
         val profile = event.profile
         val sender = event.sender
         val trigger = event.triggerId
+        val transcripts = event.voiceTranscripts
+        if (transcripts.isNotEmpty() && (profile != null || sender == null || event.attachments.isNotEmpty() ||
+                event.attachmentNames.isEmpty() || transcripts.any(String::isBlank) || transcripts.toSet().size != transcripts.size)) return false
         if (profile != null) {
             if (!profile.isValid() || sender != null || trigger != null || event.text.isNotEmpty() ||
                 event.mentions.isNotEmpty() || event.replyTo != null || event.attachments.isNotEmpty() ||

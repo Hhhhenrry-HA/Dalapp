@@ -24,7 +24,7 @@ internal class GenerationServiceHost(context: Context) : GenerationHost {
 
     init { GenerationService.clearOperationNotices(app) }
 
-    internal class Work(var progress: GenerationProgress, val job: Job) {
+    internal class Work(var progress: GenerationProgress, val job: Job, val requestStop: (() -> Unit)?) {
         val id: String = UUID.randomUUID().toString()
         val ready = CompletableDeferred<Unit>()
     }
@@ -33,7 +33,7 @@ internal class GenerationServiceHost(context: Context) : GenerationHost {
     fun activeWork(): List<Work> = operations.values.toList()
     fun attachedTo(instance: GenerationService): Boolean = service === instance
 
-    override suspend fun <T> run(progress: GenerationProgress, block: suspend () -> T): T {
+    override suspend fun <T> run(progress: GenerationProgress, requestStop: (() -> Unit)?, block: suspend () -> T): T {
         var registered: Work? = null
         try {
             return coroutineScope {
@@ -41,7 +41,7 @@ internal class GenerationServiceHost(context: Context) : GenerationHost {
                 check(operations.values.none { it.progress.conversationId == progress.conversationId }) {
                     "A foreground operation already owns this conversation"
                 }
-                val work = Work(progress, currentCoroutineContext().job)
+                val work = Work(progress, currentCoroutineContext().job, requestStop)
                 registered = work
                 operations[work.id] = work
                 val attached = service
@@ -96,7 +96,9 @@ internal class GenerationServiceHost(context: Context) : GenerationHost {
 
     fun cancel(instance: GenerationService, operationId: String?) {
         if (operationId != null && attachedTo(instance)) {
-            operations[operationId]?.job?.cancel(com.henry.dalapp.session.GenerationStopped())
+            val work = operations[operationId] ?: return
+            if (work.requestStop != null) work.requestStop.invoke()
+            else work.job.cancel(com.henry.dalapp.session.GenerationStopped())
         }
     }
 

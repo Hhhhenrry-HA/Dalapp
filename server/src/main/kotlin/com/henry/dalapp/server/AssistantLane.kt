@@ -282,7 +282,8 @@ internal class AssistantLane(
             val active = current.active?.takeIf { it.id == req.runId }
             val run = (active ?: store.runState(id, req.runId))?.takeIf { it.groupId == req.groupId }
                 ?: return error("NOT_FOUND")
-            HostReply(true, run = run, changeToken = changes.value, draft = if (active != null) draft?.displayDraft() else null)
+            HostReply(true, run = store.withRecoverableMedia(id, run), changeToken = changes.value,
+                draft = if (active != null) draft?.displayDraft() else null)
         }
     }
 

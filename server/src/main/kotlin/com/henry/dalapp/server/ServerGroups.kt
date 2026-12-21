@@ -2,6 +2,8 @@ package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupOutput
+import com.henry.dalapp.agent.recoveredGroupOutput
+import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostWire
 import com.henry.dalapp.host.isGroupMediaDescriptor
 import com.henry.dalapp.host.contentDigest
@@ -32,6 +34,15 @@ internal fun GroupOutput.validFor(input: GroupInput): Boolean {
         mentions.all { it != input.memberId && it in members } &&
         (replyTo == null || input.thread.events.any { it.id == replyTo }) &&
         HostWire.json.encodeToString(this).encodeToByteArray().size <= MAX_GROUP_OUTPUT_BYTES
+}
+
+internal fun ServerStore.withRecoverableMedia(owner: String, run: HostRun): HostRun {
+    if (!run.isGroup || run.status !in setOf(ServerEngine.FAILED, ServerEngine.INTERRUPTED)) return run
+    // One private journal per admitted run. Read only committed receipts, never staging or drafts.
+    val output = recoveredGroupOutput(history(owner, run.journal)) ?: return run
+    if (!output.attachments.all { it.isGroupMediaDescriptor() } ||
+        HostWire.json.encodeToString(output).encodeToByteArray().size > MAX_GROUP_OUTPUT_BYTES) return run
+    return run.copy(groupOutput = output)
 }
 
 private const val MAX_GROUP_OUTPUT_BYTES = 512 * 1024

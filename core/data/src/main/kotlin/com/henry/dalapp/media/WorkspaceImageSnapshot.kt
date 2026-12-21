@@ -110,6 +110,12 @@ class WorkspaceImageSnapshot(private val store: AttachmentStore) : ImageSnapshot
     private fun persist(name: String, output: Encoded) =
         persistMedia(name, output.format.mime, output.bytes, AttachmentKind.IMAGE, "", output.format.extension)
 
+    /** Generated images retain the provider's original encoding; only workspace snapshots are resized. */
+    fun saveGeneratedImage(name: String, mime: String, bytes: ByteArray): MessageAttachment {
+        val format = requireNotNull(Format.entries.firstOrNull { it.mime == mime })
+        return persist(name, Encoded(format, bytes))
+    }
+
     fun saveVoice(name: String, mime: String, bytes: ByteArray, transcript: String): MessageAttachment =
         persistMedia(name, mime, bytes, AttachmentKind.BINARY, transcript, if (mime == "audio/wav") "wav" else "mp3")
 

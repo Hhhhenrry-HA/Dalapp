@@ -57,14 +57,12 @@ private fun failure(reason: String) = ToolExecutionResult(ToolOutcomeStatus.FAIL
 /** The callbacks bind to a single owner. The model never supplies a caller or a permission mode. */
 internal fun delegationTools(
     owner: String,
-    assistants: suspend () -> List<ConversationSummary>,
-    busy: (String) -> Boolean,
+    assistants: suspend (String?) -> List<DelegationTarget<ConversationSummary>>,
     find: suspend (String) -> Delegation?,
     accept: suspend (Delegation, ConversationSummary, String) -> Boolean,
 ): List<AgentTool> = sharedDelegationTools(
     owner = owner,
-    assistants = { assistants().filter { it.isAssistant }.map { DelegationTarget(it.id, it.title, it.approvalMode, it) } },
-    busy = busy,
+    assistants = { id -> assistants(id).filter { it.stamp.isAssistant } },
     find = { id -> find(id)?.handoff() },
     accept = { item, target, task ->
         accept(Delegation(item.id, item.ownerId, item.targetId, item.targetName, item.title,

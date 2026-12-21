@@ -10,8 +10,9 @@ class DelegationContinuationTest {
 
     @Test fun approvalIsSingleUseButAnotherCheckWithTheSameWordsIsAllowed() = runTest {
         val accepted = mutableListOf<DelegationHandoff>()
-        val tool = delegationTools(owner = "owner", assistants = { listOf(DelegationTarget("b", "B", ApprovalMode.ASK, Unit)) },
-            busy = { false }, find = { null }) { item, _, _ -> accepted.add(item) }.single { it.definition.name == DELEGATE_TASK_TOOL }
+        val idle = AssistantAvailability.observed(AssistantWork.IDLE, AssistantConnection.LOCAL, hasModel = true)
+        val tool = delegationTools(owner = "owner", assistants = { listOf(DelegationTarget("b", "B", ApprovalMode.ASK, Unit, idle)) },
+            find = { null }) { item, _, _ -> accepted.add(item) }.single { it.definition.name == DELEGATE_TASK_TOOL }
         fun args(flag: JsonElement? = null) = buildJsonObject {
             put("targetId", "b"); put("title", "lookup"); put("task", "check")
             if (flag != null) put(RESUME_ON_COMPLETION, flag)

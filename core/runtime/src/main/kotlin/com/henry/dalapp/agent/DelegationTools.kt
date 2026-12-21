@@ -12,7 +12,46 @@ const val LIST_ASSISTANTS_TOOL = "list_assistants"
 const val DELEGATION_STATUS_TOOL = "delegation_status"
 const val MAX_DELEGATION_DETAIL = 8_000
 
-data class DelegationTarget<T>(val id: String, val title: String, val approvalMode: ApprovalMode, val stamp: T)
+enum class AssistantWork {
+    IDLE, RUNNING, AWAITING_APPROVAL, UNKNOWN;
+
+    companion object {
+        fun fromLiveRun(status: String?) = when (status) {
+            null -> IDLE
+            "RUNNING" -> RUNNING
+            "APPROVAL" -> AWAITING_APPROVAL
+            else -> UNKNOWN
+        }
+    }
+}
+enum class AssistantConnection { LOCAL, ONLINE, OFFLINE, UNKNOWN }
+enum class DelegationBlock {
+    ASSISTANT_RUNNING, AWAITING_APPROVAL, MODEL_UNAVAILABLE, OPERATION_IN_PROGRESS, ASSISTANT_DELETING,
+    ACTIVITY_UNCONFIRMED, SERVER_UNREACHABLE, CONNECTION_UNCONFIRMED, PAIRING_REQUIRED, SERVER_INCOMPATIBLE,
+}
+
+data class AssistantAvailability(
+    val activity: AssistantWork,
+    val connection: AssistantConnection,
+    val reason: DelegationBlock?,
+) {
+    val canDelegate get() = reason == null
+
+    companion object {
+        fun observed(activity: AssistantWork, connection: AssistantConnection, hasModel: Boolean) = AssistantAvailability(
+            activity, connection, when (activity) {
+                AssistantWork.RUNNING -> DelegationBlock.ASSISTANT_RUNNING
+                AssistantWork.AWAITING_APPROVAL -> DelegationBlock.AWAITING_APPROVAL
+                AssistantWork.UNKNOWN -> DelegationBlock.ACTIVITY_UNCONFIRMED
+                AssistantWork.IDLE -> if (hasModel) null else DelegationBlock.MODEL_UNAVAILABLE
+            },
+        )
+    }
+}
+
+data class DelegationTarget<T>(
+    val id: String, val title: String, val approvalMode: ApprovalMode, val stamp: T, val availability: AssistantAvailability,
+)
 data class DelegationHandoff(
     val id: String, val ownerId: String, val targetId: String, val targetName: String,
     val title: String, val status: String, val detail: String = "",
@@ -58,19 +97,30 @@ private fun receipt(item: DelegationHandoff, dispatch: Boolean = false) = ToolEx
 /** The callbacks bind to a single owner. The model never supplies a caller or a permission mode. */
 fun <T> delegationTools(
     owner: String,
-    assistants: suspend () -> List<DelegationTarget<T>>,
-    busy: (String) -> Boolean,
+    assistants: suspend (targetId: String?) -> List<DelegationTarget<T>>,
     find: suspend (String) -> DelegationHandoff?,
     accept: suspend (DelegationHandoff, DelegationTarget<T>, String) -> Boolean,
 ): List<AgentTool> {
-    suspend fun others() = assistants().filter { it.id != owner }
+    suspend fun others(targetId: String? = null) = assistants(targetId).filter { it.id != owner }
     val list = object : AgentTool {
         override val definition = ToolDefinition(LIST_ASSISTANTS_TOOL,
-            "List the other assistants you can hand work to, with id, name and busy. An assistant on another device has that device's name after its own. busy is true while it is working or cannot be reached. Use the id for $DELEGATE_TASK_TOOL. If a requested name matches several assistants, ask which one to use.", schema())
+            "List the other assistants visible to you and check their availability. Takes no arguments. " +
+                "Returns ok and assistants, each with id, name, activity (idle, running, awaiting_approval or unknown), " +
+                "connection (local, online, offline or unknown), can_delegate, and a blocking reason when can_delegate is false. " +
+                "Local means the assistant is on your device. Unknown activity means it could not be verified. " +
+                "An idle assistant may still be unable to take work. Use an available assistant's id with $DELEGATE_TASK_TOOL; " +
+                "the receiver checks again when the task is sent. Names for assistants on another device include the device name. " +
+                "If a requested name matches several assistants, ask which one to use.", schema())
         override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
             if (arguments.isNotEmpty()) return failure("unexpected_arguments")
             val rows = others().map { item -> buildJsonObject {
-                put("id", item.id); put("name", item.title); put("busy", busy(item.id))
+                val availability = item.availability
+                put("id", item.id)
+                put("name", item.title)
+                put("activity", availability.activity.name.lowercase())
+                put("connection", availability.connection.name.lowercase())
+                put("can_delegate", availability.canDelegate)
+                availability.reason?.let { put("reason", it.name.lowercase()) }
             } }
             return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, buildJsonObject {
                 put("ok", true); put("assistants", JsonArray(rows))
@@ -99,8 +149,9 @@ fun <T> delegationTools(
             val size = if (RESUME_ON_COMPLETION in arguments) 4 else 3
             if (arguments.size != size || id == null || title == null || title.length > MAX_TITLE || title.any(Char::isISOControl) ||
                 task == null || task.length > MAX_TASK) return PreparedTool(failure("invalid_handoff"))
-            val target = others().singleOrNull { it.id == id } ?: return PreparedTool(failure("assistant_not_found"))
-            if (busy(id)) return PreparedTool(failure("assistant_busy"))
+            if (id == owner) return PreparedTool(failure("assistant_not_found"))
+            val target = others(id).singleOrNull { it.id == id } ?: return PreparedTool(failure("assistant_not_found"))
+            target.availability.reason?.let { return PreparedTool(failure(it.name.lowercase())) }
             val preview = buildJsonObject {
                 put("targetName", target.title); put("targetId", id); put("title", title); put("task", task)
                 put(RESUME_ON_COMPLETION, resume)
@@ -113,7 +164,7 @@ fun <T> delegationTools(
                 val item = DelegationHandoff(UUID.randomUUID().toString(), owner, id, target.title, title, "QUEUED", resumeOnCompletion = resume)
                 if (accept(item, target, task)) {
                     receipt(item, dispatch = true)
-                } else failure("assistant_busy_or_changed")
+                } else failure("assistant_unavailable_or_changed")
             }
         }
     }

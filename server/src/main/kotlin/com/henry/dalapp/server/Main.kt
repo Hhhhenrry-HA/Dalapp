@@ -12,7 +12,6 @@ import kotlinx.coroutines.*
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
-import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.net.StandardProtocolFamily.UNIX
 import java.net.UnixDomainSocketAddress
@@ -32,8 +31,8 @@ private const val SOCKET_FILE = "api.sock"
 
 fun main(args: Array<String>) {
     val command = args.singleOrNull()
-    if (command != "serve" && command != "rpc") {
-        System.err.println("Usage: dalapp-server serve | rpc")
+    if (command != "serve") {
+        System.err.println("Usage: dalapp-server serve")
         exitProcess(2)
     }
     Thread.setDefaultUncaughtExceptionHandler { _, _ ->
@@ -43,48 +42,10 @@ fun main(args: Array<String>) {
     try {
         check(System.getProperty("os.name") == "Linux")
         val data = Path.of(System.getProperty("user.home"), ".local", "share", "dalapp-server", "data")
-        when (command) {
-            "serve" -> serve(privateDirectory(data))
-            "rpc" -> rpc(data.resolve(SOCKET_FILE))
-        }
+        serve(privateDirectory(data))
     } catch (failure: Exception) {
-        // Requests and credentials never appear on stderr, even after malformed input.
-        if (command == "rpc") respond(System.out, ServerEngine.error("UNAVAILABLE"))
-        else {
-            System.err.println("Dalapp server could not start or continue (${failure.javaClass.simpleName}).")
-            exitProcess(1)
-        }
-    }
-}
-
-private fun rpc(socket: Path) {
-    // An abandoned SSH channel must not keep the shared deployment lock forever.
-    val idle = java.util.Timer("rpc-idle", true)
-    try {
-        while (true) {
-            val expiry = object : java.util.TimerTask() {
-                override fun run() { exitProcess(1) }
-            }
-            idle.schedule(expiry, 60_000L)
-            val input = readDalappFrame(System.`in`, MAX_REQUEST_BYTES) ?: return
-            expiry.cancel()
-            idle.purge()
-            // Keep daemon admission and authentication per request. No socket slot while idle.
-            SocketChannel.open(UNIX).use { channel ->
-                channel.connect(UnixDomainSocketAddress.of(socket))
-                val reply = try {
-                    Channels.newOutputStream(channel).forward(input)
-                    readDalappFrame(Channels.newInputStream(channel), MAX_REPLY_BYTES)
-                } catch (_: java.io.IOException) {
-                    // A partial write or missing reply is not proof that a command failed.
-                    return
-                } ?: return
-                System.out.forward(reply)
-                if (System.out.checkError()) return
-            }
-        }
-    } finally {
-        idle.cancel()
+        System.err.println("Dalapp server could not start or continue (${failure.javaClass.simpleName}).")
+        exitProcess(1)
     }
 }
 
@@ -191,12 +152,6 @@ private fun respond(output: OutputStream, reply: HostReply) {
 
 private fun OutputStream.line(bytes: ByteArray) {
     write(bytes)
-    write('\n'.code)
-    flush()
-}
-
-private fun OutputStream.forward(frame: ByteArrayOutputStream) {
-    frame.writeTo(this)
     write('\n'.code)
     flush()
 }

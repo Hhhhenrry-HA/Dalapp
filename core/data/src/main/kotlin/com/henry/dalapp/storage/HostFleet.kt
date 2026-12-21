@@ -2,6 +2,11 @@ package com.henry.dalapp.storage
 
 import android.content.Context
 import android.util.AtomicFile
+import com.henry.dalapp.agent.AssistantAvailability
+import com.henry.dalapp.agent.AssistantConnection
+import com.henry.dalapp.agent.AssistantWork
+import com.henry.dalapp.agent.DelegationBlock
+import com.henry.dalapp.agent.DelegationTarget
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.env.*
 import com.henry.dalapp.host.*
@@ -112,6 +117,7 @@ private class PairedTransport(private val connection: DalappSshHost.RpcConnectio
         start.withLock {
             if (!verified) {
                 val raw = connection.rpc(buildJsonObject { put("action", "ping") }, 30_000L, admit)
+                if (raw["error"] == JsonPrimitive("UNAVAILABLE")) throw IOException("Dalapp server unavailable")
                 if (raw["version"] != JsonPrimitive(HostWire.VERSION)) {
                     val version = (raw["version"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
                     if (version != null && version in 1 until HostWire.VERSION) throw HostFailure("OUTDATED")
@@ -422,7 +428,10 @@ class HostFleet(
                 }
                 progress(BackendInstallStep.PAIR)
                 val request = HostRequest("pair", row.serverId, row.token)
-                decodeDalappReply(client.rpc(HostWire.json.encodeToJsonElement(request).jsonObject)).checkedFor(request)
+                PairedTransport(client.openRpc()).use { transport ->
+                    val connection = transport.verified(row.serverId) { start -> start() }
+                    decodeDalappReply(connection.rpc(HostWire.json.encodeToJsonElement(request).jsonObject)).checkedFor(request)
+                }
                 // syncLocked shares all phone services except explicit removals.
                 persist(row.copy(paired = true))
             }
@@ -507,20 +516,49 @@ class HostFleet(
         return { dispatching.remove(id) }
     }
 
-    fun targets() = devices.value.values.filter { it.paired }.flatMap { host ->
-        val grants = host.models(profiles.value).associate { it.id to it.grant }
-        host.assistants.map { assistant ->
-            ConversationSummary(HostedId(host.serverId, assistant.id).key, "${assistant.name} · ${host.name}",
-                assistant.modelId, com.henry.dalapp.agent.ReasoningLevel.AUTO, assistant.mode,
-                0, 0, isAssistant = true, hostSshId = host.sshId,
-                hostModelGrant = grants[assistant.modelId])
-        }
+    /** Read a current roster, not a full sync (which can write grants, memory and services).
+     * The persisted roster supplies names only if the connection could not be verified. */
+    suspend fun delegationTargets(target: HostedId?, providerProfiles: List<ProviderProfile>): List<DelegationTarget<ConversationSummary>> = coroutineScope {
+        loaded.await()
+        check(!storageFailed.value)
+        saved.value.values.filter { it.paired && (target == null || it.serverId == target.server) }.map { row ->
+            async(Dispatchers.IO) { readDelegationTargets(row, target, providerProfiles) }
+        }.awaitAll().flatten()
     }
 
-    fun unavailable(target: HostedId): Boolean {
-        val device = devices.value.values.singleOrNull { it.serverId == target.server && it.paired && it.online } ?: return true
-        val assistant = device.assistants.singleOrNull { it.id == target.assistant } ?: return true
-        return assistant.active != null || device.models(profiles.value).none { it.id == assistant.modelId }
+    private suspend fun readDelegationTargets(
+        row: Pairing, target: HostedId?, providerProfiles: List<ProviderProfile>,
+    ): List<DelegationTarget<ConversationSummary>> {
+        var failure = AssistantAvailability(AssistantWork.UNKNOWN, AssistantConnection.UNKNOWN, DelegationBlock.CONNECTION_UNCONFIRMED)
+        val fresh = try {
+            withTimeoutOrNull(8_000L) {
+                exchange(row, HostRequest("list", row.serverId, row.token), DalappConnectionPool.Lane.DOWNLOAD).assistants
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            failure = when {
+                e is HostFailure && e.code in setOf("OUTDATED", "UNSUPPORTED") -> failure.copy(reason = DelegationBlock.SERVER_INCOMPATIBLE)
+                (e is HostFailure && e.code == "AUTH") || e is SshHostChanged ->
+                    failure.copy(reason = DelegationBlock.PAIRING_REQUIRED)
+                e is DalappHostOperationUnconfirmed -> failure
+                e is IOException -> failure.copy(connection = AssistantConnection.OFFLINE, reason = DelegationBlock.SERVER_UNREACHABLE)
+                else -> failure
+            }
+            null
+        }
+        val current = saved.value[row.sshId]?.takeIf { it.paired && it.binding() == row.binding() } ?: return emptyList()
+        return current.view(devices.value[row.sshId]?.takeIf { it.serverId == row.serverId })
+            .projectDelegationTargets(target, providerProfiles, fresh, failure)
+    }
+
+    /** The model grant must still be shared. The receiving server checks mode, model and activity on send. */
+    suspend fun delegationGrantCurrent(target: ConversationSummary): Boolean {
+        val key = HostedId.parse(target.id) ?: return false
+        val grant = target.hostModelGrant ?: return false
+        val providerProfiles = repo.getProviderProfiles()
+        val row = saved.value[target.hostSshId ?: return false] ?: return false
+        return !storageFailed.value && row.paired && row.serverId == key.server &&
+            row.view().models(providerProfiles).any { it.id == target.presetId && it.grant == grant }
     }
 
     suspend fun dispatch(item: Delegation, target: ConversationSummary, issuer: String, instruction: String) {

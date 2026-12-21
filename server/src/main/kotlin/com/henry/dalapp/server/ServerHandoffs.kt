@@ -2,6 +2,9 @@ package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.AssistantAvailability
+import com.henry.dalapp.agent.AssistantConnection
+import com.henry.dalapp.agent.AssistantWork
 import com.henry.dalapp.agent.DELEGATE_TASK_TOOL
 import com.henry.dalapp.agent.DelegationHandoff
 import com.henry.dalapp.agent.DelegationTarget
@@ -35,10 +38,16 @@ internal class ServerHandoffs(
 
     fun tools() = delegationTools<Target>(
         owner = sender.id,
-        assistants = { lanes.values.mapNotNull { it.view }.sortedBy { it.id }.map {
-            DelegationTarget(it.id, it.name, it.mode, Target(it, sharing.config.grant(it.modelId)))
-        } },
-        busy = { id -> lanes[id]?.view?.let { it.active != null || sharing.config.grant(it.modelId) == null } ?: true },
+        assistants = { id ->
+            val config = sharing.config
+            val peers = if (id == null) lanes.values else listOfNotNull(lanes[id])
+            peers.mapNotNull { it.view }.sortedBy { it.id }.map { peer ->
+                val grant = config.grant(peer.modelId)
+                val availability = AssistantAvailability.observed(AssistantWork.fromLiveRun(peer.active?.status),
+                    AssistantConnection.LOCAL, grant != null)
+                DelegationTarget(peer.id, peer.name, peer.mode, Target(peer, grant), availability)
+            }
+        },
         find = { store.handoff(sender.id, it) },
         accept = { item, target, task ->
             check(pending == null)

@@ -151,15 +151,21 @@ class DalappSshHostTest {
     }
 
     @Test fun uploadRequiresTheApprovedDigestAndCanonicalDistZipLayout() {
-        val good = archive("dalapp-server/bin/dalapp-server", "dalapp-server/lib/runtime.jar")
+        val relays = listOf("dalapp-server/libexec/dalapp-rpc-amd64", "dalapp-server/libexec/dalapp-rpc-arm64")
+        val launcher = "dalapp-server/bin/dalapp-server"
+        val runtime = "dalapp-server/lib/runtime.jar"
+        val required = listOf(launcher, runtime) + relays
+        val good = archive(*required.toTypedArray())
         validateDalappArchive(good, digest(good))
         assertThrows(IOException::class.java) { validateDalappArchive(good, "0".repeat(64)) }
         for (bad in listOf("dalapp-server/lib/../../other", "//dalapp-server/lib/a", "dalapp-server/lib\\a")) {
-            val invalid = archive("dalapp-server/bin/dalapp-server", bad)
+            val invalid = archive(*(required + bad).toTypedArray())
             assertThrows(IOException::class.java) { validateDalappArchive(invalid, digest(invalid)) }
         }
-        val missingLauncher = archive("dalapp-server/lib/runtime.jar")
-        assertThrows(IOException::class.java) { validateDalappArchive(missingLauncher, digest(missingLauncher)) }
+        for (missing in listOf(launcher) + relays) {
+            val incomplete = archive(*(required - missing).toTypedArray())
+            assertThrows(IOException::class.java) { validateDalappArchive(incomplete, digest(incomplete)) }
+        }
     }
 
     @Test fun rejectsAnyStagingPathThatCouldAliasAnotherDirectory() {

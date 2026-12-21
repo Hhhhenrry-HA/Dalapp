@@ -22,6 +22,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
@@ -69,6 +70,35 @@ class ServerEngineTest {
         assertEquals("MODEL_UNAVAILABLE", reopened.request(create.copy(action = "send", runId = uuid(), text = "Start")).error)
         assertEquals(listOf(create.assistantId), reopened.request(create.copy(action = "list")).assistants.map { it.id })
         assertNull(store.config().providers.getValue(provider.id).item)
+    }
+
+    @Test fun `assistant roster shows an idle peer whose model was revoked`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(store, worker, fake { request ->
+            if (request.messages.last().role == MessageRole.TOOL) response(request, "Done")
+            else response(request, "", listOf(ToolCall("roster", LIST_ASSISTANTS_TOOL, "{}")))
+        })
+        val base = setup(engine)
+        val sender = base.copy(action = "create", assistantId = uuid(), name = "Sender", modelId = model.id)
+        val peerModel = model.copy(id = "peer-model")
+        val peerService = provider.copy(id = "peer-service", models = listOf(peerModel))
+        val share = base.copy(action = "sync", itemId = peerService.id, revision = 1, provider = peerService)
+        assertTrue(engine.request(share).ok)
+        val peer = sender.copy(assistantId = uuid(), name = "Peer", modelId = peerModel.id)
+        assertTrue(engine.request(sender).ok)
+        assertTrue(engine.request(peer).ok)
+        assertTrue(engine.request(share.copy(revision = 2, provider = null)).ok)
+        val run = sender.copy(action = "send", runId = uuid(), text = "Check peer status")
+        assertTrue(engine.request(run).ok)
+        awaitRun(engine, run, "SUCCEEDED")
+        val roster = store.history(sender.assistantId).single { it.role == MessageRole.TOOL && it.toolName == LIST_ASSISTANTS_TOOL }
+        val peerStatus = AgentJson.parseToJsonElement(roster.content).jsonObject.getValue("assistants").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive(peer.assistantId), peerStatus["id"])
+        assertEquals(JsonPrimitive("idle"), peerStatus["activity"])
+        assertEquals(JsonPrimitive("local"), peerStatus["connection"])
+        assertEquals(JsonPrimitive(false), peerStatus["can_delegate"])
+        assertEquals(JsonPrimitive("model_unavailable"), peerStatus["reason"])
     }
 
     @Test fun `service grants are paired, scoped, independently revoked and cannot be replayed`() = runTest {

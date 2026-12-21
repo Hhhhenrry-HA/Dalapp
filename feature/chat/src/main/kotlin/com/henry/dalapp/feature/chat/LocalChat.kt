@@ -22,6 +22,12 @@ import com.henry.dalapp.agent.AgentRunner
 import com.henry.dalapp.agent.InterruptedReply
 import com.henry.dalapp.agent.CompletionState
 import com.henry.dalapp.agent.ApprovalMode
+import com.henry.dalapp.agent.AssistantAvailability
+import com.henry.dalapp.agent.AssistantConnection
+import com.henry.dalapp.agent.AssistantWork
+import com.henry.dalapp.agent.DelegationBlock
+import com.henry.dalapp.agent.DelegationTarget
+import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.agent.ApprovalRequester
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.ContextCompactor
@@ -948,9 +954,7 @@ class LocalChat(
                     cancelDelegationContinuations(owner)
                 })
                 if (turn?.scheduled == null) addAll(delegationTools(
-                    owner, { repo.observeConversations().first() + fleet.targets() }, { id ->
-                        busy(id) || com.henry.dalapp.host.HostedId.parse(id)?.let(fleet::unavailable) == true
-                    }, { repo.delegations.find(owner, it) },
+                    owner, ::delegationTargets, { repo.delegations.find(owner, it) },
                 ) { item, target, instruction ->
                     acceptHandoff(checkNotNull(turn), item, target, instruction)
                 })
@@ -1076,15 +1080,46 @@ class LocalChat(
         editor(assistantId).insert(text)
     }
 
+    private suspend fun delegationTargets(id: String?): List<DelegationTarget<ConversationSummary>> {
+        val hosted = id?.let { HostedId.parse(it) }
+        val providers = repo.getProviderProfiles()
+        val remote = if (id == null || hosted != null) fleet.delegationTargets(hosted, providers).map { candidate ->
+            if (candidate.availability.canDelegate && generation.isBusy(candidate.id)) {
+                candidate.copy(availability = candidate.availability.copy(reason = DelegationBlock.OPERATION_IN_PROGRESS))
+            } else candidate
+        } else emptyList()
+        if (hosted != null) return remote
+        val conversations = if (id == null) repo.observeConversations().first() else listOfNotNull(repo.getConversation(id))
+        val presets = providers.flatMap { it.toPresets() }
+        val defaultId = repo.preferences.settings.first().defaultPresetId
+        val local = conversations.filter { it.isAssistant }.map { assistant ->
+            val run = runs.value.values.firstOrNull { it.assistantId == assistant.id }
+            val activity = when {
+                run?.awaitingApproval == true -> AssistantWork.AWAITING_APPROVAL
+                run != null -> AssistantWork.RUNNING
+                else -> AssistantWork.IDLE
+            }
+            val availability = AssistantAvailability.observed(activity, AssistantConnection.LOCAL,
+                assistant.resolvePreset(presets, defaultId)?.model?.isNotBlank() == true)
+            val block = when {
+                assistant.id in deleting -> DelegationBlock.ASSISTANT_DELETING
+                run == null && generation.isBusy(assistant.id) -> DelegationBlock.OPERATION_IN_PROGRESS
+                else -> availability.reason
+            }
+            DelegationTarget(assistant.id, assistant.title, assistant.approvalMode, assistant, availability.copy(reason = block))
+        }
+        return local + remote
+    }
+
     private suspend fun acceptHandoff(parent: ChatRun, item: Delegation, target: ConversationSummary, task: String): Boolean {
         check(parent.id == item.ownerId && parent.handoff == null && target.id == item.targetId)
         if (busy(target.id)) return false
         val release = generation.tryAcquireChatOperation(target.id) ?: return false
         try {
-            val hosted = com.henry.dalapp.host.HostedId.parse(target.id)
-            val actual = if (hosted == null) repo.getConversation(target.id) else
-                fleet.targets().singleOrNull { it.id == target.id && !fleet.unavailable(hosted) }
-            if (actual != target) return false
+            val hosted = HostedId.parse(target.id)
+            if (hosted == null) {
+                if (repo.getConversation(target.id) != target) return false
+            } else if (!fleet.delegationGrantCurrent(target)) return false
             currentCoroutineContext().ensureActive()
             val unreserve = hosted?.let { fleet.reserveHandoff(item.id) }
             parent.handoff = PendingHandoff(item, target, task) { unreserve?.invoke(); release() }

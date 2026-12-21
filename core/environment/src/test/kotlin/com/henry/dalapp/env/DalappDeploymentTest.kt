@@ -148,6 +148,24 @@ class DalappDeploymentTest {
         assertTrue(Files.notExists(database))
     }
 
+    @Test(timeout = 30_000L) fun `rpc holds the shared deployment lock until the relay exits`() {
+        val install = activate(1, upgrade = false)
+        Files.writeString(data.resolve("server.sqlite"), uuid())
+        runRemote(scripts.finish(install, commit = true))
+        val relay = startRemote(scripts.rpc)
+        try {
+            val frame = checkNotNull(relay.inputStream.bufferedReader().readLine())
+            assertEquals("1", parseDalappRpc("$frame\n").getValue("revision").toString())
+            val lock = "\"\$HOME/.dalapp-server-lock-v1\""
+            runRemote("flock -n -s $lock /usr/bin/true")
+            runRemote("flock -n -x $lock /usr/bin/true", expected = 1)
+            relay.outputStream.close()
+            assertTrue(relay.waitFor(5, TimeUnit.SECONDS))
+            assertEquals(0, relay.exitValue())
+            runRemote("flock -n -x $lock /usr/bin/true")
+        } finally { stop(relay) }
+    }
+
     private fun inspect() = parseDalappInspection(runRemote(scripts.inspect))
     private fun revision(command: String = scripts.rpc) = parseDalappRpc(runRemote(command)).getValue("revision").toString().toInt()
     private fun uuid() = UUID.randomUUID().toString()
@@ -160,8 +178,21 @@ class DalappDeploymentTest {
         try {
             ZipOutputStream(Files.newOutputStream(upload)).use { zip ->
                 zip.putNextEntry(ZipEntry("dalapp-server/bin/dalapp-server"))
-                zip.write("#!/bin/sh\n[ \"\$1\" = rpc ] || exit 1\necho '{\"revision\":$revision}'\n".encodeToByteArray())
+                zip.write("#!/bin/sh\nexit 1\n".encodeToByteArray())
                 zip.closeEntry()
+                for (arch in listOf("amd64", "arm64")) {
+                    zip.putNextEntry(ZipEntry("dalapp-server/libexec/dalapp-rpc-$arch"))
+                    zip.write("""
+                        #!/bin/sh
+                        [ "${'$'}#" -eq 3 ] || exit 2
+                        [ "${'$'}1" = "${'$'}HOME/.local/share/dalapp-server/data/api.sock" ] || exit 3
+                        [ "${'$'}2" = ${DalappRpcLimits.MAX_REQUEST_BYTES} ] || exit 4
+                        [ "${'$'}3" = ${DalappRpcLimits.MAX_REPLY_BYTES} ] || exit 5
+                        echo '{"revision":$revision}'
+                        IFS= read -r line || :
+                    """.trimIndent().plus("\n").encodeToByteArray())
+                    zip.closeEntry()
+                }
             }
             val digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(upload)).joinToString("") { "%02x".format(it) }
             validateDalappArchive(upload.toFile(), digest)
@@ -170,11 +201,13 @@ class DalappDeploymentTest {
         return token
     }
 
+    private fun startRemote(command: String) = ProcessBuilder(sandbox + command).apply {
+        environment().clear()
+        redirectError(ProcessBuilder.Redirect.INHERIT)
+    }.start()
+
     private fun runRemote(command: String, expected: Int = 0): String {
-        val process = ProcessBuilder(sandbox + command).apply {
-            environment().clear()
-            redirectError(ProcessBuilder.Redirect.INHERIT)
-        }.start()
+        val process = startRemote(command)
         try {
             process.outputStream.close()
             assertTrue(process.waitFor(15, TimeUnit.SECONDS))

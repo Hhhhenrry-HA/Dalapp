@@ -66,6 +66,7 @@ internal class ChatRun(
     val retry = MutableStateFlow<ChatRetry?>(null)
     val tool = MutableStateFlow<ToolCall?>(null)
     private val approval = MutableStateFlow<PendingApproval?>(null)
+    val awaitingApproval get() = approval.value != null
 
     suspend fun awaitApproval(call: ToolCall, preview: JsonObject?, alerts: TaskAlerts): Boolean {
         currentCoroutineContext().ensureActive()

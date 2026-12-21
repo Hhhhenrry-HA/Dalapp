@@ -72,9 +72,6 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
 
     suspend fun ping(): JsonObject = connect { ping(it) }
 
-    /** Pairing uses a one-shot pinned connection. The fleet owns the lifetime of its RPC-only sessions. */
-    suspend fun rpc(request: JsonObject): JsonObject = openRpc().use { it.rpc(request) }
-
     fun openRpc(): RpcConnection {
         val host = workspace()
         return RpcConnection(host::openDalappBridge, host::retireDalappConnection)
@@ -385,7 +382,8 @@ internal fun validateDalappArchive(archive: File, sha256: String) {
     }
     ZipFile(archive).use { zip ->
         val paths = mutableSetOf<String>()
-        var launcher = false
+        val required = mutableSetOf("dalapp-server/bin/dalapp-server", "dalapp-server/libexec/dalapp-rpc-amd64",
+            "dalapp-server/libexec/dalapp-rpc-arm64")
         for (entry in zip.entries().asSequence()) {
             val name = entry.name.removeSuffix("/")
             if (name != "dalapp-server" && !name.startsWith("dalapp-server/")) throw IOException("Invalid Dalapp archive root")
@@ -393,8 +391,8 @@ internal fun validateDalappArchive(archive: File, sha256: String) {
                 name.any { it == '\\' || it.isISOControl() } || !paths.add(name)) {
                 throw IOException("Invalid Dalapp archive entry")
             }
-            if (name == "dalapp-server/bin/dalapp-server" && !entry.isDirectory) launcher = true
+            if (!entry.isDirectory) required.remove(name)
         }
-        if (!launcher) throw IOException("Missing Dalapp launcher")
+        if (required.isNotEmpty()) throw IOException("Missing Dalapp executable")
     }
 }

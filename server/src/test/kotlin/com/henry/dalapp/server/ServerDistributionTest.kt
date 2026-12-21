@@ -1,5 +1,6 @@
 package com.henry.dalapp.server
 
+import com.henry.dalapp.env.DalappRpcLimits
 import com.henry.dalapp.env.readDalappFrame
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
@@ -10,6 +11,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.net.StandardProtocolFamily
+import java.net.UnixDomainSocketAddress
+import java.nio.channels.Channels
+import java.nio.channels.ServerSocketChannel
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
@@ -33,16 +40,36 @@ class ServerDistributionTest {
         assertNull(frame("\n"))
     }
 
-    @Test(timeout = 90_000L) fun `packaged launcher admits only the paired client after a crash and restart`() {
+    @Test(timeout = 90_000L) fun `packaged native relay admits only the paired client after a crash and restart`() {
         assumeTrue(System.getProperty("os.name") == "Linux")
         val root = folder.root.toPath().toRealPath()
         val home = Files.createDirectory(root.resolve("home"))
         val archive = File(checkNotNull(System.getProperty("dalapp.test.archive")))
-        val launcher = unpack(archive, Files.createDirectory(root.resolve("install")))
+        val install = unpack(archive, Files.createDirectory(root.resolve("install")))
+        for ((arch, machine) in mapOf("amd64" to 62, "arm64" to 183)) {
+            val executable = install.resolve("libexec/dalapp-rpc-$arch")
+            val elf = ByteBuffer.wrap(Files.readAllBytes(executable)).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(0x464c457f, elf.getInt(0))
+            assertEquals(2, elf.get(4).toInt()) // ELF64
+            assertEquals(1, elf.get(5).toInt()) // little endian
+            assertEquals(machine, elf.getShort(18).toInt())
+            val headers = Math.toIntExact(elf.getLong(32))
+            val size = elf.getShort(54).toInt()
+            val count = elf.getShort(56).toInt()
+            assertTrue(headers > 0 && size >= 56 && count > 0)
+            assertTrue((0 until count).none { elf.getInt(headers + size * it) == 3 }) // PT_INTERP
+        }
+        val launcher = install.resolve("bin/dalapp-server")
+        val arch = when (val local = System.getProperty("os.arch")) {
+            "amd64", "x86_64" -> "amd64"
+            "aarch64", "arm64" -> "arm64"
+            else -> error("No native Dalapp relay packaged for $local")
+        }
+        val relay = install.resolve("libexec/dalapp-rpc-$arch")
         val data = home.resolve(".local/share/dalapp-server/data")
         val socket = data.resolve("api.sock")
         require(socket.toString().encodeToByteArray().size < 108 && home.none { it.toString().any(Char::isWhitespace) })
-        fun launch(action: String) = ProcessBuilder(launcher.toString(), action).apply {
+        fun launch(vararg args: String) = ProcessBuilder(*args).apply {
             directory(root.toFile())
             environment().apply {
                 clear()
@@ -53,13 +80,18 @@ class ServerDistributionTest {
             }
             redirectError(ProcessBuilder.Redirect.INHERIT)
         }.start()
-        fun rpc(request: HostRequest): HostReply {
-            val client = launch("rpc")
+        fun launchRelay(path: Path = socket) = launch(relay.toString(), path.toString(), DalappRpcLimits.MAX_REQUEST_BYTES.toString(),
+            DalappRpcLimits.MAX_REPLY_BYTES.toString())
+        fun oneShot(request: HostRequest, terminate: Boolean = true): String {
+            val client = launchRelay()
             try {
-                client.outputStream.bufferedWriter().use { it.write(HostWire.json.encodeToString(request)); it.newLine() }
+                client.outputStream.bufferedWriter().use {
+                    it.write(HostWire.json.encodeToString(request))
+                    if (terminate) it.newLine()
+                }
                 assertTrue(client.waitFor(15, TimeUnit.SECONDS))
                 assertEquals(0, client.exitValue())
-                return HostWire.json.decodeFromString(client.inputStream.bufferedReader().use { it.readText() })
+                return client.inputStream.bufferedReader().use { it.readText() }
             } finally {
                 if (client.isAlive) {
                     client.destroyForcibly()
@@ -67,10 +99,11 @@ class ServerDistributionTest {
                 }
             }
         }
+        fun rpc(request: HostRequest): HostReply = HostWire.json.decodeFromString(oneShot(request))
         val token = UUID.randomUUID().toString()
         var identity: String? = null
         repeat(2) { boot ->
-            val daemon = launch("serve")
+            val daemon = launch(launcher.toString(), "serve")
             try {
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
                 var ping: HostReply
@@ -83,12 +116,15 @@ class ServerDistributionTest {
                 val request = HostRequest("pair", ping.serverId, token)
                 if (boot == 0) {
                     identity = ping.serverId
+                    // An unterminated pair must not claim the daemon or yield a response.
+                    assertEquals("", oneShot(request.copy(token = UUID.randomUUID().toString()), terminate = false))
                     assertTrue(rpc(request).ok)
                 } else {
                     assertEquals(identity, ping.serverId)
                     assertEquals("AUTH", rpc(request.copy(token = UUID.randomUUID().toString())).error)
                 }
-                val bridge = launch("rpc")
+                val coldStart = System.nanoTime()
+                val bridge = launchRelay()
                 try {
                     val replies = bridge.inputStream.bufferedReader()
                     val requests = bridge.outputStream.bufferedWriter()
@@ -97,6 +133,13 @@ class ServerDistributionTest {
                         requests.newLine()
                         requests.flush()
                         return HostWire.json.decodeFromString(checkNotNull(replies.readLine()))
+                    }
+                    assertEquals(identity, exchange(HostRequest("ping")).serverId)
+                    if (boot == 0) {
+                        val pingMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - coldStart)
+                        val status = Files.readString(Path.of("/proc", bridge.pid().toString(), "status"))
+                        val rssKiB = checkNotNull(Regex("(?m)^VmRSS:\\s+([0-9]+) kB$").find(status)).groupValues[1].toLong()
+                        println("Dalapp native relay cold ping: $pingMillis ms; RSS: $rssKiB KiB")
                     }
                     val list = request.copy(action = "list")
                     assertTrue(exchange(list).ok)
@@ -120,6 +163,25 @@ class ServerDistributionTest {
                 assertTrue(daemon.waitFor(10, TimeUnit.SECONDS))
             }
         }
+
+        // A disappearing daemon must not leave a partial reply on the SSH channel.
+        val shortReplySocket = root.resolve("short.sock")
+        ServerSocketChannel.open(StandardProtocolFamily.UNIX).use { listener ->
+            listener.bind(UnixDomainSocketAddress.of(shortReplySocket))
+            val client = launchRelay(shortReplySocket)
+            try {
+                val ping = (HostWire.json.encodeToString(HostRequest("ping")) + "\n").encodeToByteArray()
+                client.outputStream.use { it.write(ping) }
+                listener.accept().use { daemon ->
+                    assertArrayEquals(ping, Channels.newInputStream(daemon).readNBytes(ping.size))
+                    Channels.newOutputStream(daemon).write("{\"ok\":true}".encodeToByteArray())
+                }
+                assertTrue(client.waitFor(10, TimeUnit.SECONDS))
+                assertEquals(-1, client.inputStream.read())
+            } finally {
+                if (client.isAlive) client.destroyForcibly()
+            }
+        }
     }
 
     private fun unpack(archive: File, root: Path): Path {
@@ -134,6 +196,10 @@ class ServerDistributionTest {
                 }
             }
         }
-        return Files.setPosixFilePermissions(install.resolve("bin/dalapp-server"), PosixFilePermissions.fromString("rwx------"))
+        val execute = PosixFilePermissions.fromString("rwx------")
+        for (file in listOf("bin/dalapp-server", "libexec/dalapp-rpc-amd64", "libexec/dalapp-rpc-arm64")) {
+            Files.setPosixFilePermissions(install.resolve(file), execute)
+        }
+        return install
     }
 }

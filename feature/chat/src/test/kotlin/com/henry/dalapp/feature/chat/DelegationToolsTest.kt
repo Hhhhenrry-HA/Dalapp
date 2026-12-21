@@ -5,6 +5,11 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AgentRunner
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.ApprovalRequester
+import com.henry.dalapp.agent.AssistantAvailability
+import com.henry.dalapp.agent.AssistantConnection
+import com.henry.dalapp.agent.AssistantWork
+import com.henry.dalapp.agent.DelegationBlock
+import com.henry.dalapp.agent.DelegationTarget
 import com.henry.dalapp.agent.LlmAdapter
 import com.henry.dalapp.agent.LlmChatRequest
 import com.henry.dalapp.agent.LlmChatResult
@@ -40,8 +45,10 @@ class DelegationToolsTest {
     private val pending = mutableListOf<Delegation>()
     private val tools = delegationTools(
         owner = caller.id,
-        assistants = { listOf(caller, research, design, history) },
-        busy = { id -> pending.any { it.targetId == id } },
+        assistants = { id -> listOf(caller, research, design, history).filter { id == null || it.id == id }.map {
+            val activity = if (pending.any { item -> item.targetId == it.id }) AssistantWork.RUNNING else AssistantWork.IDLE
+            it.withAvailability(AssistantAvailability.observed(activity, AssistantConnection.LOCAL, hasModel = true))
+        } },
         find = { id -> pending.find { it.id == id } },
         accept = { item, target, task ->
             assertEquals(caller.id, item.ownerId)
@@ -98,6 +105,29 @@ class DelegationToolsTest {
         assertEquals(ToolOutcomeStatus.FAILED, lookup.execute(query).status)
     }
 
+    @Test fun rosterSeparatesActivityFromAvailabilityAndADelegationChecksAgain() = runBlocking {
+        var state = AssistantAvailability(AssistantWork.UNKNOWN, AssistantConnection.OFFLINE, DelegationBlock.SERVER_UNREACHABLE)
+        val blockedModel = AssistantAvailability.observed(AssistantWork.IDLE, AssistantConnection.ONLINE, hasModel = false)
+        val lookups = mutableListOf<String?>()
+        val registry = delegationTools(caller.id, assistants = { id ->
+            lookups.add(id)
+            listOf(research.withAvailability(state), design.withAvailability(blockedModel))
+        }, find = { null }, accept = { item, _, _ -> pending.add(item) }).associateBy { it.definition.name }
+        val list = registry.getValue(LIST_ASSISTANTS_TOOL)
+        val delegate = registry.getValue(DELEGATE_TASK_TOOL)
+        val rows = fields(list.execute(JsonObject(emptyMap())).contentJson).getValue("assistants").jsonArray.map { it.jsonObject }
+        assertEquals(mapOf("id" to "research", "name" to "research", "activity" to "unknown", "connection" to "offline",
+            "can_delegate" to "false", "reason" to "server_unreachable"), rows[0].mapValues { it.value.jsonPrimitive.content })
+        assertEquals("idle", rows[1].getValue("activity").jsonPrimitive.content)
+        assertEquals("online", rows[1].getValue("connection").jsonPrimitive.content)
+        assertEquals("model_unavailable", rows[1].getValue("reason").jsonPrimitive.content)
+        assertEquals("model_unavailable", fields(delegate.execute(args(design)).contentJson).getValue("error").jsonPrimitive.content)
+
+        state = AssistantAvailability.observed(AssistantWork.IDLE, AssistantConnection.ONLINE, hasModel = true)
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, delegate.execute(args(research)).status)
+        assertEquals(listOf(null, design.id, research.id), lookups)
+    }
+
     @Test fun continuationIntentTravelsInTheCommittedToolReceipt() = runBlocking {
         val tool = tools.single { it.definition.name == DELEGATE_TASK_TOOL }
         val arguments = JsonObject(args(research) + (com.henry.dalapp.agent.RESUME_ON_COMPLETION to kotlinx.serialization.json.JsonPrimitive(true)))
@@ -124,6 +154,9 @@ class DelegationToolsTest {
     private fun args(target: ConversationSummary) = buildJsonObject {
         put("targetId", target.id); put("title", target.title); put("task", "do:${target.id}")
     }
+    private fun ConversationSummary.withAvailability(availability: AssistantAvailability) =
+        DelegationTarget(id, title, approvalMode, this, availability)
+
     private fun assistant(id: String) = ConversationSummary(id, id, null, ReasoningLevel.AUTO,
         ApprovalMode.ASK, 1L, 1L, isAssistant = true)
 }

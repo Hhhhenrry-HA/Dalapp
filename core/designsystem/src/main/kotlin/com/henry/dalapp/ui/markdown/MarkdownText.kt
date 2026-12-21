@@ -221,7 +221,7 @@ private fun TableView(block: MdBlock.Table, color: Color) {
                 preferred[column] = maxOf(preferred[column], measurables[index + 1].maxIntrinsicWidth(Constraints.Infinity))
             }
             // Keep at least a few words of prose visible per column before requiring a swipe.
-            val readableWidth = 64.sp.toPx().roundToInt() + 2 * 10.dp.roundToPx()
+            val readableWidth = 64.sp.roundToPx() + 2 * 10.dp.roundToPx()
             val viewport = constraints.minWidth.takeIf { it > 0 } ?: preferred.sum()
             val widths = markdownTableColumnWidths(preferred, viewport, readableWidth)
             val tableWidth = maxOf(widths.sum(), constraints.minWidth)

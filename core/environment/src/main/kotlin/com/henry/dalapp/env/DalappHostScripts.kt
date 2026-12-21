@@ -152,6 +152,10 @@ internal object DalappHostScripts {
             release="§stage/unpacked/dalapp-server"
             [ -z "§(find "§stage/unpacked" ! -type f ! -type d -print -quit)" ] || exit 73
             [ -f "§release/bin/dalapp-server" ] || exit 73
+            for relay in dalapp-rpc-amd64 dalapp-rpc-arm64; do
+                [ -f "§release/libexec/§relay" ] || exit 73
+                chmod 700 "§release/libexec/§relay"
+            done
             chmod 700 "§release/bin/dalapp-server"
             if ! exists "§root"; then
                 [ "§mode" = install ] && ! exists "§unit" || exit 72
@@ -236,19 +240,35 @@ internal object DalappHostScripts {
         if ! exists "§root/pending" && ! exists "§root/previous"; then exit 0; fi
     """.trimIndent() + "\n" + getPending + "\nrollback || exit 75")
 
-    private val executeRpc = """
-        [ -d "§data" ] && [ ! -L "§data" ] && [ ! -L "§current" ] && [ -x "§current/bin/dalapp-server" ] || exit 72
-        cd -- "§data"
-        export DALAPP_SERVER_DATA="§data"
-        "§current/bin/dalapp-server" rpc
-    """.trimIndent()
+    private fun executeRpc(discoverLegacy: Boolean): String {
+        // Discovery only: older releases have no native helper. Never forward user data to them.
+        val discovery = if (!discoverLegacy) "" else """
+            if ! exists "§current/libexec"; then
+                cd -- "§data"
+                printf '%s\n' '{"action":"ping"}' | "§current/bin/dalapp-server" rpc
+                exit
+            fi
+        """.trimIndent()
+        return """
+            [ -d "§data" ] && [ ! -L "§data" ] && [ ! -L "§current" ] && [ -x "§current/bin/dalapp-server" ] || exit 72
+            $discovery
+            [ -d "§current/libexec" ] && [ ! -L "§current/libexec" ] || exit 72
+            case "§(uname -m)" in
+                x86_64) relay="§current/libexec/dalapp-rpc-amd64" ;;
+                aarch64|arm64) relay="§current/libexec/dalapp-rpc-arm64" ;;
+                *) exit 72 ;;
+            esac
+            [ -f "§relay" ] && [ ! -L "§relay" ] && [ -x "§relay" ] || exit 72
+            exec "§relay" "§data/api.sock" ${DalappRpcLimits.MAX_REQUEST_BYTES} ${DalappRpcLimits.MAX_REPLY_BYTES}
+        """.trimIndent()
+    }
 
-    val rpc: String = script(paths + "\nlock_host -s\nmanaged_root && managed_unit && ! exists \"§root/pending\" && ! exists \"§root/committed\" || exit 72\n" + executeRpc)
+    val rpc: String = script(paths + "\nlock_host -s\nmanaged_root && managed_unit && ! exists \"§root/pending\" && ! exists \"§root/committed\" || exit 72\n" + executeRpc(discoverLegacy = true))
 
     fun pendingRpc(expected: String): String {
         require(UUID_PATTERN.matches(expected))
         return script(paths + "\nlock_host -s\n" + getPending +
-            "\n[ \"§token\" = ${quote(expected)} ] || exit 72\n" + executeRpc)
+            "\n[ \"§token\" = ${quote(expected)} ] || exit 72\n" + executeRpc(discoverLegacy = false))
     }
 
     val uninstall: String = script(paths + "\n" + """

@@ -197,7 +197,8 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
         private set
     var actionIssue by mutableStateOf<Int?>(null)
         private set
-    private var approvalInFlight by mutableStateOf(false)
+    var approvalInFlight by mutableStateOf(false)
+        private set
     private var approvedSnapshot: Pair<String, String>? = null
     var pending by mutableStateOf<HostedPending?>(null)
         private set
@@ -295,17 +296,12 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
                 val reply = pages.tailRequest(rpc("chat"), latest, subscribe).exchange()
                 if (!currentRead(generation)) return
                 val next = pages.acceptTail(reply, key.assistantId, latest)
-                val staleApproval = isStaleApprovalSnapshot(approvedSnapshot, next.head?.assistant?.active)
-                if (staleApproval) {
-                    // The long poll began before approval was accepted. Re-read from the server;
-                    // never publish this older snapshot over the locally applied control response.
-                    needsLatest = true
+                val confirmingApproval = approvedSnapshot != null
+                if (!next.hasLater && isStaleApprovalSnapshot(approvedSnapshot, next.head?.assistant?.active)) {
+                    // Retry at the same cursor; do not discard history the user already paged in.
                     subscribe = false
                     continue
                 }
-                if (approvedSnapshot != null && next.head?.assistant?.active?.let { active ->
-                        active.id != approvedSnapshot!!.first || active.approvalId != approvedSnapshot!!.second || active.status != APPROVAL
-                    } == true) approvedSnapshot = null
                 if (next.hasLater) {
                     pages = next
                     needsLatest = false
@@ -313,6 +309,7 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
                     subscribe = false
                     continue
                 }
+                approvedSnapshot = null
                 val previous = assistant
                 val confirmed = checkNotNull(next.head).assistant
                 if (!verified || previous?.active?.id != confirmed.active?.id || previous?.active?.status != confirmed.active?.status ||
@@ -336,7 +333,9 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
                 if (rosterNeeded && confirmed.active == null) refreshRoster(generation)
                 backoff = 3_000L
                 subscribe = true
-                if (!loadingEarlier) delay(350L)
+                // Re-arm immediately around approvals so a fast command receipt cannot sit behind draft throttling.
+                if (!loadingEarlier && !confirmingApproval && previous?.active?.status != APPROVAL &&
+                    confirmed.active?.status != APPROVAL) delay(350L)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (!currentRead(generation)) return
@@ -696,8 +695,10 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
             } catch (_: Exception) { pending = item }
             finally {
                 if (command == HostedCommand.DELETE && !deleted) dialog = null
-                if (approval) approvalInFlight = false
-                else {
+                if (approval) {
+                    approvalInFlight = false
+                    if (pending === item || actionIssue != null) refresh()
+                } else {
                     working = false
                     wake.trySend(Unit)
                 }
@@ -706,10 +707,10 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
     }
 
     private fun applyApprovalResponse(req: HostRequest, run: HostRun) {
-        approvedSnapshot = req.runId to req.approvalId
         val head = pages.head ?: return
         val active = head.assistant.active ?: return
         if (active.id != req.runId || active.approvalId != req.approvalId || run.status == APPROVAL) return
+        approvedSnapshot = req.runId to req.approvalId
         pages = pages.copy(head = head.copy(assistant = head.assistant.copy(active = run)))
     }
 
@@ -811,7 +812,8 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
     val cachedName = device.assistants.firstOrNull { it.id == session.key.assistantId }?.name
     val presence = when {
         session.connectionIssue == R.string.hosted_chat_offline -> AssistantPresence.OFFLINE
-        session.working -> AssistantPresence.BUSY
+        device.outdated -> AssistantPresence.UPGRADE
+        session.working || session.approvalInFlight -> AssistantPresence.BUSY
         !session.verified -> AssistantPresence.CONNECTING
         else -> AssistantPresence.hosted(run)
     }
@@ -893,7 +895,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                         ToolApprovalInlineCard(approvalKey = run.approvalId, call = call, preview = run.preview.toolJson(),
                             hostedTarget = target, compact = true, onOpenDetails = { focus.clearFocus(); keyboard?.hide() },
                             onApprove = { session.approve(run, true) }, onDecline = { session.approve(run, false) })
-                    } else if (session.pending == null && !session.working) {
+                    } else if (session.pending == null && !session.working && !session.approvalInFlight) {
                         ChatNotice(stringResource(R.string.hosted_chat_approval_stale), false)
                     }
                 }
@@ -988,8 +990,9 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                     }
                     MessageRole.ASSISTANT, MessageRole.TOOL -> {
                         val active = verified && run != null
-                        val activity = remember(timeline.activityKey(row.id), row.id, active) {
-                            timeline.activity(row, active, runningId = null, waitingId = null)
+                        val waitingId = run?.approvalCall?.id
+                        val activity = remember(timeline.activityKey(row.id), row.id, active, waitingId) {
+                            timeline.activity(row, active, runningId = null, waitingId = waitingId)
                         }
                         val delivered = timeline.deliveredBody(row)
 
@@ -1182,7 +1185,7 @@ private fun HostedDialogs(session: HostedSession, device: HostDevice, models: Li
             dismissButton = { TextButton(onClick = session::close, enabled = !session.working) { Text(stringResource(R.string.hosted_chat_close)) } },
         )
         HostedDialog.EDIT -> session.edit?.let { edit ->
-            val validName = ResidentProfile.validEditedName(edit.name, assistant.name)
+            val validName = ResidentProfile.validEditedName(edit.name, assistant?.name)
             AlertDialog(onDismissRequest = session::close, title = { Text(stringResource(R.string.hosted_chat_edit)) }, text = {
                 DalappDialogBody {
                     val issue = session.actionIssue ?: session.connectionIssue

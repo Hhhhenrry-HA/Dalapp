@@ -311,13 +311,12 @@ class HostFleet(
         check(current?.paired == true && current.binding() == row.binding())
     }
 
-    private suspend fun exchange(row: Pairing, req: HostRequest, readOnly: Boolean = false): HostReply {
+    private suspend fun exchange(row: Pairing, req: HostRequest, lane: DalappConnectionPool.Lane = DalappConnectionPool.Lane.RPC): HostReply {
         checkPairing(row)
         val config = currentConfig(row)
         val binding = row.binding()
         val wire = HostWire.json.encodeToJsonElement(req).jsonObject
-        val lane = if (!readOnly) assistantControlLane(req.action) ?: DalappConnectionPool.Lane.RPC
-            else assistantRequestLane(req.action)
+        val readOnly = lane == DalappConnectionPool.Lane.CHAT || lane == DalappConnectionPool.Lane.DOWNLOAD
         suspend fun send(admit: suspend (suspend () -> Unit) -> Unit): HostReply = connections.use(binding, lane,
             open = { sibling ->
                 checkPairing(row)
@@ -684,36 +683,26 @@ class HostFleet(
             checkPairing(row)
             val response = reportFailure(id) {
                 exchange(row, HostRequest("download", serverId = serverId, assistantId = assistantId, token = row.token,
-                    download = file), readOnly = true)
+                    download = file), DalappConnectionPool.Lane.DOWNLOAD)
             }
             checkNotNull(response.file)
         }
     }
 
     suspend fun request(id: String, request: HostRequest): HostReply {
-        suspend fun send(readOnly: Boolean): HostReply {
+        val lane = assistantRequestLane(request.action)
+        suspend fun send(): HostReply {
             val row = saved.value.getValue(id)
             require(row.paired && request.serverId == row.serverId)
-            return exchange(row, request.copy(token = row.token), readOnly)
+            return exchange(row, request.copy(token = row.token), lane)
         }
-        // Approval is an urgent control-plane mutation. It must not wait behind a bulk upload
-        // or another ordinary RPC on the same SSH device; the server lane mutex orders the state.
-        if (request.action == "approve") {
-            return withContext(Dispatchers.IO) {
-                loaded.await()
-                check(!storageFailed.value)
-                reportFailure(id) { send(readOnly = false) }
-            }
+        if (lane == DalappConnectionPool.Lane.RPC) return serial(id) { reportFailure(id) { send() } }
+        // Approval keeps its write lease, but is ordered by the assistant rather than all device traffic.
+        require(request.waitMillis in 0..HostWire.MAX_WAIT_MILLIS)
+        return withContext(Dispatchers.IO) {
+            loaded.await()
+            check(!storageFailed.value)
+            reportFailure(id) { send() }
         }
-        // This explicit display-only mutation has a long model wait; never block Stop or pairing edits on it.
-        if (assistantRequestLane(request.action) != DalappConnectionPool.Lane.RPC) {
-            require(request.waitMillis in 0..HostWire.MAX_WAIT_MILLIS)
-            return withContext(Dispatchers.IO) {
-                loaded.await()
-                check(!storageFailed.value)
-                reportFailure(id) { send(readOnly = true) }
-            }
-        }
-        return serial(id) { reportFailure(id) { send(readOnly = false) } }
     }
 }

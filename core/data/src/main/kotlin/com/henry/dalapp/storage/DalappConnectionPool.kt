@@ -52,14 +52,13 @@ internal class DalappConnectionPool<T : Closeable>(
         binding: Binding, lane: Lane, open: (sibling: T?) -> T,
         action: suspend (T, checkCurrent: () -> Unit) -> R,
     ): R {
-        val slot = synchronized(guard) {
-            if (lane == Lane.CONTROL) entries.entries.firstOrNull { (key, entry) ->
-                key.sshId == binding.sshId && key.lane == Lane.RPC && entry.binding == binding && entry.users == 0
-            }?.key ?: Slot(binding.sshId, lane)
-            else Slot(binding.sshId, lane)
-        }
         val completion = CompletableDeferred<Unit>()
-        val (entry, replaced) = synchronized(guard) {
+        val (slot, entry, replaced) = synchronized(guard) {
+            // Select and reserve in one critical section: another RPC must not slip in between.
+            val rpc = Slot(binding.sshId, Lane.RPC)
+            val slot = if (lane == Lane.CONTROL && entries[rpc]?.let {
+                    it.binding == binding && it.users == 0 && it.connection != null
+                } == true) rpc else Slot(binding.sshId, lane)
             check(!closed && slot.sshId !in deploying)
             val previous = entries[slot]?.takeIf { it.binding == binding }
             val entry = previous ?: Entry(binding, open(entries.values.firstOrNull { it.binding == binding }?.connection))
@@ -70,7 +69,7 @@ internal class DalappConnectionPool<T : Closeable>(
             entry.idle = null
             entry.users++
             active.getOrPut(slot.sshId) { mutableSetOf() }.add(completion)
-            entry to retired.values
+            Triple(slot, entry, retired.values)
         }
         fun checkCurrent() {
             synchronized(guard) {

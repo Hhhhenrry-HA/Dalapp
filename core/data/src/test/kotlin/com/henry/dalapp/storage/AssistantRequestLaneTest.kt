@@ -8,9 +8,9 @@ import org.junit.Test
 
 class AssistantRequestLaneTest {
     @Test fun approvalUsesUrgentControlLane() {
-        assertEquals(Lane.CONTROL, assistantControlLane("approve"))
-        assertEquals(null, assistantControlLane("send"))
-        assertEquals(null, assistantControlLane("stop"))
+        assertEquals(Lane.CONTROL, assistantRequestLane("approve"))
+        assertEquals(Lane.RPC, assistantRequestLane("send"))
+        assertEquals(Lane.RPC, assistantRequestLane("stop"))
     }
 
     @Test fun pairedAssistantActionsDoNotCompeteWithChatSubscription() {

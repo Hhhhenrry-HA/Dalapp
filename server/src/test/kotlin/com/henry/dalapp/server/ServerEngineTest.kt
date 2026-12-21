@@ -621,6 +621,42 @@ class ServerEngineTest {
         assertEquals(1, summaryCalls.get())
     }
 
+    @Test fun `approval wakes the open chat and publishes shell output before the next model answer`() = runTest {
+        org.junit.Assume.assumeTrue(System.getProperty("os.name") == "Linux")
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val finish = CompletableDeferred<Unit>()
+        val engine = ServerEngine(open(), worker, fake { request ->
+            if (request.messages.last().role == MessageRole.TOOL) {
+                finish.await()
+                response(request, "Done")
+            } else response(request, "", listOf(ToolCall("probe", ToolNames.SHELL, """{"command":"printf approval_probe"}""")))
+        })
+        val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "Assistant", modelId = model.id)
+        assertTrue(engine.request(create).ok)
+        val send = create.copy(action = "send", runId = uuid(), text = "Inspect")
+        assertTrue(engine.request(send).ok)
+        val approval = awaitRun(engine, send, "APPROVAL")
+        val chat = create.copy(action = "chat")
+        val before = engine.request(chat)
+        val watch = chat.copy(after = before.lastSequence, changeToken = before.changeToken, waitMillis = HostWire.MAX_WAIT_MILLIS)
+        withContext(Dispatchers.Default) {
+            withTimeout(5_000) {
+                val openRead = async(start = CoroutineStart.UNDISPATCHED) { engine.request(watch) }
+                assertFalse(openRead.isCompleted)
+                val decision = send.copy(action = "approve", approvalId = approval.approvalId, approved = true)
+                assertEquals("RUNNING", engine.request(decision).run?.status)
+                val resumed = openRead.await()
+                assertEquals("RUNNING", resumed.assistants.single().active?.status)
+                val result = if (resumed.messages.isEmpty()) engine.request(watch.copy(changeToken = resumed.changeToken)) else resumed
+                val receipt = result.messages.single { it.role == MessageRole.TOOL }
+                assertTrue(receipt.content.contains("approval_probe"))
+                assertEquals("STALE", engine.request(decision).error)
+            }
+        }
+        finish.complete(Unit)
+        awaitRun(engine, send, "SUCCEEDED")
+    }
+
     @Test fun `commands follow the assistant permission mode`() = runTest {
         val store = open()
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))

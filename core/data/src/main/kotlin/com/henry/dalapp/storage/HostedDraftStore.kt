@@ -35,9 +35,9 @@ data class HostedDraft(
         )
 
     fun clearContent() = HostedDraft(completedShares = completedShares)
-
-    private companion object { const val MAX_SHARE_RECEIPTS = 16 }
 }
+
+private const val MAX_SHARE_RECEIPTS = 16
 
 class HostedShareCapacityException : IOException()
 

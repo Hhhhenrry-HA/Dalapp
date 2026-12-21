@@ -92,8 +92,8 @@ class HostedChatPagesTest {
     }
 
     @Test fun hostedMediaKeepsTheTranscriptAndNeverUsesAServerPath() {
-        val voice = MessageAttachment(name = "voice.mp3", mimeType = "audio/mpeg", localPath = "", transcript = "你好")
-        val image = MessageAttachment(name = "picture.png", mimeType = "image/png", localPath = "", kind = AttachmentKind.IMAGE)
+        val voice = MessageAttachment(name = "voice.mp3", mimeType = "audio/mpeg", localPath = "", sizeBytes = 1024, transcript = "你好")
+        val image = MessageAttachment(name = "picture.png", mimeType = "image/png", localPath = "", sizeBytes = 4096, kind = AttachmentKind.IMAGE)
         val opaque = MessageAttachment(name = "notes.txt", mimeType = "text/plain", localPath = "")
         val oldImage = image.copy(id = "old-image", localPath = "/not-a-device-path.png")
         val row = message(1).copy(attachments = listOf(voice, image, opaque, oldImage), providerPayloadJson = "hidden")
@@ -104,6 +104,10 @@ class HostedChatPagesTest {
         assertEquals(listOf(voice, image), projected.row.attachments)
         assertEquals("你好", projected.row.attachments.first().transcript)
         assertTrue(projected.hasAttachments)
+        val document = opaque.copy(sizeBytes = 48, kind = AttachmentKind.TEXT_DOCUMENT)
+        val user = HostedMessage.from(row.copy(role = MessageRole.USER, attachments = listOf(document, oldImage)))
+        assertEquals(listOf(document), user.row.attachments)
+        assertTrue(user.hasAttachments)
         assertNull(projected.row.providerPayloadJson)
         assertFalse(HostedMessage.from(row.copy(attachments = listOf(voice))).hasAttachments)
         assertTrue(voice.copy(mimeType = "audio/wav").isVoiceMessage)

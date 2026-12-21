@@ -7,7 +7,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.material.icons.rounded.Add
 import com.henry.dalapp.feature.chat.AssistantActivity
-import com.henry.dalapp.feature.chat.AssistantWorkStatus
+import com.henry.dalapp.feature.chat.AssistantPresence
+import com.henry.dalapp.feature.chat.PresenceLabel
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -33,13 +34,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
@@ -71,6 +74,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.GroupThread
+import com.henry.dalapp.host.HostedId
+import com.henry.dalapp.storage.AssistantSidebarOrder
 import com.henry.dalapp.feature.chat.R as ChatR
 import com.henry.dalapp.feature.shell.ShellUiState
 import com.henry.dalapp.R
@@ -98,7 +103,7 @@ internal fun DalappDrawerContent(
     onSelectGroup: (String) -> Unit,
     onCreateGroup: () -> Unit,
     onCreateAssistant: () -> Unit,
-    onPinConversation: (String) -> Unit,
+    onMoveAssistant: (id: String, upward: Boolean, visible: List<String>) -> Unit,
     onDeleteConversation: (String) -> Unit,
     onNavigate: (Route) -> Unit,
 ) {
@@ -154,7 +159,7 @@ internal fun DalappDrawerContent(
                 hosts = hosts.filter { it.paired }, selectedHost = selectedHost,
                 groups = groups, selectedGroup = selectedGroup, onSelectGroup = onSelectGroup,
                 onSelectConversation = onSelectConversation,
-                onPinConversation = onPinConversation,
+                onMoveAssistant = onMoveAssistant,
                 onDeleteConversation = onDeleteConversation,
                 onNavigate = onNavigate,
             )
@@ -219,7 +224,7 @@ private fun ColumnScope.AssistantList(
     onSelectGroup: (String) -> Unit,
     selectedHost: String?,
     onSelectConversation: (String) -> Unit,
-    onPinConversation: (String) -> Unit,
+    onMoveAssistant: (id: String, upward: Boolean, visible: List<String>) -> Unit,
     onDeleteConversation: (String) -> Unit,
     onNavigate: (Route) -> Unit,
 ) {
@@ -244,10 +249,15 @@ private fun ColumnScope.AssistantList(
         Text(stringResource(R.string.assistant_drawer_search), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 
-    val assistants = remember(state.conversations) {
-        state.conversations.sortedWith(
-            compareByDescending<com.henry.dalapp.storage.ConversationSummary> { it.pinned }.thenBy { it.title }.thenBy { it.id },
-        )
+    val local = remember(state.conversations) { state.conversations.associateBy { it.id } }
+    val hosted = remember(hosts) { buildMap {
+        for (host in hosts) for (assistant in host.assistants) {
+            put(HostedId(host.serverId, assistant.id).key, host to assistant)
+        }
+    } }
+    val ordered = remember(local, hosted, state.settings.assistantSidebarOrder) {
+        val fallback = local.values.sortedWith(compareBy({ it.createdAt }, { it.id })).map { it.id } + hosted.keys
+        AssistantSidebarOrder.reconcile(state.settings.assistantSidebarOrder.orEmpty(), fallback)
     }
     val current = state.currentConversation.takeIf { selectedHost == null && selectedGroup == null }
     val motion = MaterialTheme.motionScheme
@@ -255,7 +265,7 @@ private fun ColumnScope.AssistantList(
         modifier = Modifier.weight(1f).padding(top = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        if (ready && assistants.isEmpty() && groups.isEmpty() && hosts.none { it.assistants.isNotEmpty() }) {
+        if (ready && ordered.isEmpty() && groups.isEmpty()) {
             item(key = "assistant-list-empty") {
                 Text(stringResource(R.string.assistant_drawer_empty), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(12.dp))
@@ -281,46 +291,42 @@ private fun ColumnScope.AssistantList(
                 }
             }
         }
-        items(assistants, key = { "assistant:${it.id}" }) { conv ->
+        itemsIndexed(ordered, key = { _, id -> if (id in local) "assistant:$id" else id }) { index, id ->
+            val phone = local[id]
+            val remote = hosted[id]
+            val title = remote?.second?.name ?: checkNotNull(phone).title
+            val location = remote?.first?.name ?: if (hosts.isEmpty()) null else stringResource(R.string.host_phone)
+            val presence = when {
+                remote == null -> AssistantPresence.local(activities[id])
+                remote.first.outdated -> AssistantPresence.UPGRADE
+                !remote.first.online -> AssistantPresence.OFFLINE
+                else -> AssistantPresence.hosted(remote.second.active)
+            }
             AssistantRow(
-                title = if (hosts.isEmpty()) conv.title else stringResource(R.string.host_lives_on, conv.title, stringResource(R.string.host_phone)),
-                pinned = conv.pinned,
-                selected = conv.id == current?.id,
-                activity = activities[conv.id],
+                title = title,
+                selected = id == (if (remote == null) current?.id else selectedHost),
                 modifier = Modifier.animateItem(
                     fadeInSpec = motion.fastEffectsSpec(),
                     fadeOutSpec = motion.fastEffectsSpec(),
                     placementSpec = motion.defaultSpatialSpec(),
                 ),
-                onOpen = { onSelectConversation(conv.id) },
-                onPin = { onPinConversation(conv.id) },
-                onDelete = { deleteId = conv.id },
+                onOpen = { onSelectConversation(id) },
+                canMoveUp = ready && index > 0,
+                canMoveDown = ready && index < ordered.lastIndex,
+                onMove = { upward -> onMoveAssistant(id, upward, ordered) },
+                onDelete = if (phone == null) null else ({ deleteId = id }),
+                status = {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PresenceLabel(presence)
+                        if (location != null) Text(location, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                },
             )
-        }
-        for (host in hosts) {
-            items(host.assistants, key = { "host:${host.serverId}:${it.id}" }) { assistant ->
-                val id = com.henry.dalapp.host.HostedId(host.serverId, assistant.id).key
-                val run = assistant.active
-                val status = stringResource(when {
-                    host.outdated -> R.string.host_upgrade_needed
-                    !host.online -> R.string.host_offline
-                    run == null -> ChatR.string.assistant_idle
-                    run.status == "APPROVAL" -> ChatR.string.assistant_delegate_approval
-                    else -> R.string.host_busy
-                })
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                    .background(if (id == selectedHost) drawerSelected() else Color.Transparent)
-                    .clickable(role = Role.Tab) { onSelectConversation(id) }.semantics { selected = id == selectedHost }
-                    .heightIn(min = DalappSpacing.TouchTarget).padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    Text(stringResource(R.string.host_lives_on, assistant.name, host.name), style = MaterialTheme.typography.titleMedium)
-                    Text(if (run != null && run.issuer.isNotBlank()) stringResource(R.string.host_delegated, status, run.issuer) else status,
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
         }
     }
 
-    val assistant = assistants.firstOrNull { it.id == deleteId }
+    val assistant = deleteId?.let(local::get)
     if (assistant != null) {
         val blocked = assistant.id in activities || activities.values.any { it.issuerId == assistant.id }
         AlertDialog(
@@ -355,17 +361,19 @@ private fun ColumnScope.AssistantList(
 @Composable
 private fun AssistantRow(
     title: String,
-    pinned: Boolean,
     selected: Boolean,
-    activity: AssistantActivity?,
     modifier: Modifier,
     onOpen: () -> Unit,
-    onPin: () -> Unit,
-    onDelete: () -> Unit,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onMove: (Boolean) -> Unit,
+    onDelete: (() -> Unit)?,
+    status: @Composable () -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
-    val pinLabel = stringResource(if (pinned) R.string.drawer_conversation_unpin else R.string.drawer_conversation_pin)
+    val upLabel = stringResource(R.string.drawer_assistant_move_up)
+    val downLabel = stringResource(R.string.drawer_assistant_move_down)
     val deleteLabel = stringResource(R.string.assistant_drawer_delete)
     Row(
         modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
@@ -382,10 +390,11 @@ private fun AssistantRow(
                 )
                 .semantics {
                     this.selected = selected
-                    customActions = listOf(
-                        CustomAccessibilityAction(pinLabel) { onPin(); true },
-                        CustomAccessibilityAction(deleteLabel) { onDelete(); true },
-                    )
+                    customActions = buildList {
+                        if (canMoveUp) add(CustomAccessibilityAction(upLabel) { onMove(true); true })
+                        if (canMoveDown) add(CustomAccessibilityAction(downLabel) { onMove(false); true })
+                        if (onDelete != null) add(CustomAccessibilityAction(deleteLabel) { onDelete(); true })
+                    }
                 }
                 .heightIn(min = DalappSpacing.TouchTarget)
                 .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
@@ -400,15 +409,7 @@ private fun AssistantRow(
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                AssistantWorkStatus(activity)
-            }
-            if (pinned) {
-                Icon(
-                    Icons.Rounded.PushPin,
-                    contentDescription = stringResource(R.string.drawer_conversation_pinned),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(14.dp),
-                )
+                status()
             }
         }
         Box {
@@ -418,11 +419,18 @@ private fun AssistantRow(
             }
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 DropdownMenuItem(
-                    text = { Text(pinLabel) },
-                    leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null) },
-                    onClick = { expanded = false; onPin() },
+                    text = { Text(upLabel) },
+                    leadingIcon = { Icon(Icons.Rounded.ArrowUpward, contentDescription = null) },
+                    enabled = canMoveUp,
+                    onClick = { expanded = false; onMove(true) },
                 )
                 DropdownMenuItem(
+                    text = { Text(downLabel) },
+                    leadingIcon = { Icon(Icons.Rounded.ArrowDownward, contentDescription = null) },
+                    enabled = canMoveDown,
+                    onClick = { expanded = false; onMove(false) },
+                )
+                if (onDelete != null) DropdownMenuItem(
                     text = { Text(deleteLabel, color = MaterialTheme.colorScheme.error) },
                     leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
                     onClick = { expanded = false; onDelete() },

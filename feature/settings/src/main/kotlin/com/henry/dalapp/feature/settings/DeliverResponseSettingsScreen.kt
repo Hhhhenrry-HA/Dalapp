@@ -121,7 +121,7 @@ fun DeliverResponseSettingsScreen(
             item {
                 SectionCard(
                     title = "本机答复交付",
-                    subtitle = "开启后，支持工具调用的模型会先审阅工作要求并取得交付许可，再以 Markdown 交付最终答复。关闭后，历史已交付正文仍正常展示。",
+                    subtitle = androidx.compose.ui.res.stringResource(R.string.delivery_scope),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget)
@@ -131,14 +131,7 @@ fun DeliverResponseSettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("启用答复交付", style = MaterialTheme.typography.bodyLarge)
-                            Text(
-                                "仅对支持工具调用的模型生效；不影响远程设备的「回复交付」扩展。",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        Text(androidx.compose.ui.res.stringResource(R.string.delivery_enable), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
                         Switch(checked = saved.enabled, onCheckedChange = null, enabled = canWrite)
                     }
                     if (switchFailed) WriteFeedback(DeliverResponseWrite.TOGGLE.failure, isError = true)
@@ -148,17 +141,8 @@ fun DeliverResponseSettingsScreen(
             item {
                 SectionCard(
                     title = "额外工作要求",
-                    subtitle = "每轮对话开始前会向模型挂载这份要求，可随时编辑并保存，或一键恢复默认。",
                 ) {
-                    Text(
-                        text = when {
-                            dirty -> "有未保存的修改"
-                            saved.isOverridden -> "当前状态：已自定义"
-                            else -> "当前状态：使用默认"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (saved.isOverridden) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (dirty) Text(androidx.compose.ui.res.stringResource(R.string.delivery_unsaved), style = MaterialTheme.typography.labelMedium)
                     OutlinedTextField(
                         value = text,
                         onValueChange = { value ->

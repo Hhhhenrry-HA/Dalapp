@@ -62,9 +62,8 @@ import com.henry.dalapp.ui.components.*
 // -----------------------------------------------------------------------------
 
 @Composable
-private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentProfile) -> ResidentProfile) -> Unit)?, showUser: Boolean) {
+private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentProfile) -> ResidentProfile) -> Unit)?, showUser: Boolean, invalidName: Boolean = false) {
     val readOnly = onEdit == null
-    val invalidName = !ResidentProfile.validName(profile.normalized().name)
     if (showUser) {
         Text("主人档案 · 手机助手共用", style = MaterialTheme.typography.labelLarge)
         OutlinedTextField(
@@ -83,9 +82,10 @@ private fun ResidentProfileFields(profile: ResidentProfile, onEdit: (((ResidentP
         onValueChange = { value -> onEdit?.invoke { it.copy(name = value) } },
         label = { Text("助手名称") },
         isError = invalidName,
-        supportingText = if (!readOnly) { {
-            Text(if (invalidName) "请输入不超过 ${ResidentProfile.MAX_NAME_LENGTH} 个字符的单行名称" else "清空后恢复默认名称")
-        } } else null,
+        supportingText = if (invalidName) ({
+            Text(androidx.compose.ui.res.stringResource(com.henry.dalapp.designsystem.R.string.assistant_name_limit,
+                ResidentProfile.DISPLAY_NAME_UNITS / 2, ResidentProfile.DISPLAY_NAME_UNITS))
+        }) else null,
         readOnly = readOnly,
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
@@ -252,6 +252,8 @@ private fun AssistantMemoryAndPersonaScreen(
         }
     }
     val profileDirty = profileEditor.draft != null
+    val profile = profileEditor.draft?.value ?: profileEditor.saved
+    val validName = profile != null && ResidentProfile.validEditedName(profile.normalized().name, profileEditor.saved?.name)
     val leave: () -> Unit = {
         if (!profileEditor.saving) {
             if (profileDirty) discardProfile = true else onBack()
@@ -291,18 +293,16 @@ private fun AssistantMemoryAndPersonaScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
-                        Text("正在编辑：$assistantName", style = MaterialTheme.typography.titleMedium,
+                        Text(assistantName, style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.semantics { heading() })
                         Text(
-                            if (hostedProfile) "名称、身份和风格仅属于这位服务器助手。我的资料由手机管理，仅在单独授权后同步。"
-                            else "已保存的资料会发给所选模型，请勿填写不愿发送的敏感信息。我的资料由手机助手共用，只有单独授权的服务器能收到。名称、身份和风格只属于这位助手。",
+                            androidx.compose.ui.res.stringResource(if (hostedProfile) R.string.profile_host_scope else R.string.profile_phone_scope),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        val profile = profileEditor.draft?.value ?: profileEditor.saved
                         val readFailed = profileEditor.problem == ResidentProfileProblem.ReadFailed
                         if (profile != null) {
-                            ResidentProfileFields(profile, onEditProfile.takeUnless { profileEditor.saving }, showUser = !hostedProfile)
+                            ResidentProfileFields(profile, onEditProfile.takeUnless { profileEditor.saving }, showUser = !hostedProfile, invalidName = !validName)
                             if (profileEditor.problem == ResidentProfileProblem.SaveFailed) {
                                 Text("保存失败，草稿已保留。请重试。", color = MaterialTheme.colorScheme.error)
                             }
@@ -314,7 +314,7 @@ private fun AssistantMemoryAndPersonaScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
                                 ) {
-                                    Button(enabled = profileDirty && !profileEditor.saving && ResidentProfile.validName(profile.normalized().name), onClick = { onSaveProfile(null) }) {
+                                    Button(enabled = profileDirty && !profileEditor.saving && validName, onClick = { onSaveProfile(null) }) {
                                         Text(if (profileEditor.saving) "保存中…" else "保存资料")
                                     }
                                     if (profileDirty && !profileEditor.saving) {
@@ -334,7 +334,7 @@ private fun AssistantMemoryAndPersonaScreen(
             }
 
             item {
-                Text(if (showShared) "共享记忆" else "私有记忆", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+                if (!canViewPrivate) Text(if (showShared) "共享记忆" else "私有记忆", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
                 if (canViewPrivate) Row(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
                     FilledTonalButton(onClick = { onChangeMemoryScope(true) }, enabled = !showShared) {
                         Text("共享记忆${sharedCount?.let { " · $it" }.orEmpty()}")
@@ -342,8 +342,6 @@ private fun AssistantMemoryAndPersonaScreen(
                     FilledTonalButton(onClick = { onChangeMemoryScope(false) }, enabled = showShared) { Text("私有记忆") }
                 }
                 Text(if (showShared) "属于主人，各助手可查阅和维护；VPS 需授权同步。" else "仅属于这位助手，其他助手不会自动获得。",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("目录只列路径和介绍。助手需要时才会用工具查阅正文。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
@@ -464,7 +462,7 @@ private fun AssistantMemoryAndPersonaScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = profileDirty && !profileEditor.saving && profileEditor.problem != ResidentProfileProblem.ReadFailed,
+                    enabled = profileDirty && validName && !profileEditor.saving && profileEditor.problem != ResidentProfileProblem.ReadFailed,
                     onClick = { onSaveProfile(reviewed); reviewedProfile = null },
                 ) { Text("用草稿替换") }
             },

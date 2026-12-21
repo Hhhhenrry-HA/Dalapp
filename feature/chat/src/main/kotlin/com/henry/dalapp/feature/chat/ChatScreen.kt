@@ -54,7 +54,6 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
@@ -357,7 +356,6 @@ fun ChatScreen(
                             onTasks = leaveThen(onOpenAssistantTasks),
                             onSearch = leaveThen(onSearchAssistantMessages),
                             onRefresh = leaveThen(onRefreshAssistant),
-                            refreshUnavailableReason = if (onRefreshAssistant == null) R.string.assistant_menu_local_refresh else null,
                             onDelete = { leaveEditing(); confirmAssistantDeletion = true },
                         ),
                         assistantKey = conversation.id,
@@ -747,7 +745,7 @@ internal fun FloatingTopBar(
     compact: Boolean,
     onOpenDrawer: () -> Unit,
     onWorkspaceClick: (() -> Unit)? = null,
-    status: (@Composable () -> Unit)? = null,
+    presence: AssistantPresence = AssistantPresence.local(activity),
     assistantActions: AssistantTopBarActions = AssistantTopBarActions(),
     assistantKey: String = title,
 ) {
@@ -761,44 +759,28 @@ internal fun FloatingTopBar(
             else Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.task_journal_back))
         }
         if (assistant) {
-            IconButton(onClick = { onCommunications?.invoke() }, enabled = onCommunications != null, modifier = Modifier.size(ChatTouchTarget)) {
-                Icon(Icons.Rounded.Forum, contentDescription = stringResource(R.string.communication_title))
-            }
-        }
-
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .clip(RoundedCornerShape(14.dp))
-                .heightIn(min = ChatTouchTarget)
-                .padding(horizontal = 4.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            val statusLine: @Composable () -> Unit = {
-                if (status != null) status()
-                else if (assistant || activity != null) AssistantWorkStatus(activity, maxLines = if (compact) 1 else 2)
-                else Text(stringResource(R.string.task_journal_caption), style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            if (onOpenActivity != null) {
-                Row(Modifier.clip(RoundedCornerShape(12.dp))
+            val colors = MaterialTheme.colorScheme
+            Row(Modifier.weight(1f).heightIn(min = ChatTouchTarget),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                Text(title, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val open = if (onOpenActivity == null) Modifier else Modifier.clip(RoundedCornerShape(12.dp))
                     .clickable(role = Role.Button, onClickLabel = stringResource(R.string.local_tasks_open_result), onClick = onOpenActivity)
-                    .heightIn(min = ChatTouchTarget), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f, fill = false)) { statusLine() }
-                    Icon(Icons.Rounded.ChevronRight, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(open.heightIn(min = ChatTouchTarget), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    PresenceLabel(presence)
+                    if (onOpenActivity != null) Icon(Icons.Rounded.ChevronRight, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                 }
-            } else statusLine()
+            }
+        } else Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (activity != null) AssistantWorkStatus(activity, maxLines = if (compact) 1 else 2)
+            else Text(stringResource(R.string.task_journal_caption), style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (assistant) key(assistantKey) {
-            AssistantTopBarRight(title, ChatTouchTarget, onWorkspaceClick, assistantActions)
+            AssistantTopBarRight(title, ChatTouchTarget, onWorkspaceClick, onCommunications, assistantActions)
         } else Spacer(Modifier.size(ChatTouchTarget))
     }
 }

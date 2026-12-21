@@ -158,6 +158,9 @@ fun EnvironmentsScreen(
             onOpenLocalFiles = { onOpenFiles(it, null) },
             modifier = Modifier.dalappPageWidth().fillMaxSize().padding(padding),
         ) {
+            if (hostStorageFailed) item("pairing_error") {
+                Text(stringResource(R.string.host_storage_failed), color = MaterialTheme.colorScheme.error)
+            }
             if (selectingBackendForCreation) item("choose_backend_server") {
                 Text(stringResource(R.string.host_choose_server_for_install), style = MaterialTheme.typography.bodyMedium)
             }
@@ -168,7 +171,7 @@ fun EnvironmentsScreen(
                 val isTesting = testingId == ssh.id
                 val authorized = ssh.assistantIds.filter { it in localAssistants && ssh.allowsAssistant(it) }
                 val device = hostDevices[ssh.id]
-                val canDeleteSsh = hostStorageReady && !hostStorageFailed && device?.paired != true
+                val pairingKnown = hostStorageReady && !hostStorageFailed
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -260,7 +263,7 @@ fun EnvironmentsScreen(
                             IconButton(onClick = { editingExisting = true; reopenSetupAfterEdit = false; editingSsh = ssh }) {
                                 Icon(Icons.Rounded.Edit, contentDescription = stringResource(R.string.devices_ssh_edit), modifier = Modifier.size(18.dp))
                             }
-                            IconButton(onClick = { deletingSsh = ssh }, enabled = canDeleteSsh) {
+                            IconButton(onClick = { deletingSsh = ssh }, enabled = pairingKnown) {
                                 Icon(Icons.Rounded.DeleteOutline, contentDescription = stringResource(R.string.devices_ssh_delete), modifier = Modifier.size(18.dp))
                             }
                         }
@@ -271,13 +274,7 @@ fun EnvironmentsScreen(
                                 else -> R.string.host_setup
                             }))
                         }
-                        if (!hostStorageReady || hostStorageFailed || !canDeleteSsh) {
-                            Text(stringResource(when {
-                                !hostStorageReady -> R.string.host_storage_loading
-                                hostStorageFailed -> R.string.host_storage_failed
-                                else -> R.string.host_uninstall_before_ssh_delete
-                            }), style = MaterialTheme.typography.bodySmall)
-                        }
+
                     }
                 }
             }
@@ -303,7 +300,19 @@ fun EnvironmentsScreen(
     }
 
     deletingSsh?.let { target ->
-        AlertDialog(
+        if (hostDevices[target.id]?.paired == true) {
+            AlertDialog(
+                onDismissRequest = { deletingSsh = null },
+                title = { Text(stringResource(R.string.host_before_delete_title)) },
+                text = { Text(stringResource(R.string.host_uninstall_before_ssh_delete, target.name)) },
+                confirmButton = {
+                    TextButton(onClick = { deletingSsh = null; managingHostId = target.id }) {
+                        Text(stringResource(R.string.host_manage))
+                    }
+                },
+                dismissButton = { TextButton(onClick = { deletingSsh = null }) { Text(stringResource(R.string.devices_cancel)) } },
+            )
+        } else AlertDialog(
             onDismissRequest = { deletingSsh = null },
             title = { Text(stringResource(R.string.devices_ssh_delete_title)) },
             text = {

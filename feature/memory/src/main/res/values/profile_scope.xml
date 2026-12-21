@@ -1,0 +1,4 @@
+<resources>
+    <string name="profile_host_scope">人设会发给所选模型。个人资料只在你授权后同步。</string>
+    <string name="profile_phone_scope">资料会发给所选模型。只有获授权的服务器能同步个人资料。</string>
+</resources>

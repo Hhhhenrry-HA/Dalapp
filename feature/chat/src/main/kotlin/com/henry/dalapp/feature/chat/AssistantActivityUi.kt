@@ -49,6 +49,41 @@ import com.henry.dalapp.storage.Delegation
 import com.henry.dalapp.storage.DelegationStatus
 import com.henry.dalapp.ui.components.MessageAttachmentsView
 
+enum class AssistantPresence(val label: Int) {
+    IDLE(R.string.assistant_idle), BUSY(R.string.assistant_busy), APPROVAL(R.string.assistant_waiting),
+    OFFLINE(R.string.assistant_offline), CONNECTING(R.string.assistant_connecting), UPGRADE(R.string.assistant_upgrade);
+
+    companion object {
+        fun local(activity: AssistantActivity?) = when {
+            activity == null -> IDLE
+            activity.awaitingApproval -> APPROVAL
+            else -> BUSY
+        }
+
+        fun hosted(run: com.henry.dalapp.host.HostRun?) = when {
+            run == null -> IDLE
+            run.status == "APPROVAL" -> APPROVAL
+            else -> BUSY
+        }
+    }
+}
+
+@Composable
+fun PresenceLabel(presence: AssistantPresence) {
+    val colors = MaterialTheme.colorScheme
+    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(6.dp).background(when (presence) {
+            AssistantPresence.IDLE -> colors.outline
+            AssistantPresence.BUSY -> colors.primary
+            AssistantPresence.APPROVAL, AssistantPresence.UPGRADE -> colors.tertiary
+            AssistantPresence.OFFLINE -> colors.error
+            AssistantPresence.CONNECTING -> colors.outlineVariant
+        }, CircleShape))
+        Text(stringResource(presence.label), style = MaterialTheme.typography.labelMedium,
+            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
 @Composable
 fun AssistantWorkStatus(activity: AssistantActivity?, modifier: Modifier = Modifier, maxLines: Int = 2) {
     val color = MaterialTheme.colorScheme

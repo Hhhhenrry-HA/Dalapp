@@ -1,0 +1,3 @@
+<resources>
+    <string name="assistant_name_limit">请输入单行名字，最多 %1$d 个汉字或 %2$d 个英文字母</string>
+</resources>

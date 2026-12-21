@@ -12,9 +12,7 @@
     <string name="assistant_drawer_delete_body">将删除「%1$s」及其对话、私有记忆和工作区文件。该助手的模型任务将暂停，普通提醒、版本关注、已有任务记录和交给其他助手的结果会保留。已执行的外部操作不会撤销。</string>
     <string name="assistant_drawer_delete">删除助手</string>
     <string name="assistant_drawer_delete_busy">请先完成或停止这位助手正在处理或委托出去的工作。</string>
-    <string name="assistant_create_summary">设置名字就能开始聊天，也可以告诉助手它是谁、该怎么与你交流。</string>
     <string name="assistant_create_name">名字</string>
-    <string name="assistant_create_name_invalid">请输入一行不超过 %1$d 个字符的名字。</string>
     <string name="assistant_create_identity">身份（可选）</string>
     <string name="assistant_create_soul">性格与做事方式（可选）</string>
     <string name="assistant_create_submit">创建并打开</string>

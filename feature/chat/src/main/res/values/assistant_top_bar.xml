@@ -7,7 +7,6 @@
     <string name="assistant_menu_tasks">定时任务</string>
     <string name="assistant_menu_search">搜索聊天记录</string>
     <string name="assistant_menu_refresh">刷新</string>
-    <string name="assistant_menu_local_refresh">手机聊天实时更新，无需刷新</string>
     <string name="assistant_menu_delete">删除助手</string>
     <string name="assistant_delete_body">删除「%1$s」及其聊天记录、草稿、记忆和工作区？</string>
     <string name="assistant_delete_busy">这位助手还有操作未完成。请先等待操作完成或停止正在运行的任务。</string>

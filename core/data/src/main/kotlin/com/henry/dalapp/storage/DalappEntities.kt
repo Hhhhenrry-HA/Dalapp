@@ -36,6 +36,7 @@ data class ConversationEntity(
     val reasoningLevel: String = ReasoningLevel.AUTO.name,
     val approvalMode: String = ApprovalMode.ASK.name,
     val journalHomeKey: String? = null,
+    // Existing Room column retained as the one-time sidebar migration seed.
     val pinned: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),

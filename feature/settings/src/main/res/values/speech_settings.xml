@@ -4,15 +4,13 @@
     <string name="speech_settings_input">语音输入</string>
     <string name="speech_settings_output">朗读</string>
     <string name="speech_settings_input_system">系统识别</string>
-    <string name="speech_settings_input_system_help">使用设备提供的语音识别服务。</string>
     <string name="speech_settings_output_system">系统朗读</string>
-    <string name="speech_settings_output_system_help">使用设备安装的文字转语音引擎和音色。</string>
     <string name="speech_settings_openai">OpenAI 兼容</string>
     <string name="speech_settings_deepseek">DeepSeek</string>
     <string name="speech_settings_fish">Fish Audio</string>
     <string name="speech_settings_disabled">关闭朗读</string>
     <string name="speech_settings_asr_cloud_help">停止录音后，音频会发送给所选服务进行转写。</string>
-    <string name="speech_settings_tts_cloud_help">配置后，助手就能发送语音消息。朗读和生成语音都会把文字发给所选服务，可能产生费用。重播语音消息不再合成。</string>
+    <string name="speech_settings_tts_cloud_help">朗读和生成语音会将文字发送给所选服务，可能产生费用。</string>
     <string name="speech_settings_endpoint">接口地址</string>
     <string name="speech_settings_endpoint_hint">留空使用供应商默认地址</string>
     <string name="speech_settings_model">模型</string>
@@ -59,7 +57,7 @@
     <string name="speech_settings_loading">正在读取语音设置…</string>
     <string name="speech_settings_retry">重试</string>
     <string name="speech_settings_cache">语音缓存</string>
-    <string name="speech_settings_cache_help">清理本次运行缓存的朗读音频。需要时会重新生成。</string>
+    <string name="speech_settings_cache_help">清理后再次朗读需重新生成。</string>
     <string name="speech_settings_cache_clear">清理语音缓存</string>
     <string name="speech_settings_cache_clearing">正在清理…</string>
     <string name="speech_settings_cache_cleared">语音缓存已清理</string>

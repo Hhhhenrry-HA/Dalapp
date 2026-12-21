@@ -1,5 +1,4 @@
 <resources>
-    <string name="hosted_chat_vps">VPS · %1$s · %2$s</string>
     <string name="hosted_chat_title">服务器助手</string>
     <string name="hosted_chat_pair">请先在设备页连接这台服务器。</string>
     <string name="hosted_chat_storage">无法读取设备连接，请到设备页检查。</string>
@@ -22,13 +21,7 @@
     <string name="hosted_chat_model">选择模型</string>
     <string name="hosted_chat_models_empty">还没有可用的已同步模型。</string>
     <string name="hosted_chat_providers">管理模型服务</string>
-    <string name="hosted_chat_ready">空闲</string>
-    <string name="hosted_chat_running">正在工作</string>
-    <string name="hosted_chat_approving">等待确认</string>
-    <string name="hosted_chat_checking">待核对</string>
     <string name="hosted_chat_status">%1$s · %2$s</string>
-    <string name="hosted_chat_issuer">%1$s 委托</string>
-    <string name="hosted_chat_progress">%1$d/%2$d 已完成</string>
     <string name="hosted_chat_empty">发条消息，开始和助手聊天。</string>
     <string name="hosted_chat_working">正在提交…</string>
     <string name="hosted_chat_stopping">已请求停止，等待服务器确认结束。</string>

@@ -23,7 +23,7 @@ internal class DalappConnectionPool<T : Closeable>(
     data class Binding(val sshId: String, val endpoint: String, val key: String, val serverId: String, val token: String) {
         override fun toString() = "DalappBinding($sshId)"
     }
-    enum class Lane { RPC, CHAT, DOWNLOAD }
+    enum class Lane { RPC, CONTROL, CHAT, DOWNLOAD }
     private class Retired : IOException("Dalapp SSH connection was retired")
     private data class Slot(val sshId: String, val lane: Lane)
     private class Entry<T>(val binding: Binding, var connection: T?) {
@@ -52,7 +52,12 @@ internal class DalappConnectionPool<T : Closeable>(
         binding: Binding, lane: Lane, open: (sibling: T?) -> T,
         action: suspend (T, checkCurrent: () -> Unit) -> R,
     ): R {
-        val slot = Slot(binding.sshId, lane)
+        val slot = synchronized(guard) {
+            if (lane == Lane.CONTROL) entries.entries.firstOrNull { (key, entry) ->
+                key.sshId == binding.sshId && key.lane == Lane.RPC && entry.binding == binding && entry.users == 0
+            }?.key ?: Slot(binding.sshId, lane)
+            else Slot(binding.sshId, lane)
+        }
         val completion = CompletableDeferred<Unit>()
         val (entry, replaced) = synchronized(guard) {
             check(!closed && slot.sshId !in deploying)

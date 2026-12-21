@@ -60,7 +60,7 @@ internal fun CreateAssistantDialog(
     var soul by rememberSaveable { mutableStateOf("") }
     val submitted = sending || submission == Creation.SAVING || submission == Creation.COMPLETE
     val trimmedName = name.trim()
-    val malformed = name.isNotEmpty() && !ResidentProfile.validName(name)
+    val malformed = name.isNotEmpty() && !ResidentProfile.validEditedName(name)
     val templateNames = AssistantTemplate.entries.associateWith { stringResource(it.label) }
     if (!visible) return // Keep this composition (and the draft) across the installation detour.
     AlertDialog(
@@ -72,10 +72,6 @@ internal fun CreateAssistantDialog(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = hostId == null, onClick = { hostId = null },
                         enabled = !submitted && !unknown, label = { Text(stringResource(R.string.host_phone)) })
-                    if (paired.isEmpty()) {
-                        FilterChip(selected = false, onClick = {}, enabled = false,
-                            label = { Text(stringResource(R.string.host_vps)) })
-                    }
                     for (device in paired) {
                         FilterChip(selected = device.sshId == hostId, enabled = !submitted && !unknown,
                             onClick = { hostId = device.sshId },
@@ -86,7 +82,6 @@ internal fun CreateAssistantDialog(
                 val hint = when {
                     storageFailed -> R.string.host_storage_issue
                     !ready -> R.string.host_vps_loading
-                    paired.isEmpty() -> R.string.host_setup_select
                     hostId == null -> null
                     host?.outdated == true -> null
                     host?.online != true -> R.string.host_offline
@@ -105,7 +100,6 @@ internal fun CreateAssistantDialog(
                         enabled = !submitted && !unknown, onClick = { modelId = model.id },
                         label = { Text("${model.name} · ${model.service}") })
                 }
-                if (hostId == null) Text(stringResource(R.string.assistant_create_summary))
                 Text(stringResource(R.string.assistant_template_title), style = MaterialTheme.typography.titleSmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (template in AssistantTemplate.entries) {
@@ -127,7 +121,7 @@ internal fun CreateAssistantDialog(
                 OutlinedTextField(
                     value = name, onValueChange = { name = it }, enabled = !submitted, singleLine = true,
                     label = { Text(stringResource(R.string.assistant_create_name)) }, isError = malformed,
-                    supportingText = if (malformed) ({ Text(stringResource(R.string.assistant_create_name_invalid, ResidentProfile.MAX_NAME_LENGTH)) }) else null,
+                    supportingText = if (malformed) ({ Text(stringResource(com.henry.dalapp.designsystem.R.string.assistant_name_limit, ResidentProfile.DISPLAY_NAME_UNITS / 2, ResidentProfile.DISPLAY_NAME_UNITS)) }) else null,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(

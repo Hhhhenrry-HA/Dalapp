@@ -14,7 +14,16 @@ data class ResidentProfile(
 
     companion object {
         const val DEFAULT_NAME = "Dalapp"
+        // Wire and stored names may predate the compact editor. Never truncate an existing identity.
         const val MAX_NAME_LENGTH = 64
+        const val DISPLAY_NAME_UNITS = 16
+        fun validEditedName(name: String, saved: String? = null): Boolean {
+            if (!validName(name)) return false
+            val trimmed = name.trim()
+            if (trimmed == saved?.trim()) return true
+            return trimmed.codePoints().map { if (it < 128) 1 else 2 }.sum() <= DISPLAY_NAME_UNITS
+        }
+
         fun validName(name: String): Boolean = name.trim().length in 1..MAX_NAME_LENGTH && name.none(Char::isISOControl)
     }
 }

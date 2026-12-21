@@ -194,6 +194,18 @@ class MainActivity : ComponentActivity() {
             }
         }
         val chatState by chat.uiState.collectAsStateWithLifecycle()
+        val pairingReady by fleet.storageReady.collectAsStateWithLifecycle()
+        val hostedSidebarIds = devices.values.filter { it.paired }.flatMap { host ->
+            host.assistants.map { com.henry.dalapp.host.HostedId(host.serverId, it.id) }
+        }
+        val localSidebarIds = shellState.conversations.map { it.id }.toSet()
+        LaunchedEffect(pairingReady, storageIssue, chatState.ready, localSidebarIds, hostedSidebarIds) {
+            if (pairingReady && !storageIssue && chatState.ready && !fleet.storageFailed.value && devices == fleet.devices.value) {
+                try { chat.reconcileAssistantSidebar(hostedSidebarIds) }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { chat.showToast(getString(R.string.drawer_assistant_order_failed)) }
+            }
+        }
         val systemDrafts by chat.systemDrafts.collectAsStateWithLifecycle()
         val creation by chatViewModel.creation.collectAsStateWithLifecycle()
         var createDialog by rememberSaveable { mutableStateOf(false) }
@@ -423,7 +435,13 @@ class MainActivity : ComponentActivity() {
                             scope.launch { drawerState.close() }
                         },
                         onCreateAssistant = openCreate,
-                        onPinConversation = chat::togglePinConversation,
+                        onMoveAssistant = { id, upward, visible ->
+                            scope.launch {
+                                try { chat.moveAssistantInSidebar(id, upward, visible) }
+                                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                                catch (_: Exception) { chat.showToast(getString(R.string.drawer_assistant_order_failed)) }
+                            }
+                        },
                         onDeleteConversation = chat::deleteConversation,
                         onNavigate = { dest ->
                             if (nav.current == Route.Chat) shell.navigate(dest)

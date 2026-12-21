@@ -16,7 +16,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.flow.first
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -71,7 +70,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
-private const val RUNNING = "RUNNING"
 private const val APPROVAL = "APPROVAL"
 private val finishedStatuses = setOf("SUCCEEDED", "FAILED", "STOPPED", "INTERRUPTED")
 
@@ -151,6 +149,9 @@ private fun HostAssistant.persona() = HostedPersona(name, identity, soul)
 private data class HostedPending(val command: HostedCommand, val req: HostRequest, val stopping: Boolean = false, val releasable: Boolean = false)
 
 /** Chat writes are user actions. The subscription reads state; device refresh delegates authorized sync to HostFleet. */
+internal fun isStaleApprovalSnapshot(expected: Pair<String, String>?, active: HostRun?): Boolean =
+    expected?.let { (runId, approvalId) -> active?.let { it.id == runId && it.status == APPROVAL && it.approvalId == approvalId } } == true
+
 private class HostedSession(val fleet: HostFleet, val key: HostedKey, private val scope: CoroutineScope, store: HostedDraftStore) {
     private var readJob: Job? = null
     private var compactionId: String? = null
@@ -196,10 +197,12 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
         private set
     var actionIssue by mutableStateOf<Int?>(null)
         private set
+    private var approvalInFlight by mutableStateOf(false)
+    private var approvedSnapshot: Pair<String, String>? = null
     var pending by mutableStateOf<HostedPending?>(null)
         private set
 
-    val actionable get() = verified && !working && !deleted && pending == null
+    val actionable get() = verified && !working && !approvalInFlight && !deleted && pending == null
     val manageable get() = actionable && assistant?.let { it.active == null } == true
 
     suspend fun observe() = coroutineScope {
@@ -292,6 +295,17 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
                 val reply = pages.tailRequest(rpc("chat"), latest, subscribe).exchange()
                 if (!currentRead(generation)) return
                 val next = pages.acceptTail(reply, key.assistantId, latest)
+                val staleApproval = isStaleApprovalSnapshot(approvedSnapshot, next.head?.assistant?.active)
+                if (staleApproval) {
+                    // The long poll began before approval was accepted. Re-read from the server;
+                    // never publish this older snapshot over the locally applied control response.
+                    needsLatest = true
+                    subscribe = false
+                    continue
+                }
+                if (approvedSnapshot != null && next.head?.assistant?.active?.let { active ->
+                        active.id != approvedSnapshot!!.first || active.approvalId != approvedSnapshot!!.second || active.status != APPROVAL
+                    } == true) approvedSnapshot = null
                 if (next.hasLater) {
                     pages = next
                     needsLatest = false
@@ -478,7 +492,7 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
     fun saveEdits() {
         val assistant = this.assistant ?: return
         val value = edit ?: return
-        if (!manageable || !ResidentProfile.validName(value.name)) return
+        if (!manageable || !ResidentProfile.validEditedName(value.name, assistant.name)) return
         if (assistant.persona() != editBase) { actionIssue = R.string.hosted_chat_edit_changed; return }
         update(assistant, value, assistant.modelId, assistant.mode)
     }
@@ -613,11 +627,14 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
     private fun submit(command: HostedCommand, req: HostRequest, applies: (HostAssistant) -> Boolean) {
         if (!actionable || assistant?.let(applies) != true) return
         if (command in setOf(HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.SEND)) positions.openLatest = key.assistantId
-        working = true
-        verified = false
+        val approval = command == HostedCommand.APPROVE
+        if (approval) approvalInFlight = true else {
+            working = true
+            verified = false
+            cancelRead()
+        }
         actionIssue = null
         compactionResult = null
-        cancelRead()
         var item = HostedPending(command, req)
         scope.launch {
             if (command == HostedCommand.SEND) {
@@ -646,8 +663,13 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
             try {
                 val reply = item.req.exchange()
                 when (command) {
-                    HostedCommand.COMPACT, HostedCommand.REGENERATE, HostedCommand.RESUBMIT, HostedCommand.SEND, HostedCommand.APPROVE -> {
+                    HostedCommand.COMPACT, HostedCommand.REGENERATE, HostedCommand.RESUBMIT, HostedCommand.SEND -> {
                         check(reply.run?.id == req.runId)
+                        accept(item)
+                    }
+                    HostedCommand.APPROVE -> {
+                        val run = checkNotNull(reply.run?.takeIf { it.id == req.runId })
+                        applyApprovalResponse(item.req, run)
                         accept(item)
                     }
                     HostedCommand.STOP -> {
@@ -674,10 +696,21 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
             } catch (_: Exception) { pending = item }
             finally {
                 if (command == HostedCommand.DELETE && !deleted) dialog = null
-                working = false
-                wake.trySend(Unit)
+                if (approval) approvalInFlight = false
+                else {
+                    working = false
+                    wake.trySend(Unit)
+                }
             }
         }
+    }
+
+    private fun applyApprovalResponse(req: HostRequest, run: HostRun) {
+        approvedSnapshot = req.runId to req.approvalId
+        val head = pages.head ?: return
+        val active = head.assistant.active ?: return
+        if (active.id != req.runId || active.approvalId != req.approvalId || run.status == APPROVAL) return
+        pages = pages.copy(head = head.copy(assistant = head.assistant.copy(active = run)))
     }
 
     private fun accept(item: HostedPending) {
@@ -776,22 +809,11 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
         }
     }
     val cachedName = device.assistants.firstOrNull { it.id == session.key.assistantId }?.name
-    val stateLabel = when {
-        !session.verified -> R.string.hosted_chat_checking
-        run?.status == APPROVAL -> R.string.hosted_chat_approving
-        run?.status == RUNNING -> R.string.hosted_chat_running
-        run != null -> R.string.hosted_chat_checking
-        else -> R.string.hosted_chat_ready
-    }
-    var subtitle = stringResource(R.string.hosted_chat_vps, device.name, stringResource(stateLabel))
-    run?.taskTitle?.takeIf(String::isNotBlank)?.let {
-        subtitle = stringResource(R.string.hosted_chat_status, subtitle, stringResource(R.string.hosted_chat_task_running, it))
-    }
-    run?.issuer?.takeIf(String::isNotBlank)?.let {
-        subtitle = stringResource(R.string.hosted_chat_status, subtitle, stringResource(R.string.hosted_chat_issuer, it))
-    }
-    run?.takeIf { it.total > 0 }?.let {
-        subtitle = stringResource(R.string.hosted_chat_status, subtitle, stringResource(R.string.hosted_chat_progress, it.done, it.total))
+    val presence = when {
+        session.connectionIssue == R.string.hosted_chat_offline -> AssistantPresence.OFFLINE
+        session.working -> AssistantPresence.BUSY
+        !session.verified -> AssistantPresence.CONNECTING
+        else -> AssistantPresence.hosted(run)
     }
     var searching by remember(session) { mutableStateOf(false) }
     if (searching) {
@@ -824,8 +846,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
             if (showHeader) FloatingTopBar(
                 onCommunications = if (session.verified) ({ showLogs = true }) else null, title = assistant?.name ?: cachedName ?: stringResource(R.string.hosted_chat_title),
                 assistant = true, activity = null, onOpenActivity = null, compact = compact, onOpenDrawer = onDrawer,
-                status = { Text(subtitle, style = MaterialTheme.typography.labelMedium, maxLines = if (compact) 1 else 2,
-                    overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                presence = presence,
                 onWorkspaceClick = onWorkspace, assistantKey = HostedId(session.key.serverId, session.key.assistantId).key,
                 assistantActions = AssistantTopBarActions(
                     onEdit = if (session.manageable) ({ session.show(HostedDialog.EDIT) }) else null,
@@ -1161,6 +1182,7 @@ private fun HostedDialogs(session: HostedSession, device: HostDevice, models: Li
             dismissButton = { TextButton(onClick = session::close, enabled = !session.working) { Text(stringResource(R.string.hosted_chat_close)) } },
         )
         HostedDialog.EDIT -> session.edit?.let { edit ->
+            val validName = ResidentProfile.validEditedName(edit.name, assistant.name)
             AlertDialog(onDismissRequest = session::close, title = { Text(stringResource(R.string.hosted_chat_edit)) }, text = {
                 DalappDialogBody {
                     val issue = session.actionIssue ?: session.connectionIssue
@@ -1168,14 +1190,18 @@ private fun HostedDialogs(session: HostedSession, device: HostDevice, models: Li
                     if (session.pending != null || session.working) HostedPendingNotice(session)
                     val enabled = !session.working && session.pending == null
                     OutlinedTextField(edit.name, { session.updateEdit(edit.copy(name = it)) }, Modifier.fillMaxWidth(), singleLine = true,
-                        enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_assistant_name)) })
+                        enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_assistant_name)) },
+                        isError = !validName, supportingText = if (validName) null else ({
+                            Text(stringResource(com.henry.dalapp.designsystem.R.string.assistant_name_limit,
+                                ResidentProfile.DISPLAY_NAME_UNITS / 2, ResidentProfile.DISPLAY_NAME_UNITS))
+                        }))
                     OutlinedTextField(edit.identity, { session.updateEdit(edit.copy(identity = it)) }, Modifier.fillMaxWidth(), maxLines = 4,
                         enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_identity)) })
                     OutlinedTextField(edit.soul, { session.updateEdit(edit.copy(soul = it)) }, Modifier.fillMaxWidth(), maxLines = 5,
                         enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_soul)) })
                 }
             }, confirmButton = { TextButton(onClick = session::saveEdits,
-                enabled = session.manageable && ResidentProfile.validName(edit.name)) { Text(stringResource(R.string.hosted_chat_save)) } },
+                enabled = session.manageable && validName) { Text(stringResource(R.string.hosted_chat_save)) } },
                 dismissButton = cancel)
         }
         HostedDialog.TASKS -> if (assistant != null) {

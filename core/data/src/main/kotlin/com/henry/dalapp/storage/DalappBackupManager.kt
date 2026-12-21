@@ -58,6 +58,9 @@ data class ConversationBackupItem(
     val presetId: String? = null,
     val reasoningLevel: String,
     val approvalMode: String,
+    // Read older portable backups that predate manual ordering.
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val pinned: Boolean = false,
     val createdAt: Long,
     val updatedAt: Long,
@@ -65,6 +68,7 @@ data class ConversationBackupItem(
     val replyVersions: Map<String, List<ReplyVersion>> = emptyMap(),
     val assistant: AssistantBackupProfile,
     val received: List<List<AgentMessage>> = emptyList(),
+    val sidebarPosition: Int? = null,
 )
 
 /** 备份内容的内存表示。附件以文件名 → 字节保存，消息中的 localPath 在恢复时重写到本机附件目录。 */
@@ -111,7 +115,7 @@ class BackupFormatException(message: String) : IllegalArgumentException(message)
 class BackupRestoreBusyException(message: String) : IllegalStateException(message)
 
 /** 备份中的应用设置：凭据按 includeSecrets 剔除；本机界面指针（上次打开的对话）不属于备份。 */
-internal fun AppSettings.forBackup(): AppSettings = copy(lastConversationId = null)
+internal fun AppSettings.forBackup(): AppSettings = copy(lastConversationId = null, assistantSidebarOrder = null)
 
 internal fun AppSettings.withoutSecrets(): AppSettings =
     copy(webSearch = webSearch.withoutSecrets(), imageGen = imageGen.withoutSecrets())
@@ -350,14 +354,24 @@ object DalappBackupCodec {
             }
         }
         val owners = HashSet<String>()
+        val sidebarPositions = HashSet<Int>()
         for (conversation in payload.conversations) {
             requireSafeFileName(conversation.id)
-            if (conversation.id.startsWith("handoff:") || isGroupJournal(conversation.id) || !owners.add(conversation.id)) throw BackupFormatException("备份包含重复的助手编号")
+            if (conversation.id.startsWith("handoff:") || conversation.id.startsWith("host:") ||
+                isGroupJournal(conversation.id) || !owners.add(conversation.id)) throw BackupFormatException("备份中的助手编号无效")
+            conversation.sidebarPosition?.let { position ->
+                if (position < 0 || !sidebarPositions.add(position)) {
+                    throw BackupFormatException("备份中的助手顺序无效")
+                }
+            }
             try {
                 validateAssistantName(conversation.title)
                 com.henry.dalapp.agent.ReasoningLevel.valueOf(conversation.reasoningLevel)
                 com.henry.dalapp.agent.ApprovalMode.valueOf(conversation.approvalMode)
             } catch (_: IllegalArgumentException) { throw BackupFormatException("备份中的助手配置无效") }
+        }
+        if (sidebarPositions.isNotEmpty() && sidebarPositions.size != owners.size) {
+            throw BackupFormatException("备份中的助手顺序不完整")
         }
         if (!owners.containsAll(payload.assistantMemories.keys)) throw BackupFormatException("备份中的私有记忆没有对应助手")
         for ((path, body) in payload.sharedMemories) {

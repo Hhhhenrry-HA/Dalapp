@@ -44,8 +44,12 @@ internal data class AssistantConversationRow(
 @Dao
 internal interface AssistantDao {
     @Query("""SELECT c.* FROM conversations c JOIN local_assistants a ON a.conversationId = c.id
-        ORDER BY c.pinned DESC, c.updatedAt DESC, c.id""")
+        ORDER BY c.updatedAt DESC, c.id""")
     fun observeConversations(): Flow<List<ConversationEntity>>
+
+    /** Legacy seed read only before the installation has a saved sidebar order. */
+    @Query("SELECT c.* FROM conversations c JOIN local_assistants a ON a.conversationId = c.id")
+    suspend fun sidebarSeedRows(): List<ConversationEntity>
 
     @Query("""SELECT c.*, a.conversationId IS NOT NULL AS isAssistant FROM conversations c
         LEFT JOIN local_assistants a ON a.conversationId = c.id WHERE c.id = :id

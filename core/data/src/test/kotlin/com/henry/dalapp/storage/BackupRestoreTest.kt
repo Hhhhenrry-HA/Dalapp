@@ -91,6 +91,43 @@ class BackupRestoreTest {
     }
 
     @Test
+    fun manualSidebarOrderMigratesAndRestoresOnlyLocalRanks() = runTest {
+        val first = repo.createAssistant("Alpha")
+        val pinned = repo.createAssistant("Zulu")
+        val dao = db.main.conversationDao()
+        dao.upsert(checkNotNull(dao.findById(pinned)).copy(pinned = true))
+        repo.openStorage()
+        suspend fun savedOrder() = repo.preferences.settings.first().assistantSidebarOrder
+        assertEquals(listOf(pinned, first), savedOrder())
+
+        val remoteId = UUID.randomUUID().toString()
+        val remote = com.henry.dalapp.host.HostedId(UUID.randomUUID().toString(), remoteId)
+        val other = com.henry.dalapp.host.HostedId(UUID.randomUUID().toString(), remoteId)
+        repo.reconcileAssistantSidebar(listOf(remote, other))
+        val mounted = listOf(pinned, first, remote.key, other.key)
+        assertEquals(mounted, savedOrder())
+        repeat(2) { repo.moveAssistantInSidebar(remote.key, upward = true, visible = mounted) }
+        repo.moveAssistantInSidebar(first, upward = true, visible = mounted)
+        assertEquals(listOf(remote.key, first, pinned, other.key), savedOrder())
+
+        val bytes = ByteArrayOutputStream()
+        DalappBackupCodec.write(repo.snapshotForBackup(false), bytes)
+        val backup = DalappBackupCodec.read(bytes.toByteArray().inputStream())
+        assertNull(backup.settings.assistantSidebarOrder)
+        assertEquals(listOf(first, pinned), backup.conversations.sortedBy { it.sidebarPosition }.map { it.id })
+        repo.moveAssistantInSidebar(first, upward = false, visible = mounted)
+        assertEquals(listOf(remote.key, pinned, first, other.key), savedOrder())
+        repo.restoreFromBackup(backup)
+        assertEquals(listOf(remote.key, first, pinned, other.key), savedOrder())
+
+        val new = repo.createAssistant("Aardvark")
+        repo.reconcileAssistantSidebar(listOf(other, remote))
+        assertEquals(listOf(remote.key, first, pinned, other.key, new), savedOrder())
+        repo.reconcileAssistantSidebar(listOf(other))
+        assertEquals(listOf(first, pinned, other.key, new), savedOrder())
+    }
+
+    @Test
     fun deletionAndRestoreMustWithdrawOnlyAffectedWorkspaceOwnersBeforeMutation() = runTest {
         val owner = repo.ensureAssistant()
         val other = repo.createAssistant("Unrelated", "", "")

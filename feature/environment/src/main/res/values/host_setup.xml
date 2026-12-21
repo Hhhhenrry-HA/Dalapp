@@ -70,7 +70,8 @@
     <string name="host_uninstall_failed">未能确认已卸载。请先核对服务器上的安装状态。</string>
     <string name="host_uninstall_requires_removal">卸载前，请关闭此设备的用户资料、共享记忆、模型服务、技能和 MCP 共享，并等设备确认移除。</string>
     <string name="host_ssh_delete_note">删除手机里的 SSH 记录不会卸载服务器上的服务、删除助手数据或撤销已发送的凭据。</string>
-    <string name="host_uninstall_before_ssh_delete">请先卸载 Dalapp 后端，再删除此 SSH 记录，以便在设备离线时仍能跟踪待移除的授权。</string>
+    <string name="host_before_delete_title">请先卸载 Dalapp 后端</string>
+    <string name="host_uninstall_before_ssh_delete">删除连接后，手机将无法管理「%1$s」上的后端或撤回共享授权。</string>
     <string name="host_user_title">用户资料</string>
     <string name="host_user_share">共享用户资料？</string>
     <string name="host_user_share_scope">手机里的用户资料将单独复制到「%1$s」，供此设备的助手阅读。不包含助手私有记忆、SSH 凭据或审批。</string>

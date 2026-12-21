@@ -563,11 +563,11 @@ class LocalChat(
         }
     }
 
-    fun togglePinConversation(id: String) {
-        scope.launch {
-            repo.updateConversation(id) { it.copy(pinned = !it.pinned) }
-        }
-    }
+    suspend fun reconcileAssistantSidebar(hosted: List<com.henry.dalapp.host.HostedId>) =
+        repo.reconcileAssistantSidebar(hosted)
+
+    suspend fun moveAssistantInSidebar(id: String, upward: Boolean, visible: List<String>) =
+        repo.moveAssistantInSidebar(id, upward, visible)
 
     fun selectPresetForCurrent(preset: ModelPreset) {
         val owner = currentState()?.currentConversation?.takeIf { it.isAssistant }?.id ?: return

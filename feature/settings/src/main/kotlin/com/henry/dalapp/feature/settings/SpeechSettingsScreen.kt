@@ -196,9 +196,7 @@ fun SpeechSettingsScreen(
                         ProviderChips(AsrProvider.entries, draft.asr.provider, AsrProvider::label, enabled = !saving) { provider ->
                             updateSettings(draft.selectAsrProvider(provider))
                         }
-                        if (draft.asr.provider == AsrProvider.DISABLED) {
-                            SpeechSettingsFeedback(R.string.speech_settings_input_system_help, announce = false)
-                        } else key(draft.asr.provider) {
+                        if (draft.asr.provider != AsrProvider.DISABLED) key(draft.asr.provider) {
                             SpeechSettingsFeedback(R.string.speech_settings_asr_cloud_help, announce = false)
                             val config = draft.asr
                             fun editAsr(edit: (AsrConfig) -> AsrConfig) = updateSettings(draft.updateAsr(config.provider, edit))
@@ -240,7 +238,6 @@ fun SpeechSettingsScreen(
                         when (draft.tts.provider) {
                             TtsProvider.DISABLED -> Unit
                             TtsProvider.SYSTEM -> {
-                                SpeechSettingsFeedback(R.string.speech_settings_output_system_help, announce = false)
                                 SystemRateSlider(systemRate, onSystemRate)
                             }
                             TtsProvider.OPENAI, TtsProvider.FISH_AUDIO -> key(draft.tts.provider) {

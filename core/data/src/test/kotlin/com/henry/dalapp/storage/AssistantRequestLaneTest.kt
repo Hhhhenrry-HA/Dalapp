@@ -7,6 +7,12 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class AssistantRequestLaneTest {
+    @Test fun approvalUsesUrgentControlLane() {
+        assertEquals(Lane.CONTROL, assistantControlLane("approve"))
+        assertEquals(null, assistantControlLane("send"))
+        assertEquals(null, assistantControlLane("stop"))
+    }
+
     @Test fun pairedAssistantActionsDoNotCompeteWithChatSubscription() {
         assertEquals(Lane.CHAT, assistantRequestLane("chat"))
         for (request in listOf(HostHistoryActions.SEARCH, HostHistoryActions.LOCATE, HostHistoryActions.VERSIONS,

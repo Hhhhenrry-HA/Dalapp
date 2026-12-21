@@ -62,7 +62,32 @@ class DalappConnectionPoolTest {
         assertTrue(otherDevice.closed)
     }
 
-    @Test fun aFailedWriteIsNotReplayedAndNextRequestUsesFreshTransport() = runTest {
+    @Test fun controlReusesIdleRpcTransportInsteadOfColdStarting() = runTest {
+        val pool = DalappConnectionPool<Transport>(backgroundScope)
+        val rpcTransport = pool.use(device, rpc, ::Transport) { transport, _ -> transport }
+        val control = pool.use(device, DalappConnectionPool.Lane.CONTROL, ::Transport) { transport, _ -> transport }
+        assertSame(rpcTransport, control)
+    }
+
+    @Test fun controlGetsIndependentLaneWhileRpcIsBusyButKeepsWarmSession() = runTest {
+        val pool = DalappConnectionPool<Transport>(backgroundScope)
+        val started = CompletableDeferred<Transport>()
+        val release = CompletableDeferred<Unit>()
+        val active = async {
+            pool.use(device, rpc, ::Transport) { transport, _ ->
+                started.complete(transport)
+                release.await()
+            }
+        }
+        val rpcTransport = started.await()
+        val control = pool.use(device, DalappConnectionPool.Lane.CONTROL, ::Transport) { transport, _ -> transport }
+        assertNotSame(rpcTransport, control)
+        assertSame(rpcTransport.session, control.session)
+        release.complete(Unit)
+        active.await()
+    }
+
+
         val pool = DalappConnectionPool<Transport>(backgroundScope)
         var calls = 0
         val lostReply = IOException("lost reply")

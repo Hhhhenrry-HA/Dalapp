@@ -25,7 +25,7 @@ class ContextUsageTest {
     private val request = LlmChatRequest(preset, "system", listOf(question), conversationId = "chat")
     private val workspace = EnvironmentStatus("local", "local", EnvironmentKind.LOCAL_WORKSPACE, "/root", true)
     private val conversation = com.henry.dalapp.storage.ConversationSummary(
-        "chat", "title", preset.id, preset.reasoningLevel, ApprovalMode.ASK, false, 1L, 2L, isAssistant = true,
+        "chat", "title", preset.id, preset.reasoningLevel, ApprovalMode.ASK, 1L, 2L, isAssistant = true,
     )
     private val state = ChatUiState(currentConversation = conversation, messages = listOf(question, reply),
         activePreset = preset, workspaceStatus = workspace)

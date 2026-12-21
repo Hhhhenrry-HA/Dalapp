@@ -38,7 +38,6 @@ internal class AssistantTopBarActions(
     val onSearch: (() -> Unit)? = null,
     val onRefresh: (() -> Unit)? = null,
     val onDelete: (() -> Unit)? = null,
-    @StringRes val refreshUnavailableReason: Int? = null,
 )
 
 @Composable
@@ -46,6 +45,7 @@ internal fun AssistantTopBarRight(
     title: String,
     target: Dp,
     onWorkspace: (() -> Unit)?,
+    onCommunications: (() -> Unit)?,
     actions: AssistantTopBarActions,
 ) {
     IconButton(onClick = { onWorkspace?.invoke() }, enabled = onWorkspace != null, modifier = Modifier.size(target)) {
@@ -62,7 +62,8 @@ internal fun AssistantTopBarRight(
             AssistantMenuItem(R.string.assistant_menu_memory, actions.onMemory, dismiss)
             AssistantMenuItem(R.string.assistant_menu_tasks, actions.onTasks, dismiss)
             AssistantMenuItem(R.string.assistant_menu_search, actions.onSearch, dismiss)
-            AssistantMenuItem(R.string.assistant_menu_refresh, actions.onRefresh, dismiss, actions.refreshUnavailableReason)
+            AssistantMenuItem(R.string.communication_title, onCommunications, dismiss)
+            actions.onRefresh?.let { AssistantMenuItem(R.string.assistant_menu_refresh, it, dismiss) }
             AssistantMenuItem(R.string.assistant_menu_delete, actions.onDelete, dismiss, destructive = true)
         }
     }
@@ -73,18 +74,12 @@ private fun AssistantMenuItem(
     @StringRes label: Int,
     action: (() -> Unit)?,
     dismiss: () -> Unit,
-    @StringRes unavailableReason: Int? = null,
     destructive: Boolean = false,
 ) {
     DropdownMenuItem(
         text = {
-            Column {
-                if (destructive && action != null) Text(stringResource(label), color = MaterialTheme.colorScheme.error)
-                else Text(stringResource(label))
-                if (action == null && unavailableReason != null) {
-                    Text(stringResource(unavailableReason), style = MaterialTheme.typography.bodySmall)
-                }
-            }
+            if (destructive && action != null) Text(stringResource(label), color = MaterialTheme.colorScheme.error)
+            else Text(stringResource(label))
         },
         onClick = { dismiss(); action?.invoke() },
         enabled = action != null,

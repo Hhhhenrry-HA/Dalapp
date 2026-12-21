@@ -43,7 +43,6 @@ data class ConversationSummary(
     val presetId: String?,
     val reasoningLevel: ReasoningLevel,
     val approvalMode: ApprovalMode,
-    val pinned: Boolean,
     val createdAt: Long,
     val updatedAt: Long,
     val isAssistant: Boolean,
@@ -70,7 +69,6 @@ private fun ConversationEntity.toSummary(isAssistant: Boolean): ConversationSumm
     reasoningLevel = runCatching { ReasoningLevel.valueOf(reasoningLevel) }.getOrDefault(ReasoningLevel.AUTO),
     approvalMode = runCatching { ApprovalMode.valueOf(approvalMode) }.getOrDefault(ApprovalMode.ASK),
     journalHomeKey = journalHomeKey,
-    pinned = pinned,
     createdAt = createdAt,
     updatedAt = updatedAt,
     isAssistant = isAssistant,
@@ -158,7 +156,11 @@ class DalappRepository internal constructor(
             }
             val devices = sshDao.getAll()
             devices.forEach { it.toDomain() }
-            preferences.settings.first()
+            val settings = preferences.settings.first()
+            if (settings.assistantSidebarOrder == null) {
+                val seed = legacySidebarSeed()
+                preferences.updateAssistantSidebarOrder { it ?: seed }
+            }
             // A fresh business DB must never grant access to an assistant later imported with an old ID.
             val revoked = devices.mapNotNull { row -> row.retainingGrants(owners::contains).takeIf { it != row } }
             if (revoked.isNotEmpty()) services.withTransaction { for (row in revoked) sshDao.upsert(row) }
@@ -171,6 +173,28 @@ class DalappRepository internal constructor(
 
     fun observeConversations(): Flow<List<ConversationSummary>> =
         assistants.observeConversations().map { list -> list.map { it.toSummary(isAssistant = true) } }
+
+    private suspend fun legacySidebarSeed() = assistants.sidebarSeedRows()
+        .sortedWith(compareByDescending<ConversationEntity> { it.pinned }.thenBy { it.title }.thenBy { it.id })
+        .map { it.id }
+
+    /** Called only with the confirmed pairing roster. Offline servers keep their cached assistants. */
+    suspend fun reconcileAssistantSidebar(hosted: List<com.henry.dalapp.host.HostedId>) = writeMutex.withLock {
+        val localIds = assistants.all().map { it.conversationId }
+        preferences.updateAssistantSidebarOrder { order ->
+            AssistantSidebarOrder.reconcile(order.orEmpty(), localIds + hosted.map { it.key })
+        }
+    }
+
+    suspend fun moveAssistantInSidebar(id: String, upward: Boolean, visible: List<String>) = writeMutex.withLock {
+        // Move against the just-mounted membership and the latest committed rank, not a stale rendered index.
+        val locals = assistants.all().mapTo(hashSetOf()) { it.conversationId }
+        val eligible = visible.filter { it in locals || com.henry.dalapp.host.HostedId.parse(it) != null }
+        preferences.updateAssistantSidebarOrder { current ->
+            val order = (current.orEmpty() + eligible).distinct()
+            AssistantSidebarOrder.move(order, eligible.toSet(), id, upward)
+        }
+    }
 
     fun observeTaskJournal(id: String): Flow<ConversationSummary?> =
         assistants.observeJournal(id).map { it?.toSummary(isAssistant = false) }
@@ -723,7 +747,6 @@ class DalappRepository internal constructor(
                 presetId = next.presetId,
                 reasoningLevel = next.reasoningLevel.name,
                 approvalMode = next.approvalMode.name,
-                pinned = next.pinned,
                 createdAt = existing.createdAt,
                 updatedAt = System.currentTimeMillis(),
             ),
@@ -998,6 +1021,9 @@ class DalappRepository internal constructor(
       writeMutex.withLock {
         openAssistantMemory()
         val assistantRows = assistants.all().associateBy { it.conversationId }
+        val settings = preferences.current()
+        val sidebarPositions = AssistantSidebarOrder.reconcile(settings.assistantSidebarOrder ?: legacySidebarSeed(),
+            assistantRows.keys.toList()).withIndex().associate { it.value to it.index }
         val handoffs = handoffDao.all().groupBy({ it.ownerId }, { it.model().archived() })
         val running = local.unfinished().associateBy { it.owner }
         val convs = convDao.getAll().filter { it.id in assistantRows }.map { c ->
@@ -1022,7 +1048,7 @@ class DalappRepository internal constructor(
                 presetId = c.presetId,
                 reasoningLevel = c.reasoningLevel,
                 approvalMode = c.approvalMode,
-                pinned = c.pinned,
+                sidebarPosition = sidebarPositions.getValue(c.id),
                 createdAt = c.createdAt,
                 updatedAt = c.updatedAt,
                 messages = convDao.getMessages(c.id).map { it.toDomain() },
@@ -1056,7 +1082,7 @@ class DalappRepository internal constructor(
             },
             skills = skillRepo.listSkills().associate { it.id to SkillMarkdownCodec.format(it) },
             attachments = attachments,
-            settings = preferences.current().forBackup().let { if (includeSecrets) it else it.withoutSecrets() },
+            settings = settings.forBackup().let { if (includeSecrets) it else it.withoutSecrets() },
             includeSecrets = includeSecrets,
             assistantMemories = assistantRows.keys.associateWith { memoryFor(it).snapshot() }.filterValues { it.isNotEmpty() },
             assistantHome = AssistantBackupHome(assistants.home()?.user.orEmpty()),
@@ -1186,6 +1212,7 @@ class DalappRepository internal constructor(
             files.put(file, text.toByteArray(Charsets.UTF_8))
         }
 
+        val priorLocalOrder = if (restored.conversations.isNotEmpty()) legacySidebarSeed() else emptyList()
         revokeWorkspaceAccess(workspaces.keys)
         val applied = files.apply()
         var settingsBefore: AppSettings? = null
@@ -1197,7 +1224,7 @@ class DalappRepository internal constructor(
             preferences.update { current ->
                 check(!current.webSearchUnavailable && !current.imageGenUnavailable) { "无法读取本机服务设置" }
                 settingsBefore = current
-                mergeRestoredSettings(current, restored).also { settingsAfter = it }
+                mergeRestoredSettings(current, restored, priorLocalOrder).also { settingsAfter = it }
             }
             settingsWritten = true
             // A Room update can expose new assistants to readers before the transaction returns.
@@ -1239,8 +1266,15 @@ class DalappRepository internal constructor(
         deleteUnreferencedAttachments(droppedGroupAttachments)
     }
 
-    internal fun mergeRestoredSettings(current: AppSettings, payload: DalappBackupPayload): AppSettings {
-        val restored = payload.settings.copy(lastConversationId = current.lastConversationId)
+    internal fun mergeRestoredSettings(current: AppSettings, payload: DalappBackupPayload,
+        priorLocalOrder: List<String> = emptyList(),
+    ): AppSettings {
+        val imported = payload.conversations.sortedWith(compareBy<ConversationBackupItem> { it.sidebarPosition }
+            .thenByDescending { it.pinned }.thenBy { it.title }.thenBy { it.id }).map { it.id }
+        val order = current.assistantSidebarOrder
+        val restoredOrder = if (imported.isEmpty()) order
+            else AssistantSidebarOrder.restore((order.orEmpty() + priorLocalOrder).distinct(), imported)
+        val restored = payload.settings.copy(lastConversationId = current.lastConversationId, assistantSidebarOrder = restoredOrder)
         if (payload.includeSecrets) return restored
         return restored.copy(
             webSearch = restored.webSearch.preserveSecretsFrom(current.webSearch),
@@ -1259,7 +1293,6 @@ class DalappRepository internal constructor(
                     presetId = item.presetId,
                     reasoningLevel = item.reasoningLevel,
                     approvalMode = item.approvalMode,
-                    pinned = item.pinned,
                     createdAt = item.createdAt,
                     updatedAt = item.updatedAt,
                 ),

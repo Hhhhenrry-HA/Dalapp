@@ -1,0 +1,5 @@
+<resources>
+    <string name="delivery_scope">支持工具调用的模型会在每轮答复前核对工作要求。</string>
+    <string name="delivery_enable">启用答复交付</string>
+    <string name="delivery_unsaved">未保存</string>
+</resources>

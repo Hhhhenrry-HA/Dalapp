@@ -10,6 +10,9 @@ import com.henry.dalapp.host.HOST_WORKSPACE_WRITE
 import com.henry.dalapp.host.HostHistoryActions
 import com.henry.dalapp.storage.DalappConnectionPool.Lane
 
+/** Approval is latency-sensitive control traffic and must bypass ordinary RPC serialization. */
+internal fun assistantControlLane(action: String): Lane? = if (action == "approve") Lane.CONTROL else null
+
 /** Only the chat subscription may occupy the long-poll lane. Never queue Stop behind a model translation. */
 internal fun assistantRequestLane(action: String): Lane = when (action) {
     "chat" -> Lane.CHAT

@@ -1,7 +1,7 @@
 <resources>
     <string name="drawer_conversation_actions">「%1$s」的助手操作</string>
-    <string name="drawer_conversation_pinned">已置顶</string>
-    <string name="drawer_conversation_pin">置顶助手</string>
-    <string name="drawer_conversation_unpin">取消置顶</string>
+    <string name="drawer_assistant_move_up">上移</string>
+    <string name="drawer_assistant_move_down">下移</string>
+    <string name="drawer_assistant_order_failed">未能保存助手顺序</string>
     <string name="drawer_cancel">取消</string>
 </resources>

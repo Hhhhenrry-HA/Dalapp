@@ -29,7 +29,7 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations WHERE id = :id LIMIT 1")
     suspend fun findById(id: String): ConversationEntity?
 
-    @Query("SELECT * FROM conversations ORDER BY pinned DESC, updatedAt DESC")
+    @Query("SELECT * FROM conversations ORDER BY updatedAt DESC")
     suspend fun getAll(): List<ConversationEntity>
 
     @Query("SELECT * FROM conversations WHERE journalHomeKey=:home AND instr(id, 'handoff:')=1 ORDER BY createdAt DESC")

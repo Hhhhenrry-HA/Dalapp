@@ -10,7 +10,12 @@
     <string name="communication_receiver">接手助手</string>
     <string name="communication_back">返回列表</string>
     <string name="assistant_idle">空闲</string>
-    <string name="assistant_scheduled_busy">这位助手正在执行定时任务，稍后可以继续聊天。点顶部状态可查看进度。</string>
+    <string name="assistant_busy">忙碌</string>
+    <string name="assistant_waiting">待确认</string>
+    <string name="assistant_offline">离线</string>
+    <string name="assistant_upgrade">需升级</string>
+    <string name="assistant_connecting">连接中</string>
+    <string name="assistant_scheduled_busy">定时任务进行中，点顶部状态查看。</string>
     <string name="assistant_scheduled_starting">这位助手正在启动定时任务，稍后可以继续聊天。</string>
     <string name="assistant_work_from">%1$s委托</string>
     <string name="assistant_work_default">当前请求</string>

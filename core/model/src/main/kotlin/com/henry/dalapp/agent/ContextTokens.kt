@@ -39,11 +39,10 @@ object ContextTokens {
         private val provider = preset.provider
         private val google = provider == ProviderType.GOOGLE || provider == ProviderType.GOOGLE_VERTEX
         private val compatible = provider == ProviderType.OPENAI_COMPATIBLE
-        private val model = preset.model.lowercase()
-        private val deepSeek = compatible && "deepseek" in model
-        private val kimi = "kimi" in model || "moonshot" in model
-        private val geminiChat = compatible && !deepSeek && !kimi && "gemini" in model
-        private val claudeChat = compatible && !deepSeek && !kimi && !geminiChat && "claude" in model
+        private val family = ModelFamily.resolve(preset.model)
+        private val deepSeek = compatible && family == ModelFamily.DEEPSEEK
+        private val geminiChat = compatible && family == ModelFamily.GEMINI
+        private val claudeChat = compatible && family == ModelFamily.CLAUDE
         private val deepSeekThinking = deepSeek && preset.supportsTools && hasTools &&
             (!preset.supportsReasoning || level != ReasoningLevel.OFF)
 

@@ -2,138 +2,85 @@ package com.henry.dalapp.agent
 
 import java.util.UUID
 
-/**
- * 参照原项目 ModelRegistry 的模型能力推断：
- * 根据 modelId 给出合理的识图/思考/工具初始开关；新建模型上下文统一默认 256K，所有项均可手动覆盖。
- */
+private val modelNameSeparators = Regex("""[._\s]+""")
+private fun String.normalizedModelName(): String =
+    substringAfterLast('/').trim().lowercase().replace(modelNameSeparators, "-")
+
+/** Family identity comes from the model ID; a relay prefix or endpoint is not a capability. */
+enum class ModelFamily {
+    DEEPSEEK, KIMI, GEMINI, CLAUDE, OPENAI, OTHER;
+
+    companion object {
+        private val GPT = Regex("""(?:^|-)gpt(?:\d|-|$)""")
+        private val O_SERIES = Regex("""(?:^|-)o\d+(?:-|$)""")
+
+        fun resolve(modelId: String): ModelFamily {
+            val name = modelId.normalizedModelName()
+            return when {
+                "deepseek" in name -> DEEPSEEK
+                "kimi" in name || "moonshot" in name -> KIMI
+                "gemini" in name -> GEMINI
+                "claude" in name -> CLAUDE
+                GPT.containsMatchIn(name) || O_SERIES.containsMatchIn(name) -> OPENAI
+                else -> OTHER
+            }
+        }
+    }
+}
+
+/** Shared by new-model suggestions and the Anthropic wire rules. Dates are not minor versions. */
+data class ClaudeModel(val tier: String?, val version: Pair<Int, Int>?) {
+    fun atLeast(major: Int, minor: Int): Boolean =
+        version != null && compareValuesBy(version, major to minor, { it.first }, { it.second }) >= 0
+
+    companion object {
+        private const val TIER = "opus|sonnet|haiku|fable|mythos"
+        private const val END = """(?=$|[^0-9a-z])"""
+        private const val VERSION = """(\d{1,2})(?:-(\d{1,2})$END)?$END"""
+        private val tierFirst = Regex("""\bclaude-($TIER)-$VERSION""")
+        private val versionFirst = Regex("""\bclaude-?$VERSION(?:-($TIER)$END)?""")
+        private val tierOnly = Regex("""\bclaude-($TIER)$END""")
+
+        fun parse(model: String): ClaudeModel? {
+            if (ModelFamily.resolve(model) != ModelFamily.CLAUDE) return null
+            val name = model.normalizedModelName()
+            tierFirst.find(name)?.destructured?.let { (tier, major, minor) ->
+                return ClaudeModel(tier, major.toInt() to (minor.toIntOrNull() ?: 0))
+            }
+            versionFirst.find(name)?.destructured?.let { (major, minor, tier) ->
+                return ClaudeModel(tier.ifEmpty { null }, major.toInt() to (minor.toIntOrNull() ?: 0))
+            }
+            return ClaudeModel(tierOnly.find(name)?.groupValues?.get(1), null)
+        }
+    }
+}
+
+/** Only new chat models receive suggestions. Existing presets keep their explicit switches. */
 object ModelCapabilitiesInference {
+    private val gemini4 = Regex("""\bgemini-?4\b""")
+    private val gpt6 = Regex("""\bgpt-?6\b""")
+    private val deepSeek4 = Regex("""\bdeepseek-?(?:v?4\b|flash\b)""")
+    private val flash = Regex("""\bflash\b""")
+
     fun inferProviderModel(modelId: String, id: String = UUID.randomUUID().toString()): ProviderModel {
         val clean = modelId.trim()
-        val lower = clean.lowercase()
-
-        val supportsVision = inferVision(lower)
-        val supportsReasoning = inferReasoning(lower)
-        val supportsTools = inferTools(lower)
-
-        return ProviderModel(
-            id = id,
-            modelId = clean,
-            displayName = clean,
-            contextLength = DEFAULT_MODEL_CONTEXT_LENGTH,
-            maxOutputTokens = DEFAULT_MODEL_MAX_OUTPUT_TOKENS,
-            supportsVision = supportsVision,
-            supportsReasoning = supportsReasoning,
-            supportsTools = supportsTools,
-            reasoningLevel = if (supportsReasoning) ReasoningLevel.AUTO else ReasoningLevel.OFF,
-        )
-    }
-
-    fun inferVision(modelIdLower: String): Boolean {
-        // 明确纯文本/嵌入/语音/仅代码或已知无视觉输入的常见模型
-        val nonVisionHints = listOf(
-            "deepseek-chat",
-            "deepseek-reasoner",
-            "deepseek-r1",
-            "deepseek-v3",
-            "deepseek-coder",
-            "o1-mini",
-            "o3-mini",
-            "gpt-3.5",
-            "text-embedding",
-            "embedding",
-            "whisper",
-            "tts",
-            "qwen-coder",
-            "qwen2.5-coder",
-            "qwen3-coder",
-            "glm-4-air",
-            "glm-4-flash",
-            "kimi-k2",
-            "minimax-text",
-            "minimax-m",
-        )
-        if (nonVisionHints.any { modelIdLower.contains(it) }) {
-            // 若显式带 vl / vision / omni 仍判为支持识图
-            if (modelIdLower.contains("-vl") || modelIdLower.contains("vision") || modelIdLower.contains("omni")) {
-                return true
-            }
-            return false
+        val name = clean.normalizedModelName()
+        val family = ModelFamily.resolve(clean)
+        val supported = when (family) {
+            ModelFamily.GEMINI -> gemini4.containsMatchIn(name)
+            ModelFamily.OPENAI -> gpt6.containsMatchIn(name)
+            ModelFamily.CLAUDE -> ClaudeModel.parse(clean)?.atLeast(4, 5) == true
+            ModelFamily.DEEPSEEK -> deepSeek4.containsMatchIn(name)
+            else -> false
         }
-
-        // 明确支持视觉的主流家族
-        val visionHints = listOf(
-            "gemini",
-            "claude-3",
-            "claude-4",
-            "claude-sonnet-4",
-            "claude-opus-4",
-            "claude-haiku-4",
-            "gpt-4o",
-            "gpt-4.1",
-            "gpt-4.5",
-            "gpt-5",
-            "gpt-6",
-            "o1",
-            "o3",
-            "o4",
-            "grok-2-vision",
-            "grok-3",
-            "grok-4",
-            "-vl",
-            "vision",
-            "omni",
-            "pixtral",
-            "qvq",
-            "glm-4v",
-            "glm-4.5v",
-            "doubao-1-5-vision",
-            "step-1v",
+        // DeepSeek's current Flash accepts images; V4 Pro does not. Do not infer vision from V4 alone.
+        val vision = supported && (family != ModelFamily.DEEPSEEK || flash.containsMatchIn(name))
+        return ProviderModel(
+            id = id, modelId = clean, displayName = clean,
+            contextLength = DEFAULT_MODEL_CONTEXT_LENGTH, maxOutputTokens = DEFAULT_MODEL_MAX_OUTPUT_TOKENS,
+            supportsVision = vision, supportsReasoning = supported, supportsTools = supported,
+            reasoningLevel = if (supported) ReasoningLevel.AUTO else ReasoningLevel.OFF,
         )
-        return visionHints.any { modelIdLower.contains(it) }
-    }
-
-    fun inferReasoning(modelIdLower: String): Boolean {
-        val reasoningHints = listOf(
-            "gemini-2.5",
-            "gemini-3",
-            "gemini-4",
-            "thinking",
-            "reasoner",
-            "deepseek-r1",
-            "claude-3-7",
-            "claude-3.7",
-            "claude-4",
-            "claude-sonnet-4",
-            "claude-opus-4",
-            "claude-haiku-4",
-            "o1",
-            "o3",
-            "o4",
-            "gpt-5",
-            "gpt-6",
-            "qwen3",
-            "qwq",
-            "qvq",
-            "grok-3-mini",
-            "grok-4",
-            "glm-4.5",
-            "glm-5",
-            "kimi-k2-thinking",
-        )
-        return reasoningHints.any { modelIdLower.contains(it) }
-    }
-
-    fun inferTools(modelIdLower: String): Boolean {
-        val nonToolHints = listOf(
-            "embedding",
-            "whisper",
-            "tts",
-            "dall-e",
-            "imagen",
-            "flux",
-            "midjourney",
-        )
-        return nonToolHints.none { modelIdLower.contains(it) }
     }
 
     fun formatContextTokens(tokens: Int): String = when {

@@ -255,14 +255,7 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
             } == true
             val reason = response?.get("incomplete_details").obj()?.get("reason").str() ?: response?.get("status").str()
             val completion = ProviderProtocolRules.completion(ProviderProtocolRules.Protocol.RESPONSES, reason, refused || refusedInOutput)
-            val usage = response?.get("usage").obj()?.let { u ->
-                TokenUsage(
-                    promptTokens = u["input_tokens"].int() ?: 0,
-                    completionTokens = u["output_tokens"].int() ?: 0,
-                    cachedPromptTokens = u["input_tokens_details"].obj()?.get("cached_tokens").int(),
-                    reasoningTokens = u["output_tokens_details"].obj()?.get("reasoning_tokens").int() ?: 0,
-                )
-            }
+            val usage = response?.get("usage").obj()?.let(ProviderUsage::responses)
             return LlmTurn(
                 text = text(),
                 thoughts = thoughts(),

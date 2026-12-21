@@ -46,6 +46,7 @@ data class HostedModel(
     val id: String, val name: String, val service: String, val grant: HostModelGrant,
     val supportsReasoning: Boolean = false,
     val reasoningLevel: com.henry.dalapp.agent.ReasoningLevel = com.henry.dalapp.agent.ReasoningLevel.OFF,
+    val draftPreset: com.henry.dalapp.agent.ModelPreset? = null,
 )
 
 /** Pairings saved before protocol 7 cached each assistant's separate command grant in the roster.
@@ -79,7 +80,7 @@ data class HostDevice(
         if (grant == null || !grant.shared || grant.pending || grant.digest != providerDigest(profile)) emptyList()
         else profile.models.map { model ->
             HostedModel(model.id, model.effectiveDisplayName(), profile.effectiveName(), HostModelGrant(profile.id, grant.applied),
-                model.supportsReasoning, model.reasoningLevel)
+                model.supportsReasoning, model.reasoningLevel, profile.toPreset(model).copy(apiKey = ""))
         }
     }.groupBy { it.id }.values.mapNotNull { it.singleOrNull() }
 }
@@ -706,6 +707,8 @@ class HostFleet(
         }
     }
 
+    suspend fun evictHostedMedia(owner: com.henry.dalapp.host.HostedId) = mediaCache.evict(owner)
+
     suspend fun mediaFile(id: String, serverId: String, assistantId: String,
         attachment: com.henry.dalapp.agent.MessageAttachment,
     ): File = withContext(Dispatchers.IO) {
@@ -717,7 +720,7 @@ class HostFleet(
         val route = listOf(id, serverId, assistantId, binding.endpoint, binding.key, binding.token).joinToString("\u0000")
         suspend fun verifyLease() = repo.useHostConnection(currentConfig(row)) { checkPairing(row) }
         verifyLease()
-        mediaCache.file(route, attachment, ::verifyLease) { file ->
+        mediaCache.file(com.henry.dalapp.host.HostedId(serverId, assistantId), route, attachment, ::verifyLease) { file ->
             checkPairing(row)
             val response = reportFailure(id) {
                 exchange(row, HostRequest("download", serverId = serverId, assistantId = assistantId, token = row.token,

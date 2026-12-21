@@ -17,6 +17,7 @@ import com.henry.dalapp.session.SettingsState
 import com.henry.dalapp.session.SkillCatalog
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.DalappRepository
+import com.henry.dalapp.update.UpdateChecker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -50,6 +51,9 @@ interface AppGraph : ViewModelGraph {
     fun interface Factory {
         fun create(@Provides application: Application): AppGraph
     }
+
+    @Provides @SingleIn(AppScope::class)
+    fun updater(app: Application, scope: CoroutineScope): UpdateChecker = UpdateChecker(app, scope)
 
     @Provides fun contentResolver(app: Application): ContentResolver = app.contentResolver
 

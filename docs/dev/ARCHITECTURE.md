@@ -14,9 +14,11 @@
 | ＋、相册、拍照、文件、语音、系统分享 | `ChatComposer`、`ComposerMedia`、`SystemDraftInbox` | 权限与采集留在手机。`HostedOutbox` 按目标在不参与备份的私有目录保存草稿；先导入再发送，上传可取消，结果不明先查运行。|
 | 发送及读取附件 | `HostFleet.uploadAttachments`、`ServerUploads`、`TurnAttachmentTool` | 按助手和运行暂存，逐块确认并核对完整摘要；入库与问题同事务。群聊只允许当前活跃运行读取本次获准的输入，公共交付接口不提供群输入。工作区导入独立消费暂存。|
 | 搜索、编辑重发、重答、翻译、删除 | `MessageSearchScreen`、消息气泡、`MessageChangeDialogs`、旧回复面板 | `HostedChatPages` 按修订标识分页；改写后重读，不拼旧页。翻译仅用授权模型处理所选正文，旧版本不改变主对话。|
-| 上下文、推理、技能、记忆 | `ContextSheetContent`、`SkillsScreen`、`MemoryAndPersonaScreen` | 服务器只用已授权模型，估算不含手机未发草稿。技能按设备单向授权，服务器不能直接改手机技能库；个人记忆跟随助手，共享记忆沿用原授权。|
+| 上下文、推理、技能、记忆 | `ContextSheetContent`、`SkillsScreen`、`MemoryAndPersonaScreen` | 服务器按完整私聊计算，手机只叠加未发草稿成本；[校准与清空](DECISIONS.md#137-私聊用量与清空2026-12-21)不依赖分页窗口。技能按设备单向授权，服务器不能直接改手机技能库；个人记忆跟随助手，共享记忆沿用原授权。|
 
 ## Android 系统集成（2026-12-21）
+
+- [更新下载](DECISIONS.md#141-更新下载交给-android2026-12-21)独立于助手的前台服务，设置页、侧栏和前台提示共用应用级更新状态。
 
 - [入口与授权](DECISIONS.md#129-android-系统入口2026-12-21)、[交接与恢复](DECISIONS.md#130-系统入口交接与恢复2026-12-21)。`SystemEntry` 解析 Intent 和 URI 授权；`SystemEntryCoordinator` 持有未确认请求，`IncomingDialog` 负责文件检查、目标确认及手动分流。`MainActivity` 负责生命周期和导航。`SystemDestination` 描述目标能力，`SystemDraftInbox` 按目标保存等待编辑器接手的请求；本机普通草稿直接交给已加载的编辑器。
 - `GroupStore` 通过本机隐藏的 `group-draft:` 日志持久保存群草稿，`GroupComposer` 是编辑缓冲。消息提交和草稿清除共用事务，未发送群附件拥有独立副本，回收时检查其他引用。群草稿不进备份。
@@ -51,7 +53,7 @@
 - `ensureAssistant` 在没有本机助手时创建空白助手，不接管旧数据。删除先隔离助手的私有目录，再清理所属记录；冷启动按存活的目录键恢复未提交的删除或清除残留。删除时移除该助手的 SSH 授权，暂停依赖该助手的模型计划；任务结果的归属见[本机定时任务](#本机定时任务2026-12-19)。
 - `GenerationState` 按助手协调互斥，备份恢复独占。`LocalChat` 为每次运行持有独立的 `ChatRun`（流式回复、重试、审批、计划、压缩和停止目标）。切换助手只切换订阅。多项交互工作可共用 `GenerationServiceHost` 的前台服务，停止按运行编号寻址。
 - `delegate_task` 在审批通过后预留接手助手，`DalappRepository.appendMessage` 在同一事务内保存成功回执和委托记录，再启动独立工作。接手方用独立通讯日志、自己的模型与权限，不消耗输入框草稿，不再转委托。发起方的卡片按委托编号展示答复、图片和进度；`delegation_status` 只能查自己的委托。双方不能在交接期间被删除；完成后接手方的删除不清掉发起方已经收到的结果。
-- [委托来源](DECISIONS.md#106-接收方按消息保存委托来源2026-12-20)在接手方 `AgentMessage.delegationSource` 上。本机在 Room 12 的 `messages.delegationSourceJson` 保存，VPS 由原消息 JSON 保存。`modelUserText` 负责组装模型所见的来源，供四种协议、预算和摘要共用。可选字段随本机消息进入便携备份，没有来源的历史不需转换。
+- [委托来源](DECISIONS.md#106-接收方按消息保存委托来源2026-12-20)在接手方 `AgentMessage.delegationSource` 上。本机在业务库的 `messages.delegationSourceJson` 保存，VPS 由原消息 JSON 保存。`modelUserText` 负责组装模型所见的来源，供四种协议、预算和摘要共用。可选字段随本机消息进入便携备份，没有来源的历史不需转换。
 - [回执与自动续办](DECISIONS.md#114-委托结果交回与按需续办2026-12-20)共用[稳定通讯事件](DECISIONS.md#115-委托结果只追加一次受托执行使用独立日志2026-12-20)。`delegationResultMessage` 和 `delegationContinuationMessage` 写结构化 NOTICE，`HistoryProjector` 只将这两类通知计入可见历史并生成带来源的资料。预算、摘要、供应商协议共享投影，续办边界参与压缩保留。手机由 Room 观察终态及 `GenerationState` 排队，VPS 由 `AssistantLane` 在现有调度中领取；手机委托 VPS 的终态仍由 `HostFleet` 核对。
 - `DelegationSnapshot` 为主对话和旧回复提供同一份卡片状态。计划进度以发起方、接手方、委托编号和原回执匹配；来自本轮 `TaskPlanProjection`，不持久化，也不以计划结束代替委托结果。
 
@@ -82,7 +84,8 @@
 
 ## 存储与便携备份
 
-- `LocalDatabases` 为同一仓库装配 **业务库 Room 12**（`dalapp.db`）与 **配置库 Room 1**（`dalapp-services.db`）。`DalappRepository.openStorage` 先打开业务库完成[配置分离](DECISIONS.md#103-长期连接配置独立于业务库2026-12-20)，再校验配置、凭据和助手授权，之后界面、任务和设备同步才开始订阅。`ServiceChanges` 管理删除助手和备份恢复时的跨库回退。两库版本和 ZIP 格式分别演进。
+- `LocalDatabases` 为同一仓库装配 **业务库 Room 13**（`dalapp.db`）与 **配置库 Room 1**（`dalapp-services.db`）。`DalappRepository.openStorage` 先打开业务库完成[配置分离](DECISIONS.md#103-长期连接配置独立于业务库2026-12-20)，再校验配置、凭据和助手授权，之后界面、任务和设备同步才开始订阅。`ServiceChanges` 管理删除助手和备份恢复时的跨库回退。两库版本和 ZIP 格式分别演进。
+- 业务库从 12 迁移到 13 仅增加 `pending_attachment_deletes`。本机清空、VPS 回执及播放副本的恢复见[回收与用量来源](DECISIONS.md#142-清空后的回收与用量来源2026-12-22)。
 - 便携备份只读写 **V5（`dalapp-backup-v5`）**，模型服务按完整 `ProviderProfile`（含模型列表）写入 `profiles.json`，不是扁平模型预设。校验格式、条目和摘要后才进入恢复；不接收旧格式或转换旧资料。
 - ZIP 包含本机助手的设定、主对话、旧回复、委托结果、私有 Markdown 记忆及相关附件，共享用户资料、手机共享记忆主库，以及手机上的模型服务、MCP、SSH 连接配置、技能和应用设置。凭据默认排除；[加密备份规则](DECISIONS.md#123-连接身份与凭据保护2026-12-21)。无凭据备份只在符合保留条件（如同一模型服务协议与地址）时保留本机已有凭据。**不备份**工作区文件、任务计划和日志、SSH 助手授权、服务器配对或服务器助手数据、DSH 设备和会话、草稿与上次打开位置。
 - 恢复按标识合并，不能借同一个 ID 将任务日志变成助手对话；还原的 SSH 连接不带助手授权。相同内容的附件按摘要复用，不按归档文件名覆盖已有本机文件。未完成的委托作为中断结果导入，不重新下发。写入前暂存文件，失败尝试回滚文件与设置；回滚本身失败要报告，不能保证任何失败都等于数据未改动。

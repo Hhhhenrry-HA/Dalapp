@@ -426,6 +426,69 @@ class ServerEngineTest {
         assertEquals("NOT_FOUND", engine.request(create).error)
     }
 
+    @Test fun `stream drafts wake chat readers without invalidating an in-flight context read`() = runTest {
+        val modelStarted = CompletableDeferred<Unit>()
+        val contextStarted = CompletableDeferred<Unit>()
+        val emitDraft = CompletableDeferred<Unit>()
+        val draftEmitted = CompletableDeferred<Unit>()
+        val finishContext = CompletableDeferred<Unit>()
+        val finishModel = CompletableDeferred<Unit>()
+        val discoveryCalls = java.util.concurrent.atomic.AtomicInteger()
+        val factory = ServerMcpFactory {
+            object : ServerMcpSession {
+                override suspend fun tools(): List<AgentTool> {
+                    if (discoveryCalls.incrementAndGet() == 2) {
+                        contextStarted.complete(Unit)
+                        finishContext.await()
+                    }
+                    return emptyList()
+                }
+                override fun close() = Unit
+            }
+        }
+        val adapter = object : LlmAdapter {
+            override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+                modelStarted.complete(Unit)
+                emitDraft.await()
+                onDraft(StreamDraft(text = "not committed"))
+                draftEmitted.complete(Unit)
+                finishModel.await()
+                return response(request, "done")
+            }
+            override suspend fun fetchModels(preset: ModelPreset) = emptyList<String>()
+        }
+        val engine = ServerEngine(open(), backgroundScope, adapter, factory)
+        val base = setup(engine)
+        val mcp = McpServerConfig(id = "context-gate", name = "Context gate", url = "https://mcp.example/rpc")
+        assertTrue(engine.request(base.copy(action = "mcp", itemId = mcp.id, revision = 1,
+            text = HostWire.json.encodeToString(mcp))).ok)
+        val create = base.copy(action = "create", assistantId = uuid(), name = "测试", modelId = model.id)
+        assertTrue(engine.request(create).ok)
+        val send = create.copy(action = "send", runId = uuid(), text = "Question")
+        assertTrue(engine.request(send).ok)
+        try {
+            withTimeout(5_000) {
+                modelStarted.await()
+                val read = create.copy(action = "chat")
+                val before = engine.request(read)
+                val request = async { engine.request(create.copy(action = com.henry.dalapp.host.HOST_CONTEXT_ACTION)) }
+                contextStarted.await()
+                emitDraft.complete(Unit)
+                draftEmitted.await()
+                val after = engine.request(read)
+                assertNotEquals(before.changeToken, after.changeToken)
+                assertEquals(before.messages, after.messages)
+                assertEquals("not committed", after.draft?.content)
+                finishContext.complete(Unit)
+                assertNotNull(request.await().context?.estimate)
+            }
+        } finally {
+            finishContext.complete(Unit)
+            finishModel.complete(Unit)
+        }
+        awaitRun(engine, send, "SUCCEEDED")
+    }
+
     @Test fun `old and malformed requests cannot revoke a grant by omission`() = runTest {
         val store = open()
         val engine = ServerEngine(store, backgroundScope, fake { error("Unexpected request") })

@@ -362,6 +362,16 @@ fun SshEnvironmentConfig.toEntity(): SshEnvironmentEntity = SshEnvironmentEntity
     )) else null,
 )
 
+// Old records used the same zero for unknown and measured zero. Encode only new measured zeroes distinctly.
+private const val CACHE_REPORTED_ZERO = -1
+
+internal fun RequestLogEntity.reportedCacheTokens(): Int? = when {
+    promptTokens <= 0 -> null
+    cachedPromptTokens == CACHE_REPORTED_ZERO -> 0
+    cachedPromptTokens in 1..promptTokens -> cachedPromptTokens
+    else -> null
+}
+
 fun RequestLogEntity.toDomain(): RequestLogEntry = RequestLogEntry(
     id = id,
     conversationId = conversationId,
@@ -370,8 +380,8 @@ fun RequestLogEntity.toDomain(): RequestLogEntry = RequestLogEntry(
     url = url,
     statusCode = statusCode,
     durationMs = durationMs,
-    usage = if (promptTokens > 0 || completionTokens > 0 || cachedPromptTokens > 0 || reasoningTokens > 0) {
-        TokenUsage(promptTokens, completionTokens, cachedPromptTokens, reasoningTokens)
+    usage = if (promptTokens > 0 || completionTokens > 0 || reasoningTokens > 0) {
+        TokenUsage(promptTokens, completionTokens, reportedCacheTokens(), reasoningTokens)
     } else {
         null
     },
@@ -391,7 +401,10 @@ fun RequestLogEntry.toEntity(): RequestLogEntity = RequestLogEntity(
     durationMs = durationMs,
     promptTokens = usage?.promptTokens ?: 0,
     completionTokens = usage?.completionTokens ?: 0,
-    cachedPromptTokens = usage?.cachedPromptTokens ?: 0,
+    cachedPromptTokens = usage?.let { counts ->
+        counts.cachedPromptTokens?.takeIf { counts.promptTokens > 0 && it in 0..counts.promptTokens }
+            ?.let { if (it == 0) CACHE_REPORTED_ZERO else it }
+    } ?: 0,
     reasoningTokens = usage?.reasoningTokens ?: 0,
     requestBodyPreview = "",
     responsePreview = "",

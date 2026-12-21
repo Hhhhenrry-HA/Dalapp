@@ -186,6 +186,8 @@ data class TokenUsage(
     /** Null means no cache-read count was reported. A reported zero is a measured miss. */
     val cachedPromptTokens: Int? = null,
     val reasoningTokens: Int = 0,
+    /** Bound to the committed main reply, never synthesized from diagnostic totals. */
+    val measurement: InputMeasurement? = null,
 ) {
     val totalTokens: Int get() = promptTokens + completionTokens
 }
@@ -308,6 +310,7 @@ data class LlmChatRequest(
     val tools: List<ToolDefinition> = emptyList(),
     val conversationId: String? = null,
     val reasoningLevel: ReasoningLevel = preset.reasoningLevel,
+    val workspaceRevisions: Map<String, Long> = emptyMap(),
 )
 
 enum class CompletionState {

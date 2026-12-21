@@ -20,7 +20,7 @@ private fun requireInputFits(size: Int, limit: Int) {
 /** Recovery adds ephemeral text to the accepted request; never compact or persist that text. */
 internal fun requireContextFits(request: LlmChatRequest) {
     val limit = request.preset.copy(reasoningLevel = request.reasoningLevel).usableContextInputLimit()
-    requireInputFits(ContextTokens.estimate(request), limit)
+    requireInputFits(ContextProjection.project(request).tokens, limit)
 }
 
 class ContextCompactor(private val adapter: LlmAdapter) {
@@ -69,11 +69,13 @@ class CompactionRun internal constructor(
             val main = request.preset.copy(reasoningLevel = request.reasoningLevel)
             val limit = main.usableContextInputLimit()
             // The unsent tail is fixed input, not a candidate for archiving or summary background.
-            fun count(messages: List<AgentMessage>) = ContextTokens.estimate(
-                request.copy(messages = if (pendingTail.isEmpty()) messages else messages + pendingTail),
+            fun input(messages: List<AgentMessage>) = request.copy(
+                messages = if (pendingTail.isEmpty()) messages else messages + pendingTail,
             )
+            // Cuts are synthetic histories, not extensions of an observed request.
+            fun count(messages: List<AgentMessage>) = ContextTokens.estimate(input(messages))
             val all = if (pending == null) history else history + pending
-            val before = count(all)
+            val before = ContextProjection.project(input(all)).tokens
             val trigger = ContextBudget.trigger(main, percent)
             fun checkFits(size: Int) = requireInputFits(size, limit)
             fun unchanged(): AgentMessage? {

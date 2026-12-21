@@ -54,6 +54,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.CacheHits
+import com.henry.dalapp.agent.ConversationCache
+import com.henry.dalapp.agent.ConversationUsage
 import com.henry.dalapp.agent.ContextBudget
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.ui.components.DalappSpacing
@@ -84,10 +87,11 @@ private fun contextTrackColor(): Color = MaterialTheme.colorScheme.onSurfaceVari
 @Composable
 private fun contextUsageLabel(usage: ContextUsage, limit: Int, processing: Boolean): String = when {
     processing -> stringResource(R.string.context_usage_processing)
+    usage is ContextUsage.Ready && usage.estimate == 0 -> stringResource(R.string.context_measured_percent, 0)
     limit <= 0 || usage == ContextUsage.Unavailable -> stringResource(R.string.context_usage_unavailable)
     usage !is ContextUsage.Ready -> stringResource(R.string.context_usage_pending)
-    usage.lastInput != null -> stringResource(
-        R.string.context_last_input_percent, (contextFraction(usage.lastInput, limit) * 100).roundToInt(),
+    usage.reported -> stringResource(
+        R.string.context_measured_percent, (contextFraction(usage.estimate, limit) * 100).roundToInt(),
     )
     else -> stringResource(R.string.context_usage_percent, (contextFraction(usage.estimate, limit) * 100).roundToInt())
 }
@@ -108,15 +112,19 @@ internal fun ContextUsageButton(
             CircularProgressIndicator(ring, strokeWidth = 3.dp, trackColor = contextTrackColor())
         } else {
             val ready = contextUsage as? ContextUsage.Ready
-            val used = ready?.lastInput ?: ready?.estimate ?: 0
+            val used = ready?.estimate ?: 0
             val fraction = contextFraction(used, limit)
-            // Show at least a sliver once anything is used, so a new chat still reads as "has context".
-            CircularProgressIndicator(progress = { if (used > 0) fraction.coerceAtLeast(0.04f) else 0f }, modifier = ring,
-                color = contextColor(ready?.estimate ?: 0, limit, trigger), strokeWidth = 3.dp,
+            CircularProgressIndicator(progress = { fraction }, modifier = ring,
+                color = contextColor(used, limit, trigger), strokeWidth = 3.dp,
                 trackColor = contextTrackColor(), gapSize = 0.dp, strokeCap = StrokeCap.Round)
         }
     }
 }
+
+internal class ClearHistoryAction(
+    val owner: String, val name: String, val tail: String, val epoch: String = "", val enabled: Boolean,
+    val confirm: () -> Unit,
+)
 
 @Composable
 internal fun ContextUsageSheet(
@@ -126,7 +134,7 @@ internal fun ContextUsageSheet(
     activePreset: ModelPreset?,
     separatePreset: ModelPreset?,
     followsChatModel: Boolean,
-    cache: ConversationCache?,
+    receipts: ConversationUsage,
     canCompact: Boolean,
     autoPercent: Int,
     onChooseThreshold: (Int) -> Unit,
@@ -135,26 +143,27 @@ internal fun ContextUsageSheet(
     onChooseModel: () -> Unit,
     onCompact: () -> Unit,
     onStop: () -> Unit,
+    clear: ClearHistoryAction? = null,
 ) {
     val model = if (followsChatModel) activePreset else separatePreset
     val modelLabel = model?.let {
         if (it.providerName.isBlank()) it.name else stringResource(R.string.context_model_with_provider, it.name, it.providerName)
     }
-    ContextSheetContent(contextUsage, inputLimit, trigger, activePreset != null, modelLabel, cache, canCompact,
+    ContextSheetContent(contextUsage, inputLimit, trigger, activePreset != null, modelLabel, receipts, canCompact,
         autoPercent, onChooseThreshold, isCompacting, isGenerating, onChooseModel,
         when {
             modelLabel == null -> stringResource(if (followsChatModel) R.string.context_no_chat_model else R.string.context_model_missing)
             followsChatModel -> stringResource(R.string.context_follow_chat)
             else -> modelLabel
-        }, onCompact, onStop)
+        }, onCompact, onStop, clear)
 }
 
 @Composable
 internal fun ContextSheetContent(
     contextUsage: ContextUsage, inputLimit: Int, trigger: Int?, hasModel: Boolean, modelLabel: String?,
-    cache: ConversationCache?, canCompact: Boolean, autoPercent: Int, onChooseThreshold: ((Int) -> Unit)?,
+    receipts: ConversationUsage, canCompact: Boolean, autoPercent: Int, onChooseThreshold: ((Int) -> Unit)?,
     isCompacting: Boolean, isGenerating: Boolean, onChooseModel: (() -> Unit)?, modelSetting: String,
-    onCompact: () -> Unit, onStop: (() -> Unit)?, readOnlyPolicy: String? = null,
+    onCompact: () -> Unit, onStop: (() -> Unit)?, clear: ClearHistoryAction? = null, readOnlyPolicy: String? = null,
 ) {
     var confirm by rememberSaveable { mutableStateOf(false) }
     Column(
@@ -176,20 +185,21 @@ internal fun ContextSheetContent(
                 }
             }
         }
-        if (hasModel && contextUsage is ContextUsage.Ready) {
-            val estimatedTokens = contextUsage.estimate
-            val tokens = contextUsage.lastInput ?: estimatedTokens
+        if (hasModel && inputLimit > 0 && contextUsage is ContextUsage.Ready) {
+            val tokens = contextUsage.estimate
             val used = contextFraction(tokens, inputLimit)
-            val label = if (contextUsage.lastInput != null) R.string.context_last_input_usage else R.string.context_usage
+            val label = if (contextUsage.reported || tokens == 0) R.string.context_measured_usage else R.string.context_usage
             Text(stringResource(label, number(tokens), number(inputLimit), (used * 100).roundToInt()),
                 style = MaterialTheme.typography.bodyMedium)
             LinearProgressIndicator(progress = { used }, modifier = Modifier.fillMaxWidth().height(6.dp),
-                color = contextColor(estimatedTokens, inputLimit, trigger), trackColor = contextTrackColor(), gapSize = 0.dp,
+                color = contextColor(tokens, inputLimit, trigger), trackColor = contextTrackColor(), gapSize = 0.dp,
                 drawStopIndicator = {})
-        } else if (hasModel) {
+            ContextHint(stringResource(R.string.context_remaining, number((inputLimit - tokens).coerceAtLeast(0))))
+        } else {
             ContextHint(contextUsageLabel(contextUsage, inputLimit, processing = false))
         }
-        if (cache != null) CacheUsageRows(cache)
+        receipts.lastInput?.let { ContextHint(stringResource(R.string.context_last_input, number(it))) }
+        receipts.cache?.let { CacheUsageRows(it) }
         if (isCompacting || isGenerating) {
             val label = stringResource(if (isCompacting) R.string.context_compacting else R.string.context_generating)
             Text(label, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
@@ -227,6 +237,7 @@ internal fun ContextSheetContent(
                 }
             }
         }
+        if (clear != null) ClearHistoryButton(clear, !isCompacting && !isGenerating)
     }
     if (confirm && modelLabel != null) {
         AlertDialog(
@@ -246,6 +257,27 @@ internal fun ContextSheetContent(
             },
         )
     }
+}
+
+@Composable
+private fun ClearHistoryButton(action: ClearHistoryAction, idle: Boolean) {
+    // A newly received message or a different selection always requires fresh confirmation.
+    val enabled = idle && action.enabled && action.tail.isNotEmpty()
+    var asking by remember(action.owner, action.name, action.epoch, action.tail, enabled) { mutableStateOf(false) }
+    TextButton(onClick = { asking = true }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+        Text(stringResource(R.string.context_clear), color = if (enabled) MaterialTheme.colorScheme.error else Color.Unspecified)
+    }
+    if (asking) AlertDialog(
+        onDismissRequest = { asking = false },
+        title = { Text(stringResource(R.string.context_clear_title, action.name)) },
+        text = { Text(stringResource(R.string.context_clear_body), modifier = Modifier.verticalScroll(rememberScrollState())) },
+        dismissButton = { TextButton(onClick = { asking = false }) { Text(stringResource(R.string.context_cancel)) } },
+        confirmButton = {
+            TextButton(onClick = { asking = false; action.confirm() }, enabled = enabled) {
+                Text(stringResource(R.string.context_clear_confirm), color = MaterialTheme.colorScheme.error)
+            }
+        },
+    )
 }
 
 @Composable

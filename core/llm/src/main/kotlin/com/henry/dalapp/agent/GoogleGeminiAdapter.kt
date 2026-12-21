@@ -217,14 +217,7 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
                 throw streamFailure(err)
             }
             obj["promptFeedback"].obj()?.get("blockReason").str()?.let { blockReason = it }
-            obj["usageMetadata"].obj()?.let { u ->
-                usage = TokenUsage(
-                    promptTokens = u["promptTokenCount"].int() ?: 0,
-                    completionTokens = u["candidatesTokenCount"].int() ?: 0,
-                    cachedPromptTokens = u["cachedContentTokenCount"].int(),
-                    reasoningTokens = u["thoughtsTokenCount"].int() ?: 0,
-                )
-            }
+            obj["usageMetadata"].obj()?.let(ProviderUsage::gemini)?.let { usage = it }
             val candidate = obj["candidates"].arr()?.firstOrNull().obj() ?: return
             candidate["finishReason"].str()?.let { finishReason = it }
             val parts = candidate["content"].obj()?.get("parts").arr() ?: return

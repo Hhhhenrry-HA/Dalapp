@@ -21,6 +21,8 @@ data class HostHistoryReply(
     val versions: List<HostHistoryVersion> = emptyList(),
     val replaceableQuestion: String? = null,
     val versionQuestions: List<String> = emptyList(),
+    /** Latest message in the private transcript; clients echo it for destructive operations. */
+    val tail: String = "",
 )
 
 @Serializable
@@ -34,9 +36,10 @@ object HostHistoryActions {
     const val LOCATE = "historyLocate"
     const val DELETE_RECEIPT = "historyDeleteReceipt"
     const val DELETE = "historyDelete"
+    const val CLEAR = "historyClear"
     const val RESUBMIT = "historyResubmit"
     const val REGENERATE = "historyRegenerate"
     const val VERSIONS = "historyVersions"
     const val VERSION = "historyVersion"
-    val all = setOf(SEARCH, LOCATE, DELETE_RECEIPT, DELETE, RESUBMIT, REGENERATE, VERSIONS, VERSION)
+    val all = setOf(SEARCH, LOCATE, DELETE_RECEIPT, DELETE, CLEAR, RESUBMIT, REGENERATE, VERSIONS, VERSION)
 }

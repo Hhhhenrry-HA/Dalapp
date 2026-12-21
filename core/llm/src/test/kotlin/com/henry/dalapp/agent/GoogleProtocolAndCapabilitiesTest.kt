@@ -228,7 +228,7 @@ class GoogleProtocolAndCapabilitiesTest {
     @Test
     fun newModelUses32kOutputUnlessOverridden() {
         val profile = ProviderProfile(name = "Gemini", provider = ProviderType.GOOGLE)
-        val model = ModelCapabilitiesInference.inferProviderModel("gemini-2.5-pro")
+        val model = ModelCapabilitiesInference.inferProviderModel("gemini-4-carbon")
         fun outputLimit(item: ProviderModel) = GoogleGeminiAdapter.buildBody(
             LlmChatRequest(profile.toPreset(item), "", listOf(AgentMessage(role = MessageRole.USER, content = "Hi"))),
         ).getValue("generationConfig").jsonObject.getValue("maxOutputTokens")
@@ -238,13 +238,53 @@ class GoogleProtocolAndCapabilitiesTest {
     }
 
     @Test
+    fun modelFamiliesUseTheActualNameAndRespectManuallyConfiguredCapabilities() {
+        assertEquals(ModelFamily.DEEPSEEK, ModelFamily.resolve("claude/DeepSeek-v4-flash"))
+        assertEquals(ModelFamily.KIMI, ModelFamily.resolve("deepseek/moonshot-v1"))
+        assertEquals(ModelFamily.GEMINI, ModelFamily.resolve("deepseek/relay/gemini-4-neon"))
+        assertEquals(ModelFamily.CLAUDE, ModelFamily.resolve("deepseek/claude-sonnet-4-6"))
+        assertEquals(ModelFamily.OPENAI, ModelFamily.resolve("gemini/GPT 6.3 Astra"))
+        assertEquals(ModelFamily.OTHER, ModelFamily.resolve("claude/gemini/deepseek/demo3-model"))
+        val inferred = ModelCapabilitiesInference.inferProviderModel("  relay/gpt-6.3-astra  ")
+        assertEquals("relay/gpt-6.3-astra", inferred.modelId)
+        assertTrue(inferred.supportsVision)
+        assertTrue(inferred.supportsReasoning)
+        val unknown = ModelCapabilitiesInference.inferProviderModel("relay/demo3-model")
+        assertFalse(unknown.supportsVision)
+        assertFalse(unknown.supportsReasoning)
+
+        val fixture = inferred.copy(supportsVision = false, supportsReasoning = false, supportsTools = false)
+        val preset = ProviderProfile(name = "Relay", provider = ProviderType.OPENAI_COMPATIBLE).toPreset(fixture)
+        assertFalse(preset.supportsVision)
+        assertFalse(preset.supportsReasoning)
+        assertFalse(preset.supportsTools)
+    }
+
+    @Test
+    fun onlySelectedChatGenerationsReceiveCapabilitySuggestions() {
+        for (id in listOf("deepseek/relay/gemini-4-neon", "GPT-6-Astra", "gemini/GPT 6.3 Astra", "deepseek/Claude Opus 5.5",
+            "anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-haiku-4.5", "claude-4-6-sonnet", "claude-fable-5",
+            "deepseek-flash", "claude/deepseek-ai/DeepSeek-V4.1-Flash-1214")) {
+            val model = ModelCapabilitiesInference.inferProviderModel(id)
+            assertTrue(id, model.supportsVision && model.supportsTools && model.supportsReasoning)
+            assertEquals(ReasoningLevel.AUTO, model.reasoningLevel)
+        }
+        for (id in listOf("gemini-3-pro", "gemini-40", "gpt-5.5", "gpt-60", "o3", "deepseek-v3", "deepseek-v40",
+            "claude-opus-4-20250514", "claude-4.4", "deepseek-v4-flash/unknown-vision-thinking", "relay/kimi")) {
+            val model = ModelCapabilitiesInference.inferProviderModel(id)
+            assertFalse(id, model.supportsVision || model.supportsReasoning || model.supportsTools)
+            assertEquals(ReasoningLevel.OFF, model.reasoningLevel)
+        }
+    }
+
+    @Test
     fun modelCapabilitiesInferenceDefaultsTo256KAndDistinguishesVision() {
-        val gemini = ModelCapabilitiesInference.inferProviderModel("gemini-2.5-pro")
+        val gemini = ModelCapabilitiesInference.inferProviderModel("gemini-4-carbon")
         assertEquals(256_000, gemini.contextLength)
         assertTrue(gemini.supportsVision)
         assertTrue(gemini.supportsReasoning)
 
-        val deepseek = ModelCapabilitiesInference.inferProviderModel("deepseek-reasoner")
+        val deepseek = ModelCapabilitiesInference.inferProviderModel("deepseek-v4-pro")
         assertEquals(256_000, deepseek.contextLength)
         assertFalse(deepseek.supportsVision)
         assertTrue(deepseek.supportsReasoning)

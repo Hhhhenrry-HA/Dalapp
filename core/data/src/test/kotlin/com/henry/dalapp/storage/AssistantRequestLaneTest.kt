@@ -19,7 +19,7 @@ class AssistantRequestLaneTest {
             HostHistoryActions.VERSION, HOST_CONTEXT_ACTION, HOST_TRANSLATE_ACTION, HOST_WORKSPACE_READ, HOST_PRIVATE_MEMORY_READ)) {
             assertEquals(Lane.DOWNLOAD, assistantRequestLane(request))
         }
-        for (request in listOf(HostHistoryActions.RESUBMIT, HostHistoryActions.DELETE, HostHistoryActions.REGENERATE,
+        for (request in listOf(HostHistoryActions.RESUBMIT, HostHistoryActions.DELETE, HostHistoryActions.CLEAR, HostHistoryActions.REGENERATE,
             HOST_COMPACT_ACTION, HOST_WORKSPACE_WRITE, HOST_PRIVATE_MEMORY_WRITE, "stop", "upload")) {
             assertEquals(Lane.RPC, assistantRequestLane(request))
         }

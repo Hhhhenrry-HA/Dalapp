@@ -98,6 +98,62 @@ class ServerChatHistoryTest {
             assertNull(store.generatedMediaChunk(owner.id, HostFileRequest(attachmentId = media.id)))
         }
     }
+    @Test fun `clear removes private transcript versions and media while preserving completed run dedupe`() {
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            val owner = owner(store)
+            val requests = ServerHistoryRequests(owner.id, store)
+            val question = question("bad history")
+            val run = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, run)
+            val media = store.saveGeneratedMedia(owner.id, run.id, "image.png", "image/png", byteArrayOf(1, 2))
+            val original = response("answer").copy(attachments = listOf(media))
+            store.publish(owner.id, run.copy(status = SUCCEEDED, detail = original.content), listOf(original), finished = true)
+            val retry = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, retry, history = HistoryOperation(HostHistoryActions.REGENERATE,
+                question.id, requests.metadata().epoch, original.id))
+            store.publish(owner.id, retry.copy(status = SUCCEEDED), listOf(response("replacement")), finished = true)
+            val archived = store.readHistory { historyVersions(owner.id, question.id, Long.MAX_VALUE) }.single()
+            val before = requests.metadata()
+            val clear = HostRequest(HostHistoryActions.CLEAR, runId = id(), history = HostHistoryRequest(
+                epoch = before.epoch, expectedTail = before.tail,
+            ))
+            val receipt = clear.copy(action = HostHistoryActions.DELETE_RECEIPT)
+            assertEquals("NOT_FOUND", exchange(requests, owner, receipt).error)
+            assertEquals("STALE", exchange(requests, owner, clear.copy(history = clear.history!!.copy(expectedTail = original.id))).error)
+            assertEquals("DELEGATION_PENDING", exchange(requests, owner.copy(pendingContinuations = 1), clear).error)
+            assertTrue(exchange(requests, owner, clear).ok)
+            assertTrue(exchange(requests, owner, receipt).ok)
+            assertTrue(store.history(owner.id).isEmpty())
+            assertTrue(store.history(owner.id, versionJournal(archived.id)).isEmpty())
+            assertEquals("", store.runState(owner.id, run.id)?.detail)
+            assertEquals(MessageRole.NOTICE, store.run(owner.id, run.id)?.question?.role)
+            assertNull(store.generatedMediaChunk(owner.id, HostFileRequest(attachmentId = media.id)))
+            val next = question("new history")
+            val newRun = HostRun(id(), RUNNING)
+            store.begin(owner.id, next, newRun)
+            store.publish(owner.id, newRun.copy(status = SUCCEEDED), finished = true)
+            assertTrue(exchange(requests, owner, clear).ok)
+            assertEquals("STALE", exchange(requests, owner, clear.copy(runId = id())).error)
+            assertEquals(listOf(next), store.history(owner.id))
+        }
+    }
+
+    @Test fun `clear rejects active execution before changing epoch`() {
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            val owner = owner(store)
+            val requests = ServerHistoryRequests(owner.id, store)
+            val question = question("running")
+            val run = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, run)
+            val before = requests.metadata()
+            val clear = HostRequest(HostHistoryActions.CLEAR, runId = id(), history = HostHistoryRequest(
+                epoch = before.epoch, expectedTail = before.tail,
+            ))
+            assertEquals("BUSY", exchange(requests, owner, clear).error)
+            assertEquals(before.epoch, requests.metadata().epoch)
+        }
+    }
+
     @Test fun `edit resubmits with independently owned original attachments and retries only once`() {
         ServerStore(folder.newFolder().toPath()).use { store ->
             val owner = owner(store)

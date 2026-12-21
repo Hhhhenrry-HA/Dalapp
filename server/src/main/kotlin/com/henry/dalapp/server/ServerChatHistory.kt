@@ -46,9 +46,39 @@ internal fun Connection.recordHistoryOperation(owner: String, id: String, operat
     "INSERT INTO chat_history_operation VALUES (?,?,?,?,?,?)", owner, id, operation.action, operation.target, operation.epoch, operation.tail,
 )
 
-internal fun Connection.historySequence(owner: String, messageId: String): Long? = query(
-    "SELECT seq FROM messages WHERE owner=? AND id=? AND journal=''", owner, messageId,
-) { it.getLong(1) }.singleOrNull()
+internal fun Connection.historyTail(owner: String): String = query(
+    "SELECT id FROM messages WHERE owner=? AND journal='' ORDER BY seq DESC LIMIT 1", owner,
+) { it.getString(1) }.singleOrNull().orEmpty()
+
+internal enum class ClearHistoryResult { CLEARED, STALE, BUSY }
+
+/** Never parse or replay the old provider payload. The receipt and new cursor commit with the deletion. */
+internal fun Connection.clearPrivateHistory(owner: String, operationId: String, operation: HistoryOperation): ClearHistoryResult {
+    if (historyEpoch(owner) != operation.epoch || historyTail(owner) != operation.tail) return ClearHistoryResult.STALE
+    if (query("SELECT 1 FROM runs WHERE active=1 AND (owner=? OR sender=?) LIMIT 1", owner, owner) { true }.isNotEmpty()) {
+        return ClearHistoryResult.BUSY
+    }
+    // A maintenance run can reference an answer that later moved into a version journal. Keep only
+    // anonymous question anchors for deduplication, never an old answer, media or runnable handoff.
+    val journals = """(journal='' OR journal IN (SELECT ? || id FROM chat_history_version WHERE owner=?))"""
+    val rows = "SELECT id FROM messages WHERE owner=? AND $journals"
+    update("DELETE FROM generated_media WHERE owner=? AND receipt IN ($rows)", owner, owner, HISTORY_VERSION_PREFIX, owner)
+    update("UPDATE runs SET state=json_remove(state,'$.detail') WHERE owner=? AND question IN ($rows)",
+        owner, owner, HISTORY_VERSION_PREFIX, owner)
+    val anchors = query("""SELECT id FROM messages WHERE owner=? AND $journals
+        AND id IN (SELECT question FROM runs WHERE owner=?)""", owner, HISTORY_VERSION_PREFIX, owner, owner) { it.getString(1) }
+    for (id in anchors) {
+        change("UPDATE messages SET journal=?,seq=1,body=?,handoff=NULL,returned=NULL WHERE owner=? AND id=?",
+            "deleted-question:$id", HostWire.json.encodeToString(AgentMessage(id = id, role = MessageRole.NOTICE)), owner, id)
+    }
+    update("DELETE FROM messages WHERE owner=? AND journal IN (SELECT ? || id FROM chat_history_version WHERE owner=?)",
+        owner, HISTORY_VERSION_PREFIX, owner)
+    update("DELETE FROM chat_history_version WHERE owner=?", owner)
+    update("DELETE FROM messages WHERE owner=? AND journal=''", owner)
+    bumpHistory(owner)
+    recordHistoryOperation(owner, operationId, operation)
+    return ClearHistoryResult.CLEARED
+}
 
 private fun Connection.historyRows(owner: String, condition: String, vararg values: Any?): List<HistoryRow> = query(
     "SELECT seq,body,handoff FROM messages WHERE owner=? AND journal='' $condition", owner, *values,

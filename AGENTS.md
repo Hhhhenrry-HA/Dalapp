@@ -3,14 +3,13 @@
 开工前先读 [docs/dev/STATUS.md](docs/dev/STATUS.md)：当前进度、未提交改动、下一步都在那里。
 收工前必须更新它；做出的决定记入 [docs/dev/DECISIONS.md](docs/dev/DECISIONS.md)。
 
-## 两个仓库，别搞混
+## 产品边界
 
-| 路径 | 是什么 |
-|---|---|
-| `D:\dalapp` | **Dalapp 本体**，所有开发都在这里 |
-| `D:\rikkahub` | 原项目（RikkaHub 改版，包名也改成了 `com.henry.dalapp`）。只用来对照功能和协议，**不改、不抄代码** |
+Dalapp 是从零开发的个人 AI 助手系统。以[产品蓝图](docs/dev/BLUEPRINT.md#1-产品定位)和本仓库实现为准。设计交互时先确认：用户在和谁说话，哪台设备执行，历史和权限归谁？
 
-目标是**超越原项目**：原项目背着兼容包袱和旧架构，Dalapp 用最新技术和架构重做，不是做一个缩水版。
+- 每位助手只有一条持续的私聊。群聊邀请已有助手参加，不复制身份，也不合并私聊。
+- 手机和 VPS 是助手的运行位置。不要把设备连接当成助手授权，也不要让本机助手依赖服务器。
+- [DeepSeek Harness 网页](docs/dev/DSH_REMOTE.md#现行入口与边界)是独立入口。涉及会话、工具和审批时，先分清是 Dalapp 助手还是官方网页。
 
 **Dalapp v1.0 前不保留向后兼容包袱。** 改动时同步移除被取代的实现，审查标准见[决策 #91](docs/dev/DECISIONS.md#91-v10-前不保留向后兼容包袱2026-12-19)。
 
@@ -18,12 +17,12 @@
 
 | 文件 | 内容 | 什么时候更新 |
 |---|---|---|
-| [docs/dev/BLUEPRINT.md](docs/dev/BLUEPRINT.md) | 长期产品定位、唯一技术路线、验收目标与分阶段路线图 | 长期方向或阶段目标变更时 |
+| [docs/dev/BLUEPRINT.md](docs/dev/BLUEPRINT.md) | 产品定位、技术路线与分项验收目标 | 长期方向或阶段目标变更时 |
 | [docs/dev/STATUS.md](docs/dev/STATUS.md) | 当前进度、未提交改动、下一步、待主人决定的事 | 每次收工 |
 | [docs/dev/DECISIONS.md](docs/dev/DECISIONS.md) | 已定的技术决定及依据，按时间追加 | 每次做决定 |
 | [docs/dev/ARCHITECTURE.md](docs/dev/ARCHITECTURE.md) | 现状结构与目标结构 | 结构变化时 |
-| [docs/dev/FEATURE_GAPS.md](docs/dev/FEATURE_GAPS.md) | 与原项目的功能差距 | 补上或放弃某项时 |
-| [docs/dev/DSH_REMOTE.md](docs/dev/DSH_REMOTE.md) | 远程模式：接入 DSH 的设定、已验证、待验证、参考项目 | 验证出结果或设定变化时 |
+| [docs/dev/MOBILE_UX.md](docs/dev/MOBILE_UX.md) | 移动端交互与系统入口 | 用户流程变化时 |
+| [docs/dev/DSH_REMOTE.md](docs/dev/DSH_REMOTE.md) | 官方 DSH 网页接入、连接与验证 | 接入方式或验证结果变化时 |
 
 一个事实只写在一个文件里，其他地方链接过去。
 

@@ -53,6 +53,24 @@ class HostedDraftStoreShareTest {
         assertEquals(setOf("request-2"), store.commitShare(before, "request-2", "incoming", emptyList()).completedShares)
     }
 
+    @Test fun pendingClearReopensWithItsExactReceiptAddressWithoutTouchingDrafts() = runBlocking {
+        val store = HostedDraftStore(app, owner)
+        val draft = HostedDraft(text = "unsent text", completedShares = setOf("saved-share"))
+        store.save(draft)
+        val clear = HostedClearReceipt(UUID.randomUUID().toString(), UUID.randomUUID().toString(), "last-message")
+        store.markClear(clear)
+
+        val reopened = HostedDraftStore(app, owner)
+        assertEquals(clear, reopened.pendingClear())
+        assertNull(HostedDraftStore(app, owner.copy(assistant = UUID.randomUUID().toString())).pendingClear())
+        assertEquals(draft, reopened.load())
+        assertTrue(runCatching { reopened.resolveClear("another operation") }.isFailure)
+        assertEquals(clear, reopened.pendingClear())
+        reopened.resolveClear(clear.operation)
+        assertNull(HostedDraftStore(app, owner).pendingClear())
+        assertEquals(draft, HostedDraftStore(app, owner).load())
+    }
+
     private fun stage(name: String): MessageAttachment {
         check(ownDirectory.isDirectory || ownDirectory.mkdirs())
         val dir = Files.createTempDirectory(ownDirectory.toPath(), "share-stage-").toFile()

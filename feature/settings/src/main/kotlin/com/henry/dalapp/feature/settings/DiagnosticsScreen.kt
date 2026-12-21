@@ -157,7 +157,7 @@ fun DiagnosticsScreen(
                         Text("状态: HTTP ${log.statusCode ?: "-"} | 耗时: ${log.durationMs} ms", style = MaterialTheme.typography.bodySmall)
                         log.usage?.let { u ->
                             Text(
-                                "Tokens: in=${u.promptTokens}, out=${u.completionTokens}, cached=${u.cachedPromptTokens}, reasoning=${u.reasoningTokens}",
+                                "Tokens: in=${u.promptTokens}, out=${u.completionTokens}, cached=${u.cachedPromptTokens ?: "—"}, reasoning=${u.reasoningTokens}",
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }

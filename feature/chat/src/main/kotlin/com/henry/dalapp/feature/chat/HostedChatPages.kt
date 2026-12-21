@@ -29,6 +29,7 @@ internal data class HostedChatPages(
     val epoch: String = "",
     val replaceableQuestion: String? = null,
     val versionQuestions: Set<String> = emptySet(),
+    val tail: String = "",
 ) {
     val last: Long get() = if (history.isEmpty()) 0 else first + (history.size - 1)
 
@@ -68,6 +69,7 @@ internal data class HostedChatPages(
             hasLater = reply.hasLater,
             head = nextHead,
             epoch = reply.history?.epoch.orEmpty(),
+            tail = reply.history?.tail.orEmpty(),
             replaceableQuestion = reply.history?.replaceableQuestion,
             versionQuestions = (if (replaces) emptySet() else versionQuestions) + reply.history?.versionQuestions.orEmpty(),
         )

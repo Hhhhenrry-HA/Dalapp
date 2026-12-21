@@ -234,11 +234,6 @@ data class GeneratedImageResult(
     val attachment: MessageAttachment get() = attachments.first()
 }
 
-internal data class DetectedImageType(
-    val ext: String,
-    val mime: String,
-)
-
 internal data class EncodedReferenceImage(
     val mime: String,
     val base64: String,
@@ -588,7 +583,7 @@ class ImageGenClient(
         }
     }
 
-    private suspend fun saveAttachment(bytes: ByteArray, detected: DetectedImageType): MessageAttachment {
+    private suspend fun saveAttachment(bytes: ByteArray, detected: ImageFileFormat): MessageAttachment {
         currentCoroutineContext().ensureActive()
         val name = "dalapp_img_${UUID.randomUUID().toString().take(8)}.${detected.ext}"
         saveImage?.let { return it(name, detected.mime, bytes) }
@@ -978,7 +973,7 @@ class ImageGenClient(
             }
         }
 
-        internal fun extractGeminiImages(raw: String, expectedFormat: String?): Pair<List<Pair<ByteArray, DetectedImageType>>, String> {
+        internal fun extractGeminiImages(raw: String, expectedFormat: String?): Pair<List<Pair<ByteArray, ImageFileFormat>>, String> {
             val obj = runCatching { AgentJson.parseToJsonElement(raw).jsonObject }
                 .getOrElse { throw ImageServiceFailure("Gemini 响应无法解析") }
             if (obj["error"] != null && obj["error"] !is kotlinx.serialization.json.JsonNull) {
@@ -994,7 +989,7 @@ class ImageGenClient(
                 ?: throw ImageServiceFailure("Gemini 响应缺少内容分片")
 
             val note = StringBuilder()
-            val images = mutableListOf<Pair<ByteArray, DetectedImageType>>()
+            val images = mutableListOf<Pair<ByteArray, ImageFileFormat>>()
             for (partElem in parts) {
                 val part = partElem.jsonObject
                 if (part["thought"]?.jsonPrimitive?.booleanOrNull == true) continue
@@ -1173,16 +1168,11 @@ class ImageGenClient(
             return m.groupValues[1].toInt() to m.groupValues[2].toInt()
         }
 
-        internal fun detectAndVerifyImageType(bytes: ByteArray, expectedFormat: String?): DetectedImageType {
-            if (expectedFormat == "gif") {
-                if (countGifFrames(bytes) < 2) throw ImageServiceFailure("返回的 GIF 不完整或不足 2 帧")
-                return DetectedImageType(ext = "gif", mime = "image/gif")
-            }
-            val detected = if (isGifHeader(bytes)) {
-                if (countGifFrames(bytes) < 2) throw ImageServiceFailure("返回的 GIF 不完整或不足 2 帧")
-                DetectedImageType(ext = "gif", mime = "image/gif")
-            } else {
-                detectStaticImageType(bytes)
+        internal fun detectAndVerifyImageType(bytes: ByteArray, expectedFormat: String?): ImageFileFormat {
+            val detected = ImageFileFormat.detect(bytes)
+                ?: throw ImageServiceFailure("无法识别返回的图片格式")
+            if (detected == ImageFileFormat.GIF && countGifFrames(bytes) < 2) {
+                throw ImageServiceFailure("返回的 GIF 不完整或不足 2 帧")
             }
             if (expectedFormat != null) {
                 val expectedExt = if (expectedFormat == "jpeg") "jpg" else expectedFormat
@@ -1193,34 +1183,12 @@ class ImageGenClient(
             return detected
         }
 
-        private fun detectStaticImageType(bytes: ByteArray): DetectedImageType {
-            if (bytes.size >= 8 &&
-                bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() && bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
-                bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() && bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()
-            ) {
-                return DetectedImageType("png", "image/png")
-            }
-            if (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) {
-                return DetectedImageType("jpg", "image/jpeg")
-            }
-            if (bytes.size >= 12 &&
-                bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() && bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
-                bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() && bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
-            ) {
-                return DetectedImageType("webp", "image/webp")
-            }
-            throw ImageServiceFailure("响应内容不是有效的 PNG/JPEG/WebP 图片")
-        }
-
-        private fun isGifHeader(bytes: ByteArray): Boolean {
-            if (bytes.size < 6) return false
-            val header = String(bytes, 0, 6, Charsets.ISO_8859_1)
-            return header == "GIF87a" || header == "GIF89a"
-        }
+        private fun detectStaticImageType(bytes: ByteArray): ImageFileFormat =
+            ImageFileFormat.detect(bytes)?.takeUnless { it == ImageFileFormat.GIF }
+                ?: throw ImageServiceFailure("参考图必须是 PNG、JPEG 或 WebP 图片")
 
         /** 按 GIF 块结构遍历帧数，避免把压缩数据里的 0x2C 误判为图像分隔符。 */
         private fun countGifFrames(bytes: ByteArray): Int {
-            if (!isGifHeader(bytes)) return 0
             var pos = 6
             fun take(n: Int): Int {
                 if (pos + n > bytes.size) throw ImageServiceFailure("GIF 数据截断")

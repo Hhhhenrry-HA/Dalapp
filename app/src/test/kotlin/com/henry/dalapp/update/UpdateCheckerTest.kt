@@ -7,6 +7,13 @@ import org.junit.Test
 /** 保护 GitHub Release 解析、语义化版本比较和本机架构 APK 选择契约。 */
 class UpdateCheckerTest {
 
+    @Test fun transferProgressHandlesUnknownSizeAndLargePackages() {
+        assertEquals(null, downloadFraction(0L, -1L))
+        assertEquals(null, downloadFraction(-1L, 100L))
+        assertEquals(0.5f, downloadFraction(3_000_000_000L, 6_000_000_000L))
+        assertEquals(1f, downloadFraction(101L, 100L))
+    }
+
     @Test fun foregroundChecksRespectTimeSpentInBackground() {
         val minute = 60_000L
         assertEquals(0L, nextUpdateDelay(null, 10L))
@@ -22,6 +29,14 @@ class UpdateCheckerTest {
         assertTrue(SemVersion("v0.1.0") > SemVersion("0.0.99"))
         assertTrue(SemVersion("1.0.0") > SemVersion("1.0.0-beta.2"))
         assertEquals(0, SemVersion("v0.0.1").compareTo(SemVersion("0.0.1")))
+    }
+
+    @Test fun versionPrecedenceHandlesNumericIdentifiersAndIgnoresBuildMetadata() {
+        val ordered = listOf("alpha", "alpha.1", "alpha.beta", "beta", "beta.2", "beta.11",
+            "beta.99999999999999999999", "beta.next", "rc.1").map { SemVersion("1.0.0-$it") } + SemVersion("1.0.0")
+        assertTrue(ordered.zipWithNext().all { (older, newer) -> older < newer })
+        assertEquals(1, setOf(SemVersion("v1.2"), SemVersion("1.2.0+build.42")).size)
+        assertEquals(SemVersion("1.0.0-beta.2+first"), SemVersion("1.0.0-beta.2+second"))
     }
 
     @Test

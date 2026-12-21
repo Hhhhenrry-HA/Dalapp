@@ -3,8 +3,11 @@ package com.henry.dalapp.storage
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
-import com.henry.dalapp.agent.HistoryProjector
 import com.henry.dalapp.agent.CompactionRecord
+import com.henry.dalapp.agent.GroupEvent
+import com.henry.dalapp.agent.GroupMember
+import com.henry.dalapp.agent.GroupProfile
+import com.henry.dalapp.agent.HistoryProjector
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolCall
@@ -138,7 +141,12 @@ class ReplyVersionRepositoryTest {
         val restoredDb = memoryDatabases(context)
         try {
             val restored = repository(restoredDb, context.cacheDir.resolve("restored"))
+            // A local cleanup candidate may gain a new reference through content-addressed restore.
+            val pendingName = "restored-${DalappBackupCodec.sha256Hex(file.readBytes())}"
+            restoredDb.main.attachmentCleanupDao().enqueue(listOf(PendingAttachmentDelete(pendingName)))
             restored.backupManager.import(ByteArrayInputStream(bytes))
+            restored.openStorage()
+            assertTrue(restoredDb.main.attachmentCleanupDao().pending().isEmpty())
             assertEquals(listOf(first, question, current), restored.getMessages(id))
             val archive = restored.observeReplyVersions(id).first().getValue(question.id).single()
             val restoredFile = File(archive.messages.single().attachments.single().localPath)
@@ -209,6 +217,130 @@ class ReplyVersionRepositoryTest {
         assertEquals(update, HistoryProjector.currentCheckpoint(repo.getMessages(id)))
         repo.deleteMessage(id, prior.id)
         assertNull(HistoryProjector.currentCheckpoint(repo.getMessages(id)))
+    }
+
+    @Test
+    fun clearPrivateHistoryDropsAllReplayAndArchivesButKeepsTheAssistantAndSharedFiles() = runTest {
+        val owner = repo.createAssistant("Review", identity = "Reviewer", soul = "Careful")
+        val other = repo.createAssistant("Other")
+        val profile = repo.profileFor(owner)
+        assertTrue(repo.memoryFor(owner).saveIfCurrent("keep.md", "remember this", null))
+        val work = File(repo.workspaceFor(owner).status.rootPath).resolve("keep.txt").apply {
+            parentFile?.mkdirs()
+            writeText("work belongs to the assistant")
+        }
+        fun attachment(name: String) = repo.attachmentStore.fileFor(name).let { file ->
+            file.writeText(name)
+            MessageAttachment(name = name, mimeType = "text/plain", localPath = file.path)
+        }
+        val live = attachment("private-live.txt")
+        val archived = attachment("private-archived.txt")
+        val shared = attachment("private-shared.txt")
+        val pending = attachment("private-draft.txt")
+        val question = user("old question").copy(attachments = listOf(live, shared, pending))
+        val group = repo.groups.create(GroupProfile("Group", listOf(GroupMember(owner, "Review", "Phone"))))
+        val groupMessage = GroupEvent(text = "keep in group", attachments = listOf(shared))
+        repo.groups.append(group, groupMessage)
+        repo.appendMessage(other, user("unrelated"))
+        saveQuestion(owner, question)
+        val old = answer("archived answer").copy(attachments = listOf(archived))
+        repo.commitReply(owner, old)
+        checkNotNull(repo.beginRegeneration(owner, question.id, old.id))
+        val replacement = answer("bad replay").copy(providerPayloadJson = """{"function_call_output":{"missing_call_id":true}}""")
+        repo.commitReply(owner, replacement)
+        val marker = AgentMessage(role = MessageRole.CHECKPOINT, content = "summary", compaction = CompactionRecord(50, 10, 1))
+        repo.appendMessage(owner, marker)
+        val draft = LocalDraft(owner, "unsent", listOf(pending))
+        repo.saveDraft(draft)
+        val oldMark = ReadingMark(owner, marker.id, 2, 1, false, null, 0)
+        repo.saveReadingMark(oldMark)
+        assertEquals(listOf(oldMark), repo.loadReadingMarks())
+
+        repo.clearPrivateHistory(owner, marker.id)
+        repo.saveReadingMark(oldMark) // A delayed viewport write cannot revive the deleted marker.
+
+        assertTrue(repo.getMessages(owner).isEmpty())
+        assertTrue(repo.observeReplyVersions(owner).first().isEmpty())
+        assertTrue(db.main.localChatDao().positions().none { it.owner == owner })
+        assertFalse(File(live.localPath).exists())
+        assertFalse(File(archived.localPath).exists())
+        assertTrue(File(shared.localPath).isFile)
+        assertTrue(File(pending.localPath).isFile)
+        assertEquals(listOf(draft), repo.loadDrafts())
+        assertEquals(groupMessage.id, repo.groups.get(group)?.events?.last()?.id)
+        assertEquals("unrelated", repo.getMessages(other).single().content)
+        assertEquals(profile, repo.profileFor(owner))
+        assertEquals("remember this", repo.memoryFor(owner).readMemory("keep.md"))
+        assertEquals("work belongs to the assistant", work.readText())
+        val fresh = user("start over")
+        saveQuestion(owner, fresh)
+        repo.saveReadingMark(oldMark)
+        assertTrue(repo.loadReadingMarks().isEmpty())
+        val freshMark = ReadingMark(owner, fresh.id, 0, 0, true, fresh.id, 0)
+        repo.saveReadingMark(freshMark)
+        repo.saveReadingMark(oldMark)
+        assertEquals(listOf(freshMark), repo.loadReadingMarks())
+        assertEquals(listOf(fresh), repo.getMessages(owner))
+    }
+
+    @Test
+    fun failedClearFileRemovalIsRetriedOnOpenWithoutTouchingOtherFiles() = runTest {
+        val root = context.cacheDir.resolve("clear-recovery")
+        val (owner, orphan) = LocalDatabases.build(context).use { stores ->
+            val local = repository(stores, root)
+            val owner = local.ensureAssistant()
+            val orphan = local.attachmentStore.fileFor("cleared-file.txt").apply { writeText("private content") }
+            local.attachmentStore.fileFor("unrelated-file.txt").writeText("keep")
+            val question = user("old question").copy(attachments = listOf(
+                MessageAttachment(name = orphan.name, mimeType = "text/plain", localPath = orphan.path),
+            ))
+            local.saveQuestion(owner, question, "model")
+            val reply = answer("done")
+            local.commitReply(owner, reply)
+
+            // Make immediate cleanup impossible without relying on filesystem permission quirks.
+            assertTrue(orphan.delete())
+            assertTrue(orphan.mkdir())
+            val obstacle = orphan.resolve("not-an-attachment.txt").apply { writeText("untouched") }
+            local.clearPrivateHistory(owner, reply.id)
+            assertTrue(local.getMessages(owner).isEmpty())
+            assertEquals("untouched", obstacle.readText())
+            assertEquals(listOf(orphan.name), stores.main.attachmentCleanupDao().pending())
+
+            assertTrue(obstacle.delete())
+            assertTrue(orphan.delete())
+            orphan.writeText("private content")
+            owner to orphan
+        }
+        LocalDatabases.build(context).use { stores ->
+            val reopened = repository(stores, root)
+            reopened.openStorage()
+            assertTrue(reopened.getMessages(owner).isEmpty())
+            assertFalse(orphan.exists())
+            assertEquals("keep", reopened.attachmentStore.fileFor("unrelated-file.txt").readText())
+            assertTrue(stores.main.attachmentCleanupDao().pending().isEmpty())
+        }
+    }
+
+    @Test
+    fun clearPrivateHistoryRejectsStaleConfirmationAndActiveAttempts() = runTest {
+        val owner = repo.ensureAssistant()
+        val question = user("old")
+        saveQuestion(owner, question)
+        assertTrue(runCatching { repo.clearPrivateHistory(owner, question.id) }.exceptionOrNull() is DalappRepository.PrivateHistoryBusy)
+        val reply = answer("current")
+        repo.commitReply(owner, reply)
+        assertTrue(runCatching { repo.clearPrivateHistory(owner, null) }.exceptionOrNull() is DalappRepository.HistoryChanged)
+        assertTrue(runCatching { repo.clearPrivateHistory(owner, question.id) }.exceptionOrNull() is DalappRepository.HistoryChanged)
+        checkNotNull(repo.beginRegeneration(owner, question.id, reply.id))
+        assertTrue(runCatching { repo.clearPrivateHistory(owner, reply.id) }.exceptionOrNull() is DalappRepository.PrivateHistoryBusy)
+        assertEquals(listOf(question, reply), repo.getMessages(owner))
+        repo.finishRun(owner)
+        repo.clearPrivateHistory(owner, reply.id)
+        repo.finishRun(owner, notice = AgentMessage(role = MessageRole.NOTICE, content = "late finish"))
+        assertTrue(repo.getMessages(owner).isEmpty())
+        assertNull(repo.beginRegeneration(owner, question.id, reply.id))
+        repo.clearPrivateHistory(owner, null)
     }
 
     private suspend fun saveQuestion(id: String, question: AgentMessage, checkpoint: AgentMessage? = null) =

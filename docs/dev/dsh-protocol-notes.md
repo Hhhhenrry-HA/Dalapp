@@ -1,7 +1,7 @@
-# DSH v0.3.0-alpha.1 线协议笔记（原生 Kotlin/OkHttp 客户端用）
+# DSH v0.3.0-alpha.1 线协议笔记（历史验证）
 
 研究日期：2026-12-12。对象：`@deepseek-ai/dsh` **0.3.0-alpha.1**（`dsh/package.json:4`）。
-源码位置：`E:\dalapp-dshtest\pkg\node_modules\@deepseek-ai\`。下文路径都相对这个目录，写成 `包名/src/文件:行`。
+当前接入见[官方网页边界](DSH_REMOTE.md#现行入口与边界)。当时的源码位置：`node_modules/@deepseek-ai/`。下文路径都相对这个目录，写成 `包名/src/文件:行`。
 先读源码写成；2026-12-12 已用真实实例实测第 0、1.1A、2、4、5 节的主要内容，结果见 [DSH_REMOTE.md](DSH_REMOTE.md) 第 3 节。标「未确认」的是源码里没找到依据、也还没实测的内容。
 
 远程模式的总体设定见 [DSH_REMOTE.md](DSH_REMOTE.md)。本文只写线协议事实。

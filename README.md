@@ -2,12 +2,16 @@
   <img src="docs/icon.png" alt="Dalapp 图标" width="100" />
   <h1>Dalapp</h1>
 
-  私人 AI 工作台：手机独立运行，也可使用自己服务器上的助手（Kotlin · Jetpack Compose · Material 3）
+  你的个人 AI 助手，住在手机或自己的服务器上。
 </div>
 
 <div align="center">
   <img src="docs/img/poster.png" alt="Dalapp" width="840" />
 </div>
+
+点开一位助手，就能接着上次的话聊。换个话题也不用新建会话。想听听几位助手的意见，可以把他们拉进同一个群，@ 想请来回答的成员。
+
+跨设备与多渠道的后续计划见[产品蓝图：五阶段路线](docs/dev/BLUEPRINT.md#五阶段路线)。
 
 ## 下载安装
 
@@ -20,9 +24,10 @@
 以下按当前开发工作区说明；已发布 APK 的范围见[更新说明](docs/releases/)。
 
 - **模型对话**：本机支持 OpenAI 兼容、OpenAI Responses、Anthropic Claude、Google Gemini 与 Vertex 中转，可使用自定义网关、流式输出、多模态输入和上下文压缩。
-- **本机助手**：点名字继续对话。每位助手有自己的设定、Markdown 记忆和工作区；可使用技能、MCP、联网工具、语音和绘图与改图服务。手机调度的实现及验收情况见[本机定时任务](docs/dev/ARCHITECTURE.md#本机定时任务2026-12-19)。
+- **本机助手**：直接在 Android 上运行，不需要额外安装 Linux 环境或配置 VPS。每位助手有自己的设定、Markdown 记忆和工作区；可使用技能、MCP、联网工具、语音和绘图与改图服务。
 - **自己的设备**：从「设备管理」手动浏览 SSH 文件或打开终端；要让本机助手使用该服务器，需核对指纹并单独授权。也可在已配对、安装 Dalapp 的 Linux 设备上创建助手；其现行能力和限制见[服务器架构](docs/dev/ARCHITECTURE.md#dalapp-服务器上的助手2026-12-19)。
-- **独立的 DSH 网页入口**：登录 DeepSeek Harness，继续该设备上的 DSH 会话。不把 DSH 会话导入 Dalapp 聊天。
+- **跨设备协作**：手机与 VPS 上的助手在同一列表里。可以让助手把工作委托给另一位，也可以邀请他们参加群聊。群消息与各自的私聊分开保存。
+- **兼容 DeepSeek Harness**：从设备管理打开官方 DSH Web，继续原有会话。Dalapp 优化手机上的连接、重连和触控体验，DSH 的会话与审批仍由 DSH 管理。
 - **本机数据**：可搜索本机助手对话、使用 ZIP 便携备份。任务日志、工作区文件和授权不随备份带走；详见[备份范围](docs/dev/ARCHITECTURE.md#存储与便携备份)。
 
 ## 本地构建

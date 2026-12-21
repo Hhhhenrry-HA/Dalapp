@@ -206,7 +206,7 @@ pnpm exec vitest run packages/api/gateway/tests/gateway-stream.host.spec.ts pack
 
 ## 3. 实测结果（2026-12-12，上游 v0.3.0-alpha.1）
 
-**环境**：本机单独起一个上游 `@deepseek-ai/dsh@0.3.0-alpha.1` 的 `dsh web`（Node 24.24，`DSH_HOME=E:\dalapp-dshtest\home`，与日常 DSH 数据隔离），监听局域网 IP `192.168.1.6:47811`，模拟手机从非回环地址访问。模型用本地假模型 [mock-llm.mjs](../../tools/dsh-verify/mock-llm.mjs)（OpenAI Chat Completions 流式，关键词触发慢速输出 / 提权审批 / 提问）。没有装任何插件。启动脚本 [start-dsh.ps1](../../tools/dsh-verify/start-dsh.ps1)。
+**环境**：本机单独起一个上游 `@deepseek-ai/dsh@0.3.0-alpha.1` 的 `dsh web`（Node 24.24，使用临时 `DSH_HOME`，与日常 DSH 数据隔离），监听局域网地址，模拟手机从非回环地址访问。模型用本地假模型 [mock-llm.mjs](../../tools/dsh-verify/mock-llm.mjs)（OpenAI Chat Completions 流式，关键词触发慢速输出 / 提权审批 / 提问）。没有装任何插件。启动脚本 [start-dsh.ps1](../../tools/dsh-verify/start-dsh.ps1)。
 
 **历史验证方式**：当时用 `:dsh-client` 中的原生 JVM 测试探测协议，不经浏览器。该测试已随原生客户端移除；这里仅保留观测结果。
 

@@ -104,7 +104,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ContextBudget
-import com.henry.dalapp.agent.ContextTokens
 import com.henry.dalapp.agent.HistoryProjector
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ProviderProfile
@@ -163,6 +162,7 @@ fun ChatScreen(
     readingPositions: ChatReadingPositions,
     onTranslateMessage: (AgentMessage) -> Unit,
     onDeleteMessage: (String) -> Unit,
+    onClearHistory: (String, String) -> Unit,
     onDismissError: () -> Unit,
     onConsumeDraftInsertion: (ChatDraft) -> Unit,
     onOpenWorkspace: () -> Unit,
@@ -199,14 +199,10 @@ fun ChatScreen(
     val audio = LocalVoiceMessages.current?.output
     val activePreset = state.activePreset?.copy(reasoningLevel = state.activeReasoningLevel)
     val draftCost = remember(activePreset, draft.text, draft.attachments) {
-        if (activePreset == null || (draft.text.isBlank() && draft.attachments.isEmpty())) 0
-        else ContextTokens.messageCost(
-            AgentMessage(role = MessageRole.USER, content = draft.text.trim(), attachments = draft.attachments),
-            activePreset,
-        )
+        draftInputCost(activePreset, draft.text, draft.attachments, hosted = false)
     }
-    val contextUsage = state.contextUsage.withDraft(draftCost,
-        editing = draft.text.isNotEmpty() || draft.attachments.isNotEmpty() || draft.imports != 0)
+    val contextUsage = state.contextUsage.withDraft(draftCost, emptyHistory = state.ready && !state.isGenerating &&
+        state.messages.isEmpty() && draft.text.isBlank() && draft.attachments.isEmpty())
     val contextLimit = activePreset?.let(ContextBudget::inputLimit) ?: 0
     val autoPercent = state.settings.autoCompactPercent
     val contextTrigger = if (autoPercent == ContextBudget.OFF) null else activePreset?.let { ContextBudget.trigger(it, autoPercent) }
@@ -630,9 +626,15 @@ fun ChatScreen(
                     val history = HistoryProjector.activeSlice(state.messages)
                     history.indexOfLast { it.role == MessageRole.USER } > history.indexOfFirst(HistoryProjector::isRecord)
                 }
+                val tail = state.messages.lastOrNull()?.id.orEmpty()
                 ContextUsageSheet(
+                    clear = if (!isAssistant) null else ClearHistoryAction(conversation.id, conversation.title, tail,
+                        enabled = !state.saving && !draft.saving && !scheduledElsewhere) {
+                        showContextSheet = false
+                        onClearHistory(conversation.id, tail)
+                    },
                     contextUsage = contextUsage,
-                    cache = remember(state.messages) { conversationCache(state.messages) },
+                    receipts = state.committedUsage,
                     inputLimit = contextLimit,
                     trigger = contextTrigger,
                     activePreset = activePreset,

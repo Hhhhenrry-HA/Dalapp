@@ -19,7 +19,7 @@ internal fun assistantRequestLane(action: String): Lane = when (action) {
     HostHistoryActions.SEARCH, HostHistoryActions.LOCATE, HostHistoryActions.DELETE_RECEIPT, HostHistoryActions.VERSIONS, HostHistoryActions.VERSION -> Lane.DOWNLOAD
     "create", "update", "delete", "send", "stop", "run", "schedule", "pauseTask", "resumeTask",
     "deleteTask", "cancelContinuations", "groupSend", "groupDelete", "upload", HOST_WORKSPACE_WRITE,
-    HOST_PRIVATE_MEMORY_WRITE, HOST_COMPACT_ACTION, HostHistoryActions.DELETE, HostHistoryActions.RESUBMIT,
+    HOST_PRIVATE_MEMORY_WRITE, HOST_COMPACT_ACTION, HostHistoryActions.DELETE, HostHistoryActions.CLEAR, HostHistoryActions.RESUBMIT,
     HostHistoryActions.REGENERATE -> Lane.RPC
     else -> throw IllegalArgumentException("Not an assistant request")
 }

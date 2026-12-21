@@ -425,6 +425,48 @@ class AssistantStorageTest {
         assertTrue(restored.getMessages(log).isEmpty())
     }
 
+    @Test fun clearPrivateHistoryBlocksActiveHandoffsAndDoesNotEraseRecipientJournals() = runTest {
+        val repo = newRepository()
+        repo.delegations.recover()
+        val issuer = repo.createAssistant("Issuer")
+        val recipient = repo.createAssistant("Recipient")
+        val request = question("Ask Recipient")
+        val oldPrivate = question("Recipient private chat")
+        val taskLog = insertTaskLog("retained-task", "Scheduled work", question("Keep this task journal"))
+        val card = Delegation("clear-handoff", issuer, recipient, "Recipient", "Review", DelegationStatus.QUEUED)
+        val receipt = card.testReceipt(resume = true)
+        repo.appendMessage(recipient, oldPrivate)
+        repo.appendMessage(issuer, request)
+        repo.appendMessage(issuer, delegationBatch(card))
+        repo.appendMessage(issuer, receipt, card)
+        assertTrue(runCatching { repo.clearPrivateHistory(issuer, receipt.id) }.exceptionOrNull() is DalappRepository.HandoffInProgress)
+        assertTrue(runCatching { repo.clearPrivateHistory(recipient, oldPrivate.id) }.exceptionOrNull() is DalappRepository.HandoffInProgress)
+        assertTrue(repo.delegations.start(card.id))
+        val input = question("Review the draft").copy(delegationSource = card.phoneSource("Issuer"))
+        val journal = repo.appendAssistantQuestion(checkNotNull(repo.getConversation(recipient)), input, "model")
+        val answer = AgentMessage(role = MessageRole.ASSISTANT, content = "Reviewed")
+        repo.commitReply(journal, answer)
+        val resultFile = repo.attachmentStore.fileFor("delegation-result.png").apply { writeText("snapshot") }
+        val image = MessageAttachment(name = resultFile.name, mimeType = "image/png", localPath = resultFile.path, kind = AttachmentKind.IMAGE)
+        assertTrue(repo.delegations.finish(card.id, DelegationStatus.SUCCEEDED, "reviewed", listOf(image)))
+        val completed = checkNotNull(repo.delegations.find(issuer, card.id))
+
+        repo.clearPrivateHistory(recipient, oldPrivate.id)
+        assertEquals(completed, repo.delegations.find(issuer, card.id))
+        assertTrue(resultFile.isFile)
+        repo.clearPrivateHistory(issuer, receipt.id)
+        assertNull(repo.delegations.find(issuer, card.id))
+        assertFalse(repo.delegations.finish(card.id, DelegationStatus.SUCCEEDED, "late result"))
+        assertFalse(repo.startDelegationContinuation(checkNotNull(repo.getConversation(issuer)), listOf(completed), request.id))
+        repo.deliverDelegationResults(issuer)
+        assertTrue(repo.getMessages(issuer).isEmpty())
+        assertTrue(repo.getMessages(recipient).isEmpty())
+        assertEquals(listOf(journal), repo.receivedDelegations(recipient).map { it.id })
+        assertEquals(listOf(input, answer), repo.getMessages(journal))
+        assertEquals("Keep this task journal", repo.getMessages(taskLog).single().content)
+        assertFalse(resultFile.exists())
+    }
+
     @Test fun portableBackupRoundTripsAssistantIdentitiesAndDoesNotExportNonAssistantRows() = runTest {
         val src = newRepository()
         val a = src.ensureAssistant()

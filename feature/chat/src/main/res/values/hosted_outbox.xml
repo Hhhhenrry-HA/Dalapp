@@ -1,5 +1,7 @@
 <resources>
     <string name="host_draft_save_error">草稿未能保存，请检查手机存储空间后重试。</string>
+    <string name="host_clear_receipt_save_error">手机未能保存清空操作的状态，请检查手机存储。</string>
+    <string name="host_clear_cache_cleanup_error">VPS 聊天记录已清空。手机尚未完成本地清理，稍后会再试。</string>
     <string name="host_draft_import_error">部分文件无法读取，请重新选择。</string>
     <string name="host_draft_limit">附件为空或超出发送限制，请减少文件或选择更小的文件。</string>
     <string name="host_upload_failed">附件未上传完成，草稿已保留。检查连接后重新发送。</string>

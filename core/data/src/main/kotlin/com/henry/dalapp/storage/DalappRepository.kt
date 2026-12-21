@@ -1,5 +1,6 @@
 package com.henry.dalapp.storage
 
+import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ApprovalMode
@@ -35,6 +36,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonObject
 import java.util.UUID
 
 data class ConversationSummary(
@@ -98,6 +102,7 @@ class DalappRepository internal constructor(
     private val convDao = db.conversationDao()
     private val versions = db.replyVersionDao()
     private val local = db.localChatDao()
+    private val attachmentCleanup = AttachmentCleanup(attachmentStore, db.attachmentCleanupDao())
     private val providerDao = services.providerProfileDao()
     private val logDao = db.requestLogDao()
     private val mcpDao = services.mcpServerDao()
@@ -136,6 +141,8 @@ class DalappRepository internal constructor(
     suspend fun openStorage() = withContext(Dispatchers.IO) {
         writeMutex.withLock {
             if (storageOpened) return@withLock
+            // Resume private-history file cleanup before flows or workers can start using the store.
+            attachmentCleanup.drain(::attachmentIsReferenced)
             groups.discardInterruptedDownloadsLocked()
             attachmentStore.root.listFiles()?.filter { it.name.startsWith(GROUP_DRAFT_FILE_PREFIX) }?.forEach { candidate ->
                 val file = try { attachmentStore.resolveOwned(candidate.path) }
@@ -332,7 +339,7 @@ class DalappRepository internal constructor(
                 totalRequests = rows.size,
                 totalPromptTokens = rows.sumOf { it.promptTokens.toLong() },
                 totalCompletionTokens = rows.sumOf { it.completionTokens.toLong() },
-                totalCachedTokens = rows.sumOf { it.cachedPromptTokens.toLong() },
+                totalCachedTokens = rows.sumOf { it.reportedCacheTokens()?.toLong() ?: 0L },
                 totalReasoningTokens = rows.sumOf { it.reasoningTokens.toLong() },
             )
         }
@@ -347,7 +354,10 @@ class DalappRepository internal constructor(
     suspend fun loadReadingMarks() = local.positions()
 
     suspend fun saveReadingMark(mark: ReadingMark) = writeMutex.withLock {
-        if (convDao.findById(mark.owner) != null) local.save(mark)
+        if (convDao.ownsMessage(mark.owner, mark.messageId) &&
+            (mark.seenId == null || mark.seenId == mark.messageId || convDao.ownsMessage(mark.owner, mark.seenId))) {
+            local.save(mark)
+        }
     }
 
     suspend fun saveDraft(draft: LocalDraft) = writeMutex.withLock {
@@ -849,6 +859,37 @@ class DalappRepository internal constructor(
     }
 
     class HandoffInProgress : IllegalStateException()
+    class PrivateHistoryBusy : IllegalStateException()
+
+    /** [expectedLastId] is the last committed row of the private transcript; null means it was empty. */
+    suspend fun clearPrivateHistory(conversationId: String, expectedLastId: String?): Unit = withContext(Dispatchers.IO) {
+        writeMutex.withLock {
+            db.withTransaction {
+                if (assistants.find(conversationId) == null) throw HistoryChanged()
+                if (local.isRunning(conversationId) || versions.draft(conversationId) != null) throw PrivateHistoryBusy()
+                if (convDao.historyTailId(conversationId) != expectedLastId) throw HistoryChanged()
+                if (delegations.involves(conversationId)) throw HandoffInProgress()
+
+                // Read only file references, never replay or decode the old provider/tool payloads.
+                val current = convDao.historyAttachmentLists(conversationId).flatMap {
+                    AgentJson.decodeFromString<List<MessageAttachment>>(it)
+                }
+                val archived = versions.get(conversationId).flatMap { version ->
+                    version.payload?.let { AgentJson.parseToJsonElement(it).jsonObject["attachments"] }
+                        ?.let { AgentJson.decodeFromJsonElement<List<MessageAttachment>>(it) }.orEmpty()
+                }
+                val delivered = handoffDao.owned(conversationId).flatMap {
+                    AgentJson.decodeFromString<List<MessageAttachment>>(it.imagesJson)
+                }
+                attachmentCleanup.enqueue((current + archived + delivered).map { it.localPath })
+                handoffDao.forget(conversationId)
+                convDao.clearMessages(conversationId) // Reply versions follow their question's foreign key.
+                local.clearPosition(conversationId)
+                if (expectedLastId != null) convDao.touchConversation(conversationId, System.currentTimeMillis())
+            }
+            withContext(NonCancellable) { attachmentCleanup.drain(::attachmentIsReferenced) }
+        }
+    }
 
     suspend fun deleteMessage(conversationId: String, messageId: String) = writeMutex.withLock {
         check(assistants.find(conversationId) != null && !local.isRunning(conversationId)) { "Not an idle assistant" }
@@ -907,8 +948,14 @@ class DalappRepository internal constructor(
     }
 
     private suspend fun deleteUnreferencedAttachment(file: java.io.File) {
-        if (convDao.countAttachmentReferences(file.name) == 0 && versions.countAttachmentReferences(file.name) == 0 &&
-            local.countFileReferences(file.name) == 0 && handoffDao.countImageReferences(file.name) == 0) file.delete()
+        if (!attachmentIsReferenced(file.name)) file.delete()
+    }
+
+    private suspend fun attachmentIsReferenced(fileName: String): Boolean {
+        // Match the JSON-escaped name; a basename may occur in multiple assistant/group stores.
+        val encodedName = AgentJson.encodeToString(fileName).removeSurrounding("\"")
+        return convDao.countAttachmentReferences(encodedName) != 0 || versions.countAttachmentReferences(encodedName) != 0 ||
+            local.countFileReferences(encodedName) != 0 || handoffDao.countImageReferences(encodedName) != 0
     }
 
     suspend fun updateMessageTranslation(messageId: String, translation: String?) = writeMutex.withLock {

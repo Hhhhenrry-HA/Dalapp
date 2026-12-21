@@ -16,9 +16,10 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
     fun metadata(messages: List<AgentMessage> = emptyList()): HostHistoryReply = store.readHistory {
         val candidate = historyCandidate(id)?.question?.id
         val questions = (messages.filter { it.role == MessageRole.USER }.map { it.id } + listOfNotNull(candidate)).distinct()
+        val tail = historyTail(id)
         HostHistoryReply(historyEpoch(id), replaceableQuestion = candidate, versionQuestions = questions.filter { question ->
             historyVersions(id, question, Long.MAX_VALUE).isNotEmpty()
-        })
+        }, tail = tail)
     }
 
     fun search(req: HostRequest): HostReply {
@@ -38,15 +39,18 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
     fun request(current: HostAssistant, req: HostRequest, token: String,
         launch: (AgentMessage, HistoryOperation) -> HostReply, changed: () -> Unit): HostReply {
         val address = req.history ?: return error("INVALID")
-        if (address.messageId.length !in 1..160 || address.messageId.any(Char::isISOControl) ||
+        val clear = req.action == HostHistoryActions.CLEAR ||
+            (req.action == HostHistoryActions.DELETE_RECEIPT && address.messageId.isEmpty())
+        val target = if (clear) address.expectedTail else address.messageId
+        if (target.length !in 1..160 || target.any(Char::isISOControl) || (clear && address.messageId.isNotEmpty()) ||
             address.expectedTail.length > 160 || address.epoch.length > 40 || req.waitMillis != 0) return error("INVALID")
         val epoch = store.readHistory { historyEpoch(id) }
-        val op = HistoryOperation(req.action, address.messageId, address.epoch, address.expectedTail)
+        val op = HistoryOperation(req.action, target, address.epoch, address.expectedTail)
         when (req.action) {
             HostHistoryActions.DELETE_RECEIPT -> {
                 if (!validUuid(req.runId) || address.epoch.isBlank()) return error("INVALID")
                 val previous = store.readHistory { historyOperation(id, req.runId) } ?: return error("NOT_FOUND")
-                if (previous != op.copy(action = HostHistoryActions.DELETE)) return error("INVALID")
+                if (previous != op.copy(action = if (clear) HostHistoryActions.CLEAR else HostHistoryActions.DELETE)) return error("INVALID")
                 return HostReply(true, history = HostHistoryReply(epoch))
             }
             HostHistoryActions.LOCATE -> {
@@ -75,7 +79,7 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
                     hasEarlier = page.earlier, hasLater = page.later, history = HostHistoryReply(epoch))
             }
         }
-        if (req.action !in setOf(HostHistoryActions.DELETE, HostHistoryActions.RESUBMIT, HostHistoryActions.REGENERATE) ||
+        if (req.action !in setOf(HostHistoryActions.CLEAR, HostHistoryActions.DELETE, HostHistoryActions.RESUBMIT, HostHistoryActions.REGENERATE) ||
             !validUuid(req.runId) || address.epoch.isBlank() || req.upload != null || req.attachments.isNotEmpty() ||
             req.task != null || req.delegationTitle.isNotEmpty()) return error("INVALID")
         val text = req.text.trim()
@@ -84,7 +88,7 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
         } else if (req.text.isNotEmpty()) return error("INVALID")
         store.readHistory { historyOperation(id, req.runId) }?.let { previous ->
             if (previous != op) return error("INVALID")
-            if (req.action == HostHistoryActions.DELETE) return HostReply(true, history = metadata())
+            if (clear || req.action == HostHistoryActions.DELETE) return HostReply(true, history = metadata())
             val run = store.run(id, req.runId) ?: return error("NOT_FOUND")
             if (req.action == HostHistoryActions.RESUBMIT && text != run.question.content) return error("INVALID")
             return HostReply(true, run = current.active?.takeIf { it.id == req.runId } ?: run.state)
@@ -92,6 +96,16 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
         if (store.runState(id, req.runId) != null || store.groupKey(id, req.runId) != null) return error("INVALID")
         if (current.active != null) return error("BUSY")
         if (epoch != address.epoch) return error("STALE")
+        if (clear) {
+            if (current.pendingContinuations != 0) return error("DELEGATION_PENDING")
+            when (store.writeHistory { clearPrivateHistory(id, req.runId, op) }) {
+                ClearHistoryResult.STALE -> return error("STALE")
+                ClearHistoryResult.BUSY -> return error("BUSY")
+                ClearHistoryResult.CLEARED -> Unit
+            }
+            changed()
+            return HostReply(true, history = metadata())
+        }
         if (req.action == HostHistoryActions.DELETE) {
             val deleted = store.writeHistory {
                 if (!deletePrivateMessage(id, address.messageId)) return@writeHistory false

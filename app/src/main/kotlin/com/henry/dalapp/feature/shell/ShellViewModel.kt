@@ -45,12 +45,11 @@ class ShellViewModel(
     skills: SkillCatalog,
     mcp: McpToolbox,
     private val messages: UiMessages,
+    val updateChecker: UpdateChecker,
 ) : ViewModel() {
 
     /** 页面返回栈（Navigation 3）。只活在本次运行内。 */
     val navigator = AppNavigator()
-
-    val updateChecker: UpdateChecker = UpdateChecker(viewModelScope)
 
     val toast: StateFlow<String?> = messages.toast
 

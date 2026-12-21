@@ -48,7 +48,7 @@ internal object AnthropicAdapter : ProviderAdapter {
         val preset = request.preset
         val mode = ProviderProtocolRules.mode(preset, request.reasoningLevel)
         val thinking = ProviderProtocolRules.anthropicThinking(preset.model)
-        val caching = ProviderProtocolRules.family(preset.model) == ModelFamily.CLAUDE
+        val caching = ModelFamily.resolve(preset.model) == ModelFamily.CLAUDE
         val tools = if (preset.supportsTools) request.tools else emptyList()
 
         val maxTokens = preset.outputReserve(request.reasoningLevel)
@@ -286,11 +286,7 @@ internal object AnthropicAdapter : ProviderAdapter {
 
     internal class Accumulator : StreamAccumulator {
         private val blocks = sortedMapOf<Int, BlockState>()
-        private var inputTokens = 0
-        private var cacheReadTokens: Int? = null
-        private var cacheWriteTokens = 0
-        private var outputTokens = 0
-        private var sawUsage = false
+        private val usageFields = mutableMapOf<String, JsonElement>()
         private var stopReason: String? = null
 
         override fun accept(event: SseParser.SseEvent) {
@@ -324,12 +320,7 @@ internal object AnthropicAdapter : ProviderAdapter {
         }
 
         /** message_delta 的 usage 是累计值，出现的字段覆盖 message_start 的值。 */
-        private fun readUsage(u: JsonObject) {
-            u["input_tokens"].int()?.let { inputTokens = it; sawUsage = true }
-            u["cache_read_input_tokens"].int()?.let { cacheReadTokens = it; sawUsage = true }
-            u["cache_creation_input_tokens"].int()?.let { cacheWriteTokens = it; sawUsage = true }
-            u["output_tokens"].int()?.let { outputTokens = it; sawUsage = true }
-        }
+        private fun readUsage(u: JsonObject) { usageFields.putAll(u) }
 
         private fun text(): String = blocks.values.filter { it.type == "text" }.joinToString("") { it.text }
 
@@ -393,15 +384,7 @@ internal object AnthropicAdapter : ProviderAdapter {
                 val id = callId(index, state)
                 ToolCall(id = id, name = state.start["name"].str()!!, argumentsJson = inputs.getValue(index).toString(), providerId = id)
             }
-            val usage = if (sawUsage) {
-                TokenUsage(
-                    promptTokens = inputTokens + (cacheReadTokens ?: 0) + cacheWriteTokens,
-                    completionTokens = outputTokens,
-                    cachedPromptTokens = cacheReadTokens,
-                )
-            } else {
-                null
-            }
+            val usage = ProviderUsage.anthropic(usageFields)
             return LlmTurn(
                 text = text(),
                 thoughts = thoughts(),

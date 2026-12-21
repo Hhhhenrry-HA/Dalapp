@@ -25,8 +25,10 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import android.net.Uri
+import com.henry.dalapp.agent.ConversationUsage
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ReasoningLevel
+import com.henry.dalapp.storage.HostedClearReceipt
 import com.henry.dalapp.storage.HostedDraftStore
 import com.henry.dalapp.storage.uploadAttachments
 import kotlinx.coroutines.ensureActive
@@ -140,7 +142,9 @@ private data class HostedTranscript(val rows: List<AgentMessage>, val attachment
 private enum class HostedDialog { MODEL, EDIT, TASKS, DELETE, RELEASE }
 private enum class HostedCommand(val wire: String) {
     COMPACT(HOST_COMPACT_ACTION), RESUBMIT(HostHistoryActions.RESUBMIT), REGENERATE(HostHistoryActions.REGENERATE), REMOVE(HostHistoryActions.DELETE),
-    CANCEL("cancelContinuations"), SEND("send"), APPROVE("approve"), STOP("stop"), UPDATE("update"), DELETE("delete")
+    CLEAR(HostHistoryActions.CLEAR), CANCEL("cancelContinuations"), SEND("send"), APPROVE("approve"), STOP("stop"), UPDATE("update"), DELETE("delete");
+
+    val hasHistoryReceipt get() = this == REMOVE || this == CLEAR
 }
 
 private data class HostedPersona(val name: String, val identity: String, val soul: String)
@@ -202,7 +206,7 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
     var pending by mutableStateOf<HostedPending?>(null)
         private set
 
-    val actionable get() = verified && !working && !approvalInFlight && !deleted && pending == null
+    val actionable get() = outbox.ready && verified && !working && !approvalInFlight && !deleted && pending == null
     val manageable get() = actionable && assistant?.let { it.active == null } == true
 
     suspend fun observe() = coroutineScope {
@@ -210,7 +214,14 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
         try {
             if (!outbox.ready) {
                 try {
-                    outbox.load()?.let { run -> pending = HostedPending(HostedCommand.SEND, rpc("send").copy(runId = run, text = draft)) }
+                    val clear = outbox.load()
+                    pending = if (clear != null) {
+                        // Restored operations only look up the exact receipt; they never resend a clear.
+                        HostedPending(HostedCommand.CLEAR, rpc(HostHistoryActions.DELETE_RECEIPT).copy(runId = clear.operation,
+                            history = HostHistoryRequest(epoch = clear.epoch, expectedTail = clear.tail)))
+                    } else outbox.value.sending?.let { run ->
+                        HostedPending(HostedCommand.SEND, rpc("send").copy(runId = run, text = draft))
+                    }
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { actionIssue = R.string.host_draft_save_error }
             }
@@ -289,7 +300,7 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
             try {
                 // The snapshot used to enable controls must not predate a pending operation lookup.
                 val waiting = pending
-                val outcome = if (waiting?.command == HostedCommand.REMOVE) deleteReceipt(waiting.req)
+                val outcome = if (waiting != null && waiting.command.hasHistoryReceipt) deleteReceipt(waiting.req)
                     else waiting?.req?.runId?.takeIf(String::isNotEmpty)?.let { lookup(it) }
                 if (!currentRead(generation)) return
                 val reply = pages.tailRequest(rpc("chat"), latest, subscribe).exchange()
@@ -371,12 +382,12 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
         }
     }
 
-    private fun reconcile(item: HostedPending, outcome: Lookup?, assistant: HostAssistant) {
+    private suspend fun reconcile(item: HostedPending, outcome: Lookup?, assistant: HostAssistant) {
         val exactRun = outcome?.run
         val current = assistant.active?.takeIf { it.id == item.req.runId }
         val resolved = when (item.command) {
             HostedCommand.CANCEL -> assistant.pendingContinuations == 0
-            HostedCommand.REMOVE -> outcome?.removed == true
+            HostedCommand.REMOVE, HostedCommand.CLEAR -> outcome?.removed == true
             HostedCommand.COMPACT, HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.SEND -> exactRun != null || current != null
             HostedCommand.APPROVE -> current == null || (current.status != APPROVAL || current.approvalId != item.req.approvalId)
             HostedCommand.STOP -> current == null || exactRun?.let { it.status in finishedStatuses } == true
@@ -386,7 +397,7 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
         if (resolved) accept(item)
         else {
             val checked = when (item.command) {
-                HostedCommand.REMOVE -> outcome?.missing == true
+                HostedCommand.REMOVE, HostedCommand.CLEAR -> outcome?.missing == true
                 HostedCommand.COMPACT, HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.SEND -> outcome?.missing == true
                 HostedCommand.APPROVE, HostedCommand.STOP -> exactRun != null || outcome?.missing == true
                 HostedCommand.CANCEL, HostedCommand.UPDATE, HostedCommand.DELETE -> true
@@ -443,8 +454,23 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
     }
 
     fun release() {
-        if (!verified || pending?.releasable != true || working) return
-        pending?.takeIf { it.command == HostedCommand.SEND }?.let { outbox.resolve(it.req.runId, false) }
+        val item = pending?.takeIf { it.releasable } ?: return
+        if (!verified || working) return
+        if (item.command == HostedCommand.CLEAR) {
+            working = true
+            verified = false
+            cancelRead()
+            scope.launch {
+                try {
+                    outbox.resolveClear(item.req.runId)
+                    pending = null
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { actionIssue = R.string.host_clear_receipt_save_error }
+                finally { working = false; close(); wake.trySend(Unit) }
+            }
+            return
+        }
+        if (item.command == HostedCommand.SEND) outbox.resolve(item.req.runId, false)
         pending = null
         close()
         verified = false
@@ -453,11 +479,13 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
 
     fun send(model: HostedModel) {
         val assistant = this.assistant ?: return
-        if (!manageable || !editable || importing || (draft.isBlank() && attachments.isEmpty()) || model.id != assistant.modelId) return
+        val epoch = pages.epoch
+        if (!manageable || !editable || importing || epoch.isEmpty() || (draft.isBlank() && attachments.isEmpty()) || model.id != assistant.modelId) return
         val ids = attachments.map { it.id }
         val run = retryUpload?.takeIf { it.first == ids }?.second ?: UUID.randomUUID().toString()
         val req = rpc(HostedCommand.SEND.wire).copy(runId = run, text = draft,
-            modelId = assistant.modelId, mode = assistant.mode, modelGrant = model.grant)
+            modelId = assistant.modelId, mode = assistant.mode, modelGrant = model.grant,
+            history = HostHistoryRequest(epoch = epoch))
         submit(HostedCommand.SEND, req) {
             it.active == null && it.modelId == assistant.modelId && it.mode == assistant.mode &&
                 currentModel(it.modelId) == model
@@ -576,12 +604,22 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
         }
     }
 
-    suspend fun context(model: HostedModel) = checkNotNull(rpc(HOST_CONTEXT_ACTION).copy(modelId = model.id, modelGrant = model.grant).exchange().context)
+    fun clearHistory(epoch: String, expectedTail: String) {
+        if (!manageable || epoch.isEmpty() || expectedTail.isEmpty() || pages.epoch != epoch || pages.tail != expectedTail) return
+        val request = rpc(HostedCommand.CLEAR.wire).copy(runId = UUID.randomUUID().toString(),
+            history = HostHistoryRequest(epoch = epoch, expectedTail = expectedTail))
+        submit(HostedCommand.CLEAR, request) { it.active == null }
+    }
+
+    suspend fun context(model: HostedModel, revision: Long) = checkNotNull(
+        rpc(HOST_CONTEXT_ACTION).copy(modelId = model.id, modelGrant = model.grant, revision = revision).exchange().context,
+    )
 
     fun compact(model: HostedModel) {
         val a = assistant ?: return
+        val epoch = pages.epoch.takeIf(String::isNotEmpty) ?: return
         submit(HostedCommand.COMPACT, rpc(HOST_COMPACT_ACTION).copy(runId = UUID.randomUUID().toString(),
-            modelId = model.id, modelGrant = model.grant, revision = a.revision)) {
+            modelId = model.id, modelGrant = model.grant, revision = a.revision, history = HostHistoryRequest(epoch = epoch))) {
             it == a && it.active == null && it.modelId == model.id && currentModel(it.modelId) == model
         }
     }
@@ -659,6 +697,16 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
                 } finally { uploadProgress = null; uploading = null }
             }
             try {
+                if (command == HostedCommand.CLEAR) {
+                    val address = checkNotNull(req.history)
+                    try {
+                        outbox.markClear(HostedClearReceipt(req.runId, address.epoch, address.expectedTail))
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) {
+                        actionIssue = R.string.host_clear_receipt_save_error
+                        throw e // No mutation can be sent without its durable receipt address.
+                    }
+                }
                 val reply = item.req.exchange()
                 when (command) {
                     HostedCommand.COMPACT, HostedCommand.REGENERATE, HostedCommand.RESUBMIT, HostedCommand.SEND -> {
@@ -678,7 +726,14 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
                         check(matches(reply.assistants.single { it.id == key.assistantId }, req))
                         accept(item)
                     }
-                    HostedCommand.REMOVE -> { needsLatest = true; accept(item) }
+                    HostedCommand.REMOVE, HostedCommand.CLEAR -> {
+                        if (command == HostedCommand.CLEAR) {
+                            val history = checkNotNull(reply.history)
+                            check(history.epoch != req.history?.epoch)
+                        }
+                        needsLatest = true
+                        accept(item)
+                    }
                     HostedCommand.CANCEL -> accept(item)
                     HostedCommand.DELETE -> markDeleted()
                 }
@@ -688,6 +743,12 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
                 if (known == null) pending = item
                 else {
                     if (command == HostedCommand.SEND) outbox.resolve(req.runId, false)
+                    if (command == HostedCommand.CLEAR) {
+                        // The server explicitly rejected the write. If local cleanup fails, retain the address.
+                        try { outbox.resolveClear(req.runId) }
+                        catch (failure: CancellationException) { pending = item; throw failure }
+                        catch (_: Exception) { pending = item }
+                    }
                     actionIssue = known
                     if (e.code == "MODEL_UNAVAILABLE") rosterNeeded = true
                 }
@@ -713,13 +774,34 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
         pages = pages.copy(head = head.copy(assistant = head.assistant.copy(active = run)))
     }
 
-    private fun accept(item: HostedPending) {
+    private suspend fun accept(item: HostedPending) {
+        if (item.command == HostedCommand.CLEAR) {
+            // Keep the durable address until the server receipt and local eviction both succeeded.
+            try {
+                fleet.evictHostedMedia(HostedId(key.serverId, key.assistantId))
+                outbox.resolveClear(item.req.runId)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                pending = item.copy(releasable = false)
+                actionIssue = R.string.host_clear_cache_cleanup_error
+                return
+            }
+            if (actionIssue == R.string.host_clear_cache_cleanup_error) actionIssue = null
+        }
         pending = null
         if (dialog == HostedDialog.RELEASE) {
             dialog = dialogBeforeRelease
             dialogBeforeRelease = null
         }
         when (item.command) {
+            HostedCommand.CLEAR -> {
+                searchTarget = null
+                positions.forget(key.assistantId)
+                positions.openLatest = key.assistantId
+                compactionId = null
+                compactionResult = null
+                retryUpload = null
+            }
             HostedCommand.COMPACT -> compactionId = item.req.runId
             HostedCommand.RESUBMIT -> { afterResubmit?.invoke(); afterResubmit = null }
             HostedCommand.SEND -> outbox.resolve(item.req.runId, true)
@@ -765,6 +847,7 @@ private fun actionFailure(code: String) = when (code) {
     "AUTH", "UNSUPPORTED", "OUTDATED" -> readIssue(code)
     "FILE_UNAVAILABLE", "FILE_LIMIT" -> R.string.host_upload_failed
     "BUSY" -> R.string.hosted_chat_busy
+    "DELEGATION_PENDING" -> R.string.context_clear_handoff
     "NO_COMPACTION" -> R.string.host_no_compaction
     "INVALID" -> R.string.hosted_chat_invalid
     "MODEL_UNAVAILABLE" -> R.string.hosted_chat_model_missing
@@ -823,19 +906,43 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
             { searching = false; session.locate(it) }, { searching = false })
         return
     }
-    var usage by remember(session, model, assistant?.revision, pages.epoch, pages.last, run?.id) { mutableStateOf<HostContext?>(null) }
-    val androidContext = androidx.compose.ui.platform.LocalContext.current
-    var contextOpen by remember(session, model) { mutableStateOf(false) }
-    LaunchedEffect(session, model, assistant?.revision, pages.epoch, pages.last, run?.id, session.verified) {
-        if (model != null && session.verified) {
-            try { usage = session.context(model) }
-            catch (e: CancellationException) { throw e }
-            catch (_: Exception) { usage = null; contextOpen = false }
+    val revision = assistant?.revision
+    var sample by remember(session, model, revision, pages.epoch, pages.tail, run?.id, run?.status) {
+        mutableStateOf<HostContext?>(null)
+    }
+    var receipts by remember(session, pages.epoch, pages.tail) { mutableStateOf(ConversationUsage()) }
+    var contextOpen by remember(session) { mutableStateOf(false) }
+    LaunchedEffect(session, model, revision, pages.epoch, pages.tail, run?.id, run?.status, session.verified) {
+        if (model != null && revision != null && session.verified) {
+            try {
+                val value = session.context(model, revision)
+                sample = value
+                receipts = ConversationUsage(value.lastInput, value.cache)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { sample = null }
         }
     }
-    if (contextOpen && model != null) usage?.let { info ->
-        HostedContextSheet(info, model, run, { contextOpen = false; session.compact(model) },
-            { contextOpen = false; run?.let(session::stop) }, { contextOpen = false })
+    val reasoning = if (assistant != null && model != null)
+        assistant.effectiveReasoning(model.reasoningLevel, model.supportsReasoning) else ReasoningLevel.OFF
+    val inputPreset = model?.draftPreset?.copy(reasoningLevel = reasoning)
+    val draftCost = remember(inputPreset, session.draft, session.attachments) {
+        draftInputCost(inputPreset, session.draft, session.attachments, hosted = true)
+    }
+    val emptyHistory = session.verified && pages.epoch.isNotEmpty() && pages.tail.isEmpty() && run == null
+    val hasDraft = session.draft.isNotBlank() || session.attachments.isNotEmpty()
+    val usage = sample.toContextUsage().withDraft(draftCost, emptyHistory && !hasDraft)
+    if (contextOpen) {
+        val clear = assistant?.let {
+            val epoch = pages.epoch
+            val tail = pages.tail
+            ClearHistoryAction(it.id, it.name, tail, epoch, enabled = session.manageable && epoch.isNotEmpty()) {
+                contextOpen = false
+                session.clearHistory(epoch, tail)
+            }
+        }
+        HostedContextSheet(sample, usage, receipts, model, run, clear,
+            onCompact = { contextOpen = false; model?.let(session::compact) },
+            onStop = { contextOpen = false; run?.let(session::stop) }, onDismiss = { contextOpen = false })
     }
     var showLogs by remember(session) { mutableStateOf(false) }
     if (showLogs) key(session) { CommunicationsDialog(session::received, session::communication) { showLogs = false } }
@@ -910,12 +1017,9 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                 }
                 HostedComposer(session, model, run?.takeIf { it.groupId.isEmpty() }, compact, editorLines,
                     speech, onSpeech, onSkills,
-                    reasoningLevel = if (assistant != null && model != null) assistant.effectiveReasoning(model.reasoningLevel, model.supportsReasoning) else ReasoningLevel.OFF,
+                    reasoningLevel = reasoning,
                     supportsReasoning = model?.supportsReasoning == true, onSetReasoning = if (session.manageable) session::setReasoning else null,
-                    context = ComposerContext(usage.toContextUsage(), usage?.limit ?: 0, usage?.trigger) {
-                        if (usage != null) contextOpen = true
-                        else android.widget.Toast.makeText(androidContext, R.string.host_context_failed, android.widget.Toast.LENGTH_SHORT).show()
-                    },
+                    context = ComposerContext(usage, sample?.limit ?: 0, sample?.trigger) { contextOpen = true },
                     captureAction = systemDraft?.action, captureRequestId = systemDraft?.takeIf { it.action != "compose" }?.id,
                     onCaptureConsumed = { systemDraft?.let { onSystemDraftConsumed(it.id) } },
                 )
@@ -1083,7 +1187,9 @@ private fun HostedPendingNotice(session: HostedSession) {
         session.working -> GeneratingIndicator(stringResource(R.string.hosted_chat_working))
         pending?.stopping == true -> ChatNotice(stringResource(R.string.hosted_chat_stopping), false)
         pending != null -> {
-            ChatNotice(stringResource(R.string.hosted_chat_unknown), false)
+            if (session.actionIssue != R.string.host_clear_cache_cleanup_error) {
+                ChatNotice(stringResource(R.string.hosted_chat_unknown), false)
+            }
             if (pending.releasable && session.verified) TextButton(onClick = { session.show(HostedDialog.RELEASE) }) {
                 Text(stringResource(R.string.hosted_chat_release))
             }

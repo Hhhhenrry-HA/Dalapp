@@ -3,7 +3,7 @@
     <string name="context_title">上下文用量</string>
     <string name="context_percent">%1$d%%</string>
     <string name="context_usage_percent">估算上下文占用 %1$d%%</string>
-    <string name="context_last_input_percent">上次请求输入占用 %1$d%%（实测）</string>
+    <string name="context_measured_percent">上下文占用 %1$d%%</string>
     <string name="context_usage_unavailable">暂时无法获取上下文用量</string>
     <string name="context_usage_pending">正在计算上下文用量…</string>
     <string name="context_usage_processing">上下文占用，正在压缩</string>
@@ -30,7 +30,14 @@
     <string name="composer_voice_input">语音输入</string>
     <string name="composer_voice_settings">语音设置</string>
     <string name="context_usage">预计输入 %1$s / %2$s（%3$d%%）</string>
-    <string name="context_last_input_usage">上次输入 %1$s / %2$s（%3$d%%，实测）</string>
+    <string name="context_measured_usage">当前输入 %1$s / %2$s（%3$d%%）</string>
+    <string name="context_last_input">上次实际输入　%1$s</string>
+    <string name="context_remaining">剩余可用　%1$s</string>
+    <string name="context_clear">清空聊天记录</string>
+    <string name="context_clear_title">清空与%1$s的聊天记录？</string>
+    <string name="context_clear_body">将永久删除全部私聊消息、旧回复、压缩摘要和仅用于这段聊天的附件，并重置对话用量。\n\n助手设定、长期记忆、工作区、定时任务和群聊都会保留。</string>
+    <string name="context_clear_confirm">清空记录</string>
+    <string name="context_clear_handoff">委托尚未结束，请等待回执后再清空。</string>
     <string name="context_cache_last">上次缓存命中</string>
     <string name="context_cache_total">累计缓存命中</string>
     <string name="context_cache_counts">%1$s / %2$s</string>

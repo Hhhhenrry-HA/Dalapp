@@ -37,6 +37,10 @@ data class HostedDraft(
     fun clearContent() = HostedDraft(completedShares = completedShares)
 }
 
+/** Only the immutable address needed to look up a clear receipt after process death. */
+@Serializable
+data class HostedClearReceipt(val operation: String, val epoch: String, val tail: String)
+
 private const val MAX_SHARE_RECEIPTS = 16
 
 class HostedShareCapacityException : IOException()
@@ -45,6 +49,7 @@ class HostedDraftStore(context: Context, owner: HostedId) {
     private val dir = context.noBackupFilesDir.resolve("hosted-drafts/${owner.server}/${owner.assistant}")
     private val root = dir.resolve("files")
     private val state = AtomicFile(dir.resolve("draft.json"))
+    private val clear = AtomicFile(dir.resolve("pending-clear.json"))
     private val lock = Mutex()
     private val resolver = context.applicationContext.contentResolver
     val importer by lazy { AttachmentImporter(resolver, AttachmentStore(root)) }
@@ -116,17 +121,41 @@ class HostedDraftStore(context: Context, owner: HostedId) {
 
     suspend fun save(draft: HostedDraft) = withContext(Dispatchers.IO) { lock.withLock { write(draft) } }
 
-    private fun write(draft: HostedDraft) {
+    suspend fun pendingClear(): HostedClearReceipt? = withContext(Dispatchers.IO) {
+        lock.withLock { readClear() }
+    }
+
+    suspend fun markClear(receipt: HostedClearReceipt) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            check(readClear() == null && readDraft().sending == null)
+            write(clear, Json.encodeToString<HostedClearReceipt?>(receipt).encodeToByteArray())
+        }
+    }
+
+    suspend fun resolveClear(operation: String) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val receipt = readClear() ?: return@withLock
+            check(receipt.operation == operation)
+            // Write a null marker atomically; AtomicFile.delete() does not report partial failure.
+            write(clear, Json.encodeToString<HostedClearReceipt?>(null).encodeToByteArray())
+        }
+    }
+
+    private fun readClear(): HostedClearReceipt? = try { Json.decodeFromString<HostedClearReceipt?>(clear.readFully().decodeToString()) }
+    catch (e: java.io.FileNotFoundException) { if (clear.baseFile.exists()) throw e else null }
+
+    private fun write(draft: HostedDraft) = write(state, Json.encodeToString<HostedDraft>(draft).encodeToByteArray())
+
+    private fun write(file: AtomicFile, data: ByteArray) {
         check(dir.isDirectory || dir.mkdirs())
-        val data = Json.encodeToString<HostedDraft>(draft).encodeToByteArray()
-        val out = state.startWrite()
+        val out = file.startWrite()
         try {
             out.write(data)
             out.fd.sync()
-            state.finishWrite(out)
-        } catch (e: Throwable) { state.failWrite(out); throw e }
-        val saved = try { state.readFully() } catch (e: IOException) { throw CommitUnverified(e) }
-        if (!saved.contentEquals(data)) throw IOException("Cannot commit hosted draft")
+            file.finishWrite(out)
+        } catch (e: Throwable) { file.failWrite(out); throw e }
+        val saved = try { file.readFully() } catch (e: IOException) { throw CommitUnverified(e) }
+        if (!saved.contentEquals(data)) throw IOException("Cannot commit hosted outbox")
     }
 
     private class CommitUnverified(cause: IOException) : IOException("Cannot verify hosted draft", cause)

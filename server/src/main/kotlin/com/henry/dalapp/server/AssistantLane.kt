@@ -42,6 +42,8 @@ internal class AssistantLane(
     private val mutex = Mutex()
     private val tasks = ServerTasks(id, store, sharing)
     private val changes = MutableStateFlow(UUID.randomUUID().toString())
+    // Accessed under the lane mutex. Stream drafts only wake transcript subscribers.
+    private var contextRevision = 0L
     @Volatile var view: HostAssistant? = profile
         private set
     private var job: Job? = null
@@ -67,7 +69,11 @@ internal class AssistantLane(
     private var pending: CompletableDeferred<Boolean>? = null
     @Volatile private var draft: AgentMessage? = null
 
-    private fun changed() { changes.value = UUID.randomUUID().toString() }
+    private fun transcriptChanged() { changes.value = UUID.randomUUID().toString() }
+    private fun changed() {
+        contextRevision++
+        transcriptChanged()
+    }
     private fun publish(next: HostAssistant?) {
         view = next
         changed()
@@ -258,7 +264,7 @@ internal class AssistantLane(
     private fun HostAssistant.applyReasoning(preset: ModelPreset) =
         preset.copy(reasoningLevel = effectiveReasoning(preset.reasoningLevel, preset.supportsReasoning))
 
-    private data class ContextSnapshot(val assistant: HostAssistant, val config: ServerConfig, val model: ModelPreset, val change: String)
+    private data class ContextSnapshot(val assistant: HostAssistant, val config: ServerConfig, val model: ModelPreset, val revision: Long)
 
     private suspend fun context(req: HostRequest): HostReply {
         val snapshot = mutex.withLock {
@@ -267,18 +273,16 @@ internal class AssistantLane(
             if (assistant.modelId != req.modelId || req.modelGrant == null || config.grant(req.modelId) != req.modelGrant ||
                 (req.revision != 0L && req.revision != assistant.revision)) return error("STALE")
             val model = config.preset(req.modelId) ?: return error("MODEL_UNAVAILABLE")
-            ContextSnapshot(assistant, config, assistant.applyReasoning(model), changes.value)
+            ContextSnapshot(assistant, config, assistant.applyReasoning(model), contextRevision)
         }
-        val (assistant, config, model, change) = snapshot
+        val (assistant, config, model, revision) = snapshot
         // Never hold the lane over MCP discovery or disk reads. No chat, summary or tool execution here.
         val value = try {
-            withTimeoutOrNull(6_000) {
-                turn.context(assistant, config, model, store.history(id, ""), ServerHandoffs(assistant, lanes, store, sharing))
-            }
+            turn.context(assistant, config, model, store.history(id, ""), ServerHandoffs(assistant, lanes, store, sharing))
         } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
         return mutex.withLock {
             val latest = currentView() ?: return error("NOT_FOUND")
-            if (changes.value != change || sharing.config !== config) return error("STALE")
+            if (contextRevision != revision || sharing.config !== config) return error("STALE")
             HostReply(true, context = value?.copy(canCompact = value.canCompact && latest.active == null)
                 ?: com.henry.dalapp.host.HostContext(null, ContextBudget.inputLimit(model),
                     ContextBudget.trigger(model, ContextBudget.DEFAULT_THRESHOLD), false))
@@ -289,6 +293,7 @@ internal class AssistantLane(
         if (!validUuid(req.runId) || req.text.isNotEmpty() || req.modelGrant == null) return error("INVALID")
         if (store.groupKey(id, req.runId) != null || store.hasHistoryOperation(id, req.runId)) return error("INVALID")
         store.runState(id, req.runId)?.let { return if (it.compacting) HostReply(true, run = it) else error("INVALID") }
+        if ((req.history?.epoch ?: HISTORY_INITIAL) != store.readHistory { historyEpoch(id) }) return error("STALE")
         if (current.active != null) return error("BUSY")
         if (current.modelId != req.modelId || current.revision != req.revision) return error("STALE")
         val config = sharing.config
@@ -385,6 +390,7 @@ internal class AssistantLane(
             }
             return HostReply(true, run = current.active?.takeIf { it.id == req.runId } ?: previous.state)
         }
+        if (source == null && (req.history?.epoch ?: HISTORY_INITIAL) != store.readHistory { historyEpoch(id) }) return error("STALE")
         if (current.active != null) return error("BUSY")
         if (current.modelId != req.modelId || current.mode != req.mode ||
             req.revision != 0L && req.revision != current.revision) return error("STALE")
@@ -582,7 +588,7 @@ internal class AssistantLane(
             mutex.withLock { currentCoroutineContext().ensureActive() } // Admission has published the job and lease.
             val produced = turn.run(profile, config, model, admitted, handoffs, { mutex.withLock { cancelContinuations() } }, approvals, { toolStarted = true }, { stream ->
                 draft = stream
-                if (admitted.taskId.isEmpty()) changed()
+                if (admitted.taskId.isEmpty()) transcriptChanged()
             }, group) { message ->
                 // Do not discard a receipt just because stop arrived between execution and commit.
                 withContext(NonCancellable) {

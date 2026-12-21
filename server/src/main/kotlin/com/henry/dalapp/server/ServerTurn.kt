@@ -15,6 +15,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -62,6 +63,7 @@ internal class ServerTurn(
             val compression = compaction(mediaAdapter, model)
             AgentRunner(mediaAdapter).run(model, input.systemPrompt, history, registry, assistant.mode, approvals,
                 conversationId = input.conversationId,
+                contextRevisions = if (run.journal.isEmpty() && group == null) emptyMap() else null,
                 beforeRequest = { request ->
                     if (group == null) compression.prepareRequest(request, commit) else group.prepare(request, compression, commit)
                 },
@@ -83,11 +85,18 @@ internal class ServerTurn(
         assistant: HostAssistant, config: ServerConfig, model: ModelPreset, history: List<AgentMessage>, handoffs: ServerHandoffs,
     ): com.henry.dalapp.host.HostContext {
         val run = com.henry.dalapp.host.HostRun("", ServerEngine.RUNNING)
-        val estimate = withInput(assistant, config, model, run, history, handoffs, { false }, null) { input, _, _ ->
-            ContextTokens.estimate(input)
-        }
-        return com.henry.dalapp.host.HostContext(estimate, ContextBudget.inputLimit(model),
-            ContextBudget.trigger(model, ContextBudget.DEFAULT_THRESHOLD), ContextBudget.canCompact(history, model) && assistant.active == null)
+        val receipts = conversationUsage(history)
+        // The idle estimate excludes the attachment reader; the composer prices it with its draft.
+        val estimate = try {
+            withTimeoutOrNull(6_000) {
+                withInput(assistant, config, model, run, history, handoffs, { false }, null) { input, _, _ ->
+                    ContextProjection.project(input)
+                }
+            }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        return com.henry.dalapp.host.HostContext(estimate?.tokens, ContextBudget.inputLimit(model),
+            ContextBudget.trigger(model, ContextBudget.DEFAULT_THRESHOLD), estimate != null && ContextBudget.canCompact(history, model),
+            receipts.lastInput, estimate?.source == InputSource.REPORTED, receipts.cache)
     }
 
     suspend fun compact(

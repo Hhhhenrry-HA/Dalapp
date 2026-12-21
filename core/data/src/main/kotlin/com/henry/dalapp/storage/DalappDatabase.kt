@@ -11,13 +11,21 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.Upsert
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.henry.dalapp.tasks.TaskDao
 import com.henry.dalapp.tasks.TaskRow
 import com.henry.dalapp.tasks.TaskRunRow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
-internal const val DATABASE_VERSION = SERVICE_SPLIT_VERSION
+internal const val DATABASE_VERSION = 13
+
+private val ADD_ATTACHMENT_CLEANUP = object : Migration(SERVICE_SPLIT_VERSION, DATABASE_VERSION) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE `pending_attachment_deletes` (`fileName` TEXT NOT NULL PRIMARY KEY)")
+    }
+}
 
 data class GroupJournalHead(val id: String, val lastMessageId: String?)
 
@@ -98,6 +106,15 @@ interface ConversationDao {
 
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY position ASC")
     suspend fun getMessages(conversationId: String): List<MessageEntity>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE conversationId = :owner AND id = :messageId)")
+    suspend fun ownsMessage(owner: String, messageId: String): Boolean
+
+    @Query("SELECT id FROM messages WHERE conversationId = :conversationId ORDER BY position DESC LIMIT 1")
+    suspend fun historyTailId(conversationId: String): String?
+
+    @Query("SELECT attachmentsJson FROM messages WHERE conversationId = :conversationId AND attachmentsJson <> '[]'")
+    suspend fun historyAttachmentLists(conversationId: String): List<String>
 
     @Query("""
         SELECT * FROM messages WHERE conversationId = :id AND position >= (
@@ -324,7 +341,7 @@ interface MemoryDao {
         RequestLogEntity::class,
         MemoryDocEntity::class,
         MemoryDocFtsEntity::class,
-        DraftRow::class, ReadingMark::class, InflightRow::class,
+        DraftRow::class, ReadingMark::class, InflightRow::class, PendingAttachmentDelete::class,
         ReplyVersionRow::class, ReplyVersionMessageRow::class,
         TaskRow::class, TaskRunRow::class,
         AssistantRow::class, AssistantHomeRow::class, DelegationRow::class,
@@ -334,6 +351,7 @@ interface MemoryDao {
 )
 abstract class DalappDatabase : RoomDatabase() {
     internal abstract fun localChatDao(): LocalChatDao
+    internal abstract fun attachmentCleanupDao(): AttachmentCleanupDao
     internal abstract fun replyVersionDao(): ReplyVersionDao
     internal abstract fun taskDao(): TaskDao
     internal abstract fun assistantDao(): AssistantDao
@@ -345,7 +363,7 @@ abstract class DalappDatabase : RoomDatabase() {
     companion object {
         internal fun build(context: Context, services: ServiceDatabase): DalappDatabase = Room.databaseBuilder(
             context.applicationContext, DalappDatabase::class.java, "dalapp.db",
-        ).addMigrations(SplitServices(services))
+        ).addMigrations(SplitServices(services), ADD_ATTACHMENT_CLEANUP)
             // Only the incompatible pre-assistant-grants schema may reset, after its services are safe.
             .openHelperFactory(legacyServiceTransfer(services))
             .fallbackToDestructiveMigrationFrom(true, LEGACY_RESET_VERSION)

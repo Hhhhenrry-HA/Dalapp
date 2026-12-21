@@ -46,7 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.BuildConfig
 import com.henry.dalapp.ui.markdown.MarkdownText
-import java.io.File
+import android.net.Uri
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -62,9 +62,25 @@ internal fun ForegroundUpdates(checker: UpdateChecker, modifier: Modifier = Modi
     val host = remember { SnackbarHostState() }
     var opened by rememberSaveable { mutableStateOf<String?>(null) }
     val prefs = remember(context) { context.getSharedPreferences("update_notices", android.content.Context.MODE_PRIVATE) }
+    var notified by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(checker, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             launch { checker.checkWhileForeground() }
+            launch { checker.observeDownload() }
+            launch {
+                checker.installState.collectLatest { state ->
+                    if (state !is UpdateInstallState.ReadyToInstall || notified == state.uri.toString()) return@collectLatest
+                    val choice = host.showSnackbar("更新已下载", actionLabel = "安装", withDismissAction = true,
+                        duration = SnackbarDuration.Long)
+                    notified = state.uri.toString()
+                    if (choice == SnackbarResult.ActionPerformed) {
+                        if (!context.packageManager.canRequestPackageInstalls()) {
+                            opened = (checker.checkState.value as? UpdateCheckState.Available)?.info?.version
+                        }
+                        checker.installApk(context, state.uri)
+                    }
+                }
+            }
             checker.announcement.collectLatest { version ->
                 if (version == null || prefs.getString("shown", null) == version) return@collectLatest
                 val choice = host.showSnackbar(
@@ -81,7 +97,7 @@ internal fun ForegroundUpdates(checker: UpdateChecker, modifier: Modifier = Modi
     val info = (state as? UpdateCheckState.Available)?.info
     if (info != null && info.version == opened) {
         val install by checker.installState.collectAsStateWithLifecycle()
-        UpdateConfirmDialog(info, install, { checker.startInAppUpdate(context, it) },
+        UpdateConfirmDialog(info, install, checker::startInAppUpdate,
             { checker.installApk(context, it) }, checker::cancelDownload) { opened = null }
     }
 }
@@ -93,19 +109,20 @@ fun SettingsUpdateFooter(
     installState: UpdateInstallState,
     onCheckUpdate: () -> Unit,
     onStartUpdate: (UpdateDownload) -> Unit,
-    onInstallReady: (File) -> Unit,
+    onInstallReady: (Uri) -> Unit,
     onCancelDownload: () -> Unit,
     compact: Boolean = false,
 ) {
     val info = (checkState as? UpdateCheckState.Available)?.info
-    var showDialog by remember { mutableStateOf(false) }
+    var showDialog by rememberSaveable { mutableStateOf(false) }
     val status = when (checkState) {
         UpdateCheckState.Idle -> "检查更新"
         UpdateCheckState.Checking -> "正在检查更新…"
         is UpdateCheckState.UpToDate -> "已是最新版本"
         is UpdateCheckState.Failed -> "检查失败，点此重试"
         is UpdateCheckState.Available -> when (installState) {
-            is UpdateInstallState.Downloading -> installState.progress?.let { "下载中 ${(it * 100).toInt()}%" } ?: "下载中"
+            is UpdateInstallState.Downloading -> if (installState.waiting) "等待下载" else
+                installState.progress?.let { "下载中 ${(it * 100).toInt()}%" } ?: "下载中"
             is UpdateInstallState.ReadyToInstall -> "安装更新"
             is UpdateInstallState.Failed -> "下载失败，点此重试"
             UpdateInstallState.Idle -> "查看新版本 v${checkState.info.version}"
@@ -121,7 +138,7 @@ fun SettingsUpdateFooter(
         ) {
             Icon(Icons.Rounded.Refresh, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurface)
             BadgedBox(badge = { if (info != null) Badge() }) {
-                Text("更新", Modifier.padding(start = 8.dp, end = 4.dp), color = MaterialTheme.colorScheme.onSurface)
+                Text(if (installState is UpdateInstallState.Idle) "更新" else status, Modifier.padding(start = 8.dp, end = 4.dp), color = MaterialTheme.colorScheme.onSurface)
             }
         }
         if (showDialog && info == null) {
@@ -167,7 +184,7 @@ private fun UpdateConfirmDialog(
     info: UpdateInfo,
     installState: UpdateInstallState,
     onStartUpdate: (UpdateDownload) -> Unit,
-    onInstallReady: (File) -> Unit,
+    onInstallReady: (Uri) -> Unit,
     onCancelDownload: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -218,7 +235,7 @@ private fun UpdateConfirmDialog(
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             val pctText = installState.progress?.let { "${(it * 100).toInt()}%" } ?: "…"
                             Text(
-                                text = "正在下载 ${installState.fileName} ($pctText)",
+                                text = if (installState.waiting) "系统已暂停下载，等待自动恢复（$pctText）" else "正在下载 ${installState.fileName} ($pctText)",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -235,7 +252,7 @@ private fun UpdateConfirmDialog(
 
                     is UpdateInstallState.ReadyToInstall -> {
                         Text(
-                            text = "安装包已就绪，点击下方按钮即可覆盖升级。",
+                            text = "${installState.fileName} 已下载，点击下方按钮安装。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -260,7 +277,9 @@ private fun UpdateConfirmDialog(
                     }
                 }
 
-                if (info.downloads.size > 1 && installState !is UpdateInstallState.Downloading) {
+                if (installState is UpdateInstallState.ReadyToInstall) {
+                    TextButton(onClick = onCancelDownload) { Text("移除安装包") }
+                } else if (info.downloads.size > 1 && installState !is UpdateInstallState.Downloading) {
                     TextButton(onClick = { showAllPackages = !showAllPackages }) {
                         Text(if (showAllPackages) "收起其它安装包" else "选择其它安装包（${info.downloads.size}）")
                     }
@@ -303,7 +322,7 @@ private fun UpdateConfirmDialog(
                 }
 
                 is UpdateInstallState.ReadyToInstall -> {
-                    Button(onClick = { onInstallReady(installState.file) }) { Text("立即安装") }
+                    Button(onClick = { onInstallReady(installState.uri) }) { Text("立即安装") }
                 }
 
                 else -> {

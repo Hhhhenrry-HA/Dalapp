@@ -309,6 +309,17 @@ class ImageGenProtocolTest {
         }
     }
 
+    @Test fun signaturesRequireCompleteHeadersAndTheCorrectRiffForm() {
+        for (bytes in listOf(validPng.copyOf(7), validJpeg.copyOf(2), validWebp.copyOf(11),
+            "RIFF1234WAVE".encodeToByteArray(), "xxxx1234WEBP".encodeToByteArray())) {
+            assertEquals(null, ImageFileFormat.detect(bytes))
+        }
+        assertEquals(ImageFileFormat.WEBP, ImageFileFormat.detect("RIFF1234WEBP".encodeToByteArray()))
+        org.junit.Assert.assertThrows(IOException::class.java) {
+            ImageGenClient.detectAndVerifyImageType(validWebp, "png")
+        }
+    }
+
     private fun buildMinimalGif(frames: Int): ByteArray {
         val out = ByteArrayOutputStream()
         out.write("GIF89a".toByteArray(Charsets.ISO_8859_1))

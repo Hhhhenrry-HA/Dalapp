@@ -88,6 +88,67 @@ class ProviderAdapterProtocolTest {
         assertEquals(75, responses(""", "input_tokens_details":{"cached_tokens":75}""")?.cachedPromptTokens)
         assertEquals(64, gemini(""", "cachedContentTokenCount":64""")?.cachedPromptTokens)
         assertEquals(0, claude(""", "cache_read_input_tokens":0""")?.cachedPromptTokens)
+        assertEquals(TokenUsage(promptTokens = 100), claude(""", "cache_read_input_tokens":null"""))
+    }
+
+    @Test
+    fun mixedRelayUsageReadsOnlyTheRequestedProtocolAndPreservesZero() {
+        fun receipt(chatCached: Int, responsesCached: Int, deepSeekCached: Int) = """{
+            "prompt_tokens":500,"completion_tokens":10,"prompt_cache_hit_tokens":$deepSeekCached,
+            "prompt_tokens_details":{"cached_tokens":$chatCached},
+            "input_tokens":1000,"output_tokens":50,"input_tokens_details":{"cached_tokens":$responsesCached}
+        }"""
+        fun responses(report: String) = feed(OpenAiResponsesAdapter.Accumulator(),
+            """{"type":"response.completed","response":{"status":"completed","usage":$report}}""").usage
+        fun chat(modelId: String, report: String) = feed(
+            OpenAiChatAdapter.newAccumulator(request(preset(ProviderType.OPENAI_COMPATIBLE, modelId), emptyList())),
+            """{"choices":[],"usage":$report}""").usage
+
+        val mixed = receipt(0, 800, 450)
+        assertEquals(TokenUsage(1000, 50, 800), responses(mixed))
+        assertEquals(TokenUsage(500, 10, 0), chat("relay/gpt-5", mixed))
+        assertEquals(TokenUsage(500, 10, 450), chat("openai/DeepSeek-v4-flash", mixed))
+        val explicitZero = receipt(480, 0, 0)
+        assertEquals(TokenUsage(1000, 50, 0), responses(explicitZero))
+        assertEquals(TokenUsage(500, 10, 0), chat("openai/DeepSeek-v4-flash", explicitZero))
+        assertEquals(TokenUsage(500, 10, 480), chat("relay/gpt-5", explicitZero))
+        assertEquals(TokenUsage(500, 10, 73), chat("openai/DeepSeek-v4-flash", receipt(73, 800, 501)))
+        assertEquals(TokenUsage(500, 10, 73), chat("relay/gpt-6-astra", receipt(501, 800, 73)))
+        assertEquals(TokenUsage(500, 10, 480), chat("deepseek/relay/gpt-6-astra", explicitZero))
+        assertEquals(TokenUsage(500, 10, 0), chat("openai/DeepSeek-v4-flash", receipt(0, 800, 501)))
+        assertEquals(TokenUsage(500, 10), chat("relay/DeepSeek-v4-flash", receipt(501, 800, 501)))
+        assertEquals(TokenUsage(1000, 50), responses(receipt(73, 1001, 73)))
+        assertNull(responses("""{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":80}}"""))
+        assertEquals(TokenUsage(100, 5), responses("""{"input_tokens":100,"output_tokens":5,"prompt_cache_hit_tokens":80}"""))
+        assertEquals(TokenUsage(100, 5, 70), chat("relay/deepseek-v4",
+            """{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":70}}"""))
+    }
+
+    @Test
+    fun invalidCacheAndInputCountsCannotBecomeMeasuredUsage() {
+        for (invalid in listOf("-1", "101", "1.5", "2147483648", "\"73\"")) {
+            val result = feed(OpenAiResponsesAdapter.Accumulator(),
+                """{"type":"response.completed","response":{"status":"completed","usage":{
+                    "input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":$invalid}
+                }}}""").usage
+            assertEquals(TokenUsage(100, 5), result)
+        }
+        val invalidInput = feed(OpenAiChatAdapter.Accumulator(),
+            """{"choices":[],"usage":{"prompt_tokens":-1,"completion_tokens":3,"prompt_cache_hit_tokens":0}}""").usage
+        assertEquals(TokenUsage(completionTokens = 3), invalidInput)
+        val overflow = feed(AnthropicAdapter.Accumulator(),
+            """{"type":"message_start","message":{"usage":{"input_tokens":2147483647,"cache_read_input_tokens":1}}}""",
+            """{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}""").usage
+        assertEquals(TokenUsage(completionTokens = 9), overflow)
+    }
+
+    @Test
+    fun geminiCacheIsAlreadyInInputAndThinkingCountsTowardOutput() {
+        val usage = feed(GoogleGeminiAdapter.Accumulator(),
+            """{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{
+                "promptTokenCount":100,"cachedContentTokenCount":80,"candidatesTokenCount":7,"thoughtsTokenCount":5
+            }}""").usage
+        assertEquals(TokenUsage(100, 12, 80, 5), usage)
     }
 
     // ---- OpenAI Chat Completions ----
@@ -374,16 +435,16 @@ class ProviderAdapterProtocolTest {
 
     @Test
     fun claudeModelNames_relayAliasFormsResolveToTheSameModel() {
-        val opus55 = ProviderProtocolRules.ClaudeModel("opus", 5 to 5)
+        val opus55 = ClaudeModel("opus", 5 to 5)
         for (name in listOf("claude-opus-5-5", "L/claude-opus-5-5", "claude-opus-5.5", "anthropic/claude-opus-5.5", "Claude Opus 5.5", "claude-opus-5-5-20261201", "claude-opus-5-5[1m]")) {
-            assertEquals(name, opus55, ProviderProtocolRules.claudeModel(name))
+            assertEquals(name, opus55, ClaudeModel.parse(name))
         }
-        assertEquals(ProviderProtocolRules.ClaudeModel("sonnet", 4 to 5), ProviderProtocolRules.claudeModel("anthropic.claude-sonnet-4-5-20250929-v1:0"))
-        assertEquals(ProviderProtocolRules.ClaudeModel("opus", 4 to 0), ProviderProtocolRules.claudeModel("claude-opus-4-20250514"))
-        assertEquals(ProviderProtocolRules.ClaudeModel("sonnet", 3 to 5), ProviderProtocolRules.claudeModel("claude-3-5-sonnet-latest"))
-        assertEquals(ProviderProtocolRules.ClaudeModel("opus", 3 to 0), ProviderProtocolRules.claudeModel("claude-3-opus-20240229"))
-        assertEquals(ProviderProtocolRules.ClaudeModel("mythos", null), ProviderProtocolRules.claudeModel("claude-mythos-preview"))
-        assertNull(ProviderProtocolRules.claudeModel("gpt-5.1"))
+        assertEquals(ClaudeModel("sonnet", 4 to 5), ClaudeModel.parse("anthropic.claude-sonnet-4-5-20250929-v1:0"))
+        assertEquals(ClaudeModel("opus", 4 to 0), ClaudeModel.parse("claude-opus-4-20250514"))
+        assertEquals(ClaudeModel("sonnet", 3 to 5), ClaudeModel.parse("claude-3-5-sonnet-latest"))
+        assertEquals(ClaudeModel("opus", 3 to 0), ClaudeModel.parse("claude-3-opus-20240229"))
+        assertEquals(ClaudeModel("mythos", null), ClaudeModel.parse("claude-mythos-preview"))
+        assertNull(ClaudeModel.parse("gpt-5.1"))
     }
 
     @Test
@@ -402,6 +463,7 @@ class ProviderAdapterProtocolTest {
 
         assertEquals("enabled", thinkingType("L/claude-opus-4.5", ReasoningLevel.HIGH))
         assertEquals("adaptive", thinkingType("claude-sonnet-4.6", ReasoningLevel.HIGH))
+        assertEquals("adaptive", thinkingType("deepseek/relay/ Claude_Opus_4.6  ", ReasoningLevel.HIGH))
         assertEquals("max", effort("claude-opus-4-6"))
         assertEquals("xhigh", effort("claude-opus-4.7"))
         assertEquals("xhigh", effort("L/claude-opus-5-5"))

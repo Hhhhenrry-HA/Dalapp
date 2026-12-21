@@ -12,9 +12,11 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardOpenOption.READ
 
+fun MessageAttachment.hasLocalTurnFile(): Boolean = localPath.isNotEmpty()
+
 /** Only the stored attachment handles on the current input can select a private local file. */
 fun AttachmentStore.turnAttachmentTool(files: List<MessageAttachment>): TurnAttachmentTool? =
-    files.filter { it.localPath.isNotEmpty() }.takeIf { it.isNotEmpty() }?.let { ownedCandidates ->
+    files.filter(MessageAttachment::hasLocalTurnFile).takeIf { it.isNotEmpty() }?.let { ownedCandidates ->
         TurnAttachmentTool(ownedCandidates) { attachment, offset, size -> withContext(Dispatchers.IO) {
             try {
                 val original = File(attachment.localPath).toPath()

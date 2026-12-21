@@ -90,6 +90,8 @@ class AgentRunner(
         reasoningLevel: ReasoningLevel = preset.reasoningLevel,
         beforeRequest: suspend (LlmChatRequest) -> AgentMessage? = { null },
         onStreamDraft: (AgentMessage) -> Unit = {},
+        // Only private chat hosts persist a baseline. Jobs and group runs have separate histories.
+        contextRevisions: Map<String, Long>? = null,
         onEvent: suspend (AgentRunEvent) -> Unit = {},
     ): List<AgentMessage> {
         val working = initialHistory.toMutableList()
@@ -100,7 +102,7 @@ class AgentRunner(
         var hasGroupMedia = false
         while (true) {
             currentCoroutineContext().ensureActive()
-            val request = LlmChatRequest(preset, systemPrompt, working.toList(), toolRegistry.definitions(), conversationId, reasoningLevel)
+            val request = LlmChatRequest(preset, systemPrompt, working.toList(), toolRegistry.definitions(), conversationId, reasoningLevel, contextRevisions.orEmpty())
             val marker = beforeRequest(request)
             if (marker != null) {
                 require(marker.role == MessageRole.CHECKPOINT)
@@ -109,10 +111,14 @@ class AgentRunner(
             val draftId = UUID.randomUUID().toString()
             onStreamDraft(AgentMessage(id = draftId, role = MessageRole.ASSISTANT, isStreaming = true))
             val prepared = if (marker == null) request else request.copy(messages = working.toList())
+            var retried = false
             val result = adapter.requestWithRetry(
                 request = prepared,
                 allowMediaOnly = hasGroupMedia,
-                onEvent = onEvent,
+                onEvent = { event ->
+                    if (event is AgentRunEvent.ModelRetry) retried = true
+                    onEvent(event)
+                },
             ) { draft ->
                 onStreamDraft(
                     AgentMessage(
@@ -149,7 +155,11 @@ class AgentRunner(
                     call.copy(workspace = toolRegistry.find(call.name)?.workspaceFor(arguments[index]))
                 },
                 providerPayloadJson = result.providerPayloadJson,
-                usage = result.usage,
+                usage = result.usage?.let { usage ->
+                    if (contextRevisions != null && !retried && usage.promptTokens > 0) {
+                        usage.copy(measurement = ContextProjection.measure(prepared))
+                    } else usage
+                },
                 modelName = preset.model,
                 isStreaming = false,
             )

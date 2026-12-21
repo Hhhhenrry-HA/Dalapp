@@ -10,30 +10,34 @@ class TurnAttachmentTool(
     private val files: List<MessageAttachment>,
     private val read: suspend (MessageAttachment, Long, Int) -> ByteArray?,
 ) : AgentTool {
-    override val definition = ToolDefinition("read_turn_attachment", """
-        Lists this turn's file attachments or reads a byte range from one attachment.
-        With no id, returns files with id, name, mime, and size in bytes.
-        With an id, returns data in the requested encoding, nextOffset, and eof. A result with ok=false includes an error.
-    """.trimIndent(), buildJsonObject {
-        put("type", "object")
-        put("additionalProperties", false)
-        putJsonObject("properties") {
-            putJsonObject("id") {
-                put("type", "string")
-                put("description", "Attachment id from the list. Omit to list attachments for this turn.")
+    override val definition: ToolDefinition get() = schema
+
+    companion object {
+        val schema = ToolDefinition(TURN_ATTACHMENT_TOOL_NAME, """
+            Lists this turn's file attachments or reads a byte range from one attachment.
+            With no id, returns files with id, name, mime, and size in bytes.
+            With an id, returns data in the requested encoding, nextOffset, and eof. A result with ok=false includes an error.
+        """.trimIndent(), buildJsonObject {
+            put("type", "object")
+            put("additionalProperties", false)
+            putJsonObject("properties") {
+                putJsonObject("id") {
+                    put("type", "string")
+                    put("description", "Attachment id from the list. Omit to list attachments for this turn.")
+                }
+                putJsonObject("offset") {
+                    put("type", "integer")
+                    put("minimum", 0)
+                    put("description", "Starting byte offset. Defaults to 0.")
+                }
+                putJsonObject("encoding") {
+                    put("type", "string")
+                    put("enum", JsonArray(listOf(JsonPrimitive("base64"), JsonPrimitive("utf8"))))
+                    put("description", "Output encoding. Defaults to base64. Each call reads up to $READ_BYTES bytes; UTF-8 ranges may split characters.")
+                }
             }
-            putJsonObject("offset") {
-                put("type", "integer")
-                put("minimum", 0)
-                put("description", "Starting byte offset. Defaults to 0.")
-            }
-            putJsonObject("encoding") {
-                put("type", "string")
-                put("enum", JsonArray(listOf(JsonPrimitive("base64"), JsonPrimitive("utf8"))))
-                put("description", "Output encoding. Defaults to base64. Each call reads up to $READ_BYTES bytes; UTF-8 ranges may split characters.")
-            }
-        }
-    })
+        })
+    }
 
     override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
         val id = (arguments["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content

@@ -7,10 +7,14 @@ import android.os.Build
 import android.os.SystemClock
 import kotlinx.coroutines.delay
 import android.provider.Settings
-import androidx.core.content.FileProvider
+import android.app.Application
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.henry.dalapp.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,7 +26,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.File
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -41,8 +44,8 @@ sealed interface UpdateCheckState {
 
 sealed interface UpdateInstallState {
     data object Idle : UpdateInstallState
-    data class Downloading(val fileName: String, val progress: Float?) : UpdateInstallState
-    data class ReadyToInstall(val file: File, val fileName: String) : UpdateInstallState
+    data class Downloading(val fileName: String, val progress: Float?, val waiting: Boolean = false) : UpdateInstallState
+    data class ReadyToInstall(val uri: Uri, val fileName: String) : UpdateInstallState
     data class Failed(val message: String) : UpdateInstallState
 }
 
@@ -85,6 +88,7 @@ internal fun nextUpdateDelay(lastCheck: Long?, now: Long): Long {
 }
 
 class UpdateChecker(
+    app: Application,
     private val scope: CoroutineScope,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -100,14 +104,34 @@ class UpdateChecker(
     val installState: StateFlow<UpdateInstallState> = _installState.asStateFlow()
 
     private var checkJob: Job? = null
-    private var downloadJob: Job? = null
+    private val downloads = UpdateDownloads(app, _installState)
+    private val restored = scope.launch(Dispatchers.IO) {
+        downloads.restore()?.let { (release, state) ->
+            _checkState.value = UpdateCheckState.Available(release)
+            _installState.value = state
+        }
+    }
 
-    private var lastCheck: Long? = null
+    // The system owns the transfer. Only its progress observation follows the activity.
+    internal suspend fun observeDownload() {
+        restored.join()
+        installState.map { it is UpdateInstallState.Downloading }.distinctUntilChanged().collectLatest { running ->
+            if (!running && installState.value !is UpdateInstallState.ReadyToInstall) return@collectLatest
+            do {
+                downloads.refresh()
+                if (!running) break
+                delay(750)
+            } while (installState.value is UpdateInstallState.Downloading)
+        }
+    }
+
+    @Volatile private var lastCheck: Long? = null
     private val _announcement = MutableStateFlow<String?>(null)
     internal val announcement = _announcement.asStateFlow()
 
     // Scoped to the resumed activity. Recompute the remaining time on every return to the app.
     internal suspend fun checkWhileForeground() {
+        restored.join()
         while (true) {
             val remaining = nextUpdateDelay(lastCheck, SystemClock.elapsedRealtime())
             if (remaining > 0) delay(remaining) else {
@@ -125,7 +149,11 @@ class UpdateChecker(
     @Synchronized
     fun checkForUpdate(silent: Boolean = false) {
         // Do not replace release metadata while a particular APK is downloading or awaiting install.
-        if (silent && installBusy()) return
+        if (!restored.isCompleted) {
+            scope.launch { restored.join(); checkForUpdate(silent) }
+            return
+        }
+        if (installBusy()) return
         // A manual tap during an automatic check should also receive its result.
         if (checkJob?.isActive == true) {
             if (!silent) _checkState.value = UpdateCheckState.Checking
@@ -139,9 +167,10 @@ class UpdateChecker(
         checkJob = scope.launch(Dispatchers.IO) {
             fun report(result: UpdateCheckState) = synchronized(this@UpdateChecker) {
                 checkJob = null
+                if (installBusy()) return@synchronized
                 if (_checkState.value == UpdateCheckState.Checking) {
                     _checkState.value = result
-                } else if (silent && result is UpdateCheckState.Available && !installBusy()) {
+                } else if (silent && result is UpdateCheckState.Available) {
                     val previous = (_checkState.value as? UpdateCheckState.Available)?.info?.version
                     _checkState.value = result
                     if (previous != result.info.version) _announcement.value = result.info.version
@@ -175,90 +204,21 @@ class UpdateChecker(
         }
     }
 
-    fun startInAppUpdate(context: Context, download: UpdateDownload) {
-        if (downloadJob?.isActive == true) return
-        val appContext = context.applicationContext
-        val updatesDir = File(appContext.cacheDir, "updates").apply { mkdirs() }
-        val safeName = download.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val targetFile = File(updatesDir, safeName)
-
-        if (targetFile.isFile && targetFile.length() > 0L) {
-            _installState.value = UpdateInstallState.ReadyToInstall(targetFile, download.name)
-            installApk(context, targetFile)
-            return
-        }
-
-        downloadJob = scope.launch(Dispatchers.IO) {
-            _installState.value = UpdateInstallState.Downloading(download.name, progress = 0f)
-            val tempFile = File(updatesDir, "$safeName.part")
-            try {
-                updatesDir.listFiles()?.forEach { existing ->
-                    if (existing != tempFile && existing != targetFile) {
-                        existing.delete()
-                    }
-                }
-                val req = Request.Builder()
-                    .url(download.url)
-                    .get()
-                    .header("User-Agent", "Dalapp ${BuildConfig.VERSION_NAME} #${BuildConfig.VERSION_CODE}")
-                    .build()
-                httpClient.newCall(req).execute().use { res ->
-                    if (!res.isSuccessful) error("下载失败（HTTP ${res.code}）")
-                    val body = res.body
-                    val totalBytes = body.contentLength()
-                    var downloaded = 0L
-                    var lastPct = -1
-                    body.byteStream().use { input ->
-                        tempFile.outputStream().use { output ->
-                            val buf = ByteArray(16 * 1024)
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read < 0) break
-                                output.write(buf, 0, read)
-                                downloaded += read
-                                if (totalBytes > 0L) {
-                                    val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                    if (pct != lastPct) {
-                                        lastPct = pct
-                                        _installState.value = UpdateInstallState.Downloading(
-                                            fileName = download.name,
-                                            progress = pct / 100f,
-                                        )
-                                    }
-                                } else if (lastPct == -1) {
-                                    lastPct = 0
-                                    _installState.value = UpdateInstallState.Downloading(
-                                        fileName = download.name,
-                                        progress = null,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                if (targetFile.exists()) targetFile.delete()
-                if (!tempFile.renameTo(targetFile)) {
-                    tempFile.copyTo(targetFile, overwrite = true)
-                    tempFile.delete()
-                }
-                _installState.value = UpdateInstallState.ReadyToInstall(targetFile, download.name)
-                installApk(appContext, targetFile)
-            } catch (e: CancellationException) {
-                tempFile.delete()
-                _installState.value = UpdateInstallState.Idle
-                throw e
-            } catch (e: Exception) {
-                tempFile.delete()
-                _installState.value = UpdateInstallState.Failed(e.message ?: "下载更新失败")
-            }
-        }
+    @Synchronized
+    fun startInAppUpdate(download: UpdateDownload) {
+        val release = (_checkState.value as? UpdateCheckState.Available)?.info ?: return
+        if (!restored.isCompleted || download !in release.downloads || installBusy()) return
+        _announcement.value = null
+        _installState.value = UpdateInstallState.Downloading(download.name, null)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { downloads.start(release, download) }
     }
 
-    fun installApk(context: Context, apkFile: File): Boolean {
-        if (!apkFile.isFile) {
-            _installState.value = UpdateInstallState.Idle
-            return false
-        }
+    fun cancelDownload() {
+        if (installBusy()) scope.launch(start = CoroutineStart.UNDISPATCHED) { downloads.cancel() }
+    }
+
+    fun installApk(context: Context, uri: Uri) {
+        if ((_installState.value as? UpdateInstallState.ReadyToInstall)?.uri != uri) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {
@@ -266,31 +226,19 @@ class UpdateChecker(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}"),
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            runCatching { context.startActivity(permissionIntent) }
-            return false
+            runCatching { context.startActivity(permissionIntent) }.onFailure {
+                android.widget.Toast.makeText(context, "请在系统设置中允许 Dalapp 安装应用", android.widget.Toast.LENGTH_LONG).show()
+            }
+            return
         }
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile,
-        )
         val installIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        return runCatching {
-            context.startActivity(installIntent)
-            true
-        }.onFailure {
-            _installState.value = UpdateInstallState.Failed(it.message ?: "无法调起系统安装器")
-        }.getOrDefault(false)
-    }
-
-    fun cancelDownload() {
-        downloadJob?.cancel()
-        downloadJob = null
-        _installState.value = UpdateInstallState.Idle
+        runCatching { context.startActivity(installIntent) }.onFailure {
+            android.widget.Toast.makeText(context, "无法打开安装器，请检查系统设置或重新下载", android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 }
 
@@ -334,60 +282,5 @@ internal fun formatApkSize(bytes: Long): String {
         String.format(Locale.US, "%.1f MB", mb)
     } else {
         String.format(Locale.US, "%.0f KB", bytes / 1024.0)
-    }
-}
-
-class SemVersion(val raw: String) : Comparable<SemVersion> {
-    private val parsed = parse(raw)
-
-    override fun compareTo(other: SemVersion): Int {
-        val maxLen = maxOf(parsed.core.size, other.parsed.core.size)
-        for (i in 0 until maxLen) {
-            val a = parsed.core.getOrElse(i) { 0 }
-            val b = other.parsed.core.getOrElse(i) { 0 }
-            if (a != b) return a.compareTo(b)
-        }
-        val aPre = parsed.prerelease
-        val bPre = other.parsed.prerelease
-        return when {
-            aPre == null && bPre == null -> 0
-            aPre == null -> 1
-            bPre == null -> -1
-            else -> comparePrerelease(aPre, bPre)
-        }
-    }
-
-    override fun equals(other: Any?): Boolean = other is SemVersion && compareTo(other) == 0
-
-    override fun hashCode(): Int = parsed.hashCode()
-
-    private data class Parsed(val core: List<Int>, val prerelease: List<String>?)
-
-    companion object {
-        private fun parse(raw: String): Parsed {
-            val cleaned = raw.trim().removePrefix("v").removePrefix("V").substringBefore('+')
-            val parts = cleaned.split('-', limit = 2)
-            val core = parts[0].split('.').map { it.toIntOrNull() ?: 0 }
-            val pre = parts.getOrNull(1)?.takeIf { it.isNotBlank() }?.split('.')
-            return Parsed(core, pre)
-        }
-
-        private fun comparePrerelease(a: List<String>, b: List<String>): Int {
-            val max = maxOf(a.size, b.size)
-            for (i in 0 until max) {
-                if (i >= a.size) return -1
-                if (i >= b.size) return 1
-                val aNum = a[i].toIntOrNull()
-                val bNum = b[i].toIntOrNull()
-                val cmp = when {
-                    aNum != null && bNum != null -> aNum.compareTo(bNum)
-                    aNum != null -> -1
-                    bNum != null -> 1
-                    else -> a[i].compareTo(b[i])
-                }
-                if (cmp != 0) return cmp
-            }
-            return 0
-        }
     }
 }

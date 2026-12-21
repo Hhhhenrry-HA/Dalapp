@@ -38,7 +38,8 @@ internal object OpenAiChatAdapter : ProviderAdapter {
             .providerAuth(request.preset.provider, request.preset.apiKey)
             .build()
 
-    override fun newAccumulator(request: LlmChatRequest): StreamAccumulator = Accumulator()
+    override fun newAccumulator(request: LlmChatRequest): StreamAccumulator =
+        Accumulator(ModelFamily.resolve(request.preset.model))
 
     // ---------------------------------------------------------------------
     // 请求体
@@ -46,7 +47,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
 
     override fun buildBody(request: LlmChatRequest): JsonObject {
         val preset = request.preset
-        val family = ProviderProtocolRules.family(preset.model)
+        val family = ModelFamily.resolve(preset.model)
         val mode = ProviderProtocolRules.mode(preset, request.reasoningLevel)
         val tools = if (preset.supportsTools) request.tools else emptyList()
         val claudeCaching = family == ModelFamily.CLAUDE
@@ -352,7 +353,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
     // 流式解析
     // ---------------------------------------------------------------------
 
-    internal class Accumulator : StreamAccumulator {
+    internal class Accumulator(private val family: ModelFamily = ModelFamily.OTHER) : StreamAccumulator {
         private val snapshot = LinkedHashMap<String, JsonElement>()
         private val calls = ArrayList<MutableMap<String, JsonElement>?>()
         private val wireSlots = HashMap<Int, MutableSet<Int>>()
@@ -364,15 +365,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
             chunk["error"].obj()?.let { err ->
                 throw streamFailure(err)
             }
-            chunk["usage"].obj()?.let { u ->
-                usage = TokenUsage(
-                    promptTokens = u["prompt_tokens"].int() ?: 0,
-                    completionTokens = u["completion_tokens"].int() ?: 0,
-                    cachedPromptTokens = u["prompt_tokens_details"].obj()?.get("cached_tokens").int()
-                        ?: u["prompt_cache_hit_tokens"].int(),
-                    reasoningTokens = u["completion_tokens_details"].obj()?.get("reasoning_tokens").int() ?: 0,
-                )
-            }
+            chunk["usage"].obj()?.let { ProviderUsage.chat(it, family) }?.let { usage = it }
             val choice = chunk["choices"].arr()?.firstOrNull().obj() ?: return
             choice["finish_reason"].str()?.let { finishReason = it }
             val delta = choice["delta"].obj() ?: return

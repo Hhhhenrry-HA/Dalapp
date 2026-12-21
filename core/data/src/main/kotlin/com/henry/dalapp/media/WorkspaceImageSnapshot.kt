@@ -4,7 +4,9 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import com.henry.dalapp.agent.AttachmentKind
+import com.henry.dalapp.agent.ImageFileFormat
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.matchesSignature
 import com.henry.dalapp.env.ImageSnapshot
 import com.henry.dalapp.storage.AttachmentStore
 import kotlinx.coroutines.Dispatchers
@@ -47,7 +49,7 @@ class WorkspaceImageSnapshot(private val store: AttachmentStore) : ImageSnapshot
 
     override fun save(name: String, mime: String, bytes: ByteArray): MessageAttachment {
         require(bytes.size <= MessageAttachment.MAX_BYTES) { "Image exceeds the attachment size limit." }
-        val format = Format.detect(bytes)
+        val format = ImageFileFormat.detect(bytes)
         require(format != null && format.mime == mime) { "Image format does not match the file extension." }
         val source = metadata(bytes, format)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -77,7 +79,7 @@ class WorkspaceImageSnapshot(private val store: AttachmentStore) : ImageSnapshot
         } finally {
             decoded.recycle()
         }
-        val displayName = if (format == output.format) name else "${name.substringBeforeLast('.')}.${output.format.extension}"
+        val displayName = if (format == output.format) name else "${name.substringBeforeLast('.')}.${output.format.ext}"
         return persist(displayName, output)
     }
 
@@ -90,8 +92,8 @@ class WorkspaceImageSnapshot(private val store: AttachmentStore) : ImageSnapshot
                 working = oriented
             }
             // PNG preserves transparency in a transformed image, including a GIF's first frame.
-            val format = if (working.hasAlpha()) Format.PNG else Format.JPEG
-            val compressor = if (format == Format.PNG) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+            val format = if (working.hasAlpha()) ImageFileFormat.PNG else ImageFileFormat.JPEG
+            val compressor = if (format == ImageFileFormat.PNG) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
             while (true) {
                 val buffer = ByteArrayOutputStream()
                 if (!working.compress(compressor, JPEG_QUALITY, buffer)) throw IOException("Could not encode the image.")
@@ -108,11 +110,11 @@ class WorkspaceImageSnapshot(private val store: AttachmentStore) : ImageSnapshot
     }
 
     private fun persist(name: String, output: Encoded) =
-        persistMedia(name, output.format.mime, output.bytes, AttachmentKind.IMAGE, "", output.format.extension)
+        persistMedia(name, output.format.mime, output.bytes, AttachmentKind.IMAGE, "", output.format.ext)
 
     /** Generated images retain the provider's original encoding; only workspace snapshots are resized. */
     fun saveGeneratedImage(name: String, mime: String, bytes: ByteArray): MessageAttachment {
-        val format = requireNotNull(Format.entries.firstOrNull { it.mime == mime })
+        val format = requireNotNull(ImageFileFormat.entries.firstOrNull { it.mime == mime })
         return persist(name, Encoded(format, bytes))
     }
 
@@ -146,7 +148,7 @@ class WorkspaceImageSnapshot(private val store: AttachmentStore) : ImageSnapshot
         }
     }
 
-    private data class Encoded(val format: Format, val bytes: ByteArray)
+    private data class Encoded(val format: ImageFileFormat, val bytes: ByteArray)
 }
 
 private const val MAX_EDGE = 1568
@@ -155,20 +157,6 @@ private const val JPEG_QUALITY = 85
 private const val MAX_SOURCE_PIXELS = 64L * 1024 * 1024
 private const val INVALID_IMAGE = "The image could not be decoded."
 private const val SNAPSHOT_SAVE_FAILED = "Could not save the attachment."
-
-private enum class Format(val mime: String, val extension: String) {
-    PNG("image/png", "png"), JPEG("image/jpeg", "jpg"), WEBP("image/webp", "webp"), GIF("image/gif", "gif");
-
-    companion object {
-        fun detect(bytes: ByteArray): Format? = when {
-            bytes.startsAt(0, "\u0089PNG\r\n\u001a\n") -> PNG
-            bytes.startsAt(0, "\u00ff\u00d8\u00ff") -> JPEG
-            bytes.startsAt(0, "RIFF") && bytes.startsAt(8, "WEBP") -> WEBP
-            bytes.startsAt(0, "GIF87a") || bytes.startsAt(0, "GIF89a") -> GIF
-            else -> null
-        }
-    }
-}
 
 private fun resize(bitmap: Bitmap, edgeLimit: Int): Bitmap {
     val edge = maxOf(bitmap.width, bitmap.height)
@@ -194,16 +182,16 @@ private fun orientationMatrix(orientation: Int): Matrix {
 
 private data class ImageMetadata(val animated: Boolean = false, val orientation: Int = 1)
 
-private fun metadata(bytes: ByteArray, format: Format): ImageMetadata = when (format) {
-    Format.GIF -> {
+private fun metadata(bytes: ByteArray, format: ImageFileFormat): ImageMetadata = when (format) {
+    ImageFileFormat.GIF -> {
         require(bytes.lastOrNull()?.toInt() == 0x3b) { INVALID_IMAGE }
         ImageMetadata(animated = true)
     }
-    Format.JPEG -> {
-        require(bytes.startsAt(bytes.size - 2, "\u00ff\u00d9")) { INVALID_IMAGE }
+    ImageFileFormat.JPEG -> {
+        require(bytes.matchesSignature(bytes.size - 2, "\u00ff\u00d9")) { INVALID_IMAGE }
         ImageMetadata(orientation = jpegOrientation(bytes))
     }
-    Format.PNG, Format.WEBP -> chunkMetadata(bytes, webp = format == Format.WEBP)
+    ImageFileFormat.PNG, ImageFileFormat.WEBP -> chunkMetadata(bytes, webp = format == ImageFileFormat.WEBP)
 }
 
 /** Only the JPEG application segments before the scan can carry the orientation to apply. */
@@ -219,7 +207,7 @@ private fun jpegOrientation(bytes: ByteArray): Int {
         require(bytes.size - index >= 2) { INVALID_IMAGE }
         val length = ((bytes[index].toInt() and 0xff) shl 8) or (bytes[index + 1].toInt() and 0xff)
         require(length in 2..(bytes.size - index)) { INVALID_IMAGE }
-        if (marker == 0xe1 && length >= 8 && bytes.startsAt(index + 2, "Exif\u0000\u0000")) {
+        if (marker == 0xe1 && length >= 8 && bytes.matchesSignature(index + 2, "Exif\u0000\u0000")) {
             return exifOrientation(bytes, index + 8, index + length)
         }
         index += length
@@ -248,13 +236,13 @@ private fun chunkMetadata(bytes: ByteArray, webp: Boolean): ImageMetadata {
             require(crc.value.toInt() == buffer.getInt(end)) { INVALID_IMAGE }
         }
         when {
-            !webp && bytes.startsAt(type, "IEND") -> {
+            !webp && bytes.matchesSignature(type, "IEND") -> {
                 require(length == 0) { INVALID_IMAGE }
                 return ImageMetadata(animated, orientation)
             }
-            bytes.startsAt(type, if (webp) "ANIM" else "acTL") -> animated = true
-            bytes.startsAt(type, if (webp) "EXIF" else "eXIf") -> {
-                val tiff = if (webp && length >= 6 && bytes.startsAt(payload, "Exif\u0000\u0000")) payload + 6 else payload
+            bytes.matchesSignature(type, if (webp) "ANIM" else "acTL") -> animated = true
+            bytes.matchesSignature(type, if (webp) "EXIF" else "eXIf") -> {
+                val tiff = if (webp && length >= 6 && bytes.matchesSignature(payload, "Exif\u0000\u0000")) payload + 6 else payload
                 orientation = exifOrientation(bytes, tiff, end)
             }
         }
@@ -268,8 +256,8 @@ private fun chunkMetadata(bytes: ByteArray, webp: Boolean): ImageMetadata {
 private fun exifOrientation(bytes: ByteArray, start: Int, end: Int): Int {
     if (end - start < 8) return 1
     val order = when {
-        bytes.startsAt(start, "II") -> ByteOrder.LITTLE_ENDIAN
-        bytes.startsAt(start, "MM") -> ByteOrder.BIG_ENDIAN
+        bytes.matchesSignature(start, "II") -> ByteOrder.LITTLE_ENDIAN
+        bytes.matchesSignature(start, "MM") -> ByteOrder.BIG_ENDIAN
         else -> return 1
     }
     val tiff = ByteBuffer.wrap(bytes, start, end - start).slice().order(order)
@@ -287,6 +275,3 @@ private fun exifOrientation(bytes: ByteArray, start: Int, end: Int): Int {
     }
     return 1
 }
-
-private fun ByteArray.startsAt(start: Int, literal: String): Boolean =
-    start in 0..(size - literal.length) && literal.indices.all { this[start + it] == literal[it].code.toByte() }

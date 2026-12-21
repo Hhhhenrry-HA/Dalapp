@@ -1,51 +1,54 @@
 package com.henry.dalapp.feature.chat
 
 import com.henry.dalapp.agent.AgentMessage
-import com.henry.dalapp.agent.DeliverResponseProtocol
+import com.henry.dalapp.agent.ContextTokens
+import com.henry.dalapp.agent.ConversationUsage
+import com.henry.dalapp.agent.LlmChatRequest
+import com.henry.dalapp.agent.TurnAttachmentTool
+import com.henry.dalapp.agent.conversationUsage
+import com.henry.dalapp.agent.InputProjection
+import com.henry.dalapp.agent.InputSource
+import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.storage.AppSettings
-
-internal data class CacheHits(val hits: Long, val input: Long) {
-    val fraction: Double get() = hits.toDouble() / input
-}
-
-internal data class ConversationCache(val last: CacheHits?, val total: CacheHits)
-
-/** Main requests in the selected transcript, including tool steps and history before compaction. */
-internal fun conversationCache(history: List<AgentMessage>): ConversationCache? {
-    var lastHits: Int? = null
-    var lastInput = 0
-    var hits = 0L
-    var input = 0L
-    for (message in history) {
-        if (message.role != MessageRole.ASSISTANT || message.isStreaming || message.isError ||
-            DeliverResponseProtocol.isPreludeCall(message)) continue
-        // Do not label an older request as the last one if this provider omitted cache usage.
-        lastInput = message.usage?.promptTokens ?: 0
-        lastHits = message.usage?.cachedPromptTokens?.takeIf { lastInput > 0 && it in 0..lastInput }
-        if (lastHits == null) continue
-        hits += lastHits
-        input += lastInput
-    }
-    if (input == 0L) return null
-    return ConversationCache(
-        last = lastHits?.let { CacheHits(it.toLong(), lastInput.toLong()) },
-        total = CacheHits(hits, input),
-    )
-}
+import com.henry.dalapp.storage.RegenerationDraft
+import com.henry.dalapp.storage.hasLocalTurnFile
 
 /** An unavailable estimate is not a zero-token request with the entire window free. */
 sealed interface ContextUsage {
     data object Pending : ContextUsage
     data object Unavailable : ContextUsage
-    data class Ready(val estimate: Int, val lastInput: Int? = null) : ContextUsage
+    data class Ready(val estimate: Int, val reported: Boolean = false) : ContextUsage
 }
 
-internal fun ContextUsage.withDraft(cost: Int, editing: Boolean): ContextUsage {
-    if (this !is ContextUsage.Ready || !editing) return this
-    return ContextUsage.Ready((estimate.toLong() + cost).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+/** Empty private history reads zero at rest. A draft immediately pays the fixed prompt and tools again. */
+internal fun ContextUsage.withDraft(cost: Int, emptyHistory: Boolean): ContextUsage {
+    if (cost == 0 && emptyHistory) return ContextUsage.Ready(0)
+    if (this !is ContextUsage.Ready || cost == 0) return this
+    return copy(estimate = (estimate.toLong() + cost).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), reported = false)
+}
+
+internal fun draftInputCost(preset: ModelPreset?, text: String, files: List<MessageAttachment>, hosted: Boolean): Int {
+    if (preset == null || (text.isBlank() && files.isEmpty())) return 0
+    val registersReader = if (hosted) files.isNotEmpty() else files.any(MessageAttachment::hasLocalTurnFile)
+    val tools = if (preset.supportsTools && registersReader) listOf(TurnAttachmentTool.schema) else emptyList()
+    val question = AgentMessage(role = MessageRole.USER, content = text.trim(), attachments = files)
+    return ContextTokens.estimate(LlmChatRequest(preset, "", listOf(question), tools))
+}
+
+/** Keep the transcript being regenerated separate from the still-effective committed receipts. */
+internal data class PrivateChatTranscript(
+    val committed: List<AgentMessage> = emptyList(),
+    val visible: List<AgentMessage> = committed,
+    val usage: ConversationUsage = conversationUsage(committed),
+) {
+    fun showing(draft: RegenerationDraft?): PrivateChatTranscript {
+        if (draft == null) return this
+        val question = committed.indexOfLast { it.id == draft.questionId }
+        return if (question < 0) this else copy(visible = committed.take(question + 1) + draft.messages)
+    }
 }
 
 // Identity also covers changes not exposed by ChatUiState, e.g. memory, SSH credentials and MCP tools.
@@ -60,21 +63,15 @@ internal class ContextInput(
 
 internal class ContextDisplay(
     private val input: ContextInput,
-    private val estimate: Int?,
-    private val sample: LastMainInput?,
-    private val actual: Int?,
+    private val projection: InputProjection?,
 ) {
-    fun forState(state: ChatUiState, current: ContextInput?, measured: LastMainInput?): ContextUsage {
+    fun forState(state: ChatUiState, current: ContextInput?): ContextUsage {
         if (input !== current || input.owner != state.currentConversation?.id || input.messages != state.messages ||
             input.settings != state.settings || input.environment != state.workspaceStatus ||
             input.preset != state.activePreset?.copy(reasoningLevel = state.activeReasoningLevel) ||
             (input.nextTurn == null) != state.isGenerating
         ) return ContextUsage.Pending
-        if (estimate == null) return ContextUsage.Unavailable
-        val last = actual.takeIf {
-            sample != null && sample === measured && !state.isGenerating && !state.isCompacting && !state.saving &&
-                state.draftInsertion == null
-        }
-        return ContextUsage.Ready(estimate, last)
+        val value = projection ?: return ContextUsage.Unavailable
+        return ContextUsage.Ready(value.tokens, value.source == InputSource.REPORTED)
     }
 }

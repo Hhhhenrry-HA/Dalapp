@@ -4,8 +4,6 @@ package com.henry.dalapp.agent
  * 跨供应商的协议规则：模型家族识别、推理档位映射、完成态判定。
  * 参照小白助手 agent-core 的 model-family.js / reasoning-capabilities.js / response-completion.js。
  */
-internal enum class ModelFamily { DEEPSEEK, KIMI, GEMINI, CLAUDE, OPENAI, OTHER }
-
 /** Effective wire limit, including any minimum enforced by the adapter. */
 fun ModelPreset.outputReserve(level: ReasoningLevel = reasoningLevel): Int {
     if (provider != ProviderType.ANTHROPIC) return maxOutputTokens.coerceAtLeast(0)
@@ -21,20 +19,6 @@ fun ModelPreset.summaryReasoning(): ReasoningLevel =
     else reasoningLevel
 
 internal object ProviderProtocolRules {
-
-    /** 只按模型名判断；供应商 URL 是路由细节，不参与能力判断。具体家族名优先于 `openai/...` 这类中转前缀。 */
-    fun family(model: String): ModelFamily {
-        val m = model.trim().lowercase()
-        return when {
-            "deepseek" in m -> ModelFamily.DEEPSEEK
-            "kimi" in m || "moonshot" in m -> ModelFamily.KIMI
-            "gemini" in m -> ModelFamily.GEMINI
-            "claude" in m -> ModelFamily.CLAUDE
-            Regex("""(?:^|[/_.-])gpt(?:\d|[/_.-]|$)""").containsMatchIn(m) ||
-                Regex("""(?:^|[/_.-])o\d+(?:[/_.-]|$)""").containsMatchIn(m) -> ModelFamily.OPENAI
-            else -> ModelFamily.OTHER
-        }
-    }
 
     /** AUTO 交给模型默认（不发送控制字段）；OFF 显式关闭；其余为开启并指定强度。 */
     enum class ReasoningMode { INHERIT, OFF, ON }
@@ -92,39 +76,6 @@ internal object ProviderProtocolRules {
     /** 「关闭思考」在各型号上的发送方式。 */
     enum class ClaudeThinkingOff { DISABLED, BETWEEN_TOOLS, UNSUPPORTED }
 
-    /**
-     * 从模型名解析出的 Claude 型号。只认模型名本身，兼容中转常见写法：
-     * `L/claude-opus-5-5`、`claude-opus-5.5`、`anthropic.claude-sonnet-4-5-20250929-v1:0`、
-     * `claude-3-5-sonnet-latest`、`claude-opus-4-6[1m]`、`Claude Opus 4.5`。
-     * [version] 为 null 表示名称里没有可识别的版本号（如 `claude-mythos-preview`、自定义别名）。
-     */
-    data class ClaudeModel(val tier: String?, val version: Pair<Int, Int>?)
-
-    private val CLAUDE_TIERS = "opus|sonnet|haiku|fable|mythos"
-    private const val NAME_END = """(?=$|[^0-9a-z])"""
-
-    /** 新命名：claude-opus-4-5、claude-opus-4（minor 只取紧随的 1~2 位，不吞日期和 1m 这类后缀）。 */
-    private val CLAUDE_NEW_NAME = Regex("""claude-($CLAUDE_TIERS)-(\d+)(?:-(\d{1,2})$NAME_END)?$NAME_END""")
-
-    /** 旧命名：claude-3-5-sonnet、claude-3-opus、claude-4-sonnet。 */
-    private val CLAUDE_OLD_NAME = Regex("""claude-(\d)(?:-(\d))?-($CLAUDE_TIERS)$NAME_END""")
-    private val CLAUDE_TIER_ONLY = Regex("""claude-($CLAUDE_TIERS)$NAME_END""")
-
-    fun claudeModel(model: String): ClaudeModel? {
-        val m = model.trim().lowercase().replace(Regex("""[._\s]+"""), "-")
-        if (family(m) != ModelFamily.CLAUDE) return null
-        CLAUDE_NEW_NAME.find(m)?.let {
-            return ClaudeModel(it.groupValues[1], it.groupValues[2].toInt() to (it.groupValues[3].toIntOrNull() ?: 0))
-        }
-        CLAUDE_OLD_NAME.find(m)?.let {
-            return ClaudeModel(it.groupValues[3], it.groupValues[1].toInt() to (it.groupValues[2].toIntOrNull() ?: 0))
-        }
-        return ClaudeModel(CLAUDE_TIER_ONLY.find(m)?.groupValues?.get(1), null)
-    }
-
-    private fun ClaudeModel.atLeast(major: Int, minor: Int): Boolean =
-        version != null && compareValuesBy(version, major to minor, { it.first }, { it.second }) >= 0
-
     /*
      * 以下按型号的规则来自 Anthropic 官方表格：
      * https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting
@@ -134,13 +85,13 @@ internal object ProviderProtocolRules {
 
     /** 4.5 及更早只支持手动预算（发 adaptive 返回 400）；4.6 起用 adaptive，4.7 起拒绝手动预算。非 Claude 名称走手动预算。 */
     fun anthropicThinking(model: String): AnthropicThinking {
-        val claude = claudeModel(model) ?: return AnthropicThinking.MANUAL
+        val claude = ClaudeModel.parse(model) ?: return AnthropicThinking.MANUAL
         return if (claude.version == null || claude.atLeast(4, 6)) AnthropicThinking.ADAPTIVE else AnthropicThinking.MANUAL
     }
 
     /** Fable / Mythos 全系与 Opus 5.5 关不掉思考，发 `disabled` 返回 400；Sonnet 5.5 用 `between_tools` 代替 `disabled`。 */
     fun claudeThinkingOff(model: String): ClaudeThinkingOff {
-        val claude = claudeModel(model) ?: return ClaudeThinkingOff.DISABLED
+        val claude = ClaudeModel.parse(model) ?: return ClaudeThinkingOff.DISABLED
         return when {
             claude.tier == "fable" || claude.tier == "mythos" -> ClaudeThinkingOff.UNSUPPORTED
             claude.tier == "opus" && claude.version == (5 to 5) -> ClaudeThinkingOff.UNSUPPORTED
@@ -153,7 +104,7 @@ internal object ProviderProtocolRules {
 
     /** adaptive 的 effort 档位：xhigh 从 4.7 起才有，4.6 与 Mythos Preview 只到 max。 */
     fun claudeEfforts(model: String): List<String> {
-        val claude = claudeModel(model) ?: return DEFAULT_EFFORTS
+        val claude = ClaudeModel.parse(model) ?: return DEFAULT_EFFORTS
         return when {
             claude.tier == "mythos" && claude.version == null -> CLAUDE_46_EFFORTS
             claude.version == null || claude.atLeast(4, 7) -> OPENAI_EFFORTS
@@ -168,7 +119,7 @@ internal object ProviderProtocolRules {
      */
     fun anthropicAcceptsTemperature(model: String, mode: ReasoningMode): Boolean {
         if (mode == ReasoningMode.ON) return false
-        val claude = claudeModel(model) ?: return true
+        val claude = ClaudeModel.parse(model) ?: return true
         return claude.version != null && !claude.atLeast(4, 7)
     }
 

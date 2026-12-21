@@ -19,6 +19,8 @@ import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.ResidentProfile
+import com.henry.dalapp.agent.RequestLogEntry
+import com.henry.dalapp.agent.TokenUsage
 import com.henry.dalapp.agent.WebSearchConfig
 import com.henry.dalapp.agent.WebSearchProvider
 import com.henry.dalapp.env.LocalDirectoryWorkspace
@@ -175,6 +177,30 @@ class BackupRestoreTest {
             assertEquals(403, row.statusCode)
             assertTrue(row.errorMessage != null)
         }
+    }
+
+    @Test
+    fun diagnosticsDistinguishMeasuredZeroFromUnknownWithoutReinterpretingLegacyRows() = runTest {
+        fun entry(id: String, cached: Int?) = RequestLogEntry(id = id, provider = ProviderType.OPENAI_COMPATIBLE,
+            model = "m", url = "", usage = TokenUsage(promptTokens = 100, cachedPromptTokens = cached))
+        // Older writers stored 0 for both omitted cache and measured zero.
+        db.main.requestLogDao().insert(entry("legacy", null).toEntity().copy(cachedPromptTokens = 0))
+        repo.recordRequestLog(entry("new-unknown", null))
+        repo.recordRequestLog(entry("new-zero", 0))
+        repo.recordRequestLog(entry("new-hit", 70))
+        repo.recordRequestLog(entry("new-invalid", 101))
+
+        val stored = repo.observeRequestLogs().first().associateBy { it.id }
+        assertEquals(5, stored.size)
+        for (id in listOf("legacy", "new-unknown", "new-invalid")) {
+            assertEquals(100, stored.getValue(id).usage?.promptTokens)
+            assertNull(stored.getValue(id).usage?.cachedPromptTokens)
+        }
+        assertEquals(0, stored.getValue("new-zero").usage?.cachedPromptTokens)
+        assertEquals(70, stored.getValue("new-hit").usage?.cachedPromptTokens)
+        val overview = repo.observeUsageOverview().first()
+        assertEquals(500L, overview.totalPromptTokens)
+        assertEquals(70L, overview.totalCachedTokens)
     }
 
     @Test

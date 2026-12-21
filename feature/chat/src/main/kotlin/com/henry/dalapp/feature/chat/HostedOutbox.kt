@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.host.HostUpload
 import com.henry.dalapp.host.HostWire
+import com.henry.dalapp.storage.HostedClearReceipt
 import com.henry.dalapp.storage.HostedDraft
 import com.henry.dalapp.storage.HostedDraftStore
 import com.henry.dalapp.storage.HostedShareCapacityException
@@ -35,14 +36,25 @@ internal class HostedOutbox(
     private var writer: Job? = null
     private var disposed = false
 
-    suspend fun load(): String? {
-        if (!ready) {
-            persisted = store.load()
-            value = persisted
-            ready = true
-        }
-        return value.sending
+    suspend fun load(): HostedClearReceipt? {
+        check(!ready)
+        val clear = store.pendingClear()
+        persisted = store.load()
+        check(clear == null || persisted.sending == null)
+        value = persisted
+        ready = true
+        return clear
     }
+
+    suspend fun markClear(receipt: HostedClearReceipt) {
+        check(ready && !disposed && value.sending == null)
+        // A just-resolved send may still have its older marker on disk.
+        writer?.join()
+        check(!disposed && persisted.sending == null)
+        store.markClear(receipt)
+    }
+
+    suspend fun resolveClear(operation: String) = store.resolveClear(operation)
 
     private fun change(next: HostedDraft) {
         if (!ready || disposed) return

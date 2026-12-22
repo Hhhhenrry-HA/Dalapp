@@ -1,11 +1,23 @@
 package com.henry.dalapp.feature.chat.browser
 
+import androidx.test.core.app.ApplicationProvider
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.OkHttp
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class BrowserPermissionTest {
+    @Before fun initializeHttp() {
+        // OkHttp's Android public-suffix database uses application assets, not JVM resources.
+        OkHttp.initialize(ApplicationProvider.getApplicationContext())
+    }
     private fun access(url: String, mode: String? = null, owner: String = "a", network: Boolean = false,
                        saving: Boolean = true, grants: Set<SiteGrant> = emptySet()) = BrowserAccess.resolve(owner, buildJsonObject {
         put("url", url)

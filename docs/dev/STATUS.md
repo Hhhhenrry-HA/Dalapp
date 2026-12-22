@@ -6,6 +6,7 @@
 
 - **v0.0.22 发布准备**：主人已确认将当前全部未提交改动一并发布。先在 `release/v0.0.22` 运行 `Verify Dalapp` 全量测试、未签名 Release 与 Debug 构建，通过后快进合入 `main` 触发正式签名发布；版本说明见[本版更新](../releases/v0.0.22.md)。本机仅静态检查，不构建、不运行测试、不部署 VPS。此条更新下列历史条目中的提交与推送计划；云端结果待补。
 - 首次云端验证 `e38f597`（[运行记录](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51017909713)）发现群详情状态接收者被局部变量遮蔽、WebView 帧等待的泛型推断错误，以及服务器订阅测试错误地将停止时的首个临时态通知视为已持久化终态。保留即时隐藏工具活动，测试改用明确的取消门闩分别验证临时态与提交终态；正式发布尚未触发，修正后重新全量验证。第三方 Mermaid 原包含尾部空白，保持上游字节，差异空白检查仅对自有文件判定。
+- 第二轮云端验证 `583d47a`（[运行记录](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51020586456)）已通过前述编译与服务器订阅回归，浏览器权限用例因 OkHttp Android 公共后缀库缺少 Application Context 而失败。按 OkHttp 5.5.0 [官方 Robolectric 用例](https://github.com/square/okhttp/blob/parent-5.5.0/android-test/src/test/kotlin/okhttp/android/test/RobolectricOkHttpClientTest.kt)补齐测试资源、既有 Robolectric 依赖与 `OkHttp.initialize`；不改权限逻辑、不放宽断言，待云端复验。
 
 - 本轮未提交：[八项审查修复](DECISIONS.md#153-工具交接只延续已确认的事实2026-12-22) 已补回归源码，涉及浏览器审批和接管交还、Gemini 缺项回放、整份请求图片预算、已确认停止与跨窗口输出、VPS 重答活动及冷启动孤立媒体。沿用 HostWire 18，无数据库迁移。仅做 Kotlin PSI 语法、内嵌脚本语法和 Git 差异静态检查；未在本机构建或运行测试，未推送、部署，云端待验证。真机重点验 SPA 路由与同址接管后旧审批失效、跨站登录阻断反馈、任务换窗口后续读长输出和进程退出后的媒体回收；手机与 VPS 联验重答审批、停止、断线和成功替换。
 

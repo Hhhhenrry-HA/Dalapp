@@ -80,7 +80,7 @@ private suspend fun awaitChart(view: WebView) {
 
 private suspend fun WebView.awaitCaptureFrame() {
     withTimeoutOrNull(VISUAL_TIMEOUT_MS) {
-        suspendCancellableCoroutine { continuation ->
+        suspendCancellableCoroutine<Unit> { continuation ->
             postVisualStateCallback(0, object : WebView.VisualStateCallback() {
                 override fun onComplete(requestId: Long) {
                     if (continuation.isActive) continuation.resume(Unit)

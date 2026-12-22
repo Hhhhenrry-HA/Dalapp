@@ -204,7 +204,7 @@ fun GroupChatScreen(
         }
         "context" -> {
             val stats by produceState<GroupPublicStats?>(null, events) {
-                value = withContext(Dispatchers.Default) { thread.publicStats() }
+                this.value = withContext(Dispatchers.Default) { thread.publicStats() }
             }
             GroupContextScreen(thread, stats, context, editable,
                 onBack = { panel = if (contextBackToDetails) "details" else null },

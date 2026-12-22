@@ -3,14 +3,17 @@ package com.henry.dalapp.feature.chat
 import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupOutput
+import com.henry.dalapp.agent.GroupThread
+import com.henry.dalapp.env.SshHostChanged
+import com.henry.dalapp.env.SshHostUnverified
 import com.henry.dalapp.host.*
 import com.henry.dalapp.storage.GroupStore
+import com.henry.dalapp.storage.HostDevice
 import com.henry.dalapp.storage.HostFailure
 import com.henry.dalapp.storage.HostFleet
 import com.henry.dalapp.storage.PendingGroupRun
 import com.henry.dalapp.storage.uploadAttachments
 import kotlinx.coroutines.*
-import com.henry.dalapp.agent.GroupThread
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
@@ -18,9 +21,32 @@ import java.util.UUID
 internal class GroupIssue(val reason: String) : Exception(reason)
 
 /** Persist only the identity needed to query an uncertain remote write. Never replay a send. */
-internal class RemoteGroup(private val fleet: HostFleet, private val store: GroupStore) {
+internal class RemoteGroup(
+    private val fleet: HostFleet, private val store: GroupStore, private val confirmations: GroupReplicaConfirmations,
+) {
     private fun device(key: HostedId) = fleet.devices.value.values.singleOrNull { it.paired && it.serverId == key.server }
         ?: throw GroupIssue("找不到原设备，请检查配对。")
+
+    private suspend fun availableForNewOperation(key: HostedId): HostDevice {
+        val cached = device(key)
+        if (cached.online && cached.rosterConfirmed) return cached
+        val refreshed = try {
+            fleet.ensureAvailable(cached.sshId)
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { throw e.groupConnectionIssue() }
+        if (!refreshed.paired || refreshed.serverId != key.server) throw GroupIssue("找不到原设备，请检查配对。")
+        return refreshed
+    }
+
+    private fun Exception.groupConnectionIssue() = GroupIssue(when (this) {
+        is SshHostChanged, is SshHostUnverified -> "无法验证原设备身份，请在设备管理中核对。"
+        is HostFailure -> when (code) {
+            "AUTH" -> "原设备未通过验证，请检查配对。"
+            "OUTDATED", "UNSUPPORTED" -> "原设备版本不匹配，请检查手机和服务器更新。"
+            else -> "原设备未接受请求，请检查设备和助手授权。"
+        }
+        else -> "暂时无法连接原设备，请稍后重试。"
+    })
 
     // Serialize uploads of the same public prefix on one host, not model turns or other hosts.
     private val routes = mutableMapOf<Pair<String, String>, Mutex>()
@@ -37,40 +63,67 @@ internal class RemoteGroup(private val fleet: HostFleet, private val store: Grou
         }
     }
 
-    suspend fun sync(thread: GroupThread, key: HostedId): HostGroupRef = sync(thread, listOf(key)).getValue(key).getOrThrow()
+    suspend fun sync(thread: GroupThread, key: HostedId): HostGroupRef = withContext(Dispatchers.IO) {
+        val prepared = lazy { prepareGroupReplica(thread) }
+        try {
+            checkNotNull(commitReplica(thread, key, prepared, background = false) { store.readSyncSnapshot(thread.id, null) })
+        } catch (e: CancellationException) { throw e }
+        catch (e: DeviceReplicaInterrupted) { throw (e.failure as? GroupIssue ?: e.failure.groupConnectionIssue()) }
+        catch (e: HostFailure) {
+            throw if (e.code == "STALE_GROUP_HISTORY") GroupIssue("两端群记录不一致，请检查原设备和恢复记录。")
+                else e.groupConnectionIssue()
+        } catch (_: IllegalArgumentException) {
+            throw GroupIssue("群消息无法同步，请检查单条消息的大小。")
+        } catch (e: GroupIssue) { throw e }
+        catch (e: Exception) { throw e.groupConnectionIssue() }
+    }
 
-    suspend fun sync(thread: GroupThread, keys: List<HostedId>): Map<HostedId, Result<HostGroupRef>> = withContext(Dispatchers.IO) {
-        val prepared by lazy { runCatching { prepareGroupReplica(thread) } }
+    suspend fun syncBackground(thread: GroupThread, keys: List<HostedId>): ReplicaBatchResult = withContext(Dispatchers.IO) {
+        val prepared = lazy { prepareGroupReplica(thread) }
         var previous: GroupStore.SyncSnapshot? = null
-        buildMap {
-            for (key in keys) {
-                val result = try {
-                    route(thread.id, key.server).withLock {
-                        val host = device(key)
-                        if (!host.online) throw GroupIssue("设备离线，暂时无法同步群记录。")
-                        val snapshot = store.readSyncSnapshot(thread.id, previous).also { previous = it }
-                            ?: throw GroupIssue("群聊已删除。")
-                        val current = snapshot.thread.events
-                        if (current.first().id != thread.events.first().id || key.key !in snapshot.memberIds ||
-                            current.getOrNull(thread.events.lastIndex)?.id != thread.events.last().id) {
-                            throw GroupIssue("群记录已变化，请刷新后重试。")
-                        }
-                        Result.success(prepared.getOrThrow().sync(key.server, key.assistant) { fleet.request(host.sshId, it) })
-                    }
-                } catch (e: CancellationException) { throw e }
-                catch (e: HostFailure) {
-                    Result.failure(if (e.code == "STALE_GROUP_HISTORY") GroupIssue("两端群记录不一致，请检查原设备和恢复记录。")
-                        else GroupIssue("未能同步群记录，请检查原设备和助手授权。"))
-                } catch (_: IllegalArgumentException) {
-                    Result.failure(GroupIssue("群消息无法同步，请检查单条消息的大小。"))
-                } catch (e: Exception) { Result.failure(e) }
-                put(key, result)
+        for (key in keys) {
+            try {
+                commitReplica(thread, key, prepared, background = true) {
+                    store.readSyncSnapshot(thread.id, previous).also { previous = it }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: DeviceReplicaInterrupted) { return@withContext ReplicaBatchResult.DEVICE_INTERRUPTED }
+            catch (_: Exception) { /* No confirmation for this recipient; continue with the others. */ }
+        }
+        ReplicaBatchResult.COMPLETE
+    }
+
+    private class DeviceReplicaInterrupted(val failure: Exception) : Exception(failure)
+
+    private suspend fun commitReplica(
+        thread: GroupThread, key: HostedId, prepared: Lazy<PreparedGroupReplica>, background: Boolean,
+        readSnapshot: suspend () -> GroupStore.SyncSnapshot?,
+    ): HostGroupRef? = route(thread.id, key.server).withLock {
+        val host = try { device(key) } catch (e: GroupIssue) { throw DeviceReplicaInterrupted(e) }
+        val snapshot = readSnapshot() ?: throw GroupIssue("群聊已删除。")
+        val current = snapshot.thread.events
+        if (current.first().id != thread.events.first().id || key.key !in snapshot.memberIds ||
+            current.getOrNull(thread.events.lastIndex)?.id != thread.events.last().id) {
+            throw GroupIssue("群记录已变化，请刷新后重试。")
+        }
+        if (background && confirmations.confirmed(thread, key)) return@withLock null
+        val ref = prepared.value.sync(key.server, key.assistant) { request ->
+            try { fleet.request(host.sshId, request) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (e is java.io.IOException || e is HostFailure && e.code in setOf("AUTH", "OUTDATED", "UNAVAILABLE", "UNSUPPORTED") ||
+                    e !is HostFailure && fleet.devices.value[host.sshId]?.online != true) {
+                    throw DeviceReplicaInterrupted(e)
+                }
+                throw e
             }
         }
+        confirmations.confirm(thread, key)
+        ref
     }
 
     suspend fun context(thread: GroupThread, key: HostedId, compact: Boolean): HostContext {
-        val host = device(key)
+        val host = availableForNewOperation(key)
         val member = host.assistants.singleOrNull { it.id == key.assistant } ?: throw GroupIssue("助手已不在原设备上。")
         val model = host.models(fleet.profiles.value).singleOrNull { it.id == member.modelId }
             ?: throw GroupIssue("请先在设备管理中共享这位助手使用的模型。")
@@ -82,7 +135,10 @@ internal class RemoteGroup(private val fleet: HostFleet, private val store: Grou
             admit(host.sshId, pending, request.copy(action = HOST_GROUP_COMPACT, runId = pending.runId))
             await(pending, {}, sharedChannel = false) { false }
         }
-        return checkNotNull(fleet.request(host.sshId, request).context)
+        return try {
+            checkNotNull(fleet.request(host.sshId, request).context)
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { throw e.groupConnectionIssue() }
     }
 
     suspend fun delete(id: String, key: HostedId) {
@@ -99,8 +155,7 @@ internal class RemoteGroup(private val fleet: HostFleet, private val store: Grou
 
     suspend fun start(input: GroupInput, progress: (Long, Long) -> Unit): PendingGroupRun {
         val key = checkNotNull(HostedId.parse(input.memberId))
-        val host = device(key)
-        if (!host.online) throw GroupIssue("设备离线，暂时无法回复。")
+        val host = availableForNewOperation(key)
         val member = host.assistants.singleOrNull { it.id == key.assistant } ?: throw GroupIssue("助手已不在原设备上。")
         val model = host.models(fleet.profiles.value).singleOrNull { it.id == member.modelId }
             ?: throw GroupIssue("请先在设备管理中共享这位助手使用的模型。")
@@ -125,7 +180,8 @@ internal class RemoteGroup(private val fleet: HostFleet, private val store: Grou
         store.track(pending)
         try {
             fleet.request(ssh, req)
-        } catch (e: HostFailure) {
+        } catch (e: CancellationException) { throw e }
+        catch (e: HostFailure) {
             if (e.code in setOf("BUSY", "STALE", "STALE_GROUP_HISTORY", "MODEL_UNAVAILABLE", "NOT_FOUND", "INVALID", "FILE_UNAVAILABLE", "NO_COMPACTION")) {
                 store.forget(pending.runId)
                 throw GroupIssue(when (e.code) {

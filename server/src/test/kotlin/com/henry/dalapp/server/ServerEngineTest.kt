@@ -166,7 +166,12 @@ class ServerEngineTest {
         val token = engine.request(read).changeToken
         val text = com.henry.dalapp.host.encodeSharedMemory(mapOf("topic-032.md" to "body-452"))
         val page = com.henry.dalapp.host.MemoryPage.slice(text, 0, com.henry.dalapp.host.contentDigest(text))
+        val roster = engine.request(base.copy(action = "list"))
         assertTrue(engine.request(read.copy(action = "memoryPush", changeToken = token, memory = page)).ok)
+        val changed = engine.request(base.copy(action = "list", changeToken = roster.changeToken))
+        assertEquals(roster.changeToken, changed.changeToken)
+        assertTrue(changed.assistants.isEmpty())
+        assertTrue(changed.revision > roster.revision)
         val edit = ask.copy(runId = uuid(), text = "edit")
         assertTrue(engine.request(edit).ok)
         val waiting = awaitRun(engine, edit, "APPROVAL")
@@ -1884,6 +1889,31 @@ class ServerEngineTest {
         assertTrue(engine.request(base.copy(action = "sync", itemId = provider.id, revision = 2, provider = null)).ok)
         assertEquals("STALE", translation.await().error)
         assertNull(engine.request(chat).messages.single { it.id == row.id }.translation)
+    }
+
+    @Test fun `device discovery suppresses only unchanged authorized snapshots`() = runTest {
+        val engine = ServerEngine(open(), backgroundScope, fake { error("No inference for discovery") })
+        val base = setup(engine)
+        val query = base.copy(action = "list")
+        val empty = engine.request(query)
+        assertTrue(empty.changeToken.isNotEmpty())
+        val create = base.copy(action = "create", assistantId = uuid(), name = "A", modelId = model.id)
+        assertTrue(engine.request(create).ok)
+        val first = engine.request(query.copy(changeToken = empty.changeToken))
+        assertNotEquals(empty.changeToken, first.changeToken)
+        assertEquals(create.assistantId, first.assistants.single().id)
+        val conditional = query.copy(changeToken = first.changeToken)
+        val unchanged = engine.request(conditional)
+        assertTrue(unchanged.ok)
+        assertEquals(first.changeToken, unchanged.changeToken)
+        assertTrue(unchanged.assistants.isEmpty())
+        assertEquals(first.assistants, engine.request(query).assistants)
+        assertFalse(engine.request(conditional.copy(token = uuid())).ok)
+        assertTrue(engine.request(base.copy(action = "delete", assistantId = create.assistantId)).ok)
+        val removed = engine.request(conditional)
+        assertTrue(removed.ok)
+        assertNotEquals(first.changeToken, removed.changeToken)
+        assertTrue(removed.assistants.isEmpty())
     }
 
     private suspend fun setup(engine: ServerEngine): HostRequest {

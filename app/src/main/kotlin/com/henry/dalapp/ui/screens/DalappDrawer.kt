@@ -299,6 +299,7 @@ private fun ColumnScope.AssistantList(
             val presence = when {
                 remote == null -> AssistantPresence.local(activities[id])
                 remote.first.outdated -> AssistantPresence.UPGRADE
+                !remote.first.online && !remote.first.connectionChecked -> AssistantPresence.CONNECTING
                 !remote.first.online -> AssistantPresence.OFFLINE
                 else -> AssistantPresence.hosted(remote.second.active)
             }

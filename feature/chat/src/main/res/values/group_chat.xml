@@ -16,8 +16,8 @@
     <string name="group_edit_busy">请先结束或核对群内工作，再修改群资料。</string>
     <string name="group_delete">删除群聊</string>
     <string name="group_delete_body">删除「%1$s」的聊天记录和成员在群内的工作记录？此操作无法撤销。</string>
-    <string name="group_unavailable">暂时无法回复</string>
-    <string name="group_offline_hint">%1$s 暂时无法回复。消息仍会发到群里。</string>
+    <string name="group_unavailable">状态待确认</string>
+    <string name="group_offline_hint">尚未确认 %1$s 的状态，发送后会尝试联系。</string>
     <string name="group_drawer">打开会话侧栏</string>
     <string name="group_search">搜索群消息</string>
     <string name="group_search_empty">没有匹配的群消息。</string>

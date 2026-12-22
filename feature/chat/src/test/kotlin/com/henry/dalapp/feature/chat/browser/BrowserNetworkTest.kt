@@ -8,7 +8,14 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
 
 class BrowserNetworkTest {
     @Test fun publicAndLocalUrlsHaveSeparateSyntaxBoundaries() {
@@ -60,6 +67,64 @@ class BrowserNetworkTest {
         assertArrayEquals(bytes, readBrowserDownload(ByteArrayInputStream(bytes), limit = 3))
         assertThrows(IOException::class.java) { readBrowserDownload(ByteArrayInputStream(bytes), limit = 2) }
         assertThrows(IOException::class.java) { readBrowserDownload(ByteArrayInputStream(ByteArray(0)), limit = 3) }
+    }
+
+    @Test fun syntheticAddressExceptionIsBoundToDomainAndCannotMaskPrivateReplies() {
+        val synthetic = "198.18.0.3"
+        val vpnDns = policy(false, synthetic, "93.184.216.34")
+        assertEquals(listOf(ip(synthetic), ip("93.184.216.34")), vpnDns.lookup("example.org", allowSynthetic = true))
+        assertEquals(BrowserNetworkProblem.UNVERIFIABLE_ADDRESS,
+            assertThrows(BrowserDnsPolicyException::class.java) { vpnDns.lookup(synthetic, allowSynthetic = true) }.problem)
+        for (blocked in listOf("192.168.0.20", "169.254.169.254")) {
+            assertEquals(BrowserNetworkProblem.POLICY, assertThrows(BrowserDnsPolicyException::class.java) {
+                policy(false, synthetic, blocked).lookup("example.org", allowSynthetic = true)
+            }.problem)
+        }
+    }
+
+    @Test fun systemProxySelectionPinsFirstRouteIncludingExplicitBypass() {
+        val url = browserHttpUrl("https://example.org/path")
+        val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved("localhost", 7890))
+        assertEquals(proxy, browserSystemProxy(url, routes(proxy, Proxy.NO_PROXY)))
+        assertEquals(Proxy.NO_PROXY, browserSystemProxy(url, routes(Proxy.NO_PROXY, proxy)))
+        val socks = Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved("localhost", 7891))
+        assertEquals(BrowserNetworkProblem.UNSUPPORTED_PROXY, assertThrows(BrowserNetworkException::class.java) {
+            browserSystemProxy(url, routes(socks, Proxy.NO_PROXY))
+        }.problem)
+    }
+
+    @Test fun redirectedDocumentMatchesOnlyFinalUrlWithoutFragment() {
+        val original = browserHttpUrl("http://example.org/start#anchor")
+        val redirected = browserRedirectDestination(original, "https://example.net/sub/a?k=secret")
+        assertEquals("https://example.net/sub/a?k=secret#anchor", redirected.toString())
+        assertEquals(false, sameBrowserDocument(original, redirected))
+        assertEquals(true, sameBrowserDocument(redirected, browserHttpUrl("https://example.net/sub/a?k=secret")))
+        assertEquals(false, sameBrowserDocument(redirected, browserHttpUrl("https://example.net/sub/a")))
+        assertEquals(BrowserNetworkProblem.REDIRECT, assertThrows(BrowserNetworkException::class.java) {
+            browserRedirectDestination(redirected, "http://example.net/downgrade")
+        }.problem)
+    }
+
+    @Test fun networkFailureTypesDoNotExposeRawMessagesOrInventHttpStatus() {
+        val sensitive = "https://user:secret@example.org/?token=private"
+        for ((source, expected) in listOf(
+            UnknownHostException(sensitive) to BrowserNetworkProblem.DNS,
+            BrowserDnsPolicyException(BrowserNetworkProblem.POLICY) to BrowserNetworkProblem.POLICY,
+            SocketTimeoutException(sensitive) to BrowserNetworkProblem.TIMEOUT,
+            SSLHandshakeException(sensitive) to BrowserNetworkProblem.TLS,
+            IOException(sensitive) to BrowserNetworkProblem.CONNECTION,
+        )) {
+            val failure = source.browserNetworkFailure()
+            assertEquals(expected, failure.problem)
+            assertEquals(null, failure.httpStatus)
+            assertEquals(expected.text, failure.message)
+        }
+        assertEquals("HTTP 403", BrowserNetworkException(BrowserNetworkProblem.HTTP, 403).message)
+    }
+
+    private fun routes(vararg choices: Proxy) = object : ProxySelector() {
+        override fun select(uri: URI) = choices.toMutableList()
+        override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit
     }
 
     private fun ip(value: String): InetAddress = InetAddress.getByName(value)

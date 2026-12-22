@@ -27,7 +27,7 @@ internal fun offlineDocument(type: String, source: String): String {
 /** Main-thread handle. Page identifiers never resolve outside their creating tool registry. */
 internal class RenderedPage(val view: WebView, val access: BrowserAccess) {
     val id = UUID.randomUUID().toString()
-    private val network = BrowserNetwork(access)
+    private val network = BrowserNetwork(access, view.context)
     fun close() = network.close()
 
     fun checkOrigin() {
@@ -37,7 +37,7 @@ internal class RenderedPage(val view: WebView, val access: BrowserAccess) {
 
     private val events = ArrayDeque<String>()
     private var loading = true
-    private var failure: String? = null
+    private var failure: Exception? = null
     val target = BrowserPageTarget(id)
     val revision get() = target.revision
     var blockedNavigations by mutableStateOf(0L)
@@ -45,7 +45,7 @@ internal class RenderedPage(val view: WebView, val access: BrowserAccess) {
 
     private fun blockSite() {
         blockedNavigations++
-        if (loading) { failure = BrowserCopy.changedSite; loading = false }
+        if (loading) { failure = IllegalStateException(BrowserCopy.changedSite); loading = false }
     }
 
     private fun event(value: String) {
@@ -72,7 +72,6 @@ internal class RenderedPage(val view: WebView, val access: BrowserAccess) {
         val document = if (network.local) withContext(Dispatchers.Default) {
             offlineDocument(args.str("type") ?: "html", requireNotNull(args.str("source")))
         } else null
-        if (url != null) withContext(Dispatchers.IO) { network.checkRemote(url) }
         BrowserHost.awaitControl(view)
         view.settings.apply {
             // Native DOM inspection uses evaluateJavascript. Static responses carry a no-script CSP.
@@ -101,7 +100,12 @@ internal class RenderedPage(val view: WebView, val access: BrowserAccess) {
                     blockSite()
                     return true
                 }
-                return try { network.checkUrl(address); false } catch (_: IllegalArgumentException) { true }
+                return try { network.checkUrl(address); false } catch (_: IllegalArgumentException) {
+                    val denied = BrowserNetworkException(BrowserNetworkProblem.POLICY)
+                    event(denied.message.orEmpty())
+                    if (request.isForMainFrame) { failure = denied; loading = false }
+                    true
+                }
             }
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 val origin = request.url.host.orEmpty().take(200)
@@ -124,14 +128,25 @@ internal class RenderedPage(val view: WebView, val access: BrowserAccess) {
                 if (network.local || url == view.url) loading = false
             }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                val reason = "Page request failed (${error.errorCode})"
-                event(reason)
+                val reason = webViewNetworkFailure(error.errorCode)
+                event(reason.message.orEmpty())
                 if (request.isForMainFrame) { failure = reason; loading = false }
             }
+            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: android.net.http.SslError) {
+                handler.cancel()
+                val reason = BrowserNetworkException(BrowserNetworkProblem.TLS)
+                event(reason.message.orEmpty())
+                // This callback has no main-frame flag; never replace a valid page for a failing subresource.
+                if (loading && (error.url == view.url || error.url == view.originalUrl)) {
+                    failure = reason
+                    loading = false
+                }
+            }
             override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-                val reason = "HTTP ${response.statusCode}"
-                event(reason)
-                if (request.isForMainFrame && !access.mode.native) { failure = reason; loading = false }
+                val intercepted = network.localFailure(response.responseHeaders)
+                val reason = intercepted ?: BrowserNetworkException(BrowserNetworkProblem.HTTP, response.statusCode)
+                event(reason.message.orEmpty())
+                if (request.isForMainFrame && (intercepted != null || !access.mode.native)) { failure = reason; loading = false }
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 BrowserHost.close(view, rendererGone = true)
@@ -155,10 +170,18 @@ internal class RenderedPage(val view: WebView, val access: BrowserAccess) {
         }
         view.setDownloadListener { _, _, _, _, _ ->
             event("Download requires browser_files")
-            if (loading) { failure = "Use browser_files to download this URL"; loading = false }
+            if (loading) { failure = IllegalStateException("Use browser_files to download this URL"); loading = false }
         }
         if (document != null) view.loadDataWithBaseURL(CHART_BASE_URL, document, "text/html", "UTF-8", null)
-        else view.loadUrl(browserHttpUrl(requireNotNull(url)).toString())
+        else {
+            val requested = requireNotNull(url)
+            val destination = if (access.mode.native) {
+                withContext(Dispatchers.IO) { network.checkRemote(requested) }
+                browserHttpUrl(requested).toString()
+            } else network.prepareInitial(requested, view.settings.userAgentString)
+            BrowserHost.awaitControl(view)
+            view.loadUrl(destination)
+        }
         ready()
         checkOrigin()
         args.str("waitFor")?.let { selector ->
@@ -183,11 +206,11 @@ internal class RenderedPage(val view: WebView, val access: BrowserAccess) {
     suspend fun ready() {
         do {
             BrowserHost.awaitControl(view)
-            failure?.let { error(it) }
+            failure?.let { throw it }
             if (loading) delay(50)
         } while (loading)
         BrowserHost.awaitControl(view)
-        failure?.let { error(it) }
+        failure?.let { throw it }
         suspendCancellableCoroutine { wait ->
             view.postVisualStateCallback(revision, object : WebView.VisualStateCallback() {
                 override fun onComplete(requestId: Long) { if (wait.isActive) wait.resume(Unit) }

@@ -189,10 +189,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(storageIssue) { if (storageIssue) chat.showToast(getString(R.string.host_storage_issue)) }
         LaunchedEffect(fleet) {
             lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-                while (true) {
-                    fleet.refreshAll()
-                    kotlinx.coroutines.delay(if (fleet.devices.value.values.any { d -> d.assistants.any { it.active != null } }) 8_000L else 60_000L)
-                }
+                fleet.observeForeground()
             }
         }
         val chatState by chat.uiState.collectAsStateWithLifecycle()
@@ -284,7 +281,7 @@ class MainActivity : ComponentActivity() {
         val completeRoster = chatState.ready && groupRoster != null && shellState.rosterLoaded && fleetLoaded &&
             !storageIssue && devices == fleet.devices.value && !fleet.storageFailed.value
         SystemShortcuts(targets, snapshotComplete = completeRoster,
-            preserveServers = devices.values.filter { it.paired && !it.online }.mapTo(mutableSetOf()) { it.serverId })
+            preserveServers = devices.values.filter { it.paired && (!it.online || !it.rosterConfirmed) }.mapTo(mutableSetOf()) { it.serverId })
         LaunchedEffect(nav.current) {
             if (nav.current != Route.Backup && nav.current != Route.Skills) entries.leaveImport()
         }
@@ -595,7 +592,7 @@ class MainActivity : ComponentActivity() {
                         onDeleteTaskJournal = chat::deleteTaskJournal,
                         onStopChat = { token ->
                             val id = com.henry.dalapp.host.HostedId.parse(token.substringBefore('/'))
-                            val target = devices.values.singleOrNull { it.serverId == id?.server && it.online }
+                            val target = devices.values.singleOrNull { it.serverId == id?.server && it.paired }
                             if (id == null) chat.stopRun(token) else if (target == null) false else {
                                 scope.launch {
                                     try {

@@ -1,11 +1,14 @@
 package com.henry.dalapp.feature.chat.browser
 
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.env.ReadByteBudget
 import com.henry.dalapp.media.WorkspaceImageSnapshot
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import java.io.File
 import java.nio.file.Files
+
+private val captureFileBudget = ReadByteBudget(MessageAttachment.MAX_BYTES)
 
 /** Installed only for direct, phone-hosted private turns. Tool closures never retain a WebView. */
 internal class BrowserTools(
@@ -18,13 +21,24 @@ internal class BrowserTools(
         // ACT classifies the actual action at preparation, including in automatic approval mode.
         override fun requiresApproval(mode: ApprovalMode) = op == BrowserOp.FILES && mode == ApprovalMode.ASK
 
-        override suspend fun prepare(arguments: JsonObject): PreparedTool = withContext(Dispatchers.Main.immediate) {
+        override suspend fun parallelAdmission(arguments: JsonObject) = browserParallelAdmission(op, arguments) {
+            BrowserAccess.resolve(owner, arguments, BrowserHost.loginSaved, BrowserProfiles.grants::contains)
+        }
+
+        override suspend fun prepare(arguments: JsonObject) = prepareBrowser(arguments, parallel = false)
+        override suspend fun prepareParallel(arguments: JsonObject) = prepareBrowser(arguments, parallel = true)
+
+        private suspend fun prepareBrowser(arguments: JsonObject, parallel: Boolean): PreparedTool =
+            withContext(Dispatchers.Main.immediate) { browserStage("${op.tool}.prepare") { prepareOnMain(arguments, parallel) } }
+
+        private fun prepareOnMain(arguments: JsonObject, parallel: Boolean): PreparedTool {
             val id = arguments.str("page")
             val existing = id?.let { BrowserHost.page(owner, run, it) }
             if (id != null) require(listOf("url", "source", "mode", "privateNetwork").none { it in arguments })
             val access = if (id == null && op in setOf(BrowserOp.OPEN, BrowserOp.READ, BrowserOp.CAPTURE)) {
                 BrowserAccess.resolve(owner, arguments, BrowserHost.loginSaved, BrowserProfiles.grants::contains)
             } else null
+            if (parallel) requireBrowserParallelAccess(access)
             val generation = BrowserProfiles.generation
             val consent = op.requiresConsent(arguments, access)
             val manual = op == BrowserOp.ACT && arguments.str("action") == "handoff" ||
@@ -42,10 +56,10 @@ internal class BrowserTools(
                     }
                 }
             }
-            PreparedTool(preview, consent) {
+            return PreparedTool(preview, consent) {
                 withContext(Dispatchers.Main.immediate) {
-                    try {
-                        withTimeout(if (manual) 300_000L else BROWSER_DEADLINE) {
+                    browserStage(op.tool) {
+                        withTimeoutOrNull(if (manual) 300_000L else BROWSER_DEADLINE) {
                             if (id == null) {
                                 if (access?.mode?.native == true) check(generation == BrowserProfiles.generation) { BrowserCopy.changedAccess }
                                 withoutPage(op, arguments, access)
@@ -69,10 +83,7 @@ internal class BrowserTools(
                                     operate(op, page, arguments, approvedUrl).also { page.checkOrigin() }
                                 }
                             }
-                        }
-                    } catch (expired: TimeoutCancellationException) {
-                        currentCoroutineContext().ensureActive()
-                        throw IllegalStateException("Browser wait expired. Check page state before retrying an action.", expired)
+                        } ?: error("Browser wait expired. Check page state before retrying an action.")
                     }
                 }
             }
@@ -82,16 +93,18 @@ internal class BrowserTools(
 
     private suspend fun withoutPage(op: BrowserOp, args: JsonObject, access: BrowserAccess?): ToolExecutionResult {
         if (op == BrowserOp.FILES && args.str("action") == "download") {
-            val network = BrowserNetwork(BrowserAccess(BrowserMode.STATIC))
+            val network = BrowserNetwork(BrowserAccess(BrowserMode.STATIC), BrowserHost.applicationContext(owner))
             val (name, mime, bytes) = try { network.download(requireNotNull(args.str("url"))) }
                 finally { network.close() }
             return withContext(Dispatchers.IO) { delivered(snapshots.saveDocument(name, mime, bytes)) }
         }
         requireNotNull(access) { "Missing page" }
-        val page = BrowserHost.create(owner, run, args.side("width", DEFAULT_WIDTH), args.side("height", DEFAULT_HEIGHT), access)
+        val page = browserStage("${op.tool}.create") {
+            BrowserHost.create(owner, run, args.side("width", DEFAULT_WIDTH), args.side("height", DEFAULT_HEIGHT), access)
+        }
         return useBrowserPage(op, { BrowserHost.close(page.view) }) {
             BrowserHost.controlled(page.view) {
-                page.load(args)
+                browserStage("${op.tool}.load") { page.load(args) }
                 page.checkOrigin()
                 when (op) {
                     BrowserOp.OPEN -> ok(page.describe())
@@ -130,14 +143,21 @@ internal class BrowserTools(
             page.checkOrigin()
             check(revision == page.revision) { "Page changed during capture" }
             return withContext(Dispatchers.IO) {
-                require(output.length() in 1L..MessageAttachment.MAX_BYTES) { "Capture exceeds attachment limit; choose a smaller region" }
-                val bytes = output.readBytes()
-                delivered(when (format) {
-                    CaptureFormat.PNG -> snapshots.saveGeneratedImage("page.png", "image/png", bytes)
-                    CaptureFormat.PDF -> snapshots.saveDocument("page.pdf", "application/pdf", bytes)
-                })
+                val length = output.length()
+                require(length in 1L..MessageAttachment.MAX_BYTES) { "Capture exceeds attachment limit; choose a smaller region" }
+                captureFileBudget.withBytes(length) {
+                    val bytes = output.readBytes()
+                    delivered(when (format) {
+                        CaptureFormat.PNG -> snapshots.saveGeneratedImage("page.png", "image/png", bytes)
+                        CaptureFormat.PDF -> snapshots.saveDocument("page.pdf", "application/pdf", bytes)
+                    })
+                }
             }
-        } finally { Files.deleteIfExists(output.toPath()) }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                releaseBrowserResource("capture file") { Files.deleteIfExists(output.toPath()) }
+            }
+        }
     }
 
     private fun delivered(file: MessageAttachment) = ok(buildJsonObject {
@@ -163,6 +183,6 @@ internal inline fun <T> useBrowserPage(op: BrowserOp, close: () -> Unit, block: 
         keep = op == BrowserOp.OPEN
         return result
     } finally {
-        if (!keep) close()
+        if (!keep) releaseBrowserResource("page", close)
     }
 }

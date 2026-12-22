@@ -28,7 +28,7 @@ internal class ServerReplica(private val store: ServerStore, private val invalid
     private val requests = Mutex()
     @Volatile private var saved = store.replica()
     val accessGrant get() = state.takeIf { it.enabled }?.grant
-    private val version get() = saved.revision
+    val version get() = saved.revision
     private val state get() = saved.item ?: ReplicaState(0, false, emptyMap())
     @Volatile private var view = if (state.enabled) createView(state) else null
     private class Upload(val version: Long, val grant: Long, digest: String) {

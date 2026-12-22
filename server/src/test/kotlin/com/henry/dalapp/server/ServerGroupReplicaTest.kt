@@ -16,7 +16,7 @@ class ServerGroupReplicaTest {
     @get:Rule val folder = TemporaryFolder()
     private fun id() = UUID.randomUUID().toString()
 
-    @Test fun `interleaved pages stay private until commit and either member can finish first`() = runTest {
+    @Test fun `interrupted member reuses peer committed pages without acquiring peer grant`() = runTest {
         val root = folder.newFolder().toPath()
         val a = id()
         val b = id()
@@ -30,26 +30,51 @@ class ServerGroupReplicaTest {
             List(MAX_GROUP_REPLICA_PAGE_EVENTS + 1) { GroupEvent(text = "Message $it") }
         val thread = GroupThread(id(), events)
         val prepared = prepareGroupReplica(thread)
-        var pages = 0
-        var peer: HostGroupRef? = null
-        val ref = prepared.sync(server, a) { req ->
-            val reply = store.syncGroupReplica(a, req, now)
-            if (req.action == HOST_GROUP_REPLICA_PAGE) {
-                assertTrue(reply.ok)
-                assertEquals(reply, store.syncGroupReplica(a, req, now)) // Lost page acknowledgement.
-                assertTrue(store.authorizedGroups(a, now).isEmpty())
-                assertNull(store.groupReplicaConfirmedAt(a, thread.id, now))
-                assertNull(store.authorizedGroup(a, checkNotNull(req.groupRef), now))
-                if (pages++ == 0) {
-                    peer = prepared.sync(server, b) { store.syncGroupReplica(b, it, now) }
-                    assertNull(store.authorizedGroup(a, checkNotNull(peer), now))
-                    assertEquals(thread, store.authorizedGroup(b, checkNotNull(peer), now))
+        var stagedPage: HostRequest? = null
+        var stagedTicket: String? = null
+        val interrupted = runCatching {
+            prepared.sync(server, a) { req ->
+                val reply = store.syncGroupReplica(a, req, now)
+                if (req.action == HOST_GROUP_REPLICA_PAGE) {
+                    assertTrue(reply.ok)
+                    assertEquals(reply, store.syncGroupReplica(a, req, now)) // Replayed page acknowledgement.
+                    val cursor = checkNotNull(reply.groupReplicaCursor)
+                    assertTrue(cursor.through in 1 until events.size)
+                    stagedPage = req
+                    stagedTicket = cursor.ticket
+                    throw java.io.IOException() // Resume later from a new BEGIN.
                 }
+                reply
+            }
+        }
+        assertTrue(interrupted.exceptionOrNull() is java.io.IOException)
+        assertTrue(store.authorizedGroups(a, now).isEmpty())
+        val peerUpload = mutableListOf<GroupEvent>()
+        val peer = prepared.sync(server, b) { req ->
+            peerUpload += req.groupReplicaPage?.events.orEmpty()
+            assertNull(store.authorizedGroup(b, checkNotNull(req.groupRef), now))
+            store.syncGroupReplica(b, req, now)
+        }
+        assertEquals(events, peerUpload) // A's uncommitted staging cannot act as a shared prefix.
+        assertEquals(thread, store.authorizedGroup(b, peer, now))
+        val actions = mutableListOf<String>()
+        val ref = prepared.sync(server, a) { req ->
+            assertNull(store.authorizedGroup(a, peer, now))
+            assertNull(store.groupReplicaConfirmedAt(a, thread.id, now))
+            actions += req.action
+            val reply = store.syncGroupReplica(a, req, now)
+            assertEquals(stagedTicket, reply.groupReplicaCursor?.ticket)
+            if (req.action == HOST_GROUP_REPLICA_BEGIN) {
+                val old = checkNotNull(stagedPage)
+                assertEquals(reply, store.syncGroupReplica(a, old, now))
+                val page = checkNotNull(old.groupReplicaPage)
+                val changed = page.copy(events = page.events.dropLast(1) + page.events.last().copy(text = "Different"))
+                assertEquals("STALE_GROUP_HISTORY", store.syncGroupReplica(a, old.copy(groupReplicaPage = changed), now).error)
             }
             reply
         }
-        assertTrue(pages > 1)
-        assertEquals(ref, peer)
+        assertEquals(listOf(HOST_GROUP_REPLICA_BEGIN, HOST_GROUP_REPLICA_COMMIT), actions)
+        assertEquals(peer, ref)
         assertEquals(listOf(thread), store.authorizedGroups(a, now))
         assertEquals(listOf(thread), store.authorizedGroups(b, now))
         store.close()
@@ -70,6 +95,13 @@ class ServerGroupReplicaTest {
             assertEquals(now + 1, reopened.groupReplicaConfirmedAt(b, thread.id, now + 1))
             assertNull(reopened.groupReplicaConfirmedAt(b, thread.id, now + 8L * 24 * 60 * 60 * 1000))
             assertTrue(reopened.authorizedGroups(b, now + 8L * 24 * 60 * 60 * 1000).isEmpty())
+            val peerActions = mutableListOf<String>()
+            assertEquals(nextRef, prepareGroupReplica(next).sync(server, a) { req ->
+                peerActions += req.action
+                reopened.syncGroupReplica(a, req, now + 2)
+            })
+            assertEquals(listOf(HOST_GROUP_REPLICA_BEGIN, HOST_GROUP_REPLICA_COMMIT), peerActions)
+            assertEquals(listOf(next), reopened.authorizedGroups(a, now + 2))
         }
     }
 

@@ -47,6 +47,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.metrox.viewmodel.compose)
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core)
 }

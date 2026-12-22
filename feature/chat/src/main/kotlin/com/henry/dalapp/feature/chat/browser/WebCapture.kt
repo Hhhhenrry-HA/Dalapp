@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.pdf.PdfDocument
 import android.os.Looper
 import android.webkit.WebView
+import com.henry.dalapp.env.ReadByteBudget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -28,6 +29,8 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 private const val MAX_EXPORT_PIXELS = 12_000_000L
+// Concurrent screenshots and PDF tiles share the previous single-export ARGB allocation ceiling.
+private val bitmapBudget = ReadByteBudget(MAX_EXPORT_PIXELS * 4)
 private const val MAX_EXPORT_EDGE = 32_768
 private const val MAX_PDF_PAGES = 64
 private const val VISUAL_TIMEOUT_MS = 5_000L
@@ -49,10 +52,12 @@ internal suspend fun capturePage(view: WebView, args: JsonObject, destination: F
         val rect = view.captureBounds(options)
         require(rect.width in 1..MAX_EXPORT_EDGE && rect.height in 1..MAX_EXPORT_EDGE &&
             rect.width.toLong() * rect.height <= MAX_EXPORT_PIXELS) { "Web capture exceeds the export size limit" }
-        writeCapture(destination) { target ->
-            when (options.format) {
-                CaptureFormat.PNG -> view.capturePng(rect, target)
-                CaptureFormat.PDF -> view.capturePdf(rect, target)
+        bitmapBudget.withBytes(rect.width.toLong() * rect.height * 4) {
+            writeCapture(destination) { target ->
+                when (options.format) {
+                    CaptureFormat.PNG -> view.capturePng(rect, target)
+                    CaptureFormat.PDF -> view.capturePdf(rect, target)
+                }
             }
         }
     } finally {

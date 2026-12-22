@@ -56,22 +56,35 @@ internal object ServerGroupReplica {
         val ticket = db.ticket(ref, member.assistant)
         return when (req.action) {
             HOST_GROUP_REPLICA_BEGIN -> {
-                if (ticket != null) ticket.cursor() else {
-                    val through = head?.takeIf { it.present && it.generation == ref.generation }?.through?.coerceAtMost(ref.through) ?: 0
+                val through = head?.takeIf { it.present && it.generation == ref.generation }?.through?.coerceAtMost(ref.through) ?: 0
+                if (ticket != null && through <= ticket.through) ticket.cursor() else {
                     val digest = if (through == 0) "" else checkNotNull(db.confirmedDigest(ref.groupId, through))
                     verify(through != ref.through || digest == ref.digest, "STALE_GROUP_HISTORY")
-                    val id = UUID.randomUUID().toString()
-                    db.change("INSERT INTO group_replica_ticket VALUES(?,?,?,?,?,?,?,?,?,?,0)", id, ref.groupId, member.assistant,
-                        ref.generation, ref.through, ref.digest, through, through, digest, now + TICKET_MS)
+                    val id = ticket?.id ?: UUID.randomUUID().toString()
+                    if (ticket == null) {
+                        db.change("INSERT INTO group_replica_ticket VALUES(?,?,?,?,?,?,?,?,?,?,0)", id, ref.groupId, member.assistant,
+                            ref.generation, ref.through, ref.digest, through, through, digest, now + TICKET_MS)
+                    } else {
+                        // A peer committed more of the same prefix while this member was disconnected.
+                        // Preserve its ticket and compare its entire staged prefix before replacing those rows.
+                        verify(ticket.through == 0 || db.confirmedDigest(ref.groupId, ticket.through) == ticket.digest,
+                            "STALE_GROUP_HISTORY")
+                        db.update("DELETE FROM group_replica_pending WHERE ticket=?", id)
+                        db.change("UPDATE group_replica_ticket SET base=?,through=?,digest=?,expires=? WHERE id=?",
+                            through, through, digest, now + TICKET_MS, id)
+                    }
                     HostGroupReplicaCursor(id, through, digest)
                 }
             }
             HOST_GROUP_REPLICA_PAGE -> {
                 val current = ticket ?: throw GroupReplicaRejected("STALE_GROUP_HISTORY")
                 val page = req.groupReplicaPage ?: throw GroupReplicaRejected("INVALID")
-                verify(page.cursor.ticket == current.id && page.cursor.through in current.base..current.through &&
+                verify(page.cursor.ticket == current.id && page.cursor.through in 0..current.through &&
                     page.events.size in 1..MAX_GROUP_REPLICA_PAGE_EVENTS &&
-                    page.events.size <= ref.through - page.cursor.through)
+                    page.events.size <= ref.through - page.cursor.through &&
+                    // An old page can be replayed after BEGIN rebases the ticket, but cannot cross
+                    // the rebased boundary. Every existing entry must still match its stored digest.
+                    (page.cursor.through >= current.base || page.events.size <= current.base - page.cursor.through))
                 val encoded = page.events.map {
                     verify(it.attachments.isEmpty() && it.remoteAttachmentRecipients.isEmpty())
                     HostWire.json.encodeToString(GroupEvent.serializer(), it)

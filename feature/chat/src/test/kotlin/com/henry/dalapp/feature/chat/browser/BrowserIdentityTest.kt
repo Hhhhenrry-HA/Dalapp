@@ -69,6 +69,30 @@ class BrowserIdentityTest {
         assertNull(reopened.find("a", "first", old.first().id))
     }
 
+    @Test fun cleanupFailureCannotReplaceAReceiptFailureOrCancellation() {
+        val receipt = Any()
+        val failingClose: () -> Unit = { throw IllegalStateException() }
+        assertSame(receipt, useBrowserPage(BrowserOp.CAPTURE, failingClose) { receipt })
+        val failedLoad = BrowserNetworkException(BrowserNetworkProblem.DNS)
+        assertSame(failedLoad, assertThrows(BrowserNetworkException::class.java) {
+            useBrowserPage(BrowserOp.OPEN, failingClose) { throw failedLoad }
+        })
+        val stop = CancellationException()
+        assertSame(stop, assertThrows(CancellationException::class.java) {
+            browserStage("read") { useBrowserPage(BrowserOp.READ, failingClose) { throw stop } }
+        })
+    }
+
+    @Test fun emptyExceptionStillIdentifiesTheOriginalStageAndType() {
+        val original = IllegalStateException()
+        val failure = assertThrows(BrowserOperationFailure::class.java) {
+            browserStage("capture") { browserStage("load") { throw original } }
+        }
+        assertSame(original, failure.cause)
+        assertEquals("load", failure.stage)
+        assertTrue(failure.message.orEmpty().contains(original.javaClass.simpleName))
+    }
+
     @Test fun oneShotReadsCapturesAndFailedOrCancelledOpensReleaseImmediately() {
         var released = 0
         for (op in listOf(BrowserOp.READ, BrowserOp.CAPTURE)) {

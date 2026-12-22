@@ -23,7 +23,7 @@ internal class DalappConnectionPool<T : Closeable>(
     data class Binding(val sshId: String, val endpoint: String, val key: String, val serverId: String, val token: String) {
         override fun toString() = "DalappBinding($sshId)"
     }
-    enum class Lane { RPC, CONTROL, CHAT, DOWNLOAD }
+    enum class Lane { RPC, CONTROL, CHAT, DOWNLOAD, DISCOVERY }
     private class Retired : IOException("Dalapp SSH connection was retired")
     private data class Slot(val sshId: String, val lane: Lane)
     private class Entry<T>(val binding: Binding, var connection: T?) {
@@ -113,7 +113,7 @@ internal class DalappConnectionPool<T : Closeable>(
                 entry.users--
                 if (entry.users == 0 && entries[slot] === entry) {
                     entry.idle = scope.launch {
-                        delay(idleMillis)
+                        delay(if (slot.lane == Lane.DISCOVERY) DISCOVERY_IDLE_MS + idleMillis else idleMillis)
                         expire(slot, entry, currentCoroutineContext()[Job])
                     }
                 }

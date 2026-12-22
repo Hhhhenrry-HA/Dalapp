@@ -34,7 +34,7 @@ internal object LookupReadMemory {
     }
 }
 
-internal class ReadByteBudget(private val capacity: Long) {
+class ReadByteBudget(private val capacity: Long) {
     private val available = MutableStateFlow(capacity)
     private val admission = Mutex()
 

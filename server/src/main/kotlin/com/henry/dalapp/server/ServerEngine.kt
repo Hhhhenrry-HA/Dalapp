@@ -8,6 +8,8 @@ import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostWire
+import com.henry.dalapp.host.contentDigest
+import kotlinx.serialization.encodeToString
 import kotlinx.coroutines.CoroutineScope
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -75,10 +77,16 @@ internal class ServerEngine(
             "pair" -> info()
             "memoryPull", "memoryPush", "memoryAck" -> replica.request(req)
             "sync", "user", "skill", "mcp", "service" -> sharing.sync(req)
-            "list" -> info().copy(assistants = assistants.values.mapNotNull { lane ->
-                val current = lane.view ?: return@mapNotNull null
-                lane.clientView(current.copy(identity = "", soul = "", active = current.active?.withoutApproval()))
-            }.sortedBy { it.id })
+            "list" -> {
+                val roster = assistants.values.mapNotNull { lane ->
+                    val current = lane.view ?: return@mapNotNull null
+                    lane.clientView(current.copy(identity = "", soul = "", active = current.active?.withoutApproval()))
+                }.sortedBy { it.id }
+                // Token and payload must describe the same sanitized snapshot, including real removals.
+                val token = contentDigest(HostWire.json.encodeToString(roster))
+                info().copy(assistants = if (req.changeToken == token) emptyList() else roster,
+                    changeToken = token, revision = replica.version)
+            }
             "create" -> create(req)
             in com.henry.dalapp.host.HostHistoryActions.all -> assistants[req.assistantId]?.request(req) ?: error("NOT_FOUND")
             com.henry.dalapp.host.HOST_CONTEXT_ACTION, com.henry.dalapp.host.HOST_COMPACT_ACTION,

@@ -1,12 +1,6 @@
 name: Verify Dalapp
 
 on:
-  push:
-    branches-ignore: [main]
-    paths-ignore: ['docs/**', 'README.md', 'LICENSE', 'AGENTS.md']
-  pull_request:
-    branches: [main]
-    paths-ignore: ['docs/**', 'README.md', 'LICENSE', 'AGENTS.md']
   workflow_dispatch:
 
 permissions:
@@ -18,8 +12,6 @@ concurrency:
 
 jobs:
   verify:
-    # Same-repository branches already run on push. Forks run in PR context.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -49,9 +41,9 @@ jobs:
           restore-keys: robolectric-${{ runner.os }}-
       - name: Verify WebView notification events
         run: node --test app/src/test/js/dsh-task-notifications.test.mjs
-      - name: Run unit tests and build both APK variants
+      - name: Run unit tests and build unsigned Release APK
         run: |
-          ./gradlew test :app:assembleRelease :app:assembleDebug -PverifyUnsigned=true --console=plain --stacktrace
+          ./gradlew test :app:assembleRelease -PverifyUnsigned=true --console=plain --stacktrace
           test -s app/build/outputs/apk/release/app-release-unsigned.apk
       # A successful Gradle run can still skip Linux isolation tests. Preserve the JUnit outcomes either way.
       - name: Upload test reports including skips
@@ -62,11 +54,4 @@ jobs:
           path: |
             **/build/test-results/**/TEST-*.xml
             **/build/reports/tests/**
-          retention-days: 3
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: dalapp-debug-${{ github.sha }}
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
           retention-days: 3

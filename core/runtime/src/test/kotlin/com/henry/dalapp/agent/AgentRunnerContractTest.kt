@@ -347,6 +347,75 @@ class AgentRunnerContractTest {
         assertEquals(ToolOutcomeStatus.SUCCEEDED, saved.single().toolStatus)
     }
 
+    @Test fun pageLaneIsOrderedWhileOtherPagesRunAndExclusiveCallsWait() = runTest {
+        val firstStarted = CompletableDeferred<Unit>()
+        val otherFinished = CompletableDeferred<Unit>()
+        val executed = mutableListOf<String>()
+        fun id(args: JsonObject) = (args.getValue("id") as JsonPrimitive).content
+        val tool = object : AgentTool {
+            override val definition = ToolDefinition("browser", "", JsonObject(emptyMap()))
+            override suspend fun parallelAdmission(arguments: JsonObject): ParallelToolAdmission? =
+                (arguments["page"] as? JsonPrimitive)?.let { ParallelToolAdmission(it.content) }
+
+            override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+                val id = id(arguments)
+                when (id) {
+                    "a1" -> { firstStarted.complete(Unit); otherFinished.await() }
+                    "b1" -> firstStarted.await()
+                    "a2" -> assertEquals(listOf("b1", "a1"), executed)
+                    "close" -> assertEquals(listOf("b1", "a1", "a2"), executed)
+                    "b2" -> assertEquals("close", executed.last())
+                }
+                executed += id
+                if (id == "b1") otherFinished.complete(Unit)
+                return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+            }
+        }
+        val calls = listOf("a1" to "a", "a2" to "a", "b1" to "b", "close" to null, "b2" to "b").map { (id, page) ->
+            val arguments = buildJsonObject {
+                put("id", JsonPrimitive(id))
+                page?.let { put("page", JsonPrimitive(it)) }
+            }
+            ToolCall(id, "browser", arguments.toString())
+        }
+        val receipts = withTimeout(2_000) {
+            AgentRunner(oneToolBatch(calls)).run(ModelPreset(name = "Test", model = "test"), "", emptyList(),
+                ToolRegistry(listOf(tool)), ApprovalMode.AUTO, object : ApprovalRequester {
+                    override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = error("Unexpected approval")
+                })
+        }.filter { it.role == MessageRole.TOOL }
+        assertEquals(listOf("b1", "a1", "a2", "close", "b2"), executed)
+        assertEquals(calls.map(ToolCall::wireId), receipts.map { it.toolCallId })
+        assertEquals(List(calls.size) { ToolOutcomeStatus.SUCCEEDED }, receipts.map { it.toolStatus })
+    }
+
+    @Test fun approvalChangeInsideParallelPreparationFailsOnlyTheAffectedCall() = runTest {
+        var approvalRequested = false
+        var unsafeExecuted = false
+        val browser = object : AgentTool {
+            override val definition = ToolDefinition("browser", "", JsonObject(emptyMap()))
+            override suspend fun parallelAdmission(arguments: JsonObject) = ParallelToolAdmission()
+            override suspend fun prepareParallel(arguments: JsonObject): PreparedTool =
+                if ("changed" in arguments) PreparedTool(arguments, requiresExplicitApproval = true) {
+                    unsafeExecuted = true
+                    ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+                } else super.prepareParallel(arguments)
+            override suspend fun execute(arguments: JsonObject) = ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+        }
+        val calls = listOf(ToolCall("changed", "browser", """{"changed":true}"""), ToolCall("safe", "browser", "{}"))
+        val receipts = AgentRunner(oneToolBatch(calls)).run(ModelPreset(name = "Test", model = "test"), "", emptyList(),
+            ToolRegistry(listOf(browser)), ApprovalMode.AUTO, object : ApprovalRequester {
+                override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean {
+                    approvalRequested = true
+                    return true
+                }
+            }).filter { it.role == MessageRole.TOOL }
+        assertEquals(false, approvalRequested)
+        assertEquals(false, unsafeExecuted)
+        assertEquals(calls.map(ToolCall::wireId), receipts.map { it.toolCallId })
+        assertEquals(listOf(ToolOutcomeStatus.FAILED, ToolOutcomeStatus.SUCCEEDED), receipts.map { it.toolStatus })
+    }
+
     private fun oneToolBatch(calls: List<ToolCall>, checkReplay: (LlmChatRequest) -> Unit = {}) = object : LlmAdapter {
         private var first = true
         override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {

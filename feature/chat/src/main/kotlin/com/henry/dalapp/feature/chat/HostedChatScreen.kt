@@ -407,7 +407,7 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
     }
 
     private suspend fun refreshRoster(generation: Long) {
-        try { fleet.refresh(key.sshId) }
+        try { fleet.ensureAvailable(key.sshId, refreshRoster = true) }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             if (currentRead(generation)) connectionIssue =

@@ -36,6 +36,11 @@ internal object BrowserHost {
         loginSaved = BrowserProfiles.identity.enabled
     }
 
+    fun applicationContext(owner: String): Context? {
+        mainThread()
+        return windows[owner]?.context?.applicationContext
+    }
+
     fun page(owner: String, runId: String, id: String): RenderedPage {
         mainThread()
         return checkNotNull(tabs.find(owner, runId, id)?.rendered?.takeIf { alive(it.view) }) { BrowserCopy.closed }
@@ -66,7 +71,9 @@ internal object BrowserHost {
             attached.append(page)
             return rendered
         } catch (e: Throwable) {
-            if (pages.any { it.view === view }) close(view) else view.destroy()
+            releaseBrowserResource("create") {
+                if (pages.any { it.view === view }) close(view) else view.destroy()
+            }
             throw e
         }
     }
@@ -97,18 +104,14 @@ internal object BrowserHost {
         page.closed = true
         page.shown = false
         page.human = false
-        try {
-            page.operation?.cancel()
-            page.resume(Exit.Closed)
-            container?.uploads?.cancel(page)
-        } finally {
-            try {
-                page.rendered.close()
-                if (!page.rendererGone) view.stopLoading()
-            } finally {
-                try { container?.discard(page) } finally { view.destroy() }
-            }
-        }
+        // The tab has already left the live index. A failing callback must not strand the view or its callers.
+        releaseBrowserResource("operation") { page.operation?.cancel() }
+        releaseBrowserResource("control") { page.resume(Exit.Closed) }
+        releaseBrowserResource("picker") { container?.uploads?.cancel(page) }
+        releaseBrowserResource("network") { page.rendered.close() }
+        if (!page.rendererGone) releaseBrowserResource("stop") { view.stopLoading() }
+        releaseBrowserResource("detach") { container?.discard(page) }
+        releaseBrowserResource("destroy") { view.destroy() }
     }
 
     fun closeRunPages(owner: String, runId: String) {

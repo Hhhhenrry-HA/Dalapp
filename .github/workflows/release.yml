@@ -76,9 +76,9 @@ jobs:
           TAG_NAME="v${VERSION_NAME}"
           VERSION_CODE=$((MAJOR * 1000000 + MINOR * 1000 + NEXT_PATCH))
 
-          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "ORG_GRADLE_PROJECT_releaseVersionName=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "ORG_GRADLE_PROJECT_releaseVersionCode=${VERSION_CODE}" >> "$GITHUB_ENV"
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: ${TAG_NAME} (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE})"
 
       - name: Set up JDK 21
@@ -115,17 +115,16 @@ jobs:
       - name: Verify WebView notification events
         run: node --test app/src/test/js/dsh-task-notifications.test.mjs
 
-      - name: Run unit tests and assemble signed Release APK
-        env:
-          VERSION_NAME: ${{ steps.version.outputs.version_name }}
-          VERSION_CODE: ${{ steps.version.outputs.version_code }}
-          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+      - name: Run unit tests
         run: |
           chmod +x gradlew
-          ./gradlew test :app:assembleRelease \
-            -PreleaseVersionName="$VERSION_NAME" \
-            -PreleaseVersionCode="$VERSION_CODE" \
-            --continue --stacktrace
+          ./gradlew test --continue --stacktrace
+
+      - name: Assemble signed Release APK
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+        run: |
+          ./gradlew :app:assembleRelease --stacktrace
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk "dist/dalapp-${TAG_NAME}.apk"
           ls -lh dist

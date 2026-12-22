@@ -35,12 +35,20 @@ interface AgentTool {
     fun requiresApproval(mode: ApprovalMode): Boolean = !definition.readOnly && mode == ApprovalMode.ASK
     /** Pure admission. Opt in only if preparation and execution are concurrent-safe and cannot ask for approval. */
     fun supportsParallelExecution(arguments: JsonObject): Boolean = false
+    /** Read-only admission may switch to the dispatcher that owns the policy snapshot. */
+    suspend fun parallelAdmission(arguments: JsonObject): ParallelToolAdmission? =
+        if (supportsParallelExecution(arguments)) ParallelToolAdmission() else null
+    /** Revalidate mutable authorization here before preparing a parallel call. Never prompt from a parallel lane. */
+    suspend fun prepareParallel(arguments: JsonObject): PreparedTool = prepare(arguments)
     /** Pure routing only. Committing a batch must not connect, reserve resources or prepare later operations. */
     fun workspaceFor(arguments: JsonObject): ToolWorkspace? = null
     /** Read-only preparation, e.g. capture file versions before the approval dialog opens. */
     suspend fun prepare(arguments: JsonObject): PreparedTool = PreparedTool { execute(arguments) }
     suspend fun execute(arguments: JsonObject): ToolExecutionResult
 }
+
+/** Calls with the same non-null key execute in model order; null means an independent call. */
+data class ParallelToolAdmission(val orderKey: String? = null)
 
 /** The preview belongs to the pending approval only; it is not a model argument or a history receipt. */
 class PreparedTool private constructor(
@@ -236,10 +244,17 @@ class AgentRunner(
                 tool?.turnWork?.recorded(retained)
                 if (toolMsg.toolStatus == ToolOutcomeStatus.SUCCEEDED && tool?.concludesTurn == true) turnConcluded = true
             }
-            fun canRunInParallel(index: Int): Boolean {
-                val tool = toolRegistry.find(calls[index].name) ?: return false
-                return tool.definition.readOnly && !tool.concludesTurn && !tool.requiresApproval(approvalMode) &&
-                    tool.supportsParallelExecution(arguments[index])
+            suspend fun admitParallel(index: Int): ParallelToolAdmission? {
+                val tool = toolRegistry.find(calls[index].name) ?: return null
+                if (!tool.definition.readOnly || tool.concludesTurn || tool.requiresApproval(approvalMode)) return null
+                return try {
+                    tool.parallelAdmission(arguments[index])
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A failed classification cannot promote a call; normal preparation reports bad input.
+                    null
+                }
             }
             // A delivery cannot race a command declared later in the same response.
             val lastLaunch = calls.indexOfLast { call ->
@@ -254,15 +269,21 @@ class AgentRunner(
             while (next < calls.size) {
                 currentCoroutineContext().ensureActive()
                 val first = next++
-                if (!canRunInParallel(first)) {
+                val admission = admitParallel(first)
+                if (admission == null) {
                     onEvent(AgentRunEvent.ToolStarted(calls[first]))
                     record(first, execute(first))
                     continue
                 }
-                while (next < calls.size && canRunInParallel(next)) next++
+                val admitted = mutableListOf(admission)
+                while (next < calls.size) {
+                    admitted += admitParallel(next) ?: break
+                    next++
+                }
                 val batch = first until next
+                val lanes = batch.groupBy { index -> admitted[index - first].orderKey ?: index }.values
                 for (index in batch) onEvent(AgentRunEvent.ToolStarted(calls[index]))
-                runParallel(batch, execute = { execute(it, parallel = true) },
+                runParallel(batch, lanes, execute = { execute(it, parallel = true) },
                     completed = { onEvent(AgentRunEvent.ParallelCompleted(calls[it])) }, record = ::record)
             }
             if (turnConcluded || (toolRegistry.hasUnconfirmedWork && calls.any { toolRegistry.find(it.name)?.concludesTurn == true })) {
@@ -283,6 +304,7 @@ class AgentRunner(
     /** Children own disjoint slots. Only the parent calls the host, and only in model order for storage. */
     private suspend fun runParallel(
         batch: IntRange,
+        lanes: Collection<List<Int>>,
         execute: suspend (Int) -> AgentMessage,
         completed: suspend (Int) -> Unit,
         record: suspend (Int, AgentMessage) -> Unit,
@@ -299,12 +321,15 @@ class AgentRunner(
         }
         try {
             coroutineScope {
-                for (index in batch) launch {
+                for (lane in lanes) launch {
                     try {
-                        val message = execute(index)
-                        // No suspension between returning a result and making it available to cleanup.
-                        results[index - batch.first] = message
-                        done.trySend(index)
+                        for (index in lane) {
+                            currentCoroutineContext().ensureActive()
+                            val message = execute(index)
+                            // No suspension between returning a result and making it available to cleanup.
+                            results[index - batch.first] = message
+                            done.trySend(index)
+                        }
                     } catch (e: CancellationException) {
                         // A child cancelling itself does not otherwise cancel a launch's siblings.
                         done.close(e)
@@ -341,7 +366,7 @@ class AgentRunner(
         val tool = toolRegistry.find(call.name) ?: return failure("Unknown tool: ${call.name}")
         if (tool.concludesTurn && (launchAhead || toolRegistry.hasPendingWork)) return failure("tool_work_pending")
         val execute = try {
-            tool.prepare(parsedArgs)
+            if (parallel) tool.prepareParallel(parsedArgs) else tool.prepare(parsedArgs)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -349,7 +374,7 @@ class AgentRunner(
         }
         execute.failure?.let { return toolResultMessage(call, it.status, it.contentJson) }
         if (execute.requiresExplicitApproval || tool.requiresApproval(approvalMode)) {
-            check(!parallel) { "Parallel tool ${call.name} requested approval" }
+            if (parallel) return failure("Parallel operation now requires approval; request it separately.")
             val approved = execute.preview?.let { approvalRequester.requestPreparedApproval(call, tool.definition, it) }
                 ?: approvalRequester.requestApproval(call, tool.definition)
             if (!approved) {

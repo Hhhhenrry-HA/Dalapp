@@ -45,7 +45,7 @@ class PreparedGroupReplica internal constructor(thread: GroupThread) {
         ref = HostGroupRef(thread.id, events.first().id, events.size, digests.last())
     }
 
-    /** Each recipient still negotiates and commits its own cursor. */
+    /** BEGIN may reuse the device's committed prefix, but each recipient must COMMIT its own grant. */
     suspend fun sync(
         serverId: String,
         assistantId: String,

@@ -24,7 +24,8 @@ import kotlin.math.roundToInt
 
 /** One per run. A snapshot belongs to the run until its tool receipt is durably stored. */
 class WorkspaceImageSnapshot(private val store: AttachmentStore) : ImageSnapshot {
-    private val pending = mutableMapOf<String, File>()
+    // IO writers may still be saving other captures when the parent stores the first receipt.
+    private val pending = java.util.concurrent.ConcurrentHashMap<String, File>()
 
     fun receiptStored(attachments: List<MessageAttachment>) {
         for (attachment in attachments) pending.remove(attachment.localPath)

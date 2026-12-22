@@ -10,7 +10,7 @@
     <string name="assistant_idle">空闲</string>
     <string name="assistant_busy">忙碌</string>
     <string name="assistant_waiting">待确认</string>
-    <string name="assistant_offline">离线</string>
+    <string name="assistant_offline">未连上</string>
     <string name="assistant_upgrade">需升级</string>
     <string name="assistant_connecting">连接中</string>
     <string name="assistant_scheduled_busy">定时任务进行中，点顶部状态查看。</string>

@@ -1,16 +1,24 @@
 package com.henry.dalapp.feature.chat.browser
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.util.Log
 import android.webkit.URLUtil
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import com.henry.dalapp.agent.MessageAttachment
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.CookieJar
 import okhttp3.Dns
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -20,31 +28,55 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.Proxy
+import java.net.ProxySelector
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-internal class BrowserNetwork(private val access: BrowserAccess) {
+internal class BrowserNetwork(private val access: BrowserAccess, context: Context? = null) {
     val local = access.mode == BrowserMode.OFFLINE
+    private val connectivity = context?.getSystemService(ConnectivityManager::class.java)
     private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<Call>()
     private val addresses = BrowserAddressPolicy(access.privateNetwork, Dns.SYSTEM, ::deviceAddresses)
-    private val http = lazy {
+    private val anonymousAddresses = BrowserAddressPolicy(false, Dns.SYSTEM, ::deviceAddresses)
+    private val closed = AtomicBoolean(false)
+    private val initial = AtomicReference<InitialDocument?>()
+    // A server cannot forge the local diagnostic marker in native WebView responses.
+    private val failureToken = java.util.UUID.randomUUID().toString()
+
+    fun localFailure(headers: Map<String, String>?): BrowserNetworkException? {
+        val value = headers?.entries?.firstOrNull { it.key.equals(LOCAL_FAILURE_HEADER, ignoreCase = true) }?.value
+        val prefix = "$failureToken:"
+        if (value == null || !value.startsWith(prefix)) return null
+        val problem = BrowserNetworkProblem.entries.firstOrNull {
+            it.name == value.removePrefix(prefix) && it != BrowserNetworkProblem.HTTP
+        }
+        return problem?.let { BrowserNetworkException(it) }
+    }
+
+    private fun failedResource(failure: BrowserNetworkException): WebResourceResponse =
+        WebResourceResponse("text/plain", "UTF-8", failure.problem.localStatus, "Local browser failure",
+            mapOf(LOCAL_FAILURE_HEADER to "$failureToken:${failure.problem.name}"), ByteArrayInputStream(ByteArray(0)))
+    private val http: Lazy<OkHttpClient> = lazy {
         OkHttpClient.Builder()
             .eventListener(object : okhttp3.EventListener() {
                 override fun callStart(call: Call) {
                     active.add(call)
-                    if (closed) call.cancel()
+                    // A call that races a close cannot open a socket (regardless of the cleanup sweep).
+                    if (closed.get()) call.cancel()
                 }
-                override fun callEnd(call: Call) { active.remove(call) }
-                override fun callFailed(call: Call, ioe: IOException) { active.remove(call) }
+                override fun callEnd(call: Call) = release(call)
+                override fun callFailed(call: Call, ioe: IOException) = release(call)
+
+                private fun release(call: Call) {
+                    active.remove(call)
+                    if (closed.get()) browserNetworkCleanup(::evictConnections)
+                }
             })
-            .addInterceptor { chain ->
-                val target = chain.request().url.host
-                if (':' in target || target.all { it.isDigit() || it == '.' }) addresses.lookup(target)
-                chain.proceed(chain.request())
-            }
-            .dns(addresses)
-            .proxy(Proxy.NO_PROXY)
             .cookieJar(CookieJar.NO_COOKIES)
             .followRedirects(false)
             .followSslRedirects(false)
@@ -52,17 +84,58 @@ internal class BrowserNetwork(private val access: BrowserAccess) {
             .build()
     }
 
-    private val client by http
-    @Volatile private var closed = false
-
     fun close() {
-        closed = true
-        active.forEach { it.cancel() }
-        active.clear()
-        if (http.isInitialized()) {
-            client.dispatcher.cancelAll()
-            client.connectionPool.evictAll()
+        if (!closed.compareAndSet(false, true)) return
+        initial.set(null)
+        browserNetworkCleanup {
+            active.forEach { it.cancel() }
+            evictConnections()
         }
+    }
+
+    private fun evictConnections() {
+        if (http.isInitialized()) http.value.connectionPool.evictAll()
+    }
+
+    private fun ensureOpen() {
+        if (closed.get()) throw BrowserNetworkException(BrowserNetworkProblem.CLOSED)
+    }
+
+    private var currentVpn: Pair<Network, VpnRoute>? = null
+    private data class VpnRoute(val policy: BrowserAddressPolicy, val dns: Dns, val socketFactory: javax.net.SocketFactory)
+
+    private fun activeVpn(): Network? = connectivity?.let { manager ->
+        manager.activeNetwork?.takeIf {
+            manager.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    }
+
+    @Synchronized private fun routeFor(network: Network): VpnRoute {
+        currentVpn?.takeIf { it.first == network }?.let { return it.second }
+        val policy = BrowserAddressPolicy(false, object : Dns {
+            override fun lookup(hostname: String) = network.getAllByName(hostname).toList()
+        }, ::deviceAddresses)
+        val dns = object : Dns {
+            override fun lookup(hostname: String) = policy.lookup(hostname,
+                allowSynthetic = publicDomain(HttpUrl.Builder().scheme("https").host(hostname).build()))
+        }
+        return VpnRoute(policy, dns, network.socketFactory).also { currentVpn = network to it }
+    }
+
+    private fun newCall(request: Request): Call {
+        ensureOpen()
+        val proxy = browserSystemProxy(request.url)
+        val direct = proxy.type() == Proxy.Type.DIRECT
+        val vpn = if (direct) activeVpn()?.let(::routeFor) else null
+        if (!direct || isBrowserIpLiteral(request.url.host)) {
+            checkDestination(request.url, vpn?.policy ?: anonymousAddresses, allowSynthetic = !direct, proxyResolves = !direct)
+        }
+        // Pin the selected HTTP proxy outright and the VPN case to the same network for DNS
+        // and sockets. A VPN disconnect must not turn a synthetic-address request into direct I/O.
+        return http.value.newBuilder().proxy(proxy)
+            .dns(if (!direct) Dns.SYSTEM else vpn?.dns ?: anonymousAddresses)
+            .apply { vpn?.let { socketFactory(it.socketFactory) } }
+            .build().newCall(request)
     }
 
     /** Safe on the main thread: parse the URL without resolving or making a request. */
@@ -73,43 +146,70 @@ internal class BrowserNetwork(private val access: BrowserAccess) {
     }
 
     /** IO thread only. This is a preflight, not a pin for a subsequent native WebView request. */
-    fun checkRemote(url: String) {
-        require(!local) { "Network is unavailable for local rendering" }
+    fun checkRemote(url: String) = networkErrors {
+        ensureOpen()
         checkUrl(url)
-        addresses.lookup(browserHttpUrl(url).host)
+        val target = browserHttpUrl(url)
+        val proxied = browserSystemProxy(target, httpOnly = false).type() != Proxy.Type.DIRECT
+        checkDestination(target, addresses, allowSynthetic = proxied || activeVpn() != null, proxyResolves = proxied)
+    }
+
+    /** Fetch the anonymous main document exactly once; Chromium is only navigated to its final URL. */
+    suspend fun prepareInitial(url: String, userAgent: String): String {
+        val document = fetchFollowingRedirects(url, userAgent) { response ->
+            if (!response.isSuccessful) throw BrowserNetworkException(BrowserNetworkProblem.HTTP, response.code)
+            if (response.code == 206) throw BrowserNetworkException(BrowserNetworkProblem.PARTIAL_RESPONSE)
+            val body = response.body
+            if (body.contentLength() > MAX_INITIAL_DOCUMENT_BYTES) throw BrowserNetworkException(BrowserNetworkProblem.SIZE_LIMIT)
+            val mime = body.contentType()
+            InitialDocument(response.request.url, mime?.let { "${it.type}/${it.subtype}" } ?: FALLBACK_MIME,
+                mime?.charset()?.name(), response.code, responseHeaders(response, access.mode == BrowserMode.PUBLIC),
+                readBrowserDownload(body.byteStream(), limit = MAX_INITIAL_DOCUMENT_BYTES, allowEmpty = true))
+        }
+        ensureOpen()
+        initial.set(document)
+        if (closed.get()) {
+            initial.compareAndSet(document, null)
+            ensureOpen()
+        }
+        return document.url.toString()
     }
 
     /** WebView worker thread only. A null response opts into Chromium's native network stack. */
-    fun intercept(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-        if (closed) return denied()
+    fun intercept(view: WebView, request: WebResourceRequest): WebResourceResponse? = try {
+        ensureOpen()
         val url = request.url.toString()
-        return try {
-            checkUrl(url)
-            if (local) {
-                if (request.method != "GET") return denied()
+        checkUrl(url)
+        when {
+            local -> {
+                if (request.method != "GET") throw BrowserNetworkException(BrowserNetworkProblem.POLICY)
                 WebResourceResponse("application/javascript", "UTF-8", view.context.assets.open(ASSETS.getValue(url)))
-            } else if (access.mode.native) {
-                if (!access.allowsMainFrame(url)) {
-                    // A trusted page may use external assets, but not other sites' shared credentials.
-                    return if (request.isForMainFrame) denied() else fetchPublic(url, request)
-                }
-                // WebView does not expose native DNS binding or every redirect here.
-                checkRemote(url)
-                if (closed) denied() else null
-            } else {
-                fetchPublic(url, request)
             }
-        } catch (_: IllegalArgumentException) {
-            denied()
-        } catch (_: IOException) {
-            denied()
-        } catch (_: SecurityException) {
-            denied()
+            access.mode.native && access.allowsMainFrame(url) -> {
+                checkRemote(url)
+                ensureOpen()
+                null
+            }
+            access.mode.native && request.isForMainFrame -> throw BrowserNetworkException(BrowserNetworkProblem.POLICY)
+            else -> {
+                // The final URL also determines Chromium's base URL; never serve these bytes to a different URL.
+                val prepared = initial.get()?.takeIf {
+                    request.isForMainFrame && request.method == "GET" && sameBrowserDocument(it.url, browserHttpUrl(url))
+                }
+                if (prepared != null && initial.compareAndSet(prepared, null)) prepared.resource()
+                else fetchPublic(url, request)
+            }
         }
+    } catch (failure: IOException) {
+        failedResource(failure.browserNetworkFailure())
+    } catch (_: IllegalArgumentException) {
+        failedResource(BrowserNetworkException(BrowserNetworkProblem.POLICY))
+    } catch (_: SecurityException) {
+        failedResource(BrowserNetworkException(BrowserNetworkProblem.POLICY))
     }
 
     private fun fetchPublic(url: String, request: WebResourceRequest): WebResourceResponse {
-        if (request.method != "GET" && request.method != "HEAD") return denied()
+        if (request.method != "GET" && request.method != "HEAD") throw BrowserNetworkException(BrowserNetworkProblem.POLICY)
         val outbound = Request.Builder().url(browserHttpUrl(url)).method(request.method, null)
         // Do not replay origin, referrer, cookies, authorization or other browser-controlled headers.
         request.requestHeaders.forEach { (name, value) ->
@@ -117,20 +217,13 @@ internal class BrowserNetwork(private val access: BrowserAccess) {
                 outbound.header(name, value)
             }
         }
-        val response = client.newCall(outbound.build()).execute()
+        val response = newCall(outbound.build()).execute()
         try {
             val status = response.code
-            // WebResourceResponse disallows 3xx. Following behind Chromium's back would assign
-            // the final document to the wrong URL/origin (including the base URL for subresources).
-            if (status !in 200..599 || status in 300..399) {
-                response.close()
-                return denied()
-            }
+            // Subresources/reloads handled directly by Chromium cannot safely substitute a different URL.
+            if (status !in 200..599 || status in 300..399) throw BrowserNetworkException(BrowserNetworkProblem.REDIRECT)
             val body = response.body
-            if (body.contentLength() > MessageAttachment.MAX_BYTES) {
-                response.close()
-                return denied()
-            }
+            if (body.contentLength() > MessageAttachment.MAX_BYTES) throw BrowserNetworkException(BrowserNetworkProblem.SIZE_LIMIT)
             val contentType = body.contentType()
             val mime = contentType?.let { "${it.type}/${it.subtype}" } ?: FALLBACK_MIME
             val headers = responseHeaders(response, access.mode == BrowserMode.PUBLIC)
@@ -143,30 +236,37 @@ internal class BrowserNetwork(private val access: BrowserAccess) {
         }
     }
 
-    suspend fun download(url: String): Triple<String, String, ByteArray> = withTimeout(DOWNLOAD_TIMEOUT_MS) {
-        require(!local) { "Network is unavailable for local rendering" }
-        var target = browserHttpUrl(url)
-        repeat(MAX_REDIRECTS + 1) { hop ->
-            checkUrl(target.toString())
-            val result = suspendCancellableCoroutine<DownloadStep> { waiting ->
-                val call = client.newCall(Request.Builder().url(target).build())
-                waiting.invokeOnCancellation { call.cancel() }
+    suspend fun download(url: String): Triple<String, String, ByteArray> = fetchFollowingRedirects(url, read = ::readDownload)
+
+    private suspend fun <T : Any> fetchFollowingRedirects(
+        url: String, userAgent: String? = null, read: (Response) -> T,
+    ): T = withTimeoutOrNull(DOWNLOAD_TIMEOUT_MS) {
+        var target = networkErrors { browserHttpUrl(url) }
+        for (hop in 0..MAX_REDIRECTS) {
+            val call = withContext(Dispatchers.IO) {
+                networkErrors {
+                    checkUrl(target.toString())
+                    newCall(Request.Builder().url(target).apply { userAgent?.let { header("User-Agent", it) } }.build())
+                }
+            }
+            val result = suspendCancellableCoroutine<FetchStep<T>> { waiting ->
+                waiting.invokeOnCancellation { browserNetworkCleanup { call.cancel() } }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
-                        waiting.resumeWithException(e)
+                        waiting.resumeWithException(e.browserNetworkFailure())
                     }
 
                     override fun onResponse(call: Call, response: Response) {
                         val step = try {
                             response.use {
                                 if (it.code in REDIRECT_CODES) {
-                                    DownloadStep.Redirect(it.header("Location") ?: throw IOException("Missing download redirect"))
+                                    FetchStep.Redirect(it.header("Location") ?: throw BrowserNetworkException(BrowserNetworkProblem.REDIRECT))
                                 } else {
-                                    DownloadStep.Complete(readDownload(it))
+                                    FetchStep.Complete(read(it))
                                 }
                             }
                         } catch (failure: Exception) {
-                            waiting.resumeWithException(failure)
+                            waiting.resumeWithException(if (failure is IOException) failure.browserNetworkFailure() else failure)
                             return
                         }
                         waiting.resume(step)
@@ -174,22 +274,21 @@ internal class BrowserNetwork(private val access: BrowserAccess) {
                 })
             }
             when (result) {
-                is DownloadStep.Complete -> return@withTimeout result.value
-                is DownloadStep.Redirect -> {
-                    if (hop == MAX_REDIRECTS) throw IOException("Too many download redirects")
-                    val destination = resolveDownloadRedirect(target, result.location)
-                    if (target.isHttps && !destination.isHttps) throw IOException("Insecure download redirect")
-                    target = destination
+                is FetchStep.Complete -> return@withTimeoutOrNull result.value
+                is FetchStep.Redirect -> {
+                    if (hop == MAX_REDIRECTS) throw BrowserNetworkException(BrowserNetworkProblem.REDIRECT)
+                    target = browserRedirectDestination(target, result.location)
                 }
             }
         }
-        error("Download redirect budget exhausted")
-    }
+        throw BrowserNetworkException(BrowserNetworkProblem.REDIRECT)
+    } ?: throw BrowserNetworkException(BrowserNetworkProblem.TIMEOUT)
 
     private fun readDownload(response: Response): Triple<String, String, ByteArray> {
-        if (!response.isSuccessful || response.code == 206) throw IOException("Download failed (${response.code})")
+        if (!response.isSuccessful) throw BrowserNetworkException(BrowserNetworkProblem.HTTP, response.code)
+        if (response.code == 206) throw BrowserNetworkException(BrowserNetworkProblem.PARTIAL_RESPONSE)
         val body = response.body
-        if (body.contentLength() > MessageAttachment.MAX_BYTES) throw IOException("Download exceeds attachment size limit")
+        if (body.contentLength() > MessageAttachment.MAX_BYTES) throw BrowserNetworkException(BrowserNetworkProblem.SIZE_LIMIT)
         val mime = body.contentType()?.let { "${it.type}/${it.subtype}" } ?: FALLBACK_MIME
         val filename = URLUtil.guessFileName(response.request.url.toString(), response.header("Content-Disposition"), mime)
             .substringAfterLast('/').substringAfterLast('\\')
@@ -210,20 +309,22 @@ internal fun resolveDownloadRedirect(from: okhttp3.HttpUrl, location: String): o
     }
     if (raw.isAbsolute) return browserHttpUrl(location)
     // OkHttp resolves query-only references and dot segments against the URL actually fetched.
-    return from.resolve(location) ?: throw IOException("Invalid download redirect")
+    val result = from.resolve(location) ?: throw IOException("Invalid download redirect")
+    if (result.username.isNotEmpty() || result.password.isNotEmpty()) throw IOException("Invalid download redirect")
+    return result
 }
 
-internal fun readBrowserDownload(input: InputStream, limit: Long = MessageAttachment.MAX_BYTES): ByteArray {
+internal fun readBrowserDownload(input: InputStream, limit: Long = MessageAttachment.MAX_BYTES, allowEmpty: Boolean = false): ByteArray {
     val output = ByteArrayOutputStream()
     val chunk = ByteArray(8 * 1024)
     while (true) {
         // Read at most one byte past the remaining quota to distinguish exact limit from overflow.
         val count = input.read(chunk, 0, minOf(chunk.size.toLong(), limit - output.size() + 1).toInt())
         if (count == -1) break
-        if (count > limit - output.size()) throw IOException("Download exceeds attachment size limit")
+        if (count > limit - output.size()) throw BrowserNetworkException(BrowserNetworkProblem.SIZE_LIMIT)
         output.write(chunk, 0, count)
     }
-    if (output.size() == 0) throw IOException("Empty download")
+    if (!allowEmpty && output.size() == 0) throw BrowserNetworkException(BrowserNetworkProblem.EMPTY_RESPONSE)
     return output.toByteArray()
 }
 
@@ -253,7 +354,7 @@ private class LimitedResponseStream(input: InputStream, private val response: Re
     }
 
     private fun checkLimit() {
-        if (bytes > MessageAttachment.MAX_BYTES) throw IOException("Browser resource exceeds size limit")
+        if (bytes > MessageAttachment.MAX_BYTES) throw BrowserNetworkException(BrowserNetworkProblem.SIZE_LIMIT)
     }
 
     private inline fun consume(read: () -> Int): Int {
@@ -277,9 +378,68 @@ private class LimitedResponseStream(input: InputStream, private val response: Re
     }
 }
 
-private sealed interface DownloadStep {
-    data class Redirect(val location: String) : DownloadStep
-    data class Complete(val value: Triple<String, String, ByteArray>) : DownloadStep
+private sealed interface FetchStep<out T> {
+    data class Redirect(val location: String) : FetchStep<Nothing>
+    data class Complete<T>(val value: T) : FetchStep<T>
+}
+
+private data class InitialDocument(
+    val url: HttpUrl,
+    val mime: String,
+    val encoding: String?,
+    val status: Int,
+    val headers: Map<String, String>,
+    val body: ByteArray,
+) {
+    fun resource() = WebResourceResponse(mime, encoding, status, "Response", headers, ByteArrayInputStream(body))
+}
+
+internal fun sameBrowserDocument(first: HttpUrl, second: HttpUrl) =
+    first.newBuilder().fragment(null).build() == second.newBuilder().fragment(null).build()
+
+internal fun browserRedirectDestination(from: HttpUrl, location: String): HttpUrl {
+    val target = try { resolveDownloadRedirect(from, location) }
+    catch (failure: IOException) { throw BrowserNetworkException(BrowserNetworkProblem.REDIRECT, cause = failure) }
+    catch (failure: IllegalArgumentException) { throw BrowserNetworkException(BrowserNetworkProblem.REDIRECT, cause = failure) }
+    if (from.isHttps && !target.isHttps) throw BrowserNetworkException(BrowserNetworkProblem.REDIRECT)
+    // HTTP redirects inherit the original fragment when Location omits one.
+    return if (target.fragment == null && from.fragment != null) target.newBuilder().fragment(from.fragment).build() else target
+}
+
+internal fun browserSystemProxy(url: HttpUrl, selector: ProxySelector? = ProxySelector.getDefault(), httpOnly: Boolean = true): Proxy {
+    val proxy = try { selector?.select(url.toUri())?.firstOrNull() ?: Proxy.NO_PROXY }
+    catch (_: IllegalArgumentException) { throw BrowserNetworkException(BrowserNetworkProblem.UNSUPPORTED_PROXY) }
+    if (httpOnly && proxy.type() == Proxy.Type.SOCKS) throw BrowserNetworkException(BrowserNetworkProblem.UNSUPPORTED_PROXY)
+    return proxy
+}
+
+private fun publicDomain(url: HttpUrl): Boolean {
+    val host = url.host.trimEnd('.')
+    return !isBrowserIpLiteral(host) && host.substringAfterLast('.') !in NONPUBLIC_SUFFIXES &&
+        url.topPrivateDomain() != null
+}
+
+private fun checkDestination(url: HttpUrl, policy: BrowserAddressPolicy, allowSynthetic: Boolean, proxyResolves: Boolean) {
+    policy.checkHost(url.host)
+    try { policy.lookup(url.host, allowSynthetic && publicDomain(url)) }
+    catch (failure: UnknownHostException) {
+        // An OS-selected proxy is trusted for DNS only on normal registrable names. Never turn a
+        // local policy rejection into permission to let the proxy try another address.
+        if (failure is BrowserDnsPolicyException || !proxyResolves || !publicDomain(url)) throw failure
+    }
+}
+
+private inline fun <T> networkErrors(block: () -> T): T = try { block() }
+catch (failure: IOException) { throw failure.browserNetworkFailure() }
+catch (failure: IllegalArgumentException) { throw BrowserNetworkException(BrowserNetworkProblem.POLICY, cause = failure) }
+catch (failure: SecurityException) { throw BrowserNetworkException(BrowserNetworkProblem.POLICY, cause = failure) }
+
+private fun browserNetworkCleanup(action: () -> Unit) {
+    Dispatchers.IO.dispatch(EmptyCoroutineContext, Runnable {
+        try { action() } catch (failure: RuntimeException) {
+            Log.w("DalappBrowser", "Network cleanup failed (${failure.javaClass.simpleName})")
+        }
+    })
 }
 
 private fun responseHeaders(response: Response, scripts: Boolean): Map<String, String> = buildMap {
@@ -299,7 +459,9 @@ private fun responseHeaders(response: Response, scripts: Boolean): Map<String, S
     put("Referrer-Policy", "no-referrer")
 }
 
-private fun denied() = WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+private const val LOCAL_FAILURE_HEADER = "X-Dalapp-Browser-Failure"
+
+private val NONPUBLIC_SUFFIXES = setOf("arpa", "example", "home", "internal", "invalid", "lan", "local", "localhost", "onion", "test")
 
 private val ASSET_HOST = requireNotNull(java.net.URI(CHART_BASE_URL).host)
 private val ASSETS = listOf(MERMAID_SCRIPT_URL, ECHARTS_SCRIPT_URL).associateWith {
@@ -309,6 +471,9 @@ private const val FALLBACK_MIME = "application/octet-stream"
 private const val PUBLIC_CSP = "default-src 'none'; worker-src 'none'; object-src 'none'; frame-src 'none'; " +
     "base-uri 'none'; form-action 'none'; style-src 'unsafe-inline' http: https:; " +
     "img-src http: https: data:; font-src http: https: data:"
+// Anonymous main document bytes are held until Chromium requests the final URL. Keep the
+// allocation bounded per live page independently of the much larger attachment download quota.
+private const val MAX_INITIAL_DOCUMENT_BYTES = 2L * 1024 * 1024
 private const val CALL_SECONDS = 20L
 private const val DOWNLOAD_TIMEOUT_MS = 30_000L
 private const val MAX_REDIRECTS = 5

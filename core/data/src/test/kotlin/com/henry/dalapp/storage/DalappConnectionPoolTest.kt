@@ -62,6 +62,29 @@ class DalappConnectionPoolTest {
         assertTrue(otherDevice.closed)
     }
 
+    @Test fun discoverySpansAnIdleIntervalWithoutBlockingCommands() = runTest {
+        val pool = DalappConnectionPool<Transport>(backgroundScope)
+        val release = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Transport>()
+        val reader = async {
+            pool.use(device, DalappConnectionPool.Lane.DISCOVERY, ::Transport) { transport, _ ->
+                started.complete(transport)
+                release.await()
+            }
+        }
+        val first = started.await()
+        val command = pool.use(device, rpc, ::Transport) { transport, _ -> transport }
+        assertNotSame(first, command)
+        assertSame(first.session, command.session)
+        release.complete(Unit)
+        reader.await()
+        testScheduler.advanceTimeBy(DISCOVERY_IDLE_MS)
+        assertTrue(command.closed)
+        assertSame(first, pool.use(device, DalappConnectionPool.Lane.DISCOVERY, ::Transport) { transport, _ -> transport })
+        testScheduler.advanceTimeBy(2 * DISCOVERY_IDLE_MS)
+        assertTrue(first.closed)
+    }
+
     @Test fun controlReusesIdleRpcTransportInsteadOfColdStarting() = runTest {
         val pool = DalappConnectionPool<Transport>(backgroundScope)
         val rpcTransport = pool.use(device, rpc, ::Transport) { transport, _ -> transport }

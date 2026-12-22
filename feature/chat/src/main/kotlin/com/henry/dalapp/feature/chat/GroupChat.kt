@@ -75,7 +75,8 @@ class GroupChat internal constructor(
     private val localContext: suspend (GroupTurn, Boolean) -> com.henry.dalapp.host.HostContext,
 ) {
     private val store = repo.groups
-    private val remote = RemoteGroup(fleet, store)
+    private val confirmations = GroupReplicaConfirmations()
+    private val remote = RemoteGroup(fleet, store, confirmations)
     /** Null is unknown; an empty list is an authoritative empty roster. */
     val roster: StateFlow<List<GroupThread>?> = store.threads.map<List<GroupThread>, List<GroupThread>?> { it }
         .flowOn(Dispatchers.IO).catch { messages.error("读取群聊失败，请重新打开应用。"); emit(null) }
@@ -89,39 +90,7 @@ class GroupChat internal constructor(
     private var creating = false
 
     init {
-        scope.launch {
-            val online = fleet.devices.map { devices ->
-                devices.values.filter { it.online && it.paired }.mapTo(hashSetOf()) { it.serverId }
-            }.distinctUntilChanged()
-            val renewal = flow {
-                var day = 0L
-                while (true) { emit(day++); delay(24L * 60 * 60 * 1000) }
-            }
-            // Only successful acknowledgements are cached. Reconnect and process restart query the VPS cursor.
-            val confirmed = mutableMapOf<Pair<String, HostedId>, Pair<String, Long>>()
-            combine(threads, online, renewal) { groups, servers, day -> Triple(groups, servers, day) }
-                .conflate().collect { (groups, servers, day) ->
-                    val keep = mutableSetOf<Pair<String, HostedId>>()
-                    for (thread in groups) {
-                        val targets = thread.profile.members.mapNotNull { HostedId.parse(it.id) }
-                        val cursor = thread.events.last().id to day
-                        val onlineTargets = targets.filter { it.server in servers }
-                        keep.addAll(onlineTargets.map { thread.id to it })
-                        val pending = onlineTargets.filter { confirmed[thread.id to it] != cursor }
-                        var incomplete = onlineTargets.size != targets.size
-                        if (pending.isNotEmpty()) try {
-                            for ((key, result) in remote.sync(thread, pending)) {
-                                if (result.isSuccess) confirmed[thread.id to key] = cursor else incomplete = true
-                            }
-                        } catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { incomplete = true }
-                        if (threads.value.any { it.id == thread.id } && (incomplete || states.value[thread.id]?.syncError != null)) {
-                            change(thread.id) { it.copy(syncError = if (incomplete) "部分设备尚未同步最新群记录。连接原设备后可刷新成员上下文重试。" else null) }
-                        }
-                    }
-                    confirmed.keys.retainAll(keep)
-                }
-        }
+        scope.launch { syncReplicas() }
         scope.launch {
             try {
                 for (run in store.pending()) if (run.groupId !in lanes) {
@@ -129,6 +98,54 @@ class GroupChat internal constructor(
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { messages.error("无法读取群聊中的服务器任务。") }
+        }
+    }
+
+    private suspend fun syncReplicas() = coroutineScope {
+        val online = fleet.devices.map { devices ->
+            devices.values.filter { it.online && it.paired }.mapTo(hashSetOf()) { it.serverId }
+        }.distinctUntilChanged()
+        val foreground = flow {
+            var epoch = 0L
+            emit(epoch)
+            fleet.foreground.collect { if (it) emit(++epoch) }
+        }
+        val renewal = confirmations.renewals()
+        val workers = mutableMapOf<String, Pair<MutableStateFlow<GroupReplicaWork>, Job>>()
+        val incomplete = mutableMapOf<String, Set<String>>()
+        fun report(server: String, groups: Set<String>) {
+            val changed = incomplete[server].orEmpty() + groups
+            if (groups.isEmpty()) incomplete.remove(server) else incomplete[server] = groups
+            for (id in changed) if (threads.value.any { it.id == id }) {
+                val error = if (incomplete.values.any { id in it })
+                    "部分设备尚未同步最新群记录。可刷新成员上下文重试。" else null
+                if (states.value[id]?.syncError != error) change(id) { it.copy(syncError = error) }
+            }
+        }
+        combine(threads, online, foreground, renewal) { groups, servers, epoch, day ->
+            val targets = buildMap<String, MutableList<GroupReplicaTarget>> {
+                for (thread in groups) {
+                    val byServer = thread.profile.members.mapNotNull { HostedId.parse(it.id) }.groupBy { it.server }
+                    for ((server, members) in byServer) getOrPut(server) { mutableListOf() }.add(GroupReplicaTarget(thread, members))
+                }
+            }
+            targets.mapValues { (server, groups) -> GroupReplicaWork(groups, server in servers, epoch, day) }
+        }.collect { batches ->
+            for (server in workers.keys - batches.keys) {
+                workers.remove(server)?.second?.cancel()
+                report(server, emptySet())
+            }
+            for ((server, work) in batches) {
+                val worker = workers[server]
+                if (worker != null) worker.first.value = work else {
+                    val input = MutableStateFlow(work)
+                    val job = launch {
+                        deliverGroupReplicas(server, input, confirmations, sync = remote::syncBackground,
+                            report = { report(server, it) })
+                    }
+                    workers[server] = input to job
+                }
+            }
         }
     }
 
@@ -281,8 +298,10 @@ class GroupChat internal constructor(
     fun update(id: String, profile: GroupProfile) = edit(id) { thread ->
         require(profile.isValid())
         if (thread.profile != profile) {
-            revoke(id, thread.profile.members.map { it.id } - profile.members.map { it.id }.toSet())
+            val removed = thread.profile.members.map { it.id }.toSet() - profile.members.map { it.id }.toSet()
+            revoke(id, removed)
             store.append(id, GroupEvent(profile = profile))
+            if (removed.isNotEmpty()) confirmations.forget(id, removed)
         }
     }
 
@@ -296,6 +315,7 @@ class GroupChat internal constructor(
             if (draft?.saveFailed == true) throw GroupIssue("请先保存草稿再清空群记录。")
             revoke(id, thread.remoteOwners())
             store.clear(id, thread.events.last().id)
+            confirmations.forget(id)
             if (draft != null) {
                 draft.persisted = draft.persisted.copy(replyTo = null)
                 draft.apply(draft.value.copy(replyTo = null))
@@ -308,6 +328,7 @@ class GroupChat internal constructor(
     fun delete(id: String, onDeleted: () -> Unit) = edit(id) { thread ->
         revoke(id, thread.remoteOwners())
         store.delete(id)
+        confirmations.forget(id)
         composers.remove(id)?.let { draft ->
             draft.disposed = true
             draft.work?.join()
@@ -554,10 +575,10 @@ class GroupChat internal constructor(
                     unresolved = pending().isNotEmpty()
                 }
                 change(id) { GroupActivity(error = if (unresolved) it.error ?: UNCONFIRMED_REPLY else it.error,
-                    canReconnect = unresolved, admitting = it.admitting) }
+                    canReconnect = unresolved, admitting = it.admitting, syncError = it.syncError) }
             } catch (_: Exception) {
                 change(id) { GroupActivity(error = "未能确认回复状态，请稍后核对。", canReconnect = true,
-                    admitting = it.admitting) }
+                    admitting = it.admitting, syncError = it.syncError) }
             }
         }
 

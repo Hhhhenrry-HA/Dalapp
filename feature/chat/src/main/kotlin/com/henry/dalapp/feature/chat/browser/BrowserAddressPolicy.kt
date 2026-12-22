@@ -14,26 +14,41 @@ internal class BrowserAddressPolicy(
     private val dns: Dns,
     private val localAddresses: () -> Set<InetAddress>,
 ) : Dns {
-    override fun lookup(hostname: String): List<InetAddress> {
+    override fun lookup(hostname: String): List<InetAddress> = lookup(hostname, allowSynthetic = false)
+
+    fun checkHost(hostname: String) {
         val host = hostname.trimEnd('.').lowercase()
         if (host == "metadata" || host.startsWith("metadata.") || host == "instance-data" ||
             host.startsWith("instance-data.") || (!allowPrivate &&
                 (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local")))) {
-            throw UnknownHostException("Browser destination is not permitted")
+            throw BrowserDnsPolicyException(BrowserNetworkProblem.POLICY)
         }
+    }
+
+    fun lookup(hostname: String, allowSynthetic: Boolean): List<InetAddress> {
+        checkHost(hostname)
         val addresses = dns.lookup(hostname)
         val local = try {
             if (allowPrivate) emptySet() else localAddresses()
         } catch (failure: SecurityException) {
-            throw UnknownHostException("Cannot verify browser destination").apply { initCause(failure) }
+            throw BrowserDnsPolicyException(BrowserNetworkProblem.POLICY).apply { initCause(failure) }
         }
-        if (addresses.isEmpty() || addresses.any {
-                forbiddenAlways(it) || (!allowPrivate && (it in local || !globallyRoutable(it)))
-            }) {
-            throw UnknownHostException("Browser destination is not permitted")
+        if (addresses.isEmpty()) throw UnknownHostException()
+        if (addresses.any { forbiddenAlways(it) || it in local ||
+                !it.isSyntheticBrowserAddress() && !allowPrivate && !globallyRoutable(it) }) {
+            throw BrowserDnsPolicyException(BrowserNetworkProblem.POLICY)
+        }
+        if (addresses.any { it.isSyntheticBrowserAddress() } && (!allowSynthetic || isBrowserIpLiteral(hostname))) {
+            throw BrowserDnsPolicyException(BrowserNetworkProblem.UNVERIFIABLE_ADDRESS)
         }
         return addresses
     }
+}
+
+internal fun isBrowserIpLiteral(host: String) = ':' in host || host.trimEnd('.').all { it.isDigit() || it == '.' }
+
+private fun InetAddress.isSyntheticBrowserAddress(): Boolean = address.let {
+    it.size == 4 && (it[0].toInt() and 255) == 198 && it[1].toInt() in 18..19
 }
 
 internal fun browserHttpUrl(value: String): HttpUrl {

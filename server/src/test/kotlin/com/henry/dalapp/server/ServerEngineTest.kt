@@ -387,45 +387,67 @@ class ServerEngineTest {
 
     @Test fun `subscription releases control and reconnect returns only committed rows`() = runTest {
         val started = CompletableDeferred<Unit>()
-        val engine = ServerEngine(open(), backgroundScope, fake { started.complete(Unit); awaitCancellation() })
-        val base = setup(engine)
-        val create = base.copy(action = "create", assistantId = uuid(), name = "测试", modelId = model.id)
-        assertTrue(engine.request(create).ok)
-        val read = create.copy(action = "chat")
-        val initial = engine.request(read)
-        val waiting = async(start = CoroutineStart.UNDISPATCHED) {
-            engine.request(read.copy(after = 0, changeToken = initial.changeToken, waitMillis = HostWire.MAX_WAIT_MILLIS))
-        }
-        assertFalse(waiting.isCompleted)
-        val send = create.copy(action = "send", runId = uuid(), text = "hello")
-        assertTrue(engine.request(send).ok)
-        runCurrent()
-        val accepted = waiting.await()
-        assertEquals(listOf("hello"), accepted.messages.map { it.content })
-        assertEquals(1L, accepted.lastSequence)
-        started.await()
-        val streaming = engine.request(read.copy(after = accepted.lastSequence))
-        assertTrue(streaming.messages.isEmpty())
-        assertTrue(streaming.draft?.isStreaming == true)
-        val update = async(start = CoroutineStart.UNDISPATCHED) {
-            engine.request(read.copy(after = 1, changeToken = streaming.changeToken, waitMillis = HostWire.MAX_WAIT_MILLIS))
-        }
-        assertFalse(update.isCompleted)
-        assertTrue(engine.request(send.copy(action = "stop")).ok)
-        runCurrent()
-        val finished = update.await()
-        assertNull(finished.assistants.single().active)
-        assertNull(finished.draft)
-        assertEquals(2L, finished.firstSequence)
-        assertEquals(MessageRole.NOTICE, finished.messages.single().role)
-        assertEquals(finished.messages, engine.request(read.copy(after = 1)).messages)
-        val deleting = async(start = CoroutineStart.UNDISPATCHED) {
-            engine.request(read.copy(after = finished.lastSequence, changeToken = finished.changeToken, waitMillis = 12_000))
-        }
-        assertFalse(deleting.isCompleted)
-        assertTrue(engine.request(read.copy(action = "delete")).ok)
-        assertEquals("NOT_FOUND", deleting.await().error)
-        assertEquals("NOT_FOUND", engine.request(create).error)
+        val releaseStop = CompletableDeferred<Unit>()
+        val engine = ServerEngine(open(), backgroundScope, fake {
+            started.complete(Unit)
+            try { awaitCancellation() }
+            finally { withContext(NonCancellable) { releaseStop.await() } }
+        })
+        try {
+            val base = setup(engine)
+            val create = base.copy(action = "create", assistantId = uuid(), name = "测试", modelId = model.id)
+            assertTrue(engine.request(create).ok)
+            val read = create.copy(action = "chat")
+            val initial = engine.request(read)
+            val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+                engine.request(read.copy(after = 0, changeToken = initial.changeToken, waitMillis = HostWire.MAX_WAIT_MILLIS))
+            }
+            assertFalse(waiting.isCompleted)
+            val send = create.copy(action = "send", runId = uuid(), text = "hello")
+            assertTrue(engine.request(send).ok)
+            runCurrent()
+            val accepted = waiting.await()
+            assertEquals(listOf("hello"), accepted.messages.map { it.content })
+            assertEquals(1L, accepted.lastSequence)
+            started.await()
+            val streaming = engine.request(read.copy(after = accepted.lastSequence))
+            assertTrue(streaming.messages.isEmpty())
+            assertTrue(streaming.draft?.isStreaming == true)
+            val update = async(start = CoroutineStart.UNDISPATCHED) {
+                engine.request(read.copy(after = accepted.lastSequence, changeToken = streaming.changeToken, waitMillis = HostWire.MAX_WAIT_MILLIS))
+            }
+            assertFalse(update.isCompleted)
+            assertTrue(engine.request(send.copy(action = "stop")).ok)
+            runCurrent()
+            // Stop first wakes readers to clear live tool activity; cleanup has not committed yet.
+            val stopping = update.await()
+            assertEquals(send.runId, stopping.assistants.single().active?.id)
+            assertEquals("RUNNING", stopping.assistants.single().active?.status)
+            assertTrue(stopping.messages.isEmpty())
+            assertNull(stopping.toolActivity)
+            assertNotEquals(streaming.changeToken, stopping.changeToken)
+            val completion = async(start = CoroutineStart.UNDISPATCHED) {
+                engine.request(read.copy(after = accepted.lastSequence, changeToken = stopping.changeToken, waitMillis = HostWire.MAX_WAIT_MILLIS))
+            }
+            assertFalse(completion.isCompleted)
+            releaseStop.complete(Unit)
+            runCurrent()
+            val finished = completion.await()
+            assertNull(finished.assistants.single().active)
+            assertNull(finished.draft)
+            assertNull(finished.toolActivity)
+            assertEquals(2L, finished.firstSequence)
+            assertEquals(2L, finished.lastSequence)
+            assertEquals(MessageRole.NOTICE, finished.messages.single().role)
+            assertEquals(finished.messages, engine.request(read.copy(after = accepted.lastSequence)).messages)
+            val deleting = async(start = CoroutineStart.UNDISPATCHED) {
+                engine.request(read.copy(after = finished.lastSequence, changeToken = finished.changeToken, waitMillis = 12_000))
+            }
+            assertFalse(deleting.isCompleted)
+            assertTrue(engine.request(read.copy(action = "delete")).ok)
+            assertEquals("NOT_FOUND", deleting.await().error)
+            assertEquals("NOT_FOUND", engine.request(create).error)
+        } finally { releaseStop.complete(Unit) }
     }
 
     @Test fun `stream drafts wake chat readers without invalidating an in-flight context read`() = runTest {

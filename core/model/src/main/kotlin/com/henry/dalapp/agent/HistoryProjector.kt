@@ -56,16 +56,19 @@ object HistoryProjector {
     fun projectForModel(messages: List<AgentMessage>, preset: ModelPreset? = null): List<AgentMessage> {
         val slice = activeSlice(messages, preset)
         val result = ArrayList<AgentMessage>(slice.size)
-        val pendingCalls = mutableListOf<ToolCall>()
+        var calls = emptyList<ToolCall>()
+        var receipts = emptyArray<AgentMessage?>()
         fun closeOpenBatch() {
-            for (call in pendingCalls) {
-                result.add(AgentMessage(
+            // A provider without native call IDs pairs same-name calls by position.
+            for ((slot, call) in calls.withIndex()) {
+                result.add(receipts[slot] ?: AgentMessage(
                     id = "replay-unconfirmed-${call.id}", role = MessageRole.TOOL,
                     content = unconfirmedResult(call), toolCallId = call.wireId(),
                     toolName = call.name, toolStatus = ToolOutcomeStatus.UNCONFIRMED,
                 ))
             }
-            pendingCalls.clear()
+            calls = emptyList()
+            receipts = emptyArray()
         }
         for (message in slice) when (message.role) {
             MessageRole.NOTICE -> if (message.isDelegationEvent) {
@@ -82,14 +85,17 @@ object HistoryProjector {
             MessageRole.ASSISTANT -> {
                 if (message.toolCalls.isEmpty() && !message.hasVisibleText()) continue
                 closeOpenBatch()
-                pendingCalls.addAll(message.toolCalls)
+                calls = message.toolCalls
+                receipts = arrayOfNulls(calls.size)
                 result.add(message)
             }
             MessageRole.TOOL -> {
                 val key = message.toolCallId ?: continue
-                val call = pendingCalls.find { it.wireId() == key } ?: pendingCalls.find { it.id == key } ?: continue
-                pendingCalls.remove(call)
-                result.add(message.copy(toolCallId = call.wireId(), toolName = call.name))
+                val slot = calls.indices.firstOrNull { receipts[it] == null && calls[it].wireId() == key }
+                    ?: calls.indices.firstOrNull { receipts[it] == null && calls[it].id == key }
+                    ?: continue
+                val call = calls[slot]
+                receipts[slot] = message.copy(toolCallId = call.wireId(), toolName = call.name)
             }
             MessageRole.USER -> {
                 closeOpenBatch()

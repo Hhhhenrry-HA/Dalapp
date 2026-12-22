@@ -10,6 +10,8 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.Base64
 import com.henry.dalapp.agent.GroupWork
+import com.henry.dalapp.agent.GroupProgress
+import com.henry.dalapp.agent.groupProgress
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.delegationResultId
 import com.henry.dalapp.agent.delegationResultMessage
@@ -38,7 +40,9 @@ private const val PAGE_BYTES = 3 * 1024 * 1024
 private const val PRE_VAULT_SCHEMA = 5
 private const val MODEL_VAULT_SCHEMA = 6
 private const val EXTENDED_VAULT_SCHEMA = 7
-private const val SCHEMA = 8
+private const val GENERATED_MEDIA_SCHEMA = 8
+private const val SCHEMA = 9
+private const val GROUP_COMPACTION_ANCHOR = "group-compaction-anchor:"
 private fun isVaultRecord(kind: String) = kind == "sync" || kind == "mcp" || kind == "service"
 
 private const val VAULT_CHECK = "provider vault ready"
@@ -128,7 +132,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
                 ?: throw ProviderStorageKeyUnavailable()
             if (vault.open(providerVaultAad("check", serverId), verifier) != VAULT_CHECK) throw ProviderStorageKeyUnavailable()
             if (schema < EXTENDED_VAULT_SCHEMA) migrateAdditionalSecrets()
-            if (schema < SCHEMA) migrateGeneratedMedia()
+            if (schema < GENERATED_MEDIA_SCHEMA) migrateGeneratedMedia()
+            if (schema < SCHEMA) migrateGroupReplica()
             transaction { installHistoryStorage() }
             // Make the pre-upgrade WAL inaccessible even if the prior process died after the migration commit.
             check(db.query("PRAGMA wal_checkpoint(TRUNCATE)") { it.getInt(1) }.single() == 0) { "Server checkpoint unavailable" }
@@ -206,6 +211,11 @@ internal class ServerStore(root: Path) : AutoCloseable {
 
     private fun migrateGeneratedMedia() = transaction {
         createGeneratedMediaTables()
+        createStatement().use { it.execute("PRAGMA user_version=$GENERATED_MEDIA_SCHEMA") }
+    }
+
+    private fun migrateGroupReplica() = transaction {
+        ServerGroupReplica.install(this)
         createStatement().use { it.execute("PRAGMA user_version=$SCHEMA") }
     }
 
@@ -287,6 +297,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
             AND NOT EXISTS(SELECT 1 FROM runs WHERE owner=? AND active=1)""", id, id)
         update("DELETE FROM tasks WHERE owner=?", id)
         update("DELETE FROM messages WHERE owner=?", id)
+        ServerGroupReplica.revokeAll(this, com.henry.dalapp.host.HostedId(serverId, id))
         update("DELETE FROM group_work WHERE owner=?", id)
         update("DELETE FROM chat_history_operation WHERE owner=?", id)
         update("DELETE FROM chat_history_epoch WHERE owner=?", id)
@@ -345,8 +356,54 @@ internal class ServerStore(root: Path) : AutoCloseable {
         change("INSERT INTO runs VALUES (?,?,?,?,1,NULL)", owner, run.id, anchor, HostWire.json.encodeToString(run))
     }
 
+    private var nextGroupReplicaSweep = 0L
+
+    @Synchronized fun sweepGroupReplica(now: Long) {
+        if (now < nextGroupReplicaSweep) return
+        ServerGroupReplica.sweep(db, now)
+        nextGroupReplicaSweep = now + 60 * 60 * 1000
+    }
+
+    fun syncGroupReplica(owner: String, req: com.henry.dalapp.host.HostRequest, now: Long = System.currentTimeMillis()): com.henry.dalapp.host.HostReply {
+        var result: com.henry.dalapp.host.HostGroupReplicaCursor? = null
+        return try {
+            transaction { result = ServerGroupReplica.request(this, com.henry.dalapp.host.HostedId(serverId, owner), req, now) }
+            com.henry.dalapp.host.HostReply(true, groupReplicaCursor = checkNotNull(result))
+        } catch (e: GroupReplicaRejected) {
+            ServerEngine.error(e.reason)
+        }
+    }
+
+    @Synchronized fun authorizedGroup(owner: String, ref: com.henry.dalapp.host.HostGroupRef, now: Long = System.currentTimeMillis()): com.henry.dalapp.agent.GroupThread? =
+        ServerGroupReplica.read(db, com.henry.dalapp.host.HostedId(serverId, owner), ref, now)
+
+    fun authorizedGroups(owner: String): List<com.henry.dalapp.agent.GroupThread> = authorizedGroups(owner, System.currentTimeMillis())
+
+    @Synchronized fun authorizedGroups(owner: String, now: Long): List<com.henry.dalapp.agent.GroupThread> =
+        ServerGroupReplica.groups(db, com.henry.dalapp.host.HostedId(serverId, owner), now)
+
+    @Synchronized fun groupReplicaConfirmedAt(owner: String, group: String, now: Long = System.currentTimeMillis()): Long? =
+        ServerGroupReplica.confirmedAt(db, com.henry.dalapp.host.HostedId(serverId, owner), group, now)
+
+    fun beginGroupCompaction(owner: String, ref: com.henry.dalapp.host.HostGroupRef, run: HostRun, anchor: String): Unit = transaction {
+        val thread = ServerGroupReplica.read(this, com.henry.dalapp.host.HostedId(serverId, owner), ref, System.currentTimeMillis())
+        check(run.isGroup && run.compacting && run.groupId == ref.groupId)
+        if (thread?.events?.lastOrNull()?.id != anchor || !ServerGroupReplica.isCurrent(this, ref))
+            throw GroupReplicaRejected("STALE_GROUP_HISTORY")
+        // runs uses a cascading question foreign key; this anchor is not replayed as a user message.
+        val row = AgentMessage(id = GROUP_COMPACTION_ANCHOR + run.id, role = MessageRole.USER, content = "")
+        append(owner, row, run.journal)
+        change("INSERT INTO runs VALUES (?,?,?,?,1,NULL)", owner, run.id, row.id, HostWire.json.encodeToString(run))
+        change("INSERT INTO group_work(owner,id,group_id,anchor,digest) VALUES (?,?,?,?,?)", owner, run.id, ref.groupId, anchor,
+            ref.compactionDigest())
+    }
+
     fun beginGroup(owner: String, question: AgentMessage, run: HostRun, anchor: String, digest: String,
-                   incoming: List<HostAttachmentRef> = emptyList()) = transaction {
+                   incoming: List<HostAttachmentRef> = emptyList(), ref: com.henry.dalapp.host.HostGroupRef? = null) = transaction {
+        if (ref != null && (run.groupId != ref.groupId || !ServerGroupReplica.canRead(this,
+                com.henry.dalapp.host.HostedId(serverId, owner), ref, System.currentTimeMillis()))) {
+            throw GroupReplicaRejected("STALE_GROUP_HISTORY")
+        }
         check(run.isGroup && run.taskId.isEmpty() && run.issuer.isEmpty() && run.groupOutput == null)
         check(question.role == MessageRole.USER && question.attachments == incoming.map { it.attachment() })
         append(owner, question, run.journal)
@@ -402,6 +459,32 @@ internal class ServerStore(root: Path) : AutoCloseable {
         "SELECT 1 FROM messages WHERE owner=? AND id=?", owner, question,
     ) { true }.isNotEmpty()
 
+    internal data class ProgressPage(val progress: GroupProgress?, val through: Long, val hasLater: Boolean)
+
+    @Synchronized fun groupProgressPage(owner: String, run: HostRun, after: Long, tail: Long): ProgressPage {
+        require(run.isGroup && run.sharesGroupProgress)
+        var first: GroupProgress? = null
+        var firstSequence = 0L
+        db.prepareStatement("""SELECT seq,body FROM messages WHERE owner=? AND journal=? AND seq>? AND seq<=?
+            AND json_extract(body,'$.role')=? ORDER BY seq""").use { statement ->
+            statement.setString(1, owner)
+            statement.setString(2, run.journal)
+            statement.setLong(3, after)
+            statement.setLong(4, tail)
+            statement.setString(5, MessageRole.ASSISTANT.name)
+            statement.executeQuery().use { rows ->
+                while (rows.next()) {
+                    val message = HostWire.json.decodeFromString<AgentMessage>(rows.getString(2))
+                    val progress = message.groupProgress() ?: continue
+                    if (first != null) return ProgressPage(first, firstSequence, hasLater = true)
+                    first = progress
+                    firstSequence = rows.getLong(1)
+                }
+            }
+        }
+        return ProgressPage(first, tail, hasLater = false)
+    }
+
     @Synchronized fun groupAnchors(owner: String, group: String) = db.query(
         "SELECT anchor FROM group_work WHERE owner=? AND group_id=? ORDER BY rowid", owner, group,
     ) { it.getString(1) }
@@ -409,13 +492,14 @@ internal class ServerStore(root: Path) : AutoCloseable {
     fun groupWork(owner: String, group: String, excluding: String): List<GroupWork> = DriverManager.getConnection(url).use { read ->
         read.query("""SELECT w.id,w.anchor,m.body FROM group_work w JOIN messages m
             ON m.owner=w.owner AND m.journal=? || w.id
-            WHERE w.owner=? AND w.group_id=? AND w.id<>? ORDER BY w.rowid,m.seq""",
-            GROUP_JOURNAL_PREFIX, owner, group, excluding,
+            WHERE w.owner=? AND w.group_id=? AND w.id<>? AND m.id NOT LIKE ? ORDER BY w.rowid,m.seq""",
+            GROUP_JOURNAL_PREFIX, owner, group, excluding, "$GROUP_COMPACTION_ANCHOR%",
         ) { Triple(it.getString(1), it.getString(2), HostWire.json.decodeFromString<AgentMessage>(it.getString(3))) }
             .groupBy { it.first }.values.map { rows -> GroupWork(rows.first().second, rows.map { it.third }) }
     }
 
     fun deleteGroup(owner: String, group: String) = transaction {
+        ServerGroupReplica.revoke(this, com.henry.dalapp.host.HostedId(serverId, owner), group)
         update("""DELETE FROM messages WHERE owner=? AND journal IN
             (SELECT ? || id FROM group_work WHERE owner=? AND group_id=?)""", owner, GROUP_JOURNAL_PREFIX, owner, group)
         // Removing the private question cascades to the run (including its returned output).

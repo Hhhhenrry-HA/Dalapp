@@ -79,13 +79,23 @@ private class DraftRows(private val base: CommittedTimeline, private val draft: 
     override fun hashCode() = 31 * base.rowsHash + draft.hashCode()
 }
 
-/** A draft has no receipts. It can extend only the last open group, never change an earlier one. */
-internal class ToolTimeline private constructor(private val base: CommittedTimeline, private val draft: AgentMessage?) {
+/** Ephemeral call IDs are meaningful only in their originating assistant batch. */
+data class ActiveToolCalls(val batchId: String, val callIds: Set<String>) {
+    internal fun without(callId: String): ActiveToolCalls? =
+        (callIds - callId).takeIf { it.isNotEmpty() }?.let { copy(callIds = it) }
+}
+
+/** A draft has no receipts. An isolated preview must not extend a committed tool group. */
+internal class ToolTimeline private constructor(
+    private val base: CommittedTimeline,
+    private val draft: AgentMessage?,
+    isolateDraft: Boolean = false,
+) {
     constructor(history: List<AgentMessage>) : this(CommittedTimeline(history), null)
 
-    fun withDraft(message: AgentMessage) = ToolTimeline(base, message)
+    fun withDraft(message: AgentMessage, isolated: Boolean = false) = ToolTimeline(base, message, isolated)
 
-    private val draftAnchor = base.trailingGroup?.takeIf { draft?.groupsWithTools == true } ?: draft?.id
+    private val draftAnchor = base.trailingGroup?.takeIf { !isolateDraft && draft?.groupsWithTools == true } ?: draft?.id
     val rows: List<AgentMessage> = if (draft != null && draftAnchor == draft.id) DraftRows(base, draft) else base.rows
 
     fun anchor(id: String): String = if (id == draft?.id) draftAnchor ?: id else base.anchors[id] ?: id
@@ -97,7 +107,7 @@ internal class ToolTimeline private constructor(private val base: CommittedTimel
 
     fun deliveredBody(row: AgentMessage): String? = base.deliveredBodies[row.id]
 
-    fun activity(row: AgentMessage, generating: Boolean, runningId: String?, waitingId: String?): ToolActivity? {
+    fun activity(row: AgentMessage, generating: Boolean, running: ActiveToolCalls? = null, waitingId: String? = null): ToolActivity? {
         if (row.role == MessageRole.TOOL) {
             // Unpaired historical result. Don't invent parameters or attach it to a nearby call.
             return ToolActivity(listOf(ToolStep(row, null, row, row.outcome())), rounds = 0)
@@ -122,8 +132,8 @@ internal class ToolTimeline private constructor(private val base: CommittedTimel
                         receipt != null -> receipt.outcome()
                         batch.isStreaming -> ToolOutcomeStatus.PENDING
                         !live -> ToolOutcomeStatus.UNCONFIRMED
-                        call.id == waitingId -> ToolOutcomeStatus.AWAITING_APPROVAL
-                        call.id == runningId -> ToolOutcomeStatus.RUNNING
+                        call.wireId() == waitingId -> ToolOutcomeStatus.AWAITING_APPROVAL
+                        running != null && running.batchId == batch.id && call.wireId() in running.callIds -> ToolOutcomeStatus.RUNNING
                         else -> ToolOutcomeStatus.PENDING
                     }
                     add(ToolStep(batch, call, receipt, status))
@@ -189,7 +199,9 @@ internal class ToolActivity(val steps: List<ToolStep>, val rounds: Int) {
     private fun duration(): Long? {
         val start = steps.first().batch.createdAt
         if (start <= 0L) return null
-        val end = steps.last().let { it.receipt?.createdAt ?: it.batch.createdAt }
+        // A partial batch cannot establish its wall time, and input order is not completion order.
+        if (steps.any { it.receipt == null }) return null
+        val end = steps.maxOf { checkNotNull(it.receipt).createdAt }
         return (end - start).takeIf { it > 0L }
     }
 }

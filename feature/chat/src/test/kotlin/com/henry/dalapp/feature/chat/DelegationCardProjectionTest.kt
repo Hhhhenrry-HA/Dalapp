@@ -178,7 +178,7 @@ class DelegationCardProjectionTest {
     }
 
     private fun projection(timeline: ToolTimeline, row: AgentMessage) =
-        DelegationActivity(timeline.activity(row, generating = false, runningId = null, waitingId = null))
+        DelegationActivity(timeline.activity(row, generating = false))
 
     private fun receipt(call: ToolCall, id: String, assistant: String, name: String, title: String) = AgentMessage(
         role = MessageRole.TOOL, toolCallId = call.id, toolName = DELEGATE_TASK_TOOL, toolStatus = ToolOutcomeStatus.SUCCEEDED,

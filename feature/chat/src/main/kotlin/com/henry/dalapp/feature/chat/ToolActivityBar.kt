@@ -63,7 +63,8 @@ internal fun ToolActivityBar(
     if (workspaceRoot != null) WorkspaceFileDeliveries(activity.steps, workspaceRoot)
     for (step in activity.steps) {
         val files = step.receipt?.attachments.orEmpty()
-        if (files.isNotEmpty()) ChatAttachments(files, alignEnd = false, onSaveImage = onSaveImage)
+        if (files.isNotEmpty()) ChatAttachments(files, alignEnd = false, onSaveImage = onSaveImage,
+            deliverFiles = com.henry.dalapp.feature.chat.browser.BrowserOp.named(step.name) != null)
     }
 }
 

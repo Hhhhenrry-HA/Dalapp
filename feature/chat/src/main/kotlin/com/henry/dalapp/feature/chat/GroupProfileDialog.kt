@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.GroupMember
 import com.henry.dalapp.agent.GroupProfile
+import com.henry.dalapp.host.HostedId
 
 /** An offline entry is still selectable; its stable identity is never inferred from its display name. */
 data class GroupCandidate(val member: GroupMember, val available: Boolean)
@@ -63,24 +64,9 @@ fun GroupProfileDialog(
                     label = { Text(stringResource(R.string.group_announcement)) })
                 Text(stringResource(R.string.group_members), style = MaterialTheme.typography.titleSmall)
                 if (choices.isEmpty()) Text(stringResource(R.string.group_no_members), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                for ((device, entries) in choices.groupBy { it.member.device }) {
-                    Text(device, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    for ((member, available) in entries) {
-                        val checked = member.id in selected
-                        Row(
-                            Modifier.fillMaxWidth().toggleable(checked, enabled = editable, role = Role.Checkbox) { next ->
-                                selected = ArrayList(selected.toSet().let { if (next) it + member.id else it - member.id })
-                            }.heightIn(min = 48.dp).padding(horizontal = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(checked = checked, onCheckedChange = null, enabled = editable)
-                            Column(Modifier.weight(1f)) {
-                                Text(member.name)
-                                if (!available) Text(stringResource(R.string.group_unavailable), style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                    }
+                GroupRemoteHistoryNotice(selected)
+                GroupCandidateChoices(choices, selected, editable) { id, next ->
+                    selected = ArrayList(selected.toSet().let { if (next) it + id else it - id })
                 }
                 if (onDelete != null) TextButton(onClick = onDelete, enabled = editable) {
                     Text(stringResource(R.string.group_delete), color = MaterialTheme.colorScheme.error)
@@ -95,4 +81,74 @@ fun GroupProfileDialog(
         },
         dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.group_cancel)) } },
     )
+}
+
+@Composable
+internal fun GroupAddMembersDialog(
+    candidates: List<GroupCandidate>,
+    enabled: Boolean,
+    onClose: () -> Unit,
+    onAdd: (List<GroupMember>) -> Unit,
+) {
+    var selected by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(stringResource(R.string.group_add_members)) },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(stringResource(R.string.group_members_history_notice))
+                GroupRemoteHistoryNotice(selected)
+                if (!enabled) Text(stringResource(R.string.group_edit_busy))
+                if (candidates.isEmpty()) Text(stringResource(R.string.group_no_candidates))
+                GroupCandidateChoices(candidates, selected, enabled) { id, checked ->
+                    selected = ArrayList(if (checked) selected + id else selected - id)
+                }
+            }
+        },
+        confirmButton = {
+            val added = candidates.map { it.member }.filter { it.id in selected }
+            TextButton(enabled = enabled && added.isNotEmpty(), onClick = { onAdd(added) }) {
+                Text(stringResource(R.string.group_add_members))
+            }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.group_cancel)) } },
+    )
+}
+
+@Composable
+private fun GroupRemoteHistoryNotice(selected: List<String>) {
+    if (selected.any { HostedId.parse(it) != null }) {
+        Text(stringResource(R.string.group_remote_history_notice), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun GroupCandidateChoices(
+    choices: List<GroupCandidate>,
+    selected: List<String>,
+    enabled: Boolean,
+    onToggle: (String, Boolean) -> Unit,
+) {
+    for ((device, entries) in choices.groupBy { it.member.device }) {
+        Text(device, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        for ((member, available) in entries) {
+            val checked = member.id in selected
+            Row(
+                Modifier.fillMaxWidth().toggleable(checked, enabled = enabled, role = Role.Checkbox) { onToggle(member.id, it) }
+                    .heightIn(min = 48.dp).padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
+                Column(Modifier.weight(1f)) {
+                    Text(member.name)
+                    if (!available) Text(stringResource(R.string.group_unavailable), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
 }

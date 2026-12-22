@@ -24,9 +24,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.henry.dalapp.feature.environment.deviceNetworkReady
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Composable
@@ -35,6 +35,12 @@ internal fun DevicePage(
     switch: () -> Unit, backToLocal: () -> Unit, notifications: TaskNotifications,
     targetSessionId: String?, consumedTarget: () -> Unit, login: () -> Unit,
 ) {
+    val ready = deviceNetworkReady(launch.address.host, visible) {
+        // Do not retain a cancelled login link in the device switcher.
+        launch.takeUrl()
+        switch()
+    }
+    if (!ready) return
     var state by remember { mutableStateOf<DeviceDocumentState>(DeviceDocumentState.Loading) }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var menu by remember { mutableStateOf(false) }
@@ -292,6 +298,11 @@ private fun ConnectionProblem(device: WebDevice, state: DeviceDocumentState, can
         state == DeviceDocumentState.Loading -> stringResource(R.string.web_slow_note)
         status == 401 -> stringResource(R.string.web_auth)
         status == 403 -> stringResource(R.string.web_denied)
+        status == WebViewClient.ERROR_HOST_LOOKUP -> stringResource(R.string.web_lookup_failed)
+        status == WebViewClient.ERROR_CONNECT -> stringResource(R.string.web_connect_failed, device.root)
+        status == WebViewClient.ERROR_TIMEOUT -> stringResource(R.string.web_timeout, device.root)
+        status == WebViewClient.ERROR_IO -> stringResource(R.string.web_interrupted)
+        status == WebViewClient.ERROR_PROXY_AUTHENTICATION || status == 407 -> stringResource(R.string.web_proxy_auth)
         status == WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> stringResource(R.string.web_tls)
         status == WebViewClient.ERROR_REDIRECT_LOOP -> stringResource(R.string.web_redirect)
         status != null && status in 400..599 -> stringResource(R.string.web_http, status)
@@ -358,7 +369,7 @@ private fun WebDocument(
     LaunchedEffect(visible) { if (!visible) download = null }
     LaunchedEffect(document, style) { document?.takeIf { it.usable }?.applyWebStyle(launch.root, style) }
     AndroidView(modifier = Modifier.fillMaxSize().clipToBounds(), factory = { context ->
-        val root = launch.root.toHttpUrl()
+        val root = launch.address
         val initialUrl = launch.takeUrl()
         val reconnect = InitialRootReconnect(launch.root, initialUrl,
             hasCredentials = !allowReconnect)

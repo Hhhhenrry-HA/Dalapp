@@ -74,6 +74,7 @@ data class MessageEntity(
     val translation: String? = null,
     val compactionJson: String? = null,
     val delegationSourceJson: String? = null,
+    val conversationNoticeJson: String? = null,
 )
 
 @Entity(tableName = "provider_profiles")
@@ -209,6 +210,7 @@ fun MessageEntity.toDomain(): AgentMessage = AgentMessage(
     isStreaming = false,
     translation = translation,
     compaction = compactionJson?.let { AgentJson.decodeFromString<com.henry.dalapp.agent.CompactionRecord>(it) },
+    conversationNotice = conversationNoticeJson?.let { AgentJson.decodeFromString<com.henry.dalapp.agent.ConversationNotice>(it) },
     delegationSource = delegationSourceJson?.let { AgentJson.decodeFromString<com.henry.dalapp.agent.DelegationSource>(it) },
 )
 
@@ -232,6 +234,7 @@ fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity 
     translation = translation,
     compactionJson = compaction?.let { AgentJson.encodeToString(it) },
     delegationSourceJson = delegationSource?.let { AgentJson.encodeToString(it) },
+    conversationNoticeJson = conversationNotice?.let { AgentJson.encodeToString(it) },
 )
 
 fun ProviderProfileEntity.toDomain(models: List<ProviderModel>): ProviderProfile = ProviderProfile(

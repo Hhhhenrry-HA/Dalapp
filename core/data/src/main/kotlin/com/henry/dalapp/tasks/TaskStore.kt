@@ -118,7 +118,7 @@ internal interface TaskDao {
     suspend fun noticeHandled(id: String)
 
     @Query("SELECT * FROM task_runs WHERE status IN (:statuses)")
-    suspend fun executing(statuses: List<RunStatus>): List<TaskRunRow>
+    suspend fun runsWithStatus(statuses: List<RunStatus>): List<TaskRunRow>
 
     @Query("SELECT EXISTS(SELECT 1 FROM task_runs WHERE conversationId = :id)")
     suspend fun hasRunJournal(id: String): Boolean
@@ -152,6 +152,7 @@ class TaskStore internal constructor(
     private val db: DalappDatabase,
     private val sshDevices: SshEnvironmentDao,
     private val writeMutex: Mutex,
+    private val outputs: TaskOutputs,
     // The repo drops database references inside our transaction and returns post-commit file cleanup.
     private val removeJournals: suspend (List<String>) -> (suspend () -> Unit),
 ) {
@@ -234,7 +235,7 @@ class TaskStore internal constructor(
         val plans = dao.allTasks().filter { row -> row.task().spec.let { it.usesModel && it.assistantId == id } }
         if (plans.isEmpty()) return
         val owners = plans.mapTo(hashSetOf()) { it.id }
-        for (run in dao.executing(active)) if (run.taskId in owners) {
+        for (run in dao.runsWithStatus(active)) if (run.taskId in owners) {
             // A running worker owns this assistant's reservation. Only parked continuations
             // may be retired here; never delete a workspace out from under an executing tool.
             check(run.status == RunStatus.CONTINUING) { "Assistant task still executing" }
@@ -254,6 +255,7 @@ class TaskStore internal constructor(
                 dao.delete(row.id)
                 cleanupFiles
             }
+            sweepOutputs()
             cleanup()
         }
     }
@@ -327,10 +329,15 @@ class TaskStore internal constructor(
                 }
                 trimHistory()
             } ?: return@withContext false
+            outputs.discard(runId)
             cleanup()
             true
         }
     }
+
+    /** RUNNING may be writing a sidecar outside the lock. CONTINUING must retain it until
+     * the next worker claims the run and verifies the archive, including across a cold start. */
+    internal suspend fun sweepOutputs() = outputs.sweep(dao.runsWithStatus(active).mapTo(hashSetOf()) { it.id })
 
     /** Cold-start recovery and admission share the same lock. Safe boundaries survive process death. */
     suspend fun recover(now: Long, notificationsEnabled: Boolean = false): List<TaskRun> = writeMutex.withLock {
@@ -338,11 +345,12 @@ class TaskStore internal constructor(
         requireTime(now)
         withContext(NonCancellable) {
             val (interrupted, cleanup) = db.withTransaction {
-                val rows = dao.executing(RunStatus.entries.filter { it.executing })
+                val rows = dao.runsWithStatus(RunStatus.entries.filter { it.executing })
                 val ended = rows.map { it.ended(RunStatus.INTERRUPTED, "", now, notificationsEnabled) }
                 ended.forEach { dao.update(it) }
                 ended.map { it.run() } to trimHistory()
             }
+            sweepOutputs()
             recovered = true
             cleanup()
             interrupted

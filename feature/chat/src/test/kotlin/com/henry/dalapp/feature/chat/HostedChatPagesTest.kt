@@ -4,11 +4,14 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ToolCall
+import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostHistoryReply
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
+import com.henry.dalapp.host.HostToolActivity
 import com.henry.dalapp.host.HostWire
 import org.junit.Assert.*
 import org.junit.Test
@@ -51,6 +54,54 @@ class HostedChatPagesTest {
         assertEquals(waiting, caughtUp.head?.assistant)
         assertEquals("m8", caughtUp.head?.draft?.row?.id)
         assertEquals("final", caughtUp.tailRequest(request, latest = false, subscribe = true).changeToken)
+    }
+
+    @Test fun hostedRunningToolsRequireAFreshSnapshotForTheSameRun() {
+        val run = HostRun("run", "RUNNING")
+        val owner = assistant.copy(active = run)
+        val activity = HostToolActivity(run.id, "m3", setOf("first", "second"))
+        val reply = page(3, 3).copy(assistants = listOf(owner), toolActivity = activity)
+        val running = latest(reply)
+        assertEquals(ActiveToolCalls("m3", setOf("first", "second")), running.runningTools(run, verified = true))
+        assertNull(running.runningTools(run, verified = false))
+        assertNull(running.runningTools(run.copy(id = "new-run"), verified = true))
+        assertNull(running.runningTools(run.copy(status = "STOPPED"), verified = true))
+        assertNull(latest(reply.copy(toolActivity = null)).runningTools(run, verified = true))
+        assertNull(latest(reply.copy(toolActivity = activity.copy(runId = "old-run"))).runningTools(run, verified = true))
+
+        val catchingUp = running.acceptTail(page(4, 4, later = true).copy(assistants = listOf(owner)), assistant.id, latest = false)
+        assertNull(catchingUp.runningTools(run, verified = true))
+        val stopped = catchingUp.acceptTail(page(5, 5), assistant.id, latest = false)
+        assertNull(stopped.runningTools(run, verified = true))
+    }
+
+    @Test fun regenerationPreviewShowsOnlyVerifiedLiveToolsOutsideCommittedHistory() {
+        val call = ToolCall("local", "read_file", "{}", providerId = "wire-call")
+        val oldBatch = message(3).copy(toolCalls = listOf(call))
+        val oldReceipt = message(4).copy(role = MessageRole.TOOL, toolCallId = call.wireId(), toolStatus = ToolOutcomeStatus.SUCCEEDED)
+        val preview = message(5).copy(toolCalls = listOf(call))
+        val waiting = HostRun("regen", "APPROVAL", approvalId = "decision", approvalCall = call)
+        val reply = page(3, 4).copy(assistants = listOf(assistant.copy(active = waiting)), messages = listOf(oldBatch, oldReceipt), draft = preview)
+        val pages = latest(reply)
+        val waitingRow = checkNotNull(pages.visibleDraft(verified = true)).row
+        val timeline = ToolTimeline(pages.history.map { it.row }).withDraft(waitingRow, isolated = true)
+        assertEquals(listOf(oldBatch, preview), timeline.rows)
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, timeline.activity(oldBatch, generating = true, waitingId = call.wireId())?.steps?.single()?.status)
+        assertEquals(ToolOutcomeStatus.AWAITING_APPROVAL, timeline.activity(preview, generating = true, waitingId = call.wireId())?.steps?.single()?.status)
+
+        val run = waiting.copy(status = "RUNNING", approvalId = "", approvalCall = null)
+        val running = latest(reply.copy(assistants = listOf(assistant.copy(active = run)),
+            toolActivity = HostToolActivity(run.id, preview.id, setOf(call.wireId()))))
+        val runningRow = checkNotNull(running.visibleDraft(verified = true)).row
+        val runningTimeline = ToolTimeline(running.history.map { it.row }).withDraft(runningRow, isolated = true)
+        assertEquals(ToolOutcomeStatus.RUNNING, runningTimeline.activity(runningRow, generating = true,
+            running = running.runningTools(run, verified = true))?.steps?.single()?.status)
+        assertEquals(listOf(oldBatch.id, oldReceipt.id), running.ids())
+        assertEquals(4L, running.last)
+        assertNull(running.visibleDraft(verified = false))
+        assertNull(running.copy(hasLater = true).visibleDraft(verified = true))
+        assertNull(latest(reply.copy(assistants = listOf(assistant))).visibleDraft(verified = true))
+        assertNull(latest(reply.copy(draft = null)).visibleDraft(verified = true))
     }
 
     @Test fun olderHistoryMustBeAdjacentAndMustNotReplaceTheHead() {

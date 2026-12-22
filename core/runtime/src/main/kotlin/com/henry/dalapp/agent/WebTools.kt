@@ -141,6 +141,8 @@ class WebToolsClient(
 
     private fun searchTool(configProvider: () -> WebSearchConfig) = object : AgentTool {
         override val definition = webSearchDefinition
+        // Each query owns its request, cancellation and result. Only the thread-safe HTTP client is shared.
+        override fun supportsParallelExecution(arguments: JsonObject): Boolean = true
 
         override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
             val query = arguments.webString("query")?.takeIf { it.isNotEmpty() } ?: return webFailure("Missing query")

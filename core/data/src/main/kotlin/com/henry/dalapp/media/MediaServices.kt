@@ -5,17 +5,18 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.attachmentKind
+import com.henry.dalapp.speech.SystemSpeechPlayback
 import com.henry.dalapp.storage.AttachmentStore
 import com.henry.dalapp.storage.GROUP_DRAFT_FILE_PREFIX
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -121,53 +122,47 @@ class GallerySaver(
     }
 }
 
-/** 系统 TextToSpeech 朗读；同一时间只朗读一条消息。 */
+/** 系统 TextToSpeech 朗读；同一时间只朗读一条消息，控制操作在主线程执行。 */
 class SpeechOutput(context: Context) {
-    private val _speakingId = MutableStateFlow<String?>(null)
-    val speakingId: StateFlow<String?> = _speakingId.asStateFlow()
-
-    private var ready = false
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var ready = false
     private val tts: TextToSpeech = TextToSpeech(context.applicationContext) { status ->
         ready = status == TextToSpeech.SUCCESS
     }
+    private val playback = SystemSpeechPlayback { tts.stop() }
+    val speakingId: StateFlow<String?> = playback.speakingId
 
     init {
         tts.setOnUtteranceProgressListener(
             object : android.speech.tts.UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) = Unit
                 override fun onDone(utteranceId: String?) {
-                    _speakingId.compareAndSet(utteranceId, null)
+                    main.post { playback.complete(utteranceId) }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    _speakingId.compareAndSet(utteranceId, null)
+                    main.post { playback.fail(utteranceId) }
+                }
+
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    main.post { playback.fail(utteranceId) }
                 }
             },
         )
     }
 
-    /** 返回 false 表示系统没有可用的 TTS 引擎。 */
+    /** 返回 false 表示系统朗读未能开始。 */
     fun speak(messageId: String, text: String, rate: Float): Boolean {
         if (!ready) return false
-        tts.stop()
-        tts.setSpeechRate(rate)
-        val plain = stripMarkdownForSpeech(text)
-        // 系统单次朗读有长度上限，按段落拆分排队
-        val chunks = plain.chunked(TextToSpeech.getMaxSpeechInputLength() - 1)
-        _speakingId.value = messageId
-        chunks.forEachIndexed { i, chunk ->
-            val mode = if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            val id = if (i == chunks.lastIndex) messageId else "$messageId#$i"
-            tts.speak(chunk, mode, null, id)
+        return playback.speak(messageId, stripMarkdownForSpeech(text), TextToSpeech.getMaxSpeechInputLength() - 1) { chunk, id, first ->
+            val mode = if (first) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            (!first || tts.setSpeechRate(rate) == TextToSpeech.SUCCESS) &&
+                tts.speak(chunk, mode, null, id) == TextToSpeech.SUCCESS
         }
-        return true
     }
 
-    fun stop() {
-        tts.stop()
-        _speakingId.value = null
-    }
+    fun stop() = playback.stop()
 
     private fun stripMarkdownForSpeech(md: String): String = md
         .replace(Regex("```[\\s\\S]*?```"), "（代码块略）")

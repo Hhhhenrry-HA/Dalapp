@@ -165,7 +165,7 @@ class WorkspaceImageSnapshotTest {
         val generator = ImageGenClient(store.root, http).withImageStorage(snapshots::saveGeneratedImage)
         val config = ImageGenConfig(provider = ImageGenProvider.COMFLY, baseUrl = "https://image-fixture.invalid",
             comflyWorkflowJson = """{"1":{"inputs":{"text":""}},"3":{"inputs":{"seed":1}},
-                "4":{"inputs":{"width":512,"height":512}},"5":{"inputs":{}}}""")
+                "2":{"inputs":{"text":""}},"4":{"inputs":{"width":512,"height":512}},"5":{"inputs":{"images":["3",0]}}}""")
         val work = launch {
             try {
                 generator.generate(config, "sample")

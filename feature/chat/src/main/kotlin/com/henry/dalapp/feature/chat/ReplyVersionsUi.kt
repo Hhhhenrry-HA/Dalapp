@@ -129,7 +129,7 @@ internal fun ArchivedReply(
                     if ((!message.isToolOnly || delivered != null) && message.thoughts.isNotEmpty()) {
                         ThoughtCard(message.thoughts.joinToString("\n\n") { it.text }, false, message.id)
                     }
-                    val activity = timeline.activity(message, generating = false, runningId = null, waitingId = null)
+                    val activity = timeline.activity(message, generating = false)
                     val projected = remember(activity) { DelegationActivity(activity) }
                     projected.otherTools?.let { ToolHistory(it) }
                     DelegationCards(projected.cards, delegations, onOpenRecipient, onSaveImage)
@@ -141,7 +141,7 @@ internal fun ArchivedReply(
                     message.translation?.takeIf { it.isNotBlank() }?.let { MarkdownText(it) }
                     ChatAttachments(message.attachments, alignEnd = false)
                 } else {
-                    val activity = timeline.activity(message, generating = false, runningId = null, waitingId = null)
+                    val activity = timeline.activity(message, generating = false)
                     val projected = remember(activity) { DelegationActivity(activity) }
                     projected.otherTools?.let { ToolHistory(it) }
                     DelegationCards(projected.cards, delegations, onOpenRecipient, onSaveImage)

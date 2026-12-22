@@ -9,6 +9,7 @@ import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.matchesSignature
 import com.henry.dalapp.env.ImageSnapshot
 import com.henry.dalapp.storage.AttachmentStore
+import com.henry.dalapp.storage.createGeneratedMedia
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -118,13 +119,18 @@ class WorkspaceImageSnapshot(private val store: AttachmentStore) : ImageSnapshot
         return persist(name, Encoded(format, bytes))
     }
 
+    fun saveDocument(name: String, mime: String, bytes: ByteArray): MessageAttachment {
+        val suffix = name.substringAfterLast('.', "")
+        return persistMedia(name, mime, bytes, AttachmentKind.BINARY, "", suffix)
+    }
+
     fun saveVoice(name: String, mime: String, bytes: ByteArray, transcript: String): MessageAttachment =
         persistMedia(name, mime, bytes, AttachmentKind.BINARY, transcript, if (mime == "audio/wav") "wav" else "mp3")
 
     private fun persistMedia(name: String, mime: String, bytes: ByteArray, kind: AttachmentKind, transcript: String, extension: String): MessageAttachment {
         require(bytes.isNotEmpty() && bytes.size <= MessageAttachment.MAX_BYTES)
         val file = try {
-            File.createTempFile("media-", ".$extension", store.root)
+            store.createGeneratedMedia(extension)
         } catch (failure: IOException) {
             throw IOException(SNAPSHOT_SAVE_FAILED, failure)
         }

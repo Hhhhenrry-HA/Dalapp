@@ -67,6 +67,7 @@ fun HostSetupDialog(
         )
         return
     }
+    if (!storageFailed && !deviceNetworkReady(config.host, onCancel = onDismiss)) return
     key(fleet, config) {
         val device = devices[config.id]
         var setupStarted by remember { mutableStateOf(false) }

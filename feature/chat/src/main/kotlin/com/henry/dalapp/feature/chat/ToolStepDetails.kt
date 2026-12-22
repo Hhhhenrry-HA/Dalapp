@@ -31,6 +31,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.style.TextOverflow
+import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.env.ToolNames
 import com.henry.dalapp.ui.components.MessageAttachmentsView
 import kotlinx.serialization.json.JsonArray
@@ -53,6 +54,17 @@ private val webFields = mapOf(
     "max_results" to R.string.tool_web_count,
     "refresh" to R.string.tool_web_refresh,
     "sourceTruncated" to R.string.tool_web_partial,
+)
+
+private val commandFields = mapOf(
+    "terminationConfirmed" to R.string.command_termination_confirmed, "outputRead" to R.string.command_output_read,
+    "command_id" to R.string.command_id, "state" to R.string.command_state,
+    "stdoutInfo" to R.string.command_stdout_info, "stderrInfo" to R.string.command_stderr_info,
+    "totalBytes" to R.string.command_total, "storedBytes" to R.string.command_stored,
+    "omittedBytes" to R.string.command_omitted, "skippedBytes" to R.string.command_skipped,
+    "offset" to R.string.command_offset, "nextOffset" to R.string.command_next_offset,
+    "stream" to R.string.command_stream, "limit_bytes" to R.string.command_limit,
+    "wait_ms" to R.string.command_wait_label, "text" to R.string.tool_detail_output,
 )
 
 private val fieldLabels = mapOf(
@@ -143,9 +155,22 @@ private fun readableFields(fields: JsonObject, web: Boolean, shell: Boolean = fa
     for ((key, value) in fields) {
         if (key == "ok" && fields.size > 1 && value is JsonPrimitive && !value.isString) continue
         if (shell && (key == "workspace" || key == "workspaceName" || key == "timedOut")) continue
-        val label = fieldLabels[key] ?: if (web) webFields[key] else null
+        val label = fieldLabels[key] ?: when { shell -> commandFields[key]; web -> webFields[key]; else -> null }
         val title = label?.let { stringResource(it) } ?: key
         val body = when {
+            shell && key == "state" -> when (value.readable()) {
+                "running" -> stringResource(R.string.command_running)
+                "exited" -> stringResource(R.string.command_exited)
+                "stopped" -> ToolOutcomeStatus.STOPPED.label()
+                "unconfirmed" -> ToolOutcomeStatus.UNCONFIRMED.label()
+                "timed_out" -> stringResource(R.string.tool_shell_timed_out)
+                "failed_to_start" -> stringResource(R.string.command_start_failed)
+                else -> value.readable()
+            }
+            shell && (key == "outputRead" || key == "terminationConfirmed") ->
+                stringResource(if (value == JsonPrimitive(true)) R.string.tool_web_yes else R.string.tool_web_no)
+            shell && !nested && value is JsonObject && key in setOf("stdoutInfo", "stderrInfo") ->
+                readableFields(value, web = false, shell = true, nested = true)
             web && !nested && (key == "results" || key == "failures") && value is JsonArray && value.all { it is JsonObject } -> {
                 val items = mutableListOf<String>()
                 for (item in value) items += readableFields(item as JsonObject, web = true, nested = true)
@@ -171,6 +196,7 @@ internal fun shellRequestText(args: JsonObject, preview: JsonObject? = null): St
     if (command != null) rows += stringResource(R.string.tool_shell_command, command)
     if (!directory.isNullOrBlank()) rows += stringResource(R.string.tool_shell_working_dir, directory)
     if (timeout != null) rows += stringResource(R.string.tool_shell_timeout, timeout)
+    (preview?.count("wait_ms") ?: args.count("wait_ms"))?.let { rows += stringResource(R.string.command_wait, it) }
     return rows.joinToString("\n\n")
 }
 
@@ -235,6 +261,7 @@ internal fun fileReceiptNotices(name: String, receipt: JsonObject): List<FileRec
 private fun workspaceFailureLabel(code: String?): Int? = when (code) {
     "invalid_workspace" -> R.string.tool_workspace_invalid
     "no_default_workspace" -> R.string.tool_workspace_no_default
+    "command_running" -> R.string.command_busy
     "command_outcome_unconfirmed" -> R.string.tool_shell_unconfirmed
     "ssh_host_changed" -> R.string.tool_ssh_host_changed
     "workspace_unavailable" -> R.string.tool_workspace_unavailable
@@ -368,16 +395,17 @@ private fun fileResultText(name: String, fields: JsonObject): String {
 @Composable
 private fun DetailSection(label: String, text: String, raw: Boolean, web: Boolean, name: String, result: Boolean) {
     val file = isFileTool(name)
-    val shell = name == ToolNames.SHELL
+    val shell = isCommandTool(name)
     val fields = remember(text, raw, file, shell) {
         if (raw || (!file && !shell && text.length > 65_536)) null else text.toolJson()
     }
     val display = when {
         fields == null -> text
         !result && name == com.henry.dalapp.agent.UpdateProfileTool.TOOL_NAME -> profileChangesText(fields).ifEmpty { text }
+        result && fields.text("error") == "tool_work_pending" -> stringResource(R.string.command_delivery_pending)
         file && result -> fileResultText(name, fields)
         file -> fileRequestText(name, fields).orEmpty()
-        shell && !result -> shellRequestText(fields).ifEmpty { text }
+        name == ToolNames.SHELL && !result -> shellRequestText(fields).ifEmpty { text }
         shell && fields["approved"] == JsonPrimitive(false) -> stringResource(R.string.tool_rejected)
         else -> readableFields(fields, web, shell = shell)
     }

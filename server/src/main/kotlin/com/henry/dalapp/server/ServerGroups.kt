@@ -2,23 +2,16 @@ package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupOutput
+import com.henry.dalapp.agent.MAX_GROUP_OUTPUT_BYTES
 import com.henry.dalapp.agent.recoveredGroupOutput
-import com.henry.dalapp.host.HostAttachmentRef
-import com.henry.dalapp.host.HostRun
-import com.henry.dalapp.host.HostUpload
-import com.henry.dalapp.host.hostAttachmentName
+import com.henry.dalapp.host.*
+import com.henry.dalapp.agent.GroupThread
 import kotlinx.serialization.encodeToString
-import com.henry.dalapp.host.HostWire
-import com.henry.dalapp.host.isGroupMediaDescriptor
-import com.henry.dalapp.host.contentDigest
 
 /** An authenticated phone supplies the public transcript, never server attachment paths. */
 internal fun GroupInput.validateFor(groupId: String, member: String, refs: List<HostAttachmentRef> = emptyList()): String? {
     if (!validUuid(thread.id) || groupId != thread.id || memberId != member) return "INVALID"
     val events = thread.events
-    if (events.firstOrNull()?.profile == null) return "INVALID"
-    val history = com.henry.dalapp.agent.GroupHistory()
-    if (events.any { it.attachments.isNotEmpty() || !history.append(it) }) return "INVALID"
     val trigger = events.find { it.id == triggerId } ?: return "INVALID"
     if (trigger.profile != null || trigger.sender?.id == memberId || memberId !in trigger.mentions ||
         thread.profile.members.none { it.id == memberId }) return "INVALID"
@@ -31,12 +24,27 @@ internal fun GroupInput.validateFor(groupId: String, member: String, refs: List<
     return null
 }
 
-/** Bind retries to both the public snapshot and the exact authorized set of completed uploads. */
-internal fun GroupInput.snapshotDigest(refs: List<HostAttachmentRef> = emptyList()): String? {
-    val json = HostWire.json.encodeToString(this)
-    if (json.encodeToByteArray().size > HostWire.MAX_GROUP_INPUT_BYTES) return null
-    return contentDigest(if (refs.isEmpty()) json else "$json\n${HostWire.json.encodeToString(refs)}")
+internal fun validGroupRequest(req: HostRequest): Boolean {
+    val refs = setOf("groupSend", HOST_GROUP_CONTEXT, HOST_GROUP_COMPACT,
+        HOST_GROUP_REPLICA_BEGIN, HOST_GROUP_REPLICA_PAGE, HOST_GROUP_REPLICA_COMMIT)
+    val actions = refs + setOf("groupRun", "groupDelete", "stop", "approve")
+    if (req.groupId.isNotEmpty() && req.action !in actions) return false
+    if ((req.groupRef != null) != (req.action in refs) || req.groupRef?.let { it.groupId != req.groupId } == true) return false
+    if ((req.groupReplicaPage != null) != (req.action == HOST_GROUP_REPLICA_PAGE)) return false
+    return (req.groupReplicaCursor != null) == (req.action == HOST_GROUP_REPLICA_COMMIT)
 }
+
+internal fun GroupThread.groupInput(member: String, triggerId: String, refs: List<HostAttachmentRef>) = GroupInput(
+    if (refs.isEmpty()) this else copy(events = events.map {
+        if (it.id == triggerId) it.copy(remoteAttachmentRecipients = listOf(member)) else it
+    }), member, triggerId,
+)
+
+/** Bind retries to the exact committed public prefix, trigger and uploads. */
+internal fun HostGroupRef.sendDigest(triggerId: String, refs: List<HostAttachmentRef>): String =
+    contentDigest("${HostWire.json.encodeToString(this)}\n$triggerId\n${HostWire.json.encodeToString(refs)}")
+
+internal fun HostGroupRef.compactionDigest(): String = "compact:$generation:$through:$digest"
 
 internal fun GroupOutput.validFor(input: GroupInput): Boolean {
     val members = input.thread.profile.members.mapTo(hashSetOf()) { it.id }
@@ -55,5 +63,3 @@ internal fun ServerStore.withRecoverableMedia(owner: String, run: HostRun): Host
         HostWire.json.encodeToString(output).encodeToByteArray().size > MAX_GROUP_OUTPUT_BYTES) return run
     return run.copy(groupOutput = output)
 }
-
-private const val MAX_GROUP_OUTPUT_BYTES = 512 * 1024

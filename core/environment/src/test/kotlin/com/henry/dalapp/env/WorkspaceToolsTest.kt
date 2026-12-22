@@ -1,7 +1,12 @@
 package com.henry.dalapp.env
 
 import com.henry.dalapp.agent.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Rule
@@ -263,6 +268,72 @@ class WorkspaceToolsTest {
             assertEquals(JsonPrimitive(0), search["returned"])
         }
         assertEquals("safe", outside.resolve("secret.md").readText())
+    }
+
+    @Test fun twelveSmallReadsOverlapAndAllVersionsProtectLaterMutations() = runBlocking {
+        val root = tempFolder.newFolder().toPath()
+        val paths = (1..12).map { "file-$it.txt" }
+        paths.forEach { Files.writeString(root.resolve(it), "original") }
+        val entered = paths.associateWith { CompletableDeferred<Unit>() }
+        val leave = CompletableDeferred<Unit>()
+        val local = LocalFiles(root, EnvironmentKind.SERVER_WORKSPACE)
+        val backend = object : FileBackend by local {
+            override suspend fun read(path: String, expectedSize: Long?): ByteArray {
+                entered.getValue(path).complete(Unit)
+                leave.await()
+                return local.read(path, expectedSize)
+            }
+        }
+        val workspace = object : WorkspacePort {
+            override val status = EnvironmentStatus(LOCAL_WORKSPACE_ID, "server", EnvironmentKind.SERVER_WORKSPACE,
+                root.toString(), true)
+            override val files = FileSpace(backend)
+        }
+        val tools = workspace.registry()
+        withTimeout(10_000) {
+            val reads = paths.map { path -> async { tools.call(ToolNames.READ, """{"path":"$path"}""") } }
+            entered.values.forEach { it.await() }
+            leave.complete(Unit)
+            assertEquals(List(paths.size) { ToolOutcomeStatus.SUCCEEDED }, reads.awaitAll().map { it.status })
+        }
+        for (path in paths) {
+            val file = root.resolve(path)
+            val before = Files.getLastModifiedTime(file)
+            Files.writeString(file, "external")
+            Files.setLastModifiedTime(file, before)
+            val result = tools.call(ToolNames.DELETE, """{"path":"$path"}""")
+            assertEquals(JsonPrimitive("workspace_conflict"), result.body()["error"])
+            assertEquals("external", Files.readString(file))
+        }
+    }
+
+    @Test fun aFileGrowingAfterStatDoesNotPublishAnObservation() = runTest {
+        val root = tempFolder.newFolder().toPath()
+        val path = "changing.txt"
+        val file = root.resolve(path)
+        Files.writeString(file, "before")
+        val local = LocalFiles(root, EnvironmentKind.SERVER_WORKSPACE)
+        val growOnRead = java.util.concurrent.atomic.AtomicBoolean()
+        val backend = object : FileBackend by local {
+            override suspend fun read(path: String, expectedSize: Long?): ByteArray {
+                if (growOnRead.getAndSet(false)) Files.writeString(file, "larger contents")
+                return local.read(path, expectedSize)
+            }
+        }
+        val workspace = object : WorkspacePort {
+            override val status = EnvironmentStatus(LOCAL_WORKSPACE_ID, "server", EnvironmentKind.SERVER_WORKSPACE,
+                root.toString(), true)
+            override val files = FileSpace(backend)
+        }
+        val tools = workspace.registry()
+        val argument = """{"path":"$path"}"""
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, tools.call(ToolNames.READ, argument).status)
+        growOnRead.set(true)
+        assertEquals(ToolOutcomeStatus.FAILED, tools.call(ToolNames.READ, argument).status)
+        assertEquals(JsonPrimitive("workspace_conflict"), tools.call(ToolNames.DELETE, argument).body()["error"])
+        val reread = tools.call(ToolNames.READ, argument)
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, reread.status)
+        assertEquals(JsonPrimitive("1\tlarger contents"), reread.body()["content"])
     }
 
     @Test fun editorReadsOnlyTextAndCannotOverwriteALaterToolWrite() = runTest {

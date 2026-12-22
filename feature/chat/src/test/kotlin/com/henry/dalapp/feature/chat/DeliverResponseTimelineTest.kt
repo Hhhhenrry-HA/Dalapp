@@ -42,7 +42,7 @@ class DeliverResponseTimelineTest {
         assertNull(timeline.completedReply(turnFinished = false))
         assertEquals(ReplyMarker(assistant.id, checkNotNull(timeline.deliveredBody(assistant)).length),
             timeline.completedReply(turnFinished = true))
-        assertNull(timeline.activity(assistant, generating = false, runningId = null, waitingId = null))
+        assertNull(timeline.activity(assistant, generating = false))
     }
 
     @Test
@@ -71,7 +71,7 @@ class DeliverResponseTimelineTest {
 
         val timeline = ToolTimeline(listOf(assistant, readReceipt, deliverReceipt))
         assertEquals("Read complete.", timeline.deliveredBody(assistant))
-        val activity = timeline.activity(assistant, generating = false, runningId = null, waitingId = null)
+        val activity = timeline.activity(assistant, generating = false)
         assertNotNull(activity)
         assertEquals(listOf(ToolNames.READ), activity!!.steps.map { it.name })
     }
@@ -95,15 +95,15 @@ class DeliverResponseTimelineTest {
         val failedTimeline = ToolTimeline(listOf(assistant, failedReceipt))
         assertNull(failedTimeline.deliveredBody(assistant))
         assertNull(failedTimeline.completedReply(turnFinished = true))
-        val failedActivity = failedTimeline.activity(assistant, generating = false, runningId = null, waitingId = null)
+        val failedActivity = failedTimeline.activity(assistant, generating = false)
         assertNotNull(failedActivity)
         assertEquals(listOf(ToolOutcomeStatus.FAILED), failedActivity!!.steps.map { it.status })
 
         val runningTimeline = ToolTimeline(listOf(assistant))
         assertNull(runningTimeline.deliveredBody(assistant))
-        val runningActivity = runningTimeline.activity(assistant, generating = true, runningId = "d_fail", waitingId = null)
+        val runningActivity = runningTimeline.activity(assistant, generating = true, running = ActiveToolCalls(assistant.id, setOf(deliverCall.wireId())))
         assertEquals(listOf(ToolOutcomeStatus.RUNNING), runningActivity!!.steps.map { it.status })
-        val unconfirmedActivity = runningTimeline.activity(assistant, generating = false, runningId = null, waitingId = null)
+        val unconfirmedActivity = runningTimeline.activity(assistant, generating = false)
         assertEquals(listOf(ToolOutcomeStatus.UNCONFIRMED), unconfirmedActivity!!.steps.map { it.status })
     }
 }

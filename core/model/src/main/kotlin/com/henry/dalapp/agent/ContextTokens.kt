@@ -17,22 +17,42 @@ object ContextTokens {
     fun estimate(request: LlmChatRequest): Int {
         val preset = request.preset
         val history = HistoryProjector.projectForModel(request.messages, preset)
-        val lastUser = history.indexOfLast { it.role == MessageRole.USER }
         val wire = Wire(preset, request.tools.isNotEmpty(), request.reasoningLevel)
         val cost = Cost()
         if (request.systemPrompt.isNotBlank()) cost.add(message("system", request.systemPrompt))
         if (preset.supportsTools) request.tools.forEach { cost.add(wire.definition(it)) }
+        chargeHistory(history, preset, wire) { cost }
+        return cost.tokens()
+    }
+
+    /** Per-occurrence prices for an already projected request, with one shared image reservation. */
+    fun replayCosts(projected: List<AgentMessage>, preset: ModelPreset, hasTools: Boolean): IntArray {
+        val costs = Array(projected.size) { Cost() }
+        val wire = Wire(preset, hasTools, preset.reasoningLevel)
+        chargeHistory(projected, preset, wire) { costs[it] }
+        return IntArray(costs.size) { costs[it].tokens() }
+    }
+
+    private inline fun chargeHistory(
+        history: List<AgentMessage>,
+        preset: ModelPreset,
+        wire: Wire,
+        costAt: (Int) -> Cost,
+    ) {
+        val lastUser = history.indexOfLast { it.role == MessageRole.USER }
+        val images = ImageReplayPlan.select(history, preset.supportsVision)
         var calls: Map<String, ToolCall> = emptyMap()
         for ((index, entry) in history.withIndex()) {
             if (entry.role != MessageRole.TOOL) calls = entry.toolCalls.associateBy { it.wireId() }
-            wire.add(cost, entry, index > lastUser, entry.toolCallId?.let(calls::get))
+            val call = entry.toolCallId?.let(calls::get)
+            wire.add(costAt(index), entry, index > lastUser, images[index], call)
         }
-        return cost.tokens()
     }
 
     /** Prices an active tail item even when its preceding tool call is absent. */
     fun messageCost(message: AgentMessage, preset: ModelPreset): Int = Cost().apply {
-        Wire(preset, preset.supportsTools, preset.reasoningLevel).add(this, message, afterUser = true)
+        val images = ImageReplayPlan.select(listOf(message), preset.supportsVision).single()
+        Wire(preset, preset.supportsTools, preset.reasoningLevel).add(this, message, afterUser = true, images = images)
     }.tokens()
 
     private class Wire(private val preset: ModelPreset, hasTools: Boolean, level: ReasoningLevel) {
@@ -57,20 +77,24 @@ object ContextTokens {
             }
         }
 
-        fun add(cost: Cost, entry: AgentMessage, afterUser: Boolean, call: ToolCall? = null) {
+        fun add(cost: Cost, entry: AgentMessage, afterUser: Boolean, images: List<ImageReplayPlan.Part>, call: ToolCall? = null) {
             when (entry.role) {
-                MessageRole.USER -> addUser(cost, entry)
+                MessageRole.USER -> addUser(cost, entry, images)
                 MessageRole.ASSISTANT -> addAssistant(cost, entry, afterUser)
-                MessageRole.TOOL -> addReceipt(cost, entry, call)
+                MessageRole.TOOL -> addReceipt(cost, entry, images, call)
                 MessageRole.NOTICE, MessageRole.CHECKPOINT -> Unit
             }
         }
 
-        private fun addUser(cost: Cost, entry: AgentMessage) {
-            val images = if (preset.supportsVision) entry.attachments.filter { it.kind == AttachmentKind.IMAGE } else emptyList()
+        private fun addUser(cost: Cost, entry: AgentMessage, parts: List<ImageReplayPlan.Part>) {
+            val images = parts.filter { it.included }
             val text = entry.modelUserText()
-            val content = if (images.size != entry.attachments.size) text.trimEnd() else text
-            cost.add(message("user", content))
+            val content = if (entry.attachments.any { !preset.supportsVision || it.kind != AttachmentKind.IMAGE }) text.trimEnd() else text
+            val replayText = if (parts.all { it.included }) content else buildString {
+                append(content)
+                for (part in parts) part.omission?.let { append("\n").append(it.text(part.name)) }
+            }
+            cost.add(message("user", replayText))
             cost.images += images.size
             for (attachment in entry.attachments) when (attachment.kind) {
                 AttachmentKind.IMAGE -> if (!preset.supportsVision) cost.add(str(attachment.name))
@@ -83,7 +107,7 @@ object ContextTokens {
                 }
             }
             if (claudeChat && images.isNotEmpty()) {
-                cost.add(str(if (content.isNotBlank()) images.last().name else images.joinToString(", ") { it.name }))
+                cost.add(str(if (replayText.isNotBlank()) images.last().name else images.joinToString(", ") { it.name }))
             }
         }
 
@@ -187,7 +211,7 @@ object ContextTokens {
             return JsonObject(fields)
         }
 
-        private fun addReceipt(cost: Cost, entry: AgentMessage, call: ToolCall?) {
+        private fun addReceipt(cost: Cost, entry: AgentMessage, images: List<ImageReplayPlan.Part>, call: ToolCall?) {
             val id = str(call?.wireId() ?: entry.toolCallId.orEmpty())
             val raw = str(entry.content)
             val parsed = if (google || geminiChat) parseObject(entry.content) else null
@@ -209,10 +233,10 @@ object ContextTokens {
                 )
             }
             cost.add(result)
-            for (attachment in entry.toolImageAttachmentsForReplay(preset.supportsVision)) {
-                cost.add(str("${entry.toolName.orEmpty()}: ${attachment.name}"))
-                // A successful read is priced from its receipt, without opening local files in the meter.
-                cost.images++
+            for (part in images) {
+                val omission = part.omission
+                cost.add(str(omission?.text(part.name) ?: part.toolLabel(entry.toolName)))
+                if (omission == null) cost.images++
             }
         }
     }

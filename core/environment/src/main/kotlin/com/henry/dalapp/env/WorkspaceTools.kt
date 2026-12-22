@@ -49,12 +49,13 @@ interface WorkspacePort {
     val status: EnvironmentStatus
     val files: FileSpace
 
-    fun createTools(memory: FileSpace? = null, images: ImageSnapshot? = null, shared: FileSpace? = null): List<AgentTool> {
+    fun createTools(memory: FileSpace? = null, images: ImageSnapshot? = null, shared: FileSpace? = null,
+                    commands: CommandSession? = null): List<AgentTool> {
         val workspace = RunFiles(files)
         val documents = memory?.let(::RunFiles)
         val common = shared?.let(::RunFiles)
         return fileDefinitions(memory != null, images != null, shared != null).map {
-            FileTool(it, workspace, documents, common, images, status.kind.outputField)
+            FileTool(it, workspace, documents, common, images, status, commands)
         }
     }
 }
@@ -79,10 +80,17 @@ private class FileTool(
     private val memory: RunFiles?,
     private val shared: RunFiles?,
     private val images: ImageSnapshot?,
-    private val outputField: String?,
+    private val status: EnvironmentStatus,
+    private val commands: CommandSession?,
 ) : AgentTool {
+    private val outputField = status.kind.outputField
     private val name get() = definition.name
     private val fields = definition.parametersSchema.getValue("properties").jsonObject.keys
+
+    override fun supportsParallelExecution(arguments: JsonObject): Boolean = when (name) {
+        ToolNames.LS, ToolNames.GLOB, ToolNames.GREP, ToolNames.READ -> true
+        else -> false
+    }
 
     override suspend fun execute(arguments: JsonObject) = prepare(arguments).invoke()
 
@@ -96,24 +104,26 @@ private class FileTool(
                 SHARED_SCOPE -> requireNotNull(shared) { "Shared memory is not available." }
                 else -> error("Unknown file scope.")
             }
+            if (scope == WORKSPACE_SCOPE) commands?.conflict(status.id)?.let { return it }
             val mutation = if (definition.readOnly) null else files.space.exclusive { files.plan(name, arguments) }
             val action: suspend () -> ToolExecutionResult = {
                 try {
-                    files.space.exclusive {
+                    if (mutation == null && name != ToolNames.READ_IMAGE) {
+                        files.space.readShared {
+                            currentCoroutineContext().ensureActive()
+                            result(scope, files.query(name, arguments))
+                        }
+                    } else files.space.exclusive {
                         currentCoroutineContext().ensureActive()
-                        when {
-                            mutation != null -> {
-                                val warning = mutation.batch.commit()
-                                result(scope, buildJsonObject {
-                                    for ((key, value) in mutation.receipt) put(key, value)
-                                    if (warning != null) put("warning", warning)
-                                    if (outputField != null && scope == WORKSPACE_SCOPE && mutation.outputs.isNotEmpty()) {
-                                        put(outputField, JsonArray(mutation.outputs.map(::JsonPrimitive)))
-                                    }
-                                })
-                            }
-                            name == ToolNames.READ_IMAGE -> readImage(arguments)
-                            else -> result(scope, files.query(name, arguments))
+                        if (mutation == null) readImage(arguments) else {
+                            val warning = mutation.batch.commit()
+                            result(scope, buildJsonObject {
+                                for ((key, value) in mutation.receipt) put(key, value)
+                                if (warning != null) put("warning", warning)
+                                if (outputField != null && scope == WORKSPACE_SCOPE && mutation.outputs.isNotEmpty()) {
+                                    put(outputField, JsonArray(mutation.outputs.map(::JsonPrimitive)))
+                                }
+                            })
                         }
                     }
                 } catch (error: Exception) {

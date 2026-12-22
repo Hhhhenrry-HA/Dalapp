@@ -101,7 +101,7 @@ private class SummarySourcePrivacy(
                 parts.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "助手: ")
             }
             MessageRole.TOOL -> {
-                if (message.toolName == TASK_PLAN_TOOL_NAME) return null
+                if (message.privateToTurn || message.toolName == TASK_PLAN_TOOL_NAME) return null
                 if (message.toolName == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL &&
                     message.toolStatus == ToolOutcomeStatus.SUCCEEDED
                 ) {

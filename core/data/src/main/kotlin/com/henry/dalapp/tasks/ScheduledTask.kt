@@ -1,6 +1,9 @@
 package com.henry.dalapp.tasks
 
+import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
+import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.env.isConfirmedStoppedOutput
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
 
@@ -9,6 +12,13 @@ import kotlinx.serialization.Serializable
 enum class RunStatus { RUNNING, APPROVAL, CONTINUING, SUCCEEDED, QUIET, FAILED, INTERRUPTED, STOPPED;
     val executing get() = this == RUNNING || this == APPROVAL
     val active get() = executing || this == CONTINUING
+}
+
+/** A terminal receipt may cross a window even when the command did not succeed. */
+fun AgentMessage.canResumeTask(): Boolean = when (toolStatus) {
+    ToolOutcomeStatus.SUCCEEDED, ToolOutcomeStatus.FAILED, ToolOutcomeStatus.SKIPPED -> true
+    ToolOutcomeStatus.STOPPED -> isConfirmedStoppedOutput()
+    else -> false
 }
 
 @Serializable

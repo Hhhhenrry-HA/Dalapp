@@ -19,9 +19,16 @@ import com.henry.dalapp.tasks.TaskRunRow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
-internal const val DATABASE_VERSION = 13
+private const val ATTACHMENT_CLEANUP_VERSION = 13
+internal const val DATABASE_VERSION = 14
 
-private val ADD_ATTACHMENT_CLEANUP = object : Migration(SERVICE_SPLIT_VERSION, DATABASE_VERSION) {
+private val ADD_CONVERSATION_NOTICE = object : Migration(ATTACHMENT_CLEANUP_VERSION, DATABASE_VERSION) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE messages ADD COLUMN conversationNoticeJson TEXT")
+    }
+}
+
+private val ADD_ATTACHMENT_CLEANUP = object : Migration(SERVICE_SPLIT_VERSION, ATTACHMENT_CLEANUP_VERSION) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("CREATE TABLE `pending_attachment_deletes` (`fileName` TEXT NOT NULL PRIMARY KEY)")
     }
@@ -91,9 +98,6 @@ interface ConversationDao {
         """,
     )
     suspend fun searchDeliveryReceipts(assistantIds: List<String>): List<MessageSearchNeighbor>
-
-    @Query("SELECT COUNT(*) FROM messages WHERE attachmentsJson LIKE '%' || :fileName || '%'")
-    suspend fun countAttachmentReferences(fileName: String): Int
 
     @Upsert
     suspend fun upsert(entity: ConversationEntity)
@@ -363,7 +367,7 @@ abstract class DalappDatabase : RoomDatabase() {
     companion object {
         internal fun build(context: Context, services: ServiceDatabase): DalappDatabase = Room.databaseBuilder(
             context.applicationContext, DalappDatabase::class.java, "dalapp.db",
-        ).addMigrations(SplitServices(services), ADD_ATTACHMENT_CLEANUP)
+        ).addMigrations(SplitServices(services), ADD_ATTACHMENT_CLEANUP, ADD_CONVERSATION_NOTICE)
             // Only the incompatible pre-assistant-grants schema may reset, after its services are safe.
             .openHelperFactory(legacyServiceTransfer(services))
             .fallbackToDestructiveMigrationFrom(true, LEGACY_RESET_VERSION)

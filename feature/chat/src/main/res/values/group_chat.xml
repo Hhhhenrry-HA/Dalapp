@@ -4,6 +4,9 @@
     <string name="group_members">群成员</string>
     <string name="group_no_members">没有可选的助手。先创建一位助手，再来建群。</string>
     <string name="group_latest">回到最新消息</string>
+    <plurals name="group_new_messages">
+        <item quantity="other">%d 条新消息</item>
+    </plurals>
     <string name="group_member_count">%1$d 位助手</string>
     <string name="group_announcement">群公告</string>
     <string name="group_create_action">创建</string>
@@ -30,15 +33,9 @@
     <string name="group_created">已创建群聊「%1$s」</string>
     <string name="group_profile_changed">群资料已更新 · %1$s</string>
     <string name="group_empty">还没有群消息。需要某位助手回答时，请点名。</string>
-    <string name="group_message">发消息</string>
-    <string name="group_send">发送</string>
     <string name="group_mention">点名成员</string>
     <string name="group_everyone">全体成员</string>
     <string name="group_mention_chip">@%1$s</string>
-    <string name="group_reply">引用</string>
-    <string name="group_reply_to">引用 %1$s</string>
-    <string name="group_reply_summary">%1$s：%2$s</string>
-    <string name="group_reply_missing">引用的消息已不可用</string>
     <string name="group_add_images">图片</string>
     <string name="group_add_files">文件</string>
     <string name="group_file_summary">%1$d 个附件</string>
@@ -50,7 +47,6 @@
     <string name="group_draft_save_error">草稿未保存，请重试。</string>
     <string name="group_draft_retry">重试</string>
     <string name="group_active">%1$s 正在回答…</string>
-    <string name="group_multiple">%1$d 位助手正在回答…</string>
     <string name="group_discussing">%1$s 正在讨论…</string>
     <string name="group_waiting">等待：%1$s</string>
     <string name="group_stop">停止回答</string>

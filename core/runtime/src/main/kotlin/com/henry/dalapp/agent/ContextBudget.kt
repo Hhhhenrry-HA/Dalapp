@@ -31,35 +31,39 @@ internal class CompactionRange(
     private val records: List<AgentMessage>,
     private val preset: ModelPreset,
     retainLatestWorkspaceImageBatch: Boolean = false,
+    private val pendingTail: List<AgentMessage> = emptyList(),
+    private val hasTools: Boolean = preset.supportsTools,
 ) {
     val user = records.indexOfLast { it.startsModelTurn }
     val priorEnd = if (user < 0) records.size else user
     val pinned = listOfNotNull(records.getOrNull(user))
-    // The latest successful read_image batch has not been seen by the model yet. A text summary cannot carry it forward.
-    val imageBatchStart = if (retainLatestWorkspaceImageBatch && preset.supportsVision) latestWorkspaceImageBatch() else null
+    // Summarizing the latest unseen image evidence would discard its pixels before model replay.
+    val imageBatchStart = if (retainLatestWorkspaceImageBatch && preset.supportsVision) latestImageEvidenceBatch() else null
 
-    private fun latestWorkspaceImageBatch(): Int? {
+    private fun latestImageEvidenceBatch(): Int? {
         val receipts = ToolReceipts(records)
         val batch = records.indexOfLast { it.id == receipts.latestBatchId }
         if (batch <= user) return null
         val assistant = records.getOrNull(batch) ?: return null
         return batch.takeIf {
             assistant.toolCalls.any { call ->
-                call.name == READ_IMAGE_TOOL_NAME && receipts[assistant.id][call.id]
+                isOptionalImageTool(call.name) && receipts[assistant.id][call.id]
                     ?.copy(toolName = call.name)?.toolImageAttachmentsForReplay(supportsVision = true)?.isNotEmpty() == true
             }
         }
     }
+    // Use one image plan to rank whole batches; the compactor re-estimates the actual cut before committing it.
     private val costs by lazy {
         val replay = records.map { HistoryProjector.afterPrefixChange(it, preset) }
-        val batches = HistoryProjector.projectForModel(replay, preset)
+        val batches = HistoryProjector.projectForModel(replay + pendingTail, preset)
+        val prices = ContextTokens.replayCosts(batches, preset, hasTools)
         val costs = IntArray(records.size)
         val indices = records.withIndex().associate { it.value.id to it.index }
-        var batch = 0
-        for (message in batches) {
-            if (message.role != MessageRole.TOOL) batch = indices.getValue(message.id)
-            val cost = ContextTokens.messageCost(message, preset)
-            costs[batch] = (costs[batch].toLong() + cost).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        var batch: Int? = null
+        for ((index, message) in batches.withIndex()) {
+            if (message.role != MessageRole.TOOL) batch = indices[message.id]
+            val slot = batch ?: continue // The pending tail consumes image budget but cannot be retained or archived.
+            costs[slot] = (costs[slot].toLong() + prices[index]).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         }
         costs
     }

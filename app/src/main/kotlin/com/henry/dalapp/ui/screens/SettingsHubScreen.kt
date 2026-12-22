@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.ImageGenProvider
 import com.henry.dalapp.agent.WebSearchProvider
+import com.henry.dalapp.feature.chat.browser.BROWSER_SETTINGS_TITLE
 import com.henry.dalapp.feature.shell.ShellUiState
 import com.henry.dalapp.ui.components.dalappPageWidth
 import com.henry.dalapp.ui.components.DalappSpacing
@@ -78,6 +79,7 @@ internal val settingsSections = listOf(
         SettingsEntry(Icons.Rounded.Public, "联网搜索", Route.WebSearch) { state ->
             state.settings.webSearch.provider.takeUnless { it == WebSearchProvider.NONE }?.labelZh
         },
+        SettingsEntry(Icons.Rounded.Public, BROWSER_SETTINGS_TITLE, Route.BrowserSettings),
         SettingsEntry(Icons.Rounded.AutoAwesome, "技能", Route.Skills) { state ->
             countSummary(state.skills.count { it.enabled })
         },

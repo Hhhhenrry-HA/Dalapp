@@ -30,18 +30,5 @@ suspend fun generateVoice(
         // The transport wraps this direction in a single Fish control block.
         throw SpeechException(SpeechError.INVALID_ARGUMENTS)
     }
-    val audio = voiceTransport.synthesize(config, spokenText, overrideVoice, speed, style, format)
-    // A custom gateway can return JSON or a different codec while claiming application/octet-stream.
-    if (!audio.matchesVoiceFormat(format)) throw SpeechException(SpeechError.INVALID_RESPONSE)
-    return audio
+    return voiceTransport.synthesize(config, spokenText, overrideVoice, speed, style, format)
 }
-
-private fun ByteArray.matchesVoiceFormat(format: String): Boolean = when (format) {
-    "wav" -> size > 44 && matchesAscii(0, "RIFF") && matchesAscii(8, "WAVE")
-    "mp3" -> size > 10 && (matchesAscii(0, "ID3") ||
-        this[0] == 0xff.toByte() && (this[1].toInt() and 0xe6) == 0xe2)
-    else -> false
-}
-
-private fun ByteArray.matchesAscii(offset: Int, magic: String): Boolean =
-    magic.indices.all { this[offset + it] == magic[it].code.toByte() }

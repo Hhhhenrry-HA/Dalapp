@@ -1,7 +1,11 @@
 package com.henry.dalapp.agent
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -170,6 +174,191 @@ class AgentRunnerContractTest {
         assertEquals(calls.map { it.id }, receipts.map { it.toolCallId })
         assertEquals(listOf(listOf(image), emptyList<MessageAttachment>()), receipts.map { it.attachments })
         assertEquals(receipts, produced.filter { it.role == MessageRole.TOOL })
+    }
+
+    @Test fun allIndependentCallsRunTogetherButReceiptsAndApprovalKeepInputOrder() = runTest {
+        val batchSize = 12
+        val entered = mutableListOf<Int>()
+        val completed = mutableListOf<Int>()
+        val allEntered = CompletableDeferred<Unit>()
+        val trace = mutableListOf<String>()
+        val read = object : AgentTool {
+            override val definition = ToolDefinition("safe_read", "", JsonObject(emptyMap()))
+            override fun supportsParallelExecution(arguments: JsonObject): Boolean = "approval" !in arguments
+            override suspend fun prepare(arguments: JsonObject): PreparedTool = if ("approval" in arguments) {
+                assertEquals(batchSize, completed.size)
+                assertEquals((0 until batchSize).map { "finish:r$it" }, trace.filter { it.startsWith("finish:") })
+                trace += "prepare:approval"
+                PreparedTool(arguments, requiresExplicitApproval = true) { execute(arguments) }
+            } else super.prepare(arguments)
+
+            override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+                if ("approval" in arguments) error("Denied tool ran")
+                val index = (arguments.getValue("index") as JsonPrimitive).content.toInt()
+                if (index == batchSize) {
+                    assertEquals("finish:permission", trace.last { it.startsWith("finish:") })
+                } else {
+                    entered += index
+                    if (entered.size == batchSize) allEntered.complete(Unit)
+                    allEntered.await()
+                    delay((batchSize - index).toLong())
+                    completed += index
+                }
+                return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+            }
+        }
+        val calls = (0 until batchSize).map { ToolCall("r$it", "safe_read", """{"index":$it}""") } +
+            ToolCall("permission", "safe_read", """{"approval":true}""") +
+            ToolCall("after", "safe_read", """{"index":$batchSize}""", providerId = "provider-after")
+        val model = ModelPreset(name = "Test", model = "test")
+        val adapter = oneToolBatch(calls) { request ->
+            assertEquals(calls.map(ToolCall::wireId), request.messages.mapNotNull { it.toolCallId })
+        }
+        val produced = withTimeout(2_000) {
+            AgentRunner(adapter).run(model, "", emptyList(), ToolRegistry(listOf(read)), ApprovalMode.AUTO,
+                object : ApprovalRequester {
+                    override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = error("Expected approval preview")
+                    override suspend fun requestPreparedApproval(call: ToolCall, tool: ToolDefinition, preview: JsonObject): Boolean {
+                        trace += "approve:${call.id}"
+                        return false
+                    }
+                }, onEvent = { event ->
+                    when (event) {
+                        is AgentRunEvent.ToolStarted -> trace += "start:${event.call.wireId()}"
+                        is AgentRunEvent.ToolFinished -> trace += "finish:${event.message.toolCallId}"
+                        else -> Unit
+                    }
+                })
+        }
+        assertEquals((0 until batchSize).reversed().toList(), completed)
+        assertEquals((0 until batchSize).map { "start:r$it" } + (0 until batchSize).map { "finish:r$it" } +
+            listOf("start:permission", "prepare:approval", "approve:permission", "finish:permission", "start:provider-after",
+                "finish:provider-after"), trace)
+        assertEquals(calls.map(ToolCall::wireId), produced.mapNotNull { it.toolCallId })
+        assertEquals(ToolOutcomeStatus.SKIPPED, produced.single { it.toolCallId == "permission" }.toolStatus)
+    }
+
+    @Test fun cancellingLaterParallelCallStopsSiblingAndDoesNotCrossExclusiveBarrier() = runTest {
+        val started = CompletableDeferred<Unit>()
+        var cleaned = false
+        val tool = object : AgentTool {
+            override val definition = ToolDefinition("read", "", JsonObject(emptyMap()))
+            override fun supportsParallelExecution(arguments: JsonObject): Boolean = "exclusive" !in arguments
+            override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+                if ("exclusive" in arguments) error("Crossed exclusive barrier")
+                if ("cancel" in arguments) {
+                    started.await()
+                    throw CancellationException("tool cancelled")
+                }
+                try {
+                    started.complete(Unit)
+                    awaitCancellation()
+                } finally {
+                    cleaned = true
+                }
+            }
+        }
+        val adapter = oneToolBatch(listOf(ToolCall("wait", "read", "{}"),
+            ToolCall("cancel", "read", """{"cancel":true}"""), ToolCall("after", "read", """{"exclusive":true}""")))
+        val events = mutableListOf<AgentRunEvent>()
+        val failure = runCatching {
+            withTimeout(2_000) {
+                AgentRunner(adapter).run(ModelPreset(name = "Test", model = "test"), "", emptyList(), ToolRegistry(listOf(tool)),
+                    ApprovalMode.AUTO, object : ApprovalRequester {
+                        override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = error("Unexpected approval")
+                    }, onEvent = { events += it })
+            }
+        }.exceptionOrNull()
+        assertEquals("tool cancelled", failure?.message)
+        assertEquals(true, cleaned)
+        assertEquals(listOf("wait", "cancel"), events.filterIsInstance<AgentRunEvent.ToolStarted>().map { it.call.id })
+        assertEquals(0, events.filterIsInstance<AgentRunEvent.ToolFinished>().size)
+    }
+
+    @Test fun cancellationKeepsOnlyReturnedSiblingsInCallOrder() = runTest {
+        val bothDone = CompletableDeferred<Unit>()
+        val calls = listOf("slow", "a", "cancel", "b").map { key ->
+            ToolCall(key, "lookup", """{"key":"$key"}""", providerId = "wire-$key")
+        }
+        val tool = object : AgentTool {
+            override val definition = ToolDefinition("lookup", "", JsonObject(emptyMap()))
+            override fun supportsParallelExecution(arguments: JsonObject) = true
+            override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+                when ((arguments.getValue("key") as JsonPrimitive).content) {
+                    "slow" -> awaitCancellation()
+                    "cancel" -> { bothDone.await(); throw CancellationException() }
+                    "a" -> delay(1)
+                }
+                return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+            }
+        }
+        val returned = mutableListOf<String>()
+        val saved = mutableListOf<AgentMessage>()
+        val failure = runCatching {
+            withTimeout(2000) {
+                AgentRunner(oneToolBatch(calls)).run(ModelPreset(name = "Test", model = "test"), "", emptyList(),
+                    ToolRegistry(listOf(tool)), ApprovalMode.AUTO, object : ApprovalRequester {
+                        override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = error("Unexpected approval")
+                    }, onEvent = { event ->
+                        when (event) {
+                            is AgentRunEvent.ParallelCompleted -> {
+                                returned += event.call.id
+                                if (returned.size == 2) bothDone.complete(Unit)
+                            }
+                            is AgentRunEvent.ToolFinished -> saved += event.message
+                            else -> Unit
+                        }
+                    })
+            }
+        }.exceptionOrNull()
+        assertEquals(true, failure is CancellationException && failure !is kotlinx.coroutines.TimeoutCancellationException)
+        assertEquals(listOf("b", "a"), returned)
+        assertEquals(listOf("wire-a", "wire-b"), saved.map { it.toolCallId })
+        assertEquals(listOf(ToolOutcomeStatus.SUCCEEDED, ToolOutcomeStatus.SUCCEEDED), saved.map { it.toolStatus })
+    }
+
+    @Test fun cancellationDuringCompletionNotificationStillStoresTheReturnedCall() = runTest {
+        val tool = object : AgentTool {
+            override val definition = ToolDefinition("lookup", "", JsonObject(emptyMap()))
+            override fun supportsParallelExecution(arguments: JsonObject) = true
+            override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+                if ("slow" in arguments) awaitCancellation()
+                return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+            }
+        }
+        val calls = listOf(ToolCall("slow", "lookup", """{"slow":true}"""), ToolCall("ready", "lookup", "{}"))
+        val saved = mutableListOf<AgentMessage>()
+        val failure = runCatching {
+            withTimeout(2_000) {
+                AgentRunner(oneToolBatch(calls)).run(ModelPreset(name = "Test", model = "test"), "", emptyList(),
+                    ToolRegistry(listOf(tool)), ApprovalMode.AUTO, object : ApprovalRequester {
+                        override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = error("Unexpected approval")
+                    }, onEvent = { event ->
+                        when (event) {
+                            is AgentRunEvent.ParallelCompleted -> throw CancellationException()
+                            is AgentRunEvent.ToolFinished -> saved += event.message
+                            else -> Unit
+                        }
+                    })
+            }
+        }.exceptionOrNull()
+        assertEquals(true, failure is CancellationException && failure !is kotlinx.coroutines.TimeoutCancellationException)
+        assertEquals(listOf("ready"), saved.map { it.toolCallId })
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, saved.single().toolStatus)
+    }
+
+    private fun oneToolBatch(calls: List<ToolCall>, checkReplay: (LlmChatRequest) -> Unit = {}) = object : LlmAdapter {
+        private var first = true
+        override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+            val log = RequestLogEntry(provider = request.preset.provider, model = request.preset.model, url = "mock")
+            if (first) {
+                first = false
+                return LlmChatResult("", toolCalls = calls, requestLog = log)
+            }
+            checkReplay(request)
+            return LlmChatResult("Done", requestLog = log)
+        }
+        override suspend fun fetchModels(preset: ModelPreset): List<String> = emptyList()
     }
 
     @Test(expected = CancellationException::class)

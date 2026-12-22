@@ -36,6 +36,7 @@ sealed interface Route : NavKey {
     @Serializable data class Tasks(val runId: String? = null) : Route
     @Serializable data class TaskJournal(val id: String) : Route
     @Serializable data object WebSearch : Route
+    @Serializable data object BrowserSettings : Route
     @Serializable data object ImageGeneration : Route
     @Serializable data object DeliverResponse : Route
     @Serializable data object Backup : Route

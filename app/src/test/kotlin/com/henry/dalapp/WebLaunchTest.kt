@@ -28,6 +28,17 @@ class WebLaunchTest {
         }
     }
 
+    @Test fun permissionCheckUsesOnlyHostAndLeavesLoginForFirstLoad() {
+        val link = "https://192.168.0.85:4353/?token=one-use"
+        val launch = WebLaunch.parse(link)!!
+        assertEquals("192.168.0.85", launch.address.host)
+        assertNull(launch.address.query)
+        assertTrue(launch.hasToken)
+        assertEquals(link, launch.takeUrl())
+        assertEquals("https://192.168.0.85:4353/", launch.takeUrl())
+        assertNull(WebLaunch.parse("http://orangepi.local:4353/"))
+    }
+
     @Test fun rejectPublicAndAmbiguousHttpHosts() {
         for (host in listOf("172.15.1.1", "172.32.1.1", "192.169.1.1", "10.0.0.1.example.org",
             "192.168.1.1@site.org", "10.1.2.256", "10.00.0.1", "8.8.8.8")) {

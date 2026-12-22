@@ -188,7 +188,7 @@ class LookupTest {
     @Test
     fun cancellationPropagatesInsteadOfBecomingASkippedFile() = runTest {
         val fs = object : FileAccess by Files(files = mapOf("cancelled.txt" to byteArrayOf())) {
-            override suspend fun read(path: String): ByteArray = throw CancellationException("cancel lookup")
+            override suspend fun read(path: String, expectedSize: Long?): ByteArray = throw CancellationException("cancel lookup")
         }
         var cancelled = false
         try {
@@ -214,7 +214,7 @@ class LookupTest {
             if (path in listFailure) throw IOException("Cannot list $path")
             return entries.values.filter { it.path.substringBeforeLast('/', "") == path }
         }
-        override suspend fun read(path: String): ByteArray {
+        override suspend fun read(path: String, expectedSize: Long?): ByteArray {
             readPaths.add(path)
             if (path in readFailure) throw IOException("Cannot read $path")
             return files.getValue(path)

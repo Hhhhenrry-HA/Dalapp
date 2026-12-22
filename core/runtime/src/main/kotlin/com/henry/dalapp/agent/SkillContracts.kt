@@ -250,6 +250,8 @@ fun createReadSkillTool(readSkill: (String) -> SkillDocument?): AgentTool = obje
         readOnly = true,
     )
 
+    override fun supportsParallelExecution(arguments: JsonObject): Boolean = true
+
     override suspend fun execute(arguments: JsonObject): ToolExecutionResult = withContext(Dispatchers.IO) {
         val id = arguments["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val skill = readSkill(id)

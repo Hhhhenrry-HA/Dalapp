@@ -14,7 +14,7 @@ import com.henry.dalapp.agent.createReadSkillTool
 
 sealed interface AssistantToolWorkspace {
     data class Routed(val turn: TurnWorkspaces) : AssistantToolWorkspace
-    data class FilesOnly(val workspace: WorkspacePort) : AssistantToolWorkspace
+    data class FilesOnly(val workspace: WorkspacePort, val commands: CommandSession? = null) : AssistantToolWorkspace
 }
 
 class AssistantSkillTools(val read: (String) -> SkillDocument?, val write: AgentTool? = null) {
@@ -46,7 +46,7 @@ fun assembleAssistantTools(
     return ToolRegistry(buildList {
         addAll(when (workspace) {
             is AssistantToolWorkspace.Routed -> workspace.turn.createTools(memory, imageSnapshot, shared)
-            is AssistantToolWorkspace.FilesOnly -> workspace.workspace.createTools(memory, imageSnapshot, shared)
+            is AssistantToolWorkspace.FilesOnly -> workspace.workspace.createTools(memory, imageSnapshot, shared, workspace.commands)
         })
         if (skills != null) {
             add(createReadSkillTool(skills.read))

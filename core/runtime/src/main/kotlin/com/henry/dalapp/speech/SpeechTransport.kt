@@ -32,6 +32,17 @@ import kotlin.coroutines.resumeWithException
 
 private val speechHttpLoopbackHosts = setOf("127.0.0.1", "localhost", "::1")
 
+// A custom gateway can claim application/octet-stream for JSON or a different codec.
+private fun ByteArray.matchesVoiceFormat(format: String): Boolean = when (format) {
+    "wav" -> size > 44 && matchesAscii(0, "RIFF") && matchesAscii(8, "WAVE")
+    "mp3" -> size > 10 && (matchesAscii(0, "ID3") ||
+        this[0] == 0xff.toByte() && (this[1].toInt() and 0xe6) == 0xe2)
+    else -> false
+}
+
+private fun ByteArray.matchesAscii(offset: Int, magic: String): Boolean =
+    magic.indices.all { this[offset + it] == magic[it].code.toByte() }
+
 fun speechApiHttpRisk(address: String): ApiHttpRisk? {
     val url = address.trim().toHttpUrlOrNull() ?: return null
     if (url.isHttps) return null
@@ -93,7 +104,8 @@ class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
         format: String,
     ): ByteArray {
         val url = ttsEndpoint(settings)
-        val builder = request(url, settings.apiKey).header("Accept", if (format == "wav") "audio/wav" else "audio/mpeg")
+        val accept = if (format == "wav") "audio/wav" else "audio/mpeg"
+        val builder = request(url, settings.apiKey).header("Accept", accept)
         val payload = buildJsonObject {
             if (settings.provider == TtsProvider.FISH_AUDIO) {
                 builder.header("model", fishModel(settings))
@@ -111,18 +123,23 @@ class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
             }
         }
         val request = builder.post(oneShot(payload.toString().toRequestBody("application/json".toMediaType()))).build()
-        return exchange(request, MAX_AUDIO_BYTES, audio = true).takeIf(ByteArray::isNotEmpty)
+        val audioType = if (settings.provider == TtsProvider.FISH_AUDIO) accept else "audio/*"
+        return exchange(request, MAX_AUDIO_BYTES, audioType).takeIf { it.matchesVoiceFormat(format) }
             ?: throw SpeechException(SpeechError.INVALID_RESPONSE)
     }
 
-    suspend fun searchFishVoices(settings: TtsConfig, query: String): List<FishVoice> {
-        if (settings.provider != TtsProvider.FISH_AUDIO) throw SpeechException(SpeechError.NOT_CONFIGURED)
-        val builder = endpoint(settings.baseUrl, FISH_URL, "model", fishDirectory = true).newBuilder()
+    suspend fun searchFishVoices(baseUrl: String, query: String, apiKey: String = ""): List<FishVoice> {
+        val base = validatedUrl(baseUrl, FISH_URL)
+        val prefix = base.encodedPath.trimEnd('/').removeSuffix("/tts").removeSuffix("/v1")
+        val path = if (prefix.endsWith("/model")) prefix else "$prefix/model"
+        val builder = base.newBuilder().encodedPath(path)
             .addQueryParameter("page_size", "24")
             .addQueryParameter("page_number", "1")
         query.trim().takeIf(String::isNotEmpty)?.let { builder.addQueryParameter("title", it) }
         val url = builder.build()
-        val response = objectResponse(exchange(request(url, settings.apiKey).build(), MAX_JSON_BYTES))
+        // The official catalog is public; explicitly configured gateways may authenticate all routes.
+        val directoryKey = apiKey.takeIf { !isFishOfficial(base) && it.isNotBlank() }
+        val response = objectResponse(exchange(request(url, directoryKey).build(), MAX_JSON_BYTES))
         val items = response["items"] as? JsonArray ?: throw SpeechException(SpeechError.INVALID_RESPONSE)
         return items.mapNotNull { item ->
             val voice = item as? JsonObject ?: return@mapNotNull null
@@ -131,7 +148,7 @@ class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
         }.distinctBy(FishVoice::id)
     }
 
-    private suspend fun exchange(request: Request, maxBytes: Long, audio: Boolean = false): ByteArray =
+    private suspend fun exchange(request: Request, maxBytes: Long, audioType: String? = null): ByteArray =
         suspendCancellableCoroutine { continuation ->
             val call = (if (request.url.isHttps) http else loopbackHttp).newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
@@ -145,10 +162,15 @@ class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
                         response.use {
                             if (!it.isSuccessful) throw SpeechException(SpeechError.HTTP, it.code)
                             val body = it.body ?: throw SpeechException(SpeechError.INVALID_RESPONSE)
-                            val type = body.contentType()?.toString()
-                            if (audio && type != null && !type.startsWith("audio/") &&
-                                !type.startsWith("application/octet-stream")) {
-                                throw SpeechException(SpeechError.INVALID_RESPONSE)
+                            val type = body.contentType()
+                            if (audioType != null) {
+                                val mime = type?.let { "${it.type}/${it.subtype}" }
+                                val valid = mime == "application/octet-stream" || if (audioType == "audio/*") {
+                                    type == null || type.type == "audio"
+                                } else {
+                                    mime == audioType
+                                }
+                                if (!valid) throw SpeechException(SpeechError.INVALID_RESPONSE)
                             }
                             val source = body.source()
                             if (body.contentLength() > maxBytes || source.request(maxBytes + 1)) {
@@ -168,9 +190,9 @@ class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
             })
         }
 
-    private fun request(url: HttpUrl, apiKey: String): Request.Builder = Request.Builder().url(url)
+    private fun request(url: HttpUrl, apiKey: String? = null): Request.Builder = Request.Builder().url(url)
         .tag(Attempt::class.java, Attempt())
-        .header("Authorization", "Bearer ${token(apiKey)}")
+        .apply { if (apiKey != null) header("Authorization", "Bearer ${token(apiKey)}") }
 
     private fun objectResponse(data: ByteArray): JsonObject = speechOperation(SpeechError.INVALID_RESPONSE) {
         Json.parseToJsonElement(data.decodeToString()) as? JsonObject ?: throw SpeechException(SpeechError.INVALID_RESPONSE)
@@ -189,6 +211,10 @@ class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
         private const val OPENAI_URL = "https://api.openai.com"
         private const val FISH_URL = "https://api.fish.audio"
         private const val DEEPSEEK_URL = "https://api.deepseek.com"
+        private val fishOfficialHost = FISH_URL.toHttpUrlOrNull()!!.host
+        private val fishOfficialModels = setOf(
+            "s3-pro-free", DEFAULT_FISH_TTS_MODEL, "drama-3", "s2.1-pro", "s2.1-pro-free", "s2-pro", "s1",
+        )
         private const val MAX_JSON_BYTES = 2L * 1024 * 1024
         internal const val MAX_AUDIO_BYTES = 12L * 1024 * 1024
 
@@ -208,16 +234,23 @@ class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
             return when (settings.provider) {
                 TtsProvider.OPENAI -> endpoint(settings.baseUrl, OPENAI_URL, "audio/speech")
                 TtsProvider.FISH_AUDIO -> {
-                    fishModel(settings)
-                    endpoint(settings.baseUrl, FISH_URL, "tts")
+                    val base = validatedUrl(settings.baseUrl, FISH_URL)
+                    val model = fishModel(settings)
+                    // The official API may bill an unknown model ID as s3-pro.
+                    if (model.any { it !in '!'..'~' } || (isFishOfficial(base) && model !in fishOfficialModels)) {
+                        throw SpeechException(SpeechError.NOT_CONFIGURED)
+                    }
+                    val path = base.encodedPath.trimEnd('/')
+                    val synthesisPath = if (path.endsWith("/tts")) path else "${path.removeSuffix("/v1")}/v1/tts"
+                    base.newBuilder().encodedPath(synthesisPath).build()
                 }
                 else -> throw SpeechException(SpeechError.NOT_CONFIGURED)
             }
         }
 
-        private fun fishModel(settings: TtsConfig): String = settings.model.trim().ifEmpty { DEFAULT_FISH_TTS_MODEL }.also {
-            if (it.any { char -> char !in '!'..'~' }) throw SpeechException(SpeechError.NOT_CONFIGURED)
-        }
+        private fun isFishOfficial(url: HttpUrl): Boolean = url.host.trimEnd('.') == fishOfficialHost
+
+        private fun fishModel(settings: TtsConfig): String = settings.model.trim().ifEmpty { DEFAULT_FISH_TTS_MODEL }
 
         private fun token(key: String): String {
             val trimmed = key.trim()
@@ -226,17 +259,20 @@ class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
             return trimmed
         }
 
-        private fun endpoint(raw: String, default: String, operation: String, fishDirectory: Boolean = false): HttpUrl {
+        private fun validatedUrl(raw: String, default: String): HttpUrl {
             val url = raw.trim().ifEmpty { default }.toHttpUrlOrNull() ?: throw SpeechException(SpeechError.INVALID_ENDPOINT)
             if (url.username.isNotEmpty() || url.password.isNotEmpty() || url.encodedQuery != null ||
                 url.encodedFragment != null || (!url.isHttps && url.host !in speechHttpLoopbackHosts)) {
                 throw SpeechException(SpeechError.INVALID_ENDPOINT)
             }
+            return url
+        }
+
+        private fun endpoint(raw: String, default: String, operation: String): HttpUrl {
+            val url = validatedUrl(raw, default)
             val segments = url.encodedPath.trimEnd('/')
             val suffix = "/$operation"
             val path = when {
-                fishDirectory -> segments.removeSuffix("/v1/tts").removeSuffix("/v1")
-                    .let { if (it.endsWith(suffix)) it else it + suffix }
                 segments.endsWith(suffix) -> segments
                 segments.isEmpty() -> "/v1$suffix"
                 else -> segments + suffix

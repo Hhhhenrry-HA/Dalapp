@@ -3,7 +3,6 @@ package com.henry.dalapp.host
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.DelegationSource
-import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupOutput
 import com.henry.dalapp.agent.ProviderProfile
 import kotlinx.serialization.Serializable
@@ -11,7 +10,7 @@ import kotlinx.serialization.json.Json
 
 /** Sequential request/reply frames per SSH exec. Only ping is public. */
 object HostWire {
-    const val VERSION = 15
+    const val VERSION = 18
     const val MAX_CHAT_CHARS = 512 * 1024
     // Reserve room in the SSH frame for admission metadata and credentials.
     const val MAX_GROUP_INPUT_BYTES = 3 * 1024 * 1024
@@ -61,8 +60,16 @@ data class HostRequest(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val privateMemory: HostPrivateMemoryRequest? = null,
-    val group: GroupInput? = null,
     val groupId: String = "",
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val groupRef: HostGroupRef? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val groupReplicaPage: HostGroupReplicaPage? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val groupReplicaCursor: HostGroupReplicaCursor? = null,
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val history: HostHistoryRequest? = null,
@@ -109,7 +116,20 @@ data class HostReply(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val history: HostHistoryReply? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val groupReplicaCursor: HostGroupReplicaCursor? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val groupProgress: com.henry.dalapp.agent.GroupProgress? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val toolActivity: HostToolActivity? = null,
 )
+
+/** Live chat snapshot only. Never infer it from missing receipts or persist it with a run. */
+@Serializable
+data class HostToolActivity(val runId: String, val batchId: String, val runningCallIds: Set<String>)
 
 @Serializable
 data class HostAssistant(
@@ -143,4 +163,8 @@ data class HostRun(
     val groupId: String = "",
     val groupOutput: GroupOutput? = null,
     val compacting: Boolean = false,
+    /** Publication policy at admission, never inferred from a reader's protocol version. */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val sharesGroupProgress: Boolean = false,
 )

@@ -68,13 +68,14 @@ class ToolTimelineTest {
     @Test fun reusedIdCannotMoveAnApprovalOntoAPreviousStep() {
         val next = batch.copy(id = "next", toolCalls = listOf(call, call.copy(id = "later", providerId = "later")))
         val timeline = ToolTimeline(listOf(batch, result.copy(toolStatus = ToolOutcomeStatus.SKIPPED), next))
-        val approval = timeline.activity(batch, true, call.id, call.id)!!
+        val running = ActiveToolCalls(next.id, setOf(call.wireId()))
+        val approval = timeline.activity(batch, true, running, call.wireId())!!
         assertEquals(listOf(ToolOutcomeStatus.SKIPPED, ToolOutcomeStatus.AWAITING_APPROVAL, ToolOutcomeStatus.PENDING),
             approval.steps.map { it.status })
         assertEquals(2, approval.rounds)
         assertEquals(next, approval.steps[1].batch)
-        assertEquals(ToolOutcomeStatus.RUNNING, timeline.activity(batch, true, call.id, null)!!.steps[1].status)
-        val restored = timeline.activity(batch, false, null, null)!!
+        assertEquals(ToolOutcomeStatus.RUNNING, timeline.activity(batch, generating = true, running = running)!!.steps[1].status)
+        val restored = timeline.activity(batch, generating = false, running = running)!!
         assertEquals(approval.rounds, restored.rounds)
         assertNull(restored.elapsedMs)
         assertEquals(3, restored.steps.size)
@@ -104,6 +105,39 @@ class ToolTimelineTest {
             assertEquals(1, group.rounds)
             assertEquals(2, group.steps.size)
         }
+    }
+
+    @Test fun liveParallelCallsUseTheirBatchAndNeverRemainRunningInStoppedHistory() {
+        val second = ToolCall("second", ToolNames.LS, "{}")
+        val third = ToolCall("third", ToolNames.READ, "{}")
+        val current = batch.copy(id = "current", toolCalls = listOf(call, second, third))
+        val activity = ActiveToolCalls(current.id, setOf(call.wireId(), second.wireId()))
+        val timeline = ToolTimeline(listOf(batch, current))
+        fun statuses(running: ActiveToolCalls?, live: Boolean = true) =
+            timeline.activity(batch, generating = live, running = running)!!.steps.map { it.status }
+
+        assertEquals(listOf(ToolOutcomeStatus.UNCONFIRMED, ToolOutcomeStatus.RUNNING,
+            ToolOutcomeStatus.RUNNING, ToolOutcomeStatus.PENDING), statuses(activity))
+        assertEquals(listOf(ToolOutcomeStatus.UNCONFIRMED, ToolOutcomeStatus.PENDING,
+            ToolOutcomeStatus.RUNNING, ToolOutcomeStatus.PENDING), statuses(activity.without(call.wireId())))
+        assertEquals(statuses(null), statuses(activity.copy(batchId = batch.id)))
+        assertEquals(List(4) { ToolOutcomeStatus.UNCONFIRMED }, statuses(activity, live = false))
+
+        val withReceipt = ToolTimeline(listOf(batch, current, result))
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, withReceipt.activity(batch, true, activity)!!.steps[1].status)
+        val storedRunning = ToolTimeline(listOf(current, result.copy(toolStatus = ToolOutcomeStatus.RUNNING)))
+        assertEquals(ToolOutcomeStatus.UNCONFIRMED,
+            storedRunning.activity(current, generating = false, running = activity)!!.steps.first().status)
+    }
+
+    @Test fun elapsedEndsAtTheLastCompletionNotTheLastRequestedCall() {
+        val parallel = batch.copy(toolCalls = listOf(call, ToolCall("second", ToolNames.LS, "{}")))
+        val slow = result.copy(createdAt = 4_000)
+        val fast = result.copy(id = "fast", toolCallId = "second", createdAt = 1_100)
+        val completed = ToolTimeline(listOf(parallel, slow, fast)).activity(parallel, generating = false)!!
+        assertEquals(listOf(slow, fast), completed.steps.map { it.receipt })
+        assertEquals(3_000L, completed.elapsedMs)
+        assertNull(ToolTimeline(listOf(parallel, fast)).activity(parallel, generating = false)!!.elapsedMs)
     }
 
     @Test fun mixedWebFetchCountsActualResultsWithoutChangingTheStoredOutcome() {
@@ -165,8 +199,9 @@ class ToolTimelineTest {
             assertEquals(rebuilt.rows.hashCode(), incremental.rows.hashCode())
             assertEquals(rebuilt.anchor(message.id), incremental.anchor(message.id))
             for (row in rebuilt.rows) {
-                val expected = rebuilt.activity(row, true, call.id, call.id)
-                val actual = incremental.activity(row, true, call.id, call.id)
+                val running = ActiveToolCalls(message.id, setOf(call.wireId()))
+                val expected = rebuilt.activity(row, true, running, call.wireId())
+                val actual = incremental.activity(row, true, running, call.wireId())
                 assertEquals(expected?.rounds, actual?.rounds)
                 assertEquals(expected?.steps, actual?.steps)
             }

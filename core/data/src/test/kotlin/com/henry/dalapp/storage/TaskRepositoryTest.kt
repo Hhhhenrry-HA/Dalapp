@@ -9,6 +9,13 @@ import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.ToolWorkspace
+import com.henry.dalapp.env.CommandSession
+import com.henry.dalapp.env.PreparedCommand
+import com.henry.dalapp.env.SHELL_OUTPUT
+import com.henry.dalapp.env.ShellExecResult
+import com.henry.dalapp.env.ShellExecutionPort
+import com.henry.dalapp.env.ToolNames
+import com.henry.dalapp.env.createCommandTools
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.tasks.TaskTargetIssue
 import com.henry.dalapp.tasks.TaskTargetUnavailable
@@ -416,6 +423,136 @@ class TaskRepositoryTest {
         assertEquals(1, next.getMessages(inbox).count { it.role == MessageRole.USER })
     }
 
+    @Test fun onlyThePairedConfirmedStoppedOutputCanContinue() = runTest {
+        val task = repo.taskStore.save(null, spec, now)
+        val run = checkNotNull(repo.taskStore.claim(task, first))
+        val input = question(spec.instruction)
+        val inbox = repo.startTaskQuestion(task, run.id, input, ReasoningLevel.AUTO)
+        val request = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(ToolCall("out", SHELL_OUTPUT, "{}")))
+        val receipt = AgentMessage(role = MessageRole.TOOL, toolName = SHELL_OUTPUT, toolCallId = "out",
+            toolStatus = ToolOutcomeStatus.STOPPED, content = """{"command_id":"cmd","state":"stopped","terminationConfirmed":true,"outputRead":true}""")
+        repo.commitReply(inbox, request)
+        val turn = listOf(input, request, receipt)
+        repo.appendMessage(inbox, receipt)
+        repo.parkTask(run.id, turn)
+        val cursor = checkNotNull(repo.taskStore.run(run.id)?.cursor)
+        checkNotNull(repo.taskStore.claimContinuation(task, run.id, cursor))
+        assertEquals(turn, repo.resumeTaskQuestion(run.id, cursor))
+        val second = request.copy(id = UUID.randomUUID().toString())
+        val extra = receipt.copy(id = UUID.randomUUID().toString(),
+            content = """{"command_id":"cmd","state":"stopped","terminationConfirmed":false,"outputRead":true}""")
+        repo.commitReply(inbox, second)
+        assertTrue(repo.appendMessage(inbox, extra))
+        assertRejected { repo.parkTask(run.id, turn + second + extra) }
+    }
+
+    @Test fun commandOutputSurvivesWorkerReplacementAndIsNeverReexecuted() = runTest {
+        val fixture = parkOutput()
+        val next = repository(db, fixture.root)
+        assertTrue(next.taskStore.recover(first + 1).isEmpty())
+        checkNotNull(next.taskStore.claimContinuation(fixture.task, fixture.runId, fixture.cursor))
+        CommandSession().use { resumed ->
+            val history = next.resumeTaskQuestion(fixture.runId, fixture.cursor, resumed)
+            val tools = createCommandTools(noLaunch, resumed, "vps").associateBy { it.definition.name }
+            val args = buildJsonObject { put("command_id", fixture.command); put("offset", 24000); put("limit_bytes", 6) }
+            val result = tools.getValue(SHELL_OUTPUT).execute(args)
+            assertEquals(ToolOutcomeStatus.FAILED, result.status) // exit 7 survives a successful page read
+            val page = AgentJson.parseToJsonElement(result.contentJson).jsonObject
+            assertEquals("中段", page.getValue("text").jsonPrimitive.content)
+            assertEquals("7", page.getValue("exitCode").jsonPrimitive.content)
+            assertEquals("24006", page.getValue("nextOffset").jsonPrimitive.content)
+            assertTrue(fixture.outputFiles().isEmpty())
+            // No new batch: publication must roll back its new file without losing the open session.
+            assertRejected { next.parkTask(fixture.runId, history, resumed) }
+            assertTrue(fixture.outputFiles().isEmpty())
+            val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(ToolCall("out", SHELL_OUTPUT, args.toString())))
+            val receipt = AgentMessage(role = MessageRole.TOOL, toolName = SHELL_OUTPUT, toolCallId = "out",
+                toolStatus = result.status, content = result.contentJson)
+            val inbox = checkNotNull(next.taskStore.run(fixture.runId)?.conversationId)
+            next.commitReply(inbox, batch)
+            next.appendMessage(inbox, receipt)
+            next.parkTask(fixture.runId, history + batch + receipt, resumed)
+        }
+        assertEquals(1, fixture.outputFiles().size)
+        assertTrue(next.taskStore.finish(fixture.runId, RunStatus.STOPPED, "", first + 2))
+        assertTrue(fixture.outputFiles().isEmpty())
+    }
+
+    @Test fun retiringOneAssistantDiscardsOnlyItsOwnParkedOutput() = runTest {
+        val firstOwner = ownerId
+        val retired = parkOutput()
+        ownerId = repo.createAssistant("Second owner")
+        val retained = parkOutput(exitCode = 0)
+        repo.deleteConversation(firstOwner)
+        assertEquals(RunStatus.STOPPED, repo.taskStore.run(retired.runId)?.status)
+        assertEquals(1, retained.outputFiles().size)
+        checkNotNull(repo.taskStore.claimContinuation(retained.task, retained.runId, retained.cursor))
+        CommandSession().use { resumed ->
+            repo.resumeTaskQuestion(retained.runId, retained.cursor, resumed)
+            val reader = createCommandTools(noLaunch, resumed, "vps").single { it.definition.name == SHELL_OUTPUT }
+            val page = reader.execute(buildJsonObject {
+                put("command_id", retained.command); put("offset", 24000); put("limit_bytes", 6)
+            })
+            assertEquals(ToolOutcomeStatus.SUCCEEDED, page.status)
+            assertEquals("中段", AgentJson.parseToJsonElement(page.contentJson).jsonObject.getValue("text").jsonPrimitive.content)
+        }
+        assertTrue(retained.outputFiles().isEmpty())
+    }
+
+    @Test fun aChangedCommandArchiveCannotStartTheNextWindow() = runTest {
+        val fixture = parkOutput()
+        val file = fixture.outputFiles().single()
+        java.io.RandomAccessFile(file, "rw").use { data ->
+            data.seek(data.length() / 2)
+            val byte = data.read()
+            data.seek(data.length() / 2)
+            data.write(byte xor 1)
+        }
+        val next = repository(db, fixture.root)
+        checkNotNull(next.taskStore.claimContinuation(fixture.task, fixture.runId, fixture.cursor))
+        CommandSession().use { commands ->
+            assertRejected { next.resumeTaskQuestion(fixture.runId, fixture.cursor, commands) }
+        }
+        assertEquals(fixture.runId, repository(db, fixture.root).taskStore.recover(first + 2).single().id)
+        assertTrue(fixture.outputFiles().isEmpty())
+    }
+
+    private data class Parked(val root: java.io.File, val task: ScheduledTask, val runId: String, val cursor: String, val command: String) {
+        fun outputFiles() = checkNotNull(root.resolve("task-output").listFiles())
+    }
+
+    private val noLaunch = object : ShellExecutionPort {
+        override suspend fun prepareCommand(command: String, relativeWorkingDir: String, timeoutMs: Long): PreparedCommand =
+            error("A continuation must not launch the command")
+        override suspend fun openInteractiveTerminal(cols: Int, rows: Int) = error("Unexpected terminal")
+    }
+
+    private suspend fun parkOutput(exitCode: Int = 7): Parked {
+        val task = repo.taskStore.save(null, spec, now)
+        val run = checkNotNull(repo.taskStore.claim(task, first))
+        val input = question(spec.instruction)
+        val inbox = repo.startTaskQuestion(task, run.id, input, ReasoningLevel.AUTO)
+        val shell = object : ShellExecutionPort by noLaunch {
+            override suspend fun prepareCommand(command: String, relativeWorkingDir: String, timeoutMs: Long) =
+                PreparedCommand(".") { ShellExecResult(exitCode, "a".repeat(24_000) + "中段" + "b".repeat(40_000), "stderr") }
+        }
+        val args = buildJsonObject { put("command", "work") }
+        val call = ToolCall("cmd", ToolNames.SHELL, args.toString(), workspace = ToolWorkspace("vps", "Server"))
+        val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call))
+        repo.commitReply(inbox, batch)
+        return CommandSession().use { session ->
+            val launch = createCommandTools(shell, session, "vps").single { it.definition.name == ToolNames.SHELL }.execute(args)
+            val receipt = AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name,
+                content = launch.contentJson, toolStatus = launch.status)
+            repo.appendMessage(inbox, receipt)
+            session.recorded(receipt)
+            repo.parkTask(run.id, listOf(input, batch, receipt), session)
+            val cursor = checkNotNull(repo.taskStore.run(run.id)?.cursor)
+            val command = AgentJson.parseToJsonElement(receipt.content).jsonObject.getValue("command_id").jsonPrimitive.content
+            Parked(checkNotNull(repo.attachmentStore.root.parentFile), task, run.id, cursor, command)
+        }
+    }
+
     @Test fun uncertainSideEffectCannotBeQueuedAsCompletedWork() = runTest {
         val task = repo.taskStore.save(null, spec, now)
         val run = checkNotNull(repo.taskStore.claim(task, first))
@@ -590,8 +727,7 @@ class TaskRepositoryTest {
 
     private fun question(text: String) = AgentMessage(role = MessageRole.USER, content = text)
 
-    private fun repository(database: LocalDatabases): DalappRepository {
-        val root = context.cacheDir.resolve("tasks-${UUID.randomUUID()}")
+    private fun repository(database: LocalDatabases, root: java.io.File = context.cacheDir.resolve("tasks-${UUID.randomUUID()}")): DalappRepository {
         return DalappRepository(database, AssistantDirectories(root.resolve("assistants"), database.main.memoryDao()),
             root.resolve("skills"), AppPreferencesStore(context), AttachmentStore(root.resolve("attachments")))
     }

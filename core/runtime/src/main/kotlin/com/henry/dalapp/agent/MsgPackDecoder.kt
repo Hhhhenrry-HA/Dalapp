@@ -33,16 +33,14 @@ internal object MsgPackDecoder {
             }
             val frame = ByteArray(length.toInt())
             readFully(input, frame, 0, frame.size)
-            val event = decode(frame) as? Map<*, *> ?: continue
-            val eventType = event["event_type"]?.toString()
-            if (eventType == "error") {
-                val detail = event["message"]?.toString()?.takeIf { it.isNotBlank() }?.let { "：$it" }.orEmpty()
-                throw IOException("NovelAI 生成流报错$detail")
-            }
-            val sampIx = (event["samp_ix"] as? Number)?.toLong() ?: 0L
-            val image = event["image"] as? ByteArray
-            if (eventType == "final" && sampIx == 0L && image != null) {
-                return image
+            val event = decode(frame) as? Map<*, *> ?: throw IOException("NovelAI 事件格式无效")
+            val eventType = event["event_type"]
+            if (eventType == "error") throw ImageServiceFailure("NovelAI 未能完成绘图，未自动重试。")
+            if (event["samp_ix"]?.toString() != "0") throw ImageServiceFailure("NovelAI 返回的图片编号与请求不符。")
+            when (eventType) {
+                "intermediate" -> continue
+                "final" -> return event["image"] as? ByteArray ?: throw ImageServiceFailure("NovelAI 没有返回最终图片。")
+                else -> throw ImageServiceFailure("NovelAI 返回了无法识别的绘图结果。")
             }
         }
         throw IOException("NovelAI 响应流结束但未收到完整成图")
@@ -112,9 +110,13 @@ internal object MsgPackDecoder {
             return readBytes(len)
         }
 
-        private fun readArray(count: Int): List<Any?> = List(count) { readValue() }
+        private fun readArray(count: Int): List<Any?> {
+            if (count > data.size - pos) throw EOFException("MessagePack 数组截断")
+            return List(count) { readValue() }
+        }
 
         private fun readMap(count: Int): Map<Any?, Any?> {
+            if (count > (data.size - pos) / 2) throw EOFException("MessagePack 对象截断")
             val map = LinkedHashMap<Any?, Any?>(count)
             repeat(count) {
                 val k = readValue()

@@ -11,6 +11,14 @@ class GroupRoundsTest {
     private val question = GroupEvent(text = "?", mentions = listOf(a.id, b.id))
     private val thread = GroupThread("group", listOf(GroupEvent(profile = GroupProfile("G", listOf(a,b))), question))
 
+    @Test fun directMentionKeepsDraftAndSelectsOnlyIntendedRecipients() {
+        val original = com.henry.dalapp.storage.GroupDraft(text = "continue", everyone = true, replyTo = question.id)
+        val one = original.mention(a.id)
+        assertEquals(original.copy(everyone = false, replyTo = null, mentions = listOf(a.id)), one)
+        assertEquals(one, one.mention(a.id))
+        assertEquals(listOf(a.id, b.id), one.mention(b.id).mentions)
+    }
+
     @Test fun recoveryRequiresConfirmationAndCannotPublishDraftOrWakePeers() = runBlocking {
         val file = MessageAttachment(name = "voice.mp3", mimeType = "audio/mpeg", localPath = "", transcript = "Hi")
         val partial = GroupOutput("draft", listOf(b.id), "other", listOf(file))

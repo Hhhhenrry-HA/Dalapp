@@ -26,8 +26,8 @@ internal class ScheduledTurn(
     val history: List<AgentMessage> = listOf(AgentMessage(role = MessageRole.USER, content = plan.spec.instruction)),
     private val windowEnding: () -> Boolean = { false },
 ) {
-    fun shouldYield(messages: List<AgentMessage>): Boolean = messages.size > history.size &&
-        messages.last().role == MessageRole.TOOL && report?.outcome == null && windowEnding()
+    fun shouldYield(messages: List<AgentMessage>, pendingWork: Boolean = false): Boolean = !pendingWork &&
+        messages.size > history.size && messages.last().role == MessageRole.TOOL && report?.outcome == null && windowEnding()
     private val check = plan.spec.kind == TaskKind.CHECK
     val report = if (preset.supportsTools) TaskReport(check) else null
     var result: TaskResult? = null

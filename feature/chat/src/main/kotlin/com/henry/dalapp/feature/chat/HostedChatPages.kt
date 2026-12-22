@@ -5,6 +5,8 @@ import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
+import com.henry.dalapp.host.HostRun
+import com.henry.dalapp.host.HostToolActivity
 import com.henry.dalapp.host.HostHistoryRequest
 import com.henry.dalapp.host.HostWire
 
@@ -17,7 +19,12 @@ internal data class HostedMessage(val row: AgentMessage, val hasAttachments: Boo
     }
 }
 
-internal data class HostedChatHead(val assistant: HostAssistant, val draft: HostedMessage?, val changeToken: String)
+internal data class HostedChatHead(
+    val assistant: HostAssistant,
+    val draft: HostedMessage?,
+    val changeToken: String,
+    val toolActivity: HostToolActivity? = null,
+)
 
 /** The cursor covers committed rows only. A draft can share its id with the next committed reply. */
 internal data class HostedChatPages(
@@ -32,6 +39,24 @@ internal data class HostedChatPages(
     val tail: String = "",
 ) {
     val last: Long get() = if (history.isEmpty()) 0 else first + (history.size - 1)
+
+    // Keep the existing streaming text policy. A regeneration tool preview requires a live tail snapshot.
+    fun visibleDraft(verified: Boolean): HostedMessage? {
+        if (hasLater) return null
+        val snapshot = head ?: return null
+        val draft = snapshot.draft ?: return null
+        if (draft.row.isStreaming) return draft
+        val run = snapshot.assistant.active ?: return null
+        return draft.takeIf { verified && (run.status == "RUNNING" || run.status == "APPROVAL") && draft.row.isToolOnly }
+    }
+
+    fun runningTools(run: HostRun?, verified: Boolean): ActiveToolCalls? {
+        if (!verified || hasLater || run == null || run.status != "RUNNING") return null
+        val snapshot = head ?: return null
+        val activity = snapshot.toolActivity ?: return null
+        if (run.id != snapshot.assistant.active?.id || run.id != activity.runId || activity.runningCallIds.isEmpty()) return null
+        return ActiveToolCalls(activity.batchId, activity.runningCallIds)
+    }
 
     fun tailRequest(base: HostRequest, latest: Boolean, subscribe: Boolean): HostRequest = when {
         latest -> base
@@ -61,6 +86,7 @@ internal data class HostedChatPages(
         val replaces = latest || history.isEmpty()
         val nextHead = if (reply.hasLater) head else HostedChatHead(
             owner, reply.draft?.let { HostedMessage.from(it) }, reply.changeToken.also { check(it.isNotEmpty()) },
+            reply.toolActivity,
         )
         return copy(
             history = if (replaces) page else if (page.isEmpty()) history else history + page,

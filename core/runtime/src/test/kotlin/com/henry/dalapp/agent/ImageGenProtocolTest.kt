@@ -54,6 +54,9 @@ class ImageGenProtocolTest {
         assertEquals("required", body["tool_choice"]!!.jsonPrimitive.content)
         val tool = body["tools"]!!.jsonArray.single().jsonObject
         assertEquals("image_generation", tool["type"]!!.jsonPrimitive.content)
+        assertEquals("edit", tool.getValue("action").jsonPrimitive.content)
+        val generation = ImageGenClient.buildGptResponsesBody(cfg, req, emptyList())
+        assertEquals("generate", generation.getValue("tools").jsonArray.single().jsonObject.getValue("action").jsonPrimitive.content)
         assertEquals("gpt-image-2.6-flare", tool["model"]!!.jsonPrimitive.content)
         assertEquals("gif", tool["output_format"]!!.jsonPrimitive.content)
         assertEquals(6, tool["frame_count"]!!.jsonPrimitive.int)
@@ -72,14 +75,16 @@ class ImageGenProtocolTest {
             """data: {"type":"response.output_item.done","item":{"type":"image_generation_call","result":"FINAL_B64"}}""",
             """data: {"type":"response.completed","response":{"status":"completed"}}""",
         ).joinToString("\n\n")
-        assertEquals("FINAL_B64", ImageGenClient.extractResponsesImageSource(sse))
-
-        val truncated = """data: {"type":"response.output_item.done","item":{"result":"FINAL_B64"}}"""
-        try {
-            ImageGenClient.extractResponsesImageSource(truncated)
-            fail("truncated SSE must be rejected")
-        } catch (_: IOException) {
-            // expected
+        fun read(raw: String) = readResponseImages(okio.Buffer().writeUtf8(raw))
+        assertEquals(listOf("FINAL_B64"), read(sse))
+        val done = """data: {"type":"response.output_item.done","item":{"type":"image_generation_call","result":"EARLY"}}"""
+        val final = """{"response":{"output":[{"type":"image_generation_call","status":"completed","result":"A"},{"type":"image_generation_call","status":"completed","result":"B"}]}}"""
+        assertEquals(listOf("A", "B"), read("$done\r\revent: response.completed\rdata: $final\r\r"))
+        for (tail in listOf("", "data: [DONE]", "event: response.failed\ndata: {}",
+            """data: {"type":"response.completed","response":{"output":[{"type":"image_generation_call","status":"failed","result":"BAD"}]}}""",
+            """data: {"type":"response.completed","response":{"output":[{"type":"message","result":"BAD"}]}}""",
+        )) {
+            assertTrue(runCatching { read("$done\n\n$tail") }.exceptionOrNull() is ImageServiceFailure)
         }
     }
 
@@ -115,8 +120,8 @@ class ImageGenProtocolTest {
         val jpgB64 = Base64.getEncoder().encodeToString(validJpeg)
         val raw = """
             {
-              "candidates": [{
-                "finishReason": "STOP",
+              "candidates": [{"finishReason":"SAFETY"}, {
+                "finishReason": "FINISH_REASON_UNSPECIFIED",
                 "content": {
                   "parts": [
                     {"thought": true, "inlineData": {"mimeType": "image/png", "data": "$pngB64"}},

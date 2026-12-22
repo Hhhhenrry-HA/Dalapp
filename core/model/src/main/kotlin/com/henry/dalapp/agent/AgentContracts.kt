@@ -239,8 +239,12 @@ data class AgentMessage(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val delegationSource: DelegationSource? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val conversationNotice: ConversationNotice? = null,
     /** Request-only: generated group images may be represented by an omission note when the budget is full. */
     @kotlinx.serialization.Transient val optionalImages: Boolean = false,
+    @kotlinx.serialization.Transient val privateToTurn: Boolean = false,
 ) {
     fun hasVisibleText(): Boolean = content.isNotBlank()
 }
@@ -279,6 +283,7 @@ data class ToolExecutionResult(
     val summary: String = "",
     /** 工具产出的文件（如生成的图片），随工具结果消息一并持久化与展示。 */
     val attachments: List<MessageAttachment> = emptyList(),
+    val privateToTurn: Boolean = false,
 )
 
 @Serializable

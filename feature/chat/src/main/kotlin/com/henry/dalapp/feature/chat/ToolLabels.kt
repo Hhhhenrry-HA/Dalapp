@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.feature.chat.browser.label
+
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.res.stringResource
@@ -76,6 +78,8 @@ private fun toolActionName(name: String): String = when (name) {
     ToolNames.GLOB -> stringResource(R.string.tool_glob)
     ToolNames.GREP -> stringResource(R.string.tool_grep)
     ToolNames.SHELL -> stringResource(R.string.tool_shell)
+    com.henry.dalapp.env.SHELL_OUTPUT -> stringResource(R.string.command_read)
+    com.henry.dalapp.env.SHELL_STOP -> stringResource(R.string.command_stop)
     SKILL_READ_TOOL_NAME -> stringResource(R.string.tool_skill_read)
     com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME -> stringResource(R.string.tool_skill_save)
     com.henry.dalapp.agent.WEB_SEARCH_TOOL -> stringResource(R.string.tool_web_search)
@@ -87,7 +91,7 @@ private fun toolActionName(name: String): String = when (name) {
     DeliverResponseProtocol.REQUEST_APPROVAL_TOOL -> stringResource(R.string.tool_deliver_request_approval)
     DeliverResponseProtocol.DELIVER_RESPONSE_TOOL -> stringResource(R.string.tool_deliver_response)
     "" -> stringResource(R.string.tool_other)
-    else -> name
+    else -> com.henry.dalapp.feature.chat.browser.BrowserOp.named(name)?.let { stringResource(it.label) } ?: name
 }
 
 @Composable
@@ -140,7 +144,10 @@ internal fun isFileTool(name: String): Boolean = when (name) {
     else -> false
 }
 
-internal fun isWorkspaceTool(name: String): Boolean = isFileTool(name) || name == ToolNames.SHELL
+internal fun isCommandTool(name: String) = name == ToolNames.SHELL || name == com.henry.dalapp.env.SHELL_OUTPUT ||
+    name == com.henry.dalapp.env.SHELL_STOP
+
+internal fun isWorkspaceTool(name: String): Boolean = isFileTool(name) || isCommandTool(name)
 
 internal fun memoryScope(name: String, args: JsonObject?, receipt: JsonObject? = null): String? =
     (receipt?.text("scope") ?: args?.text("scope"))?.takeIf { isFileTool(name) && (it == MEMORY_SCOPE || it == SHARED_SCOPE) }
@@ -152,7 +159,7 @@ internal fun workspaceToolTarget(name: String, args: JsonObject?, snapshot: Json
     if (!isWorkspaceTool(name) || memoryScope(name, args, snapshot) != null) return null
     val id = snapshot?.text("workspace")?.takeIf(String::isNotBlank)
     val recordedName = snapshot?.text("workspaceName")?.takeIf(String::isNotBlank)
-    if (id != null && recordedName != null) return WorkspaceToolTarget(id, recordedName)
+    if (id != null) return WorkspaceToolTarget(id, recordedName)
     return args?.text("workspace")?.takeIf(String::isNotBlank)?.let { WorkspaceToolTarget(it, null) }
 }
 

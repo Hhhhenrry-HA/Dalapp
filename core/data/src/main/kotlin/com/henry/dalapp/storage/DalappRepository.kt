@@ -13,13 +13,16 @@ import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.agent.SkillMarkdownCodec
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolReceipts
-import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.delegationContinuationMessage
 import com.henry.dalapp.agent.delegationResultId
 import com.henry.dalapp.agent.delegationResultMessage
 import com.henry.dalapp.agent.isDelegationEvent
 import com.henry.dalapp.agent.withoutDelegationQuestion
+import com.henry.dalapp.env.CommandSession
 import com.henry.dalapp.env.SshEnvironmentConfig
+import com.henry.dalapp.tasks.TaskCursor
+import com.henry.dalapp.tasks.TaskOutputs
+import com.henry.dalapp.tasks.canResumeTask
 import com.henry.dalapp.tasks.RunStatus
 import com.henry.dalapp.tasks.ScheduledTask
 import com.henry.dalapp.tasks.TaskStore
@@ -88,6 +91,7 @@ class DalappRepository internal constructor(
     skillsRoot: java.io.File,
     val preferences: AppPreferencesStore,
     val attachmentStore: AttachmentStore,
+    taskOutputRoot: java.io.File = attachmentStore.root.resolveSibling("task-output"),
     // Called under the affected workspace locks before deleting or restoring those owners.
     private val revokeWorkspaceAccess: (Set<String>) -> Unit = {},
 ) {
@@ -116,7 +120,8 @@ class DalappRepository internal constructor(
         .map { documents -> documents.associate { it.path to it.body } }.distinctUntilChanged()
     private val assistantMemory = java.util.concurrent.ConcurrentHashMap<String, MarkdownMemoryRepository>()
     private var assistantStorageOpened = false
-    val taskStore: TaskStore = TaskStore(db, sshDao, writeMutex, ::removeJournalsLocked)
+    private val taskOutputs = TaskOutputs(taskOutputRoot)
+    val taskStore: TaskStore = TaskStore(db, sshDao, writeMutex, taskOutputs, ::removeJournalsLocked)
     val delegations = DelegationStore(db, writeMutex)
     val groups = GroupStore(db, writeMutex, attachmentStore, ::deleteUnreferencedAttachments)
 
@@ -131,7 +136,8 @@ class DalappRepository internal constructor(
             val databases = LocalDatabases.build(context)
             val memoryRepo = AssistantDirectories(assistantsRoot, databases.main.memoryDao())
             val prefs = AppPreferencesStore(context)
-            return DalappRepository(databases, memoryRepo, skillsRoot, prefs, AttachmentStore(attachmentsRoot), revokeWorkspaceAccess)
+            return DalappRepository(databases, memoryRepo, skillsRoot, prefs, AttachmentStore(attachmentsRoot),
+                context.noBackupFilesDir.resolve("task-output"), revokeWorkspaceAccess)
         }
     }
 
@@ -142,7 +148,8 @@ class DalappRepository internal constructor(
         writeMutex.withLock {
             if (storageOpened) return@withLock
             // Resume private-history file cleanup before flows or workers can start using the store.
-            attachmentCleanup.drain(::attachmentIsReferenced)
+            attachmentCleanup.drain()
+            attachmentCleanup.discardUnclaimedMedia()
             groups.discardInterruptedDownloadsLocked()
             attachmentStore.root.listFiles()?.filter { it.name.startsWith(GROUP_DRAFT_FILE_PREFIX) }?.forEach { candidate ->
                 val file = try { attachmentStore.resolveOwned(candidate.path) }
@@ -557,29 +564,45 @@ class DalappRepository internal constructor(
         }
     }
 
-    /** Park only between model requests, after the whole tool batch is durable. */
-    suspend fun parkTask(runId: String, expected: List<AgentMessage>) = writeMutex.withLock {
-        db.withTransaction {
-            val run = checkNotNull(taskDao.getRun(runId))
-            val id = checkNotNull(run.conversationId)
-            check(run.status == RunStatus.RUNNING)
-            val turn = convDao.latestTurn(id).map { it.toDomain() }
-            // Model-only compaction records and loop hints are not part of the journal.
-            check(turn.map { it.id } == expected.filterNot { it.role == MessageRole.CHECKPOINT }.map { it.id })
-            val cursor = turn.batchCursor()
-            check(cursor != run.cursor && local.finish(id) == 1)
-            taskDao.update(run.copy(status = RunStatus.CONTINUING, cursor = cursor))
+    /** Park only between model requests. Stream potentially large outputs outside the database
+     * transaction and the global write lock. RUNNING owns the file until this commit succeeds. */
+    internal suspend fun parkTask(runId: String, expected: List<AgentMessage>, commands: CommandSession? = null) =
+        taskOutputs.publish(runId, commands) { output ->
+            writeMutex.withLock {
+                db.withTransaction {
+                    val run = checkNotNull(taskDao.getRun(runId))
+                    val id = checkNotNull(run.conversationId)
+                    check(run.status == RunStatus.RUNNING)
+                    val turn = convDao.latestTurn(id).map { it.toDomain() }
+                    // Model-only compaction records and loop hints are not part of the journal.
+                    check(turn.map { it.id } == expected.filterNot { it.role == MessageRole.CHECKPOINT }.map { it.id })
+                    val batch = turn.batchCursor()
+                    check(batch != run.cursor?.let { TaskCursor.parse(it).batch } && local.finish(id) == 1)
+                    taskDao.update(run.copy(status = RunStatus.CONTINUING, cursor = TaskCursor(batch, output).encode()))
+                }
+            }
         }
-    }
 
-    suspend fun resumeTaskQuestion(runId: String, cursor: String): List<AgentMessage> = writeMutex.withLock {
-        db.withTransaction {
-            val run = checkNotNull(taskDao.getRun(runId))
-            val id = checkNotNull(run.conversationId)
-            check(run.status == RunStatus.RUNNING && run.cursor == cursor && !local.isRunning(id) && versions.draft(id) == null)
-            val turn = convDao.latestTurn(id).map { it.toDomain() }
-            check(turn.batchCursor() == cursor)
-            local.start(InflightRow(id))
+    internal suspend fun resumeTaskQuestion(runId: String, cursor: String, commands: CommandSession? = null): List<AgentMessage> {
+        val checkpoint = TaskCursor.parse(cursor)
+        val output = checkpoint.output
+        if (output != null) {
+            // The sole claimant owns a fresh command session; never restore into a later turn.
+            val claimed = checkNotNull(taskDao.getRun(runId))
+            check(claimed.status == RunStatus.RUNNING && claimed.cursor == cursor)
+            taskOutputs.restore(runId, output, checkNotNull(commands))
+        }
+        return writeMutex.withLock {
+            val turn = db.withTransaction {
+                val run = checkNotNull(taskDao.getRun(runId))
+                val id = checkNotNull(run.conversationId)
+                check(run.status == RunStatus.RUNNING && run.cursor == cursor && !local.isRunning(id) && versions.draft(id) == null)
+                val turn = convDao.latestTurn(id).map { it.toDomain() }
+                check(turn.batchCursor() == checkpoint.batch)
+                local.start(InflightRow(id))
+                turn
+            }
+            if (output != null) taskOutputs.discard(runId)
             turn
         }
     }
@@ -588,17 +611,15 @@ class DalappRepository internal constructor(
         check(firstOrNull()?.role == MessageRole.USER && lastOrNull()?.role == MessageRole.TOOL)
         val receipts = ToolReceipts(this)
         for (row in drop(1)) when (row.role) {
-            MessageRole.ASSISTANT -> check(row.toolCalls.isNotEmpty() && row.toolCalls.size == receipts[row.id].size)
-            MessageRole.TOOL -> check(receipts.isAttached(row) && when (row.toolStatus) {
-                ToolOutcomeStatus.SUCCEEDED, ToolOutcomeStatus.FAILED,
-                ToolOutcomeStatus.SKIPPED -> true
-                else -> false
-            })
+            MessageRole.ASSISTANT -> {
+                val batch = receipts[row.id]
+                check(row.toolCalls.isNotEmpty() && row.toolCalls.size == batch.size &&
+                    row.toolCalls.all { batch[it.id]?.toolName == it.name })
+            }
+            MessageRole.TOOL -> check(receipts.isAttached(row) && row.canResumeTask())
             else -> error("Not a completed tool batch")
         }
-        val identity = joinToString("\u0000") { it.id }
-        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
-            java.security.MessageDigest.getInstance("SHA-256").digest(identity.encodeToByteArray()))
+        return TaskCursor.batchId(joinToString("\u0000") { it.id })
     }
 
     /** Reserve the latest turn and return the exact input history for its replacement run. */
@@ -788,6 +809,7 @@ class DalappRepository internal constructor(
                     }
                 }
             }
+            taskStore.sweepOutputs()
             deleteUnreferencedAttachments(dropped)
         }
     }
@@ -887,7 +909,7 @@ class DalappRepository internal constructor(
                 local.clearPosition(conversationId)
                 if (expectedLastId != null) convDao.touchConversation(conversationId, System.currentTimeMillis())
             }
-            withContext(NonCancellable) { attachmentCleanup.drain(::attachmentIsReferenced) }
+            withContext(NonCancellable) { attachmentCleanup.drain() }
         }
     }
 
@@ -948,14 +970,7 @@ class DalappRepository internal constructor(
     }
 
     private suspend fun deleteUnreferencedAttachment(file: java.io.File) {
-        if (!attachmentIsReferenced(file.name)) file.delete()
-    }
-
-    private suspend fun attachmentIsReferenced(fileName: String): Boolean {
-        // Match the JSON-escaped name; a basename may occur in multiple assistant/group stores.
-        val encodedName = AgentJson.encodeToString(fileName).removeSurrounding("\"")
-        return convDao.countAttachmentReferences(encodedName) != 0 || versions.countAttachmentReferences(encodedName) != 0 ||
-            local.countFileReferences(encodedName) != 0 || handoffDao.countImageReferences(encodedName) != 0
+        if (!attachmentCleanup.referenced(file.name)) file.delete()
     }
 
     suspend fun updateMessageTranslation(messageId: String, translation: String?) = writeMutex.withLock {

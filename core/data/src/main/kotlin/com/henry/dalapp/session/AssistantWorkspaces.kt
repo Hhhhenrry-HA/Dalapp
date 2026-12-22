@@ -1,5 +1,7 @@
 package com.henry.dalapp.session
 
+import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.env.CommandSession
 import com.henry.dalapp.env.EnvironmentKind
 import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.env.LOCAL_WORKSPACE_ID
@@ -33,6 +35,7 @@ class AssistantWorkspaces internal constructor(
     val authorizedServers = configurations.filter { it.allowsAssistant(assistantId) }.sortedBy { it.id }
     val selectedStatus = authorizedServers.statusForSelection(selectedId, phone.status)
     val sshConfig = authorizedServers.firstOrNull { it.id == selectedId }
+    private val commandSession = CommandSession()
     val tools = TurnWorkspaces(
         phone,
         if (selectedId == null) LOCAL_WORKSPACE_ID else sshConfig?.id,
@@ -41,30 +44,60 @@ class AssistantWorkspaces internal constructor(
             val label = "SSH · ${config.name} · ${config.username}@${config.host}:${config.port} · $root"
             RemoteTarget(config.id, config.name, label) { open(config) }
         },
+        commandSession,
     )
 
-    // The runner prepares one tool at a time. Recheck against storage, not the UI's asynchronous
-    // projection: an unused server may have been revoked, edited or deleted since the prompt.
+    suspend fun parkTask(runId: String, history: List<AgentMessage>) =
+        repo.parkTask(runId, history, commandSession)
+
+    suspend fun resumeTaskQuestion(runId: String, cursor: String) =
+        repo.resumeTaskQuestion(runId, cursor, commandSession)
+
+    // TurnWorkspaces serializes opens per target, not across targets. Do not hold the map lock
+    // while checking the persisted grant or constructing an endpoint.
     private suspend fun open(config: SshEnvironmentConfig): WorkspaceEndpoint? {
-        check(!closed)
-        connections[config.id]?.let { return WorkspaceEndpoint(it, it) }
+        synchronized(connections) {
+            check(!closed)
+            connections[config.id]?.let { return WorkspaceEndpoint(it, it) }
+        }
         val fileMutex = repo.reserveAssistantSsh(config, assistantId) ?: return null
+        var installed = false
+        var opened: SshRemoteWorkspace? = null
         try {
             val ssh = SshRemoteWorkspace(config, fileMutex = fileMutex)
-            connections[config.id] = ssh
-            return WorkspaceEndpoint(ssh, ssh)
-        } catch (error: Throwable) {
-            repo.releaseAssistantSsh(config.id)
-            throw error
+            opened = ssh
+            return synchronized(connections) {
+                check(!closed)
+                val existing = connections[config.id]
+                if (existing != null) WorkspaceEndpoint(existing, existing) else {
+                    connections[config.id] = ssh
+                    installed = true
+                    WorkspaceEndpoint(ssh, ssh)
+                }
+            }
+        } finally {
+            if (!installed) try { opened?.close() } finally { repo.releaseAssistantSsh(config.id) }
         }
     }
 
     override fun close() {
-        closed = true
-        for ((id, connection) in connections) {
-            connection.close()
-            repo.releaseAssistantSsh(id)
+        val owned = synchronized(connections) {
+            if (closed) return
+            closed = true
+            connections.toMap().also { connections.clear() }
         }
-        connections.clear()
+        var failure: Exception? = null
+        fun release(action: () -> Unit) {
+            try { action() } catch (error: Exception) {
+                val first = failure
+                if (first == null) failure = error else first.addSuppressed(error)
+            }
+        }
+        release { commandSession.close() }
+        for ((id, connection) in owned) {
+            release { connection.close() }
+            release { repo.releaseAssistantSsh(id) }
+        }
+        failure?.let { throw it }
     }
 }

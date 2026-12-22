@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -104,12 +105,16 @@ internal fun ContextUsageButton(
     processing: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier.size(DalappSpacing.TouchTarget),
+    description: String? = null,
+    showUnavailable: Boolean = false,
 ) {
-    val label = contextUsageLabel(contextUsage, limit, processing)
+    val label = description ?: contextUsageLabel(contextUsage, limit, processing)
     IconButton(onClick = onClick, modifier = modifier.semantics { contentDescription = label }) {
         val ring = Modifier.size(22.dp).clearAndSetSemantics {}
         if (processing || (contextUsage == ContextUsage.Pending && limit > 0)) {
             CircularProgressIndicator(ring, strokeWidth = 3.dp, trackColor = contextTrackColor())
+        } else if (showUnavailable && (contextUsage !is ContextUsage.Ready || limit <= 0)) {
+            Icon(Icons.AutoMirrored.Rounded.HelpOutline, null, ring, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
             val ready = contextUsage as? ContextUsage.Ready
             val used = ready?.estimate ?: 0

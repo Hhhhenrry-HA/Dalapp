@@ -35,7 +35,7 @@ internal fun relativePath(raw: String, allowRoot: Boolean = false): String {
 internal interface FileAccess {
     suspend fun stat(path: String): FileEntry?
     suspend fun list(path: String): List<FileEntry>
-    suspend fun read(path: String): ByteArray
+    suspend fun read(path: String, expectedSize: Long? = null): ByteArray
     fun path(raw: String, allowRoot: Boolean = false): String = relativePath(raw, allowRoot)
 }
 
@@ -50,13 +50,36 @@ internal interface FileBackend : FileAccess {
     suspend fun copyMode(from: String, to: String) {}
 }
 
-internal fun InputStream.readFileBytes(): ByteArray {
+internal fun checkReadSize(size: Long) {
+    if (size !in 0..MessageAttachment.MAX_BYTES) throw IOException("File exceeds ${MessageAttachment.MAX_BYTES} bytes")
+}
+
+internal fun checkReadSnapshot(size: Long, expectedSize: Long?) {
+    checkReadSize(size)
+    if (expectedSize != null && size != expectedSize) throw IOException("File size changed during lookup")
+}
+
+internal fun InputStream.readFileBytes(expectedSize: Long? = null): ByteArray {
+    if (expectedSize != null) {
+        checkReadSize(expectedSize)
+        val bytes = ByteArray(expectedSize.toInt())
+        var offset = 0
+        while (offset < bytes.size) {
+            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
+            val count = read(bytes, offset, minOf(16 * 1024, bytes.size - offset))
+            if (count < 0) break
+            offset += count
+        }
+        // Check EOF without buffering bytes beyond the reservation, including when the size was zero.
+        if (offset != bytes.size || read() != -1) throw IOException("File size changed during lookup")
+        return bytes
+    }
     val out = java.io.ByteArrayOutputStream()
     val buffer = ByteArray(16 * 1024)
     while (true) {
         val count = read(buffer)
         if (count == -1) return out.toByteArray()
-        if (out.size() + count > MessageAttachment.MAX_BYTES) throw IOException("File exceeds ${MessageAttachment.MAX_BYTES} bytes")
+        checkReadSize(out.size().toLong() + count)
         out.write(buffer, 0, count)
     }
 }
@@ -109,12 +132,12 @@ internal class LocalFiles(rootDir: Path, private val kind: EnvironmentKind = Env
         children.map { child -> entry(root.relativize(child).joinToString("/"), child) }
     }
 
-    override suspend fun read(path: String): ByteArray {
+    override suspend fun read(path: String, expectedSize: Long?): ByteArray = kotlinx.coroutines.runInterruptible {
         val file = resolve(path)
         val attr = entry(path, file)
         require(!attr.directory && !attr.blocked) { "Not a regular file: $path" }
-        if (attr.size > MessageAttachment.MAX_BYTES) throw IOException("File exceeds ${MessageAttachment.MAX_BYTES} bytes")
-        return Files.newInputStream(file, NOFOLLOW_LINKS).use { it.readFileBytes() }
+        checkReadSnapshot(attr.size, expectedSize)
+        Files.newInputStream(file, NOFOLLOW_LINKS).use { it.readFileBytes(expectedSize) }
     }
 
     override suspend fun digest(path: String): String = kotlinx.coroutines.runInterruptible {
@@ -161,7 +184,31 @@ class FileSpace internal constructor(
     private val mutex: Mutex = Mutex(),
     internal val updateIndex: (suspend (Map<String, String?>) -> Unit)? = null,
 ) {
-    suspend fun <T> exclusive(block: suspend () -> T): T = withContext(Dispatchers.IO) { mutex.withLock { block() } }
+    private val admission = Mutex()
+    private val readersLock = Any()
+    private var readers = 0
+
+    suspend fun <T> exclusive(block: suspend () -> T): T = withContext(Dispatchers.IO) {
+        admission.withLock { mutex.lock() }
+        try { block() } finally { mutex.unlock() }
+    }
+
+    internal suspend fun <T> readShared(block: suspend () -> T): T = withContext(Dispatchers.IO) {
+        admission.withLock {
+            // The first reader takes the same mutex as writers. Others can join until a writer
+            // reaches admission. Releases never wait on admission or require a live coroutine.
+            val joined = synchronized(readersLock) {
+                if (readers == 0) false else { readers++; true }
+            }
+            if (!joined) {
+                mutex.lock()
+                synchronized(readersLock) { readers = 1 }
+            }
+        }
+        try { block() } finally {
+            synchronized(readersLock) { if (--readers == 0) mutex.unlock() }
+        }
+    }
 
     internal val markdownOnly get() = updateIndex != null
     internal fun checkFile(path: String) {
@@ -175,9 +222,9 @@ class FileSpace internal constructor(
                 (!markdownOnly || it.directory || it.path.endsWith(".md", true))
         }
         override suspend fun stat(path: String) = backend.stat(path)?.also { if (!it.directory) checkFile(path) }
-        override suspend fun read(path: String): ByteArray {
+        override suspend fun read(path: String, expectedSize: Long?): ByteArray {
             checkFile(path)
-            return backend.read(path)
+            return backend.read(path, expectedSize)
         }
     }
 

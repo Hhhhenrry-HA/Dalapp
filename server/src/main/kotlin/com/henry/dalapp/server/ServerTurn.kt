@@ -3,6 +3,7 @@ package com.henry.dalapp.server
 import com.henry.dalapp.agent.*
 import com.henry.dalapp.env.AssistantSkillTools
 import com.henry.dalapp.env.AssistantToolWorkspace
+import com.henry.dalapp.env.CommandSession
 import com.henry.dalapp.env.EnvironmentKind
 import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.env.LOCAL_WORKSPACE_ID
@@ -13,6 +14,7 @@ import com.henry.dalapp.host.HostAssistant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -46,7 +48,7 @@ internal class ServerTurn(
         handoffs: ServerHandoffs,
         cancelContinuations: suspend () -> Boolean,
         approvals: ApprovalRequester,
-        onToolStart: () -> Unit,
+        onActivity: suspend (ToolCall, Boolean) -> Unit,
         onDraft: (AgentMessage) -> Unit,
         group: GroupTurn?,
         commit: suspend (AgentMessage) -> Unit,
@@ -54,7 +56,7 @@ internal class ServerTurn(
         val id = assistant.id
         val regeneration = store.regenerationHistory(id, run.id)
         val history = if (group == null) regeneration ?: store.history(id, run.journal)
-            else group.history(store.groupWork(id, run.groupId, run.id))
+            else group.history(store.groupWork(id, run.groupId, run.id)).dropLast(1) + store.history(id, run.journal).first()
         val question = history.last()
         check(question.role == MessageRole.USER || (run.journal.isEmpty() && question.isDelegationEvent))
         return withInput(assistant, config, model, run, history, handoffs, cancelContinuations, group,
@@ -70,9 +72,11 @@ internal class ServerTurn(
                 onStreamDraft = onDraft, onEvent = { event ->
                     when (event) {
                         is AgentRunEvent.AssistantCommitted -> commit(event.message)
-                        is AgentRunEvent.ToolStarted -> onToolStart()
+                        is AgentRunEvent.ToolStarted -> onActivity(event.call, true)
+                        is AgentRunEvent.ParallelCompleted -> onActivity(event.call, false)
+                        is AgentRunEvent.WorkFinished -> commit(event.message)
                         is AgentRunEvent.ToolFinished -> {
-                            commit(event.message)
+                            commit(event.message.withoutTurnPrivateHistory())
                             event.message.attachments.filterTo(images) { it.kind == AttachmentKind.IMAGE }
                         }
                         else -> Unit // Request logs contain provider details and are not chat records.
@@ -99,11 +103,23 @@ internal class ServerTurn(
             receipts.lastInput, estimate?.source == InputSource.REPORTED, receipts.cache)
     }
 
+    suspend fun groupContext(
+        assistant: HostAssistant, config: ServerConfig, model: ModelPreset, group: GroupTurn, handoffs: ServerHandoffs,
+    ): com.henry.dalapp.host.HostContext? = withTimeoutOrNull(6_000) {
+        val groupId = group.input.thread.id
+        val run = com.henry.dalapp.host.HostRun("estimate", ServerEngine.RUNNING, groupId = groupId)
+        val history = group.history(store.groupWork(assistant.id, groupId, ""))
+        withInput(assistant, config, model, run, history, handoffs, { false }, group) { input, _, _ ->
+            com.henry.dalapp.host.groupContextSnapshot(input, ContextBudget.DEFAULT_THRESHOLD)
+        }
+    }
+
     suspend fun compact(
         assistant: HostAssistant, config: ServerConfig, model: ModelPreset, run: com.henry.dalapp.host.HostRun,
-        history: List<AgentMessage>, handoffs: ServerHandoffs,
-    ): AgentMessage? = withInput(assistant, config, model, run, history, handoffs, { false }, null) { input, _, _ ->
-        compaction(adapter.withGeneratedImages(store, assistant.id), model).prepare(input, manual = true)
+        history: List<AgentMessage>, handoffs: ServerHandoffs, group: GroupTurn? = null,
+    ): AgentMessage? = withInput(assistant, config, model, run, history, handoffs, { false }, group) { input, _, _ ->
+        val compression = compaction(adapter.withGeneratedImages(store, assistant.id), model)
+        if (group == null) compression.prepare(input, manual = true) else group.prepare(input, compression) { }
     }
 
     private fun compaction(adapter: LlmAdapter, model: ModelPreset) =
@@ -129,6 +145,7 @@ internal class ServerTurn(
         val profile = ResidentProfile(assistant.name, assistant.identity, assistant.soul, config.user)
         val skills = config.skills.values.mapNotNull { it.item }.filter { it.enabled }
         val sessions = mutableListOf<ServerMcpSession>()
+        val commandSession = CommandSession()
         try {
             val mcpTools = if (model.supportsTools) config.mcps.values.mapNotNull { it.item }.filter { it.enabled }.flatMap { server ->
                 currentCoroutineContext().ensureActive()
@@ -141,12 +158,18 @@ internal class ServerTurn(
             val images = history.flatMap { it.attachments }.filterTo(mutableListOf()) { it.kind == AttachmentKind.IMAGE }
             val registry = assembleAssistantTools(
                 preset = model,
-                workspace = AssistantToolWorkspace.FilesOnly(workspacePort),
+                workspace = AssistantToolWorkspace.FilesOnly(workspacePort, commandSession),
                 memory = personalMemory,
                 shared = shared?.files,
                 skills = if (skills.isEmpty()) null else AssistantSkillTools(read = { key -> skills.singleOrNull { it.id == key } }),
                 assistantTools = { buildList {
-                    add(commands.tool(workspace))
+                    addAll(commands.tools(workspace, commandSession))
+                    if (group != null || run.journal.isEmpty() || run.taskId.isNotEmpty() && run.issuer.isEmpty()) addAll(ConversationHistoryTools(
+                        store.conversationHistory(id, config.serverId), group?.input?.thread?.id?.let(::groupConversation),
+                        group?.input?.let { input -> input.thread.events.any {
+                            it.id == input.triggerId && it.sender == null && input.memberId in it.mentions
+                        } } == true,
+                    ).tools())
                     if (group != null) add(group.tool())
                     if (run.journal.isEmpty() && !regeneration) {
                         addAll(handoffs.tools())
@@ -169,7 +192,12 @@ internal class ServerTurn(
             val input = LlmChatRequest(model, prompt, history, registry.definitions(), run.journal.ifEmpty { id })
             return use(input, registry, images)
         } finally {
-            sessions.forEach { it.close() }
+            try {
+                commandSession.close()
+                withContext(NonCancellable) { commandSession.awaitClosed() }
+            } finally {
+                sessions.forEach { it.close() }
+            }
         }
     }
 }

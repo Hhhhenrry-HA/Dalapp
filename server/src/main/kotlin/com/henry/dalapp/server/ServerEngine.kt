@@ -45,6 +45,8 @@ internal class ServerEngine(
     suspend fun runDue(now: Long) {
         try { store.uploads.sweepIfDue() }
         catch (e: java.io.IOException) { System.err.println("Upload cleanup failed (${e.javaClass.simpleName}).") }
+        try { store.sweepGroupReplica(now) }
+        catch (e: java.sql.SQLException) { System.err.println("Group replica cleanup failed (${e.javaClass.simpleName}).") }
         for (lane in assistants.values) {
             try { lane.resumeDue() }
             catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -60,8 +62,7 @@ internal class ServerEngine(
     suspend fun request(req: HostRequest): HostReply {
         if (req.version != HostWire.VERSION) return error("UNSUPPORTED")
         if (req.delegationSource != null && req.action != "send") return error("INVALID")
-        if (req.group != null && req.action != "groupSend" || req.groupId.isNotEmpty() &&
-            req.action !in setOf("groupSend", "groupRun", "groupDelete", "stop", "approve")) return error("INVALID")
+        if (!validGroupRequest(req)) return error("INVALID")
         val workspaceAction = req.action == com.henry.dalapp.host.HOST_WORKSPACE_READ || req.action == com.henry.dalapp.host.HOST_WORKSPACE_WRITE
         if (workspaceAction != (req.workspace != null)) return error("INVALID")
         if ((req.action == "upload") != (req.upload != null) ||
@@ -81,6 +82,9 @@ internal class ServerEngine(
             "create" -> create(req)
             in com.henry.dalapp.host.HostHistoryActions.all -> assistants[req.assistantId]?.request(req) ?: error("NOT_FOUND")
             com.henry.dalapp.host.HOST_CONTEXT_ACTION, com.henry.dalapp.host.HOST_COMPACT_ACTION,
+            com.henry.dalapp.host.HOST_GROUP_CONTEXT, com.henry.dalapp.host.HOST_GROUP_COMPACT,
+            com.henry.dalapp.host.HOST_GROUP_REPLICA_BEGIN, com.henry.dalapp.host.HOST_GROUP_REPLICA_PAGE,
+            com.henry.dalapp.host.HOST_GROUP_REPLICA_COMMIT,
             com.henry.dalapp.host.HOST_TRANSLATE_ACTION,
             "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask",
             "chat", "download", "upload", "handoff", "run", "update", "delete", "send", "approve", "stop",
@@ -88,6 +92,9 @@ internal class ServerEngine(
             com.henry.dalapp.host.HOST_PRIVATE_MEMORY_READ, com.henry.dalapp.host.HOST_PRIVATE_MEMORY_WRITE,
             "delegationLog", "delegationRuns", "cancelContinuations", "groupSend", "groupRun", "groupDelete" -> {
                 val lane = assistants[req.assistantId] ?: run {
+                    if (req.action == "groupDelete" && validUuid(req.groupId) && req.assistantId in store.retired()) {
+                        return HostReply(true, serverId = sharing.config.serverId)
+                    }
                     // A permanently retired identity cannot accept even a delayed group send.
                     if ((req.action == "stop" || req.action == "groupRun") && validUuid(req.groupId) &&
                         validUuid(req.runId) && req.assistantId in store.retired()) {

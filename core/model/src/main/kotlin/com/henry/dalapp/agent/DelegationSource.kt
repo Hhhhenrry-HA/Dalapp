@@ -25,9 +25,13 @@ const val DELEGATION_HEADER = "[助手委托]"
 /** Render only from this question's snapshot. Serialization quotes names even when they contain punctuation. */
 fun AgentMessage.modelUserText(): String {
     if (isDelegationEvent) return content
-    val source = delegationSource ?: return if (headers.any { content.trimStart().startsWith(it) }) {
-        "[用户原文]\n$content"
-    } else content
+    val source = delegationSource
+    if (source == null) {
+        val notice = conversationNotice?.modelText()
+        return if (notice != null) "$notice\n\n[User input]\n$content"
+        else if (headers.any { content.trimStart().startsWith(it) }) "[用户原文]\n$content"
+        else content
+    }
     val sender = buildJsonObject {
         put("assistant", source.assistantName)
         put("device", source.device.name)
@@ -45,7 +49,7 @@ val AgentMessage.startsModelTurn get() = role == MessageRole.USER || isDelegatio
 
 private const val RESULT_HEADER = "[助手委托结果]"
 private const val RESUME_HEADER = "[委托续办]"
-private val headers = listOf(DELEGATION_HEADER, RESULT_HEADER, RESUME_HEADER)
+private val headers = listOf(DELEGATION_HEADER, RESULT_HEADER, RESUME_HEADER, CONVERSATION_NOTICE_HEADER)
 private fun AgentMessage.eventData() = AgentJson.parseToJsonElement(content) as JsonObject
 
 /** Keep the turn boundary even after the user deletes the original question. */

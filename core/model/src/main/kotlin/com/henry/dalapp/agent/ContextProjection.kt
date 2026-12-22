@@ -51,6 +51,8 @@ object ContextProjection {
             hash.update(value.toByteArray(Charsets.UTF_8))
             hash.update(0.toByte())
         }
+        // Older measurements counted all images. Do not subtract those estimates from the selected-image price.
+        append("request-image-budget-v1")
         append(AgentJson.encodeToString(request.conversationId))
         append(AgentJson.encodeToString(request.workspaceRevisions.toSortedMap().toMap()))
         append(AgentJson.encodeToString(request.preset.copy(apiKey = "", updatedAt = 0L, reasoningLevel = request.reasoningLevel)))
@@ -61,6 +63,7 @@ object ContextProjection {
         }
         for (record in HistoryProjector.activeSlice(prefix, request.preset)) {
             append(AgentJson.encodeToString(record.copy(translation = null, usage = null)))
+            if (record.optionalImages) append("optional-images") // Request-only, excluded by message serialization.
         }
         return Base64.getEncoder().encodeToString(hash.digest())
     }

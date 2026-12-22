@@ -146,7 +146,15 @@ internal fun ChatComposer(
             dismissButton = { TextButton(onClick = { confirmAutomatic = false }) { Text(stringResource(R.string.context_cancel)) } },
         )
     }
-    ComposerFrame(text, compact, maxEditorLines, onTextChange, saving, attachments = {
+    ComposerFrame(compact, editor = {
+        BasicTextField(
+            value = text, onValueChange = onTextChange, readOnly = saving,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+            cursorBrush = SolidColor(colors.primary), maxLines = maxEditorLines,
+            modifier = it,
+            decorationBox = { ComposerEditorContent(text, compact, it) },
+        )
+    }, attachments = {
         if (attachments.isNotEmpty() || isImportingAttachment) {
             Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (isImportingAttachment && uploadProgress == null) {
@@ -220,12 +228,24 @@ internal fun ChatComposer(
 }
 
 @Composable
+internal fun ComposerEditorContent(text: String, compact: Boolean, innerTextField: @Composable () -> Unit) {
+    Box(
+        Modifier.fillMaxWidth().heightIn(min = if (compact) 36.dp else 48.dp)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        if (text.isEmpty()) Text(
+            stringResource(R.string.composer_placeholder), color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        innerTextField()
+    }
+}
+
+@Composable
 internal fun ComposerFrame(
-    text: String,
     compact: Boolean,
-    maxEditorLines: Int,
-    onTextChange: (String) -> Unit,
-    saving: Boolean,
+    editor: @Composable (Modifier) -> Unit,
     attachments: @Composable () -> Unit = {},
     controls: @Composable (Dp, Dp) -> Unit,
 ) {
@@ -240,33 +260,7 @@ internal fun ComposerFrame(
     ) {
         Column(Modifier.padding(horizontal = 6.dp, vertical = if (compact) 4.dp else 6.dp)) {
             attachments()
-            BasicTextField(
-                value = text,
-                onValueChange = onTextChange,
-                readOnly = saving,
-                textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
-                cursorBrush = SolidColor(colors.primary),
-                maxLines = maxEditorLines,
-                modifier = Modifier.fillMaxWidth().semantics { contentDescription = editorLabel },
-                decorationBox = { innerTextField ->
-                    Box(
-                        Modifier.fillMaxWidth().heightIn(min = if (compact) 36.dp else 48.dp)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        if (text.isEmpty()) {
-                            Text(
-                                stringResource(R.string.composer_placeholder),
-                                color = colors.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodyLarge,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        innerTextField()
-                    }
-                },
-            )
+            editor(Modifier.fillMaxWidth().semantics { contentDescription = editorLabel })
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val target = minOf(DalappSpacing.TouchTarget, maxWidth / 5)
                 controls(target, maxWidth)

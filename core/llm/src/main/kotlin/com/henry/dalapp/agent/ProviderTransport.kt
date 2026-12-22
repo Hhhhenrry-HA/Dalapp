@@ -169,9 +169,6 @@ internal object ProviderContent {
     data class EncodedImage(val mimeType: String, val base64: String)
     data class ToolImage(val text: String, val encoded: EncodedImage? = null)
 
-    fun images(msg: AgentMessage, supportsVision: Boolean): List<MessageAttachment> =
-        if (supportsVision) msg.attachments.filter { it.kind == AttachmentKind.IMAGE } else emptyList()
-
     fun userText(msg: AgentMessage, supportsVision: Boolean): String {
         val textDocs = msg.attachments.filter { it.kind == AttachmentKind.TEXT_DOCUMENT }
         val binaries = msg.attachments.filter { it.kind == AttachmentKind.BINARY }

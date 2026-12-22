@@ -60,6 +60,7 @@ internal fun ChatAttachments(
     alignEnd: Boolean = false,
     onSaveImage: ((MessageAttachment) -> Unit)? = null,
     shareImages: Boolean = false,
+    deliverFiles: Boolean = false,
 ) {
     if (attachments.isEmpty()) return
     val hostedLoader = LocalHostedMedia.current
@@ -71,6 +72,8 @@ internal fun ChatAttachments(
             val loader = if (hosted) hostedLoader else ::localMediaFile
             when {
                 loader == null -> AttachmentFileChip(attachment)
+                deliverFiles && !hosted && attachment.kind != AttachmentKind.IMAGE ->
+                    AttachmentFileActions(attachment, loader, showFileName = true)
                 attachment.isVoiceMessage && player != null && (!hosted || attachment.transcript.isNotBlank()) ->
                     VoiceBubble(attachment, player, loader)
                 hosted && attachment.kind == AttachmentKind.IMAGE -> HostedImage(attachment, loader, alignEnd)

@@ -94,8 +94,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import com.henry.dalapp.ui.markdown.CopyFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -126,6 +125,8 @@ import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.env.LOCAL_WORKSPACE_ID
 import com.henry.dalapp.env.ToolNames
 import com.henry.dalapp.media.GallerySaver
+import com.henry.dalapp.feature.chat.browser.BrowserEntry
+import com.henry.dalapp.feature.chat.browser.BrowserWindow
 import com.henry.dalapp.ui.components.DalappSpacing
 import kotlinx.coroutines.delay
 
@@ -314,7 +315,7 @@ fun ChatScreen(
         onSearchLanded = onConsumeJumpTarget,
     )
 
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+    BrowserWindow(owner = conversation.id.takeIf { isAssistant }) {
         BoxWithConstraints(
             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
             contentAlignment = Alignment.TopCenter,
@@ -356,6 +357,8 @@ fun ChatScreen(
                         assistantKey = conversation.id,
                     )
                 }
+
+                if (isAssistant) BrowserEntry(conversation.id, leaveEditing)
 
                 // 正文区分配剩余高度，错误提示不会把输入坞挤出视窗。
                 Column(Modifier.weight(1f).fillMaxWidth()) {
@@ -402,8 +405,8 @@ fun ChatScreen(
                                       label = "jumpHighlight",
                                   )
                                   Box(Modifier.background(highlightColor, RoundedCornerShape(16.dp))) {
-                                    val activity = remember(timeline.activityKey(msg.id), msg.id, state.isGenerating, state.runningToolCall, state.pendingApproval) {
-                                        timeline.activity(msg, state.isGenerating, state.runningToolCall?.id, state.pendingApproval?.call?.id)
+                                    val activity = remember(timeline.activityKey(msg.id), msg.id, state.isGenerating, state.runningTools, state.pendingApproval) {
+                                        timeline.activity(msg, state.isGenerating, state.runningTools, state.pendingApproval?.call?.wireId())
                                     }
                                     val prelude = timeline.prelude(msg)
                                     if (prelude != null) {
@@ -800,20 +803,13 @@ private fun MessageActions(expanded: Boolean, canDelete: Boolean, onDelete: () -
 
 @Composable
 internal fun CopyMessageAction(text: String) {
-    val clipboard = LocalClipboardManager.current
-    var copied by remember(text) { mutableStateOf(false) }
-    if (copied) LaunchedEffect(Unit) {
-        delay(1400)
-        copied = false
+    CopyFeedback(text) { copied, copy ->
+        DalappIconButton(
+            if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+            if (copied) "已复制" else "复制",
+            onClick = copy,
+        )
     }
-    DalappIconButton(
-        if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-        if (copied) "已复制" else "复制",
-        onClick = {
-            clipboard.setText(AnnotatedString(text))
-            copied = true
-        },
-    )
 }
 
 @Composable
@@ -1072,7 +1068,9 @@ internal fun ToolApprovalInlineCard(
         workspaceLabel != null -> stringResource(R.string.tool_action_workspace, action, workspaceLabel)
         else -> action
     }
+    val browser = preview?.takeIf { com.henry.dalapp.feature.chat.browser.BrowserOp.named(call.name) != null }
     val detail = when {
+        browser != null -> com.henry.dalapp.feature.chat.browser.browserApproval(args, browser)
         call.name == com.henry.dalapp.tasks.SCHEDULE_TASK && preview != null -> taskChangePreview(preview)
         delegation != null -> listOfNotNull(
             when (delegation.text("approval")) {
@@ -1115,9 +1113,9 @@ internal fun ToolApprovalInlineCard(
         shell && args != null -> shellRequestText(args, preview)
         else -> call.argumentsJson
     }
-    val hasFullRequest = file != null || (shell && args != null)
+    val hasFullRequest = browser != null || file != null || (shell && args != null)
     val remoteReview = hostedTarget != null || target != null && target.id != LOCAL_WORKSPACE_ID
-    val reviewInDialog = delegation != null || proposal != null || profile != null || remoteReview || call.name == com.henry.dalapp.tasks.SCHEDULE_TASK
+    val reviewInDialog = browser != null || delegation != null || proposal != null || profile != null || remoteReview || call.name == com.henry.dalapp.tasks.SCHEDULE_TASK
     var showDetails by remember(approvalKey) { mutableStateOf(reviewInDialog) }
     var rawRequest by remember(approvalKey, showDetails) { mutableStateOf(false) }
     if (compact || reviewInDialog) {
@@ -1163,7 +1161,19 @@ internal fun ToolApprovalInlineCard(
                     }
                 }
             },
-            confirmButton = { Button(onClick = { showDetails = false; onApprove() }) { Text("允许一次") } },
+            confirmButton = {
+                val origin = browser?.text("rememberOrigin")
+                if (approvalKey is PendingApproval && origin != null) {
+                    Column(horizontalAlignment = Alignment.End) {
+                        Button(onClick = { showDetails = false; onApprove() }) { Text("允许一次") }
+                        TextButton(onClick = {
+                            showDetails = false
+                            approvalKey.rememberBrowserSite = true
+                            onApprove()
+                        }) { Text(stringResource(R.string.browser_always_allow)) }
+                    }
+                } else Button(onClick = { showDetails = false; onApprove() }) { Text("允许一次") }
+            },
             dismissButton = { TextButton(onClick = { showDetails = false; onDecline() }) { Text("拒绝") } },
         )
     }

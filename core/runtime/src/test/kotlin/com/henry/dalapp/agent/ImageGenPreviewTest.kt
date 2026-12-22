@@ -62,7 +62,7 @@ class ImageGenPreviewTest {
         private val png = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4)
         val config = ImageGenConfig(provider = ImageGenProvider.COMFLY, baseUrl = "https://preview-fixture.invalid",
             comflyWorkflowJson = """{"1":{"inputs":{"text":""}},"3":{"inputs":{"seed":1}},
-                "4":{"inputs":{"width":512,"height":512}},"5":{"inputs":{}}}""")
+                "2":{"inputs":{"text":""}},"4":{"inputs":{"width":512,"height":512}},"5":{"inputs":{"images":["3",0]}}}""")
         val client = ImageGenClient(output, OkHttpClient.Builder()
             .eventListener(object : EventListener() {
                 override fun canceled(call: Call) { cancellation.countDown() }

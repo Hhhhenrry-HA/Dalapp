@@ -44,6 +44,7 @@ data class AssistantActivity(
 /** Each prompt has its own identity, even if the provider reuses the same tool-call ID. */
 class PendingApproval internal constructor(val call: ToolCall, val preview: JsonObject?) {
     internal val decision = CompletableDeferred<Boolean>()
+    internal var rememberBrowserSite = false
 }
 
 /** Owned by one application job, not by the visible page. A scheduled turn has a separate
@@ -64,7 +65,7 @@ internal class ChatRun(
     var summaryPreset: ModelPreset? = null
     val streaming = MutableStateFlow<AgentMessage?>(null)
     val retry = MutableStateFlow<ChatRetry?>(null)
-    val tool = MutableStateFlow<ToolCall?>(null)
+    val tools = MutableStateFlow<ActiveToolCalls?>(null)
     private val approval = MutableStateFlow<PendingApproval?>(null)
     val awaitingApproval get() = approval.value != null
 
@@ -78,7 +79,13 @@ internal class ChatRun(
         return try {
             alerts.localApprovalRequested(id, requestId)
             approval.value = request
-            request.decision.await()
+            val approved = request.decision.await()
+            if (approved && request.rememberBrowserSite) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                    com.henry.dalapp.feature.chat.browser.rememberBrowserSite(assistantId, call, checkNotNull(preview))
+                }
+            }
+            approved
         } finally {
             approval.compareAndSet(request, null)
             request.decision.cancel()
@@ -109,16 +116,16 @@ internal class ChatRun(
         )
     }
     val display = combine(
-        combine(streaming, retry, ::Pair), tool, approval, combine(compacting, preparing, ::Pair), plan.state,
-    ) { stream, tool, approval, flags, plan ->
-        Display(this, stream.first.takeIf { delegation == null }, stream.second, tool, approval, flags.first, flags.second, plan)
+        combine(streaming, retry, ::Pair), tools, approval, combine(compacting, preparing, ::Pair), plan.state,
+    ) { stream, tools, approval, flags, plan ->
+        Display(this, stream.first.takeIf { delegation == null }, stream.second, tools, approval, flags.first, flags.second, plan)
     }
 
     data class Display(
         val run: ChatRun,
         val streamingMessage: AgentMessage?,
         val retry: ChatRetry?,
-        val runningToolCall: ToolCall?,
+        val runningTools: ActiveToolCalls?,
         val pendingApproval: PendingApproval?,
         val isCompacting: Boolean,
         val saving: Boolean,

@@ -87,10 +87,30 @@ class ReadImageProtocolTest {
         val small = tmp.newFile().apply { writeBytes(Base64.getDecoder().decode(png)) }
         // Deliberately stale metadata: the byte budget must use the file being sent.
         val image = MessageAttachment(name = "shot.png", mimeType = "image/png", localPath = large.path, kind = AttachmentKind.IMAGE, sizeBytes = 1)
-        val history = listOf(user, assistant, receipt(image), other, user.copy(id = "follow-up"),
-            assistant.copy(id = "second"), receipt(image.copy(localPath = small.path)), other.copy(id = "other-2"))
-        val sent = expected() + Wire.Note("shot.png") + expected(png)
-        for (provider in ProviderType.entries) assertEquals(provider.name, sent, wireParts(provider, history))
+        for (tool in listOf(READ_IMAGE_TOOL_NAME, BROWSER_CAPTURE_TOOL_NAME)) {
+            val batch = assistant.copy(toolCalls = listOf(imageCall.copy(name = tool), otherCall))
+            val history = listOf(user, batch, receipt(image), other, user.copy(id = "follow-up"),
+                batch.copy(id = "second"), receipt(image.copy(localPath = small.path)), other.copy(id = "other-2"))
+            val sent = expected() + Wire.Note("shot.png") + expected(png)
+            for (provider in ProviderType.entries) {
+                assertEquals("${provider.name}: $tool", sent, wireParts(provider, history))
+            }
+        }
+        assertEquals(MessageAttachment.MAX_BYTES, large.length())
+        assertEquals(png, Base64.getEncoder().encodeToString(small.readBytes()))
+    }
+
+    @Test fun `user image takes precedence over a screenshot without reading the omitted original`() {
+        val source = tmp.newFile().apply { writeBytes(byteArrayOf(42)) }
+        val userImage = MessageAttachment(name = "user.png", mimeType = "image/png", localPath = source.path,
+            kind = AttachmentKind.IMAGE)
+        val original = userImage.copy(name = "shot.png", sizeBytes = 1,
+            contentSource = { error("The omitted screenshot must not be read") })
+        val capture = receipt(original).copy(toolName = BROWSER_CAPTURE_TOOL_NAME)
+        val plan = RequestImages(listOf(user.copy(attachments = listOf(userImage)), capture), true, maxBase64Bytes = 4)
+        assertEquals("Kg==", plan.userImages(0).single().encode().base64)
+        assertEquals(null, plan.toolImages(1, 2).single().encoded)
+        assertEquals(listOf(original), capture.attachments)
     }
 
     private fun receipt(image: MessageAttachment) = AgentMessage(role = MessageRole.TOOL, toolCallId = imageCall.id,

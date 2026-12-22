@@ -108,10 +108,12 @@ internal class SftpFiles(
         }
     }
 
-    override suspend fun read(path: String): ByteArray = withPaths(path) { channel ->
+    override suspend fun read(path: String, expectedSize: Long?): ByteArray = withPaths(path) { channel ->
         val target = existing(channel, path)
-        require(target.attrs?.isReg == true) { "Not a regular file: $path" }
-        channel.get(literal(target.absolute)).use { it.readFileBytes() }
+        val attrs = checkNotNull(target.attrs)
+        require(attrs.isReg) { "Not a regular file: $path" }
+        checkReadSnapshot(attrs.size, expectedSize)
+        channel.get(literal(target.absolute)).use { it.readFileBytes(expectedSize) }
     }
 
     override suspend fun digest(path: String): String = withPaths(path) { channel ->

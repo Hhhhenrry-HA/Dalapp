@@ -1,10 +1,5 @@
 package com.henry.dalapp.env
 
-import com.henry.dalapp.agent.AgentTool
-import com.henry.dalapp.agent.PreparedTool
-import com.henry.dalapp.agent.ToolDefinition
-import com.henry.dalapp.agent.ToolExecutionResult
-import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.ChannelShell
@@ -14,6 +9,8 @@ import com.jcraft.jsch.SftpException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
@@ -27,14 +24,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.longOrNull
 import org.bouncycastle.jce.provider.BouncyCastleProvider
-import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
@@ -47,7 +37,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 
-private class SshCommandUnconfirmed(cause: Exception) : java.io.IOException("SSH 命令结果未确认，请先核对服务器上的执行情况。", cause)
+internal class SshCommandUnconfirmed(cause: Exception) : java.io.IOException("SSH 命令结果未确认，请先核对服务器上的执行情况。", cause)
 
 @Serializable
 data class ShellExecResult(
@@ -58,13 +48,26 @@ data class ShellExecResult(
 )
 
 /** The approval directory and the action that rechecks it must come from the same endpoint. */
-class PreparedCommand(val directory: String, val execute: suspend () -> ShellExecResult)
+class PreparedCommand private constructor(val directory: String, internal val run: suspend (CommandCapture) -> ShellExecResult) {
+    constructor(directory: String, execute: suspend () -> ShellExecResult) : this(directory, { capture ->
+        execute().also { result ->
+            capture.stdout.write(result.stdout.encodeToByteArray())
+            capture.stderr.write(result.stderr.encodeToByteArray())
+        }
+    })
+
+    suspend fun execute(): ShellExecResult = CommandCapture().use { run(it) }
+
+    companion object {
+        fun capturing(directory: String, run: suspend (CommandCapture) -> ShellExecResult) = PreparedCommand(directory, run)
+    }
+}
 
 interface ShellExecutionPort {
     suspend fun prepareCommand(
         command: String,
         relativeWorkingDir: String = "",
-        timeoutMs: Long = 30_000L,
+        timeoutMs: Long = COMMAND_TIMEOUT_MS,
     ): PreparedCommand
 
     suspend fun openInteractiveTerminal(cols: Int = 80, rows: Int = 24): InteractiveTerminalSession
@@ -152,14 +155,19 @@ class LocalShellPort(
         val workDir = root.resolve(relative)
         // Never create a directory or silently follow a link while preparing the approval.
         if (workDir.canonicalFile != workDir) throw SecurityException("Working directory is an alias")
-        PreparedCommand(relative.ifEmpty { "." }) { exec(command, root, workDir, timeoutMs) }
+        val used = java.util.concurrent.atomic.AtomicBoolean()
+        PreparedCommand.capturing(relative.ifEmpty { "." }) { capture ->
+            check(used.compareAndSet(false, true)) { "Prepared command was already used" }
+            exec(command, root, workDir, timeoutMs, capture)
+        }
     }
 
-    private suspend fun exec(command: String, root: File, workDir: File, timeoutMs: Long): ShellExecResult = withContext(Dispatchers.IO) {
+    private suspend fun exec(command: String, root: File, workDir: File, timeoutMs: Long, capture: CommandCapture): ShellExecResult = withContext(Dispatchers.IO) {
         if (workspaceRoot.canonicalFile != root || workDir.canonicalFile != workDir) {
             throw SecurityException("Working directory changed")
         }
         if (!workDir.isDirectory && !workDir.mkdirs()) throw java.io.IOException("Cannot create working directory")
+        currentCoroutineContext().ensureActive()
         val process = ProcessBuilder(resolveShellCommand(command))
             .directory(workDir)
             .apply {
@@ -167,48 +175,14 @@ class LocalShellPort(
                 environment()["PWD"] = workDir.path
             }
             .start()
-
-        val stdoutBuf = StringBuilder()
-        val stderrBuf = StringBuilder()
-        val outThread = Thread {
-            runCatching {
-                process.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
-                    val chunk = CharArray(2048)
-                    while (true) {
-                        val n = r.read(chunk)
-                        if (n <= 0) break
-                        if (stdoutBuf.length < 40_000) stdoutBuf.append(chunk, 0, n)
-                    }
-                }
+        collectShellProcess(process, timeoutMs, capture) {
+            if (it.isAlive) {
+                it.destroyForcibly()
+                // Android's Process API can stop this shell, but cannot confirm its descendants.
+                capture.markStopUnconfirmed()
             }
+            if (!it.waitFor(2, TimeUnit.SECONDS)) capture.markStopUnconfirmed()
         }
-        val errThread = Thread {
-            runCatching {
-                process.errorStream.bufferedReader(Charsets.UTF_8).use { r ->
-                    val chunk = CharArray(2048)
-                    while (true) {
-                        val n = r.read(chunk)
-                        if (n <= 0) break
-                        if (stderrBuf.length < 20_000) stderrBuf.append(chunk, 0, n)
-                    }
-                }
-            }
-        }
-        outThread.start()
-        errThread.start()
-
-        val finished = process.waitFor(timeoutMs.coerceIn(1_000L, 120_000L), TimeUnit.MILLISECONDS)
-        if (!finished) {
-            process.destroyForcibly()
-        }
-        outThread.join(1_500L)
-        errThread.join(1_500L)
-        ShellExecResult(
-            exitCode = if (finished) process.exitValue() else -1,
-            stdout = stdoutBuf.toString(),
-            stderr = stderrBuf.toString(),
-            timedOut = !finished,
-        )
     }
 
     override suspend fun openInteractiveTerminal(cols: Int, rows: Int): InteractiveTerminalSession = withContext(Dispatchers.IO) {
@@ -306,6 +280,7 @@ class SshRemoteWorkspace(
 
     private val sessionLock = ReentrantLock()
     private val sessionState = Any()
+    private val activeExecs = mutableSetOf<ChannelExec>()
     @Volatile private var dalappClosed = false
     private val sftpLock = ReentrantLock()
     @Volatile private var session: Session? = null
@@ -423,7 +398,7 @@ class SshRemoteWorkspace(
     suspend fun testConnection(): String = withContext(Dispatchers.IO) {
         // An explicitly requested manual login test also works on a server without the SFTP subsystem.
         val cd = config.remoteRootDir.trim().takeIf { it.isNotEmpty() }?.let { "cd ${shellSingleQuote(it)} || exit 1\n" }.orEmpty()
-        val res = exec(cd + "uname -sr && pwd", timeoutMs = 15_000L)
+        val res = CommandCapture().use { exec(cd + "uname -sr && pwd", 15_000L, it) }
         if (res.exitCode != 0 && res.stdout.isBlank()) {
             throw IllegalStateException(res.stderr.ifBlank { "SSH 连接测试返回退出码 ${res.exitCode}" })
         }
@@ -450,39 +425,54 @@ class SshRemoteWorkspace(
         val relative = relativePath(relativeWorkingDir, allowRoot = true)
         val directory = sftp.commandDirectory(relative)
         val quoted = shellSingleQuote(directory)
-        return PreparedCommand(directory) {
+        val used = java.util.concurrent.atomic.AtomicBoolean()
+        return PreparedCommand.capturing(directory) { capture ->
+            check(used.compareAndSet(false, true)) { "Prepared command was already used" }
             // Revalidate the pinned root and every component, then use only the approved absolute path.
             if (sftp.commandDirectory(relative) != directory) throw SecurityException("Working directory changed")
             // A failed cd or a redirected directory must stop the whole script, including later lines.
-            exec("cd -P $quoted || exit 1\n[ \"\$(pwd -P)\" = $quoted ] || exit 1\n$command", timeoutMs)
+            exec("cd -P $quoted || exit 1\n[ \"\$(pwd -P)\" = $quoted ] || exit 1\n$command", timeoutMs, capture)
         }
     }
 
-    private suspend fun exec(command: String, timeoutMs: Long): ShellExecResult = runInterruptible(Dispatchers.IO) {
-        val channel = ensureSession().openChannel("exec") as ChannelExec
+    private suspend fun exec(command: String, timeoutMs: Long, capture: CommandCapture): ShellExecResult = withContext(Dispatchers.IO) {
+        val channel = runInterruptible { ensureSession().openChannel("exec") as ChannelExec }
+        capture.stopConfirmed = false
         try {
+            synchronized(sessionState) {
+                check(!dalappClosed)
+                activeExecs.add(channel)
+            }
             channel.setCommand(command)
-            val stdoutBaos = ByteArrayOutputStream()
-            val stderrBaos = ByteArrayOutputStream()
-            channel.outputStream = stdoutBaos
-            channel.setErrStream(stderrBaos)
+            channel.outputStream = capture.stdout
+            channel.setErrStream(capture.stderr)
             try {
-                channel.connect(connectTimeoutMs)
+                runInterruptible { channel.connect(connectTimeoutMs) }
             } catch (e: com.jcraft.jsch.JSchException) {
                 // The exec request may have reached the server even if its acknowledgement did not.
                 throw SshCommandUnconfirmed(e)
             }
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceIn(1_000L, 120_000L))
-            while (!channel.isClosed && System.nanoTime() - deadline < 0L) Thread.sleep(50L)
+            capture.started()
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceIn(1_000L, COMMAND_MAX_TIMEOUT_MS))
+            while (!channel.isClosed && System.nanoTime() - deadline < 0L) delay(25)
             val timedOut = !channel.isClosed
-            ShellExecResult(
-                exitCode = if (timedOut) -1 else channel.exitStatus,
-                stdout = stdoutBaos.toString(StandardCharsets.UTF_8.name()).take(40_000),
-                stderr = stderrBaos.toString(StandardCharsets.UTF_8.name()).take(20_000),
-                timedOut = timedOut,
-            )
+            capture.result(if (timedOut) -1 else channel.exitStatus, timedOut)
         } finally {
-            channel.disconnect()
+            try {
+                withContext(NonCancellable) {
+                    if (!channel.isClosed && channel.isConnected) {
+                        // SSH signals are optional. A disconnect alone is not proof of termination.
+                        if (requestRemoteStop(channel)) {
+                            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
+                            while (!channel.isClosed && System.nanoTime() - deadline < 0L) delay(25)
+                        }
+                    }
+                    capture.stopConfirmed = channel.isClosed && channel.exitStatus >= 0
+                }
+            } finally {
+                synchronized(sessionState) { activeExecs.remove(channel) }
+                channel.disconnect()
+            }
         }
     }
 
@@ -511,6 +501,7 @@ class SshRemoteWorkspace(
                 if (channel.exitStatus != 0) throw DalappHostCommandFailed(channel.exitStatus)
                 stdout.text()
             } finally {
+                synchronized(sessionState) { activeExecs.remove(channel) }
                 channel.disconnect()
             }
         }
@@ -560,10 +551,28 @@ class SshRemoteWorkspace(
     }
 
     override fun close() {
-        runCatching { sftpChannel?.disconnect() }
-        sftpChannel = null
-        runCatching { session?.disconnect() }
-        session = null
+        val running = synchronized(sessionState) {
+            dalappClosed = true
+            activeExecs.toList()
+        }
+        // The owner is ending the turn. Try to stop the remote command before closing its transport.
+        for (channel in running) {
+            if (!channel.isClosed && channel.isConnected) {
+                requestRemoteStop(channel)
+            }
+        }
+        try { sftpChannel?.disconnect() } finally {
+            sftpChannel = null
+            retireDalappConnection()
+        }
+    }
+
+    private fun requestRemoteStop(channel: ChannelExec): Boolean = try {
+        channel.sendSignal("KILL")
+        true
+    } catch (_: Exception) {
+        // Transport loss or an unsupported signal leaves the remote outcome unconfirmed.
+        false
     }
 
     private fun shellSingleQuote(value: String): String =
@@ -615,88 +624,5 @@ private class SshInteractiveSession(
         runCatching { input.close() }
         runCatching { channel.disconnect() }
         scope.cancel()
-    }
-}
-
-/** The same command contract is used by authorized SSH targets and isolated server commands. */
-internal val shellDefinition = ToolDefinition(
-    name = ToolNames.SHELL,
-    description = "Run a command on the selected device. Returns ok, exitCode, timedOut, stdout and any stderr.",
-    parametersSchema = buildJsonObject {
-        put("type", JsonPrimitive("object"))
-        put(
-            "properties",
-            buildJsonObject {
-                put("command", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Shell command to execute")) })
-                put("working_dir", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Optional relative working directory")) })
-                put("timeout_ms", buildJsonObject { put("type", JsonPrimitive("integer")); put("description", JsonPrimitive("Timeout in milliseconds (default 30000)")) })
-            },
-        )
-        put("required", buildJsonArray { add(JsonPrimitive("command")) })
-        put("additionalProperties", JsonPrimitive(false))
-    },
-    readOnly = false,
-)
-
-fun createShellAgentTool(shellPort: ShellExecutionPort): AgentTool = object : AgentTool {
-    override val definition = shellDefinition
-    override suspend fun execute(arguments: JsonObject): ToolExecutionResult = prepare(arguments).invoke()
-
-    override suspend fun prepare(arguments: JsonObject): PreparedTool {
-        fun invalid(message: String) = PreparedTool(ToolExecutionResult(ToolOutcomeStatus.FAILED, buildJsonObject {
-            put("ok", JsonPrimitive(false))
-            put("error", JsonPrimitive(message))
-        }.toString()))
-        val fields = definition.parametersSchema.getValue("properties").jsonObject
-        if (arguments.keys.any { it !in fields }) return invalid("Unexpected shell arguments: ${arguments.keys - fields.keys}")
-        val command = arguments["command"].patchString()?.trim().orEmpty()
-        if (command.isEmpty()) return invalid("command must be a non-empty string")
-        val workingDir = if ("working_dir" !in arguments) "" else arguments["working_dir"].patchString()
-            ?: return invalid("working_dir must be a string")
-        val timeout = if ("timeout_ms" !in arguments) 30_000L else (arguments["timeout_ms"] as? JsonPrimitive)
-            ?.takeUnless { it.isString }?.longOrNull ?: return invalid("timeout_ms must be an integer")
-        val timeoutMs = timeout.coerceIn(1_000L, 120_000L)
-        val relative = try {
-            relativePath(workingDir, allowRoot = true)
-        } catch (_: SecurityException) {
-            return invalid("working_dir must be relative to the workspace")
-        }
-        val prepared = shellPort.prepareCommand(command, relative, timeoutMs)
-        val preview = buildJsonObject {
-            put("command", JsonPrimitive(command))
-            put("working_dir", JsonPrimitive(prepared.directory))
-            put("timeout_ms", JsonPrimitive(timeoutMs))
-        }
-        return PreparedTool(preview) { runCommand(prepared) }
-    }
-
-    private suspend fun runCommand(prepared: PreparedCommand): ToolExecutionResult {
-        val res = try {
-            prepared.execute()
-        } catch (_: SshCommandUnconfirmed) {
-            currentCoroutineContext().ensureActive()
-            return ToolExecutionResult(ToolOutcomeStatus.UNCONFIRMED, buildJsonObject {
-                put("ok", JsonPrimitive(false))
-                put("error", JsonPrimitive("command_outcome_unconfirmed"))
-            }.toString())
-        }
-        val ok = !res.timedOut && res.exitCode == 0
-        val unknown = res.timedOut || res.exitCode < 0
-        return ToolExecutionResult(
-            status = when {
-                ok -> ToolOutcomeStatus.SUCCEEDED
-                unknown -> ToolOutcomeStatus.UNCONFIRMED
-                else -> ToolOutcomeStatus.FAILED
-            },
-            contentJson = buildJsonObject {
-                put("ok", JsonPrimitive(ok))
-                if (unknown) put("error", JsonPrimitive("command_outcome_unconfirmed"))
-                put("exitCode", JsonPrimitive(res.exitCode))
-                put("timedOut", JsonPrimitive(res.timedOut))
-                put("stdout", JsonPrimitive(res.stdout))
-                if (res.stderr.isNotBlank()) put("stderr", JsonPrimitive(res.stderr))
-            }.toString(),
-            summary = if (res.timedOut) "命令超时" else "退出码 ${res.exitCode}",
-        )
     }
 }

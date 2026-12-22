@@ -259,12 +259,9 @@ fun SpeechSettingsScreen(
                                 if (fish) {
                                     FilledTonalButton(
                                         onClick = { voicePicker = true },
-                                        enabled = !saving && config.apiKey.isNotBlank(),
+                                        enabled = !saving,
                                         modifier = Modifier.fillMaxWidth(),
                                     ) { Text(stringResource(R.string.speech_settings_lookup)) }
-                                    if (config.apiKey.isBlank()) {
-                                        SpeechSettingsFeedback(R.string.speech_settings_fish_key_required, announce = false)
-                                    }
                                     chosenFishVoice?.takeIf { it.id == config.voiceId }?.let { voice ->
                                         Text(stringResource(R.string.speech_settings_voice_selected, voice.title), style = MaterialTheme.typography.bodyMedium)
                                     }
@@ -606,7 +603,7 @@ private fun FishVoiceDialog(engine: SpeechEngine, config: TtsConfig, onDismiss: 
     var loading by remember { mutableStateOf(true) }
     var voices by remember { mutableStateOf(emptyList<FishVoice>()) }
     var failure by remember { mutableStateOf<Int?>(null) }
-    LaunchedEffect(engine, config, search) {
+    LaunchedEffect(engine, config.baseUrl, config.apiKey, search) {
         loading = true
         failure = null
         voices = emptyList()

@@ -1,5 +1,6 @@
 package com.henry.dalapp.agent
 
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -13,8 +14,12 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import okhttp3.OkHttpClient
 import okio.Buffer
+import java.io.IOException
 import java.nio.charset.Charset
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -75,6 +80,29 @@ class WebRetrievalTest {
         assertEquals(JsonPrimitive(1), body["chunks_per_source"])
         assertEquals(JsonPrimitive(1), body["max_results"])
         assertFalse("include_raw_content" in body)
+    }
+
+    @Test fun concurrentSearchesUseIndependentRequestsWithoutOptingInPageState() = runBlocking {
+        val entered = CountDownLatch(2)
+        val transport = OkHttpClient.Builder().addInterceptor { chain ->
+            entered.countDown()
+            if (!entered.await(5, TimeUnit.SECONDS)) throw IOException("Second request did not arrive")
+            chain.proceed(chain.request())
+        }.build()
+        val config = WebSearchConfig(WebSearchProvider.TAVILY, "fixture", url("/search"))
+        val registered = WebToolsClient(transport).createTools { config }
+        val search = registered.single { it.definition.name == WEB_SEARCH_TOOL }
+        val inputs = listOf("first", "second").map { query -> buildJsonObject { put("query", query) } }
+        assertTrue(inputs.all(search::supportsParallelExecution))
+        assertTrue(registered.filter { it != search }.none { it.supportsParallelExecution(one("/page")) })
+        repeat(2) { enqueue("""{"results":[{"url":"https://example.test","content":"fixture"}]}""", "application/json") }
+        val registry = ToolRegistry(registered)
+        val first = async { registry.invokeTool(WEB_SEARCH_TOOL, inputs[0]) }
+        val second = async { registry.invokeTool(WEB_SEARCH_TOOL, inputs[1]) }
+        assertEquals(inputs.map { it.field("query") }, listOf(first.await(), second.await()).map { it.field("query") })
+        val requests = List(2) { AgentJson.parseToJsonElement(server.takeRequest().body!!.utf8()).jsonObject }
+        assertEquals(inputs.map { it.field("query") }.toSet(), requests.map { it.field("query") }.toSet())
+        assertEquals(2, server.requestCount)
     }
 
     @Test fun exaReadsHighlightsRatherThanAnUnrelatedStartOfPage() = runBlocking {

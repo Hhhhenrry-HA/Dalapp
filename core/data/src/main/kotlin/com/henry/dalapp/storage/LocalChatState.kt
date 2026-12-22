@@ -40,8 +40,6 @@ internal interface LocalChatDao {
     @Query("SELECT * FROM chat_drafts WHERE owner=:id") suspend fun draft(id: String): DraftRow?
     @Upsert suspend fun save(row: DraftRow)
     @Query("DELETE FROM chat_drafts WHERE owner=:id") suspend fun clearDraft(id: String)
-    @Query("SELECT COUNT(*) FROM chat_drafts WHERE instr(files, :fileName) > 0")
-    suspend fun countFileReferences(fileName: String): Int
 
     @Query("SELECT * FROM chat_positions") suspend fun positions(): List<ReadingMark>
     @Upsert suspend fun save(row: ReadingMark)

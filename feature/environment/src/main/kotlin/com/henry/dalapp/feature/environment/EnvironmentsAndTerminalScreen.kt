@@ -119,18 +119,21 @@ fun EnvironmentsScreen(
     }
     var pendingSsh by remember { mutableStateOf<Pair<SshEnvironmentConfig, (SshEnvironmentConfig) -> Unit>?>(null) }
     fun withIdentity(ssh: SshEnvironmentConfig, action: (SshEnvironmentConfig) -> Unit) {
-        if (ssh.hostVerified) action(ssh) else pendingSsh = ssh to action
+        pendingSsh = ssh to action
     }
     pendingSsh?.let { (before, action) ->
         val current = sshEnvironments.firstOrNull { it.id == before.id }
-        if (current == before && hostStorageReady) {
-            VerifySavedHost(fleet, before) { pendingSsh = null }
-        } else if (current != before) {
-            LaunchedEffect(current) {
-                pendingSsh = null
-                if (current != null && current.hostVerified &&
-                    current.copy(assistantHostKey = null, updatedAt = before.updatedAt) == before) action(current)
-            }
+        val justVerified = current != null && current.hostVerified &&
+            current.copy(assistantHostKey = null, updatedAt = before.updatedAt) == before
+        if (current == null || (current != before && !justVerified)) {
+            LaunchedEffect(current) { pendingSsh = null }
+        } else if (deviceNetworkReady(current.host) { pendingSsh = null }) {
+            if (current.hostVerified) {
+                LaunchedEffect(current, action) {
+                    pendingSsh = null
+                    action(current)
+                }
+            } else if (hostStorageReady) VerifySavedHost(fleet, current) { pendingSsh = null }
         }
     }
     var testingId by remember { mutableStateOf<String?>(null) }
@@ -468,7 +471,7 @@ fun EnvironmentsScreen(
                         OutlinedButton(
                             enabled = !saving && !draftTesting && validServer && credentialReady,
                             onClick = {
-                                verified { pin ->
+                                afterVerification = { pin ->
                                     val run = ++testRun
                                     draftTesting = true
                                     draftTest = null
@@ -581,9 +584,17 @@ fun EnvironmentsScreen(
         )
 
         val pending = afterVerification
-        if (pending != null && port != null) {
+        if (pending != null && port != null && deviceNetworkReady(host.trim()) { afterVerification = null }) {
             val verifiedHost = host.trim()
-            VerifySshHost(verifiedHost, port, dismiss = { afterVerification = null }) { key ->
+            val knownKey = assistantKey
+            if (knownKey != null) {
+                LaunchedEffect(pending) {
+                    if (afterVerification === pending) {
+                        afterVerification = null
+                        pending(knownKey)
+                    }
+                }
+            } else VerifySshHost(verifiedHost, port, dismiss = { afterVerification = null }) { key ->
                 if (afterVerification === pending && host.trim() == verifiedHost && portText.toIntOrNull() == port) {
                     assistantKey = key
                     pending(key)

@@ -57,6 +57,7 @@ import com.henry.dalapp.feature.settings.ImageGenSetupViewModel
 import com.henry.dalapp.feature.settings.DeliverResponseSettingsScreen
 import com.henry.dalapp.feature.settings.WebSearchSettingsScreen
 import com.henry.dalapp.feature.chat.ChatScreen
+import com.henry.dalapp.feature.chat.browser.BrowserSettingsScreen
 import com.henry.dalapp.ui.screens.DalappDrawerContent
 import com.henry.dalapp.feature.settings.DiagnosticsScreen
 import com.henry.dalapp.feature.environment.EnvironmentsScreen
@@ -101,6 +102,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.henry.dalapp.feature.chat.browser.initializeAssistantBrowser(applicationContext)
         entries.restore(this)
         if (savedInstanceState == null) {
             entries.receive(this, intent)
@@ -620,6 +622,9 @@ class MainActivity : ComponentActivity() {
                         settings.webSearch, vm::updateWebSearch, shell::navigateBack,
                         retryRead = if (settings.webSearchUnavailable) vm::retryProviderSettings else null,
                     )
+                }
+                entry<Route.BrowserSettings> {
+                    BrowserSettingsScreen(onBack = shell::navigateBack, assistants = phoneAssistants)
                 }
                 entry<Route.ImageGeneration> {
                     val vm: AppSettingsViewModel = metroViewModel()

@@ -89,7 +89,8 @@ class ContextTokensTest {
     }
 
     @Test fun `prices visible image and document metadata without accessing private paths`() {
-        val image = MessageAttachment(name = "picture.png", mimeType = "image/png", localPath = "/missing/private/image", kind = AttachmentKind.IMAGE)
+        val image = MessageAttachment(name = "picture.png", mimeType = "image/png", localPath = "/missing/private/image",
+            sizeBytes = 1, kind = AttachmentKind.IMAGE)
         val doc = MessageAttachment(name = "notes.txt", mimeType = "text/plain", localPath = "/missing/private/doc", kind = AttachmentKind.TEXT_DOCUMENT, sizeBytes = 60_000)
         val base = ContextTokens.messageCost(user, chat)
         val withImage = user.copy(attachments = listOf(image))
@@ -108,7 +109,8 @@ class ContextTokensTest {
     @Test fun `prices only successful attached workspace reads for a vision request`() {
         val call = argument.copy(name = READ_IMAGE_TOOL_NAME)
         val assistant = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call))
-        val attachment = MessageAttachment(name = "snap.png", mimeType = "image/png", localPath = "/private/attachment", kind = AttachmentKind.IMAGE)
+        val attachment = MessageAttachment(name = "snap.png", mimeType = "image/png", localPath = "/private/attachment",
+            sizeBytes = 1, kind = AttachmentKind.IMAGE)
         val result = receipt.copy(toolName = call.name, toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(attachment))
         for (provider in ProviderType.entries) {
             val vision = chat.copy(provider = provider)

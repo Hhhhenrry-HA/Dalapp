@@ -61,7 +61,11 @@ private class ReplicaTree(initial: Map<String, String>) : FileBackend {
         check(nodes.getValue(path).data == null)
         return nodes.mapNotNull { (key, node) -> if (key.isNotEmpty() && key.container() == path) node.entry(key) else null }
     }
-    override suspend fun read(path: String) = checkNotNull(nodes.getValue(path).data).copyOf()
+    override suspend fun read(path: String, expectedSize: Long?): ByteArray {
+        val data = checkNotNull(nodes.getValue(path).data)
+        checkReadSnapshot(data.size.toLong(), expectedSize)
+        return data.copyOf()
+    }
     private fun vacant(path: String) {
         check(path !in nodes && nodes.getValue(path.container()).data == null)
     }

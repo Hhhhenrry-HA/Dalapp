@@ -1,6 +1,11 @@
 package com.henry.dalapp.agent
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonObject
@@ -9,10 +14,27 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import java.util.UUID
 
+/** In-flight work is owned by its tools, never by a model request or a persisted handle. */
+interface TurnToolWork {
+    val pending: Boolean
+    val unconfirmed: Boolean
+    fun recorded(receipt: AgentMessage)
+    suspend fun settle(): List<AgentMessage>
+}
+
+/** A final answer cannot establish the outcome of work that was still pending. */
+class IncompleteToolWork(val unconfirmed: Boolean) : Exception() {
+    val detail = if (unconfirmed) "命令结果未确认。请先在对应设备上核对，再决定是否重试。"
+        else "后台命令未成功完成，请查看命令记录并核对工作区。"
+}
+
 interface AgentTool {
     val definition: ToolDefinition
+    val turnWork: TurnToolWork? get() = null
     val concludesTurn: Boolean get() = false
     fun requiresApproval(mode: ApprovalMode): Boolean = !definition.readOnly && mode == ApprovalMode.ASK
+    /** Pure admission. Opt in only if preparation and execution are concurrent-safe and cannot ask for approval. */
+    fun supportsParallelExecution(arguments: JsonObject): Boolean = false
     /** Pure routing only. Committing a batch must not connect, reserve resources or prepare later operations. */
     fun workspaceFor(arguments: JsonObject): ToolWorkspace? = null
     /** Read-only preparation, e.g. capture file versions before the approval dialog opens. */
@@ -24,10 +46,13 @@ interface AgentTool {
 class PreparedTool private constructor(
     val preview: JsonObject?,
     val failure: ToolExecutionResult?,
+    val requiresExplicitApproval: Boolean,
     private val action: suspend () -> ToolExecutionResult,
 ) {
-    constructor(preview: JsonObject? = null, action: suspend () -> ToolExecutionResult) : this(preview, null, action)
-    constructor(failure: ToolExecutionResult) : this(null, failure, { failure }) {
+    constructor(preview: JsonObject? = null, action: suspend () -> ToolExecutionResult) : this(preview, null, false, action)
+    constructor(preview: JsonObject, requiresExplicitApproval: Boolean, action: suspend () -> ToolExecutionResult) :
+        this(preview, null, requiresExplicitApproval, action)
+    constructor(failure: ToolExecutionResult) : this(null, failure, false, { failure }) {
         require(failure.status == ToolOutcomeStatus.FAILED)
     }
     suspend operator fun invoke(): ToolExecutionResult = action()
@@ -47,6 +72,21 @@ class ToolRegistry(tools: List<AgentTool> = emptyList()) {
     fun definitions(): List<ToolDefinition> = map.values.map { it.definition }
 
     fun find(name: String): AgentTool? = map[name]
+
+    private val work get() = map.values.mapNotNull { it.turnWork }.distinct()
+    val hasPendingWork get() = work.any { it.pending || it.unconfirmed }
+    internal val hasUnconfirmedWork get() = work.any { it.unconfirmed }
+
+    /** A host observation has no model call id. It must never replace a receipt or invent a model action. */
+    internal suspend fun settle(onEvent: suspend (AgentRunEvent.WorkFinished) -> Unit): Boolean {
+        val outstanding = work.filter { it.pending }
+        if (outstanding.isEmpty()) return !hasUnconfirmedWork
+        return withContext(NonCancellable) {
+            val receipts = outstanding.flatMap { it.settle() }
+            for (receipt in receipts) onEvent(AgentRunEvent.WorkFinished(receipt))
+            !hasPendingWork && receipts.all { it.toolStatus == ToolOutcomeStatus.SUCCEEDED }
+        }
+    }
 }
 
 interface ApprovalRequester {
@@ -58,7 +98,9 @@ interface ApprovalRequester {
 sealed interface AgentRunEvent {
     data class AssistantCommitted(val message: AgentMessage) : AgentRunEvent
     data class ToolStarted(val call: ToolCall) : AgentRunEvent
+    data class ParallelCompleted(val call: ToolCall) : AgentRunEvent
     data class ToolFinished(val message: AgentMessage) : AgentRunEvent
+    data class WorkFinished(val message: AgentMessage) : AgentRunEvent
     data class RequestLogged(val log: RequestLogEntry) : AgentRunEvent
     data class ModelRetry(
         val status: Int?, val attempt: Int, val limit: Int, val waitMs: Long,
@@ -100,7 +142,16 @@ class AgentRunner(
         val feedback = ToolLoopFeedback()
         val group = toolRegistry.find(GROUP_REPLY) != null
         var hasGroupMedia = false
-        while (true) {
+        suspend fun finishWork() {
+            val success = toolRegistry.settle { event ->
+                onEvent(event)
+                produced.add(event.message)
+            }
+            currentCoroutineContext().ensureActive()
+            if (!success) throw IncompleteToolWork(toolRegistry.hasUnconfirmedWork)
+        }
+
+        suspend fun step(): Boolean {
             currentCoroutineContext().ensureActive()
             val request = LlmChatRequest(preset, systemPrompt, working.toList(), toolRegistry.definitions(), conversationId, reasoningLevel, contextRevisions.orEmpty())
             val marker = beforeRequest(request)
@@ -140,8 +191,10 @@ class AgentRunner(
                 throw InterruptedReply(result.completionState)
             }
 
+            // Check outstanding work before the host commits a final answer and retires its journal.
+            if (result.toolCalls.isEmpty()) finishWork()
             // The successful media receipts are the reply. Do not replay a blank assistant row.
-            if (hasGroupMedia && result.text.isBlank() && result.toolCalls.isEmpty()) return produced
+            if (hasGroupMedia && result.text.isBlank() && result.toolCalls.isEmpty()) return true
 
             // requestWithRetry validated the whole batch. Record the original route before any side
             // effects, including when the model omitted the workspace and the process dies mid-call.
@@ -167,30 +220,107 @@ class AgentRunner(
             produced.add(assistantMsg)
             onEvent(AgentRunEvent.AssistantCommitted(assistantMsg))
 
-            if (result.toolCalls.isEmpty()) {
-                return produced
-            }
+            if (result.toolCalls.isEmpty()) return true
 
+            val calls = assistantMsg.toolCalls
             var turnConcluded = false
-            for ((index, call) in assistantMsg.toolCalls.withIndex()) {
-                currentCoroutineContext().ensureActive()
-                onEvent(AgentRunEvent.ToolStarted(call))
-                val toolMsg = executeSingleTool(call, arguments[index], toolRegistry, approvalMode, approvalRequester)
+            suspend fun record(index: Int, toolMsg: AgentMessage) {
+                val call = calls[index]
+                val tool = toolRegistry.find(call.name)
                 val replay = feedback.forModel(call, toolMsg)
                 working.add(if (group) replay.forGroupReplay() else replay)
-                val retained = (toolRegistry.find(call.name) as? TurnAttachmentTool)?.durableReceipt(toolMsg) ?: toolMsg
+                val retained = (tool as? TurnAttachmentTool)?.durableReceipt(toolMsg) ?: toolMsg
                 produced.add(retained)
                 if (group && toolMsg.groupMedia().isNotEmpty()) hasGroupMedia = true
                 onEvent(AgentRunEvent.ToolFinished(retained))
-                if (toolMsg.toolStatus == ToolOutcomeStatus.SUCCEEDED &&
-                    toolRegistry.find(call.name)?.concludesTurn == true
-                ) {
-                    turnConcluded = true
+                tool?.turnWork?.recorded(retained)
+                if (toolMsg.toolStatus == ToolOutcomeStatus.SUCCEEDED && tool?.concludesTurn == true) turnConcluded = true
+            }
+            fun canRunInParallel(index: Int): Boolean {
+                val tool = toolRegistry.find(calls[index].name) ?: return false
+                return tool.definition.readOnly && !tool.concludesTurn && !tool.requiresApproval(approvalMode) &&
+                    tool.supportsParallelExecution(arguments[index])
+            }
+            // A delivery cannot race a command declared later in the same response.
+            val lastLaunch = calls.indexOfLast { call ->
+                val tool = toolRegistry.find(call.name)
+                tool?.turnWork != null && !tool.definition.readOnly
+            }
+            suspend fun execute(index: Int, parallel: Boolean = false) =
+                executeSingleTool(calls[index], arguments[index], toolRegistry, approvalMode, approvalRequester,
+                    parallel, launchAhead = index < lastLaunch)
+
+            var next = 0
+            while (next < calls.size) {
+                currentCoroutineContext().ensureActive()
+                val first = next++
+                if (!canRunInParallel(first)) {
+                    onEvent(AgentRunEvent.ToolStarted(calls[first]))
+                    record(first, execute(first))
+                    continue
+                }
+                while (next < calls.size && canRunInParallel(next)) next++
+                val batch = first until next
+                for (index in batch) onEvent(AgentRunEvent.ToolStarted(calls[index]))
+                runParallel(batch, execute = { execute(it, parallel = true) },
+                    completed = { onEvent(AgentRunEvent.ParallelCompleted(calls[it])) }, record = ::record)
+            }
+            if (turnConcluded || (toolRegistry.hasUnconfirmedWork && calls.any { toolRegistry.find(it.name)?.concludesTurn == true })) {
+                finishWork()
+            }
+            return turnConcluded
+        }
+
+        try {
+            while (!step()) currentCoroutineContext().ensureActive()
+            return produced
+        } finally {
+            // Model failure, stop or an expired execution window: never detach a command from its owner.
+            toolRegistry.settle(onEvent)
+        }
+    }
+
+    /** Children own disjoint slots. Only the parent calls the host, and only in model order for storage. */
+    private suspend fun runParallel(
+        batch: IntRange,
+        execute: suspend (Int) -> AgentMessage,
+        completed: suspend (Int) -> Unit,
+        record: suspend (Int, AgentMessage) -> Unit,
+    ) {
+        val results = arrayOfNulls<AgentMessage>(batch.last - batch.first + 1)
+        val done = Channel<Int>(results.size)
+        val notified = BooleanArray(results.size)
+        var next = batch.first
+        suspend fun flush(final: Boolean) = withContext(NonCancellable) {
+            while (next <= batch.last && (final || notified[next - batch.first])) {
+                val index = next++
+                results[index - batch.first]?.let { record(index, it) }
+            }
+        }
+        try {
+            coroutineScope {
+                for (index in batch) launch {
+                    try {
+                        val message = execute(index)
+                        // No suspension between returning a result and making it available to cleanup.
+                        results[index - batch.first] = message
+                        done.trySend(index)
+                    } catch (e: CancellationException) {
+                        // A child cancelling itself does not otherwise cancel a launch's siblings.
+                        done.close(e)
+                        throw e
+                    }
+                }
+                repeat(results.size) {
+                    val index = done.receive()
+                    notified[index - batch.first] = true
+                    completed(index)
+                    if (index == next) flush(final = false)
                 }
             }
-            if (turnConcluded) {
-                return produced
-            }
+        } finally {
+            // coroutineScope has joined every writer. Omit cancelled slots; never synthesize a receipt.
+            flush(final = true)
         }
     }
 
@@ -200,6 +330,8 @@ class AgentRunner(
         toolRegistry: ToolRegistry,
         approvalMode: ApprovalMode,
         approvalRequester: ApprovalRequester,
+        parallel: Boolean,
+        launchAhead: Boolean,
     ): AgentMessage {
         fun failure(message: String) = toolResultMessage(call, ToolOutcomeStatus.FAILED, buildJsonObject {
             call.workspace?.receiptFields()?.forEach { (key, value) -> put(key, value) }
@@ -207,6 +339,7 @@ class AgentRunner(
             put("error", JsonPrimitive(message))
         }.toString())
         val tool = toolRegistry.find(call.name) ?: return failure("Unknown tool: ${call.name}")
+        if (tool.concludesTurn && (launchAhead || toolRegistry.hasPendingWork)) return failure("tool_work_pending")
         val execute = try {
             tool.prepare(parsedArgs)
         } catch (e: CancellationException) {
@@ -215,7 +348,8 @@ class AgentRunner(
             return failure(e.message ?: "Tool preparation failed")
         }
         execute.failure?.let { return toolResultMessage(call, it.status, it.contentJson) }
-        if (tool.requiresApproval(approvalMode)) {
+        if (execute.requiresExplicitApproval || tool.requiresApproval(approvalMode)) {
+            check(!parallel) { "Parallel tool ${call.name} requested approval" }
             val approved = execute.preview?.let { approvalRequester.requestPreparedApproval(call, tool.definition, it) }
                 ?: approvalRequester.requestApproval(call, tool.definition)
             if (!approved) {
@@ -236,6 +370,7 @@ class AgentRunner(
         return try {
             val res = execute()
             toolResultMessage(call = call, status = res.status, contentJson = res.contentJson, attachments = res.attachments)
+                .copy(privateToTurn = res.privateToTurn)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -252,7 +387,7 @@ class AgentRunner(
         role = MessageRole.TOOL,
         content = contentJson,
         attachments = attachments,
-        toolCallId = call.providerId?.ifBlank { call.id } ?: call.id,
+        toolCallId = call.wireId(),
         toolName = call.name,
         toolStatus = status,
     )

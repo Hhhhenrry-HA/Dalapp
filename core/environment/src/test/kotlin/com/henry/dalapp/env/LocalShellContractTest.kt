@@ -4,6 +4,8 @@ import com.henry.dalapp.agent.ToolOutcomeStatus
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -48,13 +50,15 @@ class LocalShellContractTest {
     @Test
     fun `shell agent tool rejects empty command and executes valid command`() = runTest {
         val root = tempFolder.newFolder("ws")
-        val tool = createShellAgentTool(LocalShellPort(root))
+        CommandSession().use { session ->
+            val tool = createCommandTools(LocalShellPort(root), session).single { it.definition.name == ToolNames.SHELL }
 
-        val emptyRes = tool.execute(buildJsonObject { put("command", JsonPrimitive("   ")) })
-        assertEquals(ToolOutcomeStatus.FAILED, emptyRes.status)
+            val emptyRes = tool.execute(buildJsonObject { put("command", JsonPrimitive("   ")) })
+            assertEquals(ToolOutcomeStatus.FAILED, emptyRes.status)
 
-        val okRes = tool.execute(buildJsonObject { put("command", JsonPrimitive("echo tool_ok")) })
-        assertEquals(ToolOutcomeStatus.SUCCEEDED, okRes.status)
-        assertTrue(okRes.contentJson.contains("tool_ok"))
+            val okRes = tool.execute(buildJsonObject { put("command", JsonPrimitive("echo tool_ok")) })
+            assertEquals(ToolOutcomeStatus.SUCCEEDED, okRes.status)
+            assertEquals("tool_ok", kotlinx.serialization.json.Json.parseToJsonElement(okRes.contentJson).jsonObject.getValue("stdout").jsonPrimitive.content.trim())
+        }
     }
 }

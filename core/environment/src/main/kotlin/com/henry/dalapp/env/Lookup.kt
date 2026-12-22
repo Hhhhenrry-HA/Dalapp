@@ -14,8 +14,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
-internal suspend fun lookup(name: String, args: JsonObject, fs: FileAccess): JsonObject =
-    Lookup(fs, args).execute(name)
+internal suspend fun lookup(name: String, args: JsonObject, fs: FileAccess,
+                            onText: (FileEntry, ByteArray, String) -> Unit = { _, _, _ -> }): JsonObject =
+    Lookup(fs, args, onText).execute(name)
 
 private class LookupFailure(val code: String, message: String) : IllegalArgumentException(message)
 
@@ -39,7 +40,8 @@ private data class LookupSkip(val path: String, val reason: String, val cause: S
     }
 }
 
-private class Lookup(private val fs: FileAccess, private val args: JsonObject) {
+private class Lookup(private val fs: FileAccess, private val args: JsonObject,
+                     private val onText: (FileEntry, ByteArray, String) -> Unit) {
     private fun str(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
     private val errors = ArrayList<LookupSkip>()
     private var skipped = 0
@@ -163,13 +165,17 @@ private class Lookup(private val fs: FileAccess, private val args: JsonObject) {
                 put("nextOffset", if (end < entries.size) JsonPrimitive(end + 1) else JsonNull)
             }
         }
-        val bytes = fs.read(path)
-        val text = try {
-            bytes.fileText()
-        } catch (_: IllegalArgumentException) {
-            return lookupError("unsupported_text_file", path, "Read accepts UTF-8 text files.")
+        return LookupReadMemory.read(target, fs) { loaded ->
+            val bytes = loaded.getOrThrow()
+            val text = try {
+                bytes.fileText()
+            } catch (_: IllegalArgumentException) {
+                return@read lookupError("unsupported_text_file", path, "Read accepts UTF-8 text files.")
+            }
+            lookupReadText(path, text, bytes.size, args).also {
+                if (it["ok"] == JsonPrimitive(true)) onText(target, bytes, text)
+            }
         }
-        return lookupReadText(path, text, bytes.size, args)
     }
 
     private fun skip(path: String, reason: String, cause: String? = null) {
@@ -253,39 +259,38 @@ private class Lookup(private val fs: FileAccess, private val args: JsonObject) {
         var truncated = false
         for (file in candidates) {
             currentCoroutineContext().ensureActive()
-            val bytes = try {
-                fs.read(file.path)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                currentCoroutineContext().ensureActive()
-                skip(file.path, "read_failed", e.message)
-                continue
-            }
-            val text = try {
-                bytes.fileText()
-            } catch (_: IllegalArgumentException) {
-                skip(file.path, "unsupported_text_file")
-                continue
-            }
-            scannedFiles++
-            val source = LookupText(text)
-            var count = 0
-            for (row in source.rows()) {
-                currentCoroutineContext().ensureActive()
-                val line = source.text.substring(row.start, row.end)
-                if (regex?.containsMatchIn(line) ?: line.contains(pattern, ignoreCase = true)) {
-                    count++
-                    if (content && totalMatches + count > offset && !truncated && !page.append(
-                            buildJsonObject {
-                                put("path", file.path)
-                                put("line", row.number)
-                                put("text", source.excerpt(row))
-                                put("context", if (context > 0) JsonPrimitive(source.context(row, context)) else JsonNull)
-                            },
-                        )) truncated = true
+            val count = LookupReadMemory.read(file, fs) { loaded ->
+                val bytes = loaded.getOrElse { error ->
+                    skip(file.path, "read_failed", error.message)
+                    return@read null
                 }
-            }
+                val text = try {
+                    bytes.fileText()
+                } catch (_: IllegalArgumentException) {
+                    skip(file.path, "unsupported_text_file")
+                    return@read null
+                }
+                scannedFiles++
+                val source = LookupText(text)
+                var matches = 0
+                for (row in source.rows()) {
+                    currentCoroutineContext().ensureActive()
+                    val line = source.text.substring(row.start, row.end)
+                    if (regex?.containsMatchIn(line) ?: line.contains(pattern, ignoreCase = true)) {
+                        matches++
+                        if (content && totalMatches + matches > offset && !truncated && !page.append(
+                                buildJsonObject {
+                                    put("path", file.path)
+                                    put("line", row.number)
+                                    put("text", source.excerpt(row))
+                                    put("context", if (context > 0) JsonPrimitive(source.context(row, context)) else JsonNull)
+                                },
+                            )) truncated = true
+                    }
+                }
+                if (matches > 0) onText(file, bytes, text)
+                matches
+            } ?: continue
             if (count == 0) continue
             totalMatches += count
             matchedFiles++

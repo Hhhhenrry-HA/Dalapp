@@ -21,7 +21,7 @@ internal suspend fun confirmGroupMedia(output: GroupOutput, trigger: String,
     val card = GroupApproval("", output.attachments.joinToString("\n") { it.name }, recovering = true)
     return if (ask(card)) GroupOutput("", emptyList(), trigger, output.attachments) else null
 }
-data class GroupResponder(val member: GroupMember, val draft: String = "", val compacting: Boolean = false,
+data class GroupResponder(val member: GroupMember, val compacting: Boolean = false,
                           val uploadPercent: Int? = null)
 data class GroupActivity(
     val responders: List<GroupResponder> = emptyList(),
@@ -31,6 +31,8 @@ data class GroupActivity(
     val error: String? = null,
     val canReconnect: Boolean = false,
     val admitting: Boolean = false,
+    val managing: Boolean = false,
+    val syncError: String? = null,
 ) {
     val canStop: Boolean get() = admitting || responders.isNotEmpty() || waiting.isNotEmpty() || canReconnect
 }
@@ -69,7 +71,8 @@ class GroupChat internal constructor(
     private val host: GenerationHost,
     private val messages: UiMessages,
     private val importer: AttachmentImporter,
-    private val local: suspend (GroupInput, PendingGroupRun, ApprovalRequester, (String) -> Unit, (Boolean) -> Unit) -> GroupOutput,
+    private val local: suspend (GroupInput, PendingGroupRun, ApprovalRequester, () -> Unit, (Boolean) -> Unit) -> GroupOutput,
+    private val localContext: suspend (GroupTurn, Boolean) -> com.henry.dalapp.host.HostContext,
 ) {
     private val store = repo.groups
     private val remote = RemoteGroup(fleet, store)
@@ -86,6 +89,39 @@ class GroupChat internal constructor(
     private var creating = false
 
     init {
+        scope.launch {
+            val online = fleet.devices.map { devices ->
+                devices.values.filter { it.online && it.paired }.mapTo(hashSetOf()) { it.serverId }
+            }.distinctUntilChanged()
+            val renewal = flow {
+                var day = 0L
+                while (true) { emit(day++); delay(24L * 60 * 60 * 1000) }
+            }
+            // Only successful acknowledgements are cached. Reconnect and process restart query the VPS cursor.
+            val confirmed = mutableMapOf<Pair<String, HostedId>, Pair<String, Long>>()
+            combine(threads, online, renewal) { groups, servers, day -> Triple(groups, servers, day) }
+                .conflate().collect { (groups, servers, day) ->
+                    val keep = mutableSetOf<Pair<String, HostedId>>()
+                    for (thread in groups) {
+                        val targets = thread.profile.members.mapNotNull { HostedId.parse(it.id) }
+                        val cursor = thread.events.last().id to day
+                        val onlineTargets = targets.filter { it.server in servers }
+                        keep.addAll(onlineTargets.map { thread.id to it })
+                        val pending = onlineTargets.filter { confirmed[thread.id to it] != cursor }
+                        var incomplete = onlineTargets.size != targets.size
+                        if (pending.isNotEmpty()) try {
+                            for ((key, result) in remote.sync(thread, pending)) {
+                                if (result.isSuccess) confirmed[thread.id to key] = cursor else incomplete = true
+                            }
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { incomplete = true }
+                        if (threads.value.any { it.id == thread.id } && (incomplete || states.value[thread.id]?.syncError != null)) {
+                            change(thread.id) { it.copy(syncError = if (incomplete) "部分设备尚未同步最新群记录。连接原设备后可刷新成员上下文重试。" else null) }
+                        }
+                    }
+                    confirmed.keys.retainAll(keep)
+                }
+        }
         scope.launch {
             try {
                 for (run in store.pending()) if (run.groupId !in lanes) {
@@ -218,28 +254,59 @@ class GroupChat internal constructor(
 
     private fun edit(id: String, block: suspend (GroupThread) -> Unit) {
         if (id in lanes || id in sending || composers[id]?.importing == true || !editing.add(id)) return messages.toast("请等群内工作结束再修改。")
+        change(id) { it.copy(managing = true) }
         scope.launch {
             val release = generation.tryAcquireChatOperation("group:$id")
             try {
                 check(release != null)
                 if (store.pending().any { it.groupId == id }) throw GroupIssue(UNCONFIRMED_REPLY)
-                block(checkNotNull(store.get(id)))
+                val thread = checkNotNull(store.get(id))
+                remote.manage(thread) { block(thread) }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { messages.toast((e as? GroupIssue)?.reason ?: "未能修改群聊，请稍后重试。") }
-            finally { release?.invoke(); editing.remove(id) }
+            finally {
+                release?.invoke()
+                editing.remove(id)
+                if (id in states.value) change(id) { it.copy(managing = false) }
+            }
         }
     }
 
-    fun update(id: String, profile: GroupProfile) = edit(id) {
-        if (it.profile != profile) store.append(id, GroupEvent(profile = profile))
+    private suspend fun revoke(id: String, members: Collection<String>) {
+        for (key in members.distinct().mapNotNull { HostedId.parse(it) }) try { remote.delete(id, key) }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { throw GroupIssue("未能确认所有设备的清理结果。手机记录仍保留，部分设备可能已清理，请连接原设备后重试。") }
+    }
+
+    fun update(id: String, profile: GroupProfile) = edit(id) { thread ->
+        require(profile.isValid())
+        if (thread.profile != profile) {
+            revoke(id, thread.profile.members.map { it.id } - profile.members.map { it.id }.toSet())
+            store.append(id, GroupEvent(profile = profile))
+        }
+    }
+
+    private fun GroupThread.remoteOwners() = profile.members.map { it.id } + events.flatMap { it.mentions }
+
+    fun clear(id: String) = edit(id) { thread ->
+        val draft = composers[id]
+        draft?.sending = true
+        try {
+            draft?.work?.join()
+            if (draft?.saveFailed == true) throw GroupIssue("请先保存草稿再清空群记录。")
+            revoke(id, thread.remoteOwners())
+            store.clear(id, thread.events.last().id)
+            if (draft != null) {
+                draft.persisted = draft.persisted.copy(replyTo = null)
+                draft.apply(draft.value.copy(replyTo = null))
+            }
+            change(id) { GroupActivity(managing = true) }
+            messages.toast("群记录已清空，群资料和草稿已保留。")
+        } finally { draft?.sending = false }
     }
 
     fun delete(id: String, onDeleted: () -> Unit) = edit(id) { thread ->
-        // Only members who were called could own remote work, including members who since left.
-        val targets = thread.events.flatMap { it.mentions }.distinct().mapNotNull { HostedId.parse(it) }
-        for (key in targets) try { remote.delete(id, key) }
-        catch (e: CancellationException) { throw e }
-        catch (_: Exception) { throw GroupIssue("未能清除服务器工作记录，群聊仍保留。请连接原设备后重试。") }
+        revoke(id, thread.remoteOwners())
         store.delete(id)
         composers.remove(id)?.let { draft ->
             draft.disposed = true
@@ -250,8 +317,84 @@ class GroupChat internal constructor(
         onDeleted()
     }
 
-    internal fun send(draft: GroupComposer, mentions: List<String>, replyTo: String?,
-                      authorizedRemotes: Set<String>, onSent: () -> Unit) {
+    internal suspend fun loadMemberContext(thread: GroupThread, member: GroupMember, allowRemote: Boolean): GroupMemberContext? {
+        if (!allowRemote && HostedId.parse(member.id) != null) return null
+        return inspect(thread, member, compact = false)
+    }
+
+    internal suspend fun compactMemberContext(thread: GroupThread, member: GroupMember): GroupMemberContext? =
+        scope.async { inspect(thread, member, compact = true) }.await()
+
+    private suspend fun inspect(thread: GroupThread, member: GroupMember, compact: Boolean): GroupMemberContext? {
+        val id = thread.id
+        val owner = "group:$id"
+        if (id in editing || id in lanes || id in sending || member !in thread.profile.members) return null
+        val release = generation.tryAcquireChatOperation(owner) ?: return null
+        val free = generation.tryAcquireChatOperation(member.id)
+        if (free == null) { release(); return null }
+        if (compact) {
+            editing.add(id)
+            change(id) { it.copy(managing = true) }
+        }
+        var stopped = false
+        try {
+            if (store.pending().any { it.groupId == id }) throw GroupIssue(UNCONFIRMED_REPLY)
+            if (store.get(id)?.events?.lastOrNull()?.id != thread.events.last().id) throw GroupIssue("群记录已变化，请刷新。")
+            suspend fun read() = withContext(Dispatchers.Default) {
+                val key = HostedId.parse(member.id)
+                if (key == null) localContext(GroupTurn.idle(thread, member.id, remote = false), compact)
+                else remote.context(thread, key, compact)
+            }
+            val value = if (!compact) read() else {
+                var task: Job? = null
+                host.run(GenerationProgress(owner, GenerationPhase.COMPACTING), requestStop = {
+                    stopped = true
+                    task?.cancel(GenerationStopped())
+                }) {
+                    coroutineScope {
+                        task = currentCoroutineContext().job
+                        if (stopped) throw GenerationStopped()
+                        read()
+                    }
+                }
+            }
+            return GroupMemberContext(value.estimate, value.limit, value.trigger, value.lastInput, value.reported,
+                value.canCompact, value.summary, cache = value.cache, compactions = value.compactions)
+        } catch (e: GenerationStopped) {
+            currentCoroutineContext().ensureActive()
+            return null
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            if (compact) messages.toast(when (e) {
+                is GroupIssue -> e.reason
+                is CompactionFailure -> e.reason
+                else -> "未能确认压缩结果，请先刷新核对。"
+            })
+            return null
+        } finally {
+            try {
+                if (compact) withContext(NonCancellable) {
+                    try {
+                        if (stopped) for (run in store.stopPending(id)) {
+                            remote.await(run, {}, false) { false }
+                            store.forget(run.runId)
+                        }
+                        if (store.pending().any { it.groupId == id }) change(id) { it.copy(error = UNCONFIRMED_REPLY, canReconnect = true) }
+                    } catch (_: Exception) { change(id) { it.copy(error = UNCONFIRMED_REPLY, canReconnect = true) } }
+                }
+            } finally {
+                free()
+                release()
+                if (compact) {
+                    editing.remove(id)
+                    change(id) { it.copy(managing = false) }
+                }
+            }
+        }
+    }
+
+    internal fun send(draft: GroupComposer, mentions: List<String>,
+                      authorizedRemotes: Set<String>) {
         val id = draft.groupId
         if (!draft.canEdit || draft.importing || id in editing || id in sending) return
         val snapshot = draft.value
@@ -259,7 +402,7 @@ class GroupChat internal constructor(
             mentions.filter { HostedId.parse(it) != null }.toSet()
         // A queued round must never infer consent from the current UI, a later roster or an assistant reply.
         if (authorizedRemotes != expectedRemotes) return
-        val event = GroupEvent(text = snapshot.text.trim(), mentions = mentions.distinct(), replyTo = replyTo,
+        val event = GroupEvent(text = snapshot.text.trim(), mentions = mentions.distinct(),
             attachments = snapshot.attachments, remoteAttachmentRecipients = authorizedRemotes.toList())
         if (event.text.isBlank() && event.mentions.isEmpty() && event.attachments.isEmpty()) return
         val admission = GroupSendAdmission().also { sending[id] = it }
@@ -297,7 +440,6 @@ class GroupChat internal constructor(
                         }
                     },
                 )
-                onSent()
             } finally {
                 sending.remove(id)
                 draft.sending = false
@@ -512,7 +654,6 @@ class GroupChat internal constructor(
             }
             val release = generation.tryAcquireChatOperation(sender.id) ?: throw GroupIssue("正在忙，请稍后再点名。")
             try {
-                val draft: (String) -> Unit = { text -> update(sender.id) { it.copy(draft = text) } }
                 val hosted = HostedId.parse(sender.id) != null
                 val run = prior ?: if (hosted) remote.start(input) { sent, total ->
                     update(sender.id) { it.copy(uploadPercent = if (total > 0) (sent * 100 / total).toInt() else null) }
@@ -522,13 +663,24 @@ class GroupChat internal constructor(
                     val media = checkNotNull(GroupTurn(input).recoverMedia(store.work(id, sender.id)))
                     return confirmGroupMedia(media, input.triggerId) { ask(sender, it) }
                 }
+                var notified = false
+                fun reportOversizedProgress() {
+                    if (notified) return
+                    notified = true
+                    val notice = "${sender.name} 的进度消息过长，未发到群里。"
+                    change(id) { it.copy(error = listOfNotNull(it.error, notice).joinToString("\n")) }
+                }
                 val output = when {
-                    hosted -> remote.await(run, draft, sharedChannel = sharedChannel) { ask(sender, it) }
+                    hosted -> remote.await(run, { update ->
+                        val progress = update.bounded()
+                        if (progress.text == null) reportOversizedProgress()
+                        else store.append(id, progress.event(sender, input.triggerId))
+                    }, sharedChannel = sharedChannel) { ask(sender, it) }
                     prior != null -> recover()
                     else -> {
                         if (pending().any { it.memberId == sender.id }) throw GroupIssue("请先核对上一次回复。")
                         try {
-                            local(input, run, approvals(sender), draft) { active ->
+                            local(input, run, approvals(sender), ::reportOversizedProgress) { active ->
                                 update(sender.id) { it.copy(compacting = active) }
                                 progress()
                             }

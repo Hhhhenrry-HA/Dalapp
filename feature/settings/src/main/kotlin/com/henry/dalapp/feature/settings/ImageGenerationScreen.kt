@@ -71,6 +71,10 @@ fun ImageGenerationScreen(
         onDispose { setup.cancelDraw() }
     }
 
+    DisposableEffect(setup, img.provider, img.baseUrl, img.apiKey) {
+        onDispose { setup.closeModels() }
+    }
+
     fun editProfile(change: (ImageGenProviderProfile) -> ImageGenProviderProfile) =
         onUpdate { it.updateProfile(img.provider, change) }
 
@@ -171,7 +175,10 @@ private fun ProviderFields(
                 editProfile { it.copy(model = v) }
             }
             ChoiceField("默认尺寸", img.size, sizeOptions(ImageGenChoices.NOVELAI_SIZES), custom = WxhCustom) { v -> editProfile { it.copy(size = v) } }
-            NumberField(
+            val medium = img.model.trim() == ImageGenChoices.NOVELAI_MEDIUM
+            if (medium) {
+                Hint("此模型固定使用 ${ImageGenChoices.MEDIUM_STEPS} 步和 ${samplerLabel(ImageGenChoices.MEDIUM_SAMPLER)} 采样器。")
+            } else NumberField(
                 label = "步数",
                 value = img.novelAiSteps,
                 rangeHint = "请输入 1–50 的整数",
@@ -185,13 +192,14 @@ private fun ProviderFields(
                 keyboardType = KeyboardType.Decimal,
                 parse = { s -> s.trim().toDoubleOrNull()?.takeIf { d -> d.isFinite() && d in 0.0..20.0 } },
             ) { d -> onUpdate { it.copy(novelAiScale = d) } }
-            ChoiceField("采样器", img.novelAiSampler, ImageGenChoices.NOVELAI_SAMPLERS.map { it to samplerLabel(it) }, custom = TextCustom) { v ->
+            if (!medium) ChoiceField("采样器", img.novelAiSampler, ImageGenChoices.NOVELAI_SAMPLERS.map { it to samplerLabel(it) }, custom = TextCustom) { v ->
                 onUpdate { it.copy(novelAiSampler = v) }
             }
             ChoiceField("调度器", img.novelAiScheduler, ImageGenChoices.NOVELAI_SCHEDULERS.map { it to schedulerLabel(it) }, custom = TextCustom) { v ->
                 onUpdate { it.copy(novelAiScheduler = v) }
             }
             Endpoint("接口地址")
+            Hint("可以填反代基础地址或完整的生图地址。留空使用 NovelAI 官方服务。")
         }
 
         ImageGenProvider.COMFLY -> {
@@ -556,14 +564,14 @@ private fun schedulerLabel(id: String) = when (id) {
 }
 
 /**
- * 默认输出格式。PNG 存为空值，不随请求发送（不支持该字段的旧模型也能用）；
+ * 默认交给服务端，只有明确选择格式时才发送；
  * 动图仍由对话中明确要求 gif 时才生成，不作为默认值。
  */
 @Composable
 private fun FormatField(value: String, onChange: (String) -> Unit) {
     ChoiceField(
         "输出格式",
-        value.takeUnless { it == "png" }.orEmpty(),
-        listOf("" to "PNG（默认，支持透明）", "jpeg" to "JPEG（体积小，不支持透明）", "webp" to "WebP（体积小，支持透明）"),
+        value,
+        listOf("" to "由服务决定", "png" to "PNG（支持透明）", "jpeg" to "JPEG（体积小，不支持透明）", "webp" to "WebP（体积小，支持透明）"),
     ) { v -> onChange(v) }
 }

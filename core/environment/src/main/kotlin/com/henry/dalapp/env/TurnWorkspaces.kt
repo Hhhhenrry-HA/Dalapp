@@ -9,7 +9,10 @@ import com.henry.dalapp.agent.ToolWorkspace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
+import java.util.concurrent.ConcurrentHashMap
 
 const val LOCAL_WORKSPACE_ID = "local"
 
@@ -30,6 +33,7 @@ class TurnWorkspaces(
     private val phone: WorkspacePort,
     private val defaultId: String?,
     remotes: List<RemoteTarget>,
+    private val commands: CommandSession = CommandSession(),
 ) {
     private val targets = remotes.sortedBy { it.id }.associateBy { it.id }
     private val names = buildMap {
@@ -62,19 +66,27 @@ class TurnWorkspaces(
         // The Android application UID can see every assistant. A working directory is not a sandbox.
         val local = phone.createTools(memory, images, shared).associateBy { it.definition.name }
         // Each target has exactly one set of read observations for this registry, including read_image.
-        val opened = mutableMapOf(LOCAL_WORKSPACE_ID to local)
+        val opened = ConcurrentHashMap<String, Map<String, AgentTool>>().apply { put(LOCAL_WORKSPACE_ID, local) }
+        val opening = targets.mapValues { Mutex() }
         suspend fun resolve(id: String): Map<String, AgentTool>? {
             opened[id]?.let { return it }
-            val endpoint = targets[id]?.open?.invoke() ?: return null
-            val status = endpoint.workspace.status
-            if (status.id != id || status.kind != EnvironmentKind.SSH_REMOTE) return null
-            return (endpoint.workspace.createTools(null, images) + createShellAgentTool(endpoint.shell))
-                .associateBy { it.definition.name }.also { opened[id] = it }
+            val target = targets[id] ?: return null
+            return opening.getValue(id).withLock {
+                opened[id]?.let { return@withLock it }
+                val endpoint = target.open() ?: return@withLock null
+                val status = endpoint.workspace.status
+                if (status.id != id || status.kind != EnvironmentKind.SSH_REMOTE) return@withLock null
+                (endpoint.workspace.createTools(null, images, commands = commands) + createCommandTools(endpoint.shell, commands, id))
+                    .associateBy { it.definition.name }.also { opened[id] = it }
+            }
         }
-        val catalog = local.values.map { it.definition } + listOfNotNull(shellDefinition.takeIf { targets.isNotEmpty() })
+        val catalog = local.values.map { it.definition } + if (targets.isEmpty()) emptyList() else commandDefinitions
         return catalog.map { source ->
             object : AgentTool {
                 override val definition = source.withWorkspace(memory != null || shared != null)
+                override val turnWork = commands.takeIf { source in commandDefinitions }
+                override fun supportsParallelExecution(arguments: JsonObject): Boolean =
+                    source.name == SHELL_OUTPUT || local[source.name]?.supportsParallelExecution(JsonObject(arguments - "workspace")) == true
                 override suspend fun execute(arguments: JsonObject) = prepare(arguments).invoke()
 
                 private val fileScope = "scope" in source.parametersSchema.getValue("properties").jsonObject
@@ -82,7 +94,7 @@ class TurnWorkspaces(
                 override fun workspaceFor(arguments: JsonObject): ToolWorkspace? {
                     if ("scope" in arguments && (!fileScope || arguments["scope"].patchString() != WORKSPACE_SCOPE)) return null
                     val id = (if ("workspace" in arguments) arguments["workspace"].patchString() else defaultId) ?: return null
-                    if (source.name == ToolNames.SHELL && id !in targets) return null
+                    if (source in commandDefinitions && id !in targets) return null
                     return publicTarget(id)
                 }
 
@@ -111,7 +123,7 @@ class TurnWorkspaces(
                             put("workspace", route.id)
                             put("workspaceName", targets[route.id]?.approvalLabel ?: route.name)
                         }
-                        PreparedTool(preview) {
+                        PreparedTool(preview, prepared.requiresExplicitApproval) {
                             try {
                                 prepared().atTarget(target)
                             } catch (e: Exception) {
@@ -128,7 +140,7 @@ class TurnWorkspaces(
 
     private fun ToolDefinition.withWorkspace(memory: Boolean): ToolDefinition {
         val properties = parametersSchema.getValue("properties").jsonObject
-        val shell = name == ToolNames.SHELL
+        val shell = this in commandDefinitions
         val needsTarget = shell && (defaultId == null || defaultId !in targets)
         val parameter = buildJsonObject {
             if (shell) put("enum", JsonArray(targets.keys.map(::JsonPrimitive)))

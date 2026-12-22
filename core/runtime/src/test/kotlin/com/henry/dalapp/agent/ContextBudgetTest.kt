@@ -131,22 +131,52 @@ class ContextBudgetTest {
         assertTrue(model.requests.any { it.messages.single().content.contains("文") })
     }
 
-    @Test fun autoCompactionDoesNotArchiveAnUnseenWorkspaceImageBatch() = runTest {
-        val model = Model { "earlier work" }
-        val run = ContextCompactor(model).newRun(80, auxiliary, {}, {})
-        val question = user("look at the workspace image")
-        val calls = listOf(ToolCall("photo", READ_IMAGE_TOOL_NAME, "{}"), ToolCall("files", "list_dir", "{}"))
-        val image = MessageAttachment(name = "snap.png", mimeType = "image/png", localPath = "/private/snap.png", kind = AttachmentKind.IMAGE)
-        val batch = listOf(answer("").copy(toolCalls = calls)) + calls.map { call ->
-            AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name, content = "{}",
-                toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = if (call.name == READ_IMAGE_TOOL_NAME) listOf(image) else emptyList())
+    @Test fun autoCompactionDoesNotArchiveAnUnseenImageEvidenceBatch() = runTest {
+        for (tool in listOf(READ_IMAGE_TOOL_NAME, BROWSER_CAPTURE_TOOL_NAME)) {
+            val model = Model { "earlier work" }
+            val run = ContextCompactor(model).newRun(80, auxiliary, {}, {})
+            val question = user("look at the image")
+            val calls = listOf(ToolCall("old-photo", tool, "{}"), ToolCall("new-photo", tool, "{}"), ToolCall("files", "list_dir", "{}"))
+            val image = MessageAttachment(name = "snap.png", mimeType = "image/png", localPath = "/private/snap.png",
+                kind = AttachmentKind.IMAGE, sizeBytes = 11L * 1024 * 1024, contentSource = { error("Budgeting does not load bytes") })
+            val batch = listOf(answer("").copy(toolCalls = calls)) + calls.map { call ->
+                AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name, content = "{}",
+                    toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = if (call.name == tool) listOf(image) else emptyList())
+            }
+            val smallWindow = main.copy(contextLength = 2600)
+            val current = LlmChatRequest(smallWindow, "system", listOf(question) + batch)
+            requireContextFits(current)
+            assertNull(run.prepare(current))
+            assertTrue(model.requests.isEmpty())
+
+            val history = previous + current.messages
+            val full = current.copy(messages = history)
+            val marker = checkNotNull(run.prepare(full))
+            assertTrue(marker.compaction?.applied == true)
+            val compacted = full.copy(messages = history + marker)
+            assertEquals(ContextTokens.estimate(compacted), marker.compaction?.after)
+            requireContextFits(compacted)
+            assertEquals(batch, HistoryProjector.projectForModel(compacted.messages).takeLast(batch.size))
+            assertTrue(model.requests.none { summary -> summary.messages.any { it.attachments.isNotEmpty() } })
         }
-        val history = previous + question + batch
-        val marker = checkNotNull(run.prepare(request(history)))
-        assertTrue(marker.compaction?.applied == true)
-        val replay = HistoryProjector.projectForModel(history + marker)
-        assertEquals(batch, replay.takeLast(batch.size))
-        assertTrue(model.requests.none { summary -> summary.messages.any { it.attachments.isNotEmpty() } })
+    }
+
+    @Test fun aFittingRequestIsNotRejectedWhenCompactionWouldAdmitMoreImages() = runTest {
+        val image = MessageAttachment(name = "input.png", mimeType = "image/png", localPath = "/private/input.png",
+            kind = AttachmentKind.IMAGE, sizeBytes = MessageAttachment.MAX_BYTES)
+        val inputs = listOf(user("earlier").copy(attachments = listOf(image)), answer("文".repeat(700)), user("inspect"))
+        val call = ToolCall("photo", BROWSER_CAPTURE_TOOL_NAME, "{}")
+        val captured = image.copy(name = "frame.png", sizeBytes = 1024L * 1024)
+        val batch = listOf(answer("").copy(toolCalls = listOf(call)), AgentMessage(role = MessageRole.TOOL,
+            toolCallId = call.id, toolStatus = ToolOutcomeStatus.SUCCEEDED, content = "{}", attachments = listOf(captured, captured)))
+        val original = request(inputs + batch)
+        val cost = ContextTokens.estimate(original)
+        val constrained = original.copy(preset = main.copy(contextLength = cost + main.maxOutputTokens))
+        assertTrue(cost > ContextBudget.trigger(constrained.preset, 70))
+        assertTrue(ContextTokens.estimate(constrained.copy(messages = inputs.takeLast(1) + batch)) > cost)
+        val model = Model { error("The fitting original request does not need a summary") }
+        assertNull(ContextCompactor(model).newRun(70, auxiliary, {}, {}).prepare(constrained))
+        assertTrue(model.requests.isEmpty())
     }
 
     @Test fun unhelpfulSummaryHasNoEffectAndSameRunDoesNotBuyItTwice() = runTest {

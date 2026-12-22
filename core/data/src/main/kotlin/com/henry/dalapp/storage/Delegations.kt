@@ -154,9 +154,6 @@ internal interface DelegationDao {
     """)
     suspend fun undeliveredResults(owner: String, active: List<DelegationStatus>, resultPrefix: String): List<DelegationRow>
 
-    @Query("SELECT COUNT(*) FROM delegations WHERE imagesJson LIKE '%' || :fileName || '%'")
-    suspend fun countImageReferences(fileName: String): Int
-
     @Query("DELETE FROM delegations WHERE ownerId=:owner AND id=:id")
     suspend fun remove(owner: String, id: String)
 

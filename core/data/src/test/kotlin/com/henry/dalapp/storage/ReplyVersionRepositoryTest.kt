@@ -284,6 +284,46 @@ class ReplyVersionRepositoryTest {
     }
 
     @Test
+    fun coldOpenOnlyReclaimsGeneratedMediaWithoutAnyDurableOwner() = runTest {
+        val owner = repo.ensureAssistant()
+        val snapshots = com.henry.dalapp.media.WorkspaceImageSnapshot(repo.attachmentStore)
+        fun generate() = snapshots.saveDocument("note.pdf", "application/pdf", byteArrayOf(1, 2, 3))
+        val lost = generate()
+        val archived = generate()
+        val live = generate()
+        val groupOnly = generate()
+        val unsent = generate()
+        val question = user("question")
+        saveQuestion(owner, question)
+        val old = answer("first").copy(attachments = listOf(archived))
+        repo.commitReply(owner, old)
+        checkNotNull(repo.beginRegeneration(owner, question.id, old.id))
+        repo.commitReply(owner, answer("replacement").copy(attachments = listOf(live)))
+        val group = repo.groups.create(GroupProfile("Team", listOf(GroupMember(owner, "Owner", "Phone"))))
+        repo.groups.append(group, GroupEvent(text = "group", attachments = listOf(groupOnly)))
+        repo.saveDraft(LocalDraft(owner, "draft", listOf(unsent)))
+        val handoff = snapshots.saveGeneratedImage("handoff.png", "image/png", byteArrayOf(4, 5, 6))
+        val target = repo.createAssistant("Receiver")
+        val card = Delegation(java.util.UUID.randomUUID().toString(), owner, target, "Receiver", "Check", DelegationStatus.QUEUED)
+        repo.delegations.recover()
+        repo.appendMessage(owner, delegationBatch(card))
+        repo.appendMessage(owner, card.testReceipt(), card)
+        assertTrue(repo.delegations.finish(card.id, DelegationStatus.SUCCEEDED, "done", listOf(handoff)))
+        val other = repo.attachmentStore.fileFor("media-not-generated.pdf").apply { writeText("keep") }
+        val directory = repo.attachmentStore.fileFor("media-1234.pdf").apply { mkdir() }
+        // Simulate losing the entire in-memory pending set, including files just committed.
+        val next = repository(db, context.cacheDir.resolve("original"))
+        next.openStorage()
+        assertFalse(File(lost.localPath).exists())
+        for (file in listOf(archived, live, groupOnly, unsent, handoff)) assertTrue(File(file.localPath).isFile)
+        val pending = generate()
+        next.openStorage()
+        assertTrue(File(pending.localPath).isFile)
+        assertTrue(other.isFile)
+        assertTrue(directory.isDirectory)
+    }
+
+    @Test
     fun failedClearFileRemovalIsRetriedOnOpenWithoutTouchingOtherFiles() = runTest {
         val root = context.cacheDir.resolve("clear-recovery")
         val (owner, orphan) = LocalDatabases.build(context).use { stores ->

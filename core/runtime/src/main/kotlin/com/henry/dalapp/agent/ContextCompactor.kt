@@ -85,9 +85,13 @@ class CompactionRun internal constructor(
             if (!manual && before <= trigger) return@withContext unchanged()
             val current = HistoryProjector.currentCheckpoint(history)
             val records = HistoryProjector.activeSlice(all, main).filter(HistoryProjector::isRecord)
-            val range = CompactionRange(records, main, retainLatestWorkspaceImageBatch = !manual && pending == null)
+            val range = CompactionRange(records, main, retainLatestWorkspaceImageBatch = !manual && pending == null,
+                pendingTail = pendingTail, hasTools = request.tools.isNotEmpty())
             val fixed = count(range.pinned)
-            checkFits(range.imageBatchStart?.let { count(range.pinned + records.drop(it)) } ?: fixed)
+            val protectedCost = range.imageBatchStart?.let { count(range.pinned + records.drop(it)) } ?: fixed
+            // Archiving a required image can free byte budget and admit optional images to the compacted request.
+            if (range.imageBatchStart != null && protectedCost > limit && before <= limit) return@withContext unchanged()
+            checkFits(protectedCost)
             val memoryRoom = if (before > limit && current != null) (before - count(records)).coerceAtLeast(0) else 0
             val claude = main.provider == ProviderType.ANTHROPIC && !main.model.contains("deepseek", true)
             var cut = if (manual) CompactionRange.Cut(range.priorEnd, 0)

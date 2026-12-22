@@ -31,13 +31,13 @@ class ImageGenCancellationTest {
             ImageGenProvider.OPENAI to "/images/generations",
             ImageGenProvider.GPT_RESPONSES to "/responses",
             ImageGenProvider.GEMINI to "/v1beta/models/fixture:generateContent",
-            ImageGenProvider.NOVELAI to "/",
+            ImageGenProvider.NOVELAI to "/ai/generate-image-stream",
             ImageGenProvider.COMFLY to "/prompt",
         )) assertCancelled(provider, path, stallBody = false)
     }
 
     @Test fun cancellationReachesStreamingBodiesPollsAndImageDownloads() = runBlocking {
-        assertCancelled(ImageGenProvider.NOVELAI, "/", stallBody = true)
+        assertCancelled(ImageGenProvider.NOVELAI, "/ai/generate-image-stream", stallBody = true)
         assertCancelled(ImageGenProvider.COMFLY, "/history", stallBody = true)
         assertCancelled(ImageGenProvider.COMFLY, "/view", stallBody = true)
         assertCancelled(ImageGenProvider.OPENAI, "/generated-image", stallBody = true)
@@ -90,9 +90,9 @@ class ImageGenCancellationTest {
                 error("A cancelled request must not save a file")
             })
             val config = ImageGenConfig(provider = provider, baseUrl = base,
-                apiKey = if (provider == ImageGenProvider.COMFLY) "fixture:password" else "fixture", model = "fixture",
+                apiKey = if (provider == ImageGenProvider.COMFLY) "fixture:password" else "fixture", model = if (provider == ImageGenProvider.NOVELAI) provider.defaultModel else "fixture",
                 comflyWorkflowJson = """{"1":{"inputs":{"text":""}},"3":{"inputs":{"seed":1}},
-                    "4":{"inputs":{"width":512,"height":512}},"5":{"inputs":{}}}""")
+                    "2":{"inputs":{"text":""}},"4":{"inputs":{"width":512,"height":512}},"5":{"inputs":{"images":["3",0]}}}""")
             val generation = launch { generator.generate(config, "fixture prompt") }
             val call = withTimeout(5_000) { waiting.await() }
             withTimeout(5_000) { generation.cancelAndJoin() }

@@ -80,9 +80,12 @@ class DirectLlmClient(
         }
     }
 
-    override suspend fun fetchModels(preset: ModelPreset): List<String> = withContext(Dispatchers.IO) {
+    override suspend fun fetchModels(preset: ModelPreset): List<String> = fetchModels(preset, exactApiBase = false)
+
+    /** An explicit API base already includes any version chosen by its provider. */
+    suspend fun fetchModels(preset: ModelPreset, exactApiBase: Boolean): List<String> = withContext(Dispatchers.IO) {
         try {
-            fetchModelPages(preset)
+            fetchModelPages(preset, exactApiBase)
         } catch (e: CancellationException) {
             throw e
         } catch (e: ModelListException) {
@@ -98,10 +101,10 @@ class DirectLlmClient(
         }
     }
 
-    private fun fetchModelPages(preset: ModelPreset): List<String> {
+    private fun fetchModelPages(preset: ModelPreset, exactApiBase: Boolean): List<String> {
         val bearer = preset.modelListAuth == ModelListAuth.BEARER || preset.provider.nativeModelListAuthLabel == null
         val base = preset.baseUrl.ifBlank { preset.provider.defaultBaseUrl }
-        val url = when (preset.provider) {
+        val url = if (exactApiBase) base.toHttpUrl().newBuilder().addPathSegment("models").build() else when (preset.provider) {
             ProviderType.OPENAI_COMPATIBLE, ProviderType.OPENAI_RESPONSES -> "${ProviderEndpoints.openAiBase(base)}/models"
             ProviderType.ANTHROPIC -> AnthropicAdapter.modelListUrl(preset)
             // Bearer 中转按 OpenAI 形态暴露模型列表（/v1/models）；原生 Google 用 /v1beta/models。

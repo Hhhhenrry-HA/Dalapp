@@ -57,7 +57,7 @@
     <string name="deliver_prelude_expand">展开交付前审阅记录</string>
     <string name="deliver_prelude_collapse">收起交付前审阅记录</string>
     <string name="tool_other">工具调用</string>
-    <string name="tool_pending">准备中</string>
+    <string name="tool_pending">等待结果</string>
     <string name="tool_waiting">等待确认</string>
     <string name="tool_running">执行中</string>
     <string name="tool_complete">已完成</string>

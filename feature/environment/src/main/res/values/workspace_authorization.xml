@@ -6,6 +6,11 @@
     <string name="devices_ssh_empty">添加服务器后，可以管理连接、打开文件和终端，或安装 Dalapp 后端。</string>
     <string name="devices_add_ssh">添加服务器</string>
     <string name="devices_dsh">DSH 网页连接</string>
+    <string name="devices_lan_title">允许访问局域网设备？</string>
+    <string name="devices_lan_reason">连接 %1$s 需要「附近的设备」权限。允许后会自动继续连接。</string>
+    <string name="devices_lan_denied">Dalapp 还不能访问 %1$s。请在应用权限中允许「附近的设备」，返回后会自动继续连接。</string>
+    <string name="devices_lan_continue">继续</string>
+    <string name="devices_lan_settings">打开应用设置</string>
     <string name="devices_files">文件</string>
     <string name="devices_terminal">终端</string>
     <string name="devices_back">返回</string>

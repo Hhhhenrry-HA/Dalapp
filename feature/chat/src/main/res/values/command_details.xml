@@ -1,0 +1,25 @@
+<resources>
+    <string name="command_read">读取命令输出</string>
+    <string name="command_stop">停止命令</string>
+    <string name="command_wait">前台等待 %1$d 毫秒，之后命令可在本轮继续运行</string>
+    <string name="command_id">命令编号</string>
+    <string name="command_state">命令状态</string>
+    <string name="command_running">返回时仍在运行</string>
+    <string name="command_termination_confirmed">已确认命令结束</string>
+    <string name="command_output_read">已读取输出</string>
+    <string name="command_busy">同一工作区的命令尚未结束，本次操作未执行。</string>
+    <string name="command_delivery_pending">还有命令尚未取得结果，本次答复未交付。请先核对命令记录。</string>
+    <string name="command_exited">已退出</string>
+    <string name="command_start_failed">启动失败</string>
+    <string name="command_total">共计字节</string>
+    <string name="command_omitted">预览省略字节</string>
+    <string name="command_stored">保留字节</string>
+    <string name="command_skipped">无法回读的字节</string>
+    <string name="command_stdout_info">标准输出详情</string>
+    <string name="command_stderr_info">错误输出详情</string>
+    <string name="command_offset">起始字节</string>
+    <string name="command_next_offset">下次读取位置</string>
+    <string name="command_stream">输出类型</string>
+    <string name="command_limit">读取字节上限</string>
+    <string name="command_wait_label">等待时间（毫秒）</string>
+</resources>

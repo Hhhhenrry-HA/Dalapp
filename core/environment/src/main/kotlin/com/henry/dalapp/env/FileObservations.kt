@@ -34,6 +34,7 @@ internal data class FileVersion(val entry: FileEntry?, val digest: String? = nul
 
 /** One instance per scope and run. Reads in another run never grant permission to overwrite a stale file. */
 internal class RunFiles(val space: FileSpace) {
+    private val observations = Any()
     private val seen = mutableMapOf<String, FileVersion>()
     private val directories = mutableMapOf<String, MutableSet<String>>()
     private val texts = linkedMapOf<String, String>()
@@ -43,11 +44,10 @@ internal class RunFiles(val space: FileSpace) {
         retainedChars -= texts.remove(path)?.length ?: 0
     }
 
-    private fun observe(path: String, entry: FileEntry?, bytes: ByteArray? = null, keepText: Boolean = false) {
+    private fun observe(path: String, entry: FileEntry?, digest: String? = null, text: String? = null) {
         discard(path)
-        seen[path] = FileVersion(entry, bytes?.fingerprint())
-        if (keepText && bytes != null && bytes.size <= MAX_RETAINED && 0.toByte() !in bytes) {
-            val text = bytes.decodeToString()
+        seen[path] = FileVersion(entry, digest)
+        if (text != null) {
             while (retainedChars + text.length > MAX_RETAINED) discard(texts.keys.first())
             texts[path] = text
             retainedChars += text.length
@@ -89,23 +89,34 @@ internal class RunFiles(val space: FileSpace) {
         val explicit = name == ToolNames.READ || name == ToolNames.LS
         val metadata = mutableMapOf<String, FileEntry>()
         val hashes = mutableMapOf<String, String>()
-        var readBytes: ByteArray? = null
+        var readVersion: FileVersion? = null
+        var readText: String? = null
         val access = object : FileAccess by space.view {
             override suspend fun stat(path: String): FileEntry? = space.view.stat(path)?.also { metadata[path] = it }
             override suspend fun list(path: String): List<FileEntry> = space.view.list(path).also { entries ->
                 for (item in entries) metadata[item.path] = item
             }
-            override suspend fun read(path: String): ByteArray = space.view.read(path).also {
-                if (explicit) readBytes = it else hashes[path] = it.fingerprint()
-            }
         }
-        val data = lookup(name, args, access)
+        val data = lookup(name, args, access) { entry, bytes, text ->
+            val digest = bytes.fingerprint()
+            if (explicit) {
+                readVersion = FileVersion(entry, digest)
+                if (bytes.size <= MAX_RETAINED) readText = text
+            } else hashes[entry.path] = digest
+        }
+        currentCoroutineContext().ensureActive()
+        synchronized(observations) { recordQuery(data, explicit, metadata, hashes, readVersion, readText) }
+        return data
+    }
+
+    private fun recordQuery(data: JsonObject, explicit: Boolean, metadata: Map<String, FileEntry>,
+                            hashes: Map<String, String>, version: FileVersion?, text: String?) {
         val path = data["path"].patchString()
         if (data["ok"] != JsonPrimitive(true)) {
             if (explicit && path != null && data["error"].patchString() in setOf("file_not_found", "directory_not_found")) {
                 observe(path, null)
             }
-            return data
+            return
         }
         val returned = (data["items"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.get("path").patchString() }
         if (path != null && data["type"].patchString() == "directory") {
@@ -118,21 +129,21 @@ internal class RunFiles(val space: FileSpace) {
         for (item in returned.distinct()) {
             if (seen[item]?.digest == null) seen[item] = FileVersion(metadata[item], hashes[item])
         }
-        val bytes = readBytes ?: return data
-        if (path == null) return data
-        val version = FileVersion(metadata[path], bytes.fingerprint())
+        if (version == null || path == null) return
+        val fingerprint = checkNotNull(version.digest)
         if (!changed(path, version) || data["truncated"] == JsonPrimitive(false)) {
-            observe(path, version.entry, bytes, true)
+            observe(path, version.entry, fingerprint, text)
         } else {
-            val digest = checkNotNull(version.digest)
-            val coverage = partial[path]?.takeIf { it.digest == digest } ?: Coverage(digest).also { partial[path] = it }
+            val coverage = partial[path]?.takeIf { it.digest == fingerprint }
+                ?: Coverage(fingerprint).also { partial[path] = it }
             coverage.record(data)
-            if (coverage.rows.nextClearBit(1) > data.getValue("totalLines").jsonPrimitive.int) observe(path, version.entry, bytes, true)
+            if (coverage.rows.nextClearBit(1) > data.getValue("totalLines").jsonPrimitive.int) {
+                observe(path, version.entry, fingerprint, text)
+            }
         }
-        return data
     }
 
-    fun observeImage(path: String, entry: FileEntry?, bytes: ByteArray) = observe(path, entry, bytes)
+    fun observeImage(path: String, entry: FileEntry?, bytes: ByteArray) = observe(path, entry, bytes.fingerprint())
 
     fun observedRows(path: String, current: String): java.util.BitSet? = partial[path]?.takeIf {
         current.encodeToByteArray().fingerprint() == it.digest
@@ -159,7 +170,8 @@ internal class RunFiles(val space: FileSpace) {
             }
             discard(path)
             val bytes = contents[path]
-            if (bytes != null) observe(path, version.entry, bytes, true)
+            if (bytes != null) observe(path, version.entry, bytes.fingerprint(),
+                bytes.takeIf { it.size <= MAX_RETAINED && 0.toByte() !in it }?.decodeToString())
             else seen[path] = version
         }
     }

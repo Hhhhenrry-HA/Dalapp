@@ -33,7 +33,6 @@
     <string name="speech_settings_voice_search_help">留空可查看推荐音色。</string>
     <string name="speech_settings_voice_empty">没有找到音色。试试其他关键词，或直接输入音色 ID。</string>
     <string name="speech_settings_voice_searching">正在查找音色…</string>
-    <string name="speech_settings_fish_key_required">填写 API 密钥后即可搜索音色。</string>
     <string name="speech_settings_auto_speak">自动朗读</string>
     <string name="speech_settings_auto_speak_help">助手完成回复后自动朗读。</string>
     <string name="speech_settings_rate">系统朗读速度</string>

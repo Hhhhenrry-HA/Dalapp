@@ -118,8 +118,6 @@ internal interface ReplyVersionDao {
     suspend fun messages(id: String): List<ReplyVersionMessageRow>
     @Query("SELECT COALESCE(MAX(position), -1) FROM reply_version_messages WHERE versionId = :id")
     suspend fun maxPosition(id: String): Int
-    @Query("SELECT COUNT(*) FROM reply_version_messages WHERE instr(payload, :filename) > 0")
-    suspend fun countAttachmentReferences(filename: String): Int
 }
 
 internal fun List<ReplyVersionEntry>.historyByQuestion(): Map<String, List<ReplyVersion>> =

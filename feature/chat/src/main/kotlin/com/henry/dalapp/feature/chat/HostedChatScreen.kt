@@ -771,7 +771,7 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
         val active = head.assistant.active ?: return
         if (active.id != req.runId || active.approvalId != req.approvalId || run.status == APPROVAL) return
         approvedSnapshot = req.runId to req.approvalId
-        pages = pages.copy(head = head.copy(assistant = head.assistant.copy(active = run)))
+        pages = pages.copy(head = head.copy(assistant = head.assistant.copy(active = run), toolActivity = null))
     }
 
     private suspend fun accept(item: HostedPending) {
@@ -874,7 +874,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
     }
     val pages = session.pages
     val assistant = session.assistant
-    val visibleDraft = pages.head?.draft?.takeUnless { pages.hasLater }
+    val visibleDraft = pages.visibleDraft(verified = session.verified && session.pending?.stopping != true)
     val snap = remember(pages.history) {
         HostedTranscript(pages.history.map { it.row }, pages.history.filter { it.hasAttachments }.mapTo(mutableSetOf()) { it.row.id })
     }
@@ -979,7 +979,10 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                             else Text(stringResource(R.string.hosted_chat_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                } else HostedMessages(session, snap, draft, run?.takeIf { it.taskId.isEmpty() && it.groupId.isEmpty() }, session.verified, onOpenRecipient, speech)
+                } else {
+                    val conversationRun = run?.takeIf { it.taskId.isEmpty() && it.groupId.isEmpty() && it.issuer.isEmpty() }
+                    HostedMessages(session, snap, draft, conversationRun, session.verified, onOpenRecipient, speech)
+                }
             }
             Column(Modifier.fillMaxWidth().padding(vertical = if (compact) 0.dp else 4.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1032,7 +1035,11 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
 @Composable
 private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscript, draft: HostedMessage?,
     run: HostRun?, verified: Boolean, onOpenRecipient: (String) -> Unit, speech: ChatSpeech) {
-    val timeline = rememberTranscript(snap.rows, draft?.row)
+    val toolPreview = draft?.row?.takeUnless { it.isStreaming }
+    val transcript = rememberTranscript(snap.rows, draft?.row?.takeIf { it.isStreaming })
+    val timeline = remember(transcript, toolPreview) {
+        if (toolPreview == null) transcript else transcript.withDraft(toolPreview, isolated = true)
+    }
     val rows = timeline.rows
     val canChange = session.manageable && session.pages.epoch.isNotEmpty()
     val question = remember(session.pages.replaceableQuestion, rows) { rows.singleOrNull { it.id == session.pages.replaceableQuestion } }
@@ -1050,6 +1057,9 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
     val audio = LocalVoiceMessages.current?.output
     val speakingId by speech.speakingId.collectAsStateWithLifecycle(initialValue = null)
     val pages = session.pages
+    val active = verified && run != null && session.pending?.stopping != true
+    val running = pages.runningTools(run, verified = active)
+    val waitingId = run?.takeIf { active && it.status == APPROVAL }?.approvalCall?.wireId()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var spokenThrough by remember(session) { mutableStateOf<Long?>(null) }
     LaunchedEffect(session, verified, pages.last, pages.hasLater, run, audio) {
@@ -1092,10 +1102,8 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                         if (row.id in pages.versionQuestions) LazyHostedVersionsButton(row.id, session::exchangeHistory, onOpenRecipient)
                     }
                     MessageRole.ASSISTANT, MessageRole.TOOL -> {
-                        val active = verified && run != null
-                        val waitingId = run?.approvalCall?.id
-                        val activity = remember(timeline.activityKey(row.id), row.id, active, waitingId) {
-                            timeline.activity(row, active, runningId = null, waitingId = waitingId)
+                        val activity = remember(timeline.activityKey(row.id), row.id, active, running, waitingId) {
+                            timeline.activity(row, active, running, waitingId)
                         }
                         val delivered = timeline.deliveredBody(row)
 
@@ -1108,7 +1116,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                                 ChatAttachments(activity.hostedMedia)
                             }
                         }
-                        if (row.role == MessageRole.ASSISTANT) {
+                        if (row.role == MessageRole.ASSISTANT && row.id != toolPreview?.id) {
                             val belongs = question != null && snap.rows.indexOf(row) > snap.rows.indexOf(question)
                             AssistantBlock(row, delivered, null, tools, canBranch = belongs && canChange,
                                 canDelete = canChange && !row.isStreaming, canTranslate = canChange && session.translating == null,

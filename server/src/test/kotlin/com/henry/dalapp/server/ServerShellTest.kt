@@ -5,6 +5,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -77,6 +78,66 @@ class ServerShellTest {
         assertTrue(running.isCancelled)
         assertFalse(Files.exists(root.resolve("escaped")))
     }
+
+    @Test fun `shell exit reaps its orphaned background process without touching another command`() = runBlocking {
+        val root = workspace()
+        val independent = launch {
+            val result = ServerShell(root).prepareCommand(
+                "printf ready > other-ready; while [ ! -e release ]; do sleep .02; done; printf survived > other-finished"
+            ).execute()
+            assertEquals(0, result.exitCode)
+        }
+        try {
+            withTimeout(5_000) { while (!Files.exists(root.resolve("other-ready"))) delay(10) }
+            val result = ServerShell(root).prepareCommand(
+                "(printf ready > child-ready; while [ ! -e release ]; do sleep .02; done; printf bad > escaped) " +
+                    ">/dev/null 2>&1 & printf '%s' \"\$!\" > child-pid; " +
+                    "while [ ! -e child-ready ]; do sleep .02; done; printf done; exit 17"
+            ).execute()
+            assertEquals(17, result.exitCode)
+            assertEquals("done", result.stdout)
+            val child = Files.readString(root.resolve("child-pid")).toLong()
+            val live = try {
+                Files.readString(java.nio.file.Path.of("/proc/$child/stat")).substringAfterLast(") ").first() !in "ZXx"
+            } catch (_: java.nio.file.NoSuchFileException) { false }
+            assertFalse("orphan child is still live", live)
+            Files.createFile(root.resolve("release"))
+            withTimeout(5_000) { independent.join() }
+            assertEquals("survived", Files.readString(root.resolve("other-finished")))
+            assertFalse(Files.exists(root.resolve("escaped")))
+        } finally {
+            // Unblock an orphan even if a regression breaks process cleanup.
+            if (!Files.exists(root.resolve("release"))) Files.createFile(root.resolve("release"))
+            independent.cancelAndJoin()
+        }
+    }
+
+    @Test fun `VPS tool yields without relaunch and reads output from the original process`() = runBlocking {
+        val root = workspace()
+        val session = com.henry.dalapp.env.CommandSession()
+        try {
+            val tools = LinuxCommands.tools(root, session).associateBy { it.definition.name }
+            val shell = tools.getValue(com.henry.dalapp.env.ToolNames.SHELL)
+            val start = shell.execute(buildJsonObject {
+                put("command", "printf x >> launches; printf first; while [ ! -e continue ]; do sleep .02; done; printf last")
+                put("wait_ms", 0)
+            }).contentJson.body()
+            assertEquals("running", start.getValue("state").jsonPrimitive.content)
+            val id = start.getValue("command_id").jsonPrimitive.content
+            withTimeout(5_000) { while (!Files.exists(root.resolve("launches"))) delay(10) }
+            Files.createFile(root.resolve("continue"))
+            val pending = tools.getValue(com.henry.dalapp.env.SHELL_OUTPUT)
+            val read = pending.execute(buildJsonObject { put("command_id", id); put("wait_ms", 5_000) }).contentJson.body()
+            assertEquals("exited", read.getValue("state").jsonPrimitive.content)
+            assertEquals("firstlast", read.getValue("text").jsonPrimitive.content)
+            assertEquals("x", Files.readString(root.resolve("launches")))
+        } finally {
+            session.close()
+            session.awaitClosed()
+        }
+    }
+
+    private fun String.body() = Json.parseToJsonElement(this).jsonObject
 
     private fun workspace() = temp.newFolder("workspace").toPath().toRealPath()
 

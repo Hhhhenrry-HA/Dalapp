@@ -74,17 +74,19 @@ class SpeechEngine(context: Context, private val store: SpeechStore) : AutoClose
     /** Clears reusable synthesized audio. Any currently playing audio remains available to the player. */
     suspend fun clearCache() = withContext(Dispatchers.Main.immediate) { speaker.clearCache() }
 
-    suspend fun searchFishVoices(query: String, settings: TtsConfig = store.config.value.tts): List<FishVoice> {
-        val search = withContext(Dispatchers.Main.immediate) {
+    suspend fun searchFishVoices(query: String, settings: TtsConfig = store.config.value.tts): List<FishVoice> =
+        withContext(Dispatchers.Main.immediate) {
             if (closed) throw SpeechException(SpeechError.CLOSED)
-            scope.async(Dispatchers.Default) { transport.searchFishVoices(settings, query) }
+            if (settings.provider != TtsProvider.FISH_AUDIO) throw SpeechException(SpeechError.NOT_CONFIGURED)
+            val search = scope.async(Dispatchers.Default) {
+                transport.searchFishVoices(settings.baseUrl, query, settings.apiKey)
+            }
+            try {
+                search.await()
+            } finally {
+                search.cancel()
+            }
         }
-        return try {
-            search.await()
-        } finally {
-            search.cancel()
-        }
-    }
 
     @MainThread
     override fun close() {

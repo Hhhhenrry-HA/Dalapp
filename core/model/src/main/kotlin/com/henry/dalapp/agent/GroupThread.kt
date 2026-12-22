@@ -29,7 +29,30 @@ data class GroupEvent(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val remoteAttachmentRecipients: List<String> = emptyList(),
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val progress: Boolean = false,
 )
+
+const val MAX_GROUP_OUTPUT_BYTES = 512 * 1024
+
+/** Keep the private work ID addressable independently of its public announcement. */
+fun groupProgressId(workId: String): String = UUID.nameUUIDFromBytes("group-progress:$workId".encodeToByteArray()).toString()
+
+/** A null body acknowledges an oversized step without publishing it or blocking subsequent steps. */
+@Serializable
+data class GroupProgress(val id: String, val text: String?, val createdAt: Long) {
+    fun bounded(): GroupProgress = when {
+        text == null -> this
+        text.length > MAX_GROUP_OUTPUT_BYTES ||
+            AgentJson.encodeToString(GroupProgress.serializer(), this).encodeToByteArray().size > MAX_GROUP_OUTPUT_BYTES -> copy(text = null)
+        else -> this
+    }
+
+    fun event(sender: GroupMember, triggerId: String) = GroupEvent(
+        id = id, sender = sender, triggerId = triggerId, text = requireNotNull(text), createdAt = createdAt, progress = true,
+    )
+}
 
 fun GroupEvent.publicVoiceTranscripts(): List<String> = when {
     sender == null || profile != null -> emptyList()
@@ -55,15 +78,15 @@ data class GroupInput(val thread: GroupThread, val memberId: String, val trigger
     fun authorizedAttachments(): List<MessageAttachment> = thread.events.single { it.id == triggerId }
         .takeIf { it.profile == null && it.sender == null && memberId in it.mentions && memberId in it.remoteAttachmentRecipients }
         ?.attachments.orEmpty()
-
-    fun forServer() = copy(thread = thread.copy(events = thread.events.map { event ->
-        event.copy(attachments = emptyList(),
-            attachmentNames = if (event.attachments.isEmpty()) event.attachmentNames else event.attachments.map { it.name },
-            voiceTranscripts = event.publicVoiceTranscripts(),
-            remoteAttachmentRecipients = if (event.id == triggerId && memberId in event.remoteAttachmentRecipients)
-                listOf(memberId) else emptyList())
-    }))
 }
+
+/** Replica content is independent of which member is called or authorized to download a file. */
+fun GroupEvent.groupReplicaProjection() = copy(
+    attachments = emptyList(),
+    attachmentNames = if (attachments.isEmpty()) attachmentNames else attachments.map { it.name },
+    voiceTranscripts = publicVoiceTranscripts(),
+    remoteAttachmentRecipients = emptyList(),
+)
 
 @Serializable
 data class GroupOutput(
@@ -89,6 +112,8 @@ class GroupHistory {
         val profile = event.profile
         val sender = event.sender
         val trigger = event.triggerId
+        if (event.progress && (sender == null || event.mentions.isNotEmpty() || event.replyTo != null ||
+                event.attachments.isNotEmpty() || event.attachmentNames.isNotEmpty())) return false
         val recipients = event.remoteAttachmentRecipients
         if (recipients.isNotEmpty() && (profile != null || sender != null ||
                 event.attachments.isEmpty() && event.attachmentNames.isEmpty() ||
@@ -109,7 +134,10 @@ class GroupHistory {
             } else {
                 if (sender != roster[sender.id] || sender.id in event.mentions || trigger == null ||
                     (event.text.isBlank() && event.attachments.isEmpty() && event.attachmentNames.isEmpty()) ||
-                    sender.id !in seen[trigger]?.mentions.orEmpty() || !answered.add(sender.id to trigger)) return false
+                    sender.id !in seen[trigger]?.mentions.orEmpty()) return false
+                val turn = sender.id to trigger
+                if (turn in answered) return false
+                if (!event.progress) answered.add(turn)
             }
         }
         seen[event.id] = event

@@ -8,6 +8,8 @@ import com.henry.dalapp.env.PreparedCommand
 import com.henry.dalapp.host.HostFileRequest
 import com.henry.dalapp.host.copyTo
 import com.henry.dalapp.host.HostAssistant
+import com.henry.dalapp.host.HostHistoryActions
+import com.henry.dalapp.host.HostHistoryRequest
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostModelGrant
 import com.henry.dalapp.host.HostRun
@@ -752,6 +754,158 @@ class ServerEngineTest {
         awaitRun(engine, send, "SUCCEEDED")
     }
 
+    @Test fun `unfinished command is stopped before finalization and cannot race a workspace write`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        val launches = java.util.concurrent.atomic.AtomicInteger()
+        val shell = ServerCommandFactory {
+            object : ShellExecutionPort {
+                override suspend fun prepareCommand(command: String, relativeWorkingDir: String, timeoutMs: Long) =
+                    PreparedCommand.capturing(".") { capture ->
+                        launches.incrementAndGet()
+                        entered.complete(Unit)
+                        try {
+                            release.await()
+                            capture.started()
+                            awaitCancellation()
+                        } finally { stopped.complete(Unit) }
+                    }
+                override suspend fun openInteractiveTerminal(cols: Int, rows: Int) = error("Unexpected terminal")
+            }
+        }
+        val engine = ServerEngine(store, worker, fake { request ->
+            if (request.messages.last().role == MessageRole.TOOL) response(request, "Done")
+            else response(request, "", listOf(
+                ToolCall("start", ToolNames.SHELL, """{"command":"generate","wait_ms":0}""", providerId = "wire-start"),
+                ToolCall("write", ToolNames.WRITE, """{"path":"report","content":"premature"}"""),
+            ))
+        }, shell = shell)
+        val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "Assistant", modelId = model.id,
+            mode = ApprovalMode.AUTO)
+        assertTrue(engine.request(create).ok)
+        val send = create.copy(action = "send", runId = uuid(), text = "Generate")
+        val chat = create.copy(action = "chat")
+        assertTrue(engine.request(send).ok)
+        try {
+            withContext(Dispatchers.Default) { withTimeout(5_000) { entered.await() } }
+            val active = engine.request(chat)
+            assertEquals(send.runId, active.toolActivity?.runId)
+            assertEquals(active.messages.last().id, active.toolActivity?.batchId)
+            assertEquals(setOf("wire-start"), active.toolActivity?.runningCallIds)
+            assertNull(engine.request(chat.copy(before = active.lastSequence)).toolActivity)
+        } finally { release.complete(Unit) }
+        awaitRun(engine, send, "FAILED")
+        assertTrue(stopped.isCompleted)
+        assertEquals(1, launches.get())
+        val finished = engine.request(chat)
+        assertNull(finished.toolActivity)
+        val receipts = finished.messages.filter { it.role == MessageRole.TOOL }
+        assertEquals(listOf("wire-start", "write", null), receipts.map { it.toolCallId })
+        assertEquals(listOf(ToolOutcomeStatus.SUCCEEDED, ToolOutcomeStatus.FAILED, ToolOutcomeStatus.STOPPED),
+            receipts.map { it.toolStatus })
+        assertEquals(1, receipts.map { AgentJson.parseToJsonElement(it.content).jsonObject.getValue("command_id") }.distinct().size)
+        assertFalse(Files.exists(store.files.directory(create.assistantId, "workspace").resolve("report")))
+        assertEquals(1, finished.messages.count { it.role == MessageRole.ASSISTANT })
+        assertEquals(listOf("wire-start", "write"), HistoryProjector.projectForModel(finished.messages).mapNotNull { it.toolCallId })
+    }
+
+    @Test fun `regenerating private tool activity is visible without replacing the committed reply until success`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val entered = CompletableDeferred<Unit>()
+        val releaseTool = CompletableDeferred<Unit>()
+        val writingReply = CompletableDeferred<Unit>()
+        val releaseReply = CompletableDeferred<Unit>()
+        val call = ToolCall("probe", ToolNames.SHELL, """{"command":"git status","wait_ms":30000}""", providerId = "wire-probe")
+        val shell = ServerCommandFactory {
+            object : ShellExecutionPort {
+                override suspend fun prepareCommand(command: String, relativeWorkingDir: String, timeoutMs: Long) = PreparedCommand(".") {
+                    entered.complete(Unit)
+                    releaseTool.await()
+                    ShellExecResult(0, "ok", "")
+                }
+                override suspend fun openInteractiveTerminal(cols: Int, rows: Int) = error("Unexpected terminal")
+            }
+        }
+        val engine = ServerEngine(store, worker, fake { request ->
+            if (request.messages.last().role == MessageRole.TOOL) {
+                writingReply.complete(Unit)
+                releaseReply.await()
+                response(request, "Replacement")
+            } else response(request, "Candidate preamble", listOf(call))
+        }, shell = shell)
+        val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "Assistant", modelId = model.id)
+        assertTrue(engine.request(create).ok)
+        val question = AgentMessage(role = MessageRole.USER, content = "Inspect")
+        val oldReply = AgentMessage(role = MessageRole.ASSISTANT, content = "Original reply")
+        val original = HostRun(uuid(), "RUNNING")
+        store.begin(create.assistantId, question, original)
+        store.finishRun(create.assistantId, original, "SUCCEEDED", "", draft = oldReply)
+        val chat = create.copy(action = "chat")
+        val before = engine.request(chat)
+        val cursor = checkNotNull(before.history)
+        val retry = create.copy(action = HostHistoryActions.REGENERATE, runId = uuid(),
+            history = HostHistoryRequest(epoch = cursor.epoch, messageId = question.id, expectedTail = cursor.tail))
+        val tail = chat.copy(after = before.lastSequence, history = HostHistoryRequest(epoch = cursor.epoch))
+
+        try {
+            assertTrue(engine.request(retry).ok)
+            awaitRun(engine, retry, "APPROVAL")
+            val awaitingApproval = engine.request(tail)
+            assertTrue(awaitingApproval.messages.isEmpty())
+            val pendingBatch = checkNotNull(awaitingApproval.draft)
+            assertEquals(listOf("wire-probe"), pendingBatch.toolCalls.map { it.wireId() })
+            assertFalse(pendingBatch.isStreaming)
+            assertTrue(pendingBatch.content.isBlank())
+            assertNull(engine.request(chat.copy(before = before.lastSequence)).draft)
+            assertFalse(entered.isCompleted)
+            assertTrue(engine.request(retry.copy(action = "stop")).ok)
+            val stopping = engine.request(tail)
+            assertNull(stopping.draft)
+            assertNull(stopping.toolActivity)
+            awaitRun(engine, retry, "STOPPED")
+            assertFalse(entered.isCompleted)
+            assertEquals(before.messages, engine.request(chat).messages)
+
+            val second = retry.copy(runId = uuid())
+            assertTrue(engine.request(second).ok)
+            val approval = awaitRun(engine, second, "APPROVAL")
+            assertTrue(engine.request(second.copy(action = "approve", approvalId = approval.approvalId, approved = true)).ok)
+            withContext(Dispatchers.Default) { withTimeout(5_000) { entered.await() } }
+            val running = engine.request(tail)
+            val liveBatch = checkNotNull(running.draft)
+            val activity = checkNotNull(running.toolActivity)
+            assertEquals(second.runId, activity.runId)
+            assertEquals(liveBatch.id, activity.batchId)
+            assertEquals(setOf("wire-probe"), activity.runningCallIds)
+            assertFalse(liveBatch.isStreaming)
+            assertTrue(running.messages.isEmpty())
+            assertEquals(before.messages, engine.request(chat).messages)
+
+            releaseTool.complete(Unit)
+            withContext(Dispatchers.Default) { withTimeout(5_000) { writingReply.await() } }
+            val streaming = engine.request(tail)
+            assertTrue(checkNotNull(streaming.draft).isStreaming)
+            assertNull(streaming.toolActivity)
+            assertEquals(before.messages, engine.request(chat).messages)
+
+            releaseReply.complete(Unit)
+            awaitRun(engine, second, "SUCCEEDED")
+            val finished = engine.request(chat)
+            assertNull(finished.draft)
+            assertNull(finished.toolActivity)
+            assertEquals(listOf(liveBatch.id), finished.messages.filter { it.toolCalls.isNotEmpty() }.map { it.id })
+            assertEquals("Replacement", finished.messages.last().content)
+            assertFalse(finished.messages.any { it.id == oldReply.id })
+        } finally {
+            releaseTool.complete(Unit)
+            releaseReply.complete(Unit)
+        }
+    }
+
     @Test fun `commands follow the assistant permission mode`() = runTest {
         val store = open()
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
@@ -1239,7 +1393,7 @@ class ServerEngineTest {
         assertEquals("CURSOR_INVALID", engine.request(list.copy(before = 2, after = 1)).error)
     }
 
-    @Test fun `group replies survive reboot and use only that group's work without saving its public history`() = runTest {
+    @Test fun `group replies survive reboot and use only that group's private work with a durable public replica`() = runTest {
         val root = folder.newFolder().toPath()
         val store = open(root)
         val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
@@ -1248,25 +1402,16 @@ class ServerEngineTest {
         val engine = ServerEngine(store, worker, adapter)
         val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
         assertTrue(engine.request(assistant).ok)
-        val first = groupRequest(assistant)
-        val input = checkNotNull(first.group)
-        val wrong = input.copy(memberId = "not-this-assistant")
-        assertEquals("INVALID", engine.request(first.copy(group = wrong)).error)
+        val (first, input) = groupRequest(engine, assistant)
+        assertEquals("INVALID", engine.request(first.copy(groupId = uuid())).error)
         assertEquals("INVALID", engine.request(first.copy(token = uuid(), groupId = uuid(), action = "chat")).error)
         assertEquals("AUTH", engine.request(first.copy(token = uuid())).error)
-        val localAttachment = MessageAttachment(name = "private.txt", mimeType = "text/plain", localPath = "/private/file")
-        val badAttachment = input.thread.events.last().copy(attachments = listOf(localAttachment))
-        assertEquals("INVALID", engine.request(first.copy(group = input.copy(thread = input.thread.copy(
-            events = input.thread.events.dropLast(1) + badAttachment)))).error)
-        val huge = input.thread.events.last().copy(text = "中".repeat(HostWire.MAX_GROUP_INPUT_BYTES / 3))
-        assertEquals("REQUEST_TOO_LARGE", engine.request(first.copy(group = input.copy(thread = input.thread.copy(
-            events = input.thread.events.dropLast(1) + huge)))).error)
         assertTrue(dispatch(engine, HostWire.json.encodeToString(first).encodeToByteArray()).ok)
         val done = awaitRun(engine, first, "SUCCEEDED")
         assertEquals(GroupOutput("Reply 1", emptyList(), input.triggerId), done.groupOutput)
         assertEquals(done, engine.request(first).run)
-        assertEquals("NOT_FOUND", engine.request(first.copy(action = "run", group = null, groupId = "")).error)
-        assertEquals("NOT_FOUND", engine.request(first.copy(action = "delegationLog", group = null, groupId = "")).error)
+        assertEquals("NOT_FOUND", engine.request(first.copy(action = "run", groupRef = null, groupId = "")).error)
+        assertEquals("NOT_FOUND", engine.request(first.copy(action = "delegationLog", groupRef = null, groupId = "")).error)
         assertTrue(engine.request(assistant.copy(action = "chat")).messages.isEmpty())
         assertTrue(engine.request(assistant.copy(action = "delegationRuns")).taskRuns.isEmpty())
         assertTrue(engine.request(assistant.copy(action = "tasks")).taskRuns.isEmpty())
@@ -1276,35 +1421,33 @@ class ServerEngineTest {
         assertTrue(privateWork.records.none { input.thread.events.last().text in it.content || input.thread.profile.title in it.content })
         assertFalse(requests.single().tools.any { it.name == DELEGATE_TASK_TOOL || it.name == CANCEL_CONTINUATIONS_TOOL })
         assertTrue(requests.single().messages.any { input.thread.events.last().text in it.content })
-        assertEquals("INVALID", engine.request(first.copy(group = input.copy(thread = input.thread.copy(
-            events = input.thread.events.dropLast(1) + input.thread.events.last().copy(text = "Changed"))))).error)
+        assertEquals("INVALID", engine.request(first.copy(itemId = uuid())).error)
+        assertEquals(listOf(input.thread), store.authorizedGroups(assistant.assistantId))
 
         store.close()
         val reopened = open(root)
         val nextEngine = ServerEngine(reopened, worker, adapter)
         assertEquals(done, nextEngine.request(first).run)
         assertEquals(1, requests.size)
-        val stale = groupRequest(assistant, input.thread.copy(events = input.thread.events.dropLast(1)))
+        val stale = first.copy(runId = uuid(), groupRef = first.groupRef?.copy(digest = "wrong digest"))
         assertEquals("STALE_GROUP_HISTORY", nextEngine.request(stale).error)
-        val next = groupRequest(assistant, input.thread)
+        val (next) = groupRequest(nextEngine, assistant, input.thread)
         assertTrue(nextEngine.request(next).ok)
         awaitRun(nextEngine, next, "SUCCEEDED")
         assertTrue(requests.last().messages.any { it.role == MessageRole.ASSISTANT && it.content == "Reply 1" })
-        val separate = groupRequest(assistant)
+        val (separate) = groupRequest(nextEngine, assistant)
         assertTrue(nextEngine.request(separate).ok)
         awaitRun(nextEngine, separate, "SUCCEEDED")
         assertFalse(requests.last().messages.any { it.role == MessageRole.ASSISTANT && it.content == "Reply 1" })
-        val delete = first.copy(action = "groupDelete", group = null, runId = "")
+        val delete = first.copy(action = "groupDelete", groupRef = null, runId = "")
         assertTrue(nextEngine.request(delete).ok)
         assertTrue(nextEngine.request(delete).ok)
         assertTrue(reopened.groupWork(assistant.assistantId, first.groupId, "").isEmpty())
         assertEquals("NOT_FOUND", nextEngine.request(first).error)
-        assertEquals("NOT_FOUND", nextEngine.request(first.copy(action = "groupRun", group = null)).error)
-        assertNotNull(nextEngine.request(separate.copy(action = "groupRun", group = null)).run?.groupOutput)
-        // Restoring a phone backup may create a fresh run for this group, but can't resurrect an erased run ID.
-        val restored = first.copy(runId = uuid())
-        assertTrue(nextEngine.request(restored).ok)
-        awaitRun(nextEngine, restored, "SUCCEEDED")
+        assertEquals("NOT_FOUND", nextEngine.request(first.copy(action = "groupRun", groupRef = null)).error)
+        assertNotNull(nextEngine.request(separate.copy(action = "groupRun", groupRef = null)).run?.groupOutput)
+        // A stale backup must not restore authorization for the same roster.
+        assertEquals("STALE_GROUP_HISTORY", nextEngine.request(first.copy(runId = uuid())).error)
     }
 
     @Test fun `a completed group upload is bound to the authorized assistant and never shown in another round`() = runTest {
@@ -1321,29 +1464,25 @@ class ServerEngineTest {
         val other = assistant.copy(assistantId = uuid(), name = "Other")
         assertTrue(engine.request(assistant).ok)
         assertTrue(engine.request(other).ok)
-        val plain = groupRequest(assistant)
-        val input = checkNotNull(plain.group)
+        val input = groupInput(assistant)
         val bytes = "Current file content".encodeToByteArray()
         val encoder = java.util.Base64.getEncoder()
         val ref = com.henry.dalapp.host.HostAttachmentRef(uuid(), "note.txt", "text/plain", bytes.size.toLong(),
             encoder.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)))
         val event = input.thread.events.last().copy(attachmentNames = listOf(ref.name))
-        val authorized = event.copy(remoteAttachmentRecipients = listOf(input.memberId))
-        fun request(event: GroupEvent) = plain.copy(group = input.copy(thread = input.thread.copy(
-            events = input.thread.events.dropLast(1) + event)), attachments = listOf(ref))
+        val thread = input.thread.copy(events = input.thread.events.dropLast(1) + event)
         suspend fun stage(target: HostRequest, runId: String) {
             val spec = com.henry.dalapp.host.HostUpload(ref)
             val upload = HostRequest("upload", target.serverId, target.token, target.assistantId, runId = runId, upload = spec)
             assertTrue(engine.request(upload).ok)
             assertTrue(engine.request(upload.copy(upload = spec.copy(data = encoder.encodeToString(bytes)))).ok)
         }
-        val sent = request(authorized)
+        val sent = groupRequest(engine, assistant, input = input.copy(thread = thread)).first.copy(attachments = listOf(ref))
         stage(other, sent.runId)
         stage(assistant, uuid())
         assertEquals("FILE_UNAVAILABLE", engine.request(sent).error)
         stage(assistant, sent.runId)
-        assertEquals("INVALID", engine.request(request(event)).error)
-        assertEquals("INVALID", engine.request(sent.copy(attachments = emptyList())).error)
+        assertEquals("INVALID", engine.request(sent.copy(attachments = listOf(ref.copy(name = "wrong.txt")))).error)
         assertTrue(engine.request(sent).ok)
         val done = awaitRun(engine, sent.copy(attachments = emptyList()), "SUCCEEDED")
         assertEquals(done, engine.request(sent).run)
@@ -1353,10 +1492,81 @@ class ServerEngineTest {
         assertNull(store.readTurnAttachment(assistant.assistantId, ref.attachment(), 0L, bytes.size, sent.runId))
         assertNull(store.generatedMediaChunk(assistant.assistantId, HostFileRequest(attachmentId = ref.id)))
 
-        val next = groupRequest(assistant, checkNotNull(sent.group).thread)
-        assertTrue(engine.request(next.copy(group = checkNotNull(next.group).forServer())).ok)
+        val (next) = groupRequest(engine, assistant, thread)
+        assertTrue(engine.request(next).ok)
         awaitRun(engine, next, "SUCCEEDED")
         assertTrue(requests.last().messages.none { it.attachments.any { file -> file.id == ref.id } })
+    }
+
+    @Test fun `group context is a read and manual compaction writes only group work`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val count = java.util.concurrent.atomic.AtomicInteger()
+        val engine = ServerEngine(store, worker, fake { req ->
+            count.incrementAndGet()
+            response(req, "", listOf(ToolCall("summary-result", "submit_summary", """{"content":"Short group archive"}""")))
+        })
+        val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
+        assertTrue(engine.request(assistant).ok)
+        val original = groupInput(assistant)
+        val thread = original.thread.copy(events = original.thread.events.dropLast(1) +
+            GroupEvent(text = "文".repeat(12_000)) + original.thread.events.last())
+        val (send) = groupRequest(engine, assistant, input = original.copy(thread = thread))
+        val read = send.copy(action = com.henry.dalapp.host.HOST_GROUP_CONTEXT, runId = "", itemId = "")
+        assertTrue(checkNotNull(engine.request(read).context).canCompact)
+        assertEquals(0, count.get())
+        val command = read.copy(action = com.henry.dalapp.host.HOST_GROUP_COMPACT, runId = uuid())
+        assertEquals("STALE_GROUP_HISTORY", engine.request(command.copy(groupRef = command.groupRef?.copy(digest = "wrong"))).error)
+        assertTrue(checkNotNull(engine.request(command).run).compacting)
+        val done = awaitRun(engine, command, "SUCCEEDED")
+        val calls = count.get()
+        assertTrue(calls > 0)
+        assertEquals(done, engine.request(command).run)
+        assertEquals(calls, count.get())
+        assertTrue(store.history(assistant.assistantId).isEmpty())
+        val work = store.groupWork(assistant.assistantId, thread.id, "").single()
+        assertEquals(thread.events.last().id, work.after)
+        assertNotNull(work.records.single().compaction)
+        assertTrue(engine.request(command.copy(action = "groupDelete", groupRef = null)).ok)
+        assertTrue(store.groupWork(assistant.assistantId, thread.id, "").isEmpty())
+        assertEquals("NOT_FOUND", engine.request(command.copy(action = "groupRun", groupRef = null)).error)
+    }
+
+    @Test fun `group progress is readable before approval and replayed in commit order after completion`() = runTest {
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val engine = ServerEngine(open(), worker, fake { request ->
+            val index = calls.incrementAndGet()
+            if (index > 2) response(request, "Final") else response(request, "Step $index", listOf(
+                ToolCall("write-$index", "write", """{"scope":"memory","path":"progress-$index.md","content":"private"}""")))
+        })
+        val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Writer", modelId = model.id)
+        assertTrue(engine.request(assistant).ok)
+        val (group) = groupRequest(engine, assistant)
+        assertTrue(engine.request(group).ok)
+        val query = group.copy(action = "groupRun", groupRef = null)
+        val approval = awaitRun(engine, group, "APPROVAL")
+        val first = engine.request(query)
+        assertNull(first.draft)
+        assertTrue(first.messages.isEmpty())
+        assertEquals("Step 1", first.groupProgress?.text)
+        assertNull(engine.request(query.copy(after = first.lastSequence)).groupProgress)
+        assertTrue(engine.request(query.copy(action = "approve", approvalId = approval.approvalId, approved = true)).ok)
+        val second = awaitRun(engine, group, "APPROVAL")
+        assertTrue(engine.request(query.copy(action = "approve", approvalId = second.approvalId, approved = true)).ok)
+        awaitRun(engine, group, "SUCCEEDED")
+        val replay = engine.request(query)
+        assertEquals(first.groupProgress, replay.groupProgress)
+        assertTrue(replay.hasLater)
+        assertNull(replay.run?.groupOutput)
+        val next = engine.request(query.copy(after = replay.lastSequence))
+        assertEquals("Step 2", next.groupProgress?.text)
+        assertFalse(next.hasLater)
+        assertEquals("Final", next.run?.groupOutput?.text)
+        val last = engine.request(query.copy(after = next.lastSequence))
+        assertNull(last.groupProgress)
+        assertFalse(last.hasLater)
+        assertEquals("Final", last.run?.groupOutput?.text)
     }
 
     @Test fun `group approvals and stopping are bound to group and run keys`() = runTest {
@@ -1369,7 +1579,7 @@ class ServerEngineTest {
         })
         val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Writer", modelId = model.id)
         assertTrue(engine.request(assistant).ok)
-        val first = groupRequest(assistant)
+        val (first, input) = groupRequest(engine, assistant)
         assertTrue(engine.request(first).ok)
         val approval = awaitRun(engine, first, "APPROVAL")
         assertTrue(approval.approvalId.isNotEmpty())
@@ -1377,7 +1587,7 @@ class ServerEngineTest {
         val chat = engine.request(assistant.copy(action = "chat"))
         assertNull(chat.draft)
         assertNull(chat.assistants.single().active?.approvalCall)
-        val command = first.copy(group = null)
+        val command = first.copy(groupRef = null)
         val approve = command.copy(action = "approve", approvalId = approval.approvalId, approved = true)
         assertEquals("STALE", engine.request(approve.copy(groupId = "")).error)
         assertEquals("STALE", engine.request(approve.copy(groupId = uuid())).error)
@@ -1389,10 +1599,10 @@ class ServerEngineTest {
         val file = store.files.directory(assistant.assistantId, "memory").resolve("group-note.md")
         assertFalse(Files.exists(file))
 
-        val next = groupRequest(assistant, checkNotNull(first.group).thread)
+        val (next) = groupRequest(engine, assistant, input.thread)
         assertTrue(engine.request(next).ok)
         val nextApproval = awaitRun(engine, next, "APPROVAL")
-        assertTrue(engine.request(next.copy(action = "approve", group = null,
+        assertTrue(engine.request(next.copy(action = "approve", groupRef = null,
             approvalId = nextApproval.approvalId, approved = true)).ok)
         assertEquals("Done", awaitRun(engine, next, "SUCCEEDED").groupOutput?.text)
         assertTrue(Files.exists(file))
@@ -1407,8 +1617,8 @@ class ServerEngineTest {
         val engine = ServerEngine(store, worker, adapter)
         val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
         assertTrue(engine.request(assistant).ok)
-        val delayed = groupRequest(assistant)
-        val query = delayed.copy(action = "groupRun", group = null)
+        val (delayed) = groupRequest(engine, assistant)
+        val query = delayed.copy(action = "groupRun", groupRef = null)
         assertEquals("NOT_FOUND", engine.request(query).error)
         val stop = query.copy(action = "stop")
         val stopped = HostRun(delayed.runId, "STOPPED", groupId = delayed.groupId)
@@ -1447,13 +1657,12 @@ class ServerEngineTest {
         })
         val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
         assertTrue(engine.request(assistant).ok)
-        val group = groupRequest(assistant)
-        val input = checkNotNull(group.group)
+        val (group, input) = groupRequest(engine, assistant)
         peer = input.thread.profile.members.single { it.id != input.memberId }.id
         assertTrue(engine.request(group).ok)
         val waiting = awaitRun(engine, group, "APPROVAL")
         assertNull(waiting.groupOutput)
-        assertTrue(engine.request(group.copy(action = "approve", group = null,
+        assertTrue(engine.request(group.copy(action = "approve", groupRef = null,
             approvalId = waiting.approvalId, approved = true)).ok)
         val terminal = awaitRun(engine, group, "SUCCEEDED")
         assertEquals(GroupOutput("Please review", listOf(peer), input.triggerId), terminal.groupOutput)
@@ -1467,27 +1676,36 @@ class ServerEngineTest {
         assertTrue(store.create(created))
         val server = store.config().serverId
         store.pair(token)
-        val request = groupRequest(HostRequest("create", server, token, created.id))
-        val input = checkNotNull(request.group)
+        val starting = ServerEngine(store, backgroundScope, fake { error("A recovery must never call the model") })
+        val (request, input) = groupRequest(starting, HostRequest("create", server, token, created.id))
         val work = HostRun(request.runId, "APPROVAL", groupId = request.groupId)
-        store.beginGroup(created.id, GroupTurn(input).question, work, input.thread.events.last().id, checkNotNull(input.snapshotDigest()))
+        store.beginGroup(created.id, GroupTurn(input).question, work, input.thread.events.last().id,
+            checkNotNull(request.groupRef).sendDigest(request.itemId, emptyList()))
         store.close()
         val reopened = open(root)
         val engine = ServerEngine(reopened, backgroundScope, fake { error("A recovery must never call the model") })
-        val restored = engine.request(request.copy(action = "groupRun", group = null)).run
+        val restored = engine.request(request.copy(action = "groupRun", groupRef = null)).run
         assertEquals("INTERRUPTED", restored?.status)
         assertEquals("", restored?.approvalId)
         assertEquals(restored, engine.request(request).run)
         assertTrue(reopened.history(created.id).isEmpty())
     }
 
-    private fun groupRequest(assistant: HostRequest, prior: GroupThread? = null): HostRequest {
+    private suspend fun groupRequest(engine: ServerEngine, assistant: HostRequest, prior: GroupThread? = null,
+                                     input: GroupInput = groupInput(assistant, prior)): Pair<HostRequest, GroupInput> {
+        val ref = com.henry.dalapp.host.syncGroupReplica(input.thread, assistant.serverId, assistant.assistantId) {
+            engine.request(it.copy(token = assistant.token))
+        }
+        return assistant.copy(action = "groupSend", runId = uuid(), groupId = ref.groupId,
+            groupRef = ref, itemId = input.triggerId) to input
+    }
+
+    private fun groupInput(assistant: HostRequest, prior: GroupThread? = null): GroupInput {
         val member = com.henry.dalapp.host.HostedId(assistant.serverId, assistant.assistantId).key
         val initial = prior ?: GroupThread(uuid(), listOf(GroupEvent(profile = GroupProfile("Test group title", listOf(
             GroupMember(member, "Reviewer", "VPS"), GroupMember(uuid(), "Peer", "phone"))))))
         val trigger = GroupEvent(text = "A distinct public question ${uuid()}", mentions = listOf(member))
-        return assistant.copy(action = "groupSend", runId = uuid(), groupId = initial.id,
-            group = GroupInput(initial.copy(events = initial.events + trigger), member, trigger.id))
+        return GroupInput(initial.copy(events = initial.events + trigger), member, trigger.id)
     }
 
     private fun plan(assistant: HostRequest) = HostTask(uuid(), "Report", "Scheduled instruction",
@@ -1505,7 +1723,7 @@ class ServerEngineTest {
     private suspend fun awaitRun(engine: ServerEngine, request: HostRequest, expected: String): HostRun =
         withContext(Dispatchers.Default) {
             withTimeout(5_000) {
-                val query = if (request.groupId.isEmpty()) request.copy(action = "run") else request.copy(action = "groupRun", group = null)
+                val query = if (request.groupId.isEmpty()) request.copy(action = "run") else request.copy(action = "groupRun", groupRef = null)
                 var run = checkNotNull(engine.request(query).run)
                 while (run.status != expected && run.status in setOf("RUNNING", "APPROVAL")) {
                     delay(10)

@@ -14,6 +14,7 @@ import com.henry.dalapp.agent.ModelListAuth
 import com.henry.dalapp.agent.ModelListException
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ProviderType
+import com.henry.dalapp.agent.imageModelListBase
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -57,6 +58,7 @@ class ImageGenSetupViewModel(
     val models: StateFlow<ModelFetch> = _models.asStateFlow()
     private val cacheDir = app.cacheDir
     private var drawJob: Job? = null
+    private var modelsJob: Job? = null
 
     fun draw(config: ImageGenConfig, prompt: String) {
         if (_testDraw.value == TestDraw.Running) return
@@ -91,27 +93,31 @@ class ImageGenSetupViewModel(
             ImageGenProvider.GEMINI -> ProviderType.GOOGLE
             else -> return
         }
+        modelsJob?.cancel()
         _models.value = ModelFetch.Loading
-        viewModelScope.launch {
-            _models.value = try {
+        modelsJob = viewModelScope.launch {
+            val result = try {
                 val preset = ModelPreset(
                     name = config.provider.labelZh,
                     provider = type,
-                    baseUrl = config.baseUrl.trim().ifBlank { config.provider.defaultBaseUrl },
+                    baseUrl = config.imageModelListBase(),
                     apiKey = config.apiKey.trim(),
-                    // 绘图请求按各协议原生鉴权，模型列表保持一致。
                     modelListAuth = if (type == ProviderType.GOOGLE) ModelListAuth.NATIVE else ModelListAuth.BEARER,
                 )
-                ModelFetch.Loaded(config.provider, llm.fetchModels(preset))
+                ModelFetch.Loaded(config.provider, llm.fetchModels(preset, exactApiBase = true))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 ModelFetch.Failed((e as? ModelListException)?.message ?: "请检查模型服务配置和网络连接。")
             }
+            currentCoroutineContext().ensureActive()
+            _models.value = result
         }
     }
 
     fun closeModels() {
+        modelsJob?.cancel()
+        modelsJob = null
         _models.value = ModelFetch.Idle
     }
 }

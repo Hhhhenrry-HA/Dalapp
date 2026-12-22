@@ -46,7 +46,12 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** 聊天回复的 Markdown 渲染。解析结果按文本缓存，流式输出时每次增量重解析。 */
 @Composable
@@ -147,10 +152,33 @@ private fun buildInline(text: String, codeBg: Color, linkColor: Color): Annotate
     }
 }
 
+internal class CopyFeedbackState(private val scope: CoroutineScope) {
+    var copied by mutableStateOf(false)
+        private set
+    private var reset: Job? = null
+
+    fun copy(write: () -> Unit) {
+        write()
+        reset?.cancel()
+        copied = true
+        reset = scope.launch {
+            delay(1_500L)
+            copied = false
+        }
+    }
+}
+
+/** Every click writes again, including while the acknowledgement is visible. */
+@Composable
+fun CopyFeedback(text: String, content: @Composable (copied: Boolean, copy: () -> Unit) -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    val state = remember(text) { CopyFeedbackState(scope) }
+    content(state.copied) { state.copy { clipboard.setText(AnnotatedString(text)) } }
+}
+
 @Composable
 private fun CodeBlockView(block: MdBlock.CodeBlock) {
-    val clipboard = LocalClipboardManager.current
-    var copied by remember(block.code) { mutableStateOf(false) }
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -169,11 +197,10 @@ private fun CodeBlockView(block: MdBlock.CodeBlock) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = {
-                    clipboard.setText(AnnotatedString(block.code))
-                    copied = true
-                }) {
-                    Text(if (copied) "已复制" else "复制", style = MaterialTheme.typography.labelSmall)
+                CopyFeedback(block.code) { copied, copy ->
+                    TextButton(onClick = copy) {
+                        Text(if (copied) "已复制" else "复制", style = MaterialTheme.typography.labelSmall)
+                    }
                 }
             }
             val highlighted = remember(block.code, block.language) { CodeHighlighter.highlight(block.code, block.language) }

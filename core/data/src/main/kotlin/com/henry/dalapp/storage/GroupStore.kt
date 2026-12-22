@@ -12,6 +12,7 @@ import com.henry.dalapp.agent.GroupWork
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.groupMedia
+import com.henry.dalapp.agent.groupProgress
 import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.host.HostFileChunk
 import com.henry.dalapp.host.HostFileRequest
@@ -27,8 +28,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -85,6 +88,7 @@ data class PendingGroupRun(
     val runId: String,
     val triggerId: String,
     val stopping: Boolean = false,
+    val compacting: Boolean = false,
 )
 
 internal fun GroupBackupItem.valid(): Boolean {
@@ -115,9 +119,28 @@ class GroupStore internal constructor(
 ) {
     private val dao = db.conversationDao()
 
-    val threads: Flow<List<GroupThread>> = dao.observeJournalHeads(GROUP).distinctUntilChanged().map { _ ->
-        writes.withLock { dao.journalIds(GROUP).map { GroupThread(it.removePrefix(GROUP), readEvents(it)) } }
+    val threads: Flow<List<GroupThread>> = flow {
+        val heads = dao.observeJournalHeads(GROUP)
+        var previous = emptyMap<GroupJournalHead, GroupThread>()
+        heads.distinctUntilChanged().collect {
+            previous = writes.withLock {
+                // The notification may predate a write queued ahead of this reader. Pair the
+                // current physical row IDs and decoded histories under the same lock.
+                heads.first().associateWith { head ->
+                    previous[head] ?: GroupThread(head.id.removePrefix(GROUP), readEvents(head.id))
+                }
+            }
+            emit(previous.values.toList())
+        }
     }.distinctUntilChanged()
+
+    /** Read the committed roster under the same lock as edits, not a potentially stale UI flow. */
+    suspend fun authorizedGroups(memberId: String): List<GroupThread> = writes.withLock {
+        dao.journalIds(GROUP).mapNotNull { journal ->
+            val thread = GroupThread(journal.removePrefix(GROUP), readEvents(journal))
+            thread.takeIf { it.profile.members.any { member -> member.id == memberId } }
+        }
+    }
 
     suspend fun create(profile: GroupProfile): String = writes.withLock {
         require(profile.isValid())
@@ -235,18 +258,29 @@ class GroupStore internal constructor(
 
     suspend fun append(id: String, event: GroupEvent): Unit = writes.withLock { appendLocked(id, event) }
 
-    private suspend fun appendLocked(id: String, event: GroupEvent) {
+    private suspend fun appendLocked(id: String, event: GroupEvent, history: List<GroupEvent>? = null) {
         val journal = publicJournal(id)
-        val history = requireEvents(journal)
+        val prefix = history ?: requireEvents(journal)
         val committed = event.copy(attachments = normalize(event.attachments))
-        history.firstOrNull { it.id == event.id }?.let { prior ->
+        prefix.firstOrNull { it.id == event.id }?.let { prior ->
             require(prior == committed) { "Group event ID already used" }
             return
         }
         val ledger = GroupHistory()
-        check(history.all(ledger::append)) { "Invalid stored group history" }
+        check(prefix.all(ledger::append)) { "Invalid stored group history" }
         require(ledger.append(committed)) { "Invalid group event" }
         dao.appendToHistory(journal, committed.row(journal, 0))
+    }
+
+    class SyncSnapshot internal constructor(internal val head: GroupJournalHead, val thread: GroupThread) {
+        val memberIds: Set<String> = thread.profile.members.mapTo(hashSetOf()) { it.id }
+    }
+
+    suspend fun readSyncSnapshot(id: String, previous: SyncSnapshot?): SyncSnapshot? = writes.withLock {
+        val journal = publicJournal(id)
+        if (!ownsJournal(journal)) return@withLock null
+        val head = GroupJournalHead(journal, checkNotNull(dao.historyTailId(journal)))
+        previous?.takeIf { it.head == head } ?: SyncSnapshot(head, GroupThread(id, readEvents(journal)))
     }
 
     suspend fun get(id: String): GroupThread? = writes.withLock {
@@ -262,7 +296,7 @@ class GroupStore internal constructor(
     }
 
     suspend fun record(id: String, memberId: String, after: String, message: AgentMessage,
-                       localRun: PendingGroupRun? = null): Unit = writes.withLock {
+                       localRun: PendingGroupRun? = null): com.henry.dalapp.agent.GroupProgress? = writes.withLock {
         val history = requireEvents(publicJournal(id))
         val anchor = history.indexOfFirst { it.id == after }
         require(anchor >= 0 && message.id.isNotBlank())
@@ -272,16 +306,22 @@ class GroupStore internal constructor(
         val committed = GroupWorkRecord(after, message.copy(attachments = normalize(message.attachments)))
         readWork(journal).firstOrNull { it.after == after && it.message.id == message.id }?.let { prior ->
             require(prior == committed) { "Group work record ID already used" }
-            return@withLock
+            return@withLock null
         }
+        val progress = if (localRun != null) message.groupProgress() else null
         db.withTransaction {
             if (dao.findById(journal) == null) dao.upsert(ConversationEntity(id = journal, title = ""))
             dao.appendToHistory(journal, committed.row(journal, 0))
-            if (localRun != null && message.groupMedia().isNotEmpty()) {
+            if (localRun != null) {
                 require(localRun.groupId == id && localRun.memberId == memberId && HostedId.parse(memberId) == null)
-                trackLocked(localRun)
+                if (progress?.text != null) {
+                    val sender = history.asReversed().firstNotNullOf { it.profile }.members.single { it.id == memberId }
+                    appendLocked(id, progress.event(sender, localRun.triggerId), history = history)
+                }
+                if (message.groupMedia().isNotEmpty()) trackLocked(localRun)
             }
         }
+        progress
     }
 
     suspend fun publishLocal(run: PendingGroupRun, event: GroupEvent) = writes.withLock {
@@ -291,6 +331,28 @@ class GroupStore internal constructor(
             if (event.attachments.isNotEmpty()) check(run in readPending())
             appendLocked(run.groupId, event)
             dao.deleteMessages(PENDING, listOf(PENDING + run.runId))
+        }
+    }
+
+    suspend fun clear(id: String, expectedTail: String): Unit = writes.withLock {
+        check(readPending().none { it.groupId == id })
+        val journal = publicJournal(id)
+        val history = requireEvents(journal)
+        check(history.last().id == expectedTail)
+        val first = GroupEvent(profile = GroupThread(id, history).profile)
+        withContext(NonCancellable) {
+            cleanup(db.withTransaction {
+                val released = removeLocked(id)
+                dao.startConversation(ConversationEntity(id = journal, title = "", createdAt = first.createdAt),
+                    listOf(first.row(journal, 0)))
+                val draft = draftJournal(id)
+                val saved = readDraftLocked(draft)
+                if (saved.replyTo != null) {
+                    val row = dao.getMessages(draft).single()
+                    dao.upsertMessage(row.copy(content = AgentJson.encodeToString(saved.copy(replyTo = null, attachments = emptyList()))))
+                }
+                released
+            })
         }
     }
 
@@ -330,7 +392,8 @@ class GroupStore internal constructor(
             "Member already has an unconfirmed run in this group"
         }
         val history = requireEvents(publicJournal(run.groupId))
-        require(run.memberId in history.firstOrNull { it.id == run.triggerId }?.mentions.orEmpty())
+        if (run.compacting) require(HostedId.parse(run.memberId) != null && run.triggerId == history.last().id)
+        else require(run.memberId in history.firstOrNull { it.id == run.triggerId }?.mentions.orEmpty())
         require(history.asReversed().firstNotNullOfOrNull { it.profile }?.members?.any { it.id == run.memberId } == true)
         db.withTransaction {
             if (dao.findById(PENDING) == null) dao.upsert(ConversationEntity(id = PENDING, title = ""))

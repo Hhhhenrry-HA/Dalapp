@@ -11,6 +11,7 @@ class TurnAttachmentTool(
     private val read: suspend (MessageAttachment, Long, Int) -> ByteArray?,
 ) : AgentTool {
     override val definition: ToolDefinition get() = schema
+    override fun supportsParallelExecution(arguments: JsonObject): Boolean = true
 
     companion object {
         val schema = ToolDefinition(TURN_ATTACHMENT_TOOL_NAME, """

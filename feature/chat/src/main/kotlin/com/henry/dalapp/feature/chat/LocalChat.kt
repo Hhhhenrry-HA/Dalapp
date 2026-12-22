@@ -1,6 +1,9 @@
 package com.henry.dalapp.feature.chat
 import android.net.Uri
 import com.henry.dalapp.agent.GroupInput
+import com.henry.dalapp.agent.ConversationHistoryTools
+import com.henry.dalapp.agent.groupConversation
+import com.henry.dalapp.agent.withoutTurnPrivateHistory
 import com.henry.dalapp.agent.GroupTurn
 import com.henry.dalapp.storage.PendingGroupRun
 import com.henry.dalapp.agent.GroupOutput
@@ -12,6 +15,7 @@ import com.henry.dalapp.tasks.TaskKind
 import com.henry.dalapp.tasks.TaskResult
 import com.henry.dalapp.tasks.TaskRun
 import com.henry.dalapp.tasks.RunStatus
+import com.henry.dalapp.tasks.canResumeTask
 import com.henry.dalapp.tasks.scheduleTools
 import com.henry.dalapp.speech.SpeechEngine
 import com.henry.dalapp.speech.SpeechStore
@@ -138,7 +142,7 @@ data class ChatUiState(
     val messages: List<AgentMessage> = emptyList(),
     val streamingMessage: AgentMessage? = null,
     val retry: ChatRetry? = null,
-    val runningToolCall: ToolCall? = null,
+    val runningTools: ActiveToolCalls? = null,
     val pendingApproval: PendingApproval? = null,
     val providerProfiles: List<ProviderProfile> = emptyList(),
     val activePreset: ModelPreset? = null,
@@ -193,7 +197,7 @@ class LocalChat(
 ) {
     private val scope = CoroutineScope(appScope.coroutineContext + Dispatchers.Main.immediate)
 
-    val groups = GroupChat(scope, repo, fleet, generation, host, messages, attachmentImporter, ::runGroupMember)
+    val groups = GroupChat(scope, repo, fleet, generation, host, messages, attachmentImporter, ::runGroupMember, ::inspectGroupMember)
     private val settings = settingsState.settings
     private val activeConvId = session.activeConversationId
 
@@ -440,7 +444,7 @@ class LocalChat(
         return copy(
             streamingMessage = stream,
             retry = rt.retry.takeIf { stream?.isStreaming == true },
-            runningToolCall = rt.runningToolCall,
+            runningTools = rt.runningTools,
             pendingApproval = rt.pendingApproval,
             isGenerating = !rt.saving,
             runId = rt.run.runId,
@@ -543,6 +547,7 @@ class LocalChat(
         scope.launch {
             try {
                 repo.deleteConversation(id)
+                com.henry.dalapp.feature.chat.browser.BrowserHost.forget(id)
                 val fallback = repo.ensureAssistant()
                 if (activeConvId.value == id) selectConversation(fallback)
                 preludes.remove(id)
@@ -663,21 +668,22 @@ class LocalChat(
             validateQuickAuthorization()
             repo.deliverDelegationResults(owner)
             val history = repo.getMessages(owner)
+            val enriched = repo.conversationHistory(owner).privateQuestion(question, history)
             val request = requestFor(history, preset.copy(reasoningLevel = state.activeReasoningLevel), owner, env,
                 state.settings)
-            val marker = prepareCheckpoint(run, request, pending = question, pendingTail = prelude)
+            val marker = prepareCheckpoint(run, request, pending = enriched, pendingTail = prelude)
             currentCoroutineContext().ensureActive()
             validateBeforeSend(state, owner)
             validateQuickAuthorization()
             val checkpoint = marker?.let { DalappRepository.PendingSummary(it, history) }
             if (quick == null) {
-                val id = repo.saveQuestion(owner, question, preset.id, checkpoint)
+                val id = repo.saveQuestion(owner, enriched, preset.id, checkpoint)
                 draft.saved()
                 id
             } else {
                 // Once committed, report saved even if the original broadcast or panel went away.
                 withContext(NonCancellable) {
-                    repo.saveQuestion(owner, question, preset.id, checkpoint, fromComposer = false).also { quick.complete(true) }
+                    repo.saveQuestion(owner, enriched, preset.id, checkpoint, fromComposer = false).also { quick.complete(true) }
                 }
             }
         }
@@ -695,7 +701,9 @@ class LocalChat(
         submit(editor(id), text) { state, preset, _, _, _ ->
             validateBeforeSend(state, id)
             val question = AgentMessage(role = MessageRole.USER, content = text, attachments = original.attachments)
-            repo.appendAssistantQuestion(checkNotNull(state.currentConversation), question, preset.id)
+            val owner = checkNotNull(state.currentConversation)
+            val enriched = repo.conversationHistory(owner.id).privateQuestion(question, repo.getMessages(owner.id))
+            repo.appendAssistantQuestion(owner, enriched, preset.id)
             onSaved()
             id
         }
@@ -898,7 +906,7 @@ class LocalChat(
                     repo.startTaskQuestion(task, run.id, turn.history.single(), preset.reasoningLevel) to turn
                 } else {
                     val inbox = checkNotNull(run.conversationId)
-                    val history = repo.resumeTaskQuestion(run.id, cursor)
+                    val history = env.resumeTaskQuestion(run.id, cursor)
                     inbox to ScheduledTurn(task, run.id, preset, history, windowEnding)
                 }
             }
@@ -960,6 +968,10 @@ class LocalChat(
         delivery = currentSettings.deliverResponse,
         assistantTools = { buildList {
             val owner = persona.id
+            if (turn?.delegation == null) addAll(ConversationHistoryTools(
+                repo.conversationHistory(owner), group?.input?.thread?.id?.let(::groupConversation),
+                group?.input?.let { input -> input.thread.events.any { it.id == input.triggerId && it.sender == null && owner in it.mentions } } == true,
+            ).tools())
             if (group != null) {
                 add(group.tool())
             } else if (turn?.delegation == null) {
@@ -984,6 +996,10 @@ class LocalChat(
                 add(com.henry.dalapp.agent.SpeechTool(voiceConfig, { speechStore.config.value.tts }, snapshots::saveVoice))
             }
             addAll(webTools.createTools { turn?.continuation?.execution?.webSearch ?: settings.value.webSearch })
+            if (turn != null && group == null && turn.scheduled == null && turn.delegation == null && turn.continuation == null &&
+                com.henry.dalapp.feature.chat.browser.BrowserHost.supported()) {
+                addAll(com.henry.dalapp.feature.chat.browser.BrowserTools(persona.id, turn.runId, snapshots).tools())
+            }
             if (currentSettings.imageGen.provider != ImageGenProvider.NONE) {
                 add(
                     imageGen.withImageStorage(snapshots::saveGeneratedImage).createTool(
@@ -997,47 +1013,76 @@ class LocalChat(
         turnAttachmentTool = repo.attachmentStore.turnAttachmentTool(currentAttachments),
     )
 
-    /** The group owns the transcript. Reuse this assistant's capabilities, never its private chat. */
-    private suspend fun runGroupMember(input: GroupInput, delivery: PendingGroupRun, approvals: ApprovalRequester, draft: (String) -> Unit,
-        compacting: (Boolean) -> Unit,
-    ): GroupOutput {
-        val group = GroupTurn(input)
+    private suspend fun inspectGroupMember(group: GroupTurn, compact: Boolean): com.henry.dalapp.host.HostContext =
+        withGroupInput(group, null, {}) { request, _, _, _, _, compression, threshold ->
+            val marker = if (compact) {
+                if (!ContextBudget.canCompact(request.messages, request.preset)) throw GroupIssue("暂时没有可压缩的早期内容。")
+                group.prepare(request, compression) { checkpoint ->
+                    val input = group.input
+                    repo.groups.record(input.thread.id, input.memberId, input.thread.events.last().id, checkpoint)
+                } ?: throw GroupIssue("已保留最近一轮，暂时没有更早的内容可压缩。")
+            } else null
+            val next = if (marker == null) request else request.copy(messages = request.messages + marker)
+            com.henry.dalapp.host.groupContextSnapshot(next, threshold)
+        }
+
+    private suspend fun <T> withGroupInput(
+        group: GroupTurn, delivery: PendingGroupRun?, compacting: (Boolean) -> Unit,
+        use: suspend (LlmChatRequest, ToolRegistry, ApprovalMode, WorkspaceImageSnapshot, MutableList<MessageAttachment>, CompactionRun, Int) -> T,
+    ): T {
+        val input = group.input
         val owner = input.memberId
         val id = input.thread.id
-        val anchor = input.thread.events.last().id
         val target = checkNotNull(repo.getConversation(owner)?.takeIf { it.isAssistant && owner !in deleting })
         val current = repo.preferences.settings.first().copy(deliverResponse = DeliverResponseConfig())
         val profiles = repo.getProviderProfiles()
         val preset = checkNotNull(target.resolvePreset(profiles.flatMap { it.toPresets() }, current.defaultPresetId))
             .copy(reasoningLevel = target.reasoningLevel)
         check(preset.model.isNotBlank())
-        val history = group.history(repo.groups.work(id, owner))
+        val work = repo.groups.work(id, owner)
+        val history = if (delivery == null) group.history(work) else {
+            val question = repo.conversationHistory(owner).groupQuestion(group.question, input, work)
+            group.history(work).dropLast(1) + question
+        }
         val env = environments.forStoredTurn(owner)
         val snapshots = WorkspaceImageSnapshot(repo.attachmentStore)
-        suspend fun save(message: AgentMessage) = withContext(NonCancellable) {
-            repo.groups.record(id, owner, anchor, message, delivery)
-        }
         try {
             val persona = persona(owner)
             val images = history.flatMap { it.attachments }.filter { it.kind == AttachmentKind.IMAGE }.toMutableList()
-            val currentAttachments = input.thread.events.single { it.id == input.triggerId }
-                .takeIf { it.sender == null }?.attachments.orEmpty()
+            val currentAttachments = input.thread.events.singleOrNull { it.id == input.triggerId }
+                ?.takeIf { it.sender == null }?.attachments.orEmpty()
             val registry = toolsFor(preset, env, images, current, persona, snapshots = snapshots, approval = target.approvalMode,
                 group = group, currentAttachments = currentAttachments)
             val prompt = group.prompt(promptFor(history, preset, env, current, persona), preset.supportsTools)
             val compression = compactor.newRun(current.autoCompactPercent, summaryPreset(current, preset, profiles),
                 repo::recordRequestLog, compacting)
             currentCoroutineContext().ensureActive()
-            save(group.question)
-            val produced = runner.run(preset, prompt, history, registry, target.approvalMode, approvals,
-                conversationId = "group-work:$id:$owner",
+            val request = LlmChatRequest(preset, prompt, history, registry.definitions(), "group-work:$id:$owner")
+            return use(request, registry, target.approvalMode, snapshots, images, compression, current.autoCompactPercent)
+        } finally {
+            try { snapshots.discardPending() } finally { withContext(NonCancellable + Dispatchers.IO) { env.close() } }
+        }
+    }
+
+    private suspend fun runGroupMember(input: GroupInput, delivery: PendingGroupRun, approvals: ApprovalRequester,
+        onOversizedProgress: () -> Unit, compacting: (Boolean) -> Unit,
+    ): GroupOutput {
+        val group = GroupTurn(input)
+        suspend fun save(message: AgentMessage): Unit = withContext(NonCancellable) {
+            val progress = repo.groups.record(input.thread.id, input.memberId, input.thread.events.last().id, message, delivery)
+            if (progress != null && progress.text == null) onOversizedProgress()
+        }
+        return withGroupInput(group, delivery, compacting) { request, registry, mode, snapshots, images, compression, _ ->
+            save(request.messages.last())
+            val produced = runner.run(request.preset, request.systemPrompt, request.messages, registry, mode, approvals,
+                conversationId = request.conversationId,
                 beforeRequest = { group.prepare(it, compression, ::save) },
-                onStreamDraft = { draft(it.content) },
                 onEvent = { event ->
                     when (event) {
                         is AgentRunEvent.AssistantCommitted -> save(event.message)
+                        is AgentRunEvent.WorkFinished -> save(event.message)
                         is AgentRunEvent.ToolFinished -> {
-                            save(event.message)
+                            save(event.message.withoutTurnPrivateHistory())
                             snapshots.receiptStored(event.message.attachments)
                             images.addAll(event.message.attachments.filter { it.kind == AttachmentKind.IMAGE })
                         }
@@ -1045,9 +1090,7 @@ class LocalChat(
                         else -> Unit
                     }
                 })
-            return group.result(produced)
-        } finally {
-            try { snapshots.discardPending() } finally { withContext(NonCancellable + Dispatchers.IO) { env.close() } }
+            group.result(produced)
         }
     }
 
@@ -1358,7 +1401,7 @@ class LocalChat(
         val runId = turn.runId
         val plan = turn.plan
         val streamingMessage = turn.streaming
-        val runningTool = turn.tool
+        val runningTools = turn.tools
         val retry = turn.retry
         turn.preparing.value = false
         if (scheduled == null) host.update(GenerationProgress(turn.id, GenerationPhase.GENERATING))
@@ -1414,7 +1457,7 @@ class LocalChat(
                             approved
                         } catch (e: CancellationException) {
                             // The prepared operation never ran when the user stopped at the approval card.
-                            runningTool.value = null
+                            runningTools.value = null
                             throw e
                         }
                     }
@@ -1433,6 +1476,7 @@ class LocalChat(
                     }
                 }
                 try {
+                    var activeBatchId: String? = null
                     val produced = runner.run(
                         preset = preset,
                         systemPrompt = systemPrompt,
@@ -1444,13 +1488,13 @@ class LocalChat(
                         reasoningLevel = reasoningLevel,
                         contextRevisions = if (scheduled == null && turn.delegation == null) env.contextRevisions() else null,
                         beforeRequest = { request ->
-                            if (scheduled != null && scheduled.shouldYield(request.messages)) {
-                                if (request.messages.any { it.toolStatus == com.henry.dalapp.agent.ToolOutcomeStatus.UNCONFIRMED }) {
+                            if (scheduled != null && scheduled.shouldYield(request.messages, toolRegistry.hasPendingWork)) {
+                                if (request.messages.any { it.role == MessageRole.TOOL && !it.canResumeTask() }) {
                                     scheduled.complete(request.messages, "")
                                     repo.finishRun(conversationId, notice = AgentMessage(role = MessageRole.NOTICE,
                                         content = checkNotNull(scheduled.result).detail, isError = true))
                                 } else {
-                                    repo.parkTask(runId, request.messages)
+                                    env.parkTask(runId, request.messages)
                                     scheduled.result = TaskResult(RunStatus.CONTINUING, "")
                                 }
                                 throw TaskWindowEnded()
@@ -1470,6 +1514,8 @@ class LocalChat(
                                     retry.value = ChatRetry(event, android.os.SystemClock.elapsedRealtime() + event.waitMs)
                                 }
                                 is AgentRunEvent.AssistantCommitted -> {
+                                    activeBatchId = event.message.id
+                                    runningTools.value = null
                                     retry.value = null
                                     if (event.message.toolCalls.isEmpty() && !event.message.hasVisibleText() && event.message.attachments.isEmpty()) {
                                         throw InterruptedReply(CompletionState.INCOMPLETE)
@@ -1489,11 +1535,17 @@ class LocalChat(
                                 }
 
                                 is AgentRunEvent.ToolStarted -> {
-                                    runningTool.value = event.call
+                                    runningTools.value = ActiveToolCalls(checkNotNull(activeBatchId),
+                                        runningTools.value?.callIds.orEmpty() + event.call.wireId())
                                 }
-
+                                is AgentRunEvent.ParallelCompleted -> {
+                                    runningTools.value = runningTools.value?.without(event.call.wireId())
+                                }
+                                is AgentRunEvent.WorkFinished -> {
+                                    check(repo.appendMessage(conversationId, event.message))
+                                }
                                 is AgentRunEvent.ToolFinished -> {
-                                    runningTool.value = null
+                                    event.message.toolCallId?.let { runningTools.value = runningTools.value?.without(it) }
                                     // Finish saving the receipt even if Android tears down the service. Never
                                     // start independent work on behalf of a caller cancelled during that write.
                                     val operation = currentCoroutineContext().job
@@ -1553,7 +1605,11 @@ class LocalChat(
                     }
                 } finally {
                     checkpoints.cancel()
-                    snapshots.discardPending()
+                    try {
+                        withContext(NonCancellable + Dispatchers.Main.immediate) {
+                            com.henry.dalapp.feature.chat.browser.BrowserHost.finish(turn.runId)
+                        }
+                    } finally { snapshots.discardPending() }
                 }
             } catch (_: TaskWindowEnded) {
                 // The journal and the task outcome were resolved together at the request boundary.
@@ -1562,7 +1618,7 @@ class LocalChat(
                 withContext(NonCancellable) {
                     try {
                         repo.finishRun(conversationId, streamingMessage.value,
-                            AgentMessage(role = MessageRole.NOTICE, content = if (runningTool.value != null)
+                            AgentMessage(role = MessageRole.NOTICE, content = if (runningTools.value != null)
                                 "回复已停止。没有回执的操作可能已经执行，请到对应设备核对后再试。"
                             else "回复已停止，已执行的操作不会撤销。"))
                         if (regenerationHistory != null) messages.toast("已停止重答，保留了原回答。")
@@ -1572,14 +1628,21 @@ class LocalChat(
                 }
                 throw e
             } catch (e: Exception) {
-                turn.delegation?.let { endHandoff(it, DelegationStatus.FAILED, "未能完成委托，请打开接手助手的通讯记录查看详情。") }
+                val unfinished = e as? com.henry.dalapp.agent.IncompleteToolWork
+                if (unfinished != null) streamingMessage.value = null
+                val uncertain = unfinished?.unconfirmed == true
+                turn.delegation?.let {
+                    if (uncertain) endHandoff(it, DelegationStatus.INTERRUPTED, "有操作未收到回执，请核对结果。")
+                    else endHandoff(it, DelegationStatus.FAILED, "未能完成委托，请打开接手助手的通讯记录查看详情。")
+                }
                 try {
                     val marker = if (scheduled != null) null else (e as? CompactionFailure)?.marker
                     val reason = replyFailure(e, retry.value)
                     repo.finishRun(conversationId, streamingMessage.value, marker ?: AgentMessage(
                         role = MessageRole.NOTICE, content = reason, isError = true,
                     ))
-                    if (scheduled != null) scheduled.result = TaskResult.failure(reason)
+                    if (scheduled != null) scheduled.result = if (uncertain) TaskResult(RunStatus.INTERRUPTED, reason)
+                        else TaskResult.failure(reason)
                     else if (turn.delegation == null) alerts.localFailed(conversationId, runId)
                     if (regenerationHistory != null) editor(turn.id).error = "重答未完成，原回答已保留。$reason"
                 } catch (cancelled: CancellationException) {
@@ -1590,7 +1653,7 @@ class LocalChat(
             } finally {
                 retry.value = null
                 streamingMessage.value = null
-                runningTool.value = null
+                runningTools.value = null
                 plan.finish()
                 turn.handoff?.let { pending ->
                     try { endHandoff(pending.item, DelegationStatus.INTERRUPTED, "交接中断，接手助手未开始执行。") }
@@ -1605,6 +1668,7 @@ class LocalChat(
         val code = failure?.failureStatus
         val waitMs = failure?.retryAfterMillis
         val detail = when {
+            error is com.henry.dalapp.agent.IncompleteToolWork -> error.detail
             error is CompactionFailure -> error.reason
             error is com.henry.dalapp.agent.ModelInputTooLarge -> error.message.orEmpty()
             error is DalappRepository.HistoryChanged -> "压缩期间对话有变化，已停止生成。请核对后重试。"

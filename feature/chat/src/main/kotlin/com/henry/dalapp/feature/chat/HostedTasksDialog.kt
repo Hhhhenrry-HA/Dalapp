@@ -516,7 +516,7 @@ private fun HostedRunSummary(run: HostRun) {
 @Composable
 private fun JournalRow(row: AgentMessage, timeline: ToolTimeline, files: @Composable (ToolActivity) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        val activity = timeline.activity(row, generating = false, runningId = null, waitingId = null)
+        val activity = timeline.activity(row, generating = false)
         if (activity != null) {
             ToolHistory(activity)
             files(activity)

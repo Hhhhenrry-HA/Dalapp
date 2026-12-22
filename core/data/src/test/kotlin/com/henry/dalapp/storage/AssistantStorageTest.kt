@@ -605,6 +605,94 @@ class AssistantStorageTest {
         assertEquals(listOf(GroupWork(trigger.id, listOf(input, batch, result))), repo.groups.work(group, a.id))
     }
 
+    @Test fun groupProgressCommitsBeforeToolsAndDoesNotConsumeFinalReply() = runTest {
+        val repo = newRepository()
+        val member = GroupMember(repo.ensureAssistant(), "A", "Phone")
+        val store = repo.groups
+        val id = store.create(GroupProfile("G", listOf(member)))
+        val trigger = GroupEvent(text = "Review", mentions = listOf(member.id))
+        store.append(id, trigger)
+        val run = PendingGroupRun(id, member.id, UUID.randomUUID().toString(), trigger.id)
+        val step = AgentMessage(role = MessageRole.ASSISTANT, content = "**Checking**",
+            toolCalls = listOf(ToolCall("call", "inspect", "{}")), providerPayloadJson = "private")
+        suspend fun record(row: AgentMessage) = store.record(id, member.id, trigger.id, row, run)
+        val update = checkNotNull(record(step)).event(member, trigger.id)
+        assertNotEquals(step.id, update.id)
+        assertEquals(step.content, update.text)
+        assertEquals(update, checkNotNull(store.get(id)).events.last())
+        record(step)
+        val oversized = step.copy(id = UUID.randomUUID().toString(), content = "字".repeat(180_000))
+        assertNull(checkNotNull(record(oversized)).text)
+        assertEquals(update, checkNotNull(store.get(id)).events.last())
+        record(AgentMessage(role = MessageRole.TOOL, toolCallId = "call", content = "private result"))
+        val final = GroupEvent(id = run.runId, sender = member, triggerId = trigger.id, text = "Done")
+        record(AgentMessage(role = MessageRole.ASSISTANT, content = final.text))
+        store.publishLocal(run, final)
+        assertEquals(listOf(trigger, update, final), checkNotNull(store.get(id)).events.drop(1))
+    }
+
+    @Test fun replayAfterInterleavedStepsKeepsStoppedMemberProgressAndPeerFinal() = runTest {
+        val store = newRepository().groups
+        val a = GroupMember("a", "A", "Phone")
+        val b = GroupMember("b", "B", "VPS")
+        val id = store.create(GroupProfile("Group", listOf(a, b)))
+        val question = GroupEvent(text = "Review", mentions = listOf(a.id, b.id))
+        store.append(id, question)
+        fun step(sender: GroupMember) = GroupEvent(sender = sender, triggerId = question.id, text = "Checking", progress = true)
+        val stopped = step(a)
+        val beforeDisconnect = step(b)
+        val afterReconnect = step(b)
+        val final = GroupEvent(sender = b, triggerId = question.id, text = "Done")
+        for (event in listOf(beforeDisconnect, stopped, beforeDisconnect, afterReconnect, final)) store.append(id, event)
+        assertEquals(listOf(question, beforeDisconnect, stopped, afterReconnect, final), checkNotNull(store.get(id)).events.drop(1))
+    }
+
+    @Test fun syncSnapshotChecksRosterAndGenerationOnEachRead() = runTest {
+        val store = newRepository().groups
+        val a = GroupMember("a", "A", "Phone")
+        val b = GroupMember("b", "B", "VPS")
+        val profile = GroupProfile("Group", listOf(a, b))
+        val id = store.create(profile)
+        val initial = checkNotNull(store.readSyncSnapshot(id, null))
+        val removed = GroupEvent(profile = profile.copy(members = listOf(a)))
+        store.append(id, removed)
+        val current = checkNotNull(store.readSyncSnapshot(id, initial))
+        assertEquals(setOf(a.id), current.memberIds)
+        assertEquals(removed, current.thread.events.last())
+        store.clear(id, removed.id)
+        val reset = checkNotNull(store.readSyncSnapshot(id, current))
+        assertNotEquals(initial.thread.events.first().id, reset.thread.events.single().id)
+        assertEquals(setOf(a.id), reset.memberIds)
+    }
+
+    @Test fun clearingGroupReplacesGenerationAndRejectsUnconfirmedCompactions() = runTest {
+        val repo = newRepository()
+        val local = GroupMember(repo.ensureAssistant(), "A", "Phone")
+        val remote = GroupMember(HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString()).key, "B", "VPS")
+        val profile = GroupProfile("Group", listOf(local, remote), "Keep")
+        val store = repo.groups
+        val id = store.create(profile)
+        val generation = store.authorizedGroups(local.id).single().events.first().id
+        val item = GroupEvent(text = "old public record")
+        store.append(id, item)
+        store.record(id, local.id, item.id, question("old work"))
+        store.saveDraft(id, GroupDraft("unsent", replyTo = item.id))
+        val pending = PendingGroupRun(id, remote.id, UUID.randomUUID().toString(), item.id, compacting = true)
+        store.track(pending)
+        assertTrue(runCatching { store.clear(id, item.id) }.isFailure)
+        assertEquals(pending, store.pending().single())
+        store.forget(pending.runId)
+        store.clear(id, item.id)
+        val first = store.authorizedGroups(local.id).single().events.single()
+        assertTrue(first.id != generation)
+        assertEquals(profile, first.profile)
+        assertTrue(store.work(id, local.id).isEmpty())
+        assertEquals(GroupDraft("unsent"), store.loadDraft(id))
+        store.append(id, GroupEvent(profile = profile.copy(members = listOf(remote))))
+        assertTrue(store.authorizedGroups(local.id).isEmpty())
+        assertTrue(runCatching { store.clear(id, first.id) }.isFailure)
+    }
+
     @Test fun groupDraftSurvivesReopenAndCommitsAttachmentsOnlyWithSuccessfulSend() = runTest {
         val root = context.cacheDir.resolve(UUID.randomUUID().toString())
         val (group, draft, interrupted) = withFileRepository(root) { repo ->

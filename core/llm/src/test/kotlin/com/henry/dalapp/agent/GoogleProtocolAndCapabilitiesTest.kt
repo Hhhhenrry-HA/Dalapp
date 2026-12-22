@@ -181,6 +181,33 @@ class GoogleProtocolAndCapabilitiesTest {
     }
 
     @Test
+    fun idlessGeminiReplayKeepsAnInterruptedFirstCallInItsOriginalSlot() {
+        val accumulator = GoogleGeminiAdapter.Accumulator()
+        accumulator.accept(SseParser.SseEvent(null, """{"candidates":[{"content":{"parts":[
+            {"functionCall":{"name":"lookup","args":{"slot":"first"}}},
+            {"functionCall":{"name":"lookup","args":{"slot":"second"}}}
+        ]},"finishReason":"STOP"}]}"""))
+        val turn = accumulator.finish()
+        val assistant = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = turn.toolCalls,
+            providerPayloadJson = turn.providerPayloadJson)
+        val second = AgentMessage(role = MessageRole.TOOL, toolCallId = turn.toolCalls[1].id,
+            toolStatus = ToolOutcomeStatus.SUCCEEDED, content = """{"status":"succeeded","value":"second"}""")
+        val recorded = listOf(AgentMessage(role = MessageRole.USER, content = "Look up both"), assistant, second)
+        val preset = ModelPreset(name = "Gemini", provider = ProviderType.GOOGLE, model = "gemini-3-pro")
+        val body = GoogleGeminiAdapter.buildBody(LlmChatRequest(preset, "", recorded))
+        val outgoing = AgentJson.parseToJsonElement(body.toString()).jsonObject.getValue("contents").jsonArray
+        fun functions(index: Int, key: String) = outgoing[index].jsonObject.getValue("parts").jsonArray
+            .map { it.jsonObject.getValue(key).jsonObject }
+        val calls = functions(1, "functionCall")
+        val responses = functions(2, "functionResponse")
+        assertTrue((calls + responses).all { "id" !in it && it["name"] == JsonPrimitive("lookup") })
+        assertEquals(listOf("first", "second"), calls.map { it["args"]?.jsonObject?.get("slot")?.jsonPrimitive?.content })
+        val values = responses.map { it.getValue("response").jsonObject }
+        assertEquals(listOf("unconfirmed", "succeeded"), values.map { it["status"]?.jsonPrimitive?.content })
+        assertEquals(JsonPrimitive("second"), values.last()["value"])
+    }
+
+    @Test
     fun nonVisionModelRejectsLatestImageAndDegradesHistoricalImageAndSupportsToolsToggle() {
         val client = DirectLlmClient()
         val textOnlyPreset = ModelPreset(

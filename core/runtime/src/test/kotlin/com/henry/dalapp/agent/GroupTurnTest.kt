@@ -5,6 +5,8 @@ import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
 
+internal fun GroupInput.forServer() = copy(thread = thread.copy(events = thread.events.map { it.groupReplicaProjection() }))
+
 class GroupTurnTest {
     private val phone = GroupMember("a", "Sam", "phone")
     private val server = GroupMember("b", "Sam", "server")
@@ -13,6 +15,49 @@ class GroupTurnTest {
     private val trigger = GroupEvent(text = "Review", mentions = listOf(phone.id))
     private val thread = GroupThread("room", listOf(created, trigger))
     private val input = GroupInput(thread, phone.id, trigger.id)
+
+    @Test fun progressIsPublicTextOnlyAndNeverCompletesOrReopensATurn() {
+        val row = AgentMessage(role = MessageRole.ASSISTANT, content = "Status", toolCalls = listOf(ToolCall("1", "inspect", "{}")))
+        assertNull(row.copy(isStreaming = true).groupProgress())
+        assertNull(row.copy(content = " ").groupProgress())
+        assertNull(row.copy(toolCalls = listOf(ToolCall("2", GROUP_REPLY, "{}"))).groupProgress())
+        val ledger = GroupHistory()
+        assertTrue(thread.events.all(ledger::append))
+        val first = checkNotNull(row.groupProgress()).event(phone, trigger.id)
+        assertFalse(ledger.append(first.copy(mentions = listOf(server.id))))
+        assertFalse(ledger.append(first.copy(sender = null)))
+        assertTrue(ledger.append(first))
+        assertFalse(ledger.append(first))
+        fun next() = first.copy(id = java.util.UUID.randomUUID().toString())
+        assertTrue(ledger.append(next()))
+        assertTrue(ledger.append(next().copy(progress = false)))
+        assertFalse(ledger.append(next()))
+        assertFalse(ledger.append(next().copy(progress = false)))
+    }
+
+    @Test fun oversizedProgressAcknowledgesTheStepWithoutTransportingItsBody() {
+        val step = AgentMessage(role = MessageRole.ASSISTANT, content = "x".repeat(100_000),
+            toolCalls = listOf(ToolCall("one", "lookup", "{}")))
+        val small = checkNotNull(step.groupProgress())
+        assertEquals(step.content, small.text)
+        assertNotEquals(step.id, small.id)
+        for (body in listOf("界".repeat(180_000), "\u0001".repeat(100_000))) {
+            val skipped = checkNotNull(step.copy(content = body).groupProgress())
+            assertEquals(small.id, skipped.id)
+            assertNull(skipped.text)
+            assertTrue(runCatching { skipped.event(phone, trigger.id) }.isFailure)
+        }
+    }
+
+    @Test fun idleMemberSeesStoredWorkWithoutAnotherQuestionOrNewFileGrant() {
+        val first = GroupTurn(input)
+        val work = listOf(GroupWork(trigger.id, listOf(first.question, AgentMessage(role = MessageRole.ASSISTANT, content = "answer"))))
+        val idle = GroupTurn.idle(thread, phone.id, remote = false)
+        assertEquals(first.history(work).dropLast(1), idle.history(work))
+        assertEquals(first.tool().definition, idle.tool().definition)
+        assertEquals(thread.events.size, GroupTurn.idle(thread, server.id, remote = true).history(emptyList()).size)
+        assertTrue(runCatching { GroupTurn.idle(thread, "outsider", remote = false) }.isFailure)
+    }
 
     @Test fun onlySelectedIdentityCanRespondAndPlainReplyEndsRelay() {
         val plain = trigger.copy(text = "@Sam", mentions = emptyList())
@@ -101,7 +146,7 @@ class GroupTurnTest {
         val projected = authorized.forServer()
         assertTrue(projected.thread.events.all { it.attachments.isEmpty() })
         assertEquals(emptyList<String>(), projected.thread.events[1].remoteAttachmentRecipients)
-        assertEquals(listOf(server.id), projected.thread.events.last().remoteAttachmentRecipients)
+        assertTrue(projected.thread.events.last().remoteAttachmentRecipients.isEmpty())
 
         val file = current.copy(localPath = "")
         val prior = GroupTurn(authorized.copy(triggerId = firstEvent.id).forServer(), listOf(old.copy(localPath = "")))

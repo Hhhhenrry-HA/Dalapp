@@ -16,6 +16,11 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -53,25 +58,28 @@ class SpeechTransportTest {
 
     @Test fun fishSearchAndSynthesisUseDifferentEndpoints() = runBlocking {
         val requests = ConcurrentLinkedQueue<Incoming>()
+        val audio = "ID3${"0".repeat(16)}"
         withServer({ exchange ->
             requests += exchange.record()
             if (exchange.requestMethod == "GET") {
                 exchange.reply(200, """{"items":[{"_id":"fish-id","title":"Demo voice","description":"Sample"}]}""")
-            } else exchange.reply(200, "audio fixture", "audio/mpeg")
+            } else exchange.reply(200, audio, "audio/mpeg")
         }) { base ->
             val transport = SpeechTransport()
-            val fish = TtsConfig(TtsProvider.FISH_AUDIO, "$base/v1", "test-key", voiceId = "fish-id")
+            val fish = TtsConfig(TtsProvider.FISH_AUDIO, "$base/gateway/fish/", "test-key", "private-model", "fish-id")
             val openAi = TtsConfig(TtsProvider.OPENAI, base, "test-key", "test-model", "test-voice")
-            assertEquals(listOf(FishVoice("fish-id", "Demo voice", "Sample")), transport.searchFishVoices(fish, "中文 & title"))
-            assertEquals("audio fixture", transport.synthesize(fish, "朗读这一句").decodeToString())
-            assertEquals("audio fixture", transport.synthesize(openAi, "Read this").decodeToString())
+            assertEquals(listOf(FishVoice("fish-id", "Demo voice", "Sample")), transport.searchFishVoices(fish.baseUrl, "中文 & title", fish.apiKey))
+            assertEquals(audio, transport.synthesize(fish, "朗读这一句").decodeToString())
+            assertEquals(audio, transport.synthesize(openAi, "Read this").decodeToString())
         }
         val directory = requests.remove()
-        assertEquals("/model", directory.path)
+        assertEquals("/gateway/fish/model", directory.path)
+        assertEquals("Bearer test-key", directory.authorization)
         assertEquals("page_size=24&page_number=1&title=中文 & title", directory.query)
         val fish = requests.remove()
-        assertEquals("/v1/tts", fish.path)
-        assertEquals("s3-pro", fish.model)
+        assertEquals("/gateway/fish/v1/tts", fish.path)
+        assertEquals("Bearer test-key", fish.authorization)
+        assertEquals("private-model", fish.model)
         assertEquals(buildJsonObject {
             put("text", "朗读这一句")
             put("reference_id", "fish-id")
@@ -85,6 +93,26 @@ class SpeechTransportTest {
             put("voice", "test-voice")
             put("response_format", "mp3")
         }, Json.parseToJsonElement(openAi.body))
+    }
+
+    @Test fun officialFishDirectoryNeverReceivesTheSynthesisKey() = runBlocking {
+        val requests = ConcurrentLinkedQueue<Request>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests += request
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body("""{"items":[{"_id":"fish-id","title":"Demo voice"}]}""".toResponseBody()).build()
+        }.build()
+        val transport = SpeechTransport(client)
+        val expected = listOf(FishVoice("fish-id", "Demo voice"))
+        assertEquals(expected, transport.searchFishVoices("", ""))
+        assertEquals(expected, transport.searchFishVoices("https://api.fish.audio./v1/tts", "Demo", "test-key"))
+        assertEquals(2, requests.size)
+        requests.forEach { request ->
+            assertEquals("GET", request.method)
+            assertEquals("/model", request.url.encodedPath)
+            assertEquals(null, request.header("Authorization"))
+        }
     }
 
     @Test fun throttlingAndRedirectNeverSendASecondRequest() = runBlocking {
@@ -105,7 +133,7 @@ class SpeechTransportTest {
             assertEquals(SpeechError.HTTP, rejected.error)
             assertEquals(503, rejected.httpStatus)
             assertFalse(rejected.toString().contains("private"))
-            val redirect = runCatching { transport.searchFishVoices(fish, "") }.exceptionOrNull() as SpeechException
+            val redirect = runCatching { transport.searchFishVoices(fish.baseUrl, "") }.exceptionOrNull() as SpeechException
             assertEquals(307, redirect.httpStatus)
             assertEquals(2, count.get())
         }
@@ -139,6 +167,28 @@ class SpeechTransportTest {
                 val afterCancel = try { input.read() } catch (_: SocketException) { -1 }
                 assertEquals(-1, afterCancel)
             }
+        }
+    }
+
+    @Test fun officialFishRejectsUnknownModelsBeforeSynthesis() {
+        val fish = TtsConfig(TtsProvider.FISH_AUDIO, apiKey = "test-key", voiceId = "fish-id")
+        for (base in listOf("", "https://api.fish.audio./v1/tts")) {
+            val result = runCatching { SpeechTransport.ttsEndpoint(fish.copy(baseUrl = base, model = "s3-pro-fere")) }
+            assertEquals(SpeechError.NOT_CONFIGURED, (result.exceptionOrNull() as SpeechException).error)
+        }
+        assertEquals("https://api.fish.audio/v1/tts", SpeechTransport.ttsEndpoint(fish).toString())
+        assertEquals("/v1/tts", SpeechTransport.ttsEndpoint(fish.copy(model = "s3-pro-free")).encodedPath)
+        assertEquals("/v1/tts", SpeechTransport.ttsEndpoint(fish.copy(model = "drama-3")).encodedPath)
+    }
+
+    @Test fun fishAcceptsVersionedBasesAndCompleteSynthesisRoutes() {
+        val config = TtsConfig(TtsProvider.FISH_AUDIO, apiKey = "test-key", voiceId = "fish-id")
+        for ((input, expected) in listOf(
+            "/gateway/v1/" to "/gateway/v1/tts",
+            "/gateway/v1/tts/" to "/gateway/v1/tts",
+            "/gateway/tts" to "/gateway/tts",
+        )) {
+            assertEquals(expected, SpeechTransport.ttsEndpoint(config.copy(baseUrl = "https://example.invalid$input")).encodedPath)
         }
     }
 
@@ -220,6 +270,24 @@ class SpeechTransportTest {
             reject(unsupported, text = "X".repeat(MAX_VOICE_TEXT_CHARS + 1))
         }
         assertEquals(0, calls.get())
+    }
+
+    @Test fun fishReadingRejectsWrongMimeAndWrongAudioBeforePlayback() = runBlocking {
+        val replies = ConcurrentLinkedQueue(listOf(
+            "audio/wav" to "ID3${"0".repeat(32)}",
+            "application/octet-stream" to "RIFF0000WAVE${"0".repeat(40)}",
+        ))
+        withServer({ exchange ->
+            val (type, bytes) = replies.remove()
+            exchange.reply(200, bytes, type)
+        }) { base ->
+            val transport = SpeechTransport()
+            val config = TtsConfig(TtsProvider.FISH_AUDIO, base, "test-key", voiceId = "configured")
+            repeat(2) {
+                val result = runCatching { transport.synthesize(config, "Hello") }
+                assertEquals(SpeechError.INVALID_RESPONSE, (result.exceptionOrNull() as SpeechException).error)
+            }
+        }
     }
 
     @Test fun rejectsAudioThatDoesNotMatchTheRequestedFormat() = runBlocking {

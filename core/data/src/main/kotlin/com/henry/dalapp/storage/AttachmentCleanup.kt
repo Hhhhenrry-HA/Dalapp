@@ -6,6 +6,8 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import com.henry.dalapp.agent.AgentJson
+import kotlinx.serialization.encodeToString
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -18,8 +20,34 @@ import java.util.logging.Logger
 @Entity(tableName = "pending_attachment_deletes")
 internal data class PendingAttachmentDelete(@PrimaryKey val fileName: String)
 
+// All private, group and task journals use messages. Versions, drafts and delegation
+// cards own independent references. Keep single-file deletion and cold recovery in sync.
+private const val FILE_REFERENCES = """
+    SELECT attachmentsJson AS refs FROM messages WHERE attachmentsJson <> '[]'
+    UNION ALL SELECT payload FROM reply_version_messages
+    UNION ALL SELECT files FROM chat_drafts
+    UNION ALL SELECT imagesJson FROM delegations
+"""
+
+// This namespace belongs exclusively to WorkspaceImageSnapshot, including partial writes.
+private const val GENERATED_MEDIA_PREFIX = "media-"
+private const val MEDIA_SUFFIX = "[a-zA-Z0-9]{1,12}"
+private val generatedName = Regex("$GENERATED_MEDIA_PREFIX-?[0-9]+\\.$MEDIA_SUFFIX")
+private val mediaSuffix = Regex(MEDIA_SUFFIX)
+
+internal fun AttachmentStore.createGeneratedMedia(extension: String): File {
+    val suffix = extension.takeIf(mediaSuffix::matches) ?: "bin"
+    return File.createTempFile(GENERATED_MEDIA_PREFIX, ".$suffix", root)
+}
+
 @Dao
 internal interface AttachmentCleanupDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM (" + FILE_REFERENCES + ") WHERE instr(refs, :encodedName) > 0)")
+    suspend fun referenced(encodedName: String): Boolean
+
+    @Query("SELECT refs FROM (" + FILE_REFERENCES + ") WHERE instr(refs, :prefix) > 0")
+    fun referencesContaining(prefix: String): android.database.Cursor
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun enqueue(rows: List<PendingAttachmentDelete>)
 
@@ -30,8 +58,31 @@ internal interface AttachmentCleanupDao {
     suspend fun forget(name: String)
 }
 
-/** Only visit transaction-recorded candidates. The caller holds the storage write lock throughout. */
+/** The caller holds the storage write lock throughout. */
 internal class AttachmentCleanup(private val store: AttachmentStore, private val dao: AttachmentCleanupDao) {
+    suspend fun referenced(fileName: String): Boolean = dao.referenced(
+        AgentJson.encodeToString(fileName).removeSurrounding("\""),
+    )
+
+    /** Before any producer starts. A crash between writing media and committing its receipt
+     * cannot enqueue a delete. Only generated basenames are ASCII and safe to match in raw JSON. */
+    fun discardUnclaimedMedia() {
+        val names = store.root.list() ?: return LOG.warning("Cannot list generated attachments")
+        val candidates = names.filterTo(hashSetOf(), generatedName::matches)
+        if (candidates.isEmpty()) return
+        try {
+            dao.referencesContaining(GENERATED_MEDIA_PREFIX).use { cursor ->
+                while (candidates.isNotEmpty() && cursor.moveToNext()) {
+                    for (match in generatedName.findAll(cursor.getString(0))) candidates.remove(match.value)
+                }
+            }
+        } catch (failure: android.database.sqlite.SQLiteException) {
+            LOG.warning("Cannot check generated attachment references (${failure.javaClass.simpleName}); keeping files")
+            return
+        }
+        for (name in candidates) removeFile(name)
+    }
+
     suspend fun enqueue(paths: List<String>) {
         val root = store.root.canonicalFile
         val candidates = paths.mapNotNull { path ->
@@ -44,9 +95,9 @@ internal class AttachmentCleanup(private val store: AttachmentStore, private val
         if (candidates.isNotEmpty()) dao.enqueue(candidates)
     }
 
-    suspend fun drain(stillReferenced: suspend (String) -> Boolean) {
+    suspend fun drain() {
         for (name in dao.pending()) {
-            if (!name.isSafeAttachmentLeaf() || stillReferenced(name) || removeFile(name)) dao.forget(name)
+            if (!name.isSafeAttachmentLeaf() || referenced(name) || removeFile(name)) dao.forget(name)
         }
     }
 

@@ -19,7 +19,7 @@ import kotlinx.serialization.json.Json
 
 @Composable
 private fun Choice(label: String, checked: Boolean, enabled: Boolean = true, choose: () -> Unit) {
-    Row(Modifier.fillMaxWidth().selectable(checked, enabled, Role.RadioButton, choose).padding(vertical = 8.dp),
+    Row(Modifier.fillMaxWidth().selectable(selected = checked, enabled = enabled, role = Role.RadioButton, onClick = choose).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         RadioButton(checked, onClick = null, enabled = enabled)
         Text(label, style = MaterialTheme.typography.bodyMedium)

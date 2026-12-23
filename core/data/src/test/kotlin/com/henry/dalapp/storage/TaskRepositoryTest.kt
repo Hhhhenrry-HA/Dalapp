@@ -4,6 +4,9 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AgentJson
+import com.henry.dalapp.agent.GroupMember
+import com.henry.dalapp.agent.GroupProfile
+import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ToolCall
@@ -40,6 +43,7 @@ import com.henry.dalapp.tasks.TaskTiming
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -166,6 +170,64 @@ class TaskRepositoryTest {
         assertEquals(paused, store.get(original.id))
     }
 
+    @Test fun inboxDraftsPreserveTextAndMentionsAndOnlyReadSelectedOwners() = runTest {
+        val group = repo.groups.create(GroupProfile("Team", listOf(GroupMember(ownerId, "Owner", "Phone"))))
+        val host = HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString())
+        val unlisted = host.copy(assistant = UUID.randomUUID().toString())
+        val ownerDraft = "  first line\nsecond line  "
+        repo.saveDraft(LocalDraft(ownerId, ownerDraft, emptyList()))
+        repo.groups.saveDraft(group, GroupDraft(everyone = true))
+        HostedDraftStore(context, host).save(HostedDraft(text = "unsent", sending = "pending"))
+        HostedDraftStore(context, unlisted).save(HostedDraft(text = "private"))
+        val drafts = repo.observeInboxDrafts(context, flowOf(setOf(host)))
+        assertEquals(mapOf(ownerId to InboxDraft(ownerDraft, false),
+            "group:$group" to InboxDraft("", false, true), host.key to InboxDraft("unsent", false)), drafts.first())
+        repo.groups.saveDraft(group, GroupDraft(replyTo = "reply only"))
+        assertTrue("group:$group" !in drafts.first())
+    }
+
+    @Test fun historicalTaskReceiptsUseTheClaimedOwnerAndNotTheCurrentPlan() = runTest {
+        val store = repo.taskStore
+        val other = repo.createAssistant("Replacement")
+        val plan = store.save(null, spec, now)
+        val run = checkNotNull(store.claim(plan, first))
+        assertTrue(store.observeInboxTaskReceipts().first().isEmpty())
+        val journal = repo.startTaskQuestion(plan, run.id, question("scheduled question"), ReasoningLevel.AUTO)
+        repo.completeRun(journal)
+        assertTrue(store.finish(run.id, RunStatus.SUCCEEDED, "original result", first))
+        store.save(checkNotNull(store.get(plan.id)), spec.copy(assistantId = other), first)
+
+        val receipt = store.observeInboxTaskReceipts().first().single()
+        assertEquals(run.id, receipt.runId)
+        assertEquals(journal, receipt.journalId)
+        assertEquals(ownerId, receipt.originatingAssistantId)
+        assertEquals(ownerId, receipt.assistantId)
+        assertEquals(TaskKind.ASSISTANT, receipt.kind)
+        assertTrue(repo.getMessages(ownerId).isEmpty())
+        repo.deleteConversation(ownerId)
+        val retired = store.observeInboxTaskReceipts().first().single()
+        assertNull(retired.assistantId)
+        assertEquals(ownerId, retired.originatingAssistantId)
+    }
+
+    @Test fun reminderRemainsAReceiptWithoutNotificationOrAssistantAndAfterEditingThePlan() = runTest {
+        val store = repo.taskStore
+        val plan = store.save(null, spec.copy(kind = TaskKind.REMINDER, assistantId = null), now)
+        val run = checkNotNull(store.claim(plan, first))
+        assertTrue(store.finish(run.id, RunStatus.SUCCEEDED, "reminder content", first, notificationsEnabled = true))
+        assertEquals(run.id, store.pendingNotices().single().first.id)
+        store.noticeHandled(run.id)
+        store.save(checkNotNull(store.get(plan.id)), spec, first)
+
+        val receipt = store.observeInboxTaskReceipts().first().single()
+        assertEquals(run.id, receipt.runId)
+        assertTrue(receipt.isReminder)
+        assertEquals("reminder content", receipt.detail)
+        assertNull(receipt.assistantId)
+        assertNull(receipt.originatingAssistantId)
+        assertNull(receipt.journalId)
+    }
+
     @Test fun pendingNotificationSurvivesBaselineChangeAndRestartUntilHandled() = runTest {
         val store = repo.taskStore
         val plan = store.save(null, spec.copy(kind = TaskKind.CHECK), now)
@@ -263,6 +325,8 @@ class TaskRepositoryTest {
         assertEquals(terminalIds.drop(1).asReversed(), history.filterNot { it.active }.map { it.id })
         assertNull(store.run(originalRun.id))
         assertNull(repo.getConversation(oldJournal))
+        store.finish(oldestActive.id, RunStatus.FAILED, "finished later", first + 102)
+        assertEquals(oldestActive.id, store.observeInboxTaskReceipts().first().first().runId)
     }
 
     @Test fun taskJournalUsesItsOwnConversationAndDoesNotTouchDraftsOrSelection() = runTest {

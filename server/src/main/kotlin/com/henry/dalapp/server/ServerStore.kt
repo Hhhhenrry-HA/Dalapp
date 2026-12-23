@@ -677,6 +677,25 @@ internal class ServerStore(root: Path) : AutoCloseable {
         next?.let { HostWire.json.encodeToString(it) }, owner, old.id, old.revision,
     )
 
+    private data class RosterHistory(
+        val revision: Long,
+        val previews: Map<String, com.henry.dalapp.agent.ChatPreview>,
+        val tasks: Map<String, com.henry.dalapp.host.HostTaskReceipt>,
+    )
+
+    @Volatile private var rosterHistory: RosterHistory? = null
+
+    // Query the single database writer's change counter without holding it across a history read.
+    @Synchronized private fun rosterStorageRevision() = db.query("SELECT total_changes()") { it.getLong(1) }.single()
+
+    fun rosterRecords(): Pair<Map<String, com.henry.dalapp.agent.ChatPreview>, Map<String, com.henry.dalapp.host.HostTaskReceipt>> {
+        val revision = rosterStorageRevision()
+        val records = rosterHistory?.takeIf { it.revision == revision } ?: readHistory {
+            RosterHistory(revision, privateChatPreviews(), latestScheduledReceipts())
+        }.also { rosterHistory = it }
+        return records.previews to records.tasks
+    }
+
     internal fun <T> readHistory(block: Connection.() -> T): T = DriverManager.getConnection(url).use { read ->
         read.autoCommit = false
         read.block()

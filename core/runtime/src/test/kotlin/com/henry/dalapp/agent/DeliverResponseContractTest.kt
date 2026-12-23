@@ -95,6 +95,12 @@ class DeliverResponseContractTest {
             assertNull(DeliverResponseProtocol.deliveredBodyOrNull(validCall, okReceipt.copy(toolStatus = status)))
         }
         assertNull(DeliverResponseProtocol.deliveredBodyOrNull(validCall, null))
+        for (invalidReceipt in listOf(okReceipt.copy(isError = true), okReceipt.copy(privateToTurn = true),
+            okReceipt.copy(isStreaming = true), okReceipt.copy(toolName = "another_tool"), okReceipt.copy(toolCallId = "another-call"))) {
+            assertNull(DeliverResponseProtocol.deliveredBodyOrNull(validCall, invalidReceipt))
+        }
+        assertEquals("# Delivered\n\nDone.", DeliverResponseProtocol.deliveredBodyOrNull(
+            validCall.copy(providerId = "provider-call"), okReceipt.copy(toolCallId = "provider-call")))
         assertNull(DeliverResponseProtocol.deliveredBodyOrNull(validCall.copy(argumentsJson = """{"body":123}"""), okReceipt))
         assertNull(DeliverResponseProtocol.deliveredBodyOrNull(validCall.copy(argumentsJson = """{}"""), okReceipt))
         assertNull(DeliverResponseProtocol.deliveredBodyOrNull(validCall.copy(argumentsJson = "{bad"), okReceipt))

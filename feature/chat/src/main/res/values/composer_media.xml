@@ -1,5 +1,6 @@
 <resources>
     <string name="composer_system_voice_unavailable">此设备没有可用的系统识别服务，请检查语音设置。</string>
+    <string name="composer_capture_limit">这次内容过多，未加入草稿。请分次添加。</string>
     <string name="composer_capture_busy">正在录音或处理上一次选择，请完成后再试。</string>
     <string name="composer_retry_attachment_capture">当前还不能添加附件，请稍后重新选择。</string>
     <string name="composer_retry_voice_capture">当前还不能接收语音，请稍后重新输入。</string>

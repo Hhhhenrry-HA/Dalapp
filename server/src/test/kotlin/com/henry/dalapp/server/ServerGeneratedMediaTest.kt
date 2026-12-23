@@ -73,6 +73,40 @@ class ServerGeneratedMediaTest {
         assertEquals(0, count(root, "generated_media_block"))
     }
 
+    @Test fun privateRosterUsesOnlyPublishedProductsFromMatchingSuccessfulReceipts() {
+        val root = folder.newFolder().toPath()
+        ServerStore(root).use { store ->
+            assertTrue(store.create(HostAssistant(owner, "Owner", "m")))
+            store.begin(owner, question, run)
+            val voice = store.saveGeneratedMedia(owner, run.id, "private-name.mp3", "audio/mpeg", byteArrayOf(42), "private transcript")
+            val speech = com.henry.dalapp.agent.GENERATE_SPEECH_TOOL
+            val present = com.henry.dalapp.agent.PRESENT_TOOL_NAME
+            val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(
+                com.henry.dalapp.agent.ToolCall("voice", speech, "{}"), com.henry.dalapp.agent.ToolCall("file", present, "{}"),
+            ))
+            val response = AgentMessage(role = MessageRole.TOOL, toolCallId = "voice", toolName = speech,
+                toolStatus = com.henry.dalapp.agent.ToolOutcomeStatus.SUCCEEDED, attachments = listOf(voice), createdAt = 20L)
+            store.publish(owner, run, listOf(batch, response))
+            val first = store.rosterRecords().first.getValue(owner)
+            assertEquals(response.id, first.id)
+            assertEquals(com.henry.dalapp.agent.PreviewKind.VOICE, first.kind)
+            assertEquals("", first.text)
+
+            val path = "private-folder/report.pdf"
+            val digest = java.util.Base64.getEncoder().encodeToString(ByteArray(32))
+            val file = response.copy(id = id(), toolCallId = "file", toolName = present, attachments = emptyList(), createdAt = 10L,
+                content = """{"ok":true,"scope":"workspace","workspace":"local","path":"$path","digest":"$digest","sizeBytes":42,"serverWorkspaceOutputs":["$path"]}""")
+            store.publish(owner, run.copy(status = "SUCCEEDED"), listOf(file), finished = true)
+            val last = store.rosterRecords().first.getValue(owner)
+            assertEquals(file.id, last.id)
+            assertEquals(file.id, last.lastIncomingId)
+            assertEquals(10L, last.createdAt)
+            assertEquals(2, last.incoming)
+            assertEquals(com.henry.dalapp.agent.PreviewKind.FILE, last.kind)
+            assertEquals("report.pdf", last.text)
+        }
+    }
+
     @Test fun failedGroupTurnOffersOnlyItsCommittedGeneratedMediaAndPreservesFailure() {
         val root = folder.newFolder().toPath()
         val group = run.copy(groupId = id())

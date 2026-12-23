@@ -27,6 +27,9 @@ class GroupVoiceExcerptTest {
         assertEquals(message.text, message.groupSearchExcerpt("Lin"))
         assertNull(message.groupSearchExcerpt("Monday"))
         assertNull(message.copy(sender = null).groupSearchExcerpt("Friday"))
+        assertNull(message.copy(progress = true).groupSearchExcerpt("plan"))
+        val mention = GroupEvent(mentions = listOf(speaker.id))
+        assertEquals("@${speaker.name}", mention.groupSearchExcerpt("@Lin", listOf(speaker)))
         assertNull(GroupEvent(profile = GroupProfile("Friday", listOf(speaker))).groupSearchExcerpt("Friday"))
     }
 }

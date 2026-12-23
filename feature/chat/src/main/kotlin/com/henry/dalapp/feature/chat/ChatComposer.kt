@@ -1,70 +1,34 @@
 package com.henry.dalapp.feature.chat
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.AttachFile
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.PhotoCamera
-import androidx.compose.material.icons.rounded.Psychology
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderState
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.agent.ReasoningLevel
@@ -94,8 +58,7 @@ internal fun canSendComposer(
 @Composable
 internal fun ChatComposer(
     text: String,
-    compact: Boolean,
-    maxEditorLines: Int,
+    textHeightBudget: Dp,
     onTextChange: (String) -> Unit,
     attachments: List<MessageAttachment>,
     isImportingAttachment: Boolean,
@@ -105,56 +68,27 @@ internal fun ChatComposer(
     onRemoveAttachment: (String) -> Unit,
     onOpenSpeech: () -> Unit,
     onOpenSkills: () -> Unit,
-    model: ComposerModel?,
-    approvalMode: ApprovalMode,
+    hasModel: Boolean,
     context: ComposerContext?,
     isGenerating: Boolean,
     isCompacting: Boolean,
-    onOpenModelPicker: () -> Unit,
-    onSetReasoning: ((ReasoningLevel) -> Unit)?,
-    onOpenApproval: () -> Unit,
-    onToggleApproval: () -> Unit,
-    automaticApprovalDescription: Int = R.string.composer_permission_confirm_text,
-    automaticApprovalWarning: (@Composable () -> Unit)? = null,
     onSend: () -> Unit,
     onStop: () -> Unit,
     canStop: Boolean = true,
-    canChangeApproval: Boolean = true,
     uploadProgress: Pair<Long, Long>? = null,
     onCancelUpload: (() -> Unit)? = null,
 ) = key(media.owner) {
     val running = isGenerating || isCompacting
     val canSend = canSendComposer(!saving, blocked, isImportingAttachment || uploadProgress != null,
-        model != null, text, attachments.isNotEmpty())
-    val colors = MaterialTheme.colorScheme
-    var confirmAutomatic by remember(media.owner, approvalMode) { mutableStateOf(false) }
-    if (confirmAutomatic && approvalMode == ApprovalMode.ASK) {
-        AlertDialog(
-            onDismissRequest = { confirmAutomatic = false },
-            title = { Text(stringResource(R.string.composer_permission_confirm_title, ApprovalMode.AUTO.labelZh)) },
-            text = {
-                Column {
-                    Text(stringResource(automaticApprovalDescription))
-                    automaticApprovalWarning?.invoke()
-                }
-            },
-            confirmButton = {
-                TextButton(enabled = canChangeApproval, onClick = { confirmAutomatic = false; onToggleApproval() }) {
-                    Text(stringResource(R.string.composer_permission_confirm))
-                }
-            },
-            dismissButton = { TextButton(onClick = { confirmAutomatic = false }) { Text(stringResource(R.string.context_cancel)) } },
-        )
-    }
-    ComposerFrame(compact, editor = {
-        BasicTextField(
-            value = text, onValueChange = onTextChange, readOnly = saving,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
-            cursorBrush = SolidColor(colors.primary), maxLines = maxEditorLines,
-            modifier = it,
-            decorationBox = { ComposerEditorContent(text, compact, it) },
-        )
-    }, attachments = {
+        hasModel, text, attachments.isNotEmpty())
+    // The owner supplies the text. Only the selection/IME composition lives with this editor.
+    var field by remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
+    val value = if (field.text == text) field else TextFieldValue(text, TextRange(text.length))
+    SideEffect { if (field.text != text) field = value }
+    ComposerFrame(textHeightBudget, value, onValueChange = { next ->
+        field = next
+        if (next.text != text) onTextChange(next.text)
+    }, readOnly = saving, attachments = {
         if (attachments.isNotEmpty() || isImportingAttachment) {
             Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (isImportingAttachment && uploadProgress == null) {
@@ -179,111 +113,122 @@ internal fun ChatComposer(
                 }
             }
         }
-    }) { target, availableWidth ->
-        val controlCount = if (context == null) 5 else 6
-        val showVoice = media.hasVoiceConfiguration && !running && availableWidth >= target * controlCount
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                ComposerMoreMenu(
-                    target = target,
-                    enabled = !saving,
-                    showVoice = !showVoice,
-                    onPickImages = media.pickImages,
-                    onPickFiles = media.pickFiles,
-                    onTakePhoto = media.takePhoto,
-                    onOpenSkills = onOpenSkills,
-                    onVoiceInput = media.voiceInput,
-                    onOpenSpeech = onOpenSpeech,
-                )
-                ComposerPermission(approvalMode, target, enabled = canChangeApproval, onClick = {
-                    onOpenApproval()
-                    if (approvalMode == ApprovalMode.ASK) confirmAutomatic = true else onToggleApproval()
-                })
-            }
-            if (context != null) ContextUsageButton(context.usage, context.limit, context.trigger, isCompacting, context.onOpen,
-                modifier = Modifier.size(target, DalappSpacing.TouchTarget))
-            if (showVoice) {
-                IconButton(onClick = media.voiceInput, enabled = !saving,
-                    modifier = Modifier.size(target, DalappSpacing.TouchTarget)) {
-                    Icon(Icons.Rounded.Mic, stringResource(R.string.composer_voice_input), tint = colors.onSurfaceVariant)
-                }
-            }
-            ComposerModelControl(
-                modelName = model?.name, provider = model?.provider,
-                supportsReasoning = model?.supportsReasoning == true && onSetReasoning != null,
-                reasoningLevel = model?.reasoning ?: ReasoningLevel.AUTO,
-                target = target,
-                onOpenModelPicker = onOpenModelPicker,
-                onSetReasoning = onSetReasoning,
-            )
-            ComposerSendButton(
-                running = running,
-                enabled = if (running) canStop else canSend,
-                onClick = if (running) onStop else onSend,
-                compacting = isCompacting,
-                target = target,
-            )
+    }, leading = { target ->
+        ComposerMoreMenu(target, !saving && !isImportingAttachment, media.pickImages, media.pickFiles, media.takePhoto,
+            onOpenSkills, media.voiceInput, onOpenSpeech)
+    }, trailing = { target ->
+        if (context != null) ContextUsageButton(context.usage, context.limit, context.trigger, isCompacting, context.onOpen,
+            modifier = Modifier.size(target, DalappSpacing.TouchTarget))
+        ComposerSendButton(running, if (running) canStop else canSend, if (running) onStop else onSend, isCompacting, target)
+    })
+}
+
+/** Status rows share the remaining space above the editor. They never measure before the send row. */
+@Composable
+internal fun ChatDock(
+    notices: @Composable ColumnScope.() -> Unit,
+    editor: @Composable () -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // Keep some transcript visible on a normal phone, then give priority to actionable notices.
+        val transcript = (maxHeight - 160.dp).coerceIn(0.dp, 64.dp)
+        val dock = maxHeight - transcript
+        val composer = (dock - DalappSpacing.TouchTarget).coerceAtLeast(DalappSpacing.TouchTarget + 4.dp).coerceAtMost(dock)
+        Column(Modifier.fillMaxWidth().heightIn(max = dock)) {
+            Column(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 208.dp)
+                .verticalScroll(rememberScrollState()), content = notices)
+            Box(Modifier.fillMaxWidth().heightIn(max = composer)) { editor() }
         }
     }
 }
 
-@Composable
-internal fun ComposerEditorContent(text: String, compact: Boolean, innerTextField: @Composable () -> Unit) {
-    Box(
-        Modifier.fillMaxWidth().heightIn(min = if (compact) 36.dp else 48.dp)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        if (text.isEmpty()) Text(
-            stringResource(R.string.composer_placeholder), color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
-        innerTextField()
-    }
+/** Only normal mode has the ten-line cap. Neither mode consumes space reserved for the keyboard or approvals. */
+internal fun editorLineLimit(available: Dp, line: Dp, expanded: Boolean): Int {
+    val capacity = (available / line).toInt().coerceAtLeast(1)
+    return if (expanded) capacity else capacity.coerceAtMost(10)
 }
 
+/** Widen in place instead of popping a second TextField: the input connection, composing text,
+ * selection, scroll and the anchor of the group mention menu all stay with the same editor. */
 @Composable
 internal fun ComposerFrame(
-    compact: Boolean,
-    editor: @Composable (Modifier) -> Unit,
+    textHeightBudget: Dp,
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    readOnly: Boolean,
     attachments: @Composable () -> Unit = {},
-    controls: @Composable (Dp, Dp) -> Unit,
+    leadingCount: Int = 1,
+    editorFocus: FocusRequester = remember { FocusRequester() },
+    leading: @Composable (Dp) -> Unit,
+    trailing: @Composable (Dp) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val editorLabel = stringResource(R.string.composer_editor)
-
-    Surface(
-        modifier = Modifier.fillMaxWidth().padding(bottom = if (compact) 0.dp else 6.dp),
-        shape = RoundedCornerShape(26.dp),
-        color = colors.surfaceContainer,
-        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.65f)),
-    ) {
-        Column(Modifier.padding(horizontal = 6.dp, vertical = if (compact) 4.dp else 6.dp)) {
-            attachments()
-            editor(Modifier.fillMaxWidth().semantics { contentDescription = editorLabel })
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val target = minOf(DalappSpacing.TouchTarget, maxWidth / 5)
-                controls(target, maxWidth)
+    val style = MaterialTheme.typography.bodyLarge
+    val line = with(LocalDensity.current) { style.lineHeight.toDp() }
+    val label = stringResource(R.string.composer_editor)
+    var expanded by remember { mutableStateOf(false) }
+    var longText by remember { mutableStateOf(false) }
+    if (value.text.isEmpty()) LaunchedEffect(Unit) { expanded = false; longText = false }
+    BackHandler(enabled = expanded) { expanded = false }
+    // Measure the editor and its controls first. Only accessory rows (mentions, media, upload)
+    // may scroll out of the way when the keyboard leaves little room.
+    Column(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+        Column(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 128.dp)
+            .verticalScroll(rememberScrollState())) { attachments() }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val touch = DalappSpacing.TouchTarget
+            val toggle = (longText || expanded) && value.text.isNotEmpty()
+            val compactRoom = (minOf(textHeightBudget, maxHeight) - 16.dp).coerceAtLeast(line)
+            // Never make the layout mode depend on wrapping: widening a short editor can remove a
+            // line, which would otherwise switch it back to the narrow mode on the very next frame.
+            val stack = (expanded || maxWidth < touch * (leadingCount + 2) + 92.dp) && maxHeight >= touch * 2
+            val expandInline = !stack && toggle && (compactRoom < line * 3 || line * 3 + 16.dp < touch * 2 || maxHeight < touch * 2)
+            val startSlots = leadingCount + if (expandInline) 1 else 0
+            val target = minOf(touch, maxWidth / (leadingCount + 3))
+            val room = (compactRoom - if (stack) touch else 0.dp).coerceAtLeast(line)
+            val lines = editorLineLimit(room, line, expanded)
+            Surface(
+                modifier = Modifier.fillMaxWidth().padding(start = if (stack) 0.dp else target * startSlots,
+                    end = if (stack) 0.dp else target * 2, bottom = if (stack) touch else 0.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = colors.surfaceContainer,
+                border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .55f)),
+            ) {
+                BasicTextField(
+                    value = value, onValueChange = onValueChange, readOnly = readOnly,
+                    textStyle = style.copy(color = colors.onSurface), cursorBrush = SolidColor(colors.primary),
+                    maxLines = lines, minLines = if (expanded) lines else 1,
+                    onTextLayout = { longText = it.lineCount >= 3 || it.didOverflowHeight },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = touch).focusRequester(editorFocus)
+                        .semantics { contentDescription = label },
+                    decorationBox = { field ->
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.CenterStart) {
+                            if (value.text.isEmpty()) Text(stringResource(R.string.composer_placeholder),
+                                color = colors.onSurfaceVariant, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            field()
+                        }
+                    },
+                )
             }
+            Row(Modifier.align(Alignment.BottomStart), verticalAlignment = Alignment.CenterVertically) {
+                leading(target)
+                if ((stack || expandInline) && toggle) ExpandButton(expanded, target) { expanded = !expanded }
+            }
+            if (!stack && !expandInline && toggle) {
+                Box(Modifier.align(Alignment.TopStart)) { ExpandButton(false, target) { expanded = true } }
+            }
+            Row(Modifier.align(Alignment.BottomEnd), verticalAlignment = Alignment.CenterVertically) { trailing(target) }
         }
     }
 }
 
-// The tappable area is independent of the painted circle, including when switching to Stop.
 @Composable
-private fun ComposerCircleButton(
-    target: Dp,
-    onClick: () -> Unit,
-    color: Color,
-    contentColor: Color,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    icon: @Composable (Modifier) -> Unit,
-) {
-    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.size(target, DalappSpacing.TouchTarget)) {
-        Surface(shape = CircleShape, color = color, contentColor = contentColor) {
-            Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) { icon(Modifier.size(20.dp)) }
-        }
+private fun ExpandButton(expanded: Boolean, width: Dp, toggle: () -> Unit) {
+    IconButton(onClick = toggle, modifier = Modifier.size(width, DalappSpacing.TouchTarget)) {
+        Icon(if (expanded) Icons.Rounded.CloseFullscreen else Icons.Rounded.OpenInFull,
+            stringResource(if (expanded) R.string.composer_collapse else R.string.composer_expand),
+            modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -296,114 +241,33 @@ internal fun ComposerSendButton(
     target: Dp = DalappSpacing.TouchTarget,
 ) {
     val colors = MaterialTheme.colorScheme
-    ComposerCircleButton(
-        target = target,
-        onClick = onClick,
-        enabled = enabled,
-        color = when {
-            !enabled -> colors.surfaceContainerHigh
-            running -> colors.error
-            else -> colors.primary
-        },
-        contentColor = when {
-            !enabled -> colors.onSurfaceVariant
-            running -> colors.onError
-            else -> colors.onPrimary
-        },
-    ) { size ->
-        Icon(
-            if (running) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
-            contentDescription = stringResource(when {
-                compacting -> R.string.context_stop_compacting
-                running -> R.string.context_stop_generating
-                else -> R.string.composer_send
-            }),
-            modifier = size,
-        )
-    }
-}
-
-@Composable
-internal fun ComposerModelControl(
-    modelName: String?,
-    provider: ProviderType?,
-    supportsReasoning: Boolean = false,
-    reasoningLevel: ReasoningLevel,
-    target: Dp,
-    onOpenModelPicker: () -> Unit,
-    onSetReasoning: ((ReasoningLevel) -> Unit)? = null,
-) {
-    var expanded by remember(modelName, provider) { mutableStateOf(false) }
-    val chooseModel = stringResource(R.string.composer_choose_model)
-    val reasoning = stringResource(R.string.composer_reasoning_level, reasoningLevel.labelZh)
-    val modelLabel = modelName ?: chooseModel
-    val description = if (supportsReasoning) stringResource(R.string.composer_model_and_reasoning, modelLabel, reasoning)
-        else modelLabel
-    Box {
-        // The full model name lives in the menu and the accessibility label; the bar shows only its protocol.
-        ComposerCircleButton(
-            target = target,
-            onClick = { if (supportsReasoning) expanded = true else onOpenModelPicker() },
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.semantics { contentDescription = description },
-        ) { size -> ProtocolIcon(provider, size) }
-        if (supportsReasoning && onSetReasoning != null) {
-            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, shape = RoundedCornerShape(20.dp)) {
-                ComposerReasoningSlider(reasoningLevel, onSetReasoning)
-                DropdownMenuItem(
-                    text = {
-                        Column {
-                            Text(stringResource(R.string.composer_switch_model))
-                            Text(modelLabel, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
-                    },
-                    leadingIcon = { Icon(Icons.Rounded.Psychology, contentDescription = null) },
-                    onClick = { expanded = false; onOpenModelPicker() },
-                )
+    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(target, DalappSpacing.TouchTarget)) {
+        Surface(shape = CircleShape,
+            color = when { !enabled -> colors.surfaceContainerHigh; running -> colors.error; else -> colors.primary },
+            contentColor = when { !enabled -> colors.onSurfaceVariant; running -> colors.onError; else -> colors.onPrimary },
+        ) {
+            Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
+                Icon(if (running) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
+                    contentDescription = stringResource(when {
+                        compacting -> R.string.context_stop_compacting
+                        running -> R.string.context_stop_generating
+                        else -> R.string.composer_send
+                    }), modifier = Modifier.size(20.dp))
             }
         }
     }
 }
 
-/** Brand marks keep their own colours; the monochrome OpenAI mark follows the theme. */
 @Composable
-private fun ProtocolIcon(provider: ProviderType?, modifier: Modifier) {
-    when (provider) {
-        null -> Icon(Icons.Rounded.Psychology, null, modifier, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        ProviderType.OPENAI_COMPATIBLE, ProviderType.OPENAI_RESPONSES ->
-            Icon(painterResource(R.drawable.ic_protocol_openai), null, modifier, tint = MaterialTheme.colorScheme.onSurface)
-        ProviderType.ANTHROPIC -> Image(painterResource(R.drawable.ic_protocol_claude), null, modifier)
-        ProviderType.GOOGLE, ProviderType.GOOGLE_VERTEX -> Image(painterResource(R.drawable.ic_protocol_gemini), null, modifier)
-    }
-}
-
-@Composable
-internal fun ComposerPermission(mode: ApprovalMode, target: Dp, onClick: () -> Unit, enabled: Boolean = true) {
-    val automatic = mode == ApprovalMode.AUTO
-    val label = stringResource(R.string.composer_permission)
-    val colors = MaterialTheme.colorScheme
-    ComposerCircleButton(
-        target = target,
-        onClick = onClick,
-        enabled = enabled,
-        color = if (automatic) colors.tertiaryContainer else colors.surfaceContainerHigh,
-        contentColor = if (automatic) colors.onTertiaryContainer else colors.onSurfaceVariant,
-        modifier = Modifier.semantics { stateDescription = mode.labelZh },
-    ) { size -> Icon(if (automatic) Icons.Rounded.Bolt else Icons.Rounded.Shield, label, size) }
-}
-
-@Composable
-private fun ComposerMoreMenu(
+internal fun ComposerMoreMenu(
     target: Dp,
     enabled: Boolean,
-    showVoice: Boolean,
     onPickImages: () -> Unit,
     onPickFiles: () -> Unit,
-    onTakePhoto: () -> Unit,
-    onOpenSkills: () -> Unit,
-    onVoiceInput: () -> Unit,
-    onOpenSpeech: () -> Unit,
+    onTakePhoto: (() -> Unit)? = null,
+    onOpenSkills: (() -> Unit)? = null,
+    onVoiceInput: (() -> Unit)? = null,
+    onOpenSpeech: (() -> Unit)? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
@@ -411,49 +275,23 @@ private fun ComposerMoreMenu(
             Icon(Icons.Rounded.Add, stringResource(R.string.composer_more), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, shape = RoundedCornerShape(20.dp)) {
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.composer_pick_images)) },
-                leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null) },
-                enabled = enabled,
-                onClick = { expanded = false; onPickImages() },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.composer_take_photo)) },
-                leadingIcon = { Icon(Icons.Rounded.PhotoCamera, contentDescription = null) },
-                enabled = enabled,
-                onClick = { expanded = false; onTakePhoto() },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.composer_pick_files)) },
-                leadingIcon = { Icon(Icons.Rounded.AttachFile, contentDescription = null) },
-                enabled = enabled,
-                onClick = { expanded = false; onPickFiles() },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.composer_skills)) },
-                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
-                onClick = { expanded = false; onOpenSkills() },
-            )
-            if (showVoice) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.composer_voice_input)) },
-                    leadingIcon = { Icon(Icons.Rounded.Mic, contentDescription = null) },
-                    enabled = enabled,
-                    onClick = { expanded = false; onVoiceInput() },
-                )
+            @Composable fun choice(label: Int, icon: ImageVector, action: (() -> Unit)?, available: Boolean = enabled) {
+                if (action != null) DropdownMenuItem(text = { Text(stringResource(label)) },
+                    leadingIcon = { Icon(icon, null) }, enabled = available, onClick = { expanded = false; action() })
             }
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.composer_voice_settings)) },
-                leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
-                onClick = { expanded = false; onOpenSpeech() },
-            )
+            choice(R.string.composer_pick_images, Icons.Rounded.Image, onPickImages)
+            choice(R.string.composer_take_photo, Icons.Rounded.PhotoCamera, onTakePhoto)
+            choice(R.string.composer_pick_files, Icons.Rounded.AttachFile, onPickFiles)
+            choice(R.string.composer_voice_input, Icons.Rounded.Mic, onVoiceInput)
+            choice(R.string.composer_skills, Icons.Rounded.AutoAwesome, onOpenSkills, true)
+            choice(R.string.composer_voice_settings, Icons.Rounded.Tune, onOpenSpeech, true)
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ComposerReasoningSlider(level: ReasoningLevel, onSetLevel: (ReasoningLevel) -> Unit) {
+internal fun ComposerReasoningSlider(level: ReasoningLevel, onSetLevel: (ReasoningLevel) -> Unit) {
     val levels = ReasoningLevel.entries
     val sliderState = remember(level) {
         SliderState(

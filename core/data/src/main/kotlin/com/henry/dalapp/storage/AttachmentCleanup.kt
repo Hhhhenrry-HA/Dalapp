@@ -16,7 +16,7 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.logging.Logger
 
-/** Local-only work left by a committed private-history clear. Never part of a portable backup. */
+/** Unreferenced files released by a committed edit. Never part of a portable backup. */
 @Entity(tableName = "pending_attachment_deletes")
 internal data class PendingAttachmentDelete(@PrimaryKey val fileName: String)
 
@@ -93,6 +93,16 @@ internal class AttachmentCleanup(private val store: AttachmentStore, private val
             }
         }.distinct().map(::PendingAttachmentDelete)
         if (candidates.isNotEmpty()) dao.enqueue(candidates)
+    }
+
+    /** A committed draft, send or restore must not be reported as failed if only cleanup failed.
+     * Leave the durable queue intact for the next drain; startup still checks it strictly. */
+    suspend fun drainAfterCommit() {
+        try { drain() }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) {
+            LOG.warning("Could not drain committed attachment cleanup (${e.javaClass.simpleName}); will retry")
+        }
     }
 
     suspend fun drain() {

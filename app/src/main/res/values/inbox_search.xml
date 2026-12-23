@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="inbox_search_title">搜索</string>
+    <string name="inbox_search_local_hint">搜索好友、设备、群聊或消息</string>
+    <string name="inbox_search_history_hint">搜索消息内容</string>
+    <string name="inbox_search_contacts">好友和群聊</string>
+    <string name="inbox_search_messages">消息记录</string>
+    <string name="inbox_search_missing">这个聊天已不在列表中。</string>
+    <string name="inbox_search_empty">没有找到匹配的结果。</string>
+    <string name="inbox_search_failed">搜索失败，请重试。</string>
+    <string name="inbox_search_retry">重试</string>
+    <string name="inbox_search_remote_choose">在某位 VPS 好友的记录中搜索</string>
+    <string name="inbox_search_remote_explain">关键词只会发送给你选择的好友所在的设备。</string>
+    <string name="inbox_search_remote_send">搜索这位好友的记录</string>
+    <string name="inbox_search_remote_offline">设备未确认在线，暂时不能搜索这位好友的记录。</string>
+    <string name="inbox_search_remote_more">仅显示最近的匹配结果，可缩小搜索范围。</string>
+    <string name="inbox_search_target_label">%1$s · %2$s</string>
+    <string name="inbox_search_local_scope">消息记录仅搜索手机私聊及群聊。VPS 私聊需单独选择好友。</string>
+</resources>

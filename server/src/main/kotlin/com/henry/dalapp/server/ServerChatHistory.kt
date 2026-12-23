@@ -4,6 +4,7 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolReceipts
+import com.henry.dalapp.agent.deliveredChatText
 import com.henry.dalapp.agent.isDelegationEvent
 import com.henry.dalapp.agent.withoutDelegationQuestion
 import com.henry.dalapp.host.HostHistoryHit
@@ -104,16 +105,17 @@ internal fun Connection.searchChatHistory(owner: String, query: String, before: 
     while (hits.size <= SEARCH_LIMIT) {
         // SQLite lower() is ASCII-only, so final matching uses the same Unicode semantics as the phone.
         val candidates = historyRows(owner, "AND seq<? AND json_extract(body,'$.role') IN ('USER','ASSISTANT') ORDER BY seq DESC LIMIT 64", boundary)
-        for ((seq, message) in candidates) {
-            val text = if (message.role != MessageRole.ASSISTANT) message.content else {
-                if (DeliverResponseProtocol.isPreludeCall(message)) continue
-                if (message.toolCalls.none { it.name == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL }) message.content else {
-                    val receipts = historyRows(owner, """AND seq>? AND seq<coalesce((SELECT min(seq) FROM messages
-                        WHERE owner=? AND journal='' AND seq>? AND json_extract(body,'$.role') IN ('USER','ASSISTANT','CHECKPOINT')),
-                        9223372036854775807) AND json_extract(body,'$.role')='TOOL' ORDER BY seq""", seq, owner, seq).map { it.message }
-                    DeliverResponseProtocol.readableText(message, ToolReceipts(listOf(message) + receipts))
+        for ((seq, message, handoff) in candidates) {
+            if (handoff != null || message.delegationSource != null || message.isError || message.isStreaming) continue
+            val text = if (message.role == MessageRole.ASSISTANT && message.toolCalls.isNotEmpty()) {
+                if (message.toolCalls.none { it.name == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL }) continue
+                val receipts = historyRows(owner, """AND seq>? AND seq<coalesce((SELECT min(seq) FROM messages
+                    WHERE owner=? AND journal='' AND seq>? AND json_extract(body,'$.role') IN ('USER','ASSISTANT','CHECKPOINT')),
+                    9223372036854775807) AND json_extract(body,'$.role')='TOOL' ORDER BY seq""", seq, owner, seq).map {
+                    if (it.handoff == null) it.message else it.message.copy(isError = true)
                 }
-            }
+                deliveredChatText(message, receipts)?.second ?: continue
+            } else message.content
             val match = text.indexOf(query, ignoreCase = true)
             if (match >= 0) {
                 val left = (match - 44).coerceAtLeast(0)

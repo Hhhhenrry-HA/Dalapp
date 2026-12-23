@@ -18,6 +18,7 @@ import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.storage.ConversationSummary
 import com.henry.dalapp.storage.DalappRepository
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -187,17 +188,6 @@ class ChatSession(
 ) {
     private val settings = settingsState.settings
     val activeConversationId = MutableStateFlow<String?>(null)
-    /** 从工作区等页面引用到聊天输入框的文字，聊天页取走后清空。 */
-    data class DraftInsertion(val owner: String, val text: String)
-    val draftInsertion = MutableStateFlow<DraftInsertion?>(null)
-
-    fun prepareDraftInsertion(text: String, owner: String? = currentAssistant()?.id): Boolean {
-        if (owner == null || conversations.value.none { it.isAssistant && it.id == owner }) return false
-        draftInsertion.value = DraftInsertion(owner, text)
-        return true
-    }
-    /** 全文搜索选中的消息，聊天页滚动到位后清空。 */
-    val jumpToMessage = MutableStateFlow<String?>(null)
 
     // A first real empty result must be distinguishable from the startup placeholder.
     val conversationRoster: StateFlow<List<ConversationSummary>?> =
@@ -242,17 +232,33 @@ class ChatSession(
         activeConversationId.value = id
     }
 
-    /** Both the model settings screen and the composer reserve the captured assistant before writing. */
-    suspend fun selectPreset(preset: ModelPreset, owner: String? = currentAssistant()?.id) {
+    data class PresetScope(
+        val profiles: List<ProviderProfile>,
+        val storedPresetId: String?,
+        val effectivePreset: ModelPreset?,
+    )
+
+    /** Model management uses its own explicit scope, never the currently displayed assistant. */
+    fun observePresetScope(owner: String?): Flow<PresetScope> =
+        combine(settings, conversations, providerProfiles) { config, roster, profiles ->
+            val assistant = roster.firstOrNull { it.isAssistant && it.id == owner }
+            val presets = profiles.flatMap { it.toPresets() }
+            PresetScope(
+                profiles = profiles,
+                storedPresetId = if (owner == null) config.defaultPresetId else assistant?.presetId,
+                effectivePreset = if (owner == null || assistant != null) assistant.resolvePreset(presets, config.defaultPresetId) else null,
+            )
+        }
+
+    /** A global choice changes only the default. A phone chat choice changes only that assistant. */
+    suspend fun selectPreset(preset: ModelPreset, owner: String? = null) {
         val release = checkNotNull(generation.tryAcquireChatOperation(owner ?: "default-preset"))
         try {
-            if (owner != null) {
-                checkNotNull(repo.updateConversation(owner) {
-                    check(it.isAssistant)
-                    it.copy(presetId = preset.id, reasoningLevel = preset.reasoningLevel)
-                })
+            if (owner == null) {
+                repo.preferences.update { it.copy(defaultPresetId = preset.id) }
+            } else {
+                checkNotNull(repo.updateConversation(owner) { it.copy(presetId = preset.id, reasoningLevel = preset.reasoningLevel) })
             }
-            repo.preferences.update { it.copy(defaultPresetId = preset.id) }
         } finally { release() }
     }
 }

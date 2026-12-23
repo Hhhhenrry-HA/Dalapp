@@ -16,10 +16,16 @@ import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.ProviderModel
+import com.henry.dalapp.agent.ProviderProfile
+import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.agent.RESUME_ON_COMPLETION
 import com.henry.dalapp.agent.delegationResultId
 import com.henry.dalapp.agent.isDelegationEvent
+import com.henry.dalapp.session.ChatSession
+import com.henry.dalapp.session.GenerationState
+import com.henry.dalapp.session.SettingsState
 import com.henry.dalapp.session.resolvePreset
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -116,6 +122,62 @@ class AssistantStorageTest {
         }
     }
 
+    @Test fun versionFourteenInboxUpgradePreservesDraftsAndAppliesReceiptOwnership() {
+        val name = "v14-inbox-${UUID.randomUUID()}.db"
+        // Frozen migration-facing portion of the 8fd8ac8 Room 14 schema. This exercises the SQL
+        // against historical rows without reverse-engineering a fixture from the current entities.
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
+            raw.execSQL("""CREATE TABLE conversations (id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL,
+                presetId TEXT, reasoningLevel TEXT NOT NULL, approvalMode TEXT NOT NULL, journalHomeKey TEXT,
+                pinned INTEGER NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL)""")
+            raw.execSQL("""CREATE TABLE chat_drafts (owner TEXT NOT NULL PRIMARY KEY, body TEXT NOT NULL, files TEXT NOT NULL)""")
+            raw.execSQL("""CREATE TABLE scheduled_tasks (id TEXT NOT NULL PRIMARY KEY, revision TEXT NOT NULL,
+                specJson TEXT NOT NULL, nextAt INTEGER, manualAt INTEGER, baseline TEXT, conversationId TEXT,
+                FOREIGN KEY(conversationId) REFERENCES conversations(id) ON DELETE SET NULL)""")
+            raw.execSQL("""CREATE TABLE task_runs (id TEXT NOT NULL PRIMARY KEY, taskId TEXT NOT NULL, title TEXT NOT NULL,
+                startedAt INTEGER NOT NULL, status TEXT NOT NULL, conversationId TEXT, detail TEXT NOT NULL,
+                finishedAt INTEGER, cursor TEXT, pendingNotice TEXT,
+                FOREIGN KEY(taskId) REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+                FOREIGN KEY(conversationId) REFERENCES conversations(id) ON DELETE SET NULL)""")
+            raw.execSQL("INSERT INTO conversations VALUES ('phone', 'Assistant', NULL, 'AUTO', 'ASK', NULL, 0, 0, 0)")
+            raw.execSQL("INSERT INTO chat_drafts VALUES ('phone', 'unsent', '[]')")
+            raw.execSQL("INSERT INTO scheduled_tasks VALUES ('task', 'revision', '{}', NULL, NULL, NULL, NULL)")
+            raw.execSQL("INSERT INTO task_runs VALUES ('run', 'task', 'Task', 0, 'SUCCEEDED', NULL, '', 1, NULL, 'REMINDER')")
+            raw.version = 14
+        }
+        val callback = object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(DATABASE_VERSION) {
+            override fun onConfigure(db: androidx.sqlite.db.SupportSQLiteDatabase) = db.setForeignKeyConstraintsEnabled(true)
+            override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) = error("Expected a historical database")
+            override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                assertEquals(14, oldVersion)
+                assertEquals(15, newVersion)
+                ADD_INBOX_STORAGE.migrate(db)
+            }
+        }
+        val config = androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context).name(name).callback(callback).build()
+        try {
+            androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(config).use { helper ->
+                val migrated = helper.writableDatabase
+                migrated.query("SELECT body FROM chat_drafts WHERE owner='phone'").use { cursor ->
+                    assertTrue(cursor.moveToFirst())
+                    assertEquals("unsent", cursor.getString(0))
+                }
+                migrated.query("SELECT kind, claimedAssistantId FROM task_runs WHERE id='run'").use { cursor ->
+                    assertTrue(cursor.moveToFirst())
+                    assertEquals("REMINDER", cursor.getString(0))
+                    assertTrue(cursor.isNull(1))
+                }
+                migrated.execSQL("INSERT INTO draft_receipts VALUES ('phone', '[\"share\"]')")
+                migrated.execSQL("INSERT INTO pending_chat_resets VALUES ('phone')")
+                migrated.execSQL("DELETE FROM conversations WHERE id='phone'")
+                migrated.query("SELECT owner FROM draft_receipts").use { cursor -> assertFalse(cursor.moveToFirst()) }
+                migrated.query("SELECT owner FROM pending_chat_resets").use { cursor -> assertTrue(cursor.moveToFirst()) }
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test fun corruptCurrentDatabaseIsRefusedWithoutReplacingItsContents() = runTest {
         val root = context.cacheDir.resolve(UUID.randomUUID().toString())
         val id = withFileRepository(root) { repo ->
@@ -170,18 +232,36 @@ class AssistantStorageTest {
         assertNull(repo.memoryFor(next).readMemory("topic.md"))
     }
 
-    @Test fun hostProposalCannotReplaceNewerPhoneProfileOrAnotherAssistantPersona() = runTest {
+    @Test fun profileCanBeEditedBeforeAnyAssistantAndCannotReplaceNewerPhoneText() = runTest {
         val repo = newRepository()
+        val before = repo.observeMyProfile().first()
+        assertEquals("", before)
+        assertTrue(repo.replaceMyProfile(before, "保留原文\n"))
+        assertTrue(repo.observeConversations().first().isEmpty())
         val first = repo.ensureAssistant()
         val second = repo.createAssistant("Second", identity = "second only")
-        val original = repo.profileFor(first)
-        val other = repo.profileFor(second)
-        repo.saveHostUser(original.user, "saved on phone")
-        assertTrue(runCatching { repo.saveHostUser(original.user, "stale") }.isFailure)
-        assertEquals(original.copy(user = "saved on phone"), repo.profileFor(first))
-        assertEquals(other.copy(user = "saved on phone"), repo.profileFor(second))
-        repo.saveHostUser("saved on phone", "")
+        assertFalse(repo.replaceMyProfile(before, "stale"))
+        assertEquals(ResidentProfile(user = "保留原文\n"), repo.profileFor(first))
+        assertEquals(ResidentProfile(name = "Second", identity = "second only", user = "保留原文\n"), repo.profileFor(second))
+        assertTrue(repo.replaceMyProfile("保留原文\n", ""))
         assertEquals("", repo.profileFor(first).user)
+    }
+
+    @Test fun manualEditorsIgnoreTheOtherScopeButRejectStaleEditsInTheirOwnScope() = runTest {
+        val repo = newRepository()
+        val owner = repo.ensureAssistant()
+        val original = repo.observePersona(owner).first()
+        val saved = repo.observeMyProfile().first()
+        val replacement = original.copy(identity = "Persona only")
+        assertTrue(repo.replaceMyProfile(saved, "Global text"))
+        assertTrue(repo.replacePersona(owner, original, replacement))
+        assertFalse(repo.replacePersona(owner, original, original.copy(soul = "Stale persona")))
+        assertTrue(repo.replaceMyProfile("Global text", "New global text"))
+        assertEquals(replacement, repo.observePersona(owner).first())
+        assertEquals("New global text", repo.profileFor(owner).user)
+        repo.deleteConversation(owner)
+        assertFalse(repo.replacePersona(owner, replacement, original))
+        assertEquals("New global text", repo.observeMyProfile().first())
     }
 
     @Test fun sharedProfileConflictsAndScopedMemoryAreIsolatedAndDeletingDoesNotRecreateNotes() = runTest {
@@ -276,6 +356,104 @@ class AssistantStorageTest {
             assertEquals(model, owner.resolvePreset(listOf(other, model), other.id))
             assertNull(owner.resolvePreset(listOf(other), other.id))
         }
+    }
+
+    @Test fun modelSettingsKeepDefaultAndExplicitAssistantChoicesSeparate() = runTest {
+        val repo = newRepository()
+        val shown = repo.ensureAssistant()
+        val target = repo.createAssistant("Target")
+        val service = ProviderProfile(name = "Models", models = listOf(
+            ProviderModel(id = "first", modelId = "first"),
+            ProviderModel(id = "second", modelId = "second", reasoningLevel = ReasoningLevel.HIGH),
+        ))
+        repo.saveProviderProfile(service)
+        val (first, second) = service.toPresets()
+        val session = ChatSession(repo, SettingsState(repo, backgroundScope), GenerationState(), backgroundScope)
+        session.selectConversation(shown)
+
+        val fresh = session.observePresetScope(null).first { it.effectivePreset != null }
+        assertNull(fresh.storedPresetId)
+        assertEquals(first.id, fresh.effectivePreset?.id)
+
+        session.selectPreset(second, target)
+        assertNull(repo.preferences.current().defaultPresetId)
+        assertNull(repo.getConversation(shown)?.presetId)
+        assertEquals(second.id, repo.getConversation(target)?.presetId)
+        assertEquals(second.reasoningLevel, repo.getConversation(target)?.reasoningLevel)
+        assertEquals(second.id, session.observePresetScope(target).first { it.storedPresetId == second.id }.effectivePreset?.id)
+        assertEquals(first.id, session.observePresetScope(null).first { it.effectivePreset != null }.effectivePreset?.id)
+
+        session.selectPreset(first)
+        assertEquals(first.id, repo.preferences.current().defaultPresetId)
+        assertNull(repo.getConversation(shown)?.presetId)
+        assertEquals(second.id, repo.getConversation(target)?.presetId)
+        val third = repo.createAssistant("Created after choosing the default")
+        assertEquals(first.id, repo.getConversation(third)?.presetId)
+
+        repo.deleteProviderModel(second.id)
+        val changed = session.observePresetScope(target).first { scope ->
+            scope.storedPresetId == second.id && scope.profiles.flatMap { it.models }.none { it.id == second.id }
+        }
+        assertNull(changed.effectivePreset)
+        assertEquals(first.id, session.observePresetScope(null).first { it.storedPresetId == first.id }.effectivePreset?.id)
+    }
+
+    @Test fun restoredHandoffsCannotReinsertContentAfterSendOrCrossOwners() = runTest {
+        val repo = newRepository()
+        val phone = repo.ensureAssistant()
+        val member = GroupMember(phone, "A", "Phone")
+        val team = repo.groups.create(GroupProfile("G", listOf(member)))
+        val key = "group:$team"
+        val item = LocalDraft(phone, "one", emptyList())
+        repo.saveDraft(item, "pick")
+        assertTrue(repo.receivedDraft(phone, "pick"))
+        assertFalse(repo.receivedDraft(key, "pick"))
+        assertTrue(runCatching { repo.saveDraft(item.copy(text = "two"), "pick") }.isFailure)
+        assertEquals(item, repo.loadDrafts().single())
+        repo.saveQuestion(phone, question(item.text), "model")
+        repo.completeRun(phone)
+        assertTrue(repo.loadDrafts().isEmpty())
+        assertTrue(repo.receivedDraft(phone, "pick"))
+        val draft = GroupDraft("team only")
+        repo.groups.saveDraft(team, draft, "pick")
+        repo.groups.clear(team, checkNotNull(repo.groups.get(team)).events.last().id)
+        assertEquals(draft, repo.groups.loadDraft(team))
+        assertTrue(repo.receivedDraft(key, "pick"))
+        repo.groups.delete(team)
+        assertFalse(repo.receivedDraft(key, "pick"))
+        repo.deleteConversation(phone)
+        assertFalse(repo.receivedDraft(phone, "pick"))
+    }
+
+    @Test fun receiptWithoutContentDoesNotRetainAnEmptyDraft() = runTest {
+        val repo = newRepository()
+        val owner = repo.ensureAssistant()
+        val empty = LocalDraft(owner, "", emptyList())
+        repo.saveDraft(empty, "empty-share")
+        assertTrue(repo.receivedDraft(owner, "empty-share"))
+        assertTrue(repo.loadDrafts().isEmpty())
+        assertTrue(runCatching { repo.saveDraft(empty.copy(owner = null), "missing-owner") }.isFailure)
+    }
+
+    @Test fun composerSendReclaimsDiscardedCopiesButKeepsSentOrSharedFiles() = runTest {
+        val repo = newRepository()
+        val owner = repo.ensureAssistant()
+        val peer = repo.createAssistant("Peer")
+        fun file(name: String) = MessageAttachment(name = name, mimeType = "text/plain",
+            localPath = repo.attachmentStore.fileFor(name).apply { writeText(name) }.path)
+        val sent = file("sent.txt")
+        val shared = file("shared.txt")
+        val dropped = file("dropped.txt")
+        repo.saveDraft(LocalDraft(peer, "keep", listOf(shared)))
+        repo.saveDraft(LocalDraft(owner, "message", listOf(sent, shared, dropped)), "share")
+        repo.saveQuestion(owner, question("message").copy(attachments = listOf(sent)), "model")
+        repo.completeRun(owner)
+        assertFalse(File(dropped.localPath).exists())
+        assertTrue(File(sent.localPath).isFile)
+        assertTrue(File(shared.localPath).isFile)
+        assertTrue(repo.receivedDraft(owner, "share"))
+        repo.saveDraft(LocalDraft(peer, "", emptyList()))
+        assertFalse(File(shared.localPath).exists())
     }
 
     @Test fun inlineReplyLeavesExistingComposerDraftOwnedByEditor() = runTest {
@@ -812,7 +990,7 @@ class AssistantStorageTest {
         val trigger = GroupEvent(text = "Review", mentions = listOf(member.id), attachments = listOf(sharedAttachment))
         source.groups.append(group, trigger)
         source.groups.record(group, member.id, trigger.id, AgentMessage(role = MessageRole.TOOL, attachments = listOf(workAttachment)))
-        source.groups.discard(sharedAttachment)
+        source.discardUnreferencedDraftFile(sharedAttachment)
         assertTrue(common.isFile)
         val archive = ByteArrayOutputStream()
         val summary = source.backupManager.export(archive, includeSecrets = false)

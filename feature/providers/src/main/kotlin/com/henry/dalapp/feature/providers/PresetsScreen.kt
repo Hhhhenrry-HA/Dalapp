@@ -105,18 +105,19 @@ fun PresetsScreen(
     onDeleteProfile: suspend (String) -> Unit,
     onFetchModels: suspend (ProviderProfile) -> Result<List<String>>,
     fleet: HostFleet,
+    ownerId: String? = null,
 ) {
     val devices by fleet.devices.collectAsStateWithLifecycle()
     val servers by fleet.servers.collectAsStateWithLifecycle()
     val hostStorageFailed by fleet.storageFailed.collectAsStateWithLifecycle()
     val hostStorageReady by fleet.storageReady.collectAsStateWithLifecycle()
-    val editor: ProviderEditorState = viewModel()
+    val editor: ProviderEditorState = viewModel(key = if (ownerId == null) "default-model" else "assistant-model:$ownerId")
     val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
-    var deletingProfile by remember { mutableStateOf<ProviderProfile?>(null) }
-    var confirmDiscard by remember { mutableStateOf(false) }
-    var saving by remember { mutableStateOf(false) }
-    var saveFailed by remember { mutableStateOf(false) }
+    var deletingProfile by remember(ownerId) { mutableStateOf<ProviderProfile?>(null) }
+    var confirmDiscard by remember(ownerId) { mutableStateOf(false) }
+    var saving by remember(ownerId) { mutableStateOf(false) }
+    var saveFailed by remember(ownerId) { mutableStateOf(false) }
     val draft = editor.draft
 
     fun save(operation: suspend () -> Unit) {
@@ -204,7 +205,8 @@ fun PresetsScreen(
         return
     }
 
-    ProvidersPage(R.string.providers_title, ::back, backEnabled = !saving, saveFailed = saveFailed) { padding ->
+    val title = if (ownerId == null) R.string.providers_title else R.string.providers_choose_assistant_model
+    ProvidersPage(title, ::back, backEnabled = !saving, saveFailed = saveFailed) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(16.dp),

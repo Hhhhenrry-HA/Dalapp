@@ -79,9 +79,11 @@ internal class ServerEngine(
             "memoryPull", "memoryPush", "memoryAck" -> replica.request(req)
             "sync", "user", "skill", "mcp", "service" -> sharing.sync(req)
             "list" -> {
+                val (previews, tasks) = store.rosterRecords()
                 val roster = assistants.values.mapNotNull { lane ->
                     val current = lane.view ?: return@mapNotNull null
-                    lane.clientView(current.copy(identity = "", soul = "", active = current.active?.withoutApproval()))
+                    lane.clientView(current.copy(identity = "", soul = "", active = current.active?.withoutApproval(),
+                        preview = previews[current.id], latestTask = tasks[current.id]))
                 }.sortedBy { it.id }
                 // Token and payload must describe the same sanitized snapshot, including real removals.
                 val token = contentDigest(HostWire.json.encodeToString(roster))

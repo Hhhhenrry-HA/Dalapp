@@ -13,13 +13,18 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.compose.runtime.rememberUpdatedState
 import com.henry.dalapp.agent.GroupEvent
+import com.henry.dalapp.agent.isChatMessage
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 internal enum class GroupPosition { SEARCH, OPEN, END, PINNED }
 
-internal data class GroupTarget(val id: String, val position: GroupPosition) {
+internal data class GroupTarget(val id: String, val position: GroupPosition, val offset: Int = 0) {
     val alignBottom get() = position == GroupPosition.END || position == GroupPosition.PINNED
 }
 
@@ -30,6 +35,10 @@ internal class GroupScrollState : NestedScrollConnection {
 
     fun open(id: String, search: Boolean = false) {
         target = GroupTarget(id, if (search) GroupPosition.SEARCH else GroupPosition.OPEN)
+    }
+
+    fun restore(anchor: TranscriptAnchor) {
+        if (!anchor.following) target = GroupTarget(anchor.id, GroupPosition.OPEN, anchor.offset)
     }
 
     fun latest(id: String) { target = GroupTarget(id, GroupPosition.END) }
@@ -71,7 +80,7 @@ internal fun GroupTarget.alignmentDelta(
     offset: Int, size: Int, viewportEnd: Int, afterPadding: Int,
     canScrollBackward: Boolean, canScrollForward: Boolean,
 ): Int {
-    val delta = if (alignBottom) offset + size + afterPadding - viewportEnd else offset
+    val delta = if (alignBottom) offset + size + afterPadding - viewportEnd else offset + this.offset
     if (delta < 0 && !canScrollBackward || delta > 0 && !canScrollForward) return 0
     return delta
 }
@@ -79,23 +88,27 @@ internal fun GroupTarget.alignmentDelta(
 @Composable
 internal fun groupUnread(
     list: LazyListState, events: List<GroupEvent>, scroll: GroupScrollState, visible: Boolean,
+    positions: ChatReadingPositions, owner: String, onReadThrough: (String) -> Unit,
 ): List<Int> {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val report by rememberUpdatedState(onReadThrough)
     val tail = events.last().id
     var observedTail by rememberSaveable(scroll) { mutableStateOf(tail) }
-    var readThrough by rememberSaveable(scroll) { mutableStateOf(tail) }
-    LaunchedEffect(scroll, events, visible) {
-        if (!visible) {
-            scroll.detach()
-            observedTail = tail
-            return@LaunchedEffect
-        }
+    var readThrough by rememberSaveable(scroll) { mutableStateOf(positions[owner]?.id ?: tail) }
+    LaunchedEffect(scroll, events, visible, lifecycle, onReadThrough) {
+        if (!visible) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
         scroll.appended(events, observedTail, list.isScrollInProgress)
         observedTail = tail
+        val lastPublic = events.indexOfLast { it.isChatMessage }
         var readIndex = events.indexOfLast { it.id == readThrough }
+        if (readIndex < 0) { readIndex = events.lastIndex; readThrough = tail }
+        positions.markSeen(owner, ReplyMarker(readThrough, 0), readIndex)
         fun markRead(index: Int) {
             if (index > readIndex) {
                 readIndex = index
                 readThrough = events[index].id
+                positions.markSeen(owner, ReplyMarker(readThrough, 0), index)
             }
         }
         snapshotFlow { Triple(scroll.target, list.layoutInfo, list.isScrollInProgress) }.collect { (target, layout, moving) ->
@@ -125,10 +138,25 @@ internal fun groupUnread(
                     }
                     return@collect
                 }
-                if (target.position != GroupPosition.SEARCH) markRead(index)
             }
-            if (!moving) scroll.settled(target, tail, !list.canScrollForward)
-            rows.lastOrNull { it.offset + it.size <= layout.viewportEndOffset }?.let { markRead(it.index) }
+            if (!moving) {
+                val atEnd = !list.canScrollForward
+                scroll.settled(target, tail, atEnd)
+                events.getOrNull(list.firstVisibleItemIndex)?.let { first ->
+                    positions.rememberAnchor(owner, TranscriptAnchor(first.id, list.firstVisibleItemScrollOffset, atEnd))
+                }
+            }
+            // No seek is pending here. Read a message as its lower edge crosses the viewport,
+            // even if the gesture ends on a later profile or progress row.
+            val completed = rows.lastOrNull { row ->
+                events[row.index].isChatMessage && row.size > 0 &&
+                    row.offset + row.size <= layout.viewportEndOffset && row.offset + row.size > layout.viewportStartOffset
+            }
+            if (completed != null) {
+                markRead(completed.index)
+                if (completed.index == lastPublic) report(events[completed.index].id)
+            }
+        }
         }
     }
     return remember(events, readThrough) { groupUnreadMessages(events, readThrough) }
@@ -137,5 +165,5 @@ internal fun groupUnread(
 internal fun groupUnreadMessages(events: List<GroupEvent>, readThrough: String?): List<Int> {
     val anchor = events.indexOfLast { it.id == readThrough }
     if (anchor < 0) return emptyList()
-    return ((anchor + 1) until events.size).filter { events[it].sender != null }
+    return ((anchor + 1) until events.size).filter { events[it].sender != null && events[it].isChatMessage }
 }

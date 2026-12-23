@@ -33,7 +33,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 internal fun DevicePage(
     store: WebDeviceStore, device: WebDevice, launch: WebLaunch, visible: Boolean, online: Boolean?,
     switch: () -> Unit, backToLocal: () -> Unit, notifications: TaskNotifications,
-    targetSessionId: String?, consumedTarget: () -> Unit, login: () -> Unit,
+    notice: TaskNotificationTarget.Remote?, onVisibleNotice: (TaskNotificationTarget.Remote) -> Unit,
+    login: () -> Unit,
 ) {
     val ready = deviceNetworkReady(launch.address.host, visible) {
         // Do not retain a cancelled login link in the device switcher.
@@ -59,6 +60,10 @@ internal fun DevicePage(
     androidx.lifecycle.compose.LifecycleResumeEffect(visible) {
         resumed = visible
         onPauseOrDispose { resumed = false }
+    }
+    // A declined network permission must leave the notification available for an explicit retry.
+    LaunchedEffect(notice, visible, resumed) {
+        if (notice != null && visible && resumed) onVisibleNotice(notice)
     }
     LaunchedEffect(state, generation, visible, resumed, online, hadPage) {
         val failure = state as? DeviceDocumentState.Failed ?: return@LaunchedEffect
@@ -102,11 +107,6 @@ internal fun DevicePage(
             val port = RemoteTaskPort(alertDocument, launch.root, notifications)
             onDispose { port.close() }
         }
-    }
-    LaunchedEffect(targetSessionId, visible) {
-        if (targetSessionId == null || !visible) return@LaunchedEffect
-        android.widget.Toast.makeText(context, R.string.task_notice_session_missing, android.widget.Toast.LENGTH_LONG).show()
-        consumedTarget()
     }
     LaunchedEffect(manager, readyPage, visible, displayed) {
         if (visible && displayed && manager?.busy == false) manager.onVisible(readyPage)

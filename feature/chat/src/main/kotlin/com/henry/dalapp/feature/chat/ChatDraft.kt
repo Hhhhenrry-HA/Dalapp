@@ -20,7 +20,15 @@ class ChatDraft internal constructor(
     val attachments: List<MessageAttachment>
         get() = if (hidden.isEmpty()) content.attachments else content.attachments.filterNot { it.id in hidden }
 
-    internal fun add(file: MessageAttachment) = update(content.copy(attachments = content.attachments + file))
+    internal fun append(item: SystemDraft, files: List<MessageAttachment>): LocalDraft {
+        check(item.target == owner && item.action == "compose")
+        return content.copy(text = item.appendTo(content.text), attachments = content.attachments + files)
+    }
+
+    internal fun committed(next: LocalDraft) {
+        check(next.owner == owner)
+        content = next
+    }
 
     internal fun remove(file: MessageAttachment, removals: ChatRemovalQueue) {
         hidden += file.id

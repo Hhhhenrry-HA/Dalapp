@@ -1,8 +1,8 @@
 package com.henry.dalapp.feature.memory
 
-import com.henry.dalapp.agent.ResidentProfile
+import com.henry.dalapp.storage.AssistantPersona
 import com.henry.dalapp.host.*
-import com.henry.dalapp.session.UiMessages
+import kotlinx.coroutines.flow.flow
 import com.henry.dalapp.storage.HostFleet
 import com.henry.dalapp.storage.MemoryDocEntity
 import kotlinx.coroutines.CancellationException
@@ -19,16 +19,16 @@ internal class HostedMemoryEditor(
     private val owner: HostedId,
     private val fleet: HostFleet,
     private val scope: CoroutineScope,
-    private val messages: UiMessages,
+    private val vm: MemoryViewModel,
 ) {
     private val _memory = MutableStateFlow<MemoryBrowserPage?>(null)
     val memory = _memory.asStateFlow()
     private val _memoryFailed = MutableStateFlow(false)
     val memoryFailed = _memoryFailed.asStateFlow()
-    private val _profile = MutableStateFlow(ResidentProfileEditorState())
-    val profile = _profile.asStateFlow()
+    val persona = ProfileEditor(scope, { flow { emit(assistant().persona()) } }, ::replacePersona) { draft, expected ->
+        draft.replacement(expected)
+    }
     private var memoryJob: Job? = null
-    private var profileJob: Job? = null
     private var memoryRevision = 0L
 
     fun loadMemories() {
@@ -65,7 +65,7 @@ internal class HostedMemoryEditor(
         return try {
             privateMemory(HostPrivateMemoryRequest(HostPrivateMemoryOperation.SAVE, path = markdown, original = original, content = content))
             loadMemories()
-            messages.toast("已保存记忆文件")
+            vm.memorySaved()
             true
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { false }
@@ -80,63 +80,23 @@ internal class HostedMemoryEditor(
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { false }
             loadMemories()
-            messages.toast(if (deleted) "已删除记忆文件" else "未能删除，请核对最新内容后重试。")
+            vm.memoryDeleted(deleted)
         }
     }
 
-    fun loadProfile() {
-        profileJob?.cancel()
-        _profile.value = _profile.value.copy(problem = null)
-        profileJob = scope.launch {
-            try {
-                val saved = assistant().profile()
-                _profile.value = _profile.value.copy(saved = saved)
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { _profile.value = _profile.value.copy(problem = ResidentProfileProblem.ReadFailed) }
+    private suspend fun replacePersona(expected: AssistantPersona, next: AssistantPersona): AssistantPersona? {
+        val current = assistant()
+        if (current.persona() != expected) return null
+        val reply = try {
+            request("update") {
+                copy(name = next.name, identity = next.identity, soul = next.soul, modelId = current.modelId,
+                    mode = current.mode, revision = current.revision + 1)
+            }
+        } catch (e: com.henry.dalapp.storage.HostFailure) {
+            if (e.code == "STALE") return null
+            throw e
         }
-    }
-
-    fun editProfile(transform: (ResidentProfile) -> ResidentProfile) {
-        val state = _profile.value
-        val saved = state.saved ?: return
-        if (state.saving || state.problem == ResidentProfileProblem.ReadFailed) return
-        val value = transform(state.draft?.value ?: saved).copy(user = "")
-        _profile.value = state.copy(draft = if (value == saved) null else ResidentProfileDraft(state.draft?.base ?: saved, value),
-            problem = state.problem.takeIf { value != saved && it == ResidentProfileProblem.Conflict })
-    }
-
-    fun discardProfile() {
-        val state = _profile.value
-        if (!state.saving) _profile.value = state.copy(draft = null, problem = state.problem.takeIf { it == ResidentProfileProblem.ReadFailed })
-    }
-
-    fun saveProfile(reviewed: ResidentProfile?) {
-        val state = _profile.value
-        val draft = state.draft ?: return
-        if (state.saving || state.problem == ResidentProfileProblem.ReadFailed || (state.conflict && reviewed == null)) return
-        _profile.value = state.copy(saving = true, problem = null)
-        profileJob = scope.launch {
-            try {
-                val current = assistant()
-                val expected = reviewed ?: draft.base
-                if (current.profile() != expected) {
-                    _profile.value = state.copy(saved = current.profile(), problem = ResidentProfileProblem.Conflict)
-                    return@launch
-                }
-                val next = draft.replacement(expected)
-                val reply = request("update") {
-                    copy(name = next.name, identity = next.identity, soul = next.soul, modelId = current.modelId,
-                        mode = current.mode, revision = current.revision + 1)
-                }
-                _profile.value = when {
-                    reply.ok -> ResidentProfileEditorState(saved = reply.assistants.single { it.id == owner.assistant }.profile())
-                    reply.error == "STALE" -> state.copy(saved = assistant().profile(), problem = ResidentProfileProblem.Conflict)
-                    else -> state.copy(problem = ResidentProfileProblem.SaveFailed)
-                }
-                if (reply.ok) messages.toast("已保存常驻资料")
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { _profile.value = state.copy(problem = ResidentProfileProblem.SaveFailed) }
-        }
+        return reply.assistants.single { it.id == owner.assistant }.persona()
     }
 
     private suspend fun assistant(): HostAssistant = request(HOST_PRIVATE_MEMORY_READ) {
@@ -155,5 +115,5 @@ internal class HostedMemoryEditor(
         return fleet.request(device.sshId, HostRequest(action, serverId = owner.server, assistantId = owner.assistant).fields())
     }
 
-    private fun HostAssistant.profile() = ResidentProfile(name, identity, soul, user = "")
+    private fun HostAssistant.persona() = AssistantPersona(name, identity, soul)
 }

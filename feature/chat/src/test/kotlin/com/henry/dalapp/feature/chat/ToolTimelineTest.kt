@@ -44,6 +44,30 @@ class ToolTimelineTest {
         assertEquals("persona.md", group.steps[0].target())
     }
 
+    @Test fun visibleToolGroupReportsLatestPublicReceiptRatherThanTheGroupAnchor() {
+        val read = batch.copy(toolCalls = listOf(call))
+        val name = com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME
+        val generated = batch.copy(id = "generate", toolCalls = listOf(ToolCall("draw", name, "{}"), ToolCall("hidden", name, "{}")))
+        val image = MessageAttachment(kind = com.henry.dalapp.agent.AttachmentKind.IMAGE,
+            name = "generated.png", mimeType = "image/png", localPath = "", sizeBytes = 123)
+        val published = result.copy(id = "public-result", toolName = name, toolCallId = "draw", attachments = listOf(image))
+        val hidden = published.copy(id = "hidden-result", toolCallId = "hidden", privateToTurn = true)
+        val history = listOf(read, result, generated, published, hidden)
+        val timeline = ToolTimeline(history)
+        assertEquals(listOf(read), timeline.rows)
+        assertEquals(FormalTail(read.id, published.id), timeline.formalTail(history))
+        assertEquals(FormalTail(read.id, published.id), timeline.formalTail(history, emptySet()))
+    }
+
+    @Test fun toolProgressDoesNotReplaceTheLatestFormalMessageEvenWithVisibleProse() {
+        val question = AgentMessage(role = MessageRole.USER, content = "Question")
+        val history = listOf(question, batch.copy(content = "Checking"), result)
+        val timeline = ToolTimeline(history)
+        val tail = FormalTail(question.id, question.id)
+        assertEquals(tail, timeline.formalTail(history))
+        assertEquals(tail, timeline.formalTail(history, emptySet()))
+    }
+
     @Test fun automaticDelegationEventsSeparateToolRoundsWithoutAddingChatRows() {
         val received = AgentMessage(role = MessageRole.NOTICE, id = com.henry.dalapp.agent.delegationResultId("task"))
         val resumed = received.copy(id = com.henry.dalapp.agent.delegationResumeId("group"))

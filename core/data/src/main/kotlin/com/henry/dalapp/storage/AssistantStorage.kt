@@ -32,14 +32,20 @@ internal data class AssistantHomeRow(
     val user: String,
 )
 
+data class AssistantPersona(val name: String, val identity: String, val soul: String)
+
 internal data class AssistantProfileRow(val name: String, val identity: String, val soul: String, val user: String) {
     fun profile() = ResidentProfile(name = name, identity = identity, soul = soul, user = user)
+    fun persona() = AssistantPersona(name, identity, soul)
 }
 
 internal data class AssistantConversationRow(
     @androidx.room.Embedded val conversation: ConversationEntity,
     val isAssistant: Boolean,
 )
+
+private const val ASSISTANT_PERSONA_QUERY = """SELECT c.title AS name, a.identity, a.soul
+    FROM local_assistants a JOIN conversations c ON a.conversationId = c.id WHERE a.conversationId = :id"""
 
 @Dao
 internal interface AssistantDao {
@@ -82,6 +88,12 @@ internal interface AssistantDao {
         FROM local_assistants a JOIN conversations c ON c.id = a.conversationId
         JOIN assistant_home h ON h.singleton = 0 WHERE a.conversationId = :id""")
     suspend fun profile(id: String): AssistantProfileRow?
+
+    @Query(ASSISTANT_PERSONA_QUERY)
+    suspend fun persona(id: String): AssistantPersona?
+
+    @Query(ASSISTANT_PERSONA_QUERY)
+    fun observePersona(id: String): Flow<AssistantPersona?>
 
     @Query("""SELECT c.title AS name, a.identity, a.soul, h.user
         FROM local_assistants a JOIN conversations c ON c.id = a.conversationId

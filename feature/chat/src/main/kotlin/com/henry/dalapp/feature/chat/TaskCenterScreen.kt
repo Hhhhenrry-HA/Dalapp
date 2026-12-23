@@ -507,20 +507,21 @@ private fun RunActions(
     }
 }
 
+fun taskRunStatusLabel(status: RunStatus): Int = when (status) {
+    RunStatus.CONTINUING -> R.string.local_tasks_run_continuing
+    RunStatus.RUNNING -> R.string.local_tasks_run_running
+    RunStatus.APPROVAL -> R.string.local_tasks_run_approval
+    RunStatus.SUCCEEDED -> R.string.local_tasks_run_succeeded
+    RunStatus.QUIET -> R.string.local_tasks_run_quiet
+    RunStatus.FAILED -> R.string.local_tasks_run_failed
+    RunStatus.INTERRUPTED -> R.string.local_tasks_run_interrupted
+    RunStatus.STOPPED -> R.string.local_tasks_run_stopped
+}
+
 @Composable
 private fun TaskRunStatus(status: RunStatus) {
-    val label = when (status) {
-        RunStatus.CONTINUING -> R.string.local_tasks_run_continuing
-        RunStatus.RUNNING -> R.string.local_tasks_run_running
-        RunStatus.APPROVAL -> R.string.local_tasks_run_approval
-        RunStatus.SUCCEEDED -> R.string.local_tasks_run_succeeded
-        RunStatus.QUIET -> R.string.local_tasks_run_quiet
-        RunStatus.FAILED -> R.string.local_tasks_run_failed
-        RunStatus.INTERRUPTED -> R.string.local_tasks_run_interrupted
-        RunStatus.STOPPED -> R.string.local_tasks_run_stopped
-    }
     Text(
-        stringResource(label), style = MaterialTheme.typography.labelLarge,
+        stringResource(taskRunStatusLabel(status)), style = MaterialTheme.typography.labelLarge,
         color = when (status) {
             RunStatus.FAILED, RunStatus.INTERRUPTED -> MaterialTheme.colorScheme.error
             RunStatus.RUNNING, RunStatus.APPROVAL -> MaterialTheme.colorScheme.primary

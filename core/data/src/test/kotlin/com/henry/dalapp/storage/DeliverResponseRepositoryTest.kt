@@ -6,6 +6,13 @@ import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.DeliverResponseConfig
 import com.henry.dalapp.agent.DeliverResponseProtocol
+import com.henry.dalapp.agent.GroupEvent
+import com.henry.dalapp.agent.GroupMember
+import com.henry.dalapp.agent.GroupProfile
+import com.henry.dalapp.agent.GroupThread
+import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.PreviewKind
+import com.henry.dalapp.agent.chatPreview
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
@@ -48,6 +55,96 @@ class DeliverResponseRepositoryTest {
 
     @After
     fun tearDown() = db.close()
+
+    @Test
+    fun `preview chooses live committed deliveries and updates after removal without counting prompts`() = runTest {
+        val question = AgentMessage(role = MessageRole.USER, content = "Question", createdAt = 300L)
+        val id = repo.saveQuestion(repo.ensureAssistant(), question, "model")
+        val delivery = AgentMessage(role = MessageRole.ASSISTANT, createdAt = 400L, content = "Work in progress",
+            toolCalls = listOf(ToolCall("reply", DeliverResponseProtocol.DELIVER_RESPONSE_TOOL, """{"body":"**Original**"}""")))
+        repo.commitReply(id, delivery)
+        assertEquals(question.id, repo.observeChatPreviews().first().getValue(id).id)
+        assertTrue(repo.searchMessages(delivery.content, id).isEmpty())
+        assertTrue(repo.searchMessages("Original", id).isEmpty())
+        repo.appendMessage(id, AgentMessage(role = MessageRole.TOOL, toolCallId = "reply",
+            toolName = DeliverResponseProtocol.DELIVER_RESPONSE_TOOL, toolStatus = ToolOutcomeStatus.SUCCEEDED, createdAt = 500L))
+        repo.appendMessage(id, AgentMessage(role = MessageRole.NOTICE, content = "Process detail", createdAt = 600L))
+        val head = repo.observeChatPreviews().first().getValue(id)
+        assertEquals(delivery.id, head.id)
+        assertEquals(delivery.id, head.lastIncomingId)
+        assertEquals(1, head.incoming)
+        assertEquals(500L, head.createdAt)
+        assertEquals("**Original**", head.text)
+        repo.completeRun(id)
+        val laterPosition = AgentMessage(role = MessageRole.USER, content = "Next question", createdAt = 100L)
+        repo.saveQuestion(id, laterPosition, "model")
+        repo.completeRun(id)
+        val tail = repo.observeChatPreviews().first().getValue(id)
+        assertEquals(laterPosition.id, tail.id)
+        assertEquals(delivery.id, tail.lastIncomingId)
+        repo.deleteMessage(id, delivery.id)
+        val afterDelete = repo.observeChatPreviews().first().getValue(id)
+        assertEquals(laterPosition.id, afterDelete.id)
+        assertEquals(0, afterDelete.incoming)
+        assertNull(afterDelete.lastIncomingId)
+    }
+
+    @Test
+    fun `private preview uses committed product position and ignores failed and private tools`() = runTest {
+        val question = AgentMessage(role = MessageRole.USER, content = "Make a picture", createdAt = 300L)
+        val owner = repo.saveQuestion(repo.ensureAssistant(), question, "model")
+        val imageTool = com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME
+        val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(
+            ToolCall("image", imageTool, "{}", providerId = "provider-image"),
+            ToolCall("fail", imageTool, "{}"), ToolCall("read", "read_image", "{}"),
+        ))
+        repo.commitReply(owner, batch)
+        val file = MessageAttachment(kind = com.henry.dalapp.agent.AttachmentKind.IMAGE,
+            name = "internal.png", mimeType = "image/png", localPath = "/private/image.png")
+        val receipt = AgentMessage(role = MessageRole.TOOL, toolCallId = "provider-image", toolName = imageTool,
+            toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(file), createdAt = 100L)
+        repo.appendMessage(owner, receipt)
+        repo.appendMessage(owner, receipt.copy(id = "failed-image", toolCallId = "fail", toolStatus = ToolOutcomeStatus.FAILED))
+        repo.appendMessage(owner, receipt.copy(id = "read-image", toolCallId = "read", toolName = "read_image"))
+        val head = repo.observeChatPreviews().first().getValue(owner)
+        assertEquals(receipt.id, head.id)
+        assertEquals(receipt.id, head.lastIncomingId)
+        assertEquals(100L, head.createdAt)
+        assertEquals(1, head.incoming)
+        assertEquals(PreviewKind.IMAGE, head.kind)
+        assertEquals("", head.text)
+    }
+
+    @Test
+    fun `group preview uses the original sender snapshot and ignores progress and roster changes`() {
+        val sender = GroupMember("member", "Original name", "phone")
+        val recentName = sender.copy(name = "Changed name")
+        val photo = MessageAttachment(name = "file.png", mimeType = "image/png", localPath = "/secret/path")
+        val output = GroupEvent(sender = sender, attachments = listOf(photo), createdAt = 2L)
+        val group = GroupThread("group", listOf(
+            GroupEvent(profile = GroupProfile("Group", listOf(sender))),
+            GroupEvent(text = "Sent by the user"),
+            output,
+            GroupEvent(sender = recentName, text = "Working", progress = true, createdAt = 3L),
+            GroupEvent(profile = GroupProfile("Group", listOf(recentName)), createdAt = 4L),
+        ))
+        val preview = checkNotNull(group.chatPreview())
+        assertEquals(output.id, preview.id)
+        assertEquals(2L, preview.createdAt)
+        assertEquals(1, preview.incoming)
+        assertEquals(sender.name, preview.sender)
+        assertEquals(output.id, preview.lastIncomingId)
+        assertEquals(PreviewKind.IMAGE, preview.kind)
+        assertEquals(photo.name, preview.text)
+        val mention = GroupEvent(mentions = listOf(sender.id), createdAt = 5L)
+        val withMention = group.copy(events = group.events.dropLast(1) + mention + group.events.last())
+        val sent = checkNotNull(withMention.chatPreview())
+        assertEquals(mention.id, sent.id)
+        assertEquals(mention.createdAt, sent.createdAt)
+        assertEquals("@${sender.name}", sent.text)
+        assertEquals(output.id, sent.lastIncomingId)
+        assertEquals(1, sent.incoming)
+    }
 
     @Test
     fun preferencesPersistDeliverResponseToggleAndNullDefaultOverride() = runTest {

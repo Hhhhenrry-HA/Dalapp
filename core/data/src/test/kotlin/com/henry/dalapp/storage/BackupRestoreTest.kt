@@ -65,6 +65,7 @@ class BackupRestoreTest {
     private lateinit var memoryRoot: File
     private lateinit var store: DataStore<Preferences>
     private var revokeWorkspaceAccess: (Set<String>) -> Unit = {}
+    private var resetHistory: suspend (Set<String>) -> Unit = {}
     private val preferenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // A reversible test envelope exercises real DataStore reads and writes without AndroidKeyStore.
@@ -83,13 +84,77 @@ class BackupRestoreTest {
         repo = DalappRepository(db, AssistantDirectories(memoryRoot, db.main.memoryDao()),
             root.resolve("skills-${UUID.randomUUID()}"), preferences,
             AttachmentStore(root.resolve("attachments-${UUID.randomUUID()}")),
-            revokeWorkspaceAccess = { revokeWorkspaceAccess(it) })
+            revokeWorkspaceAccess = { revokeWorkspaceAccess(it) }, onChatHistoryImported = { resetHistory(it) })
     }
 
     @After
     fun tearDown() {
         preferenceScope.cancel()
         db.close()
+    }
+
+    @Test
+    fun reservedAndUnusableAssistantKeysAreRejectedBeforeReplacingHistory() = runTest {
+        val owner = repo.ensureAssistant()
+        val original = repo.snapshotForBackup(includeSecrets = false).conversations.single { it.id == owner }
+        for (key in listOf("self", "x".repeat(257), "task-run:one", "group:one", "host:a:b", "a b")) {
+            val archive = DalappBackupPayload(conversations = listOf(original.copy(id = key)))
+            assertTrue(runCatching { repo.restoreFromBackup(archive) }.exceptionOrNull() is BackupFormatException)
+        }
+        assertTrue(db.main.localChatDao().pendingResets().isEmpty())
+        assertEquals(owner, repo.ensureAssistant())
+    }
+
+    @Test
+    fun interruptedReadResetIsReplayedFromTheCommittedDatabaseOnNextOpen() = runTest {
+        val owner = repo.ensureAssistant()
+        val group = repo.groups.create(com.henry.dalapp.agent.GroupProfile("Team", listOf(
+            com.henry.dalapp.agent.GroupMember(owner, "Owner", "Phone"))))
+        val archive = ByteArrayOutputStream().also { repo.backupManager.export(it, false) }.toByteArray()
+        resetHistory = { throw java.io.IOException() }
+        repo.backupManager.import(archive.inputStream()) {}
+        assertTrue(repo.restoreResetFailure.value is java.io.IOException)
+        db.main.localChatDao().queueResets(listOf(PendingChatReset("self"), PendingChatReset("x".repeat(257)),
+            PendingChatReset("task-run:one"), PendingChatReset("host:a:b"), PendingChatReset("group-work:one")))
+        val replay = mutableListOf<Set<String>>()
+        val reopened = DalappRepository(db, AssistantDirectories(memoryRoot, db.main.memoryDao()),
+            memoryRoot.resolveSibling("reopened-skills"), repo.preferences, repo.attachmentStore,
+            onChatHistoryImported = { replay.add(it) })
+        reopened.openStorage()
+        reopened.retryRestoreReset()
+        assertEquals(listOf(setOf(owner, com.henry.dalapp.agent.groupConversation(group))), replay)
+        assertNull(reopened.restoreResetFailure.value)
+        assertTrue(db.main.localChatDao().pendingResets().isEmpty())
+    }
+
+    @Test
+    fun repeatedRestorePreservesLocalDraftReceiptsAndOnlyReclaimsUnownedHistoryFiles() = runTest {
+        val owner = repo.ensureAssistant()
+        val group = repo.groups.create(com.henry.dalapp.agent.GroupProfile("Team", listOf(
+            com.henry.dalapp.agent.GroupMember(owner, "Owner", "Phone"))))
+        val archive = ByteArrayOutputStream().also { repo.backupManager.export(it, false) }.toByteArray()
+        fun file(name: String) = MessageAttachment(name = name, mimeType = "text/plain",
+            localPath = repo.attachmentStore.fileFor(name).apply { writeText(name) }.path)
+        val orphan = file("replaced-history.txt")
+        val shared = file("kept-by-draft.txt")
+        val outgoing = com.henry.dalapp.agent.GroupEvent(text = "old anchor", attachments = listOf(shared))
+        repo.groups.append(group, outgoing)
+        val draft = GroupDraft(text = "unsent", replyTo = outgoing.id, attachments = listOf(shared))
+        repo.groups.saveDraft(group, draft, "group-share")
+        repo.appendMessage(owner, AgentMessage(role = MessageRole.USER, content = "replaced",
+            attachments = listOf(orphan, shared)))
+        val phoneDraft = LocalDraft(owner, "also unsent", emptyList())
+        repo.saveDraft(phoneDraft, "phone-share")
+
+        repeat(2) {
+            repo.backupManager.import(archive.inputStream()) {}
+            assertEquals(draft.copy(replyTo = null), repo.groups.loadDraft(group))
+            assertEquals(phoneDraft, repo.loadDrafts().single())
+            assertTrue(repo.receivedDraft(com.henry.dalapp.agent.groupConversation(group), "group-share"))
+            assertTrue(repo.receivedDraft(owner, "phone-share"))
+            assertTrue(File(shared.localPath).isFile)
+            assertFalse(File(orphan.localPath).exists())
+        }
     }
 
     @Test
@@ -152,6 +217,8 @@ class BackupRestoreTest {
 
         val new = repo.createAssistant("Aardvark")
         repo.reconcileAssistantSidebar(listOf(other, remote))
+        assertEquals(listOf(remote.key, first, pinned, other.key, new), savedOrder())
+        repo.reconcileAssistantSidebar(listOf(other), preserveServers = setOf(remote.server))
         assertEquals(listOf(remote.key, first, pinned, other.key, new), savedOrder())
         repo.reconcileAssistantSidebar(listOf(other))
         assertEquals(listOf(first, pinned, other.key, new), savedOrder())

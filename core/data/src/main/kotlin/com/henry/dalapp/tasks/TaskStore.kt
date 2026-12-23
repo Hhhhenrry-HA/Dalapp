@@ -17,6 +17,7 @@ import com.henry.dalapp.storage.toDomain
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -63,6 +64,8 @@ internal data class TaskRunRow(
     val finishedAt: Long? = null,
     val cursor: String? = null,
     val pendingNotice: TaskKind? = null,
+    val kind: TaskKind? = null,
+    val claimedAssistantId: String? = null,
 ) {
     fun run() = TaskRun(id, taskId, title, startedAt, status, conversationId, detail, finishedAt, cursor)
 }
@@ -75,6 +78,19 @@ internal interface TaskDao {
     // Ended rows are bounded on writes, so this includes every active run without a separate query.
     @Query("SELECT * FROM task_runs ORDER BY startedAt DESC, id DESC")
     fun observeRuns(): Flow<List<TaskRunRow>>
+
+    @Query("""
+        SELECT r.id AS runId, r.taskId, r.title, r.status, r.kind, r.detail, r.finishedAt,
+               r.conversationId AS journalId, owner.conversationId AS assistantId,
+               COALESCE(r.claimedAssistantId, journalOwner.conversationId) AS originatingAssistantId
+        FROM task_runs r
+        LEFT JOIN conversations journal ON journal.id = r.conversationId
+        LEFT JOIN local_assistants journalOwner ON journalOwner.memoryKey = journal.journalHomeKey
+        LEFT JOIN local_assistants owner ON owner.conversationId = COALESCE(r.claimedAssistantId, journalOwner.conversationId)
+        WHERE r.finishedAt IS NOT NULL
+        ORDER BY r.finishedAt DESC, r.id DESC LIMIT :limit
+    """)
+    fun observeInboxReceipts(limit: Int): Flow<List<InboxTaskReceipt>>
 
     @Query("SELECT * FROM scheduled_tasks")
     suspend fun allTasks(): List<TaskRow>
@@ -125,9 +141,9 @@ internal interface TaskDao {
 
     @Query("""
         WITH old_runs AS (
-            SELECT id, conversationId FROM task_runs WHERE status NOT IN (:active)
+            SELECT id, conversationId FROM task_runs WHERE status NOT IN (:active) AND pendingNotice IS NULL
               AND NOT EXISTS (SELECT 1 FROM chat_inflight WHERE owner = task_runs.conversationId)
-            ORDER BY startedAt DESC, id DESC LIMIT -1 OFFSET :keep
+            ORDER BY COALESCE(finishedAt, startedAt) DESC, id DESC LIMIT -1 OFFSET :keep
         )
         SELECT DISTINCT old.conversationId FROM old_runs old
         WHERE old.conversationId IS NOT NULL
@@ -139,9 +155,9 @@ internal interface TaskDao {
 
     @Query("""
         DELETE FROM task_runs WHERE id IN (
-            SELECT id FROM task_runs WHERE status NOT IN (:active)
+            SELECT id FROM task_runs WHERE status NOT IN (:active) AND pendingNotice IS NULL
               AND NOT EXISTS (SELECT 1 FROM chat_inflight WHERE owner = task_runs.conversationId)
-            ORDER BY startedAt DESC, id DESC LIMIT -1 OFFSET :keep
+            ORDER BY COALESCE(finishedAt, startedAt) DESC, id DESC LIMIT -1 OFFSET :keep
         )
     """)
     suspend fun trim(active: List<RunStatus>, keep: Int)
@@ -161,6 +177,10 @@ class TaskStore internal constructor(
 
     val tasks: Flow<List<ScheduledTask>> = dao.observeTasks().map { rows -> rows.map { it.task() } }
     val runs: Flow<List<TaskRun>> = dao.observeRuns().map { rows -> rows.map { it.run() } }
+
+    /** Global phone task inbox, including tasks with no assistant. */
+    fun observeInboxTaskReceipts(): Flow<List<InboxTaskReceipt>> =
+        dao.observeInboxReceipts(RECENT_RUNS).distinctUntilChanged()
 
     suspend fun get(id: String): ScheduledTask? = dao.getTask(id)?.task()
 
@@ -271,7 +291,10 @@ class TaskStore internal constructor(
         val next = current.nextAt?.let {
             if (it <= now) current.spec.timing.nextAfter(now)?.takeIf { next -> next <= LAST_SUPPORTED_MILLIS } else it
         }
-        val run = TaskRunRow(newId(), current.id, current.spec.title, now, RunStatus.RUNNING)
+        val run = TaskRunRow(
+            newId(), current.id, current.spec.title, now, RunStatus.RUNNING,
+            kind = current.spec.kind, claimedAssistantId = current.spec.assistantId.takeIf { current.spec.usesModel },
+        )
         dao.update(plan.copy(nextAt = next, manualAt = null))
         dao.insert(run)
         run.run()
@@ -302,7 +325,8 @@ class TaskStore internal constructor(
     private suspend fun TaskRunRow.ended(status: RunStatus, detail: String, now: Long, notificationsEnabled: Boolean): TaskRunRow {
         val spec = if (notificationsEnabled) dao.getTask(taskId)?.task()?.spec else null
         val pending = spec?.takeIf { TaskResult(status, detail).shouldNotify(it.notice) }?.kind
-        return copy(status = status, detail = detail, finishedAt = maxOf(now, startedAt), cursor = null, pendingNotice = pending)
+        return copy(status = status, detail = detail, finishedAt = maxOf(now, startedAt), cursor = null,
+            pendingNotice = pending, kind = kind ?: pending)
     }
 
     /** Remove orphaned logs before trimming their last FK, and clean files only after commit. */

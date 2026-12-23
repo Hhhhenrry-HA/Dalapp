@@ -63,6 +63,7 @@ enum class AssistantPresence(val label: Int) {
 
         fun hosted(run: com.henry.dalapp.host.HostRun?) = when {
             run == null -> IDLE
+            run.groupId.isNotEmpty() -> BUSY
             run.status == "APPROVAL" -> APPROVAL
             else -> BUSY
         }

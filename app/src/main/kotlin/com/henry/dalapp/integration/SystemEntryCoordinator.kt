@@ -10,17 +10,56 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.henry.dalapp.DalappApplication
 import com.henry.dalapp.R
+import com.henry.dalapp.TaskNotificationTarget
 import com.henry.dalapp.feature.chat.LocalChat
 import com.henry.dalapp.feature.chat.SystemDraft
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** A cancelled browser exit suspends the deep link, not the current chat. Retry is explicit. */
+internal class PendingLinks {
+    private val notices = mutableStateListOf<TaskNotificationTarget>()
+    private var paused by mutableStateOf(false)
+    val active get() = notices.firstOrNull()?.takeUnless { paused }
+    val deferred get() = notices.firstOrNull()?.takeIf { paused }
+    fun post(target: TaskNotificationTarget) {
+        if (target !in notices) notices.add(target)
+        if (notices.first() == target) paused = false
+    }
+    fun defer(target: TaskNotificationTarget) { if (active == target) paused = true }
+    fun resume(target: TaskNotificationTarget) { if (deferred == target) paused = false }
+    fun consume(target: TaskNotificationTarget) {
+        if (notices.firstOrNull() != target) return
+        notices.removeAt(0)
+        // Do not immediately replace a destination just opened for a different notification.
+        paused = notices.isNotEmpty()
+    }
+
+    var devicesRequested by mutableStateOf(false)
+        private set
+    var devicesDeferred by mutableStateOf(false)
+        private set
+    fun requestDevices() { devicesRequested = true; devicesDeferred = false }
+    fun deferDevices() { if (devicesRequested) devicesDeferred = true }
+    fun finishDevices() { devicesRequested = false; devicesDeferred = false }
+}
 
 /** Retain live requests across recreation. Only unconfirmed input belongs in saved state;
  * never replay a file operation, camera, voice action or an acknowledged hand-off. */
 internal class SystemEntryCoordinator(saved: SavedStateHandle) : ViewModel() {
+    val notifications = PendingLinks()
     private val queue = mutableStateListOf<Incoming>()
     enum class Import { SKILL, BACKUP }
     private var importing by mutableStateOf<Import?>(null)
+    data class WorkspaceImportOperation(val entryId: String, val result: WorkspaceImportResult? = null)
+    var workspaceImport by mutableStateOf<WorkspaceImportOperation?>(null)
+        private set
     val head get() = queue.firstOrNull()
+    val activeEntryId get() = workspaceImport?.entryId ?: head?.id
     val skillImport get() = head?.files?.singleOrNull()?.takeIf { importing == Import.SKILL }
     val backupImport get() = head?.files?.singleOrNull()?.takeIf { importing == Import.BACKUP }
 
@@ -82,9 +121,28 @@ internal class SystemEntryCoordinator(saved: SavedStateHandle) : ViewModel() {
         queue.removeAt(0)
     }
 
-    val choosing get() = importing == null
+    val choosing get() = importing == null && workspaceImport == null
     fun beginImport(kind: Import) { importing = kind }
     fun leaveImport() { importing = null }
+
+    fun submitWorkspaceImport(id: String, write: suspend (List<Uri>) -> WorkspaceImportResult): Boolean {
+        val item = head ?: return false
+        if (item.id != id || !choosing || item.text.isNotEmpty() || item.files.size !in 1..MAX_WORKSPACE_IMPORT_FILES) return false
+
+        // Consume the confirmation before any write so saved state cannot restore it as pending.
+        val operation = WorkspaceImportOperation(item.id)
+        workspaceImport = operation
+        finish(item.id)
+        viewModelScope.launch {
+            workspaceImport = operation.copy(result = write(item.files))
+        }
+        return true
+    }
+
+    fun dismissWorkspaceImport(id: String) {
+        val operation = workspaceImport ?: return
+        if (operation.entryId == id && operation.result != null) workspaceImport = null
+    }
 
     fun accept(context: Context, item: Incoming, target: SystemTarget, chat: LocalChat): Boolean {
         if (head?.id != item.id || !choosing || !item.accepts(target)) return false
@@ -112,25 +170,54 @@ internal class SystemEntryCoordinator(saved: SavedStateHandle) : ViewModel() {
 @Composable
 internal fun SystemEntryCoordinator.Present(
     targets: List<SystemTarget>, ready: Boolean, chat: LocalChat,
+    beforeLeave: (String?, () -> Unit, () -> Unit) -> Unit,
     onSkill: () -> Unit, onBackup: () -> Unit, onDevice: () -> Unit, navigate: (SystemTarget) -> Unit,
 ) {
+    val operation = workspaceImport
+    if (operation != null) {
+        key(operation.entryId) {
+            WorkspaceImportStatus(operation.result) { dismissWorkspaceImport(operation.entryId) }
+        }
+        return
+    }
     val item = head ?: return
     if (!choosing) return
     val context = LocalContext.current
+    val currentTargets by rememberUpdatedState(targets)
+    val enabled by rememberUpdatedState(ready)
     key(item.id) {
-        // All exported intent extras are hints. Only empty navigation may bypass confirmation.
+        fun guarded(target: String?, cancel: () -> Unit = {}, commit: () -> Unit) = beforeLeave(target, cancel) {
+            if (head?.id == item.id && choosing) commit()
+        }
+        // A cancelled shortcut returns to the chooser. Do not consume the FIFO head or launch a
+        // second confirmation while the first one is open.
+        var chooseInstead by remember { mutableStateOf(false) }
         val direct = targets.firstOrNull { it.id == item.target && item.navigationOnly }
-        if (direct != null && ready) {
-            LaunchedEffect(item.id, direct.id) { finish(item.id); navigate(direct) }
+        if (direct != null && ready && !chooseInstead) {
+            LaunchedEffect(item.id, direct.id) {
+                guarded(direct.id, cancel = { chooseInstead = true }) {
+                    val live = currentTargets.singleOrNull { it.id == direct.id }
+                    if (enabled && live != null) {
+                        finish(item.id)
+                        navigate(live)
+                    } else chooseInstead = true
+                }
+            }
         } else {
             IncomingDialog(item, targets, ready, { if (choosing) finish(item.id) },
-                skill = { beginImport(SystemEntryCoordinator.Import.SKILL); onSkill() },
-                backup = { beginImport(SystemEntryCoordinator.Import.BACKUP); onBackup() }, device = onDevice,
-                open = { target ->
-                    val accepted = ready && accept(context, item, target, chat)
-                    if (accepted) navigate(target)
-                    accepted
-                })
+                skill = { guarded(null) { beginImport(SystemEntryCoordinator.Import.SKILL); onSkill() } },
+                backup = { guarded(null) { beginImport(SystemEntryCoordinator.Import.BACKUP); onBackup() } },
+                device = { guarded(null) { finish(item.id); onDevice() } },
+                importWorkspace = { owner ->
+                    val app = context.applicationContext as DalappApplication
+                    submitWorkspaceImport(item.id) { files ->
+                        withContext(Dispatchers.IO) { importSharedFiles(app, app.graph.storage, owner, files) }
+                    }
+                },
+                open = { targetId, rejected -> guarded(targetId) {
+                    val live = currentTargets.singleOrNull { it.id == targetId }
+                    if (enabled && live != null && accept(context, item, live, chat)) navigate(live) else rejected()
+                } })
         }
     }
 }

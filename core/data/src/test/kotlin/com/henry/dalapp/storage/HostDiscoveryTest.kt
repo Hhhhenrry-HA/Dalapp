@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -85,6 +86,23 @@ class HostDiscoveryTest {
         assertTrue(previous.memoryChanged(grant, changed))
         assertTrue(previous.withRoster(changed).memoryChanged(grant, changed))
         assertFalse(previous.memoryChanged(null, empty.copy(revision = 2L)))
+    }
+
+    @Test fun offlineRosterKeepsOnlyBoundedRecordsAndDoesNotInventLiveState() {
+        val preview = com.henry.dalapp.agent.ChatPreview("answer", 137L, "Original", com.henry.dalapp.agent.PreviewKind.TEXT,
+            incoming = 1, lastIncomingId = "answer")
+        val task = HostTaskReceipt("run", "task", "Title", "SUCCEEDED", 123L)
+        val server = assistant.copy(preview = preview, latestTask = task, soul = "Not a roster field",
+            active = HostRun("another", "APPROVAL", approvalId = "private"), pendingContinuations = 1)
+        val pairing = Pairing("ssh", "endpoint", "key", "server", "token", "device", paired = true,
+            roster = listOf(server.forOfflineRoster()))
+        val restored = decodePairings(HostWire.json.encodeToString(listOf(pairing))).single().roster.single()
+        assertEquals(preview, restored.preview)
+        assertEquals(task, restored.latestTask)
+        assertNull(restored.active)
+        assertEquals(0, restored.pendingContinuations)
+        assertTrue(restored.soul.isEmpty())
+        assertTrue(HostReply(true, changeToken = "after-deletion").resolveRoster("before-deletion", listOf(restored)).isEmpty())
     }
 
     @Test fun rejectedRosterDoesNotPreventAcknowledgedRevocations() = runTest {

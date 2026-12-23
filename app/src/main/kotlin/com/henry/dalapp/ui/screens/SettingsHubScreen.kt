@@ -19,7 +19,6 @@ import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FactCheck
-import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Mic
@@ -60,11 +59,8 @@ internal data class SettingsSection(val title: String, val entries: List<Setting
 
 /** 每个设置页只有一个归属。对话中的快捷入口复用相同路由，返回时回到来处。 */
 internal val settingsSections = listOf(
-    SettingsSection("本机助手", listOf(
-        SettingsEntry(Icons.Rounded.Tune, "模型服务", Route.Presets) { it.activePreset?.name },
-        SettingsEntry(Icons.Rounded.Memory, "记忆与人设", Route.MemoryPersona) { state ->
-            state.currentConversation?.takeIf { it.isAssistant }?.title ?: "请先选择助手"
-        },
+    SettingsSection("模型", listOf(
+        SettingsEntry(Icons.Rounded.Tune, "模型服务", Route.Presets()) { it.defaultPreset?.name },
     )),
     SettingsSection("多媒体", listOf(
         SettingsEntry(Icons.Rounded.Image, "图片生成", Route.ImageGeneration) { state ->
@@ -103,7 +99,6 @@ fun SettingsHubScreen(
     state: ShellUiState,
     onNavigate: (Route) -> Unit,
     onBack: () -> Unit,
-    updates: @Composable () -> Unit,
 ) {
     SubPageScaffold("设置", onBack) { padding ->
         LazyColumn(
@@ -119,7 +114,6 @@ fun SettingsHubScreen(
                     SettingsGroup(section, state, onNavigate)
                 }
             }
-            item(key = "updates") { updates() }
         }
     }
 }

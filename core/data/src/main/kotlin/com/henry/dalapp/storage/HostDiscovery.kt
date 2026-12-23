@@ -62,6 +62,9 @@ internal class HostDiscovery(
         (list.changeToken.isEmpty() || list.revision != memoryRevision)
 }
 
+/** Minimal roster fields allowed to survive process death in the encrypted pairing store. */
+internal fun HostAssistant.forOfflineRoster() = HostAssistant(id, name, modelId, mode, preview = preview, latestTask = latestTask)
+
 /** An empty roster on a changed token is a real removal, not a cache hit. */
 internal fun HostReply.resolveRoster(sent: String, previous: List<HostAssistant>): List<HostAssistant> =
     if (sent.isNotEmpty() && changeToken == sent) previous else assistants

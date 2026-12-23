@@ -23,9 +23,3 @@ fun ChatSession.currentAssistant(): ConversationSummary? =
 fun ChatSession.observeAssistant(): Flow<ConversationSummary?> =
     combine(activeConversationId, selection) { id, value -> selectedAssistant(id, value.currentConversation) }
         .distinctUntilChanged()
-
-/** Identity of one visit to an assistant editor. Re-selecting the same assistant does not revive old dialogs. */
-class AssistantEditorScope(val ownerId: String) {
-    fun isCurrent(scope: AssistantEditorScope?, activeAssistantId: String?): Boolean =
-        this === scope && ownerId == activeAssistantId
-}

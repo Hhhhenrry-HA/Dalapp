@@ -73,10 +73,10 @@ internal data class SystemShortcutSpec(
     val id: String get() = target?.let { PREFIX + it.id } ?: genericId(action)
 
     fun build(context: Context, rank: Int = 0): ShortcutInfo {
-        val name = target?.name?.takeUnless { it.isBlank() } ?: context.getString(action.label)
+        val name = target?.displayName?.takeUnless { it.isBlank() } ?: context.getString(action.label)
         return ShortcutInfo.Builder(context, id)
             .setActivity(ComponentName(context, MainActivity::class.java))
-            .setShortLabel(name)
+            .setShortLabel(target?.launcherName?.takeUnless { it.isBlank() } ?: name)
             .setLongLabel(target?.let { context.getString(R.string.system_shortcut_target_label, name, it.device) } ?: name)
             .setIcon(Icon.createWithResource(context, R.mipmap.ic_launcher))
             .setIntent(systemIntent(context, target?.id, action.mode))

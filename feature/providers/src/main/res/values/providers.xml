@@ -1,5 +1,6 @@
 <resources>
     <string name="providers_title">模型服务</string>
+    <string name="providers_choose_assistant_model">为此助手选择模型</string>
     <string name="providers_back">返回</string>
     <string name="providers_cancel">取消</string>
     <string name="providers_close">关闭</string>

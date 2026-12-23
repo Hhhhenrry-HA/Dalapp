@@ -25,5 +25,6 @@
     <string name="task_notice_local_body">点击查看本机会话</string>
     <string name="task_notice_remote_body">点击打开设备</string>
     <string name="task_notice_device_missing">此通知对应的设备已不在设备列表中</string>
-    <string name="task_notice_session_missing">暂时无法定位此会话，请在设备上打开对应会话</string>
+    <string name="task_notice_choose_session">请在这台设备的会话列表中选择对应会话</string>
+    <string name="task_notice_read_failed">暂时无法读取这条通知对应的记录，请稍后重试。</string>
 </resources>

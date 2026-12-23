@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_search_named_author">%1$s · %2$s</string>
+    <string name="chat_search_missing">这条消息已不在当前聊天记录中。</string>
+</resources>

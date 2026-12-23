@@ -5,6 +5,7 @@
     <string name="context_usage_percent">估算上下文占用 %1$d%%</string>
     <string name="context_measured_percent">上下文占用 %1$d%%</string>
     <string name="context_usage_unavailable">暂时无法获取上下文用量</string>
+    <string name="hosted_context_wait">请等设备连接并确认当前状态后再操作。</string>
     <string name="context_usage_pending">正在计算上下文用量…</string>
     <string name="context_usage_processing">上下文占用，正在压缩</string>
     <string name="composer_editor">输入消息</string>
@@ -12,6 +13,14 @@
     <string name="composer_send">发送</string>
     <string name="composer_choose_model">选择模型</string>
     <string name="composer_switch_model">切换模型</string>
+    <string name="chat_back_unread">返回，其他聊天有 %1$d 条未读</string>
+    <string name="chat_self_name">我</string>
+    <string name="chat_profile">人物资料</string>
+    <string name="chat_context_settings">聊天设置与上下文</string>
+    <string name="chat_settings_done">完成</string>
+    <string name="chat_group_profile">群头像与提醒</string>
+    <string name="chat_menu_model_value">模型 · %1$s</string>
+    <string name="chat_menu_approval_value">权限模式 · %1$s</string>
     <string name="composer_model_and_reasoning">%1$s，%2$s</string>
     <string name="composer_reasoning_level">思考强度 · %1$s</string>
     <string name="composer_reasoning_range">%1$s – %2$s</string>
@@ -27,7 +36,9 @@
     <string name="composer_image_picker_unavailable">无法打开相册，请用「选择文件」添加图片。</string>
     <string name="composer_file_picker_unavailable">无法打开文件选择器，请检查系统文件管理器是否已启用。</string>
     <string name="composer_skills">技能</string>
-    <string name="composer_voice_input">语音输入</string>
+    <string name="composer_voice_input">语音转文字</string>
+    <string name="composer_expand">展开编辑</string>
+    <string name="composer_collapse">收起编辑</string>
     <string name="composer_voice_settings">语音设置</string>
     <string name="context_usage">预计输入 %1$s / %2$s（%3$d%%）</string>
     <string name="context_measured_usage">当前输入 %1$s / %2$s（%3$d%%）</string>

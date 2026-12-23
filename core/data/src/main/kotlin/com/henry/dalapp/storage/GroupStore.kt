@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import java.util.UUID
@@ -46,7 +47,7 @@ private const val WORK = "group-work:"
 private const val PENDING = "group-pending:"
 private const val DRAFT = "group-draft:"
 internal const val GROUP_DRAFT_FILE_PREFIX = "group-draft-"
-internal fun isGroupJournal(id: String): Boolean = id.startsWith(GROUP) || id.startsWith(WORK) || id == PENDING || id.startsWith(DRAFT)
+internal fun isPublicGroupJournal(id: String) = id.startsWith(GROUP) && validGroupId(id.removePrefix(GROUP))
 private fun validGroupId(id: String) = runCatching { UUID.fromString(id).toString() }.getOrNull() == id
 private fun publicJournal(id: String) = GROUP + id.also { require(validGroupId(it)) }
 private fun draftJournal(id: String) = DRAFT + id.also { require(validGroupId(it)) }
@@ -118,7 +119,7 @@ class GroupStore internal constructor(
     private val db: DalappDatabase,
     private val writes: Mutex,
     private val attachments: AttachmentStore,
-    private val cleanup: suspend (List<MessageAttachment>) -> Unit,
+    private val cleanup: AttachmentCleanup,
 ) {
     private val dao = db.conversationDao()
 
@@ -216,27 +217,42 @@ class GroupStore internal constructor(
             }
         }
 
+    /** The group draft journal is not a chat message; only its editor fields reach the inbox. */
+    internal fun observeInboxDrafts(): Flow<Map<String, InboxDraft>> =
+        db.localChatDao().observeGroupInboxDrafts(GROUP, DRAFT).distinctUntilChanged().map { rows ->
+            buildMap {
+                for (row in rows) {
+                    val draft = AgentJson.decodeFromString<GroupDraft>(row.content)
+                    InboxDraft(draft.text, row.hasAttachments, draft.everyone || draft.mentions.isNotEmpty())
+                        .nonEmpty()?.let { put(row.chatId, it) }
+                }
+            }
+        }
+
     suspend fun loadDraft(id: String): GroupDraft = writes.withLock {
         check(ownsJournal(publicJournal(id))) { "Group no longer exists" }
         readDraftLocked(draftJournal(id))
     }
 
-    suspend fun saveDraft(id: String, draft: GroupDraft): Unit = writes.withLock {
-        check(ownsJournal(publicJournal(id))) { "Group no longer exists" }
+    suspend fun saveDraft(id: String, draft: GroupDraft, requestId: String? = null): Unit = writes.withLock {
+        val owner = publicJournal(id)
+        check(ownsJournal(owner)) { "Group no longer exists" }
         val journal = draftJournal(id)
         val previous = readDraftLocked(journal)
         val next = draft.copy(attachments = normalize(draft.attachments))
-        if (previous == next) return@withLock
+        if (previous == next && requestId == null) return@withLock
         withContext(NonCancellable) {
             db.withTransaction {
+                if (requestId != null) db.localChatDao().recordReceipt(owner, requestId)
                 if (next == GroupDraft()) dao.deleteById(journal)
                 else {
                     if (dao.findById(journal) == null) dao.upsert(ConversationEntity(id = journal, title = ""))
                     dao.upsertMessage(row(journal, 0, System.currentTimeMillis(), next.attachments,
                         AgentJson.encodeToString(next.copy(attachments = emptyList()))).copy(id = journal))
                 }
+                cleanup.enqueue((previous.attachments - next.attachments.toSet()).map { it.localPath })
             }
-            cleanup(previous.attachments - next.attachments.toSet())
+            cleanup.drainAfterCommit()
         }
     }
 
@@ -360,24 +376,23 @@ class GroupStore internal constructor(
         check(history.last().id == expectedTail)
         val first = GroupEvent(profile = GroupThread(id, history).profile)
         withContext(NonCancellable) {
-            cleanup(db.withTransaction {
+            db.withTransaction {
                 val released = removeLocked(id)
                 dao.startConversation(ConversationEntity(id = journal, title = "", createdAt = first.createdAt),
                     listOf(first.row(journal, 0)))
-                val draft = draftJournal(id)
-                val saved = readDraftLocked(draft)
-                if (saved.replyTo != null) {
-                    val row = dao.getMessages(draft).single()
-                    dao.upsertMessage(row.copy(content = AgentJson.encodeToString(saved.copy(replyTo = null, attachments = emptyList()))))
-                }
-                released
-            })
+                rebaseDraftReplyLocked(id) { false }
+                cleanup.enqueue(released.map { it.localPath })
+            }
+            cleanup.drainAfterCommit()
         }
     }
 
     suspend fun delete(id: String): Unit = writes.withLock {
         check(readPending().none { it.groupId == id }) { "Group has an unconfirmed remote run" }
-        withContext(NonCancellable) { cleanup(db.withTransaction { removeLocked(id, deleteDraft = true) }) }
+        withContext(NonCancellable) {
+            db.withTransaction { cleanup.enqueue(removeLocked(id, deleteDraft = true).map { it.localPath }) }
+            cleanup.drainAfterCommit()
+        }
     }
 
     suspend fun pending(): List<PendingGroupRun> = writes.withLock { readPending() }
@@ -432,9 +447,6 @@ class GroupStore internal constructor(
         return dao.getMessages(PENDING).map { AgentJson.decodeFromString<PendingGroupRun>(it.content) }
     }
 
-    /** Release an abandoned draft only if no chat, handoff or group record owns its file. */
-    suspend fun discard(attachment: MessageAttachment): Unit = writes.withLock { cleanup(listOf(attachment)) }
-
     /** Caller holds the repository lock. */
     internal suspend fun snapshotLocked(): List<GroupBackupItem> = dao.journalIds(GROUP).map { journal ->
         val id = journal.removePrefix(GROUP)
@@ -465,10 +477,25 @@ class GroupStore internal constructor(
             val journal = publicJournal(item.id)
             dao.startConversation(ConversationEntity(id = journal, title = "", createdAt = item.events.first().createdAt,
                 updatedAt = item.events.last().createdAt), item.events.mapIndexed { index, event -> event.row(journal, index) })
+            rebaseDraftReplyLocked(item.id) { reply -> item.events.any { it.id == reply } }
             for ((member, work) in item.work) {
                 val log = workJournal(item.id, member)
                 dao.startConversation(ConversationEntity(id = log, title = ""), work.mapIndexed { index, row -> row.row(log, index) })
             }
+        }
+    }
+
+    /** Preserve editor data across history replacement, but never point it at a missing event. */
+    private suspend fun rebaseDraftReplyLocked(id: String, contains: (String) -> Boolean) {
+        val journal = draftJournal(id)
+        val draft = readDraftLocked(journal)
+        val reply = draft.replyTo ?: return
+        if (contains(reply)) return
+        val next = draft.copy(replyTo = null)
+        if (next == GroupDraft()) dao.deleteById(journal)
+        else {
+            val row = dao.getMessages(journal).single()
+            dao.upsertMessage(row.copy(content = AgentJson.encodeToString(next.copy(attachments = emptyList()))))
         }
     }
 
@@ -483,7 +510,8 @@ class GroupStore internal constructor(
         db.requestLogDao().deleteGroupRequests(workPrefix(id))
         for (journal in dao.journalIds(workPrefix(id)) + public) {
             for (row in dao.getMessages(journal)) addAll(AgentJson.decodeFromString<List<MessageAttachment>>(row.attachmentsJson))
-            dao.deleteById(journal)
+            // Timeline replacement retains the owner row and its local import receipts.
+            if (journal == public && !deleteDraft) dao.clearMessages(journal) else dao.deleteById(journal)
         }
     }
 

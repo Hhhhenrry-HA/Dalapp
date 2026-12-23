@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_profile_choose_photo">选择头像</string>
+    <string name="chat_profile_change_photo">更换头像</string>
+    <string name="chat_profile_reset_photo">使用默认头像</string>
+    <string name="chat_profile_edit_nickname">编辑我的昵称</string>
+    <string name="chat_profile_nickname">昵称</string>
+    <string name="chat_profile_nickname_local">仅用于这部手机的界面。留空使用默认名称。</string>
+    <string name="chat_profile_save">保存</string>
+    <string name="chat_profile_cancel">取消</string>
+</resources>

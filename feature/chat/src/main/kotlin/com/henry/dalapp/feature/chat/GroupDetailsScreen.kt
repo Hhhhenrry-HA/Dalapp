@@ -31,6 +31,7 @@ import androidx.compose.ui.semantics.semantics
 import com.henry.dalapp.agent.GroupProfile
 import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.ui.components.DalappSpacing
+import com.henry.dalapp.agent.nameIn
 import com.henry.dalapp.ui.components.SectionCard
 import com.henry.dalapp.ui.components.SubPageScaffold
 import com.henry.dalapp.ui.components.dalappPageWidth
@@ -83,7 +84,7 @@ internal fun GroupDetailsScreen(
                     for (member in profile.members) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text(member.name, style = MaterialTheme.typography.bodyLarge)
+                                Text(member.nameIn(profile.members), style = MaterialTheme.typography.bodyLarge)
                                 Text(member.device, style = MaterialTheme.typography.bodySmall)
                                 if (member.id !in available) Text(stringResource(R.string.group_unavailable),
                                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -133,7 +134,7 @@ internal fun GroupDetailsScreen(
     }
     profile.members.singleOrNull { it.id == removeId }?.let { member ->
         val message = if (HostedId.parse(member.id) == null) R.string.group_remove_member_body else R.string.group_remove_remote_body
-        GroupConfirm(stringResource(R.string.group_remove_member), stringResource(message, member.name),
+        GroupConfirm(stringResource(R.string.group_remove_member), stringResource(message, member.approvalLabel(profile.members)),
             editable && profile.members.size > 1, onClose = { removeId = null }) {
             removeId = null
             onUpdate(profile.copy(members = profile.members.filterNot { it.id == member.id }))

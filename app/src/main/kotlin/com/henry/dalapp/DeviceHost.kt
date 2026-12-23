@@ -14,7 +14,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
-import androidx.core.util.Consumer
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -23,7 +22,7 @@ import java.io.IOException
 
 private const val OPEN_DEVICES = "com.henry.dalapp.OPEN_DEVICES"
 
-private fun Intent.opensDevices() = action == OPEN_DEVICES
+internal fun Intent.opensDevices() = action == OPEN_DEVICES
 
 internal data class DshEntry(val label: Int, val open: () -> Unit)
 
@@ -32,7 +31,10 @@ internal fun DeviceBook.dshEntry(login: () -> Unit, switch: () -> Unit): DshEntr
     else DshEntry(R.string.web_switch_dsh, switch)
 
 @Composable
-internal fun MainActivity.DeviceHost(onRemoteOpened: () -> Unit, content: @Composable (DshEntry) -> Unit) {
+internal fun MainActivity.DeviceHost(
+    beforeLeave: com.henry.dalapp.feature.chat.browser.ChatExitRequest, incoming: String?, onRemoteOpened: () -> Unit,
+    content: @Composable (DshEntry) -> Unit,
+) {
     val store = remember { WebDeviceStore(applicationContext) }
     androidx.lifecycle.compose.LifecycleResumeEffect(taskNotifications) {
         taskNotifications.refreshPermission()
@@ -48,23 +50,19 @@ internal fun MainActivity.DeviceHost(onRemoteOpened: () -> Unit, content: @Compo
     }
     val result by key(attempt) { books.collectAsStateWithLifecycle(initialValue = null) }
     val loaded = result?.getOrNull()
-    var requested by remember { mutableStateOf(intent.opensDevices()) }
-    DisposableEffect(this) {
-        val listener = Consumer<Intent> { if (it.opensDevices()) requested = true }
-        addOnNewIntentListener(listener)
-        onDispose { removeOnNewIntentListener(listener) }
-    }
+    val links = pendingLinks
+    val requested = links.devicesRequested && !links.devicesDeferred
     Surface(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize()) {
             when {
                 result?.isFailure == true -> {
                     // Never pass an unreadable book to the editor as an empty list.
-                    content(DshEntry(R.string.web_switch_dsh) { requested = true })
+                    content(DshEntry(R.string.web_switch_dsh, links::requestDevices))
                     val remote = notificationTarget as? TaskNotificationTarget.Remote
-                    if (requested || remote != null) {
+                    if (incoming == null && (requested || remote != null)) {
                         fun dismiss() {
-                            requested = false
-                            if (remote != null && notificationTarget == remote) notificationTarget = null
+                            if (requested) links.finishDevices()
+                            if (remote != null) links.consume(remote)
                         }
                         AlertDialog(
                             onDismissRequest = ::dismiss,
@@ -82,12 +80,23 @@ internal fun MainActivity.DeviceHost(onRemoteOpened: () -> Unit, content: @Compo
                 else -> {
                     DeviceHome(store, loaded,
                         pin = if (shortcuts?.isRequestPinShortcutSupported == true) ({ pinShortcut(shortcuts) }) else null,
-                        requested = requested, consume = { requested = false }, notifications = taskNotifications,
-                        target = notificationTarget, consumedTarget = { if (notificationTarget == it) notificationTarget = null },
-                        onRemoteOpened = onRemoteOpened, local = content)
+                        links = links, notifications = taskNotifications, target = notificationTarget,
+                        beforeLeave = beforeLeave, incoming = incoming, onRemoteOpened = onRemoteOpened, local = content)
                 }
             }
-            ForegroundTaskReminders(taskNotifications) { notificationTarget = it }
+            val deferred = links.deferred
+            if (incoming == null && (deferred != null || links.devicesDeferred)) {
+                Snackbar(modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding(),
+                    action = { TextButton(onClick = {
+                        if (deferred != null) links.resume(deferred) else links.requestDevices()
+                    }) { Text(stringResource(R.string.home_resume_open), color = MaterialTheme.colorScheme.inversePrimary) } },
+                    dismissAction = { TextButton(onClick = {
+                        if (deferred != null) links.consume(deferred) else links.finishDevices()
+                    }) { Text(stringResource(R.string.web_cancel), color = MaterialTheme.colorScheme.inverseOnSurface) } }) {
+                    Text(stringResource(if (deferred != null) R.string.home_resume_notification else R.string.home_resume_devices))
+                }
+            }
+            ForegroundTaskReminders(taskNotifications, links::post)
         }
     }
 }
@@ -123,7 +132,10 @@ internal sealed interface DeviceDialog {
     data class Rename(val device: WebDevice) : DeviceDialog
     data class Login(val device: WebDevice) : DeviceDialog
     data class Remove(val device: WebDevice) : DeviceDialog
-    data class Replace(val device: WebDevice, val launch: WebLaunch, val evictedName: String) : DeviceDialog
+    data class Replace(
+        val device: WebDevice, val launch: WebLaunch, val evictedName: String, val evictedRoot: String,
+        val notice: TaskNotificationTarget.Remote?,
+    ) : DeviceDialog
 }
 
 private const val RETAINED_DEVICE_LIMIT = 2
@@ -132,9 +144,9 @@ private const val RETAINED_DEVICE_LIMIT = 2
 @Composable
 private fun DeviceHome(
     store: WebDeviceStore, book: DeviceBook, pin: (() -> Unit)?,
-    requested: Boolean, consume: () -> Unit, notifications: TaskNotifications,
-    target: TaskNotificationTarget?, consumedTarget: (TaskNotificationTarget) -> Unit,
-    onRemoteOpened: () -> Unit,
+    links: com.henry.dalapp.integration.PendingLinks, notifications: TaskNotifications,
+    target: TaskNotificationTarget?,
+    beforeLeave: com.henry.dalapp.feature.chat.browser.ChatExitRequest, incoming: String?, onRemoteOpened: () -> Unit,
     local: @Composable (DshEntry) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -146,13 +158,24 @@ private fun DeviceHome(
     }
     var activeRoot by remember { mutableStateOf(pages.firstOrNull()?.root) }
     val atHome = activeRoot == null
-    var showingList by remember { mutableStateOf(requested) }
+    var showingList by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf<DeviceDialog?>(null) }
     var busy by remember { mutableStateOf(false) }
-    LaunchedEffect(requested) {
-        if (requested) {
+    fun leaveLocal(cancel: () -> Unit, action: () -> Unit) {
+        if (atHome && !showingList) beforeLeave(cancel, action) else action()
+    }
+    val currentIncoming by rememberUpdatedState(incoming)
+    val requested = links.devicesRequested && !links.devicesDeferred
+    LaunchedEffect(requested, target, incoming, busy) {
+        if (!requested || busy) return@LaunchedEffect
+        if (target != null || incoming != null || dialog != null) links.deferDevices()
+        else leaveLocal(links::deferDevices) {
+            if (currentIncoming != null || links.active != null || !links.devicesRequested || links.devicesDeferred) {
+                links.deferDevices()
+                return@leaveLocal
+            }
+            links.finishDevices()
             showingList = true
-            consume()
         }
     }
     fun save(change: suspend () -> Unit) {
@@ -167,30 +190,49 @@ private fun DeviceHome(
             } finally { busy = false }
         }
     }
-    fun open(device: WebDevice, launch: WebLaunch, confirmed: Boolean = false) {
+    val currentBook by rememberUpdatedState(book)
+    fun open(device: WebDevice, launch: WebLaunch, confirmed: DeviceDialog.Replace? = null,
+        notice: TaskNotificationTarget.Remote? = confirmed?.notice) {
         if (busy) return
+        if (notice != null) {
+            if (links.active != notice || currentIncoming != null) {
+                links.defer(notice)
+                return
+            }
+            if (currentBook.devices.none { it.root == device.root && taskDeviceKey(it.root) == notice.deviceKey }) {
+                Toast.makeText(context, R.string.task_notice_device_missing, Toast.LENGTH_SHORT).show()
+                links.consume(notice)
+                dialog = null
+                return
+            }
+        }
         val existing = pages.find { it.root == device.root }
-        val evicted = pages.firstOrNull().takeIf { existing == null && pages.size >= RETAINED_DEVICE_LIMIT }
-        if (evicted != null && !confirmed) {
-            val name = book.devices.find { it.root == evicted.root }?.name ?: evicted.label
-            dialog = DeviceDialog.Replace(device, launch, name)
+        val evicted = pages.firstOrNull { it.root != activeRoot }.takeIf { existing == null && pages.size >= RETAINED_DEVICE_LIMIT }
+        if (evicted != null && confirmed?.evictedRoot != evicted.root) {
+            val name = currentBook.devices.find { it.root == evicted.root }?.name ?: evicted.label
+            dialog = DeviceDialog.Replace(device, launch, name, evicted.root, notice)
             return
         }
-        save {
-            store.open(device)
+        fun display() {
             if (atHome) onRemoteOpened()
             val next = if (existing == null || launch.hasToken) launch else existing
             pages = pages.filter { it !== evicted && it !== existing } + next
             activeRoot = device.root
             showingList = false
+            dialog = null
         }
+        if (notice == null) save { store.open(device); display() }
+        else display() // Never register or rename a device from a notification.
     }
+    fun deferRemote() { (links.active as? TaskNotificationTarget.Remote)?.let(links::defer) }
     fun switch() {
+        deferRemote()
         keyboard?.hide()
         focus.clearFocus(force = true)
         showingList = true
     }
     fun home() = save {
+        deferRemote()
         activeRoot = null
         showingList = false
         try {
@@ -199,34 +241,33 @@ private fun DeviceHome(
             Toast.makeText(context, R.string.web_leave_failed, Toast.LENGTH_LONG).show()
         }
     }
-    var routedTarget by remember { mutableStateOf<TaskNotificationTarget.Remote?>(null) }
-    LaunchedEffect(target, busy, book.devices) {
+    // Incoming content owns the chooser until the user has decided where it goes. An unrelated
+    // notification must not unload that chooser or instantly replace the newly opened chat.
+    LaunchedEffect(incoming, target, busy) {
         if (busy) return@LaunchedEffect
+        if (incoming != null) {
+            if (target != null) links.defer(target)
+            dialog = null
+            showingList = false
+            if (!atHome) home()
+            return@LaunchedEffect
+        }
+        if (target != null && dialog != null) {
+            links.defer(target)
+            return@LaunchedEffect
+        }
         when (target) {
             is TaskNotificationTarget.Local -> {
-                routedTarget = null
-                dialog = null
                 showingList = false
-                if (activeRoot != null) home()
+                if (!atHome) home()
             }
             is TaskNotificationTarget.Remote -> {
                 val device = book.devices.firstOrNull { taskDeviceKey(it.root) == target.deviceKey }
                 val launch = device?.let { WebLaunch.parse(it.root) }
                 if (device == null || launch == null) {
                     Toast.makeText(context, R.string.task_notice_device_missing, Toast.LENGTH_SHORT).show()
-                    consumedTarget(target)
-                } else {
-                    val old = pages.find { it.root == device.root }
-                    val evicted = pages.firstOrNull { it.root != activeRoot }.takeIf {
-                        old == null && pages.size >= RETAINED_DEVICE_LIMIT
-                    }
-                    routedTarget = target
-                    pages = pages.filter { it !== evicted && it !== old } + (old ?: launch)
-                    activeRoot = device.root
-                    dialog = null
-                    showingList = false
-                    consumedTarget(target)
-                }
+                    links.consume(target)
+                } else leaveLocal({ links.defer(target) }) { open(device, launch, notice = target) }
             }
             null -> Unit
         }
@@ -238,10 +279,16 @@ private fun DeviceHome(
             // Use the final IME viewport to avoid laying out the transcript on every animation frame.
             val insets = WindowInsets.systemBars.union(WindowInsets.displayCutout).union(WindowInsets.imeAnimationTarget)
             Box(Modifier.fillMaxSize().windowInsetsPadding(insets)) {
-                val pageTarget = routedTarget?.takeIf { it.deviceKey == taskDeviceKey(current.root) }
+                val notice = (target as? TaskNotificationTarget.Remote)?.takeIf {
+                    incoming == null && it.deviceKey == taskDeviceKey(current.root)
+                }
                 DevicePage(store, device, current, !showingList && activeRoot == current.root, networkAvailable, ::switch, ::home,
-                    notifications = notifications, targetSessionId = pageTarget?.sessionId,
-                    consumedTarget = { if (routedTarget == pageTarget) routedTarget = null }) {
+                    notifications = notifications, notice = notice, onVisibleNotice = { shown ->
+                        if (links.active == shown && currentIncoming == null) {
+                            links.consume(shown)
+                            Toast.makeText(context, R.string.task_notice_choose_session, Toast.LENGTH_LONG).show()
+                        }
+                    }) {
                     dialog = DeviceDialog.Login(device)
                 }
             }
@@ -263,8 +310,12 @@ private fun DeviceHome(
         }
     }
     val action = dialog ?: return
-    DeviceEditor(action, book.devices, busy, dismiss = { if (!busy) dialog = null },
-        onOpen = { device, launch -> open(device, launch, action is DeviceDialog.Replace) },
+    DeviceEditor(action, book.devices, busy, dismiss = {
+        if (!busy) {
+            (action as? DeviceDialog.Replace)?.notice?.let(links::defer)
+            dialog = null
+        }
+    }, onOpen = { device, launch -> open(device, launch, action as? DeviceDialog.Replace) },
         onRename = { device, name -> save { store.rename(device.root, name) } },
         onRemove = { device -> save {
             store.remove(device.root)

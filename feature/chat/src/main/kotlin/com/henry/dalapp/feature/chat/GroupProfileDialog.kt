@@ -27,6 +27,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.GroupMember
+import com.henry.dalapp.agent.nameIn
 import com.henry.dalapp.agent.GroupProfile
 import com.henry.dalapp.host.HostedId
 
@@ -133,6 +134,7 @@ private fun GroupCandidateChoices(
     enabled: Boolean,
     onToggle: (String, Boolean) -> Unit,
 ) {
+    val roster = choices.map { it.member }
     for ((device, entries) in choices.groupBy { it.member.device }) {
         Text(device, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         for ((member, available) in entries) {
@@ -144,7 +146,7 @@ private fun GroupCandidateChoices(
             ) {
                 Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
                 Column(Modifier.weight(1f)) {
-                    Text(member.name)
+                    Text(member.nameIn(roster))
                     if (!available) Text(stringResource(R.string.group_unavailable), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }

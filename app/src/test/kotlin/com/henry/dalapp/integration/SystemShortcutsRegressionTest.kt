@@ -1,6 +1,12 @@
 package com.henry.dalapp.integration
 
+import com.henry.dalapp.agent.ApprovalMode
+import com.henry.dalapp.agent.GroupEvent
+import com.henry.dalapp.agent.GroupProfile
+import com.henry.dalapp.agent.GroupThread
+import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.feature.chat.SystemDestination
+import com.henry.dalapp.storage.ConversationSummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -11,6 +17,42 @@ class SystemShortcutsRegressionTest {
     private val phone = SystemTarget("local-id", "助手", "手机", SystemDestination.PHONE)
     private val group = SystemTarget("group:g", "群", "群聊", SystemDestination.GROUP)
     private val host = SystemTarget("host:00000000-0000-0000-0000-000000000001:00000000-0000-0000-0000-000000000002", "远程", "VPS", SystemDestination.HOST)
+
+    @Test
+    fun invalidPhoneRowsCannotShadowSelfOrQualifiedDestinations() {
+        fun local(id: String) = ConversationSummary(id, phone.name, null, ReasoningLevel.OFF,
+            ApprovalMode.ASK, 0L, 0L, isAssistant = true)
+        fun team(id: String) = GroupThread(id, listOf(GroupEvent(profile = GroupProfile(group.name, emptyList()))))
+        val targets = systemTargets(
+            listOf(local("self"), local(group.id), local(host.id), local("journal").copy(isAssistant = false),
+                local(phone.id), local("second")), emptyList(), listOf(team("g"), team("other")),
+        )
+        assertEquals(setOf(phone.id, "second", group.id, "group:other"), targets.map { it.id }.toSet())
+        for (destination in listOf(SystemDestination.PHONE, SystemDestination.GROUP)) {
+            val pair = targets.filter { it.destination == destination }
+            assertEquals(2, pair.size)
+            assertEquals(1, pair.map { it.name to it.device }.distinct().size)
+            assertEquals(2, pair.map { it.displayName }.distinct().size)
+        }
+    }
+
+    @Test
+    fun qualifiedRecipientsRemainDistinctAcrossReorderingFilteringAndWidgetSnapshots() {
+        val anotherServer = host.copy(id = host.id.replaceFirst("00000000-", "10000000-"))
+        val raw = listOf(host, anotherServer, phone.copy(name = host.name), group)
+        val labels = raw.withTargetLabels().associateBy { it.id }
+        assertEquals(labels, raw.reversed().withTargetLabels().associateBy { it.id })
+        assertEquals(labels, raw.map { WidgetTarget(it.id, it.name, it.device, it.phone) }.widgetLabels())
+        assertEquals(raw.size, labels.values.map { it.launcherName }.distinct().size)
+        assertEquals(raw.size, labels.values.map { it.displayName to it.device }.distinct().size)
+        assertEquals(group, labels[group.id])
+        assertEquals(host, listOf(labels.getValue(host.id)).withTargetLabels().single())
+        for (target in raw) {
+            val shown = labels.getValue(target.id)
+            assertEquals(target.name to target.device, shown.name to shown.device)
+            assertEquals(target.id, directShareTarget(SystemShortcutSpec(shown).id))
+        }
+    }
 
     @Test
     fun namedTargetsAreOptInAndOptOutPreservesUserPins() {

@@ -58,7 +58,7 @@ object DeliverResponseProtocol {
     )
 
     /** 本地预演调用编号的前缀，用来区分模型自己发起的同名调用。 */
-    private const val PRELUDE_CALL_PREFIX: String = "delivery-"
+    const val PRELUDE_CALL_PREFIX: String = "delivery-"
 
     /** 紧接在系统提示之后，每次请求只有一份。 */
     val DELIVERY_CHECKLIST: String = listOf(
@@ -265,7 +265,8 @@ object DeliverResponseProtocol {
     /** 成功执行的 `deliver_response` 调用所交付的 Markdown 正文；未执行、拒绝、失败或参数无效时返回 null。 */
     fun deliveredBodyOrNull(call: ToolCall, receipt: AgentMessage?): String? {
         if (call.name != DELIVER_RESPONSE_TOOL) return null
-        if (receipt == null || receipt.toolStatus != ToolOutcomeStatus.SUCCEEDED) return null
+        if (receipt == null || receipt.toolStatus != ToolOutcomeStatus.SUCCEEDED || receipt.isError ||
+            receipt.isStreaming || receipt.privateToTurn || !receiptMatches(receipt, call)) return null
         return extractBody(call.argumentsJson)
     }
 

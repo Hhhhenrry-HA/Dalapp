@@ -156,7 +156,13 @@ internal fun BrowserEntry(chat: BrowserChat, onEnter: () -> Unit, label: @Compos
         TextButton(onClick = {
             onEnter()
             if (pages.size == 1 && pending.isNotEmpty()) BrowserHost.show(pages.first()) else menu = true
-        }) { Text(if (pending.isNotEmpty()) BrowserCopy.requested else BrowserCopy.entry) }
+        }) {
+            Column {
+                Text(if (pending.isNotEmpty()) BrowserCopy.requested else BrowserCopy.entry)
+                Text(BrowserCopy.keepChatOpen, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             for ((runId, tabs) in pages.groupBy { it.runId }) {
                 val owner = tabs.first().owner
@@ -192,6 +198,11 @@ internal fun BrowserEntry(chat: BrowserChat, onEnter: () -> Unit, label: @Compos
 internal object BrowserCopy {
     const val entry = "网页"
     const val requested = "有网页等待接管"
+    const val keepChatOpen = "网页工作需要留在此聊天"
+    const val leaveTitle = "离开这个聊天？"
+    const val leaveDetails = "离开会关闭这个聊天中的网页，并中断尚未完成的网页操作。"
+    const val leaveChat = "离开聊天"
+    const val stayInChat = "留在聊天"
     const val close = "关闭页面"
     const val closeAll = "关闭本次任务的全部页面"
     const val page = "网页"

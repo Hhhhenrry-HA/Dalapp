@@ -18,9 +18,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.henry.dalapp.storage.ReadingMark
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.env.EnvironmentKind
+import com.henry.dalapp.host.privateChatToolProduct
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
@@ -30,8 +35,15 @@ import kotlinx.coroutines.isActive
 
 class ChatReadingPositions(private val persist: (ReadingMark) -> Unit = {}) {
     internal var openLatest by mutableStateOf<String?>(null)
-    // Only the last seen answer survives a page visit, never a paused scroll mode.
     private val seen = mutableMapOf<String, ReplyMarker>()
+    // This is a viewport position, not the durable marker for which reply was read.
+    private val anchors = mutableMapOf<String, TranscriptAnchor>()
+
+    internal fun anchor(owner: String?) = owner?.let(anchors::get)
+
+    internal fun rememberAnchor(owner: String?, anchor: TranscriptAnchor) {
+        if (owner != null) anchors[owner] = anchor
+    }
 
     internal fun restore(marks: List<ReadingMark>) {
         for (mark in marks) mark.seenId?.let { seen[mark.owner] = ReplyMarker(it, mark.seenLength) }
@@ -47,8 +59,11 @@ class ChatReadingPositions(private val persist: (ReadingMark) -> Unit = {}) {
 
     fun forget(conversationId: String) {
         seen.remove(conversationId)
+        anchors.remove(conversationId)
     }
 }
+
+internal data class TranscriptAnchor(val id: String, val offset: Int, val following: Boolean)
 
 internal data class ReplyMarker(val id: String, val contentLength: Int)
 
@@ -117,11 +132,27 @@ internal fun rememberMessageNavigation(
     turnFinished: Boolean,
     searchMessageId: String?,
     onSearchLanded: () -> Unit,
+    committedTail: FormalTail? = null,
+    historyReady: Boolean = true,
+    actualTail: Boolean = true,
+    transcriptVisible: Boolean = true,
+    hasFooter: Boolean = false,
+    onReadThrough: (String) -> Unit = {},
 ): LocalMessageNavigation = key(positions, conversationId) {
     val messages = timeline.rows
+    val saved = remember { positions.anchor(conversationId)?.takeUnless { it.following } }
+    var restoring by remember { mutableStateOf(saved != null && searchMessageId == null) }
     val navigation = remember {
-        val first = if (searchMessageId == null) messages.lastIndex.coerceAtLeast(0) else 0
-        LocalMessageNavigation(LazyListState(first), positions[conversationId])
+        val anchorIndex = saved?.let { anchor -> messages.indexOfFirst { it.id == timeline.anchor(anchor.id) } }
+        val first = when {
+            searchMessageId != null -> 0
+            anchorIndex != null && anchorIndex >= 0 -> anchorIndex
+            else -> messages.lastIndex.coerceAtLeast(0)
+        }
+        val offset = if (anchorIndex != null && anchorIndex == first) saved?.offset ?: 0 else 0
+        LocalMessageNavigation(LazyListState(first, offset), positions[conversationId]).also {
+            if (restoring || searchMessageId != null) it.follow.search()
+        }
     }
     val list = navigation.listState
     val currentMessages by rememberUpdatedState(messages)
@@ -129,20 +160,45 @@ internal fun rememberMessageNavigation(
     val reply by rememberUpdatedState(remember(timeline, turnFinished) { timeline.completedReply(turnFinished) })
     val currentSearch by rememberUpdatedState(searchMessageId)
     val searchLanded by rememberUpdatedState(onSearchLanded)
+    val visible by rememberUpdatedState(transcriptVisible)
+    val atHistoryTail by rememberUpdatedState(actualTail)
+    val footer by rememberUpdatedState(hasFooter)
+    val formalTail by rememberUpdatedState(committedTail)
+    val markRead by rememberUpdatedState(onReadThrough)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val explicitOpen = conversationId != null && positions.openLatest == conversationId
-    LaunchedEffect(navigation, explicitOpen, searchMessageId) {
+    LaunchedEffect(navigation, restoring, historyReady, explicitOpen, searchMessageId) {
+        if (!restoring || !historyReady || explicitOpen || searchMessageId != null) return@LaunchedEffect
+        val anchor = requireNotNull(saved)
+        val index = currentMessages.indexOfFirst { it.id == currentTimeline.anchor(anchor.id) }
+        if (index >= 0) list.scrollToItem(index, anchor.offset)
+        else navigation.follow.latest()
+        restoring = false
+    }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(navigation, explicitOpen, searchMessageId, historyReady) {
         if (explicitOpen && positions.openLatest == conversationId) {
-            navigation.follow.latest()
-            navigation.highlightedMessageId = null
+            restoring = false
             positions.openLatest = null
-            return@LaunchedEffect
+            if (searchMessageId == null) {
+                navigation.follow.latest()
+                navigation.highlightedMessageId = null
+            }
         }
         val target = searchMessageId ?: return@LaunchedEffect
+        if (!historyReady) return@LaunchedEffect
+        restoring = false
         navigation.follow.search()
-        val index = snapshotFlow {
-            val anchor = currentTimeline.anchor(target)
-            if (!list.isScrollInProgress) currentMessages.indexOfFirst { it.id == anchor } else -1
-        }.first { it >= 0 }
+        snapshotFlow { list.isScrollInProgress }.first { !it }
+        val anchor = currentTimeline.anchor(target)
+        val index = currentMessages.indexOfFirst { it.id == anchor }
+        if (index < 0) {
+            // The journal may have changed since search. Never wait indefinitely for a deleted row.
+            android.widget.Toast.makeText(context, R.string.chat_search_missing, android.widget.Toast.LENGTH_SHORT).show()
+            navigation.follow.latest()
+            searchLanded()
+            return@LaunchedEffect
+        }
         // A manual drag can interrupt the jump; consume the request without pinning future sends.
         coroutineScope {
             launch {
@@ -178,34 +234,89 @@ internal fun rememberMessageNavigation(
         }
     }
 
-    LaunchedEffect(navigation) {
-        snapshotFlow {
-            val messagesNow = currentMessages
-            val viewport = list.layoutInfo
-            val matchingLayout = messagesNow.isNotEmpty() && viewport.totalItemsCount == messagesNow.size &&
-                viewport.visibleItemsInfo.lastOrNull()?.let { messagesNow.getOrNull(it.index)?.id == it.key } == true
-            if (matchingLayout) {
-                Viewport(!list.canScrollForward,
-                    list.isScrollInProgress || currentSearch != null, reply, messagesNow.lastIndex)
-            } else null
-        }.collect { viewport ->
-            if (viewport != null && viewport.atEnd && !viewport.moving) {
-                navigation.follow.latest()
-                // Retain the last seen answer during a retry, cancellation or reconnect.
-                viewport.reply?.let {
-                    navigation.seenReply = it
-                    positions.markSeen(conversationId, it, viewport.lastIndex)
+    LaunchedEffect(navigation, lifecycle, onReadThrough) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            snapshotFlow {
+                val messagesNow = currentMessages
+                val layout = list.layoutInfo
+                val measured = layout.visibleItemsInfo
+                val count = messagesNow.size + if (footer) 1 else 0
+                if (!visible || restoring || currentSearch != null || measured.isEmpty() ||
+                    layout.totalItemsCount != count || layout.viewportEndOffset <= layout.viewportStartOffset ||
+                    measured.any { item ->
+                        item.key != (messagesNow.getOrNull(item.index)?.id ?: ChatTaskReceiptKey)
+                    }) return@snapshotFlow null
+                val first = messagesNow.getOrNull(list.firstVisibleItemIndex)
+                val atEnd = atHistoryTail && !list.canScrollForward
+                // A long tail of status, tool or receipt rows may put the last real message above
+                // the physical end of the list. The inbox verifies the exact authoritative head ID.
+                val tail = formalTail
+                val readRow = if (atHistoryTail && tail != null && measured.any { item ->
+                    item.key == tail.rowId && item.contentType == tail && item.size > 0 &&
+                        item.offset + item.size <= layout.viewportEndOffset && item.offset + item.size > layout.viewportStartOffset
+                }) tail else null
+                Viewport(atEnd, list.isScrollInProgress, reply, messagesNow.lastIndex, readRow?.messageId,
+                    readRow != null && readRow.rowId == reply?.id,
+                    first?.let { TranscriptAnchor(it.id, list.firstVisibleItemScrollOffset, atEnd || navigation.follow.active) })
+            }.collect { viewport ->
+                // A real drag can reveal the reply and continue past it to a long tool/activity tail.
+                // Restore and search intermediate frames were excluded before constructing the viewport.
+                viewport?.readThrough?.let(markRead)
+                if (viewport != null && !viewport.moving) {
+                    if (viewport.atEnd) navigation.follow.latest()
+                    if (viewport.atEnd || viewport.replyVisible) {
+                        // A receipt below the reply does not make the reply unread.
+                        viewport.reply?.let {
+                            navigation.seenReply = it
+                            positions.markSeen(conversationId, it, viewport.lastIndex)
+                        }
+                    }
+                    viewport.anchor?.let { positions.rememberAnchor(conversationId, it) }
                 }
+                navigation.unread = viewport != null && !viewport.atEnd && viewport.reply != null &&
+                    viewport.reply != navigation.seenReply
             }
-            navigation.unread = viewport != null && !viewport.atEnd && viewport.reply != null &&
-                viewport.reply != navigation.seenReply
         }
     }
 
     navigation
 }
 
-private data class Viewport(val atEnd: Boolean, val moving: Boolean, val reply: ReplyMarker?, val lastIndex: Int)
+/** Only the tail gets this lazy item type. A measured streaming row or a previous product folded
+ * into the same stable row key must never count as viewing the newly committed message. */
+internal data class FormalTail(val rowId: String, val messageId: String)
+
+internal fun ToolTimeline.formalTail(messages: List<AgentMessage>, attachments: Set<String>? = null): FormalTail? {
+    val owner = if (attachments == null) EnvironmentKind.LOCAL_WORKSPACE else EnvironmentKind.SERVER_WORKSPACE
+    for (index in messages.indices.reversed()) {
+        val message = messages[index]
+        if (message.isError || message.isStreaming || message.privateToTurn || message.delegationSource != null) continue
+        val readable = when (message.role) {
+            MessageRole.USER, MessageRole.ASSISTANT -> {
+                if (message.role == MessageRole.ASSISTANT && message.toolCalls.isNotEmpty()) {
+                    !deliveredBody(message).isNullOrBlank()
+                } else message.content.isNotBlank() || message.attachments.isNotEmpty() || attachments?.contains(message.id) == true
+            }
+            MessageRole.TOOL -> isMatchedToolResult(message) && privateChatToolProduct(message, owner) != null
+            else -> false
+        }
+        if (readable) return FormalTail(anchor(message.id), message.id)
+    }
+    return null
+}
+
+// Message IDs (including imported ones) are Strings. A numeric key cannot alias a real row.
+internal const val ChatTaskReceiptKey = 0
+
+private data class Viewport(
+    val atEnd: Boolean,
+    val moving: Boolean,
+    val reply: ReplyMarker?,
+    val lastIndex: Int,
+    val readThrough: String?,
+    val replyVisible: Boolean,
+    val anchor: TranscriptAnchor?,
+)
 
 @Composable
 internal fun MessageNavigation(navigation: LocalMessageNavigation, modifier: Modifier = Modifier) {

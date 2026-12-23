@@ -2110,6 +2110,69 @@ class ServerEngineTest {
         assertTrue(removed.assistants.isEmpty())
     }
 
+    @Test fun `conditional authorized roster tracks private deliveries, task receipts and deletions independently`() = runTest {
+        val store = open()
+        val engine = ServerEngine(store, backgroundScope, fake { error("Preview must not call inference") })
+        val base = setup(engine)
+        val owner = uuid()
+        assertTrue(engine.request(base.copy(action = "create", assistantId = owner, name = "A", modelId = model.id)).ok)
+        val query = base.copy(action = "list")
+        val empty = engine.request(query)
+        assertNull(empty.assistants.single().preview)
+
+        val question = AgentMessage(role = MessageRole.USER, content = "Outgoing", createdAt = 30L)
+        val first = HostRun(uuid(), "RUNNING")
+        store.begin(owner, question, first)
+        val delivered = AgentMessage(role = MessageRole.ASSISTANT, content = "Visible interim prose", createdAt = 40L,
+            toolCalls = listOf(ToolCall("delivery", DeliverResponseProtocol.DELIVER_RESPONSE_TOOL, """{"body":"Hello 🌏"}""")))
+        val receipt = AgentMessage(role = MessageRole.TOOL, createdAt = 50L, toolCallId = "delivery",
+            toolStatus = ToolOutcomeStatus.SUCCEEDED)
+        store.publish(owner, first, listOf(delivered))
+        val pending = checkNotNull(engine.request(query).assistants.single().preview)
+        assertEquals(question.id, pending.id)
+        assertEquals(0, pending.incoming)
+        val search = base.copy(action = HostHistoryActions.SEARCH, assistantId = owner,
+            history = HostHistoryRequest(query = delivered.content))
+        assertTrue(checkNotNull(engine.request(search).history).hits.isEmpty())
+        store.publish(owner, first.copy(status = "SUCCEEDED"), listOf(receipt), finished = true)
+        val matches = engine.request(search.copy(history = HostHistoryRequest(query = "Hello")))
+        assertEquals(delivered.id, checkNotNull(matches.history).hits.single().messageId)
+        val answer = engine.request(query.copy(changeToken = empty.changeToken))
+        val head = checkNotNull(answer.assistants.single().preview)
+        assertEquals(delivered.id, head.lastIncomingId)
+        assertEquals(1, head.incoming)
+        assertEquals(50L, head.createdAt)
+        assertEquals("Hello 🌏", head.text)
+        assertNotEquals(empty.changeToken, answer.changeToken)
+        assertTrue(engine.request(query.copy(changeToken = answer.changeToken)).assistants.isEmpty())
+        assertEquals("AUTH", engine.request(query.copy(token = uuid())).error)
+        assertEquals("UNSUPPORTED", engine.request(query.copy(version = HostWire.VERSION - 1)).error)
+
+        val runTask = HostTask(uuid(), "Report", "Private instruction", TaskTiming("2030-01-01T09:00", "UTC", TaskRepeat.INTERVAL),
+            model.id, ApprovalMode.ASK, nextAt = 1L)
+        assertTrue(store.createTask(owner, runTask))
+        val scheduled = HostRun(uuid(), "RUNNING", taskId = runTask.id, taskTitle = runTask.title, startedAt = 200L)
+        store.begin(owner, question.copy(id = uuid()), scheduled, runTask)
+        assertNull(engine.request(query).assistants.single().latestTask)
+        store.publish(owner, scheduled.copy(status = "STOPPED", detail = "Private details"), finished = true)
+        val finished = engine.request(query.copy(changeToken = answer.changeToken))
+        assertEquals(head, finished.assistants.single().preview)
+        val task = checkNotNull(finished.assistants.single().latestTask)
+        assertEquals(scheduled.id, task.id)
+        assertEquals(runTask.id, task.taskId)
+        assertEquals(runTask.title, task.taskTitle)
+        assertEquals("STOPPED", task.status)
+        assertEquals(200L, task.startedAt)
+
+        assertTrue(store.writeHistory { deletePrivateMessage(owner, delivered.id) })
+        val removed = engine.request(query.copy(changeToken = finished.changeToken))
+        val current = checkNotNull(removed.assistants.single().preview)
+        assertEquals(question.id, current.id)
+        assertEquals(0, current.incoming)
+        assertNull(current.lastIncomingId)
+        assertEquals(task, removed.assistants.single().latestTask)
+    }
+
     private suspend fun setup(engine: ServerEngine): HostRequest {
         val serverId = engine.request(HostRequest("ping")).serverId
         val base = HostRequest("pair", serverId, token)

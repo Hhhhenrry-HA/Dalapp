@@ -20,9 +20,21 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 private const val ATTACHMENT_CLEANUP_VERSION = 13
-internal const val DATABASE_VERSION = 14
+private const val CONVERSATION_NOTICE_VERSION = 14
+internal const val DATABASE_VERSION = 15
 
-private val ADD_CONVERSATION_NOTICE = object : Migration(ATTACHMENT_CLEANUP_VERSION, DATABASE_VERSION) {
+internal val ADD_INBOX_STORAGE: Migration = object : Migration(CONVERSATION_NOTICE_VERSION, DATABASE_VERSION) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE task_runs ADD COLUMN kind TEXT")
+        db.execSQL("ALTER TABLE task_runs ADD COLUMN claimedAssistantId TEXT")
+        db.execSQL("UPDATE task_runs SET kind = pendingNotice WHERE pendingNotice IS NOT NULL")
+        db.execSQL("CREATE TABLE `pending_chat_resets` (`owner` TEXT NOT NULL PRIMARY KEY)")
+        db.execSQL("CREATE TABLE `draft_receipts` (`owner` TEXT NOT NULL PRIMARY KEY, `tokens` TEXT NOT NULL, " +
+            "FOREIGN KEY(`owner`) REFERENCES `conversations`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+    }
+}
+
+private val ADD_CONVERSATION_NOTICE = object : Migration(ATTACHMENT_CLEANUP_VERSION, CONVERSATION_NOTICE_VERSION) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE messages ADD COLUMN conversationNoticeJson TEXT")
     }
@@ -61,17 +73,19 @@ interface ConversationDao {
     @Query(
         """
         SELECT m.id AS messageId, m.conversationId, c.title AS conversationTitle,
-               m.position, m.role, m.content, m.createdAt, m.toolCallsJson,
+               m.position, m.role, CASE WHEN m.role='ASSISTANT' AND m.toolCallsJson<>'[]' THEN '' ELSE m.content END AS content,
+               m.createdAt, CASE WHEN m.role='ASSISTANT' AND m.toolCallsJson<>'[]'
+                   THEN length(CAST(m.toolCallsJson AS BLOB)) ELSE 0 END AS callsBytes,
                m.delegationSourceJson IS NOT NULL AS delegated
         FROM messages m
         JOIN conversations c ON c.id = m.conversationId
         JOIN local_assistants owner ON owner.conversationId = c.id
-        WHERE m.role IN ('USER', 'ASSISTANT')
+        WHERE m.role IN ('USER', 'ASSISTANT') AND m.isError=0 AND m.delegationSourceJson IS NULL
           AND (:ownerId IS NULL OR m.conversationId = :ownerId)
           AND (:beforeTime IS NULL OR m.createdAt < :beforeTime OR
                (m.createdAt = :beforeTime AND m.id < :beforeId))
           AND (
-              m.content LIKE '%' || :query || '%' ESCAPE '\'
+              ((m.role='USER' OR m.toolCallsJson='[]') AND m.content LIKE '%' || :query || '%' ESCAPE '\')
               OR (m.role = 'ASSISTANT' AND instr(m.toolCallsJson, :deliveryTool) > 0)
           )
         ORDER BY m.createdAt DESC, m.id DESC
@@ -82,28 +96,32 @@ interface ConversationDao {
         query: String, deliveryTool: String, beforeTime: Long?, beforeId: String?, pageSize: Int, ownerId: String?,
     ): List<MessageSearchCandidate>
 
-    // Bound each batch by its next non-notice message other than a receipt. Never load tool output here.
-    @Query(
-        """
-        SELECT a.id AS assistantId, r.id, r.position, r.role, '' AS content,
-               r.toolCallsJson, r.toolCallId, r.toolName, r.toolStatus
-        FROM messages a JOIN messages r ON r.conversationId = a.conversationId
-        WHERE a.id IN (:assistantIds) AND r.role = 'TOOL' AND r.position > a.position
-          AND r.position < COALESCE((
-              SELECT MIN(b.position) FROM messages b
-              WHERE b.conversationId = a.conversationId AND b.position > a.position
-                AND b.role IN ('USER', 'ASSISTANT', 'CHECKPOINT')
-          ), 9223372036854775807)
-        ORDER BY a.id, r.position
-        """,
-    )
-    suspend fun searchDeliveryReceipts(assistantIds: List<String>): List<MessageSearchNeighbor>
-
     @Upsert
     suspend fun upsert(entity: ConversationEntity)
 
     @Query("DELETE FROM conversations WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM local_assistants a JOIN messages m ON m.conversationId=a.conversationId)")
+    fun observePrivatePreviewInvalidation(): Flow<Boolean>
+
+    @Query(LOCAL_PLAIN_HEADS)
+    suspend fun plainPreviewHeads(): List<LocalPlainPreview>
+
+    @Query(LOCAL_DELIVERY_PAGE)
+    suspend fun previewDeliveryPage(owner: String, position: Long): List<LocalDeliveryPreview>
+
+    @Query(LOCAL_DELIVERY_RECEIPTS)
+    suspend fun previewDeliveryReceipts(ids: List<String>): List<LocalDeliveryReceipt>
+
+    @Query("SELECT substr(CAST(toolCallsJson AS BLOB),:start,:len) FROM messages WHERE id=:id")
+    suspend fun previewCallsChunk(id: String, start: Int, len: Int): ByteArray
+
+    @Query("SELECT substr(CAST(attachmentsJson AS BLOB),:start,:len) FROM messages WHERE id=:id")
+    suspend fun previewAttachmentChunk(id: String, start: Int, len: Int): ByteArray
+
+    @Query("SELECT substr(CAST(content AS BLOB),:start,:len) FROM messages WHERE id=:id")
+    suspend fun previewContentChunk(id: String, start: Int, len: Int): ByteArray
 
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY position ASC")
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>>
@@ -345,7 +363,7 @@ interface MemoryDao {
         RequestLogEntity::class,
         MemoryDocEntity::class,
         MemoryDocFtsEntity::class,
-        DraftRow::class, ReadingMark::class, InflightRow::class, PendingAttachmentDelete::class,
+        DraftRow::class, DraftReceipts::class, ReadingMark::class, InflightRow::class, PendingAttachmentDelete::class, PendingChatReset::class,
         ReplyVersionRow::class, ReplyVersionMessageRow::class,
         TaskRow::class, TaskRunRow::class,
         AssistantRow::class, AssistantHomeRow::class, DelegationRow::class,
@@ -367,7 +385,7 @@ abstract class DalappDatabase : RoomDatabase() {
     companion object {
         internal fun build(context: Context, services: ServiceDatabase): DalappDatabase = Room.databaseBuilder(
             context.applicationContext, DalappDatabase::class.java, "dalapp.db",
-        ).addMigrations(SplitServices(services), ADD_ATTACHMENT_CLEANUP, ADD_CONVERSATION_NOTICE)
+        ).addMigrations(SplitServices(services), ADD_ATTACHMENT_CLEANUP, ADD_CONVERSATION_NOTICE, ADD_INBOX_STORAGE)
             // Only the incompatible pre-assistant-grants schema may reset, after its services are safe.
             .openHelperFactory(legacyServiceTransfer(services))
             .fallbackToDestructiveMigrationFrom(true, LEGACY_RESET_VERSION)

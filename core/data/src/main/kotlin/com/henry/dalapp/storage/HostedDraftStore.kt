@@ -12,6 +12,13 @@ import java.io.IOException
 import java.nio.file.Files
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -30,7 +37,7 @@ data class HostedDraft(
         if (id in completedShares) this else copy(
             text = listOf(text, incomingText).filter(String::isNotBlank).joinToString("\n"),
             files = files + copied,
-            // Only the bounded in-process hand-off FIFO can replay a recent completion.
+            // Saved Activity state may replay the bounded hand-off FIFO after a commit.
             completedShares = (completedShares.toList() + id).takeLast(MAX_SHARE_RECEIPTS).toSet(),
         )
 
@@ -41,18 +48,18 @@ data class HostedDraft(
 @Serializable
 data class HostedClearReceipt(val operation: String, val epoch: String, val tail: String)
 
-private const val MAX_SHARE_RECEIPTS = 16
+internal const val MAX_SHARE_RECEIPTS = 16
 
 class HostedShareCapacityException : IOException()
 
 class HostedDraftStore(context: Context, owner: HostedId) {
+    private val ownerKey = owner.key
     private val dir = context.noBackupFilesDir.resolve("hosted-drafts/${owner.server}/${owner.assistant}")
     private val root = dir.resolve("files")
     private val state = AtomicFile(dir.resolve("draft.json"))
     private val clear = AtomicFile(dir.resolve("pending-clear.json"))
-    private val lock = Mutex()
+    private val lock = draftLocks[(dir.absolutePath.hashCode() and Int.MAX_VALUE) % draftLocks.size]
     private val resolver = context.applicationContext.contentResolver
-    val importer by lazy { AttachmentImporter(resolver, AttachmentStore(root)) }
 
     suspend fun load(): HostedDraft = withContext(Dispatchers.IO) {
         lock.withLock {
@@ -60,8 +67,37 @@ class HostedDraftStore(context: Context, owner: HostedId) {
             check(draft.files.all { File(it.localPath).canonicalFile.parentFile == root.canonicalFile })
             val keep = draft.files.mapTo(hashSetOf()) { it.localPath }
             root.listFiles()?.filter { it.isFile && it.absolutePath !in keep }?.forEach { it.delete() }
-            dir.listFiles()?.filter { it.name.startsWith(SHARE_STAGE_PREFIX) }?.forEach(File::deleteRecursively)
+            dir.listFiles()?.filter { it.name.startsWith(SHARE_STAGE_PREFIX) && it !in activeShareStages }
+                ?.forEach(File::deleteRecursively)
             draft
+        }
+    }
+
+    internal fun observeInboxDraft(): Flow<InboxDraft?> = callbackFlow {
+        val signal: () -> Unit = { trySend(Unit); Unit }
+        synchronized(draftObservers) { draftObservers.getOrPut(ownerKey) { linkedSetOf() }.add(signal) }
+        signal()
+        awaitClose {
+            synchronized(draftObservers) {
+                val observers = draftObservers.getValue(ownerKey)
+                observers.remove(signal)
+                if (observers.isEmpty()) draftObservers.remove(ownerKey)
+            }
+        }
+    }.buffer(Channel.CONFLATED).map { readInboxDraft() }.distinctUntilChanged()
+
+    private suspend fun readInboxDraft(): InboxDraft? = withContext(Dispatchers.IO) {
+        lock.withLock {
+            // AtomicFile.openRead() can restore .bak and remove .new. The inbox must not change disk.
+            val base = state.baseFile
+            val legacy = base.resolveSibling(base.name + ".bak")
+            val committed = when {
+                legacy.exists() -> legacy
+                base.exists() -> base
+                else -> return@withLock null
+            }
+            val draft = Json.decodeFromString<HostedDraft>(committed.readText())
+            InboxDraft(draft.text, draft.files.isNotEmpty()).nonEmpty()
         }
     }
 
@@ -78,8 +114,13 @@ class HostedDraftStore(context: Context, owner: HostedId) {
         var staging: File? = null
         try {
             val area = withContext(Dispatchers.IO) {
-                check(dir.isDirectory || dir.mkdirs())
-                Files.createTempDirectory(dir.toPath(), SHARE_STAGE_PREFIX).toFile().also { staging = it }
+                lock.withLock {
+                    check(dir.isDirectory || dir.mkdirs())
+                    Files.createTempDirectory(dir.toPath(), SHARE_STAGE_PREFIX).toFile().also {
+                        staging = it
+                        activeShareStages.add(it)
+                    }
+                }
             }
             val copy = AttachmentImporter(resolver, AttachmentStore(area))
             var size = 0L
@@ -91,35 +132,69 @@ class HostedDraftStore(context: Context, owner: HostedId) {
             }
             return block(copies)
         } finally {
-            withContext(NonCancellable + Dispatchers.IO) { staging?.deleteRecursively() }
+            withContext(NonCancellable + Dispatchers.IO) {
+                staging?.let { area ->
+                    lock.withLock {
+                        activeShareStages.remove(area)
+                        area.deleteRecursively()
+                    }
+                }
+            }
         }
     }
 
     /** The controller calls this in a non-cancellable commit section after all copies succeed. */
-    suspend fun commitShare(draft: HostedDraft, id: String, text: String, staged: List<MessageAttachment>): HostedDraft =
-        withContext(Dispatchers.IO) {
-            lock.withLock {
-                readDraft().takeIf { id in it.completedShares }?.let { return@withLock it }
-                val promoted = mutableListOf<MessageAttachment>()
-                try {
-                    check(root.isDirectory || root.mkdirs())
-                    for (copy in staged) {
-                        val old = File(copy.localPath).canonicalFile
-                        require(old.parentFile?.let { it.parentFile == dir.canonicalFile && it.name.startsWith(SHARE_STAGE_PREFIX) } == true)
-                        val target = root.resolve(old.name)
-                        Files.move(old.toPath(), target.toPath())
-                        promoted += copy.copy(localPath = target.absolutePath)
-                    }
-                    draft.appendShare(id, text, promoted).also(::write)
-                } catch (e: Throwable) {
-                    // If readback itself failed after rename, leave the copies for load() to reconcile.
-                    if (e !is CommitUnverified) promoted.forEach { File(it.localPath).delete() }
-                    throw e
+    suspend fun commitShare(
+        draft: HostedDraft, id: String, text: String, staged: List<MessageAttachment>, expected: HostedDraft = draft,
+    ): HostedDraft = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val before = readDraft()
+            if (id in before.completedShares) return@withLock before
+            check(before == expected)
+            val promoted = mutableListOf<MessageAttachment>()
+            val next = try {
+                check(root.isDirectory || root.mkdirs())
+                for (copy in staged) {
+                    val old = File(copy.localPath).canonicalFile
+                    require(old.parentFile?.let { it.parentFile == dir.canonicalFile && it.name.startsWith(SHARE_STAGE_PREFIX) } == true)
+                    val target = root.resolve(old.name)
+                    Files.move(old.toPath(), target.toPath())
+                    promoted += copy.copy(localPath = target.absolutePath)
                 }
+                draft.appendShare(id, text, promoted).also(::write)
+            } catch (e: Throwable) {
+                // If readback itself failed after rename, leave the copies for load() to reconcile.
+                if (e !is CommitUnverified) promoted.forEach { File(it.localPath).delete() }
+                throw e
+            }
+            releaseRemovedFiles(before, next)
+            next
+        }
+    }
+
+    suspend fun save(draft: HostedDraft, expected: HostedDraft = HostedDraft()): Unit = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val before = readDraft()
+            // A rename can commit even when its readback failed. Do not overwrite it from a stale editor.
+            check(before == expected)
+            write(draft)
+            releaseRemovedFiles(before, draft)
+        }
+    }
+
+    private fun releaseRemovedFiles(before: HostedDraft, after: HostedDraft) {
+        val keep = after.files.mapTo(hashSetOf()) { it.localPath }
+        for (removed in before.files) {
+            if (removed.localPath in keep) continue
+            val path = File(removed.localPath)
+            try {
+                if (path.parentFile == root && !Files.isSymbolicLink(path.toPath())) Files.deleteIfExists(path.toPath())
+            } catch (e: IOException) {
+                // The draft is already committed. A later editor load retries orphan cleanup.
+                LOG.warning("Could not remove hosted draft attachment (${e.javaClass.simpleName})")
             }
         }
-
-    suspend fun save(draft: HostedDraft) = withContext(Dispatchers.IO) { lock.withLock { write(draft) } }
+    }
 
     suspend fun pendingClear(): HostedClearReceipt? = withContext(Dispatchers.IO) {
         lock.withLock { readClear() }
@@ -144,7 +219,10 @@ class HostedDraftStore(context: Context, owner: HostedId) {
     private fun readClear(): HostedClearReceipt? = try { Json.decodeFromString<HostedClearReceipt?>(clear.readFully().decodeToString()) }
     catch (e: java.io.FileNotFoundException) { if (clear.baseFile.exists()) throw e else null }
 
-    private fun write(draft: HostedDraft) = write(state, Json.encodeToString<HostedDraft>(draft).encodeToByteArray())
+    private fun write(draft: HostedDraft) {
+        write(state, Json.encodeToString<HostedDraft>(draft).encodeToByteArray())
+        synchronized(draftObservers) { draftObservers[ownerKey]?.forEach { it() } }
+    }
 
     private fun write(file: AtomicFile, data: ByteArray) {
         check(dir.isDirectory || dir.mkdirs())
@@ -160,5 +238,36 @@ class HostedDraftStore(context: Context, owner: HostedId) {
 
     private class CommitUnverified(cause: IOException) : IOException("Cannot verify hosted draft", cause)
 
-    private companion object { const val SHARE_STAGE_PREFIX = "share-stage-" }
+    companion object {
+        private const val SHARE_STAGE_PREFIX = "share-stage-"
+        // A bounded shared lock set also serializes readers against separate editor instances.
+        private val draftLocks = Array(32) { Mutex() }
+        private val activeShareStages = java.util.concurrent.ConcurrentHashMap.newKeySet<File>()
+        private val LOG = java.util.logging.Logger.getLogger(HostedDraftStore::class.java.name)
+        private val draftObservers = mutableMapOf<String, MutableSet<() -> Unit>>()
+
+        /** Sweep only canonical owner directories. An unconfirmed/offline roster is not evidence of deletion. */
+        internal suspend fun discardRetired(context: Context, retired: (HostedId) -> Boolean) = withContext(Dispatchers.IO) {
+            val base = context.noBackupFilesDir.resolve("hosted-drafts")
+            if (!base.exists()) return@withContext
+            for (server in base.listFiles() ?: throw IOException("Cannot list hosted drafts")) {
+                if (!server.isDirectory || Files.isSymbolicLink(server.toPath())) continue
+                for (dir in server.listFiles() ?: throw IOException("Cannot list draft owners")) {
+                    if (!dir.isDirectory || Files.isSymbolicLink(dir.toPath())) continue
+                    val owner = HostedId.parse("host:${server.name}:${dir.name}") ?: continue
+                    if (!retired(owner)) continue
+                    val store = HostedDraftStore(context, owner)
+                    store.lock.withLock {
+                        if (!retired(owner)) return@withLock
+                        check(store.dir.absoluteFile == dir.absoluteFile)
+                        // Files.walk does not follow symlinks, even in a partially written import.
+                        if (dir.exists()) Files.walk(dir.toPath()).use { paths ->
+                            paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+                        }
+                        synchronized(draftObservers) { draftObservers[owner.key]?.forEach { it() } }
+                    }
+                }
+            }
+        }
+    }
 }

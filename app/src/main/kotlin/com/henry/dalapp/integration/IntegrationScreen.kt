@@ -61,7 +61,8 @@ internal fun IncomingDialog(
     skill: (Uri) -> Unit,
     backup: (Uri) -> Unit,
     device: () -> Unit,
-    open: (SystemTarget) -> Boolean,
+    importWorkspace: (owner: String) -> Unit,
+    open: (targetId: String, onRejected: () -> Unit) -> Unit,
 ) {
     val resolver = LocalContext.current.contentResolver
     val files by key(entry.id) {
@@ -87,11 +88,15 @@ internal fun IncomingDialog(
     val selected = acceptable.firstOrNull { it.id == pendingTarget }
     val eligible = ready && inspection != null && !sensitive && !unreadable && (!unknown || fileConsent)
 
-    fun handoff(target: SystemTarget) {
-        if (open(target)) dismiss() else rejected = true
+    fun handoff(targetId: String) {
+        open(targetId) { if (!canAppend || pendingTarget == targetId) rejected = true }
+    }
+    fun reselect() {
+        pendingTarget = null
+        rejected = false
     }
     AlertDialog(
-        onDismissRequest = dismiss,
+        onDismissRequest = { if (pendingTarget != null) reselect() else dismiss() },
         title = {
             Text(stringResource(when {
                 pendingTarget != null -> R.string.integration_incoming_append_title
@@ -120,10 +125,10 @@ internal fun IncomingDialog(
                     sensitive -> {
                         Text(stringResource(R.string.integration_incoming_sensitive))
                         if (entry.text.isEmpty() && inspection.size == 1) when (inspection.single().kind) {
-                            IncomingFileKind.Backup -> TextButton(onClick = { backup(entry.files.single()); dismiss() }) {
+                            IncomingFileKind.Backup -> TextButton(onClick = { backup(entry.files.single()) }) {
                                 Text(stringResource(R.string.integration_incoming_restore))
                             }
-                            IncomingFileKind.PrivateKey -> TextButton(onClick = { device(); dismiss() }) {
+                            IncomingFileKind.PrivateKey -> TextButton(onClick = { device() }) {
                                 Text(stringResource(R.string.integration_incoming_device))
                             }
                             else -> Unit
@@ -136,25 +141,25 @@ internal fun IncomingDialog(
                     pendingTarget != null -> {
                         if (selected == null) Text(stringResource(R.string.integration_incoming_target_missing))
                         else {
-                            Text(stringResource(R.string.integration_incoming_target_label, selected.name, selected.device))
+                            Text(stringResource(R.string.integration_incoming_target_label, selected.displayName, selected.device))
                             Text(stringResource(R.string.integration_incoming_append_hint))
                         }
                     }
                     else -> {
                         if (entry.text.isEmpty() && inspection.isNotEmpty()) {
                             if (inspection.singleOrNull()?.name?.endsWith(".md", ignoreCase = true) == true) {
-                                TextButton(onClick = { skill(entry.files.single()); dismiss() }) { Text(stringResource(R.string.integration_incoming_skill)) }
+                                TextButton(onClick = { skill(entry.files.single()) }) { Text(stringResource(R.string.integration_incoming_skill)) }
                             }
-                            WorkspaceImport(entry.files, dismiss)
+                            WorkspaceImport(entry.files.size, importWorkspace)
                         }
                         if (!ready) LinearProgressIndicator(Modifier.fillMaxWidth())
                         else {
                             if (canAppend) Text(stringResource(R.string.integration_incoming_draft_hint), style = MaterialTheme.typography.bodySmall)
                             if (acceptable.isEmpty()) Text(stringResource(R.string.integration_incoming_empty_targets))
                             for (item in acceptable) OutlinedButton(onClick = {
-                                if (canAppend) pendingTarget = item.id else handoff(item)
+                                if (canAppend) pendingTarget = item.id else handoff(item.id)
                             }, modifier = Modifier.fillMaxWidth()) {
-                                Text(stringResource(R.string.integration_incoming_target_label, item.name, item.device))
+                                Text(stringResource(R.string.integration_incoming_target_label, item.displayName, item.device))
                             }
                         }
                     }
@@ -163,10 +168,14 @@ internal fun IncomingDialog(
         },
         confirmButton = {
             if (pendingTarget != null) TextButton(enabled = eligible && selected != null, onClick = {
-                selected?.takeIf { eligible }?.let(::handoff)
+                selected?.id?.takeIf { eligible && it == pendingTarget }?.let(::handoff)
             }) { Text(stringResource(R.string.integration_incoming_append)) }
         },
-        dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.integration_screen_cancel)) } },
+        dismissButton = {
+            if (pendingTarget != null) {
+                TextButton(onClick = ::reselect) { Text(stringResource(R.string.integration_incoming_reselect)) }
+            } else TextButton(onClick = dismiss) { Text(stringResource(R.string.integration_screen_cancel)) }
+        },
     )
 }
 

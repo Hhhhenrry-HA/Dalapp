@@ -30,7 +30,7 @@ internal class RemoteGroup(
 
     private suspend fun availableForNewOperation(key: HostedId): HostDevice {
         val cached = device(key)
-        if (cached.online && cached.rosterConfirmed) return cached
+        if (cached.hasCurrentRoster) return cached
         val refreshed = try {
             fleet.ensureAvailable(cached.sshId)
         } catch (e: CancellationException) { throw e }

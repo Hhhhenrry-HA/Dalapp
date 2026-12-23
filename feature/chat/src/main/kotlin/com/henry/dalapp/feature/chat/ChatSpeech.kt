@@ -166,6 +166,10 @@ internal class ChatVoiceEditor(
 )
 
 @Composable
+internal fun ChatSpeech.inputInProgress(): Boolean =
+    engine.recording.collectAsStateWithLifecycle().value.phase != RecordingPhase.IDLE
+
+@Composable
 internal fun ChatAudioBar(speech: ChatSpeech) {
     val playback by speech.engine.playback.collectAsStateWithLifecycle()
     val recording by speech.engine.recording.collectAsStateWithLifecycle()

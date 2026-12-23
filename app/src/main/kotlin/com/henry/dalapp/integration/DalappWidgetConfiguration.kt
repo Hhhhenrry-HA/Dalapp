@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -65,6 +66,7 @@ class DalappWidgetConfiguration : ComponentActivity() {
 
 @Composable
 private fun WidgetConfiguration(targets: List<WidgetTarget>, stored: WidgetSelection, save: (WidgetSelection) -> Unit) {
+    val labels = remember(targets) { targets.widgetLabels() }
     val initial = stored.resolve(targets.firstOrNull { it.id == stored.target })
     var targetId by rememberSaveable { mutableStateOf(initial.target) }
     var actionName by rememberSaveable { mutableStateOf(initial.action.name) }
@@ -82,7 +84,7 @@ private fun WidgetConfiguration(targets: List<WidgetTarget>, stored: WidgetSelec
                     }
                 }
                 items(targets, key = { it.id }) { item ->
-                    SelectWidgetOption(item.name, item.device, targetId == item.id) {
+                    SelectWidgetOption(labels.getValue(item.id).displayName, item.device, targetId == item.id) {
                         targetId = item.id
                         actionName = WidgetAction.Compose.name
                     }

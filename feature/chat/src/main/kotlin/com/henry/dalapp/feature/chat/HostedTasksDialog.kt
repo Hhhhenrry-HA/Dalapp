@@ -45,6 +45,7 @@ import java.time.temporal.ChronoUnit
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 internal enum class TaskChange(val action: String, val label: Int) {
@@ -186,6 +187,13 @@ internal class HostedTaskState(private val scope: CoroutineScope, private val re
         }
     }
 
+    /** Reading a receipt does not depend on the plan still existing or the run fitting on page one. */
+    fun selectReceipt(receipt: com.henry.dalapp.host.HostTaskReceipt) {
+        journal = TaskJournal(HostRun(receipt.id, receipt.status, taskId = receipt.taskId,
+            taskTitle = receipt.taskTitle, startedAt = receipt.startedAt))
+        error = null
+    }
+
     fun open(run: HostRun) {
         if (sending || reading) return
         journal = TaskJournal(run)
@@ -265,10 +273,11 @@ internal fun HostedTasksDialog(
     download: suspend (HostFileRequest) -> HostFileChunk,
     onClose: () -> Unit,
 ) {
-    LaunchedEffect(state) {
-        if (state.journal == null) state.load() else state.loadJournal(earlier = false)
-    }
     val journal = state.journal
+    LaunchedEffect(state, journal?.run?.id) {
+        snapshotFlow { !state.reading && !state.sending }.first { it }
+        if (journal == null) state.load() else if (state.journal?.loaded == false && state.error == null) state.loadJournal(earlier = false)
+    }
     val editor = state.editor
     val confirm = state.confirm
     val listing = state.listing
@@ -497,19 +506,21 @@ private fun HostedTaskListRow(task: HostTask, enabled: Boolean, hasModel: Boolea
     }
 }
 
+fun hostedTaskStatusLabel(status: String) = when (status) {
+    "RUNNING" -> R.string.local_tasks_run_running
+    "APPROVAL" -> R.string.local_tasks_run_approval
+    "SUCCEEDED" -> R.string.local_tasks_run_succeeded
+    "FAILED" -> R.string.local_tasks_run_failed
+    "INTERRUPTED" -> R.string.local_tasks_run_interrupted
+    "STOPPED" -> R.string.local_tasks_run_stopped
+    else -> R.string.hosted_tasks_unknown_status
+}
+
 @Composable
 private fun HostedRunSummary(run: HostRun) {
     Text(run.taskTitle, style = MaterialTheme.typography.titleMedium)
     if (run.startedAt > 0) HostedTaskCaption(stringResource(R.string.local_tasks_run_started, formatTaskMoment(run.startedAt)))
-    HostedTaskCaption(stringResource(when (run.status) {
-        "RUNNING" -> R.string.local_tasks_run_running
-        "APPROVAL" -> R.string.local_tasks_run_approval
-        "SUCCEEDED" -> R.string.local_tasks_run_succeeded
-        "FAILED" -> R.string.local_tasks_run_failed
-        "INTERRUPTED" -> R.string.local_tasks_run_interrupted
-        "STOPPED" -> R.string.local_tasks_run_stopped
-        else -> R.string.hosted_tasks_unknown_status
-    }))
+    HostedTaskCaption(stringResource(hostedTaskStatusLabel(run.status)))
     if (run.detail.isNotBlank()) Text(run.detail)
 }
 

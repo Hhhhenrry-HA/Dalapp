@@ -1,6 +1,16 @@
 package com.henry.dalapp.host
 
+import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
+import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.PRESENT_TOOL_NAME
+import com.henry.dalapp.agent.PreviewKind
+import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.agent.chatPreviewText
+import com.henry.dalapp.agent.groupMedia
+import com.henry.dalapp.agent.messagePreview
+import com.henry.dalapp.env.EnvironmentKind
+import com.henry.dalapp.env.workspaceDeliveries
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.isGroupFileSnapshot
 import com.henry.dalapp.model.WorkspacePath
@@ -47,6 +57,22 @@ fun MessageAttachment.hostedAttachmentExtension(): String? {
         id.length != 36 || runCatching { java.util.UUID.fromString(id).toString() }.getOrNull() != id) return null
     return hostedMediaExtension() ?: name.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
         .takeIf { it.length in 1..10 && it.all { ch -> ch in 'a'..'z' || ch in '0'..'9' } } ?: "bin"
+}
+
+/** Only intentional deliveries from a successful matched receipt, not private reads or intermediate writes. */
+fun privateChatToolProduct(receipt: AgentMessage, owner: EnvironmentKind): Pair<PreviewKind, String>? {
+    if (receipt.role != MessageRole.TOOL || receipt.isError || receipt.isStreaming || receipt.privateToTurn ||
+        receipt.toolStatus != ToolOutcomeStatus.SUCCEEDED || receipt.delegationSource != null) return null
+    if (receipt.toolName == PRESENT_TOOL_NAME) {
+        val output = workspaceDeliveries(receipt, owner).singleOrNull() ?: return null
+        val name = WorkspacePath.deliverySegments(output.path)?.lastOrNull() ?: return null
+        return PreviewKind.FILE to name.chatPreviewText()
+    }
+    val attachment = receipt.groupMedia().firstOrNull {
+        owner == EnvironmentKind.LOCAL_WORKSPACE || it.copy(localPath = "").hostedAttachmentExtension() != null
+    } ?: return null
+    val (kind, _) = messagePreview("", attachment) ?: return null
+    return kind to "" // Only the media kind is shown. Keep names, paths and transcriptions off the roster.
 }
 
 /** A group reply names complete attachments, never paths on either host. */

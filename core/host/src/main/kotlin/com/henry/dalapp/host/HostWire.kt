@@ -2,6 +2,7 @@ package com.henry.dalapp.host
 
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
+import com.henry.dalapp.agent.ChatPreview
 import com.henry.dalapp.agent.DelegationSource
 import com.henry.dalapp.agent.GroupOutput
 import com.henry.dalapp.agent.ProviderProfile
@@ -10,7 +11,7 @@ import kotlinx.serialization.json.Json
 
 /** Sequential request/reply frames per SSH exec. Only ping is public. */
 object HostWire {
-    const val VERSION = 19
+    const val VERSION = 20
     const val MAX_CHAT_CHARS = 512 * 1024
     // Reserve room in the SSH frame for admission metadata and credentials.
     const val MAX_GROUP_INPUT_BYTES = 3 * 1024 * 1024
@@ -155,7 +156,17 @@ data class HostAssistant(
     val revision: Long = 0,
     val pendingContinuations: Int = 0,
     val reasoningLevel: com.henry.dalapp.agent.ReasoningLevel? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val preview: ChatPreview? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val latestTask: HostTaskReceipt? = null,
 )
+
+/** Terminal scheduled-run reference; startedAt is not a completion timestamp. */
+@Serializable
+data class HostTaskReceipt(val id: String, val taskId: String, val taskTitle: String, val status: String, val startedAt: Long)
 
 @Serializable
 data class HostRun(

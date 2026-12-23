@@ -1,13 +1,10 @@
 package com.henry.dalapp.feature.memory
 
+import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.henry.dalapp.agent.ResidentProfile
-import com.henry.dalapp.session.AssistantEditorScope
-import com.henry.dalapp.session.ChatSession
 import com.henry.dalapp.session.UiMessages
-import com.henry.dalapp.session.currentAssistant
-import com.henry.dalapp.session.observeAssistant
+import com.henry.dalapp.storage.AssistantPersona
 import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.MemoryDocEntity
 import dev.zacsweers.metro.AppScope
@@ -15,57 +12,126 @@ import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-internal enum class ResidentProfileProblem { ReadFailed, SaveFailed, Conflict }
-
-internal data class ResidentProfileDraft(val base: ResidentProfile, val value: ResidentProfile) {
-    fun replacement(expected: ResidentProfile) = ResidentProfile(
-        name = if (value.name != base.name) value.name else expected.name,
-        identity = if (value.identity != base.identity) value.identity else expected.identity,
-        soul = if (value.soul != base.soul) value.soul else expected.soul,
-        user = if (value.user != base.user) value.user else expected.user,
-    ).normalized()
-}
-
-internal data class ResidentProfileEditorState(
-    val saved: ResidentProfile? = null,
-    val draft: ResidentProfileDraft? = null,
+internal enum class ProfileProblem { ReadFailed, SaveFailed, Conflict }
+internal data class ProfileDraft<T : Any>(val base: T, val value: T)
+internal data class ProfileEditorState<T : Any>(
+    val saved: T? = null,
+    val draft: ProfileDraft<T>? = null,
     val saving: Boolean = false,
-    val problem: ResidentProfileProblem? = null,
+    val problem: ProfileProblem? = null,
+    val savedFeedback: Boolean = false,
 ) {
-    val conflict: Boolean get() = draft != null && (draft.base != saved || problem == ResidentProfileProblem.Conflict)
+    val conflict: Boolean get() = draft != null && (draft.base != saved || problem == ProfileProblem.Conflict)
 }
 
-internal data class MemoryEditorState(
-    val scope: AssistantEditorScope? = null,
-    val profile: ResidentProfileEditorState = ResidentProfileEditorState(),
-    val memories: List<MemoryDocEntity>? = null,
-    val memoryReadFailed: Boolean = false,
+internal fun ProfileDraft<AssistantPersona>.replacement(expected: AssistantPersona) = AssistantPersona(
+    name = if (value.name != base.name) value.name.trim() else expected.name,
+    identity = if (value.identity != base.identity) value.identity else expected.identity,
+    soul = if (value.soul != base.soul) value.soul else expected.soul,
 )
 
-/** Each selection opens a new editor scope; delayed callbacks keep their original scope. */
+/** Drafts compare only values owned by this editor. A conflicting replacement needs an exact reviewed snapshot. */
+internal class ProfileEditor<T : Any>(
+    private val scope: CoroutineScope,
+    private val observe: () -> Flow<T>,
+    private val replace: suspend (expected: T, replacement: T) -> T?,
+    private val replacement: (ProfileDraft<T>, T) -> T,
+) {
+    private val state = MutableStateFlow(ProfileEditorState<T>())
+    val profile = state.asStateFlow()
+    private var observer: Job? = null
+
+    fun load() {
+        observer?.cancel()
+        state.value = state.value.copy(problem = null)
+        observer = scope.launch {
+            try {
+                observe().collect { saved ->
+                    val current = state.value
+                    val draft = current.draft?.takeUnless { !current.saving && it.value == saved }
+                    state.value = current.copy(saved = saved, draft = draft, problem = current.problem.takeIf { draft != null },
+                        savedFeedback = current.savedFeedback && current.saved == saved)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { state.value = state.value.copy(problem = ProfileProblem.ReadFailed) }
+        }
+    }
+
+    fun edit(transform: (T) -> T) {
+        val current = state.value
+        val saved = current.saved ?: return
+        if (current.saving || current.problem == ProfileProblem.ReadFailed) return
+        val value = transform(current.draft?.value ?: saved)
+        val draft = if (value == saved) null else ProfileDraft(current.draft?.base ?: saved, value)
+        state.value = current.copy(draft = draft, savedFeedback = false,
+            problem = current.problem.takeIf { it == ProfileProblem.Conflict && draft != null })
+    }
+
+    fun discard() {
+        val current = state.value
+        if (!current.saving) state.value = current.copy(draft = null, problem = current.problem.takeIf { it == ProfileProblem.ReadFailed })
+    }
+
+    fun save(reviewed: T?) {
+        val current = state.value
+        val draft = current.draft ?: return
+        if (current.saving || current.problem == ProfileProblem.ReadFailed || (current.conflict && reviewed == null)) return
+        state.value = current.copy(saving = true, problem = null)
+        scope.launch {
+            val expected = reviewed ?: draft.base
+            try {
+                val next = replacement(draft, expected)
+                val committed = replace(expected, next)
+                if (committed != null) {
+                    state.value = ProfileEditorState(saved = committed, savedFeedback = true)
+                    // Restart a streaming read so a queued pre-save emission cannot replace the receipt.
+                    if (observer?.isActive == true) load()
+                } else {
+                    val latest = observe().first()
+                    state.value = when {
+                        latest == next -> ProfileEditorState(saved = latest, savedFeedback = true)
+                        latest == expected -> state.value.copy(saved = latest, saving = false, problem = ProfileProblem.SaveFailed)
+                        else -> state.value.copy(saved = latest, saving = false, problem = ProfileProblem.Conflict)
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { state.value = state.value.copy(saving = false, problem = ProfileProblem.SaveFailed) }
+        }
+    }
+}
+
 @Inject
 @ViewModelKey
 @ContributesIntoMap(AppScope::class)
 class MemoryViewModel(
     private val repo: DalappRepository,
-    private val session: ChatSession,
     internal val messages: UiMessages,
+    private val application: Application,
 ) : ViewModel() {
-    internal val assistant = session.observeAssistant()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, session.currentAssistant())
-    private val _editor = MutableStateFlow(MemoryEditorState())
-    internal val editor = _editor.asStateFlow()
-    private var profileObserver: Job? = null
-    private var memoryObserver: Job? = null
+    internal val myProfile = ProfileEditor(viewModelScope, repo::observeMyProfile, { expected, next ->
+        next.takeIf { repo.replaceMyProfile(expected, next) }
+    }) { draft, _ -> draft.value }
+
+    internal fun localEditor(ownerId: String, scope: CoroutineScope) = LocalMemoryEditor(ownerId, repo, scope, ::memorySaved, ::memoryDeleted)
+
+    internal fun memorySaved(shared: Boolean = false) = messages.toast(application.getString(
+        if (shared) R.string.memory_shared_saved else R.string.memory_saved,
+    ))
+
+    internal fun memoryDeleted(deleted: Boolean, shared: Boolean = false) = messages.toast(application.getString(when {
+        !deleted -> R.string.memory_delete_failed
+        shared -> R.string.memory_shared_deleted
+        else -> R.string.memory_deleted
+    }))
+
     private var sharedObserver: Job? = null
     private val _shared = MutableStateFlow<List<MemoryDocEntity>?>(null)
     internal val shared = _shared.asStateFlow()
@@ -85,7 +151,7 @@ class MemoryViewModel(
 
     internal suspend fun searchShared(query: String) = repo.sharedMemory.search(query)
     internal suspend fun saveShared(path: String, content: String, original: String?): Boolean = try {
-        repo.sharedMemory.saveIfCurrent(path, content, original).also { if (it) messages.toast("已保存共享记忆") }
+        repo.sharedMemory.saveIfCurrent(path, content, original).also { if (it) memorySaved(shared = true) }
     } catch (e: CancellationException) { throw e }
     catch (_: Exception) { false }
 
@@ -94,138 +160,52 @@ class MemoryViewModel(
             val deleted = try { repo.sharedMemory.deleteIfCurrent(expected) }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { false }
-            messages.toast(if (deleted) "已删除共享记忆" else "未能删除，请核对最新内容后重试。")
+            memoryDeleted(deleted, shared = true)
         }
     }
+}
 
-    init {
-        observeShared()
-        viewModelScope.launch {
-            assistant.map { it?.id }.distinctUntilChanged().collect { ownerId ->
-                profileObserver?.cancel()
-                memoryObserver?.cancel()
-                val scope = ownerId?.let(::AssistantEditorScope)
-                _editor.value = MemoryEditorState(scope)
-                if (scope != null) {
-                    observeProfile(scope)
-                    observeMemories(scope)
-                }
-            }
-        }
-    }
+/** A visit owns its coroutine scope and a fixed ID. It cannot follow a change in the active chat. */
+internal class LocalMemoryEditor(
+    private val ownerId: String,
+    private val repo: DalappRepository,
+    private val scope: CoroutineScope,
+    private val onSaved: (Boolean) -> Unit,
+    private val onDeleted: (Boolean, Boolean) -> Unit,
+) {
+    val persona = ProfileEditor(scope, { repo.observePersona(ownerId) }, { expected, next ->
+        next.takeIf { repo.replacePersona(ownerId, expected, next) }
+    }) { draft, expected -> draft.replacement(expected) }
+    private var memoryObserver: Job? = null
+    private val _memory = MutableStateFlow<MemoryBrowserPage?>(null)
+    val memory = _memory.asStateFlow()
+    private val _failed = MutableStateFlow(false)
+    val memoryFailed = _failed.asStateFlow()
 
-    internal fun isCurrent(scope: AssistantEditorScope): Boolean =
-        scope.isCurrent(_editor.value.scope, session.currentAssistant()?.id)
-
-    private fun update(scope: AssistantEditorScope, transform: (MemoryEditorState) -> MemoryEditorState) {
-        if (isCurrent(scope)) _editor.value = transform(_editor.value)
-    }
-
-    private fun updateProfile(scope: AssistantEditorScope, transform: (ResidentProfileEditorState) -> ResidentProfileEditorState) =
-        update(scope) { it.copy(profile = transform(it.profile)) }
-
-    internal fun retryResidentProfile(scope: AssistantEditorScope) {
-        if (!isCurrent(scope) || _editor.value.profile.problem != ResidentProfileProblem.ReadFailed) return
-        updateProfile(scope) { it.copy(problem = null) }
-        observeProfile(scope)
-    }
-
-    private fun observeProfile(scope: AssistantEditorScope) {
-        profileObserver?.cancel()
-        profileObserver = viewModelScope.launch {
-            try {
-                repo.observeProfile(scope.ownerId).collect { saved ->
-                    updateProfile(scope) { state ->
-                        val draft = state.draft?.takeUnless { !state.saving && it.value == saved }
-                        state.copy(saved = saved, draft = draft, problem = state.problem.takeIf { draft != null })
-                    }
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { updateProfile(scope) { it.copy(problem = ResidentProfileProblem.ReadFailed) } }
-        }
-    }
-
-    private fun observeMemories(scope: AssistantEditorScope) {
+    fun loadMemories() {
         memoryObserver?.cancel()
-        memoryObserver = viewModelScope.launch {
+        _failed.value = false
+        memoryObserver = scope.launch {
             try {
-                repo.observeMemories(scope.ownerId).collect { docs ->
-                    update(scope) { it.copy(memories = docs, memoryReadFailed = false) }
-                }
+                repo.observeMemories(ownerId).collect { _memory.value = MemoryBrowserPage(it) }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { update(scope) { it.copy(memories = null, memoryReadFailed = true) } }
+            catch (_: Exception) { _memory.value = null; _failed.value = true }
         }
     }
 
-    internal fun retryMemories(scope: AssistantEditorScope) {
-        if (!isCurrent(scope) || !_editor.value.memoryReadFailed) return
-        update(scope) { it.copy(memoryReadFailed = false) }
-        observeMemories(scope)
-    }
+    suspend fun list(query: String) = MemoryBrowserPage(repo.memoryFor(ownerId).search(query))
 
-    internal fun editResidentProfile(scope: AssistantEditorScope, transform: (ResidentProfile) -> ResidentProfile) =
-        updateProfile(scope) { state ->
-            val saved = state.saved ?: return@updateProfile state
-            if (state.saving || state.problem == ResidentProfileProblem.ReadFailed) return@updateProfile state
-            val value = transform(state.draft?.value ?: saved)
-            val draft = if (value == saved) null else ResidentProfileDraft(state.draft?.base ?: saved, value)
-            state.copy(draft = draft, problem = state.problem.takeIf { it == ResidentProfileProblem.Conflict && draft != null })
-        }
-
-    internal fun discardResidentProfileDraft(scope: AssistantEditorScope) = updateProfile(scope) { state ->
-        if (state.saving) state else state.copy(draft = null, problem = state.problem.takeIf { it == ResidentProfileProblem.ReadFailed })
-    }
-
-    /** A reviewed snapshot is passed only after the user explicitly chooses to replace it. */
-    internal fun saveResidentProfile(scope: AssistantEditorScope, reviewed: ResidentProfile?) {
-        if (!isCurrent(scope)) return
-        val state = _editor.value.profile
-        val draft = state.draft ?: return
-        if (state.saving || state.problem == ResidentProfileProblem.ReadFailed || (state.conflict && reviewed == null)) return
-        updateProfile(scope) { it.copy(saving = true, problem = null) }
-        viewModelScope.launch {
-            if (!isCurrent(scope)) return@launch
-            val expected = reviewed ?: draft.base
-            try {
-                // This CAS covers the private fields and the shared user field together.
-                val replaced = repo.replaceProfile(scope.ownerId, expected, draft.replacement(expected))
-                if (!isCurrent(scope)) return@launch
-                if (replaced) {
-                    updateProfile(scope) { ResidentProfileEditorState() }
-                    observeProfile(scope)
-                    messages.toast("已保存常驻资料")
-                } else {
-                    updateProfile(scope) { it.copy(saving = false, problem = ResidentProfileProblem.Conflict) }
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {
-                updateProfile(scope) { it.copy(saving = false, problem = ResidentProfileProblem.SaveFailed) }
-            }
-        }
-    }
-
-    internal suspend fun search(scope: AssistantEditorScope, query: String): List<MemoryDocEntity>? {
-        if (!isCurrent(scope)) return null
-        return repo.memoryFor(scope.ownerId).search(query).takeIf { isCurrent(scope) }
-    }
-
-    internal suspend fun save(scope: AssistantEditorScope, path: String, content: String, original: String?): Boolean = try {
-        if (!isCurrent(scope)) false
-        else repo.memoryFor(scope.ownerId).saveIfCurrent(path, content, original).also { saved ->
-            if (saved && isCurrent(scope)) messages.toast("已保存记忆文件")
-        }
+    suspend fun save(path: String, content: String, original: String?): Boolean = try {
+        repo.memoryFor(ownerId).saveIfCurrent(path, content, original).also { if (it) onSaved(false) }
     } catch (e: CancellationException) { throw e }
-    catch (_: Exception) { false } // Keep the draft and report the failure in the dialog.
+    catch (_: Exception) { false }
 
-    internal fun delete(scope: AssistantEditorScope, expected: MemoryDocEntity) {
-        if (!isCurrent(scope)) return
-        viewModelScope.launch {
-            if (!isCurrent(scope)) return@launch
-            val deleted = try {
-                repo.memoryFor(scope.ownerId).deleteIfCurrent(expected)
-            } catch (e: CancellationException) { throw e }
+    fun delete(expected: MemoryDocEntity) {
+        scope.launch {
+            val deleted = try { repo.memoryFor(ownerId).deleteIfCurrent(expected) }
+            catch (e: CancellationException) { throw e }
             catch (_: Exception) { false }
-            if (isCurrent(scope)) messages.toast(if (deleted) "已删除记忆文件" else "未能删除，请核对最新内容后重试。")
+            onDeleted(deleted, false)
         }
     }
 }

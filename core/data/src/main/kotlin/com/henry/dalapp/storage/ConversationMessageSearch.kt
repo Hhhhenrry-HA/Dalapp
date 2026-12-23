@@ -7,8 +7,7 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolCall
-import com.henry.dalapp.agent.ToolOutcomeStatus
-import com.henry.dalapp.agent.ToolReceipts
+import com.henry.dalapp.agent.deliveredChatText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -16,31 +15,7 @@ import kotlinx.coroutines.withContext
 
 private const val HIT_LIMIT = 40
 
-data class MessageSearchCandidate(@Embedded val hit: MessageSearchHit, val toolCallsJson: String)
-
-data class MessageSearchNeighbor(
-    val assistantId: String,
-    val id: String,
-    val position: Int,
-    val role: String,
-    val content: String,
-    val toolCallsJson: String,
-    val toolCallId: String?,
-    val toolName: String?,
-    val toolStatus: String?,
-) {
-    fun toMessage() = AgentMessage(
-        id = id, role = MessageRole.entries.firstOrNull { it.name == role } ?: MessageRole.USER,
-        content = content, toolCalls = decodeCalls(toolCallsJson), toolCallId = toolCallId, toolName = toolName,
-        toolStatus = ToolOutcomeStatus.entries.firstOrNull { it.name == toolStatus },
-    )
-}
-
-private fun decodeCalls(raw: String): List<ToolCall> = try {
-    if (raw == "[]") emptyList() else AgentJson.decodeFromString<List<ToolCall>>(raw)
-} catch (_: IllegalArgumentException) {
-    emptyList()
-}
+data class MessageSearchCandidate(@Embedded val hit: MessageSearchHit, val callsBytes: Int)
 
 internal suspend fun findConversationMessages(db: DalappDatabase, query: String, ownerId: String?): List<MessageSearchHit> {
     val text = query.trim()
@@ -69,22 +44,17 @@ internal suspend fun findConversationMessages(db: DalappDatabase, query: String,
 private suspend fun ConversationDao.collectMatches(
     candidates: List<MessageSearchCandidate>, text: String, hits: MutableList<MessageSearchHit>,
 ) {
-    val assistants = candidates.filter { it.hit.role == MessageRole.ASSISTANT.name }.associate { (hit, raw) ->
-        hit.messageId to AgentMessage(id = hit.messageId, role = MessageRole.ASSISTANT, content = hit.content, toolCalls = decodeCalls(raw))
-    }
-    val deliveryIds = assistants.filterValues { msg ->
-        msg.toolCalls.any { it.name == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL }
-    }.keys.toList()
-    val receipts = if (deliveryIds.isEmpty()) emptyMap() else searchDeliveryReceipts(deliveryIds).groupBy { it.assistantId }
-    for ((hit, _) in candidates) {
+    val ids = candidates.filter { it.callsBytes > 0 }.map { it.hit.messageId }
+    val receipts = if (ids.isEmpty()) emptyMap() else previewDeliveryReceipts(ids).groupBy({ it.batchId }, { it.message() })
+    for ((hit, bytes) in candidates) {
         currentCoroutineContext().ensureActive()
-        val assistant = assistants[hit.messageId]
-        if (assistant != null && DeliverResponseProtocol.isPreludeCall(assistant)) continue
-        val batch = receipts[hit.messageId]
-        val readable = if (assistant != null && batch != null) {
-            val paired = ToolReceipts(listOf(assistant) + batch.map { it.toMessage() })
-            DeliverResponseProtocol.readableText(assistant, paired)
-        } else hit.content
+        val readable = if (bytes == 0) hit.content else {
+            val results = receipts[hit.messageId] ?: continue
+            val raw = readPreviewJson(bytes) { start, len -> previewCallsChunk(hit.messageId, start, len) }
+            val batch = AgentMessage(id = hit.messageId, role = MessageRole.ASSISTANT,
+                toolCalls = AgentJson.decodeFromString<List<ToolCall>>(raw))
+            deliveredChatText(batch, results)?.second ?: continue
+        }
         if (readable.contains(text, ignoreCase = true)) hits.add(hit.copy(content = readable))
         if (hits.size == HIT_LIMIT) break
     }

@@ -72,7 +72,7 @@ class SkillsViewModel(
         }
     }
 
-    fun prepareGeneration() = session.prepareDraftInsertion(SKILL_GENERATION_DRAFT)
+    val generationDraft get() = SKILL_GENERATION_DRAFT
 
     private fun mutate(failureMessage: String, action: suspend () -> Unit) {
         if (!isMutating.compareAndSet(false, true)) return

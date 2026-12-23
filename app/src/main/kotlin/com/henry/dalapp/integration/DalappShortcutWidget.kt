@@ -16,6 +16,9 @@ import kotlinx.serialization.json.Json
 @Serializable
 internal data class WidgetTarget(val id: String, val name: String, val device: String, val phone: Boolean)
 
+internal fun List<WidgetTarget>.widgetLabels() = map { SystemTarget(it.id, it.name, it.device) }
+    .withTargetLabels().associateBy { it.id }
+
 @Serializable
 internal enum class WidgetAction(val mode: String, val label: Int) {
     Choose("choose", R.string.system_shortcut_choose),
@@ -102,7 +105,8 @@ private fun renderWidget(context: Context, manager: AppWidgetManager, id: Int, t
         .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
     val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     val views = RemoteViews(context.packageName, R.layout.system_shortcut_widget).apply {
-        setTextViewText(R.id.system_widget_title, target?.name ?: context.getString(R.string.system_shortcut_widget))
+        val title = target?.let { targets.widgetLabels().getValue(it.id).launcherName }
+        setTextViewText(R.id.system_widget_title, title ?: context.getString(R.string.system_shortcut_widget))
         val subtitle = if (stored.target != null && target == null) R.string.system_shortcut_target_removed else selection.action.label
         setTextViewText(R.id.system_widget_subtitle, context.getString(subtitle))
         setOnClickPendingIntent(R.id.system_widget_open, PendingIntent.getActivity(

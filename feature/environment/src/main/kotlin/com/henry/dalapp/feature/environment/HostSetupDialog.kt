@@ -239,8 +239,7 @@ private fun EnrollmentDialog(
     fun askInChat(assistantId: String) {
         val helper = assistance ?: return
         val text = chatQuestion()
-        onDismiss()
-        helper.askInChat(assistantId, text)
+        helper.askInChat(assistantId, text, onDismiss)
     }
 
     AlertDialog(

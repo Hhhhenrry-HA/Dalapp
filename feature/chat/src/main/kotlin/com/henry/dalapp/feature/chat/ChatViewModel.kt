@@ -18,6 +18,8 @@ import dev.zacsweers.metrox.viewmodel.ViewModelKey
 class ChatViewModel(val chat: LocalChat) : ViewModel() {
     enum class Creation { IDLE, SAVING, COMPLETE, FAILED }
 
+    var createdId: String? = null
+        private set
     private val creating = MutableStateFlow(Creation.IDLE)
     val creation = creating.asStateFlow()
 
@@ -27,7 +29,7 @@ class ChatViewModel(val chat: LocalChat) : ViewModel() {
         if (!creating.compareAndSet(prior, Creation.SAVING)) return
         viewModelScope.launch {
             try {
-                chat.createAssistant(name, identity, soul)
+                createdId = chat.createAssistant(name, identity, soul)
                 creating.value = Creation.COMPLETE
             } catch (cancelled: CancellationException) {
                 creating.value = Creation.IDLE

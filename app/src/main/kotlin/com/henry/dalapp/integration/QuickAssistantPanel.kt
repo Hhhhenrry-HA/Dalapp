@@ -45,7 +45,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.AgentMessage
@@ -134,12 +133,12 @@ internal fun QuickAssistantPanel(
                             else -> {
                                 Box {
                                     OutlinedButton(onClick = { if (canUse()) menu = true }, enabled = !sending && !uncertain) {
-                                        Text(target?.let { stringResource(R.string.quick_assistant_target, it.name, it.device) }
-                                            ?: stringResource(R.string.quick_assistant_choose), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(target?.let { stringResource(R.string.quick_assistant_target, it.displayName, it.device) }
+                                            ?: stringResource(R.string.quick_assistant_choose))
                                     }
                                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                         targets.forEach { choice ->
-                                            DropdownMenuItem(text = { Text(stringResource(R.string.quick_assistant_target, choice.name, choice.device)) },
+                                            DropdownMenuItem(text = { Text(stringResource(R.string.quick_assistant_target, choice.displayName, choice.device)) },
                                                 onClick = {
                                                     if (canUse()) {
                                                         targetId = choice.id

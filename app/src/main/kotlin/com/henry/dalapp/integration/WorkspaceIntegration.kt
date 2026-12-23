@@ -38,7 +38,6 @@ import com.henry.dalapp.DalappApplication
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.feature.environment.importWorkspaceFile
-import com.henry.dalapp.storage.ConversationSummary
 import com.henry.dalapp.storage.DalappRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -80,7 +79,7 @@ internal fun WorkspaceAccessSettings() {
             Text(stringResource(R.string.integration_workspace_choose_shared))
         }
     } else {
-        val name = roster?.firstOrNull { it.id == grant.owner }?.title
+        val name = roster?.firstOrNull { it.id == grant.owner }?.displayName
         Text(if (name == null || rootUnavailable) stringResource(R.string.integration_workspace_shared_unavailable)
              else stringResource(R.string.integration_workspace_shared, name))
         TextButton(onClick = {
@@ -122,50 +121,51 @@ internal fun WorkspaceAccessSettings() {
 }
 
 @Composable
-internal fun WorkspaceImport(files: List<Uri>, onDone: () -> Unit) {
+internal fun WorkspaceImport(fileCount: Int, submit: (owner: String) -> Unit) {
     val app = LocalContext.current.applicationContext as DalappApplication
-    val scope = rememberCoroutineScope()
     val roster = workspaceRoster(app)
-    var choosing by remember(files) { mutableStateOf(false) }
-    var busy by remember(files) { mutableStateOf(false) }
-    var result by remember(files) { mutableStateOf<ImportResult?>(null) }
-    val validCount = files.size in 1..MAX_WORKSPACE_IMPORT_FILES
-    TextButton(onClick = { choosing = true }, enabled = validCount && !busy) {
+    var choosing by remember { mutableStateOf(false) }
+    val validCount = fileCount in 1..MAX_WORKSPACE_IMPORT_FILES
+    TextButton(onClick = { choosing = true }, enabled = validCount) {
         Text(stringResource(R.string.integration_workspace_import))
     }
     if (!validCount) Text(stringResource(R.string.integration_workspace_import_count, MAX_WORKSPACE_IMPORT_FILES))
-    val completed = result
-    if (completed != null) {
-        AlertDialog(
-            onDismissRequest = onDone,
-            title = { Text(stringResource(R.string.integration_workspace_import_result)) },
-            text = { Text(stringResource(R.string.integration_workspace_import_summary, completed.saved, completed.failed)) },
-            confirmButton = { TextButton(onClick = onDone) { Text(stringResource(R.string.integration_workspace_done)) } },
-        )
-    } else if (choosing) WorkspaceTargetDialog(
+    if (choosing) WorkspaceTargetDialog(
         roster, R.string.integration_workspace_import, R.string.integration_workspace_import_confirm,
-        busy = busy, onDismiss = { choosing = false },
+        busy = false, onDismiss = { choosing = false },
         hint = {
-            Text(stringResource(R.string.integration_workspace_import_hint, files.size,
+            Text(stringResource(R.string.integration_workspace_import_hint, fileCount,
                 (MessageAttachment.MAX_BYTES / MEBIBYTE).toInt(), (MAX_BATCH_BYTES / MEBIBYTE).toInt()))
         },
-    ) { owner ->
-        busy = true
-        scope.launch {
-            try { result = withContext(Dispatchers.IO) { importSharedFiles(app, app.graph.storage, owner, files) } }
-            finally { busy = false; choosing = false }
-        }
-    }
+        onSelect = submit,
+    )
 }
 
 @Composable
-private fun workspaceRoster(app: DalappApplication): List<ConversationSummary>? {
+internal fun WorkspaceImportStatus(result: WorkspaceImportResult?, dismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = { if (result != null) dismiss() },
+        title = {
+            Text(stringResource(if (result == null) R.string.integration_workspace_import else R.string.integration_workspace_import_result))
+        },
+        text = {
+            if (result == null) Text(stringResource(R.string.integration_workspace_working))
+            else Text(stringResource(R.string.integration_workspace_import_summary, result.saved, result.failed))
+        },
+        confirmButton = {
+            if (result != null) TextButton(onClick = dismiss) { Text(stringResource(R.string.integration_workspace_done)) }
+        },
+    )
+}
+
+@Composable
+private fun workspaceRoster(app: DalappApplication): List<SystemTarget>? {
     val ready by app.graph.localChat.restored.collectAsStateWithLifecycle()
     val repo = app.graph.storage
     val roster by remember(repo) { repo.observeConversations().catch { emit(emptyList()) } }
         .collectAsStateWithLifecycle(initialValue = null)
     return when (ready) {
-        true -> roster
+        true -> remember(roster) { roster?.let { systemTargets(it, emptyList(), emptyList()) } }
         false -> emptyList()
         null -> null
     }
@@ -173,7 +173,7 @@ private fun workspaceRoster(app: DalappApplication): List<ConversationSummary>? 
 
 @Composable
 private fun WorkspaceTargetDialog(
-    roster: List<ConversationSummary>?, title: Int, confirm: Int, busy: Boolean, onDismiss: () -> Unit,
+    roster: List<SystemTarget>?, title: Int, confirm: Int, busy: Boolean, onDismiss: () -> Unit,
     error: Int? = null, hint: @Composable () -> Unit, onSelect: (String) -> Unit,
 ) {
     var selected by remember { mutableStateOf<String?>(null) }
@@ -195,7 +195,7 @@ private fun WorkspaceTargetDialog(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             RadioButton(selected = selected == owner.id, onClick = null)
-                            Text(owner.title)
+                            Text(owner.displayName)
                         }
                     }
                 }
@@ -213,12 +213,13 @@ private fun WorkspaceTargetDialog(
     )
 }
 
-private data class ImportResult(val saved: Int, val failed: Int)
+internal data class WorkspaceImportResult(val saved: Int, val failed: Int)
 
-private suspend fun importSharedFiles(app: Context, repo: DalappRepository, owner: String, files: List<Uri>): ImportResult {
+internal suspend fun importSharedFiles(app: Context, repo: DalappRepository, owner: String, files: List<Uri>): WorkspaceImportResult {
     val resolver = app.contentResolver
     val workspace = try { repo.workspaceFor(owner) }
-    catch (_: IllegalStateException) { return ImportResult(0, files.size) }
+    catch (e: CancellationException) { throw e }
+    catch (_: Exception) { return WorkspaceImportResult(0, files.size) }
     var availableBytes = MAX_BATCH_BYTES
     var saved = 0
     for (uri in files) {
@@ -236,5 +237,5 @@ private suspend fun importSharedFiles(app: Context, repo: DalappRepository, owne
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { /* Report this file in the partial-failure count; other files can still be imported. */ }
     }
-    return ImportResult(saved, files.size - saved)
+    return WorkspaceImportResult(saved, files.size - saved)
 }

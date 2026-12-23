@@ -28,7 +28,7 @@ import java.util.zip.ZipInputStream
  */
 class HostSetupAssistance(
     val phoneAssistants: Map<String, String>,
-    val askInChat: (assistantId: String, text: String) -> Unit,
+    val askInChat: (assistantId: String, text: String, accepted: () -> Unit) -> Unit,
     private val repo: DalappRepository,
 ) {
     internal suspend fun diagnose(config: SshEnvironmentConfig, fingerprint: String): Map<String, String> =

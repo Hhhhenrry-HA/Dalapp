@@ -9,13 +9,13 @@ import com.henry.dalapp.storage.GroupDraft
 import kotlinx.coroutines.Job
 
 /** An open editor is a write buffer, not the durable owner of the group draft. */
-internal class GroupComposer(val groupId: String) {
+internal class GroupComposer(val groupId: String, private val isManaging: () -> Boolean) {
     var input by mutableStateOf(TextFieldValue())
     var value by mutableStateOf(GroupDraft())
     var loaded by mutableStateOf(false)
     var loadFailed by mutableStateOf(false)
     var saveFailed by mutableStateOf(false)
-    var importFailed by mutableStateOf(false)
+    var committing by mutableStateOf(false)
     var importing by mutableStateOf(false)
     var sending by mutableStateOf(false)
     var readers = 0
@@ -23,7 +23,8 @@ internal class GroupComposer(val groupId: String) {
     var persisted = GroupDraft()
     var disposed = false
     val files get() = value.attachments
-    val canEdit get() = loaded && !sending && !disposed
+    val canEdit get() = loaded && !sending && !committing && !disposed && !isManaging()
+    val canImport get() = canEdit && !importing
 
     fun apply(next: GroupDraft) {
         value = next

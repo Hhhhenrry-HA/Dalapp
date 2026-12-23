@@ -85,6 +85,9 @@ data class HostDevice(
     val connectionChecked: Boolean = online,
     val rosterConfirmed: Boolean = online,
 ) {
+    /** A checked connection alone does not confirm the assistant list for this pairing. */
+    val hasCurrentRoster get() = paired && online && connectionChecked && rosterConfirmed && !outdated
+    fun confirmsAssistant(id: String) = hasCurrentRoster && assistants.any { it.id == id }
     val needsUpgrade get() = outdated || unsupported.any { grants[it]?.shared == true }
 
     /** Only an unambiguous model in a confirmed service can be selected or delegated to. */
@@ -96,6 +99,18 @@ data class HostDevice(
                 model.supportsReasoning, model.reasoningLevel, profile.toPreset(model).copy(apiKey = ""))
         }
     }.groupBy { it.id }.values.mapNotNull { it.singleOrNull() }
+}
+
+/** An absent or unverified device is never evidence that its assistants were removed. */
+fun HostDevice.confirmedOwnerIds(): Set<String>? = when {
+    !paired && assistants.isEmpty() -> emptySet()
+    !hasCurrentRoster -> null
+    else -> assistants.mapTo(hashSetOf()) { it.id }
+}
+
+fun Collection<HostDevice>.confirmsRemoval(owner: HostedId): Boolean {
+    val matches = filter { it.serverId == owner.server }
+    return matches.isNotEmpty() && matches.all { it.confirmedOwnerIds()?.contains(owner.assistant) == false }
 }
 
 internal suspend fun listAfterRevocations(
@@ -209,7 +224,7 @@ class HostFleet(
     private val sshConfigs = repo.observeSshEnvironments().retryWhen { error, _ ->
         if (error !is Exception || error is CancellationException) throw error
         connections.invalidate { true }
-        live.update { map -> map.mapValues { (_, device) -> device.copy(online = false) } }
+        live.update { map -> map.mapValues { (_, device) -> device.copy(online = false, rosterConfirmed = false) } }
         emit(emptyList())
         delay(5_000)
         true
@@ -261,7 +276,7 @@ class HostFleet(
             val extensionChanges = combine(catalog.skills, repo.observeMcpServers(), ::Pair).distinctUntilChanged()
             var priorBindings: Map<String, String>? = null
             var unreadable = emptySet<HostServiceKind>()
-            combine(repo.observeProviderProfiles(), repo.hostUser(), sshBindings, extensionChanges, serviceSources) {
+            combine(repo.observeProviderProfiles(), repo.observeMyProfile(), sshBindings, extensionChanges, serviceSources) {
                     providers, user, bindings, _, services ->
                 // The grants are the last acknowledged desired values. Compare against those, not
                 // the last emission: conflation must never lose a pending revocation.
@@ -281,7 +296,7 @@ class HostFleet(
                         restored.any { row.services[it]?.pending == true } ||
                         priorBindings?.let { it[row.sshId] != bindings[row.sshId] } == true ||
                         values == null && row.extensions.values.any { it.shared } ||
-                        row.desired(profiles, user.orEmpty(), values.orEmpty()) != row ||
+                        row.desired(profiles, user, values.orEmpty()) != row ||
                         services.reconcile(row.services).grants != row.services
                 }.mapTo(mutableSetOf()) { it.sshId }
                 priorBindings = bindings
@@ -335,14 +350,17 @@ class HostFleet(
         }
     }
 
-    private fun writePairing(row: Pairing) {
+    private fun writePairing(value: Pairing) {
         check(!storageFailed.value)
+        val row = if (value.paired) value else value.withoutRosterRecords()
         val next = saved.value + (row.sshId to row)
         storePairings(next.values.toList())
         if (!row.paired) discovery.remove(row.sshId)
         saved.value = next
-        live.update { it + (row.sshId to row.view(it[row.sshId])) }
+        live.update { it + (row.sshId to row.view(it[row.sshId]?.takeIf { row.paired })) }
     }
+
+    private fun Pairing.withoutRosterRecords() = copy(roster = roster.map { it.copy(preview = null, latestTask = null) })
 
     private suspend fun persist(row: Pairing) = disk.withLock { writePairing(row) }
 
@@ -423,8 +441,9 @@ class HostFleet(
         catch (e: Exception) {
             if (saved.value[row.sshId]?.binding() == binding) {
                 if (e is HostFailure && e.code == "OUTDATED") {
-                    live.update { map -> map[row.sshId]?.let { map + (row.sshId to it.copy(online = false, outdated = true)) } ?: map }
-                } else if (e !is HostFailure || e.code == "AUTH") markOffline(row.sshId)
+                    live.update { map -> map[row.sshId]?.let { map + (row.sshId to it.copy(online = false, outdated = true, rosterConfirmed = false)) } ?: map }
+                } else if (e is HostFailure && e.code == "AUTH") forgetUnverifiedRosterRecords(row)
+                else if (e !is HostFailure) markOffline(row.sshId)
             }
             throw e
         }
@@ -437,8 +456,22 @@ class HostFleet(
         return reply.checkedFor(req)
     }
 
+    /** An explicit auth denial is not ordinary offline access to an otherwise valid pairing. */
+    private suspend fun forgetUnverifiedRosterRecords(source: Pairing) = disk.withLock {
+        val current = saved.value[source.sshId] ?: return@withLock
+        if (current.binding() != source.binding()) return@withLock
+        val cleared = current.withoutRosterRecords()
+        discovery.remove(source.sshId)
+        live.update { map ->
+            val device = map[source.sshId] ?: return@update map
+            map + (source.sshId to device.copy(assistants = cleared.roster,
+                online = false, connectionChecked = true, rosterConfirmed = false))
+        }
+        if (cleared != current) writePairing(cleared)
+    }
+
     private fun markOffline(id: String) = live.update { map ->
-        map[id]?.let { map + (id to it.copy(online = false, connectionChecked = true)) } ?: map
+        map[id]?.let { map + (id to it.copy(online = false, connectionChecked = true, rosterConfirmed = false)) } ?: map
     }
 
     suspend fun verifyIdentity(config: SshEnvironmentConfig, fingerprint: String) = serial(config.id) {
@@ -529,7 +562,7 @@ class HostFleet(
             val config = currentConfig(row)
             repo.useHostConnection(config) {
                 DalappSshHost(config, row.key).uninstall()
-                persist(row.copy(paired = false))
+                persist(row.copy(paired = false, roster = emptyList()))
                 live.update { it + (id to saved.value.getValue(id).view()) }
             }
         }
@@ -606,7 +639,7 @@ class HostFleet(
 
     suspend fun shareUser(id: String, allow: Boolean) = serial(id) {
         val row = saved.value.getValue(id)
-        val digest = if (allow) contentDigest(repo.hostUser().first().orEmpty()) else null
+        val digest = if (allow) contentDigest(repo.observeMyProfile().first()) else null
         persist(row.copy(user = row.user?.change(digest) ?: ServiceGrant(1, digest)))
         syncLocked(id)
     }
@@ -738,7 +771,7 @@ class HostFleet(
     suspend fun ensureAvailable(sshId: String, refreshRoster: Boolean = false): HostDevice = serial(sshId) {
         val row = saved.value.getValue(sshId)
         checkPairing(row)
-        if (refreshRoster || live.value[sshId]?.let { it.online && it.rosterConfirmed } != true) {
+        if (refreshRoster || live.value[sshId]?.hasCurrentRoster != true) {
             val previous = discovery[sshId]
             val token = previous?.token.orEmpty()
             val reply = exchange(row, HostRequest("list", row.serverId, row.token, changeToken = token))
@@ -883,7 +916,7 @@ class HostFleet(
         row = saved.value.getValue(id)
 
         val profiles = repo.getProviderProfiles().associateBy { it.id }
-        val user = repo.hostUser().first().orEmpty()
+        val user = repo.observeMyProfile().first()
         val values = if (row.extensions.values.any { it.shared }) extensionValues() else emptyMap()
         val desired = row.desired(profiles, user, values)
         if (desired != row) { persist(desired); row = desired }
@@ -928,11 +961,20 @@ class HostFleet(
         val id = source.sshId
         repo.useHostConnection(currentConfig(row)) {
             checkPairing(row)
-            val roster = list.assistants.map { HostAssistant(it.id, it.name, it.modelId, it.mode) }
+            val roster = list.assistants.map(HostAssistant::forOfflineRoster)
             if (roster != row.roster) { row = row.copy(roster = roster); persist(row) }
             live.update { hosts ->
                 hosts + (id to row.view(hosts[id]).copy(assistants = list.assistants, rosterConfirmed = true))
             }
+        }
+    }
+
+    /** A cached roster can prove presence, never absence. A pending re-pair is not an uninstall. */
+    suspend fun discardRetiredDrafts() {
+        loaded.await()
+        if (storageFailed.value) return
+        HostedDraftStore.discardRetired(context) { owner ->
+            !storageFailed.value && devices.value.values.confirmsRemoval(owner)
         }
     }
 
@@ -1006,7 +1048,7 @@ class HostFleet(
     private suspend fun saveProposal(row: Pairing, proposal: PhoneProposal): PhoneSave = when (proposal) {
         is PhoneProposal.User -> {
             val grant = requireNotNull(row.user).also { require(it.shared && !it.pending) }
-            repo.saveHostUser(proposal.before, proposal.text)
+            check(repo.replaceMyProfile(proposal.before, proposal.text))
             val next = grant.change(contentDigest(proposal.text))
             PhoneSave(HostPhoneEdit(true, next.revision), next)
         }

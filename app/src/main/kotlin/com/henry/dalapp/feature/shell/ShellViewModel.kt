@@ -24,18 +24,17 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 
-/** 侧栏与设置总入口要显示的摘要。 */
+/** 通讯录与设置总入口要显示的摘要。 */
 data class ShellUiState(
     val settings: AppSettings = AppSettings(),
     val conversations: List<ConversationSummary> = emptyList(),
     val rosterLoaded: Boolean = false,
-    val currentConversation: ConversationSummary? = null,
-    val activePreset: ModelPreset? = null,
+    val defaultPreset: ModelPreset? = null,
     val skills: List<SkillDocument> = emptyList(),
     val mcpServers: List<McpServerConfig> = emptyList(),
 )
 
-/** 应用外壳：导航返回栈、侧栏、设置总入口、Toast、更新检查。 */
+/** 应用外壳：导航返回栈、通讯录、设置总入口、Toast、更新检查。 */
 @Inject
 @ViewModelKey
 @ContributesIntoMap(AppScope::class)
@@ -50,21 +49,21 @@ class ShellViewModel(
 
     /** 页面返回栈（Navigation 3）。只活在本次运行内。 */
     val navigator = AppNavigator()
+    internal val readReports = com.henry.dalapp.ui.screens.InboxReadReports()
 
     val toast: StateFlow<String?> = messages.toast
 
     val uiState: StateFlow<ShellUiState> = combine(
         settingsState.settings,
         session.conversationRoster,
-        session.selection,
+        session.observePresetScope(null),
         combine(skills.skills, mcp.servers, ::Pair),
-    ) { settings, convs, sel, (skillList, servers) ->
+    ) { settings, convs, model, (skillList, servers) ->
         ShellUiState(
             settings = settings,
             conversations = convs.orEmpty(),
             rosterLoaded = convs != null,
-            currentConversation = sel.currentConversation,
-            activePreset = sel.activePreset,
+            defaultPreset = model.effectivePreset,
             skills = skillList,
             mcpServers = servers,
         )
@@ -73,8 +72,6 @@ class ShellViewModel(
     fun navigate(route: Route) = navigator.navigate(route)
 
     fun navigateBack() = navigator.back()
-
-    fun returnToChat() = navigator.returnToChat()
 
     fun clearToast() {
         messages.toast.value = null

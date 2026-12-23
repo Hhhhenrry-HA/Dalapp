@@ -1,6 +1,5 @@
 package com.henry.dalapp.feature.providers
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import com.henry.dalapp.agent.DirectLlmClient
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ProviderProfile
@@ -10,12 +9,10 @@ import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withTimeoutOrNull
 
 
@@ -33,22 +30,23 @@ class ProvidersViewModel(
     private val llmClient: DirectLlmClient,
     private val session: ChatSession,
 ) : ViewModel() {
-    val uiState: StateFlow<ProvidersUiState> = combine(session.providerProfiles, session.selection) { profiles, sel ->
-        ProvidersUiState(profiles, sel.activePreset?.id)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, ProvidersUiState())
+    fun uiState(ownerId: String? = null): Flow<ProvidersUiState> = session.observePresetScope(ownerId).map { scope ->
+        ProvidersUiState(scope.profiles, scope.effectivePreset?.id)
+    }
 
-    suspend fun selectPreset(preset: ModelPreset) {
-        session.selectPreset(preset)
-        // The active selection is rebuilt from Room and DataStore on separate flows.
-        // Make sure chat sees the newly persisted connection before returning to it.
+    suspend fun selectPreset(preset: ModelPreset, ownerId: String? = null) {
+        session.selectPreset(preset, ownerId)
+        // Wait for the saved service and the same destination's binding, not the active chat.
         checkNotNull(withTimeoutOrNull(5_000) {
-            session.selection.first { state -> state.activePreset?.copy(updatedAt = preset.updatedAt) == preset }
+            session.observePresetScope(ownerId).first { scope ->
+                scope.storedPresetId == preset.id && scope.effectivePreset?.copy(updatedAt = preset.updatedAt) == preset
+            }
         })
     }
 
-    suspend fun saveProfile(profile: ProviderProfile, modelToSelect: String?) {
+    suspend fun saveProfile(profile: ProviderProfile, modelToSelect: String?, ownerId: String? = null) {
         repo.saveProviderProfile(profile)
-        if (modelToSelect == null) {
+        if (ownerId == null && modelToSelect == null) {
             val firstModelId = profile.models.firstOrNull()?.id ?: return
             repo.preferences.update { settings ->
                 if (settings.defaultPresetId == null) settings.copy(defaultPresetId = firstModelId) else settings

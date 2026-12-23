@@ -1,6 +1,8 @@
 package com.henry.dalapp.feature.chat
 
-import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.henry.dalapp.agent.*
 import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.media.AttachmentImporter
@@ -78,21 +80,30 @@ class GroupChat internal constructor(
     private val host: GenerationHost,
     private val messages: UiMessages,
     private val importer: AttachmentImporter,
+    private val draftInbox: SystemDraftInbox,
     private val local: suspend (GroupInput, PendingGroupRun, ApprovalRequester, () -> Unit, (Boolean) -> Unit) -> GroupOutput,
     private val localContext: suspend (GroupTurn, Boolean) -> com.henry.dalapp.host.HostContext,
 ) {
     private val store = repo.groups
+    internal val readingPositions = ChatReadingPositions()
     private val confirmations = GroupReplicaConfirmations()
     private val remote = RemoteGroup(fleet, store, confirmations, repo.attachmentStore)
+    private val rosterAttempt = MutableStateFlow(0)
+    private val rosterError = MutableStateFlow(false)
+    val rosterFailed = rosterError.asStateFlow()
+    fun retryRoster() { if (rosterError.value) rosterAttempt.update { it + 1 } }
+
     /** Null is unknown; an empty list is an authoritative empty roster. */
-    val roster: StateFlow<List<GroupThread>?> = store.threads.map<List<GroupThread>, List<GroupThread>?> { it }
-        .flowOn(Dispatchers.IO).catch { messages.error("读取群聊失败，请重新打开应用。"); emit(null) }
-        .stateIn(scope, SharingStarted.Eagerly, null)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val roster: StateFlow<List<GroupThread>?> = rosterAttempt.flatMapLatest {
+        store.threads.map<List<GroupThread>, List<GroupThread>?> { rosterError.value = false; it }
+            .flowOn(Dispatchers.IO).catch { rosterError.value = true; emit(null) }
+    }.stateIn(scope, SharingStarted.Eagerly, null)
     val threads = roster.map { it.orEmpty() }.stateIn(scope, SharingStarted.Eagerly, emptyList())
     private val states = MutableStateFlow<Map<String, GroupActivity>>(emptyMap())
     val activity = states.asStateFlow()
     private val lanes = mutableMapOf<String, Lane>()
-    private val editing = mutableSetOf<String>()
+    private var editing by mutableStateOf(emptySet<String>())
     private val sending = mutableMapOf<String, GroupSendAdmission>()
     private var creating = false
 
@@ -161,7 +172,7 @@ class GroupChat internal constructor(
     }
 
     private val composers = mutableMapOf<String, GroupComposer>()
-    internal fun composer(id: String) = composers.getOrPut(id) { GroupComposer(id) }
+    internal fun composer(id: String) = composers.getOrPut(id) { GroupComposer(id) { id in editing } }
     internal fun attach(draft: GroupComposer) {
         draft.readers++
         if (!draft.loaded && draft.work == null) retry(draft)
@@ -216,48 +227,34 @@ class GroupChat internal constructor(
         val file = draft.files.singleOrNull { it.id == id } ?: return
         if (!draft.canEdit || draft.importing) return
         updateDraft(draft) { it.copy(attachments = it.attachments - file) }
-        val write = draft.work
-        scope.launch {
-            write?.join()
-            if (!draft.saveFailed) discardAttachment(file)
-        }
     }
 
-    /** Transfer ownership synchronously; the group scope, not the screen, imports granted URIs. */
-    internal fun importInto(draft: GroupComposer, uris: List<Uri>, text: String = ""): Boolean {
-        if (!draft.canEdit || draft.importing) return false
-        if (text.isNotBlank()) updateDraft(draft) {
-            it.copy(text = listOf(it.text, text).filter(String::isNotBlank).joinToString("\n"))
-        }
-        if (uris.isEmpty()) return true
+    internal suspend fun importInto(draft: GroupComposer, item: SystemDraft): DraftImportResult {
+        if (item.target != groupConversation(draft.groupId) || composers[draft.groupId] !== draft ||
+            !draftInbox.isHead(item)) return DraftImportResult.Obsolete
+        if (!draft.canImport) return DraftImportResult.Wait
         draft.importing = true
-        draft.importFailed = false
-        scope.launch {
-            try {
-                for (uri in uris.distinct()) {
-                    if (draft.disposed) break
-                    try {
-                        val file = importer.importGroupDraft(uri)
-                        if (draft.disposed) discardAttachment(file)
-                        else {
-                            updateDraft(draft) { it.copy(attachments = it.attachments + file) }
-                            draft.work?.join()
-                        }
-                    } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { draft.importFailed = true }
-                }
-            } finally {
-                draft.importing = false
-                trimEditor(draft)
+        try {
+            return item.importOnPhone(repo, importer) { files ->
+                draft.committing = true
+                try {
+                    draft.work?.join()
+                    if (draft.disposed || composers[draft.groupId] !== draft || !draftInbox.isHead(item)) {
+                        return@importOnPhone false
+                    }
+                    val before = draft.value
+                    val next = before.copy(text = item.appendTo(before.text), attachments = before.attachments + files)
+                    withContext(Dispatchers.IO) { store.saveDraft(draft.groupId, next, item.id) }
+                    draft.apply(next)
+                    draft.persisted = next
+                    draft.saveFailed = false
+                    true
+                } finally { draft.committing = false }
             }
+        } finally {
+            draft.importing = false
+            trimEditor(draft)
         }
-        return true
-    }
-
-    private suspend fun discardAttachment(attachment: MessageAttachment) {
-        try { withContext(Dispatchers.IO) { store.discard(attachment) } }
-        catch (e: CancellationException) { throw e }
-        catch (_: Exception) { messages.toast("未能清理群聊草稿附件。") }
     }
 
     suspend fun groupForNotification(owner: String): String? {
@@ -277,7 +274,10 @@ class GroupChat internal constructor(
     }
 
     private fun edit(id: String, block: suspend (GroupThread) -> Unit) {
-        if (id in lanes || id in sending || composers[id]?.importing == true || !editing.add(id)) return messages.toast("请等群内工作结束再修改。")
+        if (id in lanes || id in sending || id in editing || composers[id]?.importing == true) {
+            return messages.toast("请等群内工作结束再修改。")
+        }
+        editing += id
         change(id) { it.copy(managing = true) }
         scope.launch {
             val release = generation.tryAcquireChatOperation("group:$id")
@@ -290,7 +290,7 @@ class GroupChat internal constructor(
             catch (e: Exception) { messages.toast((e as? GroupIssue)?.reason ?: "未能修改群聊，请稍后重试。") }
             finally {
                 release?.invoke()
-                editing.remove(id)
+                editing -= id
                 if (id in states.value) change(id) { it.copy(managing = false) }
             }
         }
@@ -322,6 +322,7 @@ class GroupChat internal constructor(
             if (draft?.saveFailed == true) throw GroupIssue("请先保存草稿再清空群记录。")
             revoke(id, thread.remoteOwners())
             store.clear(id, thread.events.last().id)
+            readingPositions.forget(id)
             confirmations.forget(id)
             if (draft != null) {
                 draft.persisted = draft.persisted.copy(replyTo = null)
@@ -335,14 +336,15 @@ class GroupChat internal constructor(
     fun delete(id: String, onDeleted: () -> Unit) = edit(id) { thread ->
         revoke(id, thread.remoteOwners())
         store.delete(id)
+        draftInbox.remove(groupConversation(id))
+        onDeleted()
+        readingPositions.forget(id)
         confirmations.forget(id)
         composers.remove(id)?.let { draft ->
             draft.disposed = true
             draft.work?.join()
-            for (file in draft.files) discardAttachment(file)
         }
         states.value -= id
-        onDeleted()
     }
 
     internal suspend fun loadMemberContext(thread: GroupThread, member: GroupMember, allowRemote: Boolean): GroupMemberContext? {
@@ -356,12 +358,13 @@ class GroupChat internal constructor(
     private suspend fun inspect(thread: GroupThread, member: GroupMember, compact: Boolean): GroupMemberContext? {
         val id = thread.id
         val owner = "group:$id"
-        if (id in editing || id in lanes || id in sending || member !in thread.profile.members) return null
+        if (id in editing || id in lanes || id in sending || (compact && composers[id]?.importing == true) ||
+            member !in thread.profile.members) return null
         val release = generation.tryAcquireChatOperation(owner) ?: return null
         val free = generation.tryAcquireChatOperation(member.id)
         if (free == null) { release(); return null }
         if (compact) {
-            editing.add(id)
+            editing += id
             change(id) { it.copy(managing = true) }
         }
         var stopped = false
@@ -414,7 +417,7 @@ class GroupChat internal constructor(
                 free()
                 release()
                 if (compact) {
-                    editing.remove(id)
+                    editing -= id
                     change(id) { it.copy(managing = false) }
                 }
             }
@@ -422,10 +425,11 @@ class GroupChat internal constructor(
     }
 
     internal fun send(draft: GroupComposer, mentions: List<String>,
-                      authorizedRemotes: Set<String>) {
+                      authorizedRemotes: Set<String>, expectedDraft: GroupDraft = draft.value) {
         val id = draft.groupId
-        if (!draft.canEdit || draft.importing || id in editing || id in sending) return
+        if (!draft.canImport || composers[id] !== draft || id in sending) return
         val snapshot = draft.value
+        if (snapshot != expectedDraft) return
         val expectedRemotes = if (snapshot.attachments.isEmpty()) emptySet() else
             mentions.filter { HostedId.parse(it) != null }.toSet()
         // A queued round must never infer consent from the current UI, a later roster or an assistant reply.
@@ -448,14 +452,20 @@ class GroupChat internal constructor(
                         throw GroupIssue(UNCONFIRMED_REPLY)
                     }
                     val release = if (id in lanes) null else generation.acquireChatOperationWhenFree("group:$id")
-                    try { store.sendDraft(id, snapshot, event) } finally { release?.invoke() }
+                    try {
+                        currentCoroutineContext().ensureActive()
+                        withContext(NonCancellable) {
+                            store.sendDraft(id, snapshot, event)
+                            draft.persisted = GroupDraft()
+                            draft.apply(draft.persisted)
+                        }
+                    } finally { release?.invoke() }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     change(id) { it.copy(error = (e as? GroupIssue)?.reason ?: "消息未发送，请核对群成员和附件。") }
                     return@launch
                 }
-                draft.persisted = GroupDraft()
-                draft.apply(draft.persisted)
+                currentCoroutineContext().ensureActive()
                 if (event.mentions.isNotEmpty()) admission.afterCommit(
                     waitForLane = { lanes[id]?.takeIf { it.closing || it.job?.isActive == false }?.job?.join() },
                     dispatch = {

@@ -45,9 +45,23 @@ class GroupChatPresentationTest {
         val reply = GroupEvent(sender = assistant, text = "Done")
         val events = listOf(profile, read, GroupEvent(text = "Owner"), progress, profile.copy(id = "edit"), reply)
 
-        assertEquals(listOf(3, 5), groupUnreadMessages(events, read.id))
+        assertEquals(listOf(5), groupUnreadMessages(events, read.id))
         assertEquals(listOf(5), groupUnreadMessages(events, progress.id))
         assertEquals(emptyList<Int>(), groupUnreadMessages(events, "previous-generation"))
+    }
+
+    @Test fun readingEarlierHistoryDoesNotMoveTheSeenBoundaryBackwards() {
+        val positions = ChatReadingPositions()
+        val events = listOf(previous, first, second)
+        positions.markSeen("g", ReplyMarker(second.id, 0), 2)
+        positions.rememberAnchor("g", TranscriptAnchor(previous.id, 42, following = false))
+        assertEquals(previous.id, positions.anchor("g")?.id)
+        assertEquals(emptyList<Int>(), groupUnreadMessages(events, positions["g"]?.id))
+        val next = GroupEvent(sender = member, text = "Next")
+        assertEquals(listOf(3), groupUnreadMessages(events + next, positions["g"]?.id))
+        positions.forget("g")
+        assertNull(positions["g"])
+        assertNull(positions.anchor("g"))
     }
 
     @Test fun groupMentionsRecognizeBothInputWidthsWithoutTreatingPastedTextAsAMarker() {
@@ -110,6 +124,21 @@ class GroupChatPresentationTest {
         scroll.appended(listOf(previous, first, question, second, later), first.id, moving = false)
         scroll.settled(search, later.id, atEnd = false)
         assertEquals(later.id, scroll.target?.id)
+    }
+
+    @Test fun restoringAnEarlierMessageKeepsItsOffsetUntilAnExplicitJump() {
+        val scroll = GroupScrollState()
+        scroll.restore(TranscriptAnchor(previous.id, offset = 88, following = false))
+        val restored = checkNotNull(scroll.target)
+        assertEquals(previous.id, restored.id)
+        assertEquals(88, restored.alignmentDelta(0, 600, 480, 12, true, true))
+        assertEquals(0, restored.alignmentDelta(-88, 600, 480, 12, true, true))
+        scroll.open(first.id, search = true)
+        val searched = checkNotNull(scroll.target)
+        assertEquals(first.id, searched.id)
+        assertEquals(0, searched.alignmentDelta(0, 600, 480, 12, true, true))
+        scroll.latest(second.id)
+        assertEquals(second.id, scroll.target?.id)
     }
 
     @Test fun latestReachesTheBottomOfAPartlyVisibleLongRowAndClampsAtListEdges() {

@@ -2,11 +2,13 @@ package com.henry.dalapp.storage
 
 import androidx.room.Dao
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Upsert
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.MessageAttachment
+import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.encodeToString
 
 /** Local editor state is excluded from backup and model history. */
@@ -34,8 +36,51 @@ data class ReadingMark(
 @Entity(tableName = "chat_inflight")
 internal data class InflightRow(@PrimaryKey val owner: String, val replyId: String? = null, val body: String = "")
 
+internal data class LocalInboxDraftRow(val owner: String, val body: String, val hasAttachments: Boolean)
+internal data class GroupInboxDraftRow(val chatId: String, val content: String, val hasAttachments: Boolean)
+
+/** Committed with imported history; acknowledged only after the separate phone UI store rebases. */
+@Entity(tableName = "pending_chat_resets")
+internal data class PendingChatReset(@PrimaryKey val owner: String)
+
+/** A saved Activity can predate a completed copy. Keep only recent request IDs, never URI grants or content. */
+@Entity(
+    tableName = "draft_receipts",
+    foreignKeys = [ForeignKey(
+        entity = ConversationEntity::class, parentColumns = ["id"], childColumns = ["owner"],
+        onDelete = ForeignKey.CASCADE,
+    )],
+)
+internal data class DraftReceipts(@PrimaryKey val owner: String, val tokens: String)
+
+internal suspend fun LocalChatDao.receipts(owner: String): List<String> =
+    receipt(owner)?.let { AgentJson.decodeFromString<List<String>>(it.tokens) }.orEmpty()
+
+/** Called inside the same transaction as the draft write. A stale snapshot may contain a whole FIFO. */
+internal suspend fun LocalChatDao.recordReceipt(owner: String, token: String) {
+    val prior = receipts(owner)
+    check(token.isNotBlank() && token !in prior)
+    save(DraftReceipts(owner, AgentJson.encodeToString((prior + token).takeLast(MAX_SHARE_RECEIPTS))))
+}
+
 @Dao
 internal interface LocalChatDao {
+    @Query("SELECT * FROM draft_receipts WHERE owner=:owner") suspend fun receipt(owner: String): DraftReceipts?
+    @Upsert suspend fun save(row: DraftReceipts)
+    @Upsert suspend fun queueResets(rows: List<PendingChatReset>)
+    @Query("SELECT owner FROM pending_chat_resets") suspend fun pendingResets(): List<String>
+    @Query("DELETE FROM pending_chat_resets") suspend fun acknowledgeResets()
+    @Query("""SELECT d.owner, d.body, d.files != '[]' AS hasAttachments
+        FROM chat_drafts d JOIN local_assistants a ON a.conversationId = d.owner""")
+    fun observeInboxDrafts(): Flow<List<LocalInboxDraftRow>>
+
+    @Query("""SELECT g.id AS chatId, m.content, m.attachmentsJson != '[]' AS hasAttachments
+        FROM conversations g JOIN conversations d ON d.id = :draftPrefix || substr(g.id, length(:groupPrefix) + 1)
+        JOIN messages m ON m.id = d.id AND m.conversationId = d.id
+        WHERE instr(g.id, :groupPrefix) = 1 AND g.journalHomeKey IS NULL AND d.journalHomeKey IS NULL
+          AND NOT EXISTS (SELECT 1 FROM local_assistants a WHERE a.conversationId IN (g.id, d.id))""")
+    fun observeGroupInboxDrafts(groupPrefix: String, draftPrefix: String): Flow<List<GroupInboxDraftRow>>
+
     @Query("SELECT * FROM chat_drafts") suspend fun drafts(): List<DraftRow>
     @Query("SELECT * FROM chat_drafts WHERE owner=:id") suspend fun draft(id: String): DraftRow?
     @Upsert suspend fun save(row: DraftRow)

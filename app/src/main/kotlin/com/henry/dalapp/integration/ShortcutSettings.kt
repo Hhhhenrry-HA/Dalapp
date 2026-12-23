@@ -76,7 +76,7 @@ internal fun ShortcutSettings(targets: List<SystemTarget>) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text(target.name)
+                        Text(target.displayName)
                         Text(target.device, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Switch(checked, onCheckedChange = null)
@@ -101,7 +101,7 @@ internal fun ShortcutSettings(targets: List<SystemTarget>) {
                 else LazyColumn(Modifier.heightIn(max = 360.dp)) {
                     items(targets.distinctBy { it.id }, key = { it.id }) { target ->
                         ListItem(
-                            headlineContent = { Text(target.name) },
+                            headlineContent = { Text(target.displayName) },
                             supportingContent = { Text(target.device) },
                             modifier = Modifier.clickable {
                                 picking = false

@@ -32,6 +32,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.GroupMember
+import com.henry.dalapp.agent.nameIn
+import com.henry.dalapp.agent.labelIn
 import com.henry.dalapp.agent.GroupThread
 import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.ui.components.DalappSpacing
@@ -85,7 +87,7 @@ internal fun GroupContextScreen(
                     val compacting = context.compacting == member.id
                     val remote = HostedId.parse(member.id) != null
                     val stale = entry != null && data != null && (entry.anchor != anchor || entry.failed)
-                    SectionCard(member.name, member.device) {
+                    SectionCard(member.nameIn(roster), member.device) {
                         when {
                             compacting -> GroupContextStatus(stringResource(R.string.group_context_compacting))
                             reading -> GroupContextStatus(stringResource(R.string.group_context_reading))
@@ -118,7 +120,7 @@ internal fun GroupContextScreen(
     }
     roster.singleOrNull { it.id == confirmId }?.let { member ->
         val entry = context.entries[member.id]
-        GroupConfirm(stringResource(R.string.context_compact_now), stringResource(R.string.group_compact_confirm, member.name),
+        GroupConfirm(stringResource(R.string.context_compact_now), stringResource(R.string.group_compact_confirm, member.labelIn(roster)),
             editable && context.compacting == null && context.reading[member.id] != true &&
                 entry?.value?.canCompact == true && entry.anchor == anchor && !entry.failed,
             onClose = { confirmId = null }, destructive = false) {
@@ -129,7 +131,7 @@ internal fun GroupContextScreen(
     roster.singleOrNull { it.id == summaryId }?.let { member ->
         context.entries[member.id]?.value?.summary?.takeIf { it.isNotBlank() }?.let { summary ->
             AlertDialog(onDismissRequest = { summaryId = null },
-                title = { Text(stringResource(R.string.group_member_summary, member.name)) },
+                title = { Text(stringResource(R.string.group_member_summary, member.labelIn(roster))) },
                 text = { SelectionContainer { Text(summary, Modifier.heightIn(max = 470.dp).verticalScroll(rememberScrollState())) } },
                 confirmButton = { TextButton(onClick = { summaryId = null }) { Text(stringResource(R.string.group_close)) } })
         }
@@ -188,6 +190,7 @@ internal fun GroupContextButton(
     context: GroupContextUi,
     activity: GroupActivity?,
     anchor: String?,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val relevant = if (recipients.isEmpty()) roster else roster.filter { it.id in recipients }
@@ -210,7 +213,7 @@ internal fun GroupContextButton(
                 relevant.all { context.entries[it.id]?.let { item -> item.anchor == anchor && !item.failed && item.value?.fraction != null } == true } -> R.string.group_context_highest
                 else -> R.string.group_context_highest_known
             }
-            stringResource(source, member.name, (fraction * 100.0).toInt())
+            stringResource(source, member.labelIn(roster), (fraction * 100.0).toInt())
         }
         relevant.size == 1 -> stringResource(R.string.group_context_selected_pending, relevant.single().name)
         else -> stringResource(R.string.group_context)
@@ -218,5 +221,5 @@ internal fun GroupContextButton(
     val data = top?.second?.value?.takeIf { fresh.isNotEmpty() }
     val usage = data?.tokens?.let { ContextUsage.Ready(it, data.reported) } ?: ContextUsage.Unavailable
     ContextUsageButton(usage, data?.limit ?: 0, data?.threshold, compacting != null, onClick,
-        description = label, showUnavailable = true)
+        modifier = modifier, description = label, showUnavailable = true)
 }

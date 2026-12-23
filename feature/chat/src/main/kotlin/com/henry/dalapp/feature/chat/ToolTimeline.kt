@@ -21,6 +21,7 @@ private class CommittedTimeline(history: List<AgentMessage>) {
     val anchors = mutableMapOf<String, String>()
     val preludes = mutableMapOf<String, DeliveryPrelude>()
     val deliveredBodies = mutableMapOf<String, String>()
+    val matchedToolResults = hashSetOf<String>()
     var trailingGroup: String? = null
         private set
 
@@ -57,6 +58,12 @@ private class CommittedTimeline(history: List<AgentMessage>) {
             if (message.role == MessageRole.ASSISTANT && message.toolCalls.isNotEmpty()) {
                 batches.getOrPut(anchor) { mutableListOf() }.add(message)
                 for (receipt in receipts[message.id].values) anchors[receipt.id] = anchor
+                if (!message.isError && !message.isStreaming && message.delegationSource == null) {
+                    for (call in message.toolCalls) {
+                        val receipt = receipts[message.id][call.id]
+                        if (receipt != null && receipt.toolName == call.name) matchedToolResults.add(receipt.id)
+                    }
+                }
                 if (grouped) group = anchor
             }
         }
@@ -106,6 +113,8 @@ internal class ToolTimeline private constructor(
     fun prelude(row: AgentMessage): DeliveryPrelude? = base.preludes[row.id]
 
     fun deliveredBody(row: AgentMessage): String? = base.deliveredBodies[row.id]
+
+    fun isMatchedToolResult(row: AgentMessage): Boolean = row.id in base.matchedToolResults
 
     fun activity(row: AgentMessage, generating: Boolean, running: ActiveToolCalls? = null, waitingId: String? = null): ToolActivity? {
         if (row.role == MessageRole.TOOL) {

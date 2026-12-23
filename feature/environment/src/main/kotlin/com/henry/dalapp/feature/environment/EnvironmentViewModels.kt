@@ -210,8 +210,6 @@ class WorkspaceViewModel(
     internal val servers = environments.sshEnvironments
     internal val assistants = session.conversations
     internal fun open(owner: String) = AssistantFiles(repo, messages, owner, repo.workspaceFor(owner))
-
-    fun quoteToChat(owner: String, snippet: String) = session.prepareDraftInsertion(snippet, owner)
 }
 
 /** One visit captures a specific assistant's files. No operation consults the active chat. */

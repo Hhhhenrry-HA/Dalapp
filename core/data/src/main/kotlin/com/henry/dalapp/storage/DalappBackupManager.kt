@@ -356,9 +356,9 @@ object DalappBackupCodec {
         val owners = HashSet<String>()
         val sidebarPositions = HashSet<Int>()
         for (conversation in payload.conversations) {
-            requireSafeFileName(conversation.id)
-            if (conversation.id.startsWith("handoff:") || conversation.id.startsWith("host:") ||
-                isGroupJournal(conversation.id) || !owners.add(conversation.id)) throw BackupFormatException("备份中的助手编号无效")
+            if (!validPhoneAssistantId(conversation.id) || !owners.add(conversation.id)) {
+                throw BackupFormatException("备份中的助手编号无效")
+            }
             conversation.sidebarPosition?.let { position ->
                 if (position < 0 || !sidebarPositions.add(position)) {
                     throw BackupFormatException("备份中的助手顺序无效")

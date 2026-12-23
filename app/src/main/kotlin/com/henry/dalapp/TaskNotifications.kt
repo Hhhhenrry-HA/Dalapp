@@ -159,6 +159,9 @@ internal class TaskNotifications(
     @Synchronized fun post(target: TaskNotificationTarget, kind: TaskNoticeKind, eventId: String,
                            reminder: com.henry.dalapp.tasks.TaskRun? = null) {
         if (!enabled.value || !validTaskId(target.sessionId) || !validTaskId(eventId)) return
+        if (target is TaskNotificationTarget.Local && target.taskRunId == null &&
+            (kind == TaskNoticeKind.COMPLETION || kind == TaskNoticeKind.FAILURE) &&
+            com.henry.dalapp.storage.ChatPresentationStore.get(app).isMuted(target.sessionId)) return
         val tag = noticeTag(target, kind, eventId)
         if (tag in seen || !permitted()) return
         val channel = when (kind) {

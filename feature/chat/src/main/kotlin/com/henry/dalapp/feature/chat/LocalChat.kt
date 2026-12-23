@@ -1,5 +1,8 @@
 package com.henry.dalapp.feature.chat
-import android.net.Uri
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.env.conversationTools
 import com.henry.dalapp.env.GroupFileSnapshot
@@ -128,8 +131,6 @@ import kotlinx.serialization.json.JsonObject
 data class MediaUiState(
     val draft: ChatDraft = ChatDraft(),
     val speakingMessageId: String? = null,
-    /** 全文搜索选中的消息，聊天页滚动到位后清除。 */
-    val jumpToMessageId: String? = null,
 )
 
 data class ChatRetry(val event: AgentRunEvent.ModelRetry, val retryAt: Long)
@@ -160,7 +161,6 @@ data class ChatUiState(
     val translatingMessageId: String? = null,
     val errorBanner: String? = null,
     val workspaceStatus: EnvironmentStatus? = null,
-    val draftInsertion: ChatSession.DraftInsertion? = null,
     val media: MediaUiState = MediaUiState(),
     val ready: Boolean = false,
     val versions: Map<String, List<ReplyVersion>> = emptyMap(),
@@ -199,7 +199,9 @@ class LocalChat(
 ) {
     private val scope = CoroutineScope(appScope.coroutineContext + Dispatchers.Main.immediate)
 
-    val groups = GroupChat(scope, repo, fleet, generation, host, messages, attachmentImporter, ::runGroupMember, ::inspectGroupMember)
+    internal val systemDraftInbox = SystemDraftInbox()
+    val groups = GroupChat(scope, repo, fleet, generation, host, messages, attachmentImporter, systemDraftInbox,
+        ::runGroupMember, ::inspectGroupMember)
     private val settings = settingsState.settings
     private val activeConvId = session.activeConversationId
 
@@ -218,32 +220,27 @@ class LocalChat(
     // A pending write keeps only the newest text for its owner. A send joins it before transferring files.
     private val pendingDrafts = mutableMapOf<String, LocalDraft>()
     private val writers = mutableMapOf<String, Job>()
-    private val systemDraftInbox = SystemDraftInbox()
     val systemDrafts = systemDraftInbox.state
     fun consumeSystemDraft(target: String, id: String) = systemDraftInbox.consume(target, id)
+    fun discardPendingDrafts(owner: String) = systemDraftInbox.remove(owner)
 
     fun offerSystemDraft(draft: SystemDraft): Boolean {
         val destination = SystemDestination.of(draft.target)
         if (restored.value != true || draft.target.isBlank() || draft.action == "choose" ||
             !destination.supports(draft.action, draft.files.isNotEmpty())) return false
-        if (destination == SystemDestination.PHONE && session.conversations.value.none { it.id == draft.target && it.isAssistant }) return false
-        val localDraft = if (destination == SystemDestination.PHONE) {
-            editor(draft.target).also { current ->
-                if (current.saving) {
-                    messages.error.value = "目标聊天正在保存草稿，请稍后重试。"
-                    return false
-                }
+        when (destination) {
+            SystemDestination.PHONE -> if (draft.target in deleting ||
+                session.conversations.value.none { it.id == draft.target && it.isAssistant }) return false
+            SystemDestination.GROUP -> if (groups.roster.value?.any {
+                com.henry.dalapp.agent.groupConversation(it.id) == draft.target
+            } != true) return false
+            SystemDestination.HOST -> {
+                val owner = HostedId.parse(draft.target) ?: return false
+                val host = fleet.devices.value.values.singleOrNull { it.paired && it.serverId == owner.server } ?: return false
+                if (host.assistants.none { it.id == owner.assistant }) return false
             }
-        } else null
-        // Local text and files already have a live editor. Only deferred UI work needs a ticket.
-        if (localDraft == null || draft.action != "compose") {
-            if (!systemDraftInbox.offer(draft)) return false
         }
-        localDraft?.insert(draft.text)
-        if (localDraft != null && draft.files.isNotEmpty()) {
-            addComposerAttachments(localDraft, draft.files)
-        }
-        return true
+        return systemDraftInbox.offer(draft)
     }
 
     private fun persistDraft(snapshot: LocalDraft) {
@@ -281,7 +278,7 @@ class LocalChat(
             catch (e: Exception) { restored.value = false }
         }
     }
-    private val deleting = mutableSetOf<String>()
+    private var deleting by mutableStateOf(emptySet<String>())
     val removals = ChatRemovalQueue()
     // Main-confined. Each operation is published before its first suspension and removed only
     // when cleanup finishes. Switching pages merely changes which stream we collect.
@@ -378,16 +375,7 @@ class LocalChat(
         }
     }.stateIn(scope, SharingStarted.Eagerly, null)
 
-    private val mediaFlow = combine(speech.speakingId, session.jumpToMessage, ::Pair)
-
-    private val metaFlow = combine(
-        translatingId,
-        messages.error,
-        session.draftInsertion,
-        mediaFlow,
-    ) { translating, error, draft, media ->
-        MetaSlice(translating, error, draft, media)
-    }
+    private val metaFlow = combine(translatingId, messages.error, speech.speakingId, ::MetaSlice)
 
     val uiState: StateFlow<ChatUiState> = combine(
         settings,
@@ -414,8 +402,7 @@ class LocalChat(
             translatingMessageId = meta.translatingId,
             errorBanner = meta.errorBanner,
             workspaceStatus = repo.workspaceStatusFor(data.selection.currentConversation),
-            draftInsertion = meta.draftInsertion?.takeIf { it.owner == id },
-            media = MediaUiState(editor(id), meta.media.first, meta.media.second),
+            media = MediaUiState(editor(id), meta.speakingId),
         ).withRuntime(data.runtime)
     }.combine(combine(contextWithUsage, contextInputs, ::Pair)) { state, (reading, current) ->
         state.copy(contextUsage = reading?.forState(state, current) ?: ContextUsage.Pending)
@@ -474,38 +461,43 @@ class LocalChat(
         }
     }
 
-    suspend fun openRecord(id: String, openJournal: (String) -> Unit): Boolean {
-        if (restored.filterNotNull().first() != true || id in deleting) return false
-        val record = repo.getConversation(id) ?: return false
-        if (record.isAssistant) selectConversation(id) else {
+    enum class RecordOpen { OPENED, MISSING, SUPERSEDED }
+
+    suspend fun openRecord(id: String, current: () -> Boolean, onChat: () -> Unit, onJournal: (String) -> Unit): RecordOpen {
+        val ready = restored.filterNotNull().first()
+        val record = if (ready && id !in deleting) repo.getConversation(id) else null
+        // A superseded lookup is not a missing conversation. Check before mutating the active editor.
+        if (!current()) return RecordOpen.SUPERSEDED
+        if (record == null || id in deleting) return RecordOpen.MISSING
+        if (record.isAssistant) {
+            selectConversation(id)
+            onChat()
+        } else {
             speech.cancelInput()
             speech.stop()
             readingPositions.openLatest = id
-            openJournal(id)
+            onJournal(id)
         }
-        return true
+        return RecordOpen.OPENED
     }
 
     fun isSelected(id: String): Boolean = activeConvId.value == id
 
     fun selectConversation(id: String) {
-        session.jumpToMessage.value = null
-        readingPositions.openLatest = id
+        readingPositions.openLatest = null
         switchTo(id)
     }
-    suspend fun createAssistant(name: String, identity: String, soul: String) {
+    suspend fun createAssistant(name: String, identity: String, soul: String): String {
         check(restored.value == true)
         val release = checkNotNull(generation.tryAcquireChatOperation("create:${java.util.UUID.randomUUID()}"))
         try {
-            val id = repo.createAssistant(name, identity, soul)
-            selectConversation(id)
+            return repo.createAssistant(name, identity, soul)
         } finally { release() }
     }
 
     private fun switchTo(id: String) {
         if (activeConvId.value != id) {
             messages.error.value = null
-            session.jumpToMessage.value = null
             speech.cancelInput()
             speech.stop()
         }
@@ -524,7 +516,7 @@ class LocalChat(
         readingPositions.forget(id)
     }
 
-    fun deleteConversation(id: String) {
+    fun deleteConversation(id: String, onDeleted: () -> Unit) {
         if (cannotDelete(id)) {
             messages.toast("请等当前操作完成，或先回到对话停止生成")
             return
@@ -539,17 +531,19 @@ class LocalChat(
                 session.conversations.value.firstOrNull { it.id == id } != conversation ||
                 cannotDelete(id) || (current?.imports ?: 0) > 0) {
                 messages.toast("对话有新内容或操作，已保留")
-            } else commitConversationRemoval(id)
+            } else commitConversationRemoval(id, onDeleted)
         }
     }
 
-    private fun commitConversationRemoval(id: String) {
+    private fun commitConversationRemoval(id: String, onDeleted: () -> Unit) {
         if (cannotDelete(id)) return
         val release = generation.tryAcquireChatOperation(id) ?: return messages.toast("正在处理其他操作，已保留对话。")
-        deleting.add(id)
+        deleting += id
         scope.launch {
             try {
                 repo.deleteConversation(id)
+                discardPendingDrafts(id)
+                onDeleted()
                 com.henry.dalapp.feature.chat.browser.BrowserHost.forget(id)
                 val fallback = repo.ensureAssistant()
                 if (activeConvId.value == id) selectConversation(fallback)
@@ -561,19 +555,13 @@ class LocalChat(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                messages.error("未能完成删除，请检查对话列表后重试。")
+                messages.toast("未能完成删除，请检查对话列表后重试。")
             } finally {
-                deleting.remove(id)
+                deleting -= id
                 release()
             }
         }
     }
-
-    suspend fun reconcileAssistantSidebar(hosted: List<com.henry.dalapp.host.HostedId>) =
-        repo.reconcileAssistantSidebar(hosted)
-
-    suspend fun moveAssistantInSidebar(id: String, upward: Boolean, visible: List<String>) =
-        repo.moveAssistantInSidebar(id, upward, visible)
 
     fun selectPresetForCurrent(preset: ModelPreset) {
         val owner = currentState()?.currentConversation?.takeIf { it.isAssistant }?.id ?: return
@@ -680,9 +668,9 @@ class LocalChat(
             validateQuickAuthorization()
             val checkpoint = marker?.let { DalappRepository.PendingSummary(it, history) }
             if (quick == null) {
-                val id = repo.saveQuestion(owner, enriched, preset.id, checkpoint)
-                draft.saved()
-                id
+                withContext(NonCancellable) {
+                    repo.saveQuestion(owner, enriched, preset.id, checkpoint).also { draft.saved() }
+                }
             } else {
                 // Once committed, report saved even if the original broadcast or panel went away.
                 withContext(NonCancellable) {
@@ -744,7 +732,7 @@ class LocalChat(
     ): Job? {
         val state = currentState() ?: return null
         val owner = state.currentConversation?.takeIf { it.isAssistant }?.id ?: return null
-        if (owner != draft.owner) return null
+        if (owner != draft.owner || draft.saving || draft.imports != 0) return null
         if (busy(owner)) {
             messages.toast("这位助手正在处理任务，请稍后再发送。")
             return null
@@ -768,7 +756,6 @@ class LocalChat(
         }
         if (sendingDraft) removals.commitAttachments(draft)
         if (replacement == null) {
-            session.jumpToMessage.value = null
             readingPositions.openLatest = owner
         }
         val turn = ChatRun(owner, topic)
@@ -1156,12 +1143,6 @@ class LocalChat(
 
     @Synchronized private fun requestSetup(window: String, name: String) =
         setupWindow == window && setupRequest.compareAndSet(null, window to name)
-
-    /** Puts text in a phone assistant's input box for the owner to review; never sends it. */
-    fun prefillDraft(assistantId: String, text: String) {
-        check(com.henry.dalapp.host.HostedId.parse(assistantId) == null)
-        editor(assistantId).insert(text)
-    }
 
     private suspend fun delegationTargets(id: String?): List<DelegationTarget<ConversationSummary>> {
         val hosted = id?.let { HostedId.parse(it) }
@@ -1797,30 +1778,35 @@ class LocalChat(
         if (editors[target.owner] === target && !target.saving && spoken.isNotBlank()) target.insert(spoken)
     }
 
-    fun finishPicking(target: ChatDraft, uris: List<Uri>) {
-        if (editors[target.owner] === target) addComposerAttachments(target, uris)
+    internal fun canImportInto(draft: ChatDraft): Boolean {
+        val owner = draft.owner ?: return false
+        return editors[owner] === draft && owner !in deleting && !draft.saving && draft.imports == 0
     }
 
-    private fun addComposerAttachments(draft: ChatDraft, uris: List<Uri>) {
-        if (draft.saving || uris.isEmpty()) return
-        draft.imports++
-        scope.launch {
-            try {
-                for (uri in uris) {
-                    try {
-                        val att = attachmentImporter.import(uri)
-                        if (editors[draft.owner] === draft) draft.add(att)
-                        else attachmentImporter.discard(att)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        draft.error = "有附件未能添加，请检查选中的文件后再发送。"
-                    }
-                }
-            } finally {
-                draft.imports--
-            }
+    internal suspend fun importInto(draft: ChatDraft, item: SystemDraft): DraftImportResult {
+        val owner = item.target
+        if (editors[owner] !== draft || !systemDraftInbox.isHead(item) || item.action != "compose") {
+            return DraftImportResult.Obsolete
         }
+        if (!canImportInto(draft)) return DraftImportResult.Wait
+        draft.imports++
+        try {
+            return item.importOnPhone(repo, attachmentImporter) { files ->
+                if (!systemDraftInbox.isHead(item)) return@importOnPhone false
+                removals.commitAttachments(draft)
+                draft.saving = true
+                try {
+                    writers[owner]?.join()
+                    if (editors[owner] !== draft || owner in deleting || !systemDraftInbox.isHead(item)) {
+                        return@importOnPhone false
+                    }
+                    val next = draft.append(item, files)
+                    repo.saveDraft(next, item.id)
+                    draft.committed(next)
+                    true
+                } finally { draft.saving = false }
+            }
+        } finally { draft.imports-- }
     }
 
     fun removeComposerAttachment(draft: ChatDraft, id: String) {
@@ -1850,22 +1836,6 @@ class LocalChat(
 
     suspend fun searchMessages(query: String, ownerId: String?): List<MessageSearchHit> = repo.searchMessages(query, ownerId)
 
-    fun openSearchHit(hit: MessageSearchHit) {
-        readingPositions.openLatest = null
-        switchTo(hit.conversationId)
-        session.jumpToMessage.value = hit.messageId
-    }
-
-    fun consumeJumpTarget() {
-        session.jumpToMessage.value = null
-    }
-
-    fun consumeDraftInsertion(target: ChatDraft) {
-        val current = session.draftInsertion.value ?: return
-        if (current.owner != target.owner || editors[current.owner] !== target || target.saving) return
-        if (session.draftInsertion.compareAndSet(current, null)) target.insert(current.text)
-    }
-
     private data class DataSlice(
         val settings: AppSettings,
         val selection: ChatSession.Selection,
@@ -1877,7 +1847,6 @@ class LocalChat(
     private data class MetaSlice(
         val translatingId: String?,
         val errorBanner: String?,
-        val draftInsertion: ChatSession.DraftInsertion?,
-        val media: Pair<String?, String?>,
+        val speakingId: String?,
     )
 }

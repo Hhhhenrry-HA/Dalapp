@@ -16,11 +16,14 @@ import com.henry.dalapp.speech.SystemSpeechPlayback
 import com.henry.dalapp.storage.AttachmentStore
 import com.henry.dalapp.storage.GROUP_DRAFT_FILE_PREFIX
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.file.Files
 import java.util.Locale
-import java.util.UUID
 
 /** 把系统选择器返回的 content:// 复制进应用自有附件目录，消息只引用自有副本。 */
 class AttachmentImporter(
@@ -29,50 +32,47 @@ class AttachmentImporter(
 ) {
     suspend fun import(uri: Uri): MessageAttachment = import(uri, "att_")
 
-    /** A distinct prefix lets storage reclaim interrupted group copies without touching other media. */
-    suspend fun importGroupDraft(uri: Uri): MessageAttachment = import(uri, GROUP_DRAFT_FILE_PREFIX)
+    /** Incomplete phone and group selections are reclaimed at storage startup, never by age. */
+    suspend fun importDraft(uri: Uri): MessageAttachment = import(uri, GROUP_DRAFT_FILE_PREFIX)
 
-    private suspend fun import(uri: Uri, prefix: String): MessageAttachment = withContext(Dispatchers.IO) {
-        val displayName = queryDisplayName(uri) ?: "attachment"
-        val mime = resolver.getType(uri) ?: "application/octet-stream"
-        val ext = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val kind = attachmentKind(displayName, mime)
-        val safeExt = ext.filter { it.isLetterOrDigit() }.take(10)
-        val target = File(store.root, "$prefix${UUID.randomUUID().toString().take(12)}${if (safeExt.isNotEmpty()) ".$safeExt" else ""}")
-        val input = resolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")
-        var copied = 0L
+    private suspend fun import(uri: Uri, prefix: String): MessageAttachment {
+        var target: File? = null
         try {
-            input.use { ins ->
-                target.outputStream().use { out ->
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        val n = ins.read(buf)
-                        if (n < 0) break
-                        copied += n
-                        require(copied <= MessageAttachment.MAX_BYTES) {
-                            "文件超过 ${MessageAttachment.MAX_BYTES / 1024 / 1024} MB，无法作为附件发送"
+            return withContext(Dispatchers.IO) {
+                val displayName = queryDisplayName(uri) ?: "attachment"
+                val mime = resolver.getType(uri) ?: "application/octet-stream"
+                val ext = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                val safeExt = ext.filter { it.isLetterOrDigit() }.take(10)
+                val suffix = if (safeExt.isNotEmpty()) ".$safeExt" else ""
+                val input = resolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")
+                var copied = 0L
+                input.use { ins ->
+                    val file = File.createTempFile(prefix, suffix, store.root).also { target = it }
+                    file.outputStream().use { out ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = ins.read(buf)
+                            if (n < 0) break
+                            copied += n
+                            require(copied <= MessageAttachment.MAX_BYTES) {
+                                "文件超过 ${MessageAttachment.MAX_BYTES / 1024 / 1024} MB，无法作为附件发送"
+                            }
+                            out.write(buf, 0, n)
                         }
-                        out.write(buf, 0, n)
                     }
                 }
+                MessageAttachment(name = displayName, mimeType = mime, localPath = checkNotNull(target).absolutePath,
+                    kind = attachmentKind(displayName, mime), sizeBytes = copied)
             }
-        } catch (e: Exception) {
-            target.delete()
-            throw e
+        } catch (failure: Throwable) {
+            // withContext can discard the result after the copy succeeded but before the caller resumed.
+            withContext(NonCancellable + Dispatchers.IO) {
+                try { target?.let { Files.deleteIfExists(it.toPath()) } }
+                catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+            }
+            throw failure
         }
-        MessageAttachment(
-            name = displayName,
-            mimeType = mime,
-            localPath = target.absolutePath,
-            kind = kind,
-            sizeBytes = copied,
-        )
-    }
-
-    /** 未发送就移除的附件立即删除副本；已发送附件随消息保留。 */
-    suspend fun discard(attachment: MessageAttachment) = withContext(Dispatchers.IO) {
-        store.resolveOwned(attachment.localPath)?.delete()
-        Unit
     }
 
     private fun queryDisplayName(uri: Uri): String? =

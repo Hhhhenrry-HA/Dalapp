@@ -4,6 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +36,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -45,54 +48,66 @@ import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
 
 @Composable
-internal fun BrowserWindow(owner: String?, content: @Composable () -> Unit) {
-    if (owner == null || !remember { BrowserHost.supported() }) {
+internal fun BrowserWindow(
+    chat: BrowserChat?,
+    label: @Composable (String) -> String? = { null },
+    content: @Composable () -> Unit,
+) {
+    if (chat == null || !remember { BrowserHost.supported() }) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface, content = content)
         return
     }
-    val shown = BrowserHost.shown(owner)
+    val shown = BrowserHost.shown(chat)
     Box(Modifier.fillMaxSize()) {
         Surface(Modifier.fillMaxSize().then(if (shown != null) Modifier.clearAndSetSemantics { hideFromAccessibility() }
             else Modifier), color = MaterialTheme.colorScheme.surface, content = content)
-        key(owner) { BrowserOverlay(owner, shown) }
+        key(chat) { BrowserOverlay(chat, shown, shown?.let { label(it.owner) }) }
     }
 }
 
 @Composable
-private fun BrowserOverlay(owner: String, page: BrowserPage?) {
+private fun BrowserOverlay(chat: BrowserChat, page: BrowserPage?, requester: String?) {
     val uploads = remember { BrowserUploads() }
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uploads.selected(context, it) }
     DisposableEffect(uploads) { onDispose { uploads.cancel() } }
     val request = uploads.request
-    if (request != null) {
+    if (request != null && request.page === page) {
         LaunchedEffect(request) { uploads.startPicker(request) { picker.launch(arrayOf("*/*")) } }
         if (request.selected != null) AlertDialog(
             onDismissRequest = { uploads.cancel() },
             title = { Text(BrowserCopy.upload) },
-            text = { Text(BrowserCopy.uploadTo(request.origin)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (requester != null) Text(requester, style = MaterialTheme.typography.titleSmall)
+                    Text(BrowserCopy.uploadTo(request.origin))
+                }
+            },
             confirmButton = { TextButton(onClick = { uploads.approve(request) }) { Text(BrowserCopy.upload) } },
             dismissButton = { TextButton(onClick = { uploads.cancel() }) { Text(BrowserCopy.cancel) } },
         )
     }
     var toolbarHeight by remember { mutableIntStateOf(0) }
-    if (page != null) Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface))
+    if (page != null) Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {}
+    val surface = MaterialTheme.colorScheme.surface.copy(alpha = 1f).toArgb()
     AndroidView(
-        factory = { BrowserViewport(it, owner, uploads) },
-        modifier = Modifier.fillMaxSize().zIndex(if (page == null) -1f else 1f),
+        factory = { BrowserViewport(it, chat, uploads) },
+        modifier = Modifier.fillMaxSize().zIndex(if (page == null) -1f else 1f)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)),
         update = { viewport ->
+            viewport.backdrop = surface
             viewport.toolbarHeight = toolbarHeight
             viewport.update(page)
         },
     )
     if (page != null) {
         BackHandler { BrowserHost.hide(page) }
-        BrowserToolbar(page, Modifier.zIndex(2f).onSizeChanged { toolbarHeight = it.height })
+        BrowserToolbar(page, requester, Modifier.zIndex(2f).onSizeChanged { toolbarHeight = it.height })
     }
 }
 
 @Composable
-private fun BrowserToolbar(page: BrowserPage, modifier: Modifier) {
+private fun BrowserToolbar(page: BrowserPage, requester: String?, modifier: Modifier) {
     var origin by remember(page) { mutableStateOf<String?>(null) }
     LaunchedEffect(page) {
         while (BrowserHost.alive(page.view)) {
@@ -101,7 +116,9 @@ private fun BrowserToolbar(page: BrowserPage, modifier: Modifier) {
         }
     }
     Column(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
-        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))) {
+        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
+        if (requester != null) Text(requester, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Text(origin ?: if (page.local) BrowserCopy.localPage else BrowserCopy.page,
             Modifier.padding(horizontal = 16.dp, vertical = 4.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (page.rendered.blockedNavigations > 0) {
@@ -129,28 +146,43 @@ private fun BrowserToolbar(page: BrowserPage, modifier: Modifier) {
 }
 
 @Composable
-internal fun BrowserEntry(owner: String, onEnter: () -> Unit) {
+internal fun BrowserEntry(chat: BrowserChat, onEnter: () -> Unit, label: @Composable (String) -> String? = { null }) {
     if (!remember { BrowserHost.supported() }) return
-    val pages = BrowserHost.pages(owner)
+    val pages = BrowserHost.pages(chat)
     if (pages.isEmpty()) return
-    val pending = pages.firstOrNull { it.control != null && !it.human }
-    var menu by remember(owner) { mutableStateOf(false) }
+    val pending = pages.filter { it.control != null && !it.human }
+    var menu by remember(chat) { mutableStateOf(false) }
     Box {
         TextButton(onClick = {
             onEnter()
-            if (pending != null) BrowserHost.show(pending) else menu = true
-        }) { Text(if (pending != null) BrowserCopy.requested else BrowserCopy.entry) }
+            if (pages.size == 1 && pending.isNotEmpty()) BrowserHost.show(pages.first()) else menu = true
+        }) { Text(if (pending.isNotEmpty()) BrowserCopy.requested else BrowserCopy.entry) }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            pages.forEachIndexed { index, page ->
-                DropdownMenuItem(text = { Text(BrowserCopy.viewPage(index + 1)) }, onClick = {
+            for ((runId, tabs) in pages.groupBy { it.runId }) {
+                val owner = tabs.first().owner
+                val requester = label(owner)
+                tabs.forEachIndexed { index, page ->
+                    val title = BrowserCopy.viewPage(index + 1)
+                    val origin = page.view.url?.siteOrigin()
+                    DropdownMenuItem(text = {
+                        Column {
+                            if (requester != null) Text(requester, style = MaterialTheme.typography.labelMedium)
+                            Text(if (page in pending) "$title · ${BrowserCopy.requested}" else title)
+                            if (origin != null) Text(origin, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }, onClick = {
+                        menu = false
+                        BrowserHost.show(page)
+                    })
+                }
+                if (tabs.size > 1) DropdownMenuItem(text = {
+                    Column {
+                        if (requester != null) Text(requester, style = MaterialTheme.typography.labelMedium)
+                        Text(BrowserCopy.closeAll)
+                    }
+                }, onClick = {
                     menu = false
-                    BrowserHost.show(page)
-                })
-            }
-            if (pages.size > 1 && pages.all { it.runId == pages.first().runId }) {
-                DropdownMenuItem(text = { Text(BrowserCopy.closeAll) }, onClick = {
-                    menu = false
-                    BrowserHost.closeRunPages(owner, pages.first().runId)
+                    BrowserHost.closeRunPages(owner, runId)
                 })
             }
         }

@@ -9,6 +9,11 @@ object WorkspacePath {
     fun hasDrivePrefix(path: String) = drive.containsMatchIn(path)
     fun isUtf8(path: String) = Charsets.UTF_8.newEncoder().canEncode(path)
 
+    fun deliverySegments(path: String): List<String>? {
+        if (path.length !in 1..4096 || path.any(Char::isISOControl)) return null
+        return segments(path)?.takeIf { parts -> parts.size <= 64 && parts.all { it.encodeToByteArray().size <= 255 } }
+    }
+
     /** A public path never names the root or a transaction's private files. */
     fun segments(path: String): List<String>? {
         if ('\\' in path || '\u0000' in path || hasDrivePrefix(path) || !isUtf8(path)) return null

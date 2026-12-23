@@ -2,30 +2,28 @@ package com.henry.dalapp.agent
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.*
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 private class McpFailure(message: String) : IOException(message)
-
 private val MCP_JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+private const val MAX_RESPONSE = 2L * 1024 * 1024
 
 @Serializable
 data class McpServerConfig(
@@ -47,169 +45,178 @@ data class McpToolDescriptor(
     val qualifiedName: String,
     val description: String,
     val inputSchema: JsonObject,
-)
+) {
+    fun definition() = ToolDefinition(name = qualifiedName, description = description, parametersSchema = inputSchema, readOnly = false)
+}
 
-/**
- * 100% 自主干净的标准 MCP 客户端（JSON-RPC 2.0 over Streamable HTTP + SSE 响应解析）。
- * 零第三方 fork 依赖：复用 OkHttp 完成 initialize -> notifications/initialized -> tools/list -> tools/call。
- */
+const val MCP_HTTP_PREFIX = "mcp__"
+const val MCP_SSH_PREFIX = "mcp_ssh__"
+fun isMcpTool(name: String) = name.startsWith(MCP_HTTP_PREFIX) || name.startsWith(MCP_SSH_PREFIX)
+
+/** Display names are not identities. Keep routing stable through truncation, equal slugs and catalog reordering. */
+private fun qualifiedToolName(prefix: String, id: String, name: String, remote: String): String {
+    val key = "${id.length}:$id$remote".encodeToByteArray().sha256().take(16)
+    val service = McpHttpClient.slugify(name).take(12)
+    val action = remote.replace(Regex("[^A-Za-z0-9_-]"), "_")
+    return "$prefix${service}__$action".take(64 - key.length - 2) + "__$key"
+}
+
+/** Both transports expose the same service-supplied schema and receipt. */
+fun mcpDescriptors(id: String, name: String, tools: JsonArray, prefix: String = MCP_HTTP_PREFIX): List<McpToolDescriptor> {
+    val names = mutableSetOf<String>()
+    return tools.map { item ->
+        val obj = item.jsonObject
+        val remote = obj["name"]?.jsonPrimitive?.takeIf { it.isString }?.content.orEmpty()
+        require(McpEndpoint.validName(remote) && names.add(remote))
+        val description = obj["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        McpToolDescriptor(id, name, remote, qualifiedToolName(prefix, id, name, remote), "[MCP:$name] $description".trim(),
+            obj["inputSchema"]?.jsonObject ?: buildJsonObject { put("type", "object") })
+    }
+}
+
+fun mcpReceipt(server: String, remoteName: String, result: JsonObject): ToolExecutionResult {
+    val isError = result["isError"]?.jsonPrimitive?.booleanOrNull == true
+    val blocks = result["content"]?.jsonArray
+    require(isError || blocks != null || result["structuredContent"] is JsonObject)
+    val text = blocks?.mapNotNull { block ->
+        val obj = block.jsonObject
+        obj["text"]?.jsonPrimitive?.contentOrNull ?: obj["data"]?.jsonPrimitive?.contentOrNull
+    }?.joinToString("\n").orEmpty()
+    return ToolExecutionResult(
+        status = if (isError) ToolOutcomeStatus.FAILED else ToolOutcomeStatus.SUCCEEDED,
+        contentJson = buildJsonObject {
+            put("ok", !isError)
+            put("server", server)
+            put("tool", remoteName)
+            if (!isError && text.isNotBlank()) put("content", text.take(40_000))
+            else if (!isError) put("raw", result)
+        }.toString(),
+        summary = "MCP $server/$remoteName",
+    )
+}
+
+/** Streamable HTTP, including text/event-stream responses to POST. No legacy GET endpoint discovery. */
 class McpHttpClient(
     httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .build(),
+        .connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS).callTimeout(65, TimeUnit.SECONDS).build(),
 ) {
-    private val httpClient = httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
-    private val idCounter = AtomicInteger(1)
-    private val sessionIds = LinkedHashMap<String, String>()
+    private val httpClient = httpClient.newBuilder().followRedirects(false).followSslRedirects(false)
+        .retryOnConnectionFailure(false).build()
+    private val ids = AtomicInteger(1)
+    private class Session(val server: McpServerConfig, var token: String? = null, var version: String? = null)
+    private val sessions = ConcurrentHashMap<String, Session>()
 
-    suspend fun discoverTools(server: McpServerConfig): List<McpToolDescriptor> = mcpOperation {
-        initializeSession(server)
-        val result = rpcCall(
-            server = server,
-            method = "tools/list",
-            params = buildJsonObject {},
-        )
-        val toolsArr = result["tools"]?.jsonArray ?: JsonArray(emptyList())
-        val slug = slugify(server.name)
-        toolsArr.mapNotNull { elem ->
-            val obj = elem.jsonObject
-            val remoteName = obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val desc = obj["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val schema = obj["inputSchema"]?.jsonObject ?: buildJsonObject { put("type", JsonPrimitive("object")) }
-            McpToolDescriptor(
-                serverId = server.id,
-                serverName = server.name,
-                remoteName = remoteName,
-                qualifiedName = "mcp__${slug}__${remoteName}",
-                description = "[MCP:${server.name}] $desc".trim(),
-                inputSchema = schema,
-            )
-        }
+    fun forget(id: String) { sessions.remove(id) }
+
+    suspend fun discoverTools(server: McpServerConfig, retain: Boolean = true): List<McpToolDescriptor> = mcpOperation {
+        val session = start(server)
+        val result = post(session, "tools/list", buildJsonObject {})
+        val tools = mcpDescriptors(server.id, server.name, result.getValue("tools").jsonArray)
+        if (retain) sessions[server.id] = session
+        tools
     }
 
-    suspend fun callTool(
-        server: McpServerConfig,
-        remoteName: String,
-        arguments: JsonObject,
-    ): ToolExecutionResult = mcpOperation {
-        if (!sessionIds.containsKey(server.id)) {
-            try {
-                initializeSession(server)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: McpFailure) {
-                // Some legacy servers accept tool calls without a session.
+    suspend fun callTool(server: McpServerConfig, remoteName: String, arguments: JsonObject): ToolExecutionResult = mcpOperation {
+        val session = sessions[server.id]?.takeIf { it.server == server } ?: start(server)
+        val result = post(session, "tools/call", buildJsonObject {
+            put("name", remoteName)
+            put("arguments", arguments)
+        })
+        mcpReceipt(server.name, remoteName, result)
+    }
+
+    /** Prepare only a public target. Each host revalidates the live grant after any approval wait. */
+    fun toAgentTool(server: McpServerConfig, descriptor: McpToolDescriptor, admit: suspend () -> Boolean): AgentTool = object : AgentTool {
+        override val definition = descriptor.definition()
+        override suspend fun prepare(arguments: JsonObject): PreparedTool {
+            val target = buildJsonObject {
+                put("server", server.name)
+                put("host", checkNotNull(McpEndpoint.host(server.url)))
+                put("tool", descriptor.remoteName)
+            }
+            return PreparedTool(target) { execute(arguments) }
+        }
+
+        override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+            currentCoroutineContext().ensureActive()
+            if (server.id != descriptor.serverId || !server.enabled || !admit()) {
+                return ToolExecutionResult(ToolOutcomeStatus.FAILED, """{"ok":false}""")
+            }
+            return try { callTool(server, descriptor.remoteName, arguments) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                ToolExecutionResult(ToolOutcomeStatus.UNCONFIRMED, """{"ok":false,"status":"unconfirmed"}""")
             }
         }
-        val result = rpcCall(
-            server = server,
-            method = "tools/call",
-            params = buildJsonObject {
-                put("name", JsonPrimitive(remoteName))
-                put("arguments", arguments)
-            },
-        )
-        val isError = result["isError"]?.jsonPrimitive?.booleanOrNull == true
-        val contentBlocks = result["content"]?.jsonArray
-        val textSummary = contentBlocks?.mapNotNull { block ->
-            val obj = block.jsonObject
-            obj["text"]?.jsonPrimitive?.contentOrNull
-                ?: obj["data"]?.jsonPrimitive?.contentOrNull
-        }?.joinToString("\n").orEmpty()
-
-        ToolExecutionResult(
-            status = if (isError) ToolOutcomeStatus.FAILED else ToolOutcomeStatus.SUCCEEDED,
-            contentJson = buildJsonObject {
-                put("ok", JsonPrimitive(!isError))
-                put("server", JsonPrimitive(server.name))
-                put("tool", JsonPrimitive(remoteName))
-                if (!isError && textSummary.isNotBlank()) {
-                    put("content", JsonPrimitive(textSummary.take(40_000)))
-                } else if (!isError) {
-                    put("raw", result)
-                }
-            }.toString(),
-            summary = "MCP ${server.name}/$remoteName",
-        )
     }
 
-    fun toAgentTool(server: McpServerConfig, descriptor: McpToolDescriptor): AgentTool = object : AgentTool {
-        override val definition = ToolDefinition(
-            name = descriptor.qualifiedName,
-            description = descriptor.description,
-            parametersSchema = descriptor.inputSchema,
-            readOnly = false,
-        )
-
-        override suspend fun execute(arguments: JsonObject): ToolExecutionResult =
-            callTool(server, descriptor.remoteName, arguments)
+    private suspend fun start(server: McpServerConfig): Session {
+        if (!McpEndpoint.valid(server)) throw McpFailure("请检查 MCP 服务地址和请求头")
+        val session = Session(server.copy(headers = server.headers.toMap()))
+        val initialized = post(session, "initialize", buildJsonObject {
+            put("protocolVersion", "2025-03-26")
+            putJsonObject("capabilities") {}
+            putJsonObject("clientInfo") { put("name", "Dalapp"); put("version", "0.2.0") }
+        })
+        session.version = initialized["protocolVersion"]?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it in setOf("2025-03-26", "2025-06-18", "2025-11-25") }
+            ?: throw McpFailure("服务未确认支持的 MCP 协议版本，请检查端点")
+        post(session, "notifications/initialized", null)
+        return session
     }
 
-    private suspend fun initializeSession(server: McpServerConfig) {
-        rpcCall(
-            server = server,
-            method = "initialize",
-            params = buildJsonObject {
-                put("protocolVersion", JsonPrimitive("2025-03-26"))
-                put("capabilities", buildJsonObject {})
-                put(
-                    "clientInfo",
-                    buildJsonObject {
-                        put("name", JsonPrimitive("Dalapp"))
-                        put("version", JsonPrimitive("0.2.0"))
-                    },
-                )
-            },
-        )
-        // Best-effort initialized notification
-        runCatching {
-            val payload = buildJsonObject {
-                put("jsonrpc", JsonPrimitive("2.0"))
-                put("method", JsonPrimitive("notifications/initialized"))
-            }.toString()
-            val req = buildPostRequest(server, payload)
-            httpClient.newCall(req).execute().close()
-        }
-    }
-
-    private suspend fun rpcCall(
-        server: McpServerConfig,
-        method: String,
-        params: JsonObject,
-    ): JsonObject {
-        val reqId = idCounter.getAndIncrement()
-        val payload = buildJsonObject {
-            put("jsonrpc", JsonPrimitive("2.0"))
-            put("id", JsonPrimitive(reqId))
-            put("method", JsonPrimitive(method))
-            put("params", params)
+    private suspend fun post(session: Session, method: String, params: JsonObject?): JsonObject {
+        val id = params?.let { ids.getAndIncrement() }
+        val body = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("method", method)
+            if (id != null) put("id", id)
+            if (params != null) put("params", params)
         }.toString()
-
-        val httpReq = buildPostRequest(server, payload)
-        httpClient.newCall(httpReq).execute().use { resp ->
-            if (!resp.isSuccessful) throw McpFailure("MCP HTTP ${resp.code} ($method)")
-            resp.header("Mcp-Session-Id")?.takeIf { it.isNotBlank() }?.let { sid ->
-                sessionIds[server.id] = sid
-            }
-            val contentType = resp.header("Content-Type").orEmpty().lowercase()
-            val jsonObj = parseRpcResponseBody(resp.body.string(), contentType)
-            if (jsonObj["error"] is JsonObject) throw McpFailure("MCP RPC error ($method)")
-            return jsonObj["result"]?.jsonObject ?: buildJsonObject {}
-        }
-    }
-
-    private fun buildPostRequest(server: McpServerConfig, body: String): Request {
-        val builder = Request.Builder()
-            .url(server.url.trim())
-            .post(body.toRequestBody(MCP_JSON_MEDIA))
+        val builder = Request.Builder().url(session.server.url).post(body.toRequestBody(MCP_JSON_MEDIA))
             .header("Accept", "application/json, text/event-stream")
-        sessionIds[server.id]?.let { sid -> builder.header("Mcp-Session-Id", sid) }
-        for ((k, v) in server.headers) {
-            if (k.isNotBlank()) builder.header(k.trim(), v.trim())
+        session.token?.let { builder.header("Mcp-Session-Id", it) }
+        session.version?.let { builder.header("MCP-Protocol-Version", it) }
+        for ((key, value) in session.server.headers) builder.header(key, value)
+        val call = httpClient.newCall(builder.build())
+        return suspendCancellableCoroutine { pending ->
+            pending.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = pending.resumeWith(Result.failure(e))
+                override fun onResponse(call: Call, response: Response) {
+                    pending.resumeWith(runCatching { response.use { resp ->
+                        if (!resp.isSuccessful) throw McpFailure("MCP HTTP ${resp.code} ($method)")
+                        if (id == null) return@use buildJsonObject {}
+                        if (method == "initialize") {
+                            session.token = resp.header("Mcp-Session-Id")?.also { token ->
+                                require(token.length in 1..1024 && token.all { it in '!'..'~' })
+                            }
+                        }
+                        val type = resp.header("Content-Type").orEmpty().lowercase()
+                        val source = resp.body.source()
+                        val rpc = if (type.startsWith("text/event-stream")) {
+                            var remaining = MAX_RESPONSE
+                            readEvents(id) {
+                                if (source.exhausted()) null else {
+                                    val end = source.indexOf('\n'.code.toByte(), 0L, remaining)
+                                    if (end < 0) throw McpFailure("MCP 事件过大或不完整")
+                                    remaining -= end + 1
+                                    source.readUtf8(end + 1).removeSuffix("\n").removeSuffix("\r")
+                                }
+                            }
+                        } else {
+                            if (source.request(MAX_RESPONSE + 1)) throw McpFailure("MCP 响应过大")
+                            parseRpcResponseBody(source.readUtf8(), type)
+                        }
+                        require(rpc["jsonrpc"] == JsonPrimitive("2.0") && rpc["id"] == JsonPrimitive(id))
+                        if (rpc["error"] != null) throw McpFailure("MCP RPC error ($method)")
+                        rpc["result"] as? JsonObject ?: throw McpFailure("MCP 服务未返回结果")
+                    } })
+                }
+            })
         }
-        return builder.build()
     }
 
     private suspend fun <T> mcpOperation(block: suspend () -> T): T = withContext(Dispatchers.IO) {
@@ -223,10 +230,8 @@ class McpHttpClient(
             throw McpFailure("MCP TLS connection failed")
         } catch (_: IOException) {
             throw McpFailure("MCP connection failed")
-        } catch (_: IllegalArgumentException) {
-            throw McpFailure("Invalid MCP configuration or response")
-        } catch (_: IllegalStateException) {
-            throw McpFailure("Invalid MCP configuration or response")
+        } catch (_: Exception) {
+            throw McpFailure("请检查 MCP 配置和服务响应。需要 Streamable HTTP 端点。")
         }
     }
 
@@ -235,25 +240,24 @@ class McpHttpClient(
             name.lowercase().replace(Regex("""[^a-z0-9]+"""), "_").trim('_').ifBlank { "server" }
 
         internal fun parseRpcResponseBody(rawText: String, contentType: String): JsonObject {
-            val trimmed = rawText.trim()
-            if (trimmed.isEmpty()) return buildJsonObject {}
-            if (contentType.contains("text/event-stream") || trimmed.startsWith("event:") || trimmed.startsWith("data:")) {
-                val dataLines = trimmed.lineSequence()
-                    .filter { it.startsWith("data:") }
-                    .map { it.removePrefix("data:").trim() }
-                    .filter { it.isNotEmpty() && it != "[DONE]" }
-                    .toList()
-                // Return the last JSON-RPC object with result or error
-                for (candidate in dataLines.asReversed()) {
-                    val elem: JsonElement? = runCatching { AgentJson.parseToJsonElement(candidate) }.getOrNull()
-                    if (elem is JsonObject && (elem.containsKey("result") || elem.containsKey("error"))) {
-                        return elem
+            if (!contentType.contains("text/event-stream")) return AgentJson.parseToJsonElement(rawText).jsonObject
+            val lines = rawText.lineSequence().iterator()
+            return readEvents(null) { if (lines.hasNext()) lines.next() else null }
+        }
+
+        private fun readEvents(id: Int?, next: () -> String?): JsonObject {
+            val data = StringBuilder()
+            while (true) {
+                val line = next()
+                if (line.isNullOrEmpty()) {
+                    if (data.isNotEmpty()) {
+                        val obj = AgentJson.parseToJsonElement(data.toString()).jsonObject
+                        if ((id == null || obj["id"] == JsonPrimitive(id)) && ("result" in obj || "error" in obj)) return obj
+                        data.clear()
                     }
-                }
-                val first = dataLines.lastOrNull()?.let { runCatching { AgentJson.parseToJsonElement(it).jsonObject }.getOrNull() }
-                return first ?: buildJsonObject {}
+                    if (line == null) throw McpFailure("MCP 事件流未返回对应结果")
+                } else if (line.startsWith("data:")) data.appendLine(line.drop(5).trimStart())
             }
-            return AgentJson.parseToJsonElement(trimmed).jsonObject
         }
     }
 }

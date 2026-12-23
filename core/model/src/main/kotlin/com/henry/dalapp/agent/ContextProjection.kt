@@ -15,6 +15,7 @@ data class InputProjection(val tokens: Int, val source: InputSource = InputSourc
 
 /** Optional per-turn tool: its presence changes the estimate, not the reusable history identity. */
 const val TURN_ATTACHMENT_TOOL_NAME = "read_turn_attachment"
+const val IMPORT_ATTACHMENT_TOOL_NAME = "import_attachment"
 
 /** Local and hosted chats share one calibration rule. Never price a different request with an old receipt. */
 object ContextProjection {
@@ -58,8 +59,10 @@ object ContextProjection {
         append(AgentJson.encodeToString(request.preset.copy(apiKey = "", updatedAt = 0L, reasoningLevel = request.reasoningLevel)))
         append(request.systemPrompt)
         if (request.preset.supportsTools) {
-            // Both estimates include their real tool sets. Only the attachment tool may come and go between turns.
-            append(AgentJson.encodeToString(request.tools.filterNot { it.name == TURN_ATTACHMENT_TOOL_NAME }))
+            // The attachment tools come and go together with the current input.
+            append(AgentJson.encodeToString(request.tools.filterNot {
+                it.name == TURN_ATTACHMENT_TOOL_NAME || it.name == IMPORT_ATTACHMENT_TOOL_NAME
+            }))
         }
         for (record in HistoryProjector.activeSlice(prefix, request.preset)) {
             append(AgentJson.encodeToString(record.copy(translation = null, usage = null)))

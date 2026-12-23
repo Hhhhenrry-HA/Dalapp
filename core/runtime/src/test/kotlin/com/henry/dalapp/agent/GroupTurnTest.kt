@@ -78,8 +78,13 @@ class GroupTurnTest {
             assertEquals(ToolOutcomeStatus.FAILED, tool.execute(args(id)).status)
         }
         assertTrue(tool.concludesTurn)
-        assertEquals(ToolOutcomeStatus.SUCCEEDED, tool.execute(args(server.id)).status)
-        assertEquals(GroupOutput("Review", listOf(server.id), trigger.id), turn.result(emptyList()))
+        val pending = tool.prepare(args(server.id))
+        val expected = GroupOutput("Review", listOf(server.id), trigger.id)
+        assertEquals(expected, AgentJson.decodeFromJsonElement<GroupOutput>(checkNotNull(pending.preview)))
+        val fallback = AgentMessage(role = MessageRole.ASSISTANT, content = "No relay")
+        assertTrue(turn.result(listOf(fallback)).mentions.isEmpty())
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, pending().status)
+        assertEquals(expected, turn.result(emptyList()))
         assertEquals(ToolOutcomeStatus.FAILED, tool.execute(args(server.id)).status)
     }
 

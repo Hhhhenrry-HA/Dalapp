@@ -9,9 +9,10 @@ import android.view.inputmethod.InputMethodManager
 import kotlin.math.min
 
 /** One Android window container; every page retains its requested physical pixel size. */
-internal class BrowserViewport(context: Context, val owner: String, val uploads: BrowserUploads) : ViewGroup(context) {
+internal class BrowserViewport(context: Context, val chat: BrowserChat, val uploads: BrowserUploads) : ViewGroup(context) {
     private val pages = mutableListOf<BrowserPage>()
     private var shown: BrowserPage? = null
+    var backdrop: Int = android.graphics.Color.BLACK
     var toolbarHeight: Int = 0
         set(value) {
             if (field == value) return
@@ -74,10 +75,11 @@ internal class BrowserViewport(context: Context, val owner: String, val uploads:
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) = pages.forEach(::layoutPage)
 
     override fun dispatchDraw(canvas: Canvas) {
-        // In chat mode the opaque chat is drawn above this ViewGroup. Keep all WebViews attached
-        // and visible so their compositing callbacks can still run; when popped out, draw only the selected page.
+        // Peer loads and captures still need compositing callbacks while another page is in front.
         val selected = shown
-        if (selected == null) super.dispatchDraw(canvas) else drawChild(canvas, selected.view, drawingTime)
+        for (page in pages) if (page !== selected) drawChild(canvas, page.view, drawingTime)
+        canvas.drawColor(backdrop)
+        if (selected != null) drawChild(canvas, selected.view, drawingTime)
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {

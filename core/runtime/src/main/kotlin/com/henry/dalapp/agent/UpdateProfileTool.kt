@@ -1,84 +1,82 @@
 package com.henry.dalapp.agent
 
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
+import kotlinx.serialization.json.*
 
-/** Each run starts with the same snapshot as its system prompt. Editing another field in
- * a later step may build on a successful save, never on an unseen edit from another screen. */
+/** The approval card and the write both refer to this turn's prepared, normalized values. */
 class UpdateProfileTool(
     initial: ResidentProfile,
+    canEditUser: Boolean = true,
     private val replace: suspend (ResidentProfile, ResidentProfile) -> Boolean,
 ) : AgentTool {
     private var observed = initial
-    override val definition get() = DEFINITION
+    private val fields = if (canEditUser) allFields else allFields - USER
+    override val definition = ToolDefinition(
+        name = TOOL_NAME,
+        description = "Propose permanent profile changes for the owner's approval. Your name, IDENTITY and SOUL belong to you across conversations. " +
+            "Supply complete replacements for changed fields only. Empty text clears a field other than the name. " +
+            "Use memory files for evolving facts and notes. Returns ok on save, approved=false on decline or error on failure. The next turn starts with the saved profile.",
+        parametersSchema = buildJsonObject {
+            put("type", "object")
+            put("properties", buildJsonObject {
+                for ((key, hint) in fields) putJsonObject(key) {
+                    put("type", "string"); put("description", hint)
+                    if (key != NAME) put("maxLength", ResidentProfile.MAX_FIELD_LENGTH)
+                }
+            })
+            put("additionalProperties", false)
+        },
+        readOnly = false,
+    )
 
-    // Like a saved skill these changes affect future conversations, even in automatic mode.
     override fun requiresApproval(mode: ApprovalMode) = true
     override suspend fun execute(arguments: JsonObject) = prepare(arguments).invoke()
 
     override suspend fun prepare(arguments: JsonObject): PreparedTool {
         if (arguments.isEmpty() || arguments.any { (key, value) ->
-                key !in fields || value !is JsonPrimitive || !value.isString
-            }) return PreparedTool(failure("Provide at least one profile field as text."))
+                key !in fields || value !is JsonPrimitive || !value.isString || value.content.length > ResidentProfile.MAX_FIELD_LENGTH
+            }) return PreparedTool(failure("Provide one or more available profile fields as text within the field limits."))
+        val before = observed
         fun text(key: String) = (arguments[key] as? JsonPrimitive)?.content?.ifBlank { "" }
         val name = text(NAME)?.trim()
-        if (name != null && !ResidentProfile.validName(name)) {
-            return PreparedTool(failure(fields.getValue(NAME)))
+        if (name != null && !ResidentProfile.validEditedName(name, before.name)) return PreparedTool(failure(fields.getValue(NAME)))
+        val next = ResidentProfile(name ?: before.name, text(IDENTITY) ?: before.identity,
+            text(SOUL) ?: before.soul, text(USER) ?: before.user)
+        val changed = buildMap<String, Pair<String, String>> {
+            fun field(key: String, old: String, new: String) { if (old != new) put(key, old to new) }
+            field(NAME, before.name, next.name)
+            field(IDENTITY, before.identity, next.identity)
+            field(SOUL, before.soul, next.soul)
+            field(USER, before.user, next.user)
         }
-        val before = observed
-        val next = ResidentProfile(
-            name = name ?: before.name,
-            identity = text(IDENTITY) ?: before.identity,
-            soul = text(SOUL) ?: before.soul,
-            user = text(USER) ?: before.user,
-        )
-        val changes = buildJsonObject {
-            if (next.name != before.name) put(NAME, next.name)
-            if (next.identity != before.identity) put(IDENTITY, next.identity)
-            if (next.soul != before.soul) put(SOUL, next.soul)
-            if (next.user != before.user) put(USER, next.user)
+        if (changed.isEmpty()) return PreparedTool(failure("The proposed fields already match your profile."))
+        val preview = buildJsonObject {
+            putJsonObject(BEFORE) { for ((key, values) in changed) put(key, values.first) }
+            for ((key, values) in changed) put(key, values.second)
         }
-        if (changes.isEmpty()) return PreparedTool(failure("The proposed fields already match the profile for this turn."))
-        return PreparedTool(changes) {
+        return PreparedTool(preview) {
             if (replace(before, next)) {
                 observed = next
                 ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, buildJsonObject { put("ok", true) }.toString())
-            } else failure("The profile changed during this turn. No changes were saved. Ask the user to review the latest profile.")
+            } else failure("The profile could not be saved.")
         }
     }
 
     private fun failure(reason: String) = ToolExecutionResult(ToolOutcomeStatus.FAILED, buildJsonObject {
-        put("ok", false)
-        put("error", reason)
+        put("ok", false); put("error", reason)
     }.toString())
 
     companion object {
         const val TOOL_NAME = "update_profile"
+        const val BEFORE = "before"
         const val NAME = "name"
         const val IDENTITY = "identity"
         const val SOUL = "soul"
         const val USER = "user"
-        private val fields = mapOf(
-            NAME to "Assistant display name, one nonempty line up to ${ResidentProfile.MAX_NAME_LENGTH} characters.",
-            IDENTITY to "Assistant identity or role, separate from the name.",
-            SOUL to "Assistant personality and communication style.",
-            USER to "The user profile (USER), shared by the user's phone assistants.",
-        )
-        private val DEFINITION = ToolDefinition(
-            name = TOOL_NAME,
-            description = "When the user asks to change your name, IDENTITY, SOUL or the USER profile, propose new text for their approval. " +
-                "Supply the complete new text of each changed field, preserving unrelated details. Omitted fields stay unchanged; an empty string clears a text field. " +
-                "Evolving facts and notes belong in memory files. Returns ok on save, approved=false when the user declines, or error on failure. Saved fields take effect from the next turn.",
-            parametersSchema = buildJsonObject {
-                put("type", "object")
-                put("properties", buildJsonObject {
-                    for ((key, hint) in fields) put(key, buildJsonObject { put("type", "string"); put("description", hint) })
-                })
-                put("additionalProperties", false)
-            },
-            readOnly = false,
+        private val allFields = mapOf(
+            NAME to "Display name, one nonempty line up to ${ResidentProfile.DISPLAY_NAME_UNITS} units. ASCII characters count as one, others as two.",
+            IDENTITY to "Your identity or role, separate from your name.",
+            SOUL to "Your personality and communication style.",
+            USER to "The owner's shared profile (USER). Saved on the phone and synced to authorized devices.",
         )
     }
 }

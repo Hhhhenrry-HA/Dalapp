@@ -6,6 +6,9 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupProfile
 import com.henry.dalapp.agent.GroupHistory
+import com.henry.dalapp.agent.GroupInput
+import com.henry.dalapp.agent.GroupTurn
+import com.henry.dalapp.agent.isGroupFileSnapshot
 import com.henry.dalapp.agent.isValid
 import com.henry.dalapp.agent.GroupThread
 import com.henry.dalapp.agent.GroupWork
@@ -17,8 +20,8 @@ import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.host.HostFileChunk
 import com.henry.dalapp.host.HostFileRequest
 import com.henry.dalapp.host.copyTo
-import com.henry.dalapp.host.hostedMediaExtension
-import com.henry.dalapp.host.isGroupMediaDescriptor
+import com.henry.dalapp.host.hostedAttachmentExtension
+import com.henry.dalapp.host.validGroupMedia
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -184,15 +187,17 @@ class GroupStore internal constructor(
     suspend fun publishHosted(run: PendingGroupRun, event: GroupEvent, fetch: suspend (HostFileRequest) -> HostFileChunk) =
         withContext(Dispatchers.IO) {
             require(!run.stopping && event.id == run.runId && event.sender?.id == run.memberId && event.triggerId == run.triggerId)
-            require(event.attachments.all { it.isGroupMediaDescriptor() } &&
-                event.attachments.distinctBy { it.id }.size == event.attachments.size)
+            require(HostedId.parse(run.memberId) != null && validGroupId(run.runId) && event.attachments.validGroupMedia())
+            if (event.attachments.isNotEmpty()) writes.withLock { check(run in readPending()) }
             val staged = mutableListOf<File>()
             try {
                 val files = event.attachments.map { descriptor ->
                     currentCoroutineContext().ensureActive()
-                    val file = File.createTempFile("group-${run.runId}_", ".${descriptor.hostedMediaExtension()}", attachments.root)
+                    val suffix = checkNotNull(descriptor.hostedAttachmentExtension())
+                    val file = File.createTempFile("group-${run.runId}_", ".$suffix", attachments.root)
                     staged.add(file)
-                    file.outputStream().use { HostFileRequest(attachmentId = descriptor.id).copyTo(it, descriptor.sizeBytes, fetch) }
+                    val request = HostFileRequest(attachmentId = descriptor.id, groupRunId = run.runId)
+                    file.outputStream().use { request.copyTo(it, descriptor.sizeBytes, fetch) }
                     descriptor.copy(localPath = file.absolutePath)
                 }
                 writes.withLock {
@@ -243,6 +248,7 @@ class GroupStore internal constructor(
         }
         require(event.sender == null && event.profile == null && event.text == expected.text.trim() &&
             event.attachments == expected.attachments)
+        if (event.remoteAttachmentRecipients.isNotEmpty()) require(com.henry.dalapp.host.HostUpload.accepts(event.attachments))
         db.withTransaction {
             appendLocked(id, event)
             dao.deleteById(journal)
@@ -263,7 +269,12 @@ class GroupStore internal constructor(
         val prefix = history ?: requireEvents(journal)
         val committed = event.copy(attachments = normalize(event.attachments))
         prefix.firstOrNull { it.id == event.id }?.let { prior ->
-            require(prior == committed) { "Group event ID already used" }
+            // Reconnection replays progress from the start. Keep the name and device recorded
+            // at publication, even if a later roster update renamed the same member.
+            val replay = if (prior.progress && prior.sender?.id == committed.sender?.id) {
+                committed.copy(sender = prior.sender)
+            } else committed
+            require(prior == replay) { "Group event ID already used" }
             return
         }
         val ledger = GroupHistory()
@@ -289,11 +300,12 @@ class GroupStore internal constructor(
         if (!ownsJournal(journal)) null else GroupThread(id, readEvents(journal))
     }
 
-    suspend fun work(id: String, memberId: String): List<GroupWork> = writes.withLock {
+    suspend fun work(id: String, memberId: String): List<GroupWork> = writes.withLock { workLocked(id, memberId) }
+
+    private suspend fun workLocked(id: String, memberId: String) =
         readWork(workJournal(id, memberId)).groupBy({ it.after }, { it.message }).map { (after, records) ->
             GroupWork(after, records)
         }
-    }
 
     suspend fun record(id: String, memberId: String, after: String, message: AgentMessage,
                        localRun: PendingGroupRun? = null): com.henry.dalapp.agent.GroupProgress? = writes.withLock {
@@ -327,9 +339,16 @@ class GroupStore internal constructor(
     suspend fun publishLocal(run: PendingGroupRun, event: GroupEvent) = writes.withLock {
         require(HostedId.parse(run.memberId) == null && !run.stopping && run.runId == event.id &&
             run.memberId == event.sender?.id && run.triggerId == event.triggerId)
+        val history = requireEvents(publicJournal(run.groupId))
+        if (event.attachments.isNotEmpty()) {
+            check(run in readPending())
+            val turn = GroupTurn(GroupInput(GroupThread(run.groupId, history), run.memberId, run.triggerId))
+            val committed = turn.recoverMedia(workLocked(run.groupId, run.memberId))?.attachments
+            require(normalize(event.attachments) == committed)
+            for (file in event.attachments) if (file.isGroupFileSnapshot()) checkNotNull(attachments.ownedGroupFile(file))
+        }
         db.withTransaction {
-            if (event.attachments.isNotEmpty()) check(run in readPending())
-            appendLocked(run.groupId, event)
+            appendLocked(run.groupId, event, history)
             dao.deleteMessages(PENDING, listOf(PENDING + run.runId))
         }
     }

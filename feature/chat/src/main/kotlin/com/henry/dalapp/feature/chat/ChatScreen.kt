@@ -125,7 +125,9 @@ import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.env.LOCAL_WORKSPACE_ID
 import com.henry.dalapp.env.ToolNames
 import com.henry.dalapp.media.GallerySaver
+import com.henry.dalapp.feature.chat.browser.BrowserChat
 import com.henry.dalapp.feature.chat.browser.BrowserEntry
+import com.henry.dalapp.feature.chat.browser.BrowserHost
 import com.henry.dalapp.feature.chat.browser.BrowserWindow
 import com.henry.dalapp.ui.components.DalappSpacing
 import kotlinx.coroutines.delay
@@ -221,6 +223,7 @@ fun ChatScreen(
     }
     val canDelete = isAssistant && !state.isGenerating && !state.saving && !state.isCompacting
     val canSubmit = canDelete && !scheduledElsewhere && state.activePreset != null
+    val referenceProduct: ((String) -> Unit)? = if (canSubmit && draft.owner == conversation.id && !draft.saving) draft::insert else null
     val latestReplaceable = remember(state.messages) { com.henry.dalapp.storage.latestReplaceableQuestion(state.messages)?.id }
     val canTranslate = isAssistant && state.activePreset != null && state.translatingMessageId == null
     var regenerate by remember(draft) { mutableStateOf<AgentMessage?>(null) }
@@ -315,7 +318,8 @@ fun ChatScreen(
         onSearchLanded = onConsumeJumpTarget,
     )
 
-    BrowserWindow(owner = conversation.id.takeIf { isAssistant }) {
+    val browserChat = BrowserChat.Private(conversation.id)
+    BrowserWindow(browserChat.takeIf { isAssistant }) {
         BoxWithConstraints(
             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
             contentAlignment = Alignment.TopCenter,
@@ -358,7 +362,7 @@ fun ChatScreen(
                     )
                 }
 
-                if (isAssistant) BrowserEntry(conversation.id, leaveEditing)
+                if (isAssistant) BrowserEntry(browserChat, leaveEditing)
 
                 // 正文区分配剩余高度，错误提示不会把输入坞挤出视窗。
                 Column(Modifier.weight(1f).fillMaxWidth()) {
@@ -451,7 +455,7 @@ fun ChatScreen(
                                             retry = state.retry.takeIf { msg.isStreaming },
                                             toolContent = {
                                                 val projected = remember(activity) { DelegationActivity(activity) }
-                                                projected.otherTools?.let { ToolActivityBar(it, saveImage, state.workspaceStatus?.rootPath) }
+                                                projected.otherTools?.let { ToolActivityBar(it, saveImage, state.workspaceStatus?.rootPath, referenceProduct) }
                                                 if (projected.cards.isNotEmpty() && projected.otherTools != null) Spacer(Modifier.height(8.dp))
                                                 DelegationCards(projected.cards, delegationSnapshot,
                                                     onOpenRecipient = { id -> leaveEditing(); onOpenConversation(id) }, onSaveImage = saveImage)
@@ -502,6 +506,7 @@ fun ChatScreen(
                                             activity = requireNotNull(activity),
                                             workspaceRoot = state.workspaceStatus?.rootPath,
                                             onSaveImage = saveImage,
+                                            onReference = referenceProduct,
                                         )
                                     }
                                   }
@@ -520,10 +525,15 @@ fun ChatScreen(
                     state.pendingApproval?.let { approval -> key(conversation.id) {
                         ToolApprovalInlineCard(
                             approvalKey = approval, call = approval.call, preview = approval.preview,
-                            compact = compactHeight,
+                            compact = compactHeight, autoShow = BrowserHost.shown(browserChat) == null,
                             onOpenDetails = leaveEditing,
                             onApprove = { leaveEditing(); onResolveApproval(approval, true) },
                             onDecline = { leaveEditing(); onResolveApproval(approval, false) },
+                            onRememberSite = {
+                                leaveEditing()
+                                approval.rememberBrowserSite = true
+                                onResolveApproval(approval, true)
+                            },
                         )
                     } }
                 }
@@ -832,10 +842,11 @@ internal fun UserBubble(
     ) {
         val hasText = message.content.isNotBlank()
         if (message.attachments.isNotEmpty()) {
-            val attachmentTap = if (!hasText && (canBranch || canDelete)) {
-                Modifier.clickable(onClickLabel = stringResource(R.string.chat_message_actions), onClick = onToggleActions)
-            } else Modifier
-            Box(attachmentTap) { ChatAttachments(message.attachments, alignEnd = source == null) }
+            ChatAttachments(
+                message.attachments,
+                alignEnd = source == null,
+                onLongClick = if (!hasText && (canBranch || canDelete)) onToggleActions else null,
+            )
             if (hasText) Spacer(Modifier.height(6.dp))
         }
         if (hasText) {
@@ -1038,6 +1049,18 @@ internal fun NoticeBanner(
     }
 }
 
+@Composable
+internal fun ApprovalReviewButton(title: String, requester: String?, onClick: () -> Unit) {
+    FilledTonalButton(onClick = onClick, modifier = Modifier.heightIn(min = ChatTouchTarget)) {
+        Column {
+            Text(stringResource(R.string.tool_file_waiting, title), maxLines = if (requester == null) 2 else 1,
+                overflow = TextOverflow.Ellipsis)
+            if (requester != null) Text(requester, style = MaterialTheme.typography.labelMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
 /** Both hosts present the exact prepared action; only the host owns the approval response. */
 @Composable
 internal fun ToolApprovalInlineCard(
@@ -1049,6 +1072,10 @@ internal fun ToolApprovalInlineCard(
     onOpenDetails: () -> Unit,
     onApprove: () -> Unit,
     onDecline: () -> Unit,
+    requester: String? = null,
+    onRememberSite: (() -> Unit)? = null,
+    autoShow: Boolean = true,
+    groupMembers: List<com.henry.dalapp.agent.GroupMember> = emptyList(),
 ) {
     val args = remember(call) { call.argumentsJson.toolJson() }
     val memory = memoryScope(call.name, args, preview)
@@ -1057,20 +1084,56 @@ internal fun ToolApprovalInlineCard(
         stringResource(R.string.tool_workspace_unrecorded)
     } else null
     val action = toolAction(call.name, memory)
-    val proposal = remember(call) { skillProposal(call) }
-    val profile = preview?.takeIf { call.name == UpdateProfileTool.TOOL_NAME }
+    val proposal = remember(call) {
+        if (call.name == com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME && args != null)
+            com.henry.dalapp.agent.SkillProposal.parse(args)?.document else null
+    }
+    val profile = remember(call.name, preview) {
+        if (call.name == UpdateProfileTool.TOOL_NAME) profileChangePreview(preview) else null
+    }
     val delegation = (preview ?: args)?.takeIf { call.name == DELEGATE_TASK_TOOL }
     val file = remember(call, args, preview) { args?.let { fileApprovalPreview(call.name, it, preview) } }
     val shell = call.name == ToolNames.SHELL
     val title = when {
-        proposal != null -> stringResource(if (proposal.update) R.string.skill_confirm_update else R.string.skill_confirm_new, proposal.name)
+        proposal != null -> stringResource(if (proposal.enabled) R.string.skill_confirm_update else R.string.skill_confirm_new, proposal.name)
         delegation?.text("targetName") != null -> stringResource(R.string.assistant_delegate_confirm_title, delegation.text("targetName").orEmpty())
         workspaceLabel != null -> stringResource(R.string.tool_action_workspace, action, workspaceLabel)
         else -> action
     }
     val browser = preview?.takeIf { com.henry.dalapp.feature.chat.browser.BrowserOp.named(call.name) != null }
     val detail = when {
+        call.name == com.henry.dalapp.agent.GROUP_REPLY && preview != null -> {
+            val recipients = mutableListOf<String>()
+            for (id in preview.strings("mentions")) {
+                val member = groupMembers.singleOrNull { it.id == id } ?: continue
+                recipients += stringResource(R.string.group_mention_chip, member.approvalLabel(groupMembers))
+            }
+            stringResource(R.string.group_confirm_mentions, recipients.joinToString("、"), preview.text("text").orEmpty())
+        }
+        call.name == ToolNames.PRESENT && groupMembers.isNotEmpty() && preview != null ->
+            stringResource(R.string.group_confirm_present, preview.text("path").orEmpty(), preview.number("sizeBytes") ?: 0)
+        call.name == com.henry.dalapp.agent.LIST_CONVERSATIONS -> stringResource(R.string.group_confirm_history_list)
+        call.name == com.henry.dalapp.agent.READ_MESSAGES || call.name == com.henry.dalapp.agent.SEARCH_MESSAGES ->
+            stringResource(R.string.group_confirm_history, preview?.text("sourceTitle").orEmpty()) +
+                args?.text("query")?.let { "\n" + stringResource(R.string.group_confirm_history_query, it) }.orEmpty()
         browser != null -> com.henry.dalapp.feature.chat.browser.browserApproval(args, browser)
+        call.name.startsWith(com.henry.dalapp.agent.MCP_HTTP_PREFIX) && preview != null ->
+            stringResource(R.string.tool_mcp_destination, preview.text("server").orEmpty(), preview.text("host").orEmpty(),
+                preview.text("tool").orEmpty()) + "\n\n" + call.argumentsJson
+        call.name.startsWith(com.henry.dalapp.agent.MCP_SSH_PREFIX) && preview != null ->
+            listOfNotNull(preview.text("summary"), call.argumentsJson).joinToString("\n\n")
+        call.name == "workspace_runtime" && preview != null ->
+            listOfNotNull(preview.text("summary"), preview.text("command")).joinToString("\n\n").ifBlank { call.argumentsJson }
+        call.name == "run_javascript" && args != null -> listOfNotNull(
+            args.text("input")?.let { stringResource(R.string.tool_script_input, it) },
+            args.text("output")?.let { stringResource(R.string.tool_script_output, it) },
+            args.text("code"),
+        ).joinToString("\n\n")
+        call.name == com.henry.dalapp.agent.IMPORT_ATTACHMENT_TOOL_NAME && preview != null ->
+            stringResource(R.string.tool_copy_detail, preview.text("name").orEmpty(), preview.text("path").orEmpty())
+        call.name == ToolNames.EDIT_OFFICE && preview != null && args != null ->
+            stringResource(R.string.tool_edit_detail, preview.text("source").orEmpty(), preview.text("path").orEmpty()) +
+                "\n\n" + officeEditReview(args)
         call.name == com.henry.dalapp.tasks.SCHEDULE_TASK && preview != null -> taskChangePreview(preview)
         delegation != null -> listOfNotNull(
             when (delegation.text("approval")) {
@@ -1083,9 +1146,14 @@ internal fun ToolApprovalInlineCard(
             delegation.text("title")?.let { stringResource(R.string.assistant_delegate_confirm_task, it) },
             delegation.text("task"),
         ).joinToString("\n\n")
-        profile != null -> stringResource(R.string.tool_profile_confirm) + "\n\n" + profileChangesText(profile)
+        profile != null -> when {
+            profile.isEmpty() -> stringResource(R.string.tool_profile_unavailable)
+            preview?.containsKey(UpdateProfileTool.USER) == true -> stringResource(R.string.tool_profile_confirm) +
+                "\n" + stringResource(R.string.tool_profile_shared)
+            else -> stringResource(R.string.tool_profile_confirm)
+        }
         proposal != null -> {
-            val effect = stringResource(if (proposal.update) R.string.skill_confirm_keep else R.string.skill_confirm_off)
+            val effect = stringResource(if (proposal.enabled) R.string.skill_confirm_keep else R.string.skill_confirm_off)
             "$effect\n${proposal.id} · ${proposal.description}\n\n${proposal.body}"
         }
         file != null -> {
@@ -1113,15 +1181,16 @@ internal fun ToolApprovalInlineCard(
         shell && args != null -> shellRequestText(args, preview)
         else -> call.argumentsJson
     }
-    val hasFullRequest = browser != null || file != null || (shell && args != null)
+    val workRequest = call.name == "run_javascript" || call.name == ToolNames.EDIT_OFFICE ||
+        call.name == "workspace_runtime" || com.henry.dalapp.agent.isMcpTool(call.name)
+    val hasFullRequest = workRequest || browser != null || file != null || (shell && args != null) ||
+        call.name == com.henry.dalapp.agent.READ_MESSAGES || call.name == com.henry.dalapp.agent.SEARCH_MESSAGES
     val remoteReview = hostedTarget != null || target != null && target.id != LOCAL_WORKSPACE_ID
-    val reviewInDialog = browser != null || delegation != null || proposal != null || profile != null || remoteReview || call.name == com.henry.dalapp.tasks.SCHEDULE_TASK
-    var showDetails by remember(approvalKey) { mutableStateOf(reviewInDialog) }
+    val reviewInDialog = workRequest || browser != null || delegation != null || proposal != null || profile != null || remoteReview || call.name == com.henry.dalapp.tasks.SCHEDULE_TASK
+    var showDetails by remember(approvalKey) { mutableStateOf(autoShow && reviewInDialog) }
     var rawRequest by remember(approvalKey, showDetails) { mutableStateOf(false) }
     if (compact || reviewInDialog) {
-        FilledTonalButton(onClick = { onOpenDetails(); showDetails = true }, modifier = Modifier.heightIn(min = ChatTouchTarget)) {
-            Text(stringResource(R.string.tool_file_waiting, title), maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
+        ApprovalReviewButton(title, requester) { onOpenDetails(); showDetails = true }
     } else {
         Column(Modifier.fillMaxWidth()) {
             ToolApprovalCard(title, detail, onApprove, onDecline, modifier = Modifier)
@@ -1133,28 +1202,25 @@ internal fun ToolApprovalInlineCard(
     if (showDetails) {
         AlertDialog(
             onDismissRequest = { showDetails = false },
-            title = { Text(if (remoteReview && delegation == null) action else title) },
+            title = { Text(if (remoteReview && delegation == null && proposal == null) action else title) },
             text = {
-                if (!hasFullRequest || args == null) {
-                    Column(Modifier.verticalScroll(rememberScrollState())) {
-                        if (remoteReview && workspaceLabel != null) Text(workspaceLabel)
-                        Text(detail)
-                    }
-                } else {
-                    Column {
+                Column {
+                    if (hasFullRequest && args != null) {
                         TextButton(onClick = { rawRequest = !rawRequest }) {
                             Text(stringResource(if (rawRequest) R.string.tool_formatted else R.string.tool_raw))
                         }
-                        SelectionContainer {
-                            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                if (remoteReview && workspaceLabel != null) Text(workspaceLabel, fontWeight = FontWeight.SemiBold)
-                                if (rawRequest) Text(call.argumentsJson)
-                                else {
-                                    Text(detail)
-                                    if (file != null) {
-                                        fileRequestText(call.name, args, includePaths = false)
-                                            ?.takeIf { it.isNotBlank() }?.let { Text(it) }
-                                    }
+                    }
+                    SelectionContainer {
+                        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (requester != null) Text(requester, style = MaterialTheme.typography.titleSmall)
+                            if (remoteReview && workspaceLabel != null) Text(workspaceLabel, fontWeight = FontWeight.SemiBold)
+                            if (rawRequest) Text(call.argumentsJson)
+                            else {
+                                Text(detail)
+                                profile?.forEach { change -> ProfileChangeReview(change) }
+                                if (file != null && args != null) {
+                                    fileRequestText(call.name, args, includePaths = false)
+                                        ?.takeIf { it.isNotBlank() }?.let { Text(it) }
                                 }
                             }
                         }
@@ -1162,20 +1228,34 @@ internal fun ToolApprovalInlineCard(
                 }
             },
             confirmButton = {
-                val origin = browser?.text("rememberOrigin")
-                if (approvalKey is PendingApproval && origin != null) {
-                    Column(horizontalAlignment = Alignment.End) {
-                        Button(onClick = { showDetails = false; onApprove() }) { Text("允许一次") }
-                        TextButton(onClick = {
-                            showDetails = false
-                            approvalKey.rememberBrowserSite = true
-                            onApprove()
-                        }) { Text(stringResource(R.string.browser_always_allow)) }
+                Column(horizontalAlignment = Alignment.End) {
+                    Button(enabled = profile?.isEmpty() != true, onClick = { showDetails = false; onApprove() }) { Text("允许一次") }
+                    if (onRememberSite != null && browser?.text("rememberOrigin") != null) {
+                        TextButton(onClick = { showDetails = false; onRememberSite() }) {
+                            Text(stringResource(R.string.browser_always_allow))
+                        }
                     }
-                } else Button(onClick = { showDetails = false; onApprove() }) { Text("允许一次") }
+                }
             },
             dismissButton = { TextButton(onClick = { showDetails = false; onDecline() }) { Text("拒绝") } },
         )
+    }
+}
+
+@Composable
+private fun ProfileChangeReview(change: ProfileChange) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(change.label), style = MaterialTheme.typography.titleSmall)
+        Text(stringResource(R.string.tool_profile_before), style = MaterialTheme.typography.labelMedium)
+        Text(change.before.ifBlank { stringResource(R.string.tool_profile_empty) },
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(stringResource(R.string.tool_profile_after), style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary)
+        Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            if (change.after.isBlank()) Text(stringResource(R.string.tool_profile_clear), Modifier.padding(8.dp),
+                color = MaterialTheme.colorScheme.error)
+            else Text(change.after, Modifier.padding(8.dp))
+        }
     }
 }
 

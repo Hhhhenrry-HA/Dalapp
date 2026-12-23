@@ -194,7 +194,10 @@ class CommandSessionTest {
     @Test fun `a reported timeout blocks both final text and delivery in either batch order`() = runBlocking {
         val launch = ToolCall("start", ToolNames.SHELL, """{"command":"report"}""")
         val delivery = ToolCall("answer", DeliverResponseProtocol.DELIVER_RESPONSE_TOOL, """{"body":"done"}""")
-        for (calls in listOf(listOf(launch), listOf(launch, delivery), listOf(delivery, launch))) {
+        val present = ToolCall("present", ToolNames.PRESENT, """{"path":"report.txt"}""")
+        val workspace = LocalDirectoryWorkspace(temp.newFolder().apply { resolve("report.txt").writeText("draft") })
+        for (calls in listOf(listOf(launch), listOf(launch, delivery), listOf(delivery, launch),
+            listOf(present, launch), listOf(launch, present))) {
             CommandSession().use { session ->
                 val shell = object : ShellExecutionPort {
                     override suspend fun prepareCommand(command: String, relativeWorkingDir: String, timeoutMs: Long) =
@@ -202,6 +205,7 @@ class CommandSessionTest {
                     override suspend fun openInteractiveTerminal(cols: Int, rows: Int) = error("Unexpected terminal")
                 }
                 val registry = ToolRegistry(createCommandTools(shell, session) +
+                    WorkProductTools(workspace, session, null, null).tools() +
                     createDeliverResponseTools(DeliverResponseConfig(enabled = true)))
                 var rounds = 0
                 val adapter = object : LlmAdapter {
@@ -228,6 +232,11 @@ class CommandSessionTest {
                 assertEquals(calls.map { it.id }, receipts.map { it.toolCallId })
                 assertEquals(ToolOutcomeStatus.UNCONFIRMED, receipts.single { it.toolCallId == launch.id }.toolStatus)
                 if (delivery in calls) assertEquals(ToolOutcomeStatus.FAILED, receipts.single { it.toolCallId == delivery.id }.toolStatus)
+                if (present in calls) {
+                    val refused = receipts.single { it.toolCallId == present.id }
+                    assertEquals(ToolOutcomeStatus.FAILED, refused.toolStatus)
+                    assertTrue(localWorkspaceOutputs(refused).isEmpty())
+                }
             }
         }
     }

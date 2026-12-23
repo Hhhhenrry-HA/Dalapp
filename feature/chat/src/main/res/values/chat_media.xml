@@ -5,11 +5,10 @@
     <string name="chat_media_play">播放语音</string>
     <string name="chat_media_pause">暂停语音</string>
     <string name="chat_media_resume">继续播放语音</string>
-    <string name="chat_media_progress">语音播放进度</string>
-    <string name="chat_media_error">无法播放这条语音，点击播放重试。</string>
+    <string name="chat_media_error">无法播放，点击重试</string>
     <string name="chat_media_show_text">查看原文</string>
     <string name="chat_media_hide_text">收起原文</string>
-    <string name="chat_media_save_share">保存或分享</string>
+    <string name="chat_media_save_share">另存或分享</string>
     <string name="chat_media_loading">正在加载图片…</string>
     <string name="chat_media_retry">无法加载图片，重试</string>
     <string name="chat_media_read">朗读</string>

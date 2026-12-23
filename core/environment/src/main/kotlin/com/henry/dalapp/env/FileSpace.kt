@@ -50,29 +50,19 @@ internal interface FileBackend : FileAccess {
     suspend fun copyMode(from: String, to: String) {}
 }
 
-internal fun checkReadSize(size: Long) {
-    if (size !in 0..MessageAttachment.MAX_BYTES) throw IOException("File exceeds ${MessageAttachment.MAX_BYTES} bytes")
+internal fun checkReadSize(size: Long, limit: Long = MessageAttachment.MAX_BYTES) {
+    if (size !in 0..limit) throw IOException("File exceeds $limit bytes")
 }
 
-internal fun checkReadSnapshot(size: Long, expectedSize: Long?) {
-    checkReadSize(size)
+internal fun checkReadSnapshot(size: Long, expectedSize: Long?, limit: Long = MessageAttachment.MAX_BYTES) {
+    checkReadSize(size, limit)
     if (expectedSize != null && size != expectedSize) throw IOException("File size changed during lookup")
 }
 
 internal fun InputStream.readFileBytes(expectedSize: Long? = null): ByteArray {
     if (expectedSize != null) {
         checkReadSize(expectedSize)
-        val bytes = ByteArray(expectedSize.toInt())
-        var offset = 0
-        while (offset < bytes.size) {
-            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
-            val count = read(bytes, offset, minOf(16 * 1024, bytes.size - offset))
-            if (count < 0) break
-            offset += count
-        }
-        // Check EOF without buffering bytes beyond the reservation, including when the size was zero.
-        if (offset != bytes.size || read() != -1) throw IOException("File size changed during lookup")
-        return bytes
+        return readExactBytes(expectedSize.toInt())
     }
     val out = java.io.ByteArrayOutputStream()
     val buffer = ByteArray(16 * 1024)
@@ -82,6 +72,20 @@ internal fun InputStream.readFileBytes(expectedSize: Long? = null): ByteArray {
         checkReadSize(out.size().toLong() + count)
         out.write(buffer, 0, count)
     }
+}
+
+private fun InputStream.readExactBytes(size: Int): ByteArray {
+    val bytes = ByteArray(size)
+    var offset = 0
+    while (offset < bytes.size) {
+        if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
+        val count = read(bytes, offset, minOf(16 * 1024, bytes.size - offset))
+        if (count < 0) break
+        offset += count
+    }
+    // Check EOF without buffering bytes beyond the reservation, including when the size was zero.
+    if (offset != bytes.size || read() != -1) throw IOException("File size changed during lookup")
+    return bytes
 }
 
 internal fun ByteArray.fileText(): String {
@@ -132,12 +136,26 @@ internal class LocalFiles(rootDir: Path, private val kind: EnvironmentKind = Env
         children.map { child -> entry(root.relativize(child).joinToString("/"), child) }
     }
 
-    override suspend fun read(path: String, expectedSize: Long?): ByteArray = kotlinx.coroutines.runInterruptible {
+    internal fun checkProductSource(path: String) {
+        if (kind != EnvironmentKind.SERVER_WORKSPACE) return
+        val links = Files.getAttribute(resolve(path), "unix:nlink", NOFOLLOW_LINKS) as? Number
+        if (links?.toLong() != 1L) throw SecurityException("Expected a single workspace file.")
+    }
+
+    override suspend fun read(path: String, expectedSize: Long?): ByteArray =
+        readLocal(path, expectedSize, MessageAttachment.MAX_BYTES)
+
+    internal suspend fun readDelivery(path: String, size: Long): ByteArray =
+        readLocal(path, size, WorkspacePath.MAX_DELIVERY_BYTES)
+
+    private suspend fun readLocal(path: String, expectedSize: Long?, limit: Long): ByteArray = kotlinx.coroutines.runInterruptible {
         val file = resolve(path)
         val attr = entry(path, file)
         require(!attr.directory && !attr.blocked) { "Not a regular file: $path" }
-        checkReadSnapshot(attr.size, expectedSize)
-        Files.newInputStream(file, NOFOLLOW_LINKS).use { it.readFileBytes(expectedSize) }
+        checkReadSnapshot(attr.size, expectedSize, limit)
+        Files.newInputStream(file, NOFOLLOW_LINKS).use { input ->
+            if (expectedSize == null) input.readFileBytes() else input.readExactBytes(expectedSize.toInt())
+        }
     }
 
     override suspend fun digest(path: String): String = kotlinx.coroutines.runInterruptible {

@@ -5,6 +5,7 @@ import com.henry.dalapp.host.HostFileChunk
 import com.henry.dalapp.host.HostedId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -13,6 +14,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
 
 class HostedMediaCacheTest {
     @get:Rule val folder = TemporaryFolder()
@@ -97,5 +99,58 @@ class HostedMediaCacheTest {
         assertTrue(root.listFiles().orEmpty().isEmpty())
         assertTrue(runCatching { cache.file(owner, "route", media.copy(localPath = "untrusted-path"), {}) { error("No fetch") } }
             .exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test fun slowDownloadDoesNotBlockCachedReadOrConcurrentDifferentDownload() = runBlocking {
+        val cache = HostedMediaCache(folder.newFolder())
+        val cachedMedia = media.copy(id = "00000000-0000-0000-0000-000000000101", name = "cached.mp3")
+        val otherMedia = media.copy(id = "00000000-0000-0000-0000-000000000102", name = "other.mp3")
+        val cachedFile = cache.file(owner, "route", cachedMedia, {}) { chunk }
+
+        val started = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val slow = async {
+            cache.file(owner, "route", media, {}) {
+                started.complete(Unit)
+                finish.await()
+                chunk
+            }
+        }
+        started.await()
+
+        // While slow download is in flight, a cached read and a different file download must both proceed immediately.
+        assertEquals(cachedFile, cache.file(owner, "route", cachedMedia, {}) { error("Should reuse cache") })
+        val concurrentOther = cache.file(owner, "route", otherMedia, {}) { chunk }
+        assertTrue(concurrentOther.isFile)
+
+        finish.complete(Unit)
+        assertTrue(slow.await().isFile)
+    }
+
+    @Test fun concurrentRequestsForSameFileDeduplicateSingleFetch() = runBlocking {
+        val cache = HostedMediaCache(folder.newFolder())
+        val started = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val fetches = AtomicInteger(0)
+        val first = async {
+            cache.file(owner, "route", media, {}) {
+                fetches.incrementAndGet()
+                started.complete(Unit)
+                finish.await()
+                chunk
+            }
+        }
+        started.await()
+        val second = async {
+            cache.file(owner, "route", media, {}) {
+                fetches.incrementAndGet()
+                chunk
+            }
+        }
+        delay(20)
+        assertFalse(second.isCompleted)
+        finish.complete(Unit)
+        assertEquals(first.await(), second.await())
+        assertEquals(1, fetches.get())
     }
 }

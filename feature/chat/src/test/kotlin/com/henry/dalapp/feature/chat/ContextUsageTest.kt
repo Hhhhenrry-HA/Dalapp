@@ -111,7 +111,7 @@ class ContextUsageTest {
         val opaque = stored.copy(localPath = "")
         fun actual(model: ModelPreset, file: MessageAttachment, reader: Boolean) = ContextTokens.estimate(LlmChatRequest(
             model, "", listOf(question.copy(attachments = listOf(file))),
-            if (reader) listOf(TurnAttachmentTool.schema) else emptyList(),
+            if (reader) listOf(TurnAttachmentTool.schema, com.henry.dalapp.env.importAttachmentDefinition) else emptyList(),
         ))
         assertEquals(actual(preset, stored, true), draftInputCost(preset, question.content, listOf(stored), hosted = false))
         assertEquals(actual(preset, opaque, true), draftInputCost(preset, question.content, listOf(opaque), hosted = true))

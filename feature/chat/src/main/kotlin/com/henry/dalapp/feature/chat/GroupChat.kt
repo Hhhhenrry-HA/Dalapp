@@ -11,14 +11,21 @@ import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.JsonObject
 import java.util.UUID
 
-data class GroupApproval(val tool: String, val arguments: String, val id: String = UUID.randomUUID().toString(),
-                         val recovering: Boolean = false)
+internal enum class GroupDecision { DENY, ALLOW, REMEMBER_SITE }
+
+/** Each local ticket is unique, even if two members reuse a tool call or server approval ID. */
+sealed class GroupApproval {
+    internal class Tool(val call: ToolCall, val preview: JsonObject? = null) : GroupApproval()
+    internal class Media(val names: List<String>) : GroupApproval()
+    internal class Upload(val name: String, val index: Int, val sentAt: Long) : GroupApproval()
+    internal val decision = CompletableDeferred<GroupDecision>()
+}
 
 /** A failed turn may offer committed media, but never publish a draft or start another round. */
 internal suspend fun confirmGroupMedia(output: GroupOutput, trigger: String,
                                        ask: suspend (GroupApproval) -> Boolean): GroupOutput? {
     require(output.attachments.isNotEmpty())
-    val card = GroupApproval("", output.attachments.joinToString("\n") { it.name }, recovering = true)
+    val card = GroupApproval.Media(output.attachments.map { it.name })
     return if (ask(card)) GroupOutput("", emptyList(), trigger, output.attachments) else null
 }
 data class GroupResponder(val member: GroupMember, val compacting: Boolean = false,
@@ -76,7 +83,7 @@ class GroupChat internal constructor(
 ) {
     private val store = repo.groups
     private val confirmations = GroupReplicaConfirmations()
-    private val remote = RemoteGroup(fleet, store, confirmations)
+    private val remote = RemoteGroup(fleet, store, confirmations, repo.attachmentStore)
     /** Null is unknown; an empty list is an authoritative empty roster. */
     val roster: StateFlow<List<GroupThread>?> = store.threads.map<List<GroupThread>, List<GroupThread>?> { it }
         .flowOn(Dispatchers.IO).catch { messages.error("读取群聊失败，请重新打开应用。"); emit(null) }
@@ -486,8 +493,8 @@ class GroupChat internal constructor(
         else if (states.value[id]?.canReconnect == true) Lane(id).also { lanes[id] = it; it.start(stopOnly = true) }
     }
 
-    fun approve(id: String, approvalId: String, approved: Boolean) {
-        lanes[id]?.answers?.get(approvalId)?.complete(approved)
+    internal fun approve(id: String, card: GroupApproval, decision: GroupDecision) {
+        if (card in states.value[id]?.approvals.orEmpty().values) card.decision.complete(decision)
     }
 
     private inner class Lane(val id: String) {
@@ -504,7 +511,6 @@ class GroupChat internal constructor(
             host.update(GenerationProgress(owner))
             answering?.cancel(GenerationStopped())
         }
-        val answers = mutableMapOf<String, CompletableDeferred<Boolean>>()
         private val owner = "group:$id"
         fun enqueue(event: GroupEvent) {
             rounds.enqueue(event)
@@ -606,23 +612,38 @@ class GroupChat internal constructor(
             if (!stopRequested) states.value[id]?.let { host.update(it.foregroundProgress(owner)) }
         }
 
+        // A name is public only once the owner host actually saved it. Keep this round's
+        // sender snapshots stable and refresh after all its responders have published.
+        private val checkNames = mutableSetOf<String>()
+
         private suspend fun ask(member: GroupMember, card: GroupApproval): Boolean {
-            // A server approval id is only unique in its own run. Route UI answers by a local ticket.
-            val result = CompletableDeferred<Boolean>()
-            answers[card.id] = result
             change(id) { it.copy(approvals = it.approvals + (member to card)) }
-            progress()
-            try { return result.await() } finally {
-                answers.remove(card.id)
+            try {
+                progress()
+                return when (card.decision.await()) {
+                    GroupDecision.DENY -> false
+                    GroupDecision.ALLOW -> {
+                        if (card is GroupApproval.Tool && card.call.name == UpdateProfileTool.TOOL_NAME &&
+                            card.preview?.containsKey(UpdateProfileTool.NAME) == true) checkNames += member.id
+                        true
+                    }
+                    GroupDecision.REMEMBER_SITE -> {
+                        check(card is GroupApproval.Tool && HostedId.parse(member.id) == null)
+                        com.henry.dalapp.feature.chat.browser.rememberBrowserSite(member.id, card.call, checkNotNull(card.preview))
+                        true
+                    }
+                }
+            } finally {
+                card.decision.cancel()
                 change(id) { it.copy(approvals = it.approvals - member) }
                 progress()
             }
         }
         private fun approvals(member: GroupMember) = object : ApprovalRequester {
             override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) =
-                ask(member, GroupApproval(call.name, call.argumentsJson))
+                ask(member, GroupApproval.Tool(call))
             override suspend fun requestPreparedApproval(call: ToolCall, tool: ToolDefinition, preview: JsonObject) =
-                ask(member, GroupApproval(call.name, call.argumentsJson + "\n" + preview))
+                ask(member, GroupApproval.Tool(call, preview))
         }
         private suspend fun snapshot(refresh: Boolean): GroupThread {
             var thread = checkNotNull(store.get(id))
@@ -665,6 +686,18 @@ class GroupChat internal constructor(
                     change(id) { state -> state.copy(responders = state.responders.filterNot { it.member.id == member }) }
                     progress()
                 }
+            }
+            if (checkNames.isNotEmpty() || prior.isNotEmpty()) {
+                val serversToCheck = (checkNames + prior.keys).mapNotNull { HostedId.parse(it)?.server }.toSet()
+                checkNames.clear()
+                for (device in fleet.devices.value.values.filter { it.paired && it.serverId in serversToCheck }) {
+                    try { fleet.ensureAvailable(device.sshId, refreshRoster = true) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) {
+                        change(id) { it.copy(error = it.error ?: "未能刷新成员名称，请检查原设备连接。") }
+                    }
+                }
+                snapshot(refresh = true)
             }
         }
 

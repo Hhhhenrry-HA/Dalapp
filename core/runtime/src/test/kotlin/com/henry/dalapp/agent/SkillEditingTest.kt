@@ -29,9 +29,20 @@ class SkillEditingTest {
         val custom = dir.resolve("deploy-dsh.md").apply { writeText("# Original\n") }
         val prior = custom.readBytes()
         val repository = MarkdownSkillRepository(dir)
-        assertEquals(setOf("deploy-dsh", "generate-skill"), repository.listSkills().map { it.id }.toSet())
+        assertEquals(setOf("deploy-dsh", "generate-skill", "office"), repository.listSkills().map { it.id }.toSet())
         assertArrayEquals(prior, custom.readBytes())
         repository.listSkills().forEach(repository::deleteSkill)
+        assertTrue(MarkdownSkillRepository(dir).listSkills().isEmpty())
+    }
+
+    @Test fun existingInstallAddsOfficeOnceAndRespectsPreviouslyRemovedSkills() {
+        val dir = temp.newFolder()
+        dir.resolve(".starters-v2").createNewFile()
+        val repo = MarkdownSkillRepository(dir)
+        val office = repo.listSkills().single()
+        assertEquals("office", office.id)
+        assertTrue(office.enabled)
+        repo.deleteSkill(office)
         assertTrue(MarkdownSkillRepository(dir).listSkills().isEmpty())
     }
 
@@ -63,7 +74,7 @@ class SkillEditingTest {
 
     @Test fun everySkillSaveRequiresItsOwnDecisionEvenInAutomaticMode() = runTest {
         val repo = MarkdownSkillRepository(temp.newFolder())
-        val tool = SkillSaveTool(repo, repo::saveSkill)
+        val tool = SkillSaveTool(repo::readSkill, repo::saveSkill)
         val calls = listOf("allowed", "declined").map { id -> ToolCall(id, SKILL_SAVE_TOOL_NAME, payload(id).toString()) }
         val adapter = object : LlmAdapter {
             override suspend fun fetchModels(preset: ModelPreset): List<String> = emptyList()
@@ -90,7 +101,7 @@ class SkillEditingTest {
 
     @Test fun onlyAnEnabledCurrentRevisionAllowsAnUpdate() = runTest {
         val repo = MarkdownSkillRepository(temp.newFolder())
-        val tool = SkillSaveTool(repo, repo::saveSkill)
+        val tool = SkillSaveTool(repo::readSkill, repo::saveSkill)
         assertFalse(tool.definition.readOnly)
         val read = repo.createReadSkillTool()
         val id = "release-check"
@@ -115,7 +126,7 @@ class SkillEditingTest {
 
     @Test fun malformedFieldsAndPathAliasesCannotReplaceOrEnableSkills() = runTest {
         val repo = MarkdownSkillRepository(temp.newFolder())
-        val tool = SkillSaveTool(repo, repo::saveSkill)
+        val tool = SkillSaveTool(repo::readSkill, repo::saveSkill)
         val before = repo.listSkills()
         for (args in listOf(payload("../deploy-dsh"), payload("New Name"), payload("x".repeat(65)),
             JsonObject(payload() + buildJsonObject { put("enabled", true) }),

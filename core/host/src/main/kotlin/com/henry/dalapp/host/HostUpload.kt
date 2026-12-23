@@ -34,6 +34,15 @@ data class HostUpload(val ref: HostAttachmentRef, val offset: Long = 0, val data
         val BYTES get() = HostFileChunk.BYTES
         const val MAX_FILES = 10
         const val MAX_BATCH_BYTES = 40L * 1024 * 1024
+
+        fun fitsBatch(count: Int, bytes: Long) = count in 0..MAX_FILES && bytes in 0..MAX_BATCH_BYTES
+
+        fun accepts(files: List<MessageAttachment>): Boolean = files.size <= MAX_FILES &&
+            files.all { it.sizeBytes in 1..MessageAttachment.MAX_BYTES } &&
+            fitsBatch(files.size, files.sumOf { it.sizeBytes }) && files.distinctBy { it.id }.size == files.size
+
+        fun acceptsRefs(refs: List<HostAttachmentRef>): Boolean = refs.size <= MAX_FILES && refs.all { it.valid() } &&
+            fitsBatch(refs.size, refs.sumOf { it.size }) && refs.distinctBy { it.id }.size == refs.size
     }
 }
 

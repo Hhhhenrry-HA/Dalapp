@@ -1,10 +1,10 @@
 package com.henry.dalapp.ui.components
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.heightIn
@@ -20,9 +20,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.InsertDriveFile
-import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,53 +40,154 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.designsystem.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-
-/** 按目标边长下采样解码本地图片；文件缺失或损坏时返回 null。 */
-private suspend fun decodeThumbnail(path: String, maxPx: Int): ImageBitmap? = withContext(Dispatchers.IO) {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
-    var sample = 1
-    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxPx) sample *= 2
-    val opts = BitmapFactory.Options().apply {
-        inSampleSize = sample
-        inPreferredConfig = Bitmap.Config.ARGB_8888
-    }
-    BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
-}
+import java.io.File
+import java.io.IOException
+import java.nio.channels.Channels
+import java.nio.channels.FileChannel
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardOpenOption.READ
 
 @Composable
-fun AttachmentImage(attachment: MessageAttachment, maxSize: Dp, modifier: Modifier = Modifier) {
+fun AttachmentImage(
+    attachment: MessageAttachment,
+    maxSize: Dp,
+    modifier: Modifier = Modifier,
+    onSaveImage: ((MessageAttachment) -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
+    showMenuOnLongClick: Boolean = true,
+    resolveFile: (suspend () -> File)? = null,
+) {
+    val context = LocalContext.current
     var bitmap by remember(attachment.localPath) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(attachment.localPath) { mutableStateOf(false) }
+    var viewing by remember(attachment.localPath) { mutableStateOf(false) }
+    var menuOpen by remember(attachment.localPath) { mutableStateOf(false) }
     LaunchedEffect(attachment.localPath) {
         bitmap = decodeThumbnail(attachment.localPath, 1024)
         failed = bitmap == null
     }
+    val hasLocalFile = attachment.localPath.isNotBlank()
+    val canResolveFile = hasLocalFile || resolveFile != null
+    val loadSource: suspend () -> File = {
+        val local = withContext(Dispatchers.IO) {
+            attachment.localPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile && it.canRead() }
+        }
+        local ?: resolveFile?.invoke() ?: withContext(Dispatchers.IO) { localAttachmentFile(attachment) }
+    }
+    val delivery = if (canResolveFile && showMenuOnLongClick) {
+        rememberFileDeliveryActions(
+            name = attachment.name,
+            load = {
+                val source = loadSource()
+                FileDelivery.stage(context, attachment.name, attachment.mimeType) { output ->
+                    source.inputStream().use { FileDelivery.copy(it, output) }
+                }
+            },
+        )
+    } else null
+    val hasSecondaryMenu = showMenuOnLongClick && (onSaveImage != null || delivery != null)
+    val effectiveLongClick: (() -> Unit)? = when {
+        hasSecondaryMenu -> { { menuOpen = true } }
+        else -> onLongClick
+    }
     val shape = RoundedCornerShape(14.dp)
     val bmp = bitmap
     when {
-        bmp != null -> Image(
-            bitmap = bmp,
-            contentDescription = attachment.name,
-            contentScale = ContentScale.Fit,
-            modifier = modifier
-                .widthIn(max = maxSize)
-                .heightIn(max = maxSize)
-                .clip(shape),
+        bmp != null -> Box {
+            Image(
+                bitmap = bmp,
+                contentDescription = attachment.name,
+                contentScale = ContentScale.Fit,
+                modifier = modifier
+                    .widthIn(max = maxSize)
+                    .heightIn(max = maxSize)
+                    .clip(shape)
+                    .combinedClickable(
+                        role = Role.Image,
+                        onClickLabel = stringResource(R.string.delivery_fullscreen_image),
+                        onClick = { viewing = true },
+                        onLongClick = effectiveLongClick,
+                    ),
+            )
+            if (hasSecondaryMenu) {
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    if (onSaveImage != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.delivery_save_gallery)) },
+                            onClick = {
+                                menuOpen = false
+                                onSaveImage(attachment)
+                            },
+                        )
+                    }
+                    if (delivery != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.delivery_workspace_action)) },
+                            onClick = {
+                                menuOpen = false
+                                delivery.showDetails()
+                            },
+                        )
+                    }
+                    if (onLongClick != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.delivery_message_actions)) },
+                            onClick = {
+                                menuOpen = false
+                                onLongClick()
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        failed && canResolveFile -> OpenableAttachmentChip(
+            attachment = attachment,
+            loadFile = loadSource,
+            modifier = modifier,
+            iconOverride = Icons.Rounded.BrokenImage,
+            onLongClick = onLongClick,
         )
 
-        failed -> AttachmentFileChip(attachment, iconOverride = Icons.Rounded.BrokenImage)
-        else -> Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = modifier.size(96.dp)) {}
+        failed -> AttachmentFileChip(
+            attachment = attachment,
+            modifier = if (onLongClick != null) {
+                modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .combinedClickable(onClick = {}, onLongClick = onLongClick)
+            } else modifier,
+            iconOverride = Icons.Rounded.BrokenImage,
+        )
+
+        else -> Surface(
+            shape = shape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = (if (onLongClick != null) {
+                modifier.clip(shape).combinedClickable(onClick = {}, onLongClick = onLongClick)
+            } else modifier).size(96.dp),
+        ) {}
+    }
+    if (viewing) {
+        FullScreenImageDialog(
+            attachment = attachment,
+            onDismiss = { viewing = false },
+            onSave = onSaveImage?.let { save -> { save(attachment) } },
+            resolveFile = resolveFile,
+        )
     }
 }
 
@@ -92,7 +195,8 @@ fun AttachmentImage(attachment: MessageAttachment, maxSize: Dp, modifier: Modifi
 fun AttachmentFileChip(
     attachment: MessageAttachment,
     modifier: Modifier = Modifier,
-    iconOverride: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    iconOverride: ImageVector? = null,
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -117,29 +221,133 @@ fun AttachmentFileChip(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.widthIn(max = 180.dp),
             )
+            if (trailing != null) {
+                Spacer(Modifier.width(6.dp))
+                trailing()
+            }
         }
     }
 }
 
-/** 消息中的附件：图片直接预览，其余以文件条展示。提供 [onSaveImage] 时图片角落显示“保存到相册”。 */
+/** 文件条点击即直接打开；长按进入另存／分享／预览（若附带消息操作则合并菜单）。 */
+@Composable
+fun OpenableAttachmentChip(
+    attachment: MessageAttachment,
+    loadFile: suspend () -> File,
+    modifier: Modifier = Modifier,
+    iconOverride: ImageVector? = null,
+    onLongClick: (() -> Unit)? = null,
+    showFileActions: Boolean = false,
+) {
+    val context = LocalContext.current
+    var menuOpen by remember(attachment.id, attachment.localPath) { mutableStateOf(false) }
+    val actions = rememberFileDeliveryActions(
+        name = attachment.name,
+        load = {
+            val source = withContext(Dispatchers.IO) { loadFile() }
+            FileDelivery.stage(context, attachment.name, attachment.mimeType) { output ->
+                FileChannel.open(source.toPath(), READ, NOFOLLOW_LINKS).use { channel ->
+                    val size = channel.size()
+                    if (attachment.sizeBytes > 0 && size != attachment.sizeBytes) throw IOException()
+                    FileDelivery.copy(Channels.newInputStream(channel), output)
+                    if (channel.position() != size) throw IOException()
+                }
+            }
+        },
+    )
+    Box {
+        AttachmentFileChip(
+            attachment = attachment,
+            iconOverride = iconOverride,
+            modifier = modifier
+                .clip(RoundedCornerShape(12.dp))
+                .combinedClickable(
+                    enabled = !actions.opening,
+                    role = Role.Button,
+                    onClickLabel = stringResource(R.string.delivery_open_file),
+                    onLongClickLabel = stringResource(R.string.delivery_workspace_action),
+                    onClick = actions::open,
+                    onLongClick = {
+                        if (onLongClick != null) menuOpen = true else actions.showDetails()
+                    },
+                ),
+            trailing = if (showFileActions) {
+                {
+                    IconButton(onClick = actions::showDetails, enabled = !actions.opening) {
+                        if (actions.opening) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                        else Icon(Icons.Rounded.MoreVert, stringResource(R.string.delivery_workspace_action))
+                    }
+                }
+            } else if (actions.opening) {
+                { CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp) }
+            } else null,
+        )
+        if (onLongClick != null) {
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.delivery_workspace_action)) },
+                    onClick = {
+                        menuOpen = false
+                        actions.showDetails()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.delivery_message_actions)) },
+                    onClick = {
+                        menuOpen = false
+                        onLongClick()
+                    },
+                )
+            }
+        }
+    }
+}
+
+private fun localAttachmentFile(attachment: MessageAttachment): File {
+    if (attachment.localPath.isBlank()) throw IOException()
+    return File(attachment.localPath).takeIf { it.isFile && it.canRead() } ?: throw IOException()
+}
+
+/** 消息中的附件：图片点击即全屏打开，文件点击即直接打开，长按进入次要操作。 */
 @Composable
 fun MessageAttachmentsView(
     attachments: List<MessageAttachment>,
     alignEnd: Boolean,
     onSaveImage: ((MessageAttachment) -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
+    resolveFile: (suspend (MessageAttachment) -> File)? = null,
 ) {
     if (attachments.isEmpty()) return
-    androidx.compose.foundation.layout.Column(
+    Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         horizontalAlignment = if (alignEnd) Alignment.End else Alignment.Start,
     ) {
         for (att in attachments) {
             if (att.kind != AttachmentKind.IMAGE) {
-                AttachmentFileChip(att)
+                if (att.localPath.isNotBlank() || resolveFile != null) {
+                    OpenableAttachmentChip(
+                        att,
+                        loadFile = { resolveFile?.invoke(att) ?: localAttachmentFile(att) },
+                        onLongClick = onLongClick,
+                    )
+                } else {
+                    AttachmentFileChip(
+                        attachment = att,
+                        modifier = if (onLongClick != null) {
+                            Modifier.clip(RoundedCornerShape(12.dp)).combinedClickable(onClick = {}, onLongClick = onLongClick)
+                        } else Modifier,
+                    )
+                }
             } else {
-                val isGif = att.mimeType.equals("image/gif", ignoreCase = true) || att.name.endsWith(".gif", ignoreCase = true)
+                val isGif = isGifMedia(att.name, att.mimeType)
                 Box {
-                    AttachmentImage(att, maxSize = 260.dp)
+                    AttachmentImage(
+                        att,
+                        maxSize = 260.dp,
+                        onSaveImage = onSaveImage,
+                        onLongClick = onLongClick,
+                        resolveFile = resolveFile?.let { resolver -> { resolver(att) } },
+                    )
                     if (isGif) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -156,24 +364,13 @@ fun MessageAttachmentsView(
                             )
                         }
                     }
-                    if (onSaveImage != null) {
-                        FilledTonalIconButton(
-                            onClick = { onSaveImage(att) },
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(6.dp)
-                                .size(DalappSpacing.TouchTarget),
-                        ) {
-                            Icon(Icons.Rounded.Download, contentDescription = "保存到相册", modifier = Modifier.size(18.dp))
-                        }
-                    }
                 }
             }
         }
     }
 }
 
-/** 输入坞上方待发送附件条，可逐个移除。 */
+/** 输入坞上方待发送附件条，可逐个移除；点击图片全屏确认，点击文件直接打开。 */
 @Composable
 fun ComposerAttachmentStrip(
     attachments: List<MessageAttachment>,
@@ -183,7 +380,9 @@ fun ComposerAttachmentStrip(
         items(attachments, key = { it.id }) { att ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (att.kind == AttachmentKind.IMAGE) {
-                    AttachmentImage(att, maxSize = 72.dp)
+                    AttachmentImage(att, maxSize = 72.dp, showMenuOnLongClick = false)
+                } else if (att.localPath.isNotBlank()) {
+                    OpenableAttachmentChip(att, loadFile = { localAttachmentFile(att) })
                 } else {
                     AttachmentFileChip(att)
                 }

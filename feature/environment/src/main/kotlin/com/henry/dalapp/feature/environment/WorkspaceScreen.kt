@@ -7,6 +7,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -67,9 +68,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
 import com.henry.dalapp.designsystem.R as DesignR
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -258,6 +261,39 @@ internal fun WorkspaceContent(
     var delivering by remember { mutableStateOf<WorkspaceEntry?>(null) }
     delivering?.let { entry ->
         FileDeliveryDialog(entry.name, { stageFile(entry) }, onAttach = onAttachToChat) { delivering = null }
+    }
+    var requestedRead by remember(activeTab, currentDir, searchQuery) { mutableStateOf<WorkspaceEntry?>(null) }
+    var openRequest by remember(activeTab, currentDir, searchQuery) { mutableStateOf<Pair<WorkspaceEntry, Int>?>(null) }
+    var openSequence by remember { mutableIntStateOf(0) }
+    var openingEntryPath by remember(activeTab, currentDir, searchQuery) { mutableStateOf<String?>(null) }
+    LaunchedEffect(openedFilePath, delivering) {
+        if (openedFilePath != null || delivering != null) {
+            requestedRead = null
+            openRequest = null
+            openingEntryPath = null
+        }
+    }
+    if (openedFilePath == null && delivering == null) {
+        openRequest?.let { (entry, sequence) -> key(sequence) {
+            val actions = rememberFileDeliveryActions(
+                name = entry.name,
+                load = { stageFile(entry) },
+                onAttach = onAttachToChat,
+                onFinished = {
+                    if (openingEntryPath == entry.path) openingEntryPath = null
+                    if (openRequest?.second == sequence) openRequest = null
+                },
+            )
+            LaunchedEffect(actions.opening) {
+                openingEntryPath = if (actions.opening) entry.path else null
+            }
+            androidx.compose.runtime.DisposableEffect(sequence) {
+                onDispose {
+                    if (openingEntryPath == entry.path) openingEntryPath = null
+                }
+            }
+            LaunchedEffect(sequence) { actions.open() }
+        } }
     }
     var openedFileIsMemory by remember { mutableStateOf(false) }
     var fileOriginalContent by remember { mutableStateOf("") }
@@ -528,17 +564,17 @@ internal fun WorkspaceContent(
     }
 
     // 主工作区浏览页（文件 / 记忆双模式 + 目录层级 + 搜索 + 操作菜单）
-    var requestedRead by remember(activeTab, currentDir, searchQuery) { mutableStateOf<String?>(null) }
-    val deliveryAction = stringResource(DesignR.string.delivery_workspace_action)
-    LaunchedEffect(requestedRead) {
-        val path = requestedRead ?: return@LaunchedEffect
-        val content = readFile(path)
-        if (requestedRead != path) return@LaunchedEffect
+    LaunchedEffect(requestedRead, activeTab, currentDir, searchQuery) {
+        val entry = requestedRead ?: return@LaunchedEffect
+        val content = readFile(entry.path)
+        if (requestedRead != entry || openedFilePath != null || delivering != null) return@LaunchedEffect
         requestedRead = null
         if (content == null) {
-            errorMessage = "无法以文本打开 $path。可在文件菜单中选择“$deliveryAction”。"
+            openSequence++
+            openRequest = entry to openSequence
         } else {
-            openedFilePath = path
+            openRequest = null
+            openedFilePath = entry.path
             openedFileIsMemory = false
             fileOriginalContent = content
             fileDraftContent = content
@@ -692,17 +728,36 @@ internal fun WorkspaceContent(
                     items(entries, key = { it.path }) { item ->
                         val rel = item.path
                         val isDir = item.directory
+                        val rowShape = RoundedCornerShape(16.dp)
+                        val busyEntryPath = requestedRead?.path ?: openingEntryPath
                         Surface(
-                            onClick = {
-                                if (isDir) {
-                                    onDirectoryChange(rel)
-                                } else {
-                                    requestedRead = rel
-                                }
-                            },
-                            shape = RoundedCornerShape(16.dp),
+                            shape = rowShape,
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(rowShape)
+                                .combinedClickable(
+                                    enabled = busyEntryPath != rel,
+                                    role = Role.Button,
+                                    onClickLabel = if (isDir) null else stringResource(DesignR.string.delivery_open_file),
+                                    onLongClickLabel = if (isDir) null else stringResource(DesignR.string.delivery_workspace_action),
+                                    onClick = {
+                                        openRequest = null
+                                        if (isDir) {
+                                            requestedRead = null
+                                            onDirectoryChange(rel)
+                                        } else {
+                                            requestedRead = item
+                                        }
+                                    },
+                                    onLongClick = if (isDir) null else {
+                                        {
+                                            requestedRead = null
+                                            openRequest = null
+                                            delivering = item
+                                        }
+                                    },
+                                ),
                         ) {
                             Row(
                                 modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
@@ -730,6 +785,10 @@ internal fun WorkspaceContent(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                                if (busyEntryPath == rel) {
+                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                }
                                 var showActions by remember { mutableStateOf(false) }
                                 Box {
                                     DalappIconButton(Icons.Rounded.MoreVert, "${item.name} 的操作", { showActions = true })
@@ -739,6 +798,8 @@ internal fun WorkspaceContent(
                                                 text = { Text(stringResource(DesignR.string.delivery_workspace_action)) },
                                                 onClick = {
                                                     showActions = false
+                                                    requestedRead = null
+                                                    openRequest = null
                                                     delivering = item
                                                 },
                                             )

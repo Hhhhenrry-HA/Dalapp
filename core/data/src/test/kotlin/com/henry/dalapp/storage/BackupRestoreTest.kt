@@ -93,6 +93,34 @@ class BackupRestoreTest {
     }
 
     @Test
+    fun restoringADeletedSkillCannotInheritAnOfflineGrantOrPartiallyApplyTheBackup() = runTest {
+        val owner = repo.ensureAssistant()
+        val profile = repo.profileFor(owner)
+        val doc = com.henry.dalapp.agent.SkillDocument("reserved", "Guide", "Review", "Steps")
+        val catalog = com.henry.dalapp.session.SkillCatalog(repo)
+        val saved = catalog.save(null, doc)
+        val archive = ByteArrayOutputStream().also { repo.backupManager.export(it, false) }.toByteArray()
+        catalog.delete(saved)
+        val changed = profile.copy(identity = "Keep until the entire restore is allowed")
+        assertTrue(repo.replaceProfile(owner, profile, changed))
+        val rejected = runCatching {
+            repo.backupManager.import(archive.inputStream()) { id ->
+                if (id == doc.id) throw com.henry.dalapp.agent.SkillEditException(id)
+            }
+        }.exceptionOrNull()
+        assertTrue(rejected is com.henry.dalapp.agent.SkillEditException)
+        assertNull(repo.skillRepo.readSkill(doc.id))
+        assertFalse(catalog.skills.value.any { it.id == doc.id })
+        assertEquals(changed, repo.profileFor(owner))
+        repo.backupManager.import(archive.inputStream()) {}
+        val restored = catalog.skills.value.single { it.id == doc.id }
+        assertEquals(doc.body, restored.body)
+        assertEquals(repo.skillRepo.readSkill(doc.id), restored)
+        assertEquals(profile, repo.profileFor(owner))
+        repo.backupManager.import(archive.inputStream()) { error("An existing skill is an edit") }
+    }
+
+    @Test
     fun manualSidebarOrderMigratesAndRestoresOnlyLocalRanks() = runTest {
         val first = repo.createAssistant("Alpha")
         val pinned = repo.createAssistant("Zulu")
@@ -259,7 +287,7 @@ class BackupRestoreTest {
         assertEquals(ResidentProfile(), repo.profileFor(owner))
         assertTrue(memory.saveIfCurrent("user.md", "导出后修改的版本", note))
         assertFalse("旅行约定" in memory.directory().listing)
-        backupManager.import(archive.toByteArray().inputStream())
+        backupManager.import(archive.toByteArray().inputStream()) {}
 
         assertEquals(profile, repo.profileFor(owner))
         assertEquals(note, memory.readMemory("user.md"))
@@ -457,7 +485,7 @@ class BackupRestoreTest {
         repo.saveProviderProfile(empty.copy(models = listOf(extraModel.copy(id = "another-extra"))))
         val other = ProviderProfile(id = "local-only", name = "Local service")
         repo.saveProviderProfile(other)
-        repo.backupManager.import(archive.inputStream())
+        repo.backupManager.import(archive.inputStream()) {}
 
         val restored = repo.getProviderProfiles().associateBy { it.id }
         assertEquals(setOf(service.id, empty.id, other.id), restored.keys)

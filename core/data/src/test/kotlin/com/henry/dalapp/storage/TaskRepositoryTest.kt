@@ -379,6 +379,13 @@ class TaskRepositoryTest {
         assertEquals(now, store.tasks.first().single().dueAt)
         assertEquals(ToolOutcomeStatus.SUCCEEDED, change("delete"))
         assertTrue(store.tasks.first().isEmpty())
+
+        // The phone controller exposes every assistant's plans, unlike the per-lane server store.
+        val foreign = store.save(null, spec.copy(assistantId = repo.createAssistant("Other")), now)
+        val own = auto.getValue(LIST_TASKS).execute(JsonObject(emptyMap()))
+        assertTrue(AgentJson.parseToJsonElement(own.contentJson).jsonObject.getValue("tasks").jsonArray.isEmpty())
+        assertEquals(ToolOutcomeStatus.FAILED, change("delete", foreign))
+        assertEquals(foreign, store.get(foreign.id))
     }
 
     @Test fun onlyADurableCompleteBatchCanCrossWorkerWindows() = runTest {

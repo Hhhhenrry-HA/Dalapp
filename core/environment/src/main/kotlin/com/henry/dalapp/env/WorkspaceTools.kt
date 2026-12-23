@@ -24,6 +24,9 @@ object ToolNames {
     const val MOVE = "move"
     const val DELETE = "delete"
     const val SHELL = "shell"
+    const val PRESENT = com.henry.dalapp.agent.PRESENT_TOOL_NAME
+    const val READ_OFFICE = com.henry.dalapp.agent.READ_OFFICE_TOOL_NAME
+    const val EDIT_OFFICE = "edit_office"
 }
 
 enum class EnvironmentKind(val labelZh: String) {
@@ -50,13 +53,17 @@ interface WorkspacePort {
     val files: FileSpace
 
     fun createTools(memory: FileSpace? = null, images: ImageSnapshot? = null, shared: FileSpace? = null,
-                    commands: CommandSession? = null): List<AgentTool> {
-        val workspace = RunFiles(files)
-        val documents = memory?.let(::RunFiles)
-        val common = shared?.let(::RunFiles)
-        return fileDefinitions(memory != null, images != null, shared != null).map {
-            FileTool(it, workspace, documents, common, images, status, commands)
-        }
+                    commands: CommandSession? = null): List<AgentTool> =
+        toolsForRun(RunFiles(files), memory, images, shared, commands)
+}
+
+internal fun WorkspacePort.toolsForRun(workspace: RunFiles, memory: FileSpace?, images: ImageSnapshot?,
+                                       shared: FileSpace?, commands: CommandSession? = null): List<AgentTool> {
+    check(workspace.space === files)
+    val documents = memory?.let(::RunFiles)
+    val common = shared?.let(::RunFiles)
+    return fileDefinitions(memory != null, images != null, shared != null).map {
+        FileTool(it, workspace, documents, common, images, status, commands)
     }
 }
 
@@ -144,7 +151,7 @@ private class FileTool(
         val bytes = fs.read(path)
         currentCoroutineContext().ensureActive()
         val snapshot = checkNotNull(images).save(path.substringAfterLast('/'), mime, bytes)
-        workspace.observeImage(path, entry, bytes)
+        workspace.observeBinary(path, entry, bytes)
         return result(WORKSPACE_SCOPE, buildJsonObject {
             put("path", path)
             put("mimeType", mime)

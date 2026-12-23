@@ -4,7 +4,10 @@ import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.SkillDocument
 import com.henry.dalapp.agent.isValidSkillId
+import com.henry.dalapp.host.HostPhoneEdit
+import com.henry.dalapp.host.PhoneProposal
 import com.henry.dalapp.host.HostReply
+import kotlinx.serialization.encodeToString
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostService
 import com.henry.dalapp.host.HostServiceKind
@@ -13,7 +16,7 @@ import com.henry.dalapp.server.ServerEngine.Companion.error
 import kotlinx.coroutines.Job
 import java.security.MessageDigest
 
-internal const val MAX_PROFILE = 64 * 1024
+internal const val MAX_PROFILE = com.henry.dalapp.agent.ResidentProfile.MAX_FIELD_LENGTH
 
 /** Device configuration has one writer. Admission and revocation share this short critical section;
  * it never waits on an assistant lane, a remote call, or a job's completion. */
@@ -51,7 +54,28 @@ internal class ServerSharing(private val store: ServerStore) {
 
     @Synchronized fun release(owner: String) { leases.remove(owner) }
 
-    @Synchronized fun sync(req: HostRequest): HostReply {
+    /** Only the lane holding this exact approval may continue after the phone returns its edit. */
+    @Synchronized fun acceptPhoneEdit(owner: String, proposal: PhoneProposal, receipt: HostPhoneEdit): HostReply {
+        val revision = receipt.revision
+        return when (proposal) {
+            is PhoneProposal.User -> {
+                if (receipt.skill != null || config.user != proposal.before) return error("STALE")
+                sync(HostRequest("user", text = proposal.text, revision = revision), owner)
+            }
+            is PhoneProposal.Skill -> {
+                val edit = proposal.proposal
+                if (!edit.updating) return if (receipt.skill == null && revision == 0L) HostReply(true) else error("INVALID")
+                val skill = receipt.skill ?: return error("INVALID")
+                if (skill != edit.document.copy(updatedAt = skill.updatedAt)) return error("INVALID")
+                if (!edit.matches(config.skills[skill.id]?.item)) return error("STALE")
+                sync(HostRequest("skill", itemId = skill.id, text = HostWire.json.encodeToString(skill), revision = revision), owner)
+            }
+        }
+    }
+
+    @Synchronized fun sync(req: HostRequest): HostReply = sync(req, null)
+
+    private fun sync(req: HostRequest, origin: String?): HostReply {
         if (req.revision <= 0) return error("INVALID")
         if (req.action == "user") {
             if (req.text.length > MAX_PROFILE) return error("INVALID")
@@ -60,15 +84,15 @@ internal class ServerSharing(private val store: ServerStore) {
             store.user(req.text, req.revision)
             val changed = config.user != req.text
             config = config.copy(user = req.text, userRevision = req.revision)
-            if (changed) leases.values.toList().forEach { it.job.cancel() }
+            if (changed) leases.filterKeys { it != origin }.values.forEach { it.job.cancel() }
             return synced(req.revision)
         }
         val id = req.itemId
         if (id.isBlank() || id.length > 256 || req.text.length > 1024 * 1024) return error("INVALID")
-        return try { syncItem(req, id) } catch (_: kotlinx.serialization.SerializationException) { error("INVALID") }
+        return try { syncItem(req, id, origin) } catch (_: kotlinx.serialization.SerializationException) { error("INVALID") }
     }
 
-    private fun syncItem(req: HostRequest, id: String): HostReply = when (req.action) {
+    private fun syncItem(req: HostRequest, id: String, origin: String?): HostReply = when (req.action) {
             "sync" -> update(req, config.providers, req.provider, { provider ->
                 provider.id == id && provider.models.all { it.id.isNotBlank() && it.modelId.isNotBlank() } &&
                     provider.models.map { it.id }.distinct().size == provider.models.size
@@ -76,7 +100,7 @@ internal class ServerSharing(private val store: ServerStore) {
             "skill" -> update(req, config.skills, decode<SkillDocument>(req), { skill ->
                 skill.id == id && isValidSkillId(id) && skill.name.isNotBlank() &&
                     skill.body.isNotBlank() && skill.body.length <= MAX_PROFILE * 4
-            }) { next -> config.copy(skills = next) }
+            }, origin) { next -> config.copy(skills = next) }
             "mcp" -> update(req, config.mcps, decode<McpServerConfig>(req), { mcp ->
                 mcp.id == id && validMcp(mcp)
             }) { next -> config.copy(mcps = next) }
@@ -96,7 +120,7 @@ internal class ServerSharing(private val store: ServerStore) {
 
     private inline fun <reified T : Any> update(
         req: HostRequest, items: Map<String, Revision<T>>, item: T?, valid: (T) -> Boolean,
-        replace: (Map<String, Revision<T>>) -> ServerConfig,
+        origin: String? = null, replace: (Map<String, Revision<T>>) -> ServerConfig,
     ): HostReply {
         val id = req.itemId
         val old = items[id]
@@ -119,7 +143,7 @@ internal class ServerSharing(private val store: ServerStore) {
             is HostService -> true
             else -> false
         }
-        for ((model, job) in leases.values.toList()) {
+        for ((model, job) in leases.filterKeys { it != origin }.values) {
             if (model.id in changedModels || (model.supportsTools && toolRevoked)) job.cancel()
         }
         return synced(req.revision)

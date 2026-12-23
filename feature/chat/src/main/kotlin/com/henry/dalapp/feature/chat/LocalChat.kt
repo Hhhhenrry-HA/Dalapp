@@ -1,9 +1,10 @@
 package com.henry.dalapp.feature.chat
 import android.net.Uri
 import com.henry.dalapp.agent.GroupInput
-import com.henry.dalapp.agent.ConversationHistoryTools
-import com.henry.dalapp.agent.groupConversation
-import com.henry.dalapp.agent.withoutTurnPrivateHistory
+import com.henry.dalapp.env.conversationTools
+import com.henry.dalapp.env.GroupFileSnapshot
+import com.henry.dalapp.feature.chat.browser.BrowserHost
+import com.henry.dalapp.feature.chat.browser.BrowserTools
 import com.henry.dalapp.agent.GroupTurn
 import com.henry.dalapp.storage.PendingGroupRun
 import com.henry.dalapp.agent.GroupOutput
@@ -171,6 +172,7 @@ data class ChatUiState(
 @Inject
 @SingleIn(AppScope::class)
 class LocalChat(
+    private val application: android.app.Application,
     val fleet: com.henry.dalapp.storage.HostFleet,
     private val repo: DalappRepository,
     private val llmClient: DirectLlmClient,
@@ -342,7 +344,8 @@ class LocalChat(
         }
             .catch { if (it !is IllegalStateException || repo.getConversation(id)?.isAssistant == true) throw it else emit(Unit) }
     }
-    private val promptChanges = combine(privateChanges, repo.sharedMemory.observeChanges(), speechStore.config) { _, _, _ -> Unit }
+    private val promptChanges = combine(privateChanges, repo.sharedMemory.observeChanges(), speechStore.config,
+        mcp.sshMcp.services) { _, _, _, _ -> Unit }
     private val contextDependencies = combine(
         skillCatalog.skills, mcp.discovered, mcp.servers, promptChanges, environments.sshEnvironments,
     ) { _, _, _, _, _ -> Unit }
@@ -933,15 +936,16 @@ class LocalChat(
 
     private suspend fun promptFor(
         history: List<AgentMessage>, preset: ModelPreset, env: AssistantWorkspaces, currentSettings: AppSettings,
-        persona: Persona, turn: ChatRun? = null,
+        persona: Persona, tools: List<ToolDefinition>, turn: ChatRun? = null, group: GroupTurn? = null,
     ): String {
         val base = DalappPrompts.buildSystemPrompt(
             profile = persona.profile,
             directory = persona.memory.directory(),
             sharedDirectory = repo.sharedMemory.directory(),
             workspaceSummary = env.tools.description,
-            skillCatalog = SkillActivationProjector.buildCatalogPrompt(skillCatalog.skills.value),
-            isFirstRun = turn?.scheduled == null && turn?.delegation == null && history.size <= 1,
+            skillCatalog = if (preset.supportsTools) SkillActivationProjector.buildCatalogPrompt(skillCatalog.skills.value) else "",
+            tools = tools, delegated = turn?.delegation != null,
+            isFirstRun = group == null && turn?.scheduled == null && turn?.delegation == null && history.size <= 1,
             supportsTools = preset.supportsTools,
             hasMemory = true,
         )
@@ -957,61 +961,67 @@ class LocalChat(
         snapshots: WorkspaceImageSnapshot = WorkspaceImageSnapshot(repo.attachmentStore),
         approval: ApprovalMode = ApprovalMode.ASK,
         group: GroupTurn? = null,
+        runId: String? = turn?.runId,
         currentAttachments: List<MessageAttachment> = emptyList(),
-    ): ToolRegistry = assembleAssistantTools(
-        preset = preset,
-        workspace = AssistantToolWorkspace.Routed(env.tools),
-        memory = persona.memory.files,
-        shared = repo.sharedMemory.files,
-        images = snapshots,
-        skills = skillCatalog.tools,
-        delivery = currentSettings.deliverResponse,
-        assistantTools = { buildList {
-            val owner = persona.id
-            if (turn?.delegation == null) addAll(ConversationHistoryTools(
-                repo.conversationHistory(owner), group?.input?.thread?.id?.let(::groupConversation),
-                group?.input?.let { input -> input.thread.events.any { it.id == input.triggerId && it.sender == null && owner in it.mentions } } == true,
-            ).tools())
-            if (group != null) {
-                add(group.tool())
-            } else if (turn?.delegation == null) {
-                addAll(scheduleTools(tasks, preset, approval, env.tools::publicTarget, owner))
-                add(UpdateProfileTool(persona.profile) { before, next -> repo.replaceProfile(owner, before, next) })
-                if (turn?.scheduled == null) add(setupHostTool { name ->
-                    turn != null && activeConvId.value == owner && setupRequest.compareAndSet(null, owner to name)
-                })
-                if (turn?.scheduled == null) add(com.henry.dalapp.agent.cancelContinuationsTool {
-                    cancelDelegationContinuations(owner)
-                })
-                if (turn?.scheduled == null) addAll(delegationTools(
-                    owner, ::delegationTargets, { repo.delegations.find(owner, it) },
-                ) { item, target, instruction ->
-                    acceptHandoff(checkNotNull(turn), item, target, instruction)
-                })
-            }
-        } },
-        serviceTools = { buildList {
-            val voiceConfig = speechStore.config.value.tts
-            if (turn?.delegation == null && voiceConfig.canGenerateVoice) {
-                add(com.henry.dalapp.agent.SpeechTool(voiceConfig, { speechStore.config.value.tts }, snapshots::saveVoice))
-            }
-            addAll(webTools.createTools { turn?.continuation?.execution?.webSearch ?: settings.value.webSearch })
-            if (turn != null && group == null && turn.scheduled == null && turn.delegation == null && turn.continuation == null &&
-                com.henry.dalapp.feature.chat.browser.BrowserHost.supported()) {
-                addAll(com.henry.dalapp.feature.chat.browser.BrowserTools(persona.id, turn.runId, snapshots).tools())
-            }
-            if (currentSettings.imageGen.provider != ImageGenProvider.NONE) {
-                add(
-                    imageGen.withImageStorage(snapshots::saveGeneratedImage).createTool(
-                        configProvider = { turn?.continuation?.execution?.imageGen ?: settings.value.imageGen },
-                        conversationImagesProvider = { conversationImages.toList() },
-                    ),
-                )
-            }
-        } },
-        mcp = mcp::agentTools,
-        turnAttachmentTool = repo.attachmentStore.turnAttachmentTool(currentAttachments),
-    )
+    ): ToolRegistry {
+        val interactive = turn?.scheduled == null && turn?.delegation == null && turn?.continuation == null
+        return assembleAssistantTools(
+            preset = preset,
+            workspace = AssistantToolWorkspace.Routed(env.tools),
+            memory = persona.memory.files,
+            shared = repo.sharedMemory.files,
+            images = snapshots,
+            readSkill = skillCatalog.read,
+            delivery = currentSettings.deliverResponse,
+            assistantTools = { buildList {
+                val owner = persona.id
+                if (turn?.delegation == null) {
+                    add(PhoneJavaScriptTool(application, env.tools.phoneTransform()))
+                    addAll(conversationTools(repo.conversationHistory(owner),
+                        UpdateProfileTool(persona.profile) { before, next -> repo.replaceProfile(owner, before, next) },
+                        fleet.skillSaveTool, scheduleTools(tasks, preset, approval, env.tools::publicTarget, owner), group, interactive,
+                        ownerTools = { listOf(setupHostTool { name ->
+                            val window = group?.input?.thread?.id?.let { com.henry.dalapp.agent.groupConversation(it) } ?: owner
+                            !runId.isNullOrBlank() && fleet.foreground.value && (group != null || isSelected(owner)) &&
+                                requestSetup(window, name)
+                        }) },
+                    ) {
+                        if (turn?.scheduled != null) emptyList() else buildList {
+                            add(com.henry.dalapp.agent.cancelContinuationsTool { cancelDelegationContinuations(owner) })
+                            addAll(delegationTools(owner, ::delegationTargets, { repo.delegations.find(owner, it) }) { item, target, instruction ->
+                                acceptHandoff(checkNotNull(turn), item, target, instruction)
+                            })
+                        }
+                    })
+                }
+            } },
+            serviceTools = { buildList {
+                val voiceConfig = speechStore.config.value.tts
+                if (turn?.delegation == null && voiceConfig.canGenerateVoice) {
+                    add(com.henry.dalapp.agent.SpeechTool(voiceConfig, { speechStore.config.value.tts }, snapshots::saveVoice))
+                }
+                addAll(webTools.createTools { turn?.continuation?.execution?.webSearch ?: settings.value.webSearch })
+                if (interactive && BrowserHost.supported()) {
+                    addAll(BrowserTools(persona.id, runId.orEmpty(), snapshots, groupId = group?.input?.thread?.id).tools())
+                }
+                if (currentSettings.imageGen.provider != ImageGenProvider.NONE) {
+                    add(
+                        imageGen.withImageStorage(snapshots::saveGeneratedImage).createTool(
+                            configProvider = { turn?.continuation?.execution?.imageGen ?: settings.value.imageGen },
+                            conversationImagesProvider = { conversationImages.toList() },
+                        ),
+                    )
+                }
+            } },
+            mcp = {
+                mcp.agentTools() + if (interactive) mcp.sshMcp.toolsFor(persona.id) else emptyList()
+            },
+            workProducts = turn?.delegation == null,
+            groupFile = group?.let { GroupFileSnapshot(snapshots::saveDocument) },
+            preview = SlideLayoutPreview(application.resources, snapshots),
+            turnAttachmentTool = repo.attachmentStore.turnAttachmentTool(currentAttachments, group?.input, repo.groups),
+        )
+    }
 
     private suspend fun inspectGroupMember(group: GroupTurn, compact: Boolean): com.henry.dalapp.host.HostContext =
         withGroupInput(group, null, {}) { request, _, _, _, _, compression, threshold ->
@@ -1041,7 +1051,7 @@ class LocalChat(
         check(preset.model.isNotBlank())
         val work = repo.groups.work(id, owner)
         val history = if (delivery == null) group.history(work) else {
-            val question = repo.conversationHistory(owner).groupQuestion(group.question, input, work)
+            val question = repo.conversationHistory(owner).groupQuestion(group, work)
             group.history(work).dropLast(1) + question
         }
         val env = environments.forStoredTurn(owner)
@@ -1049,18 +1059,20 @@ class LocalChat(
         try {
             val persona = persona(owner)
             val images = history.flatMap { it.attachments }.filter { it.kind == AttachmentKind.IMAGE }.toMutableList()
-            val currentAttachments = input.thread.events.singleOrNull { it.id == input.triggerId }
-                ?.takeIf { it.sender == null }?.attachments.orEmpty()
             val registry = toolsFor(preset, env, images, current, persona, snapshots = snapshots, approval = target.approvalMode,
-                group = group, currentAttachments = currentAttachments)
-            val prompt = group.prompt(promptFor(history, preset, env, current, persona), preset.supportsTools)
+                group = group, runId = delivery?.runId, currentAttachments = group.ownerAttachments)
+            val prompt = group.prompt(promptFor(history, preset, env, current, persona, registry.definitions(), group = group), preset.supportsTools)
             val compression = compactor.newRun(current.autoCompactPercent, summaryPreset(current, preset, profiles),
                 repo::recordRequestLog, compacting)
             currentCoroutineContext().ensureActive()
             val request = LlmChatRequest(preset, prompt, history, registry.definitions(), "group-work:$id:$owner")
             return use(request, registry, target.approvalMode, snapshots, images, compression, current.autoCompactPercent)
         } finally {
-            try { snapshots.discardPending() } finally { withContext(NonCancellable + Dispatchers.IO) { env.close() } }
+            try {
+                if (delivery != null) withContext(NonCancellable + Dispatchers.Main.immediate) { BrowserHost.finish(delivery.runId) }
+            } finally {
+                try { snapshots.discardPending() } finally { withContext(NonCancellable + Dispatchers.IO) { env.close() } }
+            }
         }
     }
 
@@ -1082,7 +1094,7 @@ class LocalChat(
                         is AgentRunEvent.AssistantCommitted -> save(event.message)
                         is AgentRunEvent.WorkFinished -> save(event.message)
                         is AgentRunEvent.ToolFinished -> {
-                            save(event.message.withoutTurnPrivateHistory())
+                            save(event.message)
                             snapshots.receiptStored(event.message.attachments)
                             images.addAll(event.message.attachments.filter { it.kind == AttachmentKind.IMAGE })
                         }
@@ -1101,8 +1113,8 @@ class LocalChat(
         currentSettings: AppSettings = settings.value,
     ): LlmChatRequest {
         val persona = persona(id)
-        return LlmChatRequest(preset, promptFor(history, preset, env, currentSettings, persona), history,
-            toolsFor(preset, env, emptyList(), currentSettings, persona).definitions(), id,
+        val tools = toolsFor(preset, env, emptyList(), currentSettings, persona).definitions()
+        return LlmChatRequest(preset, promptFor(history, preset, env, currentSettings, persona, tools), history, tools, id,
             workspaceRevisions = env.contextRevisions())
     }
 
@@ -1134,9 +1146,17 @@ class LocalChat(
         return repo.getMessages(id)
     }
 
+    private var setupWindow: String? = null
     val setupRequest = MutableStateFlow<Pair<String, String>?>(null)
 
-    /** The wizard sends the assistant's name and a bounded, non-credential inspection. */
+    @Synchronized fun bindSetupWindow(window: String?) {
+        if (setupWindow != window) setupRequest.value = null
+        setupWindow = window
+    }
+
+    @Synchronized private fun requestSetup(window: String, name: String) =
+        setupWindow == window && setupRequest.compareAndSet(null, window to name)
+
     /** Puts text in a phone assistant's input box for the owner to review; never sends it. */
     fun prefillDraft(assistantId: String, text: String) {
         check(com.henry.dalapp.host.HostedId.parse(assistantId) == null)
@@ -1428,7 +1448,7 @@ class LocalChat(
                 val toolRegistry = toolsFor(preset, env, conversationImages, runSettings, persona, turn, snapshots, approvalMode,
                     currentAttachments = currentAttachments)
                 scheduled?.report?.let(toolRegistry::register)
-                val systemPrompt = promptFor(baseHistory, preset, env, runSettings, persona, turn)
+                val systemPrompt = promptFor(baseHistory, preset, env, runSettings, persona, toolRegistry.definitions(), turn)
                 val history = if (prelude.isNotEmpty()) {
                     val now = System.currentTimeMillis()
                     val committed = prelude.map { it.copy(createdAt = now + it.createdAt) }
@@ -1607,7 +1627,7 @@ class LocalChat(
                     checkpoints.cancel()
                     try {
                         withContext(NonCancellable + Dispatchers.Main.immediate) {
-                            com.henry.dalapp.feature.chat.browser.BrowserHost.finish(turn.runId)
+                            BrowserHost.finish(turn.runId)
                         }
                     } finally { snapshots.discardPending() }
                 }

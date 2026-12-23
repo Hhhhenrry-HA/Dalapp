@@ -2,6 +2,6 @@
     <string name="tool_skill_save">保存技能</string>
     <string name="skill_confirm_new">新建技能「%1$s」</string>
     <string name="skill_confirm_update">更新技能「%1$s」</string>
-    <string name="skill_confirm_off">保存后默认关闭。</string>
-    <string name="skill_confirm_keep">覆盖原技能，保持启用。</string>
+    <string name="skill_confirm_off">保存到手机技能库，默认关闭，不会自动共享给设备。</string>
+    <string name="skill_confirm_keep">替换手机技能库中的原技能，保持启用，并同步到已获授权的设备。</string>
 </resources>

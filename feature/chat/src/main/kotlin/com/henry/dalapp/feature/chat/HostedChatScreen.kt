@@ -664,6 +664,7 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
         if (!actionable || assistant?.let(applies) != true) return
         if (command in setOf(HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.SEND)) positions.openLatest = key.assistantId
         val approval = command == HostedCommand.APPROVE
+        val approvalRun = if (approval) checkNotNull(assistant?.active) else null
         if (approval) approvalInFlight = true else {
             working = true
             verified = false
@@ -707,7 +708,7 @@ private class HostedSession(val fleet: HostFleet, val key: HostedKey, private va
                         throw e // No mutation can be sent without its durable receipt address.
                     }
                 }
-                val reply = item.req.exchange()
+                val reply = if (approvalRun != null) fleet.approve(key.sshId, item.req, approvalRun) else item.req.exchange()
                 when (command) {
                     HostedCommand.COMPACT, HostedCommand.REGENERATE, HostedCommand.RESUBMIT, HostedCommand.SEND -> {
                         check(reply.run?.id == req.runId)
@@ -1112,7 +1113,9 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                                 val delegation = remember(activity) { DelegationActivity(activity) }
                                 for (card in delegation.cards) key(card.id) { HostedHandoff(session, card, verified, onOpenRecipient) }
                                 delegation.otherTools?.let { ToolHistory(it) }
-                                HostedFileDeliveries(activity.steps, session.manageable, session::download)
+                                HostedFileDeliveries(activity.steps, session.manageable, onReference = if (session.editable) {
+                                    { reference -> session.updateDraft(listOf(session.draft, reference).filter(String::isNotBlank).joinToString("\n")) }
+                                } else null, fetch = session::download)
                                 ChatAttachments(activity.hostedMedia)
                             }
                         }
@@ -1142,9 +1145,8 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                         onRetry = { regenerate = it }, onEdit = { editing = it })
                     MessageRole.CHECKPOINT -> CheckpointDividerCard(row)
                 }
-                if (row.role == MessageRole.USER) {
-                    ChatAttachments(row.attachments, alignEnd = true)
-                    if (row.id in snap.attachments) HostedAttachmentNotice()
+                if (row.role == MessageRole.USER && row.id in snap.attachments) {
+                    HostedAttachmentNotice()
                 }
             }
         }

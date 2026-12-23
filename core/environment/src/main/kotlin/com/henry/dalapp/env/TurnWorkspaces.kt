@@ -51,6 +51,13 @@ class TurnWorkspaces(
         require(defaultId == null || defaultId in names)
     }
 
+    private val home = RunFiles(phone.files)
+
+    fun phoneTransform() = WorkspaceTransform(home)
+
+    internal fun homeTools(attachments: com.henry.dalapp.agent.TurnAttachmentTool?, preview: SlidePreview?, groupFile: GroupFileSnapshot?) =
+        WorkProductTools(phone, commands, attachments, preview, home, groupFile).tools()
+
     fun publicTarget(id: String? = null): ToolWorkspace? = (id ?: defaultId)?.let { key ->
         names[key]?.let { ToolWorkspace(key, it) }
     }
@@ -64,7 +71,7 @@ class TurnWorkspaces(
 
     fun createTools(memory: FileSpace? = null, images: ImageSnapshot? = null, shared: FileSpace? = null): List<AgentTool> {
         // The Android application UID can see every assistant. A working directory is not a sandbox.
-        val local = phone.createTools(memory, images, shared).associateBy { it.definition.name }
+        val local = phone.toolsForRun(home, memory, images, shared).associateBy { it.definition.name }
         // Each target has exactly one set of read observations for this registry, including read_image.
         val opened = ConcurrentHashMap<String, Map<String, AgentTool>>().apply { put(LOCAL_WORKSPACE_ID, local) }
         val opening = targets.mapValues { Mutex() }

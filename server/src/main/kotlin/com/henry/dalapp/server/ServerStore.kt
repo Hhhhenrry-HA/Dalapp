@@ -12,6 +12,8 @@ import java.util.Base64
 import com.henry.dalapp.agent.GroupWork
 import com.henry.dalapp.agent.GroupProgress
 import com.henry.dalapp.agent.groupProgress
+import com.henry.dalapp.agent.groupMedia
+import com.henry.dalapp.agent.isGroupFileSnapshot
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.delegationResultId
 import com.henry.dalapp.agent.delegationResultMessage
@@ -518,7 +520,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
         val journal = if (regeneration == null) run.journal else versionJournal(run.id)
         for (row in messages) {
             append(owner, row, journal, handoffId)
-            commitGeneratedMedia(owner, run.id, row)
+            commitGeneratedMedia(owner, run, row)
         }
         if (finished) {
             if (regeneration != null) finishRegeneration(owner, run.id, regeneration, run.status == SUCCEEDED)
@@ -706,15 +708,26 @@ internal class ServerStore(root: Path) : AutoCloseable {
     fun saveGeneratedMedia(owner: String, runId: String, name: String, mimeType: String, bytes: ByteArray,
         transcript: String = "",
     ): MessageAttachment {
-        require(validUuid(owner) && validUuid(runId))
         require(name.isNotBlank() && name.length <= 255 && name.none { it.isISOControl() || it == '/' || it == '\\' })
         require(transcript.length <= MAX_PROFILE && bytes.size.toLong() in 1L..MessageAttachment.MAX_BYTES)
         val kind = if (mimeType.startsWith("image/")) AttachmentKind.IMAGE else AttachmentKind.BINARY
         val media = MessageAttachment(name = name, mimeType = mimeType, kind = kind,
             localPath = "", sizeBytes = bytes.size.toLong(), transcript = transcript)
         require(media.hostedMediaExtension() != null && (kind != AttachmentKind.IMAGE || transcript.isEmpty()))
+        return stageMedia(owner, runId, media, bytes)
+    }
+
+    fun saveGroupFile(owner: String, runId: String, name: String, mime: String, bytes: ByteArray): MessageAttachment {
+        val file = MessageAttachment(name = name, mimeType = mime, localPath = "", sizeBytes = bytes.size.toLong())
+        require(file.isGroupFileSnapshot())
+        return stageMedia(owner, runId, file, bytes)
+    }
+
+    private fun stageMedia(owner: String, runId: String, media: MessageAttachment, bytes: ByteArray): MessageAttachment {
+        require(validUuid(owner) && validUuid(runId))
         val digest = mediaDigest(bytes)
         transaction {
+            if (media.isGroupFileSnapshot()) check(groupKey(owner, runId)?.groupId != null)
             change("""INSERT INTO generated_media(owner,id,run_id,descriptor,size,digest)
                 SELECT owner,?,id,?,?,? FROM runs WHERE owner=? AND id=? AND active=1""",
                 media.id, HostWire.json.encodeToString(media), media.sizeBytes, digest, owner, runId)
@@ -756,10 +769,22 @@ internal class ServerStore(root: Path) : AutoCloseable {
         val id = request.attachmentId ?: return null
         if (!validUuid(owner) || !validUuid(id) || request.receiptId.isNotEmpty() || request.index != -1 ||
             request.taskRunId.isNotEmpty() || request.offset < 0 || request.offset % HostFileChunk.BYTES != 0L) return null
-        return db.query("""SELECT m.size,b.data,m.digest FROM generated_media m JOIN generated_media_block b
-            ON b.owner=m.owner AND b.media_id=m.id WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL AND b.start=?
-             AND NOT EXISTS ($GROUP_QUESTION_MEDIA)""",
-            owner, id, request.offset) {
+        if (request.groupRunId.isNotEmpty() && !validUuid(request.groupRunId)) return null
+        // A private download cannot select a group file by UUID, or vice versa. Only group
+        // downloads need to consult the run and its receipt; group inputs are never downloadable.
+        return db.query("""SELECT m.size,b.data,m.digest,r.state,t.body FROM generated_media m
+            JOIN generated_media_block b ON b.owner=m.owner AND b.media_id=m.id
+            LEFT JOIN group_work g ON g.owner=m.owner AND g.id=m.run_id
+            LEFT JOIN runs r ON r.owner=g.owner AND r.id=g.id
+            LEFT JOIN messages t ON t.owner=g.owner AND t.id=m.receipt
+            WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL AND b.start=?
+            AND coalesce(g.id,'')=? AND (g.id IS NULL OR (r.active=0 AND m.receipt<>r.question))""",
+            owner, id, request.offset, request.groupRunId) {
+            if (request.groupRunId.isNotEmpty()) {
+                val run = HostWire.json.decodeFromString<HostRun>(it.getString(4))
+                val receipt = HostWire.json.decodeFromString<AgentMessage>(it.getString(5))
+                if (!run.allowsGroupDownload(receipt, id)) return@query null
+            }
             HostFileChunk(request.offset, it.getLong(1), Base64.getEncoder().encodeToString(it.getBytes(2)),
                 if (request.offset == 0L) it.getString(3) else null)
         }.singleOrNull()
@@ -790,12 +815,16 @@ internal class ServerStore(root: Path) : AutoCloseable {
         return data
     }
 
-    private fun Connection.commitGeneratedMedia(owner: String, runId: String, message: AgentMessage) {
+    private fun Connection.commitGeneratedMedia(owner: String, run: HostRun, message: AgentMessage) {
         if (message.role != MessageRole.TOOL && message.role != MessageRole.ASSISTANT) return
         for (attachment in message.attachments) {
-            if (attachment.localPath.isNotEmpty() || attachment.hostedMediaExtension() == null) continue
+            if (attachment.localPath.isNotEmpty()) continue
+            if (attachment.hostedMediaExtension() == null) {
+                if (!run.isGroup || !attachment.isGroupFileSnapshot()) continue
+                check(message.groupMedia().singleOrNull() == attachment)
+            }
             change("""UPDATE generated_media SET receipt=? WHERE owner=? AND id=? AND run_id=? AND receipt IS NULL
-                AND descriptor=?""", message.id, owner, attachment.id, runId, HostWire.json.encodeToString(attachment))
+                AND descriptor=?""", message.id, owner, attachment.id, run.id, HostWire.json.encodeToString(attachment))
         }
     }
 

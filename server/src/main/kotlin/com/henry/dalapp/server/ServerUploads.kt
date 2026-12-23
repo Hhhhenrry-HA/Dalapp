@@ -21,6 +21,13 @@ import java.util.Base64
 /** Daemon-private staging. A stage is not a chat attachment and cannot be downloaded. */
 internal class ServerUploads(private val root: Path, private val now: () -> Long = System::currentTimeMillis) {
     private var lastSweep: Long? = null
+    private val activeGroupFiles = mutableSetOf<Path>()
+
+    /** Unlike a pending send, a live on-demand file may be reopened after a long approval wait. */
+    @Synchronized fun retainGroupFile(owner: String, transfer: String, ref: HostAttachmentRef): Boolean =
+        withCompleted(owner, transfer, listOf(ref)) {
+            activeGroupFiles.add(checkNotNull(runDirectory(owner, transfer)))
+        } == true
 
     private fun runDirectory(owner: String, run: String): Path? = if (validUuid(owner) && validUuid(run))
         root.resolve(owner).resolve(run) else null
@@ -47,7 +54,7 @@ internal class ServerUploads(private val root: Path, private val now: () -> Long
             if (probe) return HostUploadReceipt(0, false)
             if (request.offset != 0L || Files.exists(meta, NOFOLLOW_LINKS)) return null
             val totals = stagedReservations(directory)
-            if (totals.runFiles >= HostUpload.MAX_FILES || totals.runBytes + ref.size > HostUpload.MAX_BATCH_BYTES ||
+            if (!HostUpload.fitsBatch(totals.runFiles + 1, totals.runBytes + ref.size) ||
                 totals.entries >= MAX_STAGED_ENTRIES || totals.bytes + ref.size > STAGING_BYTES) return null
             privateDirectory(root)
             privateDirectory(directory.parent)
@@ -111,8 +118,7 @@ internal class ServerUploads(private val root: Path, private val now: () -> Long
     @Synchronized fun resolve(owner: String, run: String, refs: List<HostAttachmentRef>): List<MessageAttachment>? {
         if (refs.isEmpty()) return emptyList()
         val directory = runDirectory(owner, run) ?: return null
-        if (refs.size > HostUpload.MAX_FILES || refs.any { !it.valid() } || refs.sumOf { it.size } > HostUpload.MAX_BATCH_BYTES ||
-            refs.map { it.id }.toSet().size != refs.size) return null
+        if (!HostUpload.acceptsRefs(refs)) return null
         if (!Files.isDirectory(root, NOFOLLOW_LINKS) || !Files.isDirectory(directory.parent, NOFOLLOW_LINKS) ||
             !Files.isDirectory(directory, NOFOLLOW_LINKS)) return null
         val result = refs.map { ref ->
@@ -130,6 +136,7 @@ internal class ServerUploads(private val root: Path, private val now: () -> Long
 
     @Synchronized fun discard(owner: String, run: String) {
         val directory = runDirectory(owner, run) ?: return
+        activeGroupFiles.remove(directory)
         if (Files.isDirectory(root, NOFOLLOW_LINKS) && Files.isDirectory(directory.parent, NOFOLLOW_LINKS)) {
             removeTree(directory)
             deleteEmpty(directory.parent)
@@ -150,7 +157,7 @@ internal class ServerUploads(private val root: Path, private val now: () -> Long
     private fun sweep() {
         val expiry = now() - TTL
         for (home in directories(root)) {
-            for (run in directories(home)) if (Files.getLastModifiedTime(run, NOFOLLOW_LINKS).toMillis() <= expiry) removeTree(run)
+            for (run in directories(home)) if (run !in activeGroupFiles && Files.getLastModifiedTime(run, NOFOLLOW_LINKS).toMillis() <= expiry) removeTree(run)
             deleteEmpty(home)
         }
     }

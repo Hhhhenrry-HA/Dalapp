@@ -367,9 +367,17 @@ class MainActivity : ComponentActivity() {
         }
         val setup by chat.setupRequest.collectAsStateWithLifecycle()
         val savedDevices by fleet.servers.collectAsStateWithLifecycle()
+        val setupWindow = when {
+            nav.current != Route.Chat || hosted != null || createDialog || createGroup -> null
+            selectedGroup != null -> activeGroup?.let { com.henry.dalapp.agent.groupConversation(it.id) }
+            else -> chatState.currentConversation?.id?.takeIf { chatState.ready && chat.isSelected(it) }
+        }
+        androidx.compose.runtime.DisposableEffect(chat, setupWindow) {
+            chat.bindSetupWindow(setupWindow)
+            onDispose { chat.bindSetupWindow(null) }
+        }
         setup?.let { request ->
-            if (nav.current == Route.Chat && hosted == null && selectedGroup == null &&
-                chatState.currentConversation?.id == request.first && !createDialog) {
+            if (setupWindow == request.first) {
                 fun clear() { chat.setupRequest.compareAndSet(request, null) }
                 val selected = savedDevices.singleOrNull { it.name == request.second }
                 if (selected != null) com.henry.dalapp.feature.environment.HostSetupDialog(
@@ -709,6 +717,7 @@ class MainActivity : ComponentActivity() {
                     val servers by vm.servers.collectAsStateWithLifecycle()
                     val tools by vm.discoveredTools.collectAsStateWithLifecycle()
                     McpServersScreen(
+                        sshMcp = vm.sshMcp,
                         servers = servers,
                         discoveredTools = tools,
                         onSaveServer = vm::save,

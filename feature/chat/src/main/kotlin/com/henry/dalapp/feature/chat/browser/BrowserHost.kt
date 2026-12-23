@@ -24,7 +24,7 @@ internal object BrowserHost {
     private val runs = mutableMapOf<String, BrowserRun>()
     private val pages = mutableStateListOf<BrowserPage>()
     private val tabs = BrowserTabs(pages, ::dispose)
-    private val windows = mutableMapOf<String, BrowserViewport>()
+    private val windows = mutableMapOf<BrowserChat, BrowserViewport>()
     var loginSaved by mutableStateOf(true)
         private set
 
@@ -36,9 +36,9 @@ internal object BrowserHost {
         loginSaved = BrowserProfiles.identity.enabled
     }
 
-    fun applicationContext(owner: String): Context? {
+    fun applicationContext(chat: BrowserChat): Context? {
         mainThread()
-        return windows[owner]?.context?.applicationContext
+        return windows[chat]?.context?.applicationContext
     }
 
     fun page(owner: String, runId: String, id: String): RenderedPage {
@@ -46,7 +46,7 @@ internal object BrowserHost {
         return checkNotNull(tabs.find(owner, runId, id)?.rendered?.takeIf { alive(it.view) }) { BrowserCopy.closed }
     }
 
-    fun create(owner: String, runId: String, width: Int, height: Int, access: BrowserAccess): RenderedPage {
+    fun create(owner: String, runId: String, chat: BrowserChat, width: Int, height: Int, access: BrowserAccess): RenderedPage {
         mainThread()
         require(owner.isNotBlank() && runId.isNotBlank() && width > 0 && height > 0)
         check(supported()) { BrowserCopy.unavailable }
@@ -54,10 +54,10 @@ internal object BrowserHost {
         check((access.restrictedOrigin != null) == (access.mode == BrowserMode.INTERACTIVE && BrowserProfiles.identity.enabled)) {
             BrowserCopy.changedAccess
         }
-        val attached = windows[owner]?.takeIf { it.isAttachedToWindow && it.windowVisibility == View.VISIBLE }
+        val attached = windows[chat]?.takeIf { it.isAttachedToWindow && it.windowVisibility == View.VISIBLE }
             ?: error(BrowserCopy.noWindow)
-        val run = runs.getOrPut(runId) { BrowserRun(owner) }
-        check(run.owner == owner)
+        val run = runs.getOrPut(runId) { BrowserRun(owner, chat) }
+        check(run.owner == owner && run.chat == chat)
         require(pages.count { it.runId == runId } < MAX_PAGES) { "Close an unused page first" }
         val profile = run.profile(access.mode, BrowserProfiles.identity, BrowserProfiles::freshName)
         val view = WebView(attached.context)
@@ -66,7 +66,7 @@ internal object BrowserHost {
             view.isSaveEnabled = false
             view.isSaveFromParentEnabled = false
             val rendered = RenderedPage(view, access)
-            val page = BrowserPage(owner, runId, width, height, rendered)
+            val page = BrowserPage(run, runId, width, height, rendered)
             tabs.add(page)
             attached.append(page)
             return rendered
@@ -86,9 +86,9 @@ internal object BrowserHost {
     fun isManual(view: WebView): Boolean = alive(view) && pages.any { it.view === view && it.human && it.shown }
 
     fun chooseUpload(view: WebView, callback: ValueCallback<Array<Uri>>): Boolean {
-        if (!isManual(view)) return false
+        if (!isManual(view) || view.windowVisibility != View.VISIBLE || !view.hasWindowFocus()) return false
         val page = lookup(view)
-        return windows[page.owner]?.uploads?.begin(page, callback) == true
+        return windows[page.chat]?.uploads?.begin(page, callback) == true
     }
 
     fun close(view: WebView, rendererGone: Boolean = false) {
@@ -100,7 +100,7 @@ internal object BrowserHost {
 
     private fun dispose(page: BrowserPage) {
         val view = page.view
-        val container = windows[page.owner] ?: view.parent as? BrowserViewport
+        val container = windows[page.chat] ?: view.parent as? BrowserViewport
         page.closed = true
         page.shown = false
         page.human = false
@@ -123,7 +123,9 @@ internal object BrowserHost {
         mainThread()
         val run = runs.remove(runId) ?: return
         try { closeRunPages(run.owner, runId) }
-        finally { run.release().forEach(BrowserProfiles::retire) }
+        finally {
+            run.release().forEach { name -> releaseBrowserResource("profile") { BrowserProfiles.retire(name) } }
+        }
     }
 
     suspend fun handoff(view: WebView): Exit.Returned {
@@ -183,36 +185,38 @@ internal object BrowserHost {
         }
     }
 
-    private fun finishAssistant(owner: String) {
-        runs.filterValues { it.owner == owner }.keys.toList().forEach(::finish)
+    private fun finishRuns(matches: (BrowserRun) -> Boolean) {
+        runs.filterValues(matches).keys.toList().forEach { id -> releaseBrowserResource("run") { finish(id) } }
     }
 
     fun forget(owner: String) {
         mainThread()
-        finishAssistant(owner)
+        finishRuns { it.owner == owner }
         BrowserProfiles.revoke { it.assistant == owner }
     }
 
     fun mount(target: BrowserViewport) {
         mainThread()
-        windows[target.owner]?.takeUnless { it === target }?.let(::unmount)
+        windows[target.chat]?.takeUnless { it === target }?.let(::unmount)
         initialize(target.context)
-        windows[target.owner] = target
+        windows[target.chat] = target
     }
 
     fun unmount(target: BrowserViewport) {
         mainThread()
-        if (windows[target.owner] !== target) return
-        windows.remove(target.owner)
-        finishAssistant(target.owner)
+        if (windows[target.chat] !== target) return
+        windows.remove(target.chat)
+        finishRuns { it.chat == target.chat }
     }
 
-    fun pages(owner: String): List<BrowserPage> = pages.filter { it.owner == owner }
-    fun shown(owner: String): BrowserPage? = pages.firstOrNull { it.owner == owner && it.shown }
+    fun pages(chat: BrowserChat): List<BrowserPage> = pages.filter { it.chat == chat }
+    fun shown(chat: BrowserChat): BrowserPage? = pages.firstOrNull { it.chat == chat && it.shown }
 
     fun show(page: BrowserPage) {
-        if (page.closed || windows[page.owner] == null) return
-        shown(page.owner)?.takeUnless { it === page }?.let(::hide)
+        if (page.closed || windows[page.chat] == null) return
+        val current = shown(page.chat)
+        if (current === page || current?.human == true) return
+        current?.let(::hide)
         page.shown = true
     }
 
@@ -225,7 +229,7 @@ internal object BrowserHost {
         if (page.control == null) page.control = CompletableDeferred()
         page.rendered.target.takeControl(page.rendered.blockedNavigations)
         page.human = true
-        windows[page.owner]?.update(page)
+        windows[page.chat]?.update(page)
     }
 
     fun giveBack(page: BrowserPage) {
@@ -269,10 +273,11 @@ internal object BrowserHost {
     }
 
     private fun returnControl(page: BrowserPage, exit: Exit) {
-        windows[page.owner]?.uploads?.cancel(page)
         page.human = false
-        windows[page.owner]?.update(shown(page.owner))
-        page.resume(exit)
+        page.shown = false
+        val window = windows[page.chat]
+        releaseBrowserResource("picker") { window?.uploads?.cancel(page) }
+        try { window?.update(shown(page.chat)) } finally { page.resume(exit) }
     }
 
     private fun lookup(view: WebView): BrowserPage = pages.firstOrNull { it.view === view } ?: error(BrowserCopy.closed)
@@ -288,12 +293,14 @@ internal sealed interface Exit {
 }
 
 internal class BrowserPage(
-    override val owner: String,
+    run: BrowserRun,
     override val runId: String,
     val width: Int,
     val height: Int,
     val rendered: RenderedPage,
 ) : BrowserTabs.Tab {
+    override val owner = run.owner
+    val chat = run.chat
     override val id get() = rendered.id
     val view get() = rendered.view
     val local get() = rendered.access.mode == BrowserMode.OFFLINE

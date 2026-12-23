@@ -78,7 +78,8 @@ internal fun AssistantFiles.workspaceBrowser(owner: String) = ServerWorkspace(di
 
 /** Only called while the assistant lane is held and no turn owns the workspace. */
 internal class ServerWorkspace(private val root: Path, private val moves: WorkspaceMoveJournal) {
-    fun execute(request: HostWorkspaceRequest, upload: MessageAttachment? = null, staging: Path? = null): HostReply = try {
+    fun execute(request: HostWorkspaceRequest, upload: MessageAttachment? = null, staging: Path? = null,
+                expectedDigest: String? = null): HostReply = try {
         recoverMove()
         val parts = parts(request.path, request.op == WorkspaceAction.LIST || request.op == WorkspaceAction.SEARCH || request.op == WorkspaceAction.IMPORT)
         when (request.op) {
@@ -89,7 +90,9 @@ internal class ServerWorkspace(private val root: Path, private val moves: Worksp
             }
             WorkspaceAction.IMPORT_STATUS -> ServerEngine.error("INVALID")
             WorkspaceAction.TEXT -> atParent(parts) { dir, leaf -> result(text = loadText(dir, leaf)) }
-            WorkspaceAction.DOWNLOAD -> atParent(parts) { dir, leaf -> download(dir, leaf, request.offset, request.revision) }
+            WorkspaceAction.DOWNLOAD -> atParent(parts) { dir, leaf ->
+                download(dir, leaf, request.offset, request.revision, expectedDigest)
+            }
             WorkspaceAction.SAVE -> save(parts, request)
             WorkspaceAction.MKDIR -> atParent(parts) { dir, leaf -> dir.createDirectory(leaf); result() }
             WorkspaceAction.MOVE -> move(parts, parts(request.target, false), request.revision)
@@ -144,10 +147,7 @@ internal class ServerWorkspace(private val root: Path, private val moves: Worksp
 
     private fun parts(path: String, rootAllowed: Boolean): List<String> {
         if (rootAllowed && path.isEmpty()) return emptyList()
-        require(path.length in 1..4096 && path.none(Char::isISOControl))
-        return requireNotNull(WorkspacePath.segments(path)).also { segments ->
-            require(segments.size <= 64 && segments.all { it.encodeToByteArray().size <= 255 })
-        }
+        return requireNotNull(WorkspacePath.deliverySegments(path))
     }
 
     private fun <T> atDirectory(parts: List<String>, block: (Directory) -> T): T {
@@ -350,7 +350,7 @@ internal class ServerWorkspace(private val root: Path, private val moves: Worksp
         }
     }
 
-    private fun download(dir: Directory, leaf: Path, offset: Long, expected: String): HostReply {
+    private fun download(dir: Directory, leaf: Path, offset: Long, expected: String, expectedDigest: String?): HostReply {
         val before = dir.checked(leaf)
         if (!before.isRegularFile) throw IOException()
         if (expected.isNotEmpty()) requireRevision(before, expected)
@@ -358,25 +358,33 @@ internal class ServerWorkspace(private val root: Path, private val moves: Worksp
         if (size > WorkspacePath.MAX_DELIVERY_BYTES) return ServerEngine.error("FILE_LIMIT")
         require(offset >= 0 && offset <= size && (offset < size || offset == 0L) && offset % HostFileChunk.BYTES == 0L)
         val bytes = ByteArray(minOf(HostFileChunk.BYTES.toLong(), size - offset).toInt())
-        val digest = if (offset == 0L) MessageDigest.getInstance("SHA-256") else null
+        // Each receipt download request may arrive independently. Hash the exact bytes being
+        // returned in place, never an earlier scan of the path or a separate read of this range.
+        val digest = if (offset == 0L || expectedDigest != null) MessageDigest.getInstance("SHA-256") else null
         dir.fd.newByteChannel(leaf, setOf(READ, NOFOLLOW_LINKS)).use { channel ->
             if (channel.size() != size) throw WorkspaceConflict()
-            channel.position(offset)
+            val scratch = if (digest != null) ByteBuffer.allocate(64 * 1024) else null
+            fun hashUntil(end: Long) {
+                val block = checkNotNull(scratch)
+                while (channel.position() < end) {
+                    block.clear().limit(minOf(block.capacity().toLong(), end - channel.position()).toInt())
+                    if (channel.read(block) <= 0) throw IOException()
+                    checkNotNull(digest).update(block.flip())
+                }
+            }
+            if (digest != null) hashUntil(offset) else channel.position(offset)
             val buffer = ByteBuffer.wrap(bytes)
             while (buffer.hasRemaining()) if (channel.read(buffer) <= 0) throw IOException()
             if (digest != null) {
                 digest.update(bytes)
-                val tail = ByteBuffer.allocate(64 * 1024)
-                while (channel.position() < size) {
-                    tail.clear().limit(minOf(tail.capacity().toLong(), size - channel.position()).toInt())
-                    if (channel.read(tail) <= 0) throw IOException()
-                    digest.update(tail.flip())
-                }
+                hashUntil(size)
             }
         }
         requireRevision(dir.checked(leaf), revision(before))
         val b64 = Base64.getEncoder()
-        return HostReply(true, file = HostFileChunk(offset, size, b64.encodeToString(bytes), digest?.digest()?.let(b64::encodeToString)))
+        val actual = digest?.digest()?.let(b64::encodeToString)
+        if (expectedDigest != null && actual != expectedDigest) throw WorkspaceConflict()
+        return HostReply(true, file = HostFileChunk(offset, size, b64.encodeToString(bytes), actual.takeIf { offset == 0L }))
     }
 
     private fun result(text: String? = null) = HostReply(true, workspace = HostWorkspaceReply(text = text))

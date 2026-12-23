@@ -77,13 +77,13 @@ data class GroupInput(val thread: GroupThread, val memberId: String, val trigger
     /** Transport authorization is independent of the public transcript and carries no historical files. */
     fun authorizedAttachments(): List<MessageAttachment> = thread.events.single { it.id == triggerId }
         .takeIf { it.profile == null && it.sender == null && memberId in it.mentions && memberId in it.remoteAttachmentRecipients }
-        ?.attachments.orEmpty()
+        ?.attachments.orEmpty().map { it.withPublicName() }
 }
 
 /** Replica content is independent of which member is called or authorized to download a file. */
 fun GroupEvent.groupReplicaProjection() = copy(
     attachments = emptyList(),
-    attachmentNames = if (attachments.isEmpty()) attachmentNames else attachments.map { it.name },
+    attachmentNames = publicFileNames(),
     voiceTranscripts = publicVoiceTranscripts(),
     remoteAttachmentRecipients = emptyList(),
 )

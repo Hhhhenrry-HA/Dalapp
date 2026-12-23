@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import com.henry.dalapp.agent.McpEndpoint
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.McpToolDescriptor
 import com.henry.dalapp.ui.components.DalappDialogBody
@@ -46,15 +47,13 @@ private sealed interface Probe {
     data class Failed(val reason: String) : Probe
 }
 
-/** 请求头名称：HTTP token 字符，不允许空格和冒号。 */
-private val HEADER_NAME = Regex("""^[!#$%&'*+.^_`|~0-9A-Za-z-]+$""")
-
 private fun HeaderRow.isBlank() = name.isBlank() && value.isBlank()
-private fun HeaderRow.isValid() = isBlank() || HEADER_NAME.matches(name.trim())
+private fun HeaderRow.isValid() = isBlank() || McpEndpoint.header(name.trim(), value)
 
 @Composable
 internal fun McpServerEditor(
     initial: McpServerConfig,
+    onNpm: (McpSource.Npm) -> Unit,
     onSave: (McpServerConfig) -> Unit,
     onTest: suspend (McpServerConfig) -> Result<List<McpToolDescriptor>>,
     onClose: () -> Unit,
@@ -70,14 +69,18 @@ internal fun McpServerEditor(
 
     val filled = rows.filterNot { it.isBlank() }
     val duplicate = filled.groupBy { it.name.trim().lowercase() }.any { it.value.size > 1 }
-    val headersValid = rows.all { it.isValid() } && !duplicate
+    val choices = remember(url) { if (url.isBlank()) emptyList() else parseMcpInput(url) }
+    val endpoint = McpEndpoint.host(url.trim())
+    var headersCleared by remember(initial) { mutableStateOf(false) }
+    val headersValid = rows.all { it.isValid() } && !duplicate && filled.size <= 32
     val dirty = name != initial.name || url != initial.url || filled != initialRows
-    val canSubmit = name.isNotBlank() && url.isNotBlank() && headersValid
+    val canSubmit = McpEndpoint.validName(name.trim()) && endpoint != null && headersValid
 
     fun draft() = initial.copy(
         name = name.trim(),
         url = url.trim(),
         headers = filled.associate { it.name.trim() to it.value.trim() },
+        enabled = initial.enabled && initial.url == url.trim() && initialRows == filled,
     )
 
     fun invalidateProbe() {
@@ -101,12 +104,44 @@ internal fun McpServerEditor(
                 )
                 OutlinedTextField(
                     value = url,
-                    onValueChange = { url = it; invalidateProbe() },
-                    label = { Text("服务地址") },
-                    supportingText = { Text("支持 Streamable HTTP 和 SSE") },
-                    singleLine = true,
+                    onValueChange = { input ->
+                        if (input.trim() != url.trim() && rows.isNotEmpty()) {
+                            headersCleared = true
+                            rows.clear()
+                        }
+                        url = input
+                        invalidateProbe()
+                    },
+                    label = { Text("服务地址、配置或 npm 包名") },
+                    supportingText = { Text(if (endpoint == null) "粘贴后先在手机上识别，不会自动连接。" else "Streamable HTTP · $endpoint") },
+                    minLines = 2, maxLines = 4,
+                    visualTransformation = if (url.trimStart().startsWith('{')) PasswordVisualTransformation()
+                        else androidx.compose.ui.text.input.VisualTransformation.None,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (headersCleared) Text("地址已更改，旧请求头已清除。", style = MaterialTheme.typography.bodySmall)
+                if (endpoint == null) choices.forEach { choice ->
+                    val prefix = choice.name?.let { "$it · " }.orEmpty()
+                    when (val source = choice.source) {
+                        is McpSource.Other -> Text(prefix + source.help, style = MaterialTheme.typography.bodySmall)
+                        is McpSource.Http -> TextButton(onClick = {
+                            val selected = initial.copy(name = name).replaceSource(choice)
+                            name = selected.name
+                            url = selected.url
+                            rows.clear()
+                            rows.addAll(selected.headers.map { HeaderRow(it.key, it.value) })
+                            invalidateProbe()
+                        }) { Text("${prefix}导入 ${McpEndpoint.host(source.url)}（${source.headers.size} 个请求头）") }
+                        is McpSource.Npm -> TextButton(onClick = { probeJob?.cancel(); onNpm(source) }) {
+                            Text("${prefix}选择 SSH 设备安装 ${source.coordinate}")
+                        }
+                    }
+                }
+                if (endpoint != null && !url.trim().startsWith("https:", true)) {
+                    Text("HTTP 连接未加密，地址、请求头和工具数据可能被读取。", color = MaterialTheme.colorScheme.error)
+                }
+                if (endpoint != null && !draft().enabled) Text("保存后暂不启用。打开服务开关后，手机助手可使用它。", style = MaterialTheme.typography.bodySmall)
+                if (endpoint != null) {
                 Text("请求头（可选，加密保存）", style = MaterialTheme.typography.titleSmall)
                 rows.forEachIndexed { index, row ->
                     val nameError = !row.isValid() ||
@@ -134,15 +169,16 @@ internal fun McpServerEditor(
                 }
                 if (!headersValid) {
                     Text(
-                        if (duplicate) "请求头名称不能重复。" else "请求头名称只能包含字母、数字和 - _ 等符号，不能有空格或冒号。",
+                        if (duplicate) "请求头名称不能重复。" else McpSource.Other.HEADERS.help,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                TextButton(onClick = { rows.add(HeaderRow()) }) {
+                TextButton(onClick = { rows.add(HeaderRow()) }, enabled = rows.size < 32) {
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("添加请求头")
+                }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(

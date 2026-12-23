@@ -1,63 +1,97 @@
 package com.henry.dalapp.server
 
 import com.henry.dalapp.host.HostAssistant
+import com.henry.dalapp.host.HostModelGrant
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
-import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostTask
 import com.henry.dalapp.server.ServerEngine.Companion.error
+import com.henry.dalapp.tasks.ScheduleAction
+import com.henry.dalapp.tasks.ScheduleIssue
+import com.henry.dalapp.tasks.ScheduleRejected
 import java.time.DateTimeException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Caller holds the owning assistant's admission lock. Only the daemon computes due times. */
 internal class ServerTasks(private val owner: String, private val store: ServerStore, private val sharing: ServerSharing) {
     fun request(current: HostAssistant, req: HostRequest, now: Long): HostReply {
-        if (req.action == "taskLog") return journal(req)
-        if (req.action == "tasks") return list()
-        return synchronized(sharing) { mutate(current, req, now) }
+        val action = when (req.action) {
+            "taskLog" -> return journal(req)
+            "tasks" -> return list()
+            "schedule" -> ScheduleAction.CREATE
+            "pauseTask" -> ScheduleAction.PAUSE
+            "resumeTask" -> ScheduleAction.RESUME
+            "deleteTask" -> ScheduleAction.DELETE
+            else -> return error("INVALID")
+        }
+        val input = req.task ?: return error("INVALID")
+        return synchronized(sharing) {
+            val result = mutate(current, action, input, req.modelGrant, now)
+            if (result.ok) list() else result
+        }
     }
 
-    private fun mutate(current: HostAssistant, req: HostRequest, now: Long): HostReply {
-        val input = req.task ?: return error("INVALID")
+    /** Tool preparation and commit re-enter the lane separately; approval never holds either lock. */
+    fun forTurn(mutex: Mutex, runId: String, grant: HostModelGrant, current: () -> HostAssistant?): ServerScheduleAccess {
+        suspend fun <T> locked(block: (HostAssistant) -> T): T = mutex.withLock {
+            val context = currentCoroutineContext()
+            synchronized(sharing) {
+                context.ensureActive()
+                val live = current()?.takeIf { it.id == owner && it.active?.id == runId }
+                    ?: throw ScheduleRejected(ScheduleIssue.TURN_UNAVAILABLE)
+                block(live)
+            }
+        }
+        return ServerScheduleAccess(owner,
+            list = { locked { store.tasks(owner) } },
+            change = { action, input -> locked { mutate(it, action, input, grant, System.currentTimeMillis()) } },
+        )
+    }
+
+    /** The phone controls and in-turn tools share validation, grants, revision checks and writes. */
+    private fun mutate(current: HostAssistant, action: ScheduleAction, input: HostTask, modelGrant: HostModelGrant?, now: Long): HostReply {
         if (!validUuid(input.id)) return error("INVALID")
         val tasks = store.tasks(owner)
         val saved = tasks.singleOrNull { it.id == input.id }
-        if (req.action == "schedule") {
+        if (action == ScheduleAction.CREATE) {
             if (saved != null) return error("STALE")
-            if (input.title.isBlank() || input.title.length > HostTask.MAX_TITLE || input.title.any(Char::isISOControl) ||
-                input.instruction.isBlank() || input.instruction.length > HostTask.MAX_INSTRUCTION ||
-                input.revision != 1L || input.nextAt != null || input.paused || input.timing.start.length > 64 ||
-                input.timing.zone.length > 128) return error("INVALID")
+            if (input.revision != HostTask.INITIAL_REVISION || input.nextAt != null || input.paused) return error("INVALID")
             if (tasks.size >= HostTask.MAX_TASKS) return error("TASK_LIMIT")
         } else if (saved == null || saved.revision != input.revision) return error("STALE")
-        when (req.action) {
-            "schedule", "resumeTask" -> {
+        val next = when (action) {
+            ScheduleAction.CREATE, ScheduleAction.EDIT, ScheduleAction.RESUME -> {
                 if (!input.matches(current)) return error("STALE")
-                if (saved != null && !saved.paused) return error("STALE")
-                // Only the confirmed model/permissions may change when resuming a paused schedule.
-                val spec = saved?.copy(mode = current.mode, modelId = current.modelId,
-                    paused = false, revision = saved.revision + 1) ?: input
-                val next = try { spec.timing.nextAfter(now) }
+                if (action == ScheduleAction.RESUME && saved?.paused != true) return error("STALE")
+                if (action == ScheduleAction.EDIT && current.active?.taskId == input.id) return error("BUSY")
+                // Resume confirms execution settings only. Never apply other fields from a client's copy.
+                val spec = if (action == ScheduleAction.RESUME) checkNotNull(saved).copy(mode = current.mode, modelId = current.modelId)
+                    else input
+                if (!HostTask.validContent(spec.title, spec.instruction, spec.timing)) return error("INVALID")
+                val due = try { spec.timing.nextAfter(now) }
                     catch (_: IllegalArgumentException) { null }
                     catch (_: DateTimeException) { null }
                     ?: return error("INVALID")
-                val enabled = spec.copy(nextAt = next)
                 val grant = sharing.config.grant(input.modelId) ?: return error("MODEL_UNAVAILABLE")
-                if (req.modelGrant != grant) return error("STALE")
-                if (saved == null) {
-                    if (!store.createTask(owner, enabled)) return error("STALE")
-                } else store.updateTask(owner, saved, enabled)
+                if (modelGrant != grant) return error("STALE")
+                spec.copy(nextAt = due, paused = false, revision = if (saved == null) spec.revision else saved.revision + 1)
             }
-            "pauseTask" -> {
+            ScheduleAction.PAUSE -> {
                 if (saved?.nextAt == null) return error("STALE")
-                store.updateTask(owner, saved, saved.pause())
+                saved.pause()
             }
-            "deleteTask" -> {
+            ScheduleAction.DELETE -> {
                 if (current.active?.taskId == input.id) return error("BUSY")
-                store.updateTask(owner, checkNotNull(saved), null)
+                null
             }
-            else -> return error("INVALID")
+            ScheduleAction.RUN_NOW -> return error("INVALID")
         }
-        return list()
+        if (saved == null) {
+            if (!store.createTask(owner, checkNotNull(next))) return error("STALE")
+        } else store.updateTask(owner, saved, next)
+        return HostReply(true, tasks = listOfNotNull(next))
     }
 
     private fun list() = HostReply(true, tasks = store.tasks(owner), taskRuns = store.recentTasks(owner))

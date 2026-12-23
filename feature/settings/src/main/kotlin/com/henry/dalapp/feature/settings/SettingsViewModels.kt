@@ -9,7 +9,6 @@ import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.agent.WebSearchConfig
 import com.henry.dalapp.session.GenerationState
 import com.henry.dalapp.session.SettingsState
-import com.henry.dalapp.session.SkillCatalog
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.storage.BackupFormatException
@@ -94,7 +93,7 @@ class DiagnosticsViewModel(
 class BackupViewModel(
     private val repo: DalappRepository,
     private val contentResolver: ContentResolver,
-    private val skills: SkillCatalog,
+    private val fleet: com.henry.dalapp.storage.HostFleet,
     private val generation: GenerationState,
     private val messages: UiMessages,
 ) : ViewModel() {
@@ -139,20 +138,15 @@ class BackupViewModel(
                 val summary = withContext(Dispatchers.IO) {
                     val input = contentResolver.openInputStream(uri) ?: throw java.io.IOException("无法读取所选文件")
                     // The codec closes the input before the repository begins the restore.
-                    repo.backupManager.import(input, password)
+                    repo.backupManager.import(input, password, fleet::checkNewSkillId)
                 }
-                try {
-                    withContext(Dispatchers.IO) { skills.refresh() }
-                    messages.toast("已恢复 ${summary.conversations} 位助手、${summary.profiles} 个模型服务")
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    messages.toast("备份已恢复，但未能刷新技能列表。请重新打开应用。")
-                }
+                messages.toast("已恢复 ${summary.conversations} 位助手、${summary.profiles} 个模型服务")
             } catch (e: CancellationException) {
                 throw e
             } catch (_: RestoreIncompleteException) {
                 messages.toast("恢复失败，未能撤回所有改动。请保留备份，先核对本机数据。")
+            } catch (e: com.henry.dalapp.agent.SkillEditException) {
+                messages.toast("无法恢复：${e.message}")
             } catch (e: BackupFormatException) {
                 messages.toast("无法恢复：${e.message}")
             } catch (e: com.henry.dalapp.storage.BackupRestoreBusyException) {

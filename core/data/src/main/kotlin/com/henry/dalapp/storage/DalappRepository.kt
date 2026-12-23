@@ -31,6 +31,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
@@ -97,12 +99,19 @@ class DalappRepository internal constructor(
 ) {
     private val db = databases.main
     private val services = databases.services
-    val skillRepo by lazy { MarkdownSkillRepository(skillsRoot) }
+    internal val skillRepo by lazy { MarkdownSkillRepository(skillsRoot) }
+    private val skillDocuments by lazy { MutableStateFlow(skillRepo.listSkills()) }
+    internal val committedSkills by lazy { skillDocuments.asStateFlow() }
     private val writeMutex = Mutex()
 
-    /** Skill edits and backup snapshots/restores share the same exclusion boundary. */
-    internal suspend fun <T> editSkills(block: MarkdownSkillRepository.() -> T): T =
-        withContext(kotlinx.coroutines.Dispatchers.IO) { writeMutex.withLock { skillRepo.block() } }
+    /** Skill edits, grant confirmations and backup restores share the same exclusion boundary. */
+    internal suspend fun <T> withSkillsLocked(block: MarkdownSkillRepository.() -> T): T =
+        withContext(Dispatchers.IO) { writeMutex.withLock { skillRepo.block() } }
+
+    internal suspend fun <T> editSkills(block: MarkdownSkillRepository.() -> T): T = withSkillsLocked {
+        val documents = skillDocuments
+        block().also { documents.value = listSkills() }
+    }
     private val convDao = db.conversationDao()
     private val versions = db.replyVersionDao()
     private val local = db.localChatDao()
@@ -180,7 +189,7 @@ class DalappRepository internal constructor(
             if (revoked.isNotEmpty()) services.withTransaction { for (row in revoked) sshDao.upsert(row) }
             logDao.removeDiagnosticContent()
             // Install bundled skills only after the persisted configuration has opened successfully.
-            skillRepo
+            committedSkills
             storageOpened = true
         }
     }
@@ -1005,8 +1014,17 @@ class DalappRepository internal constructor(
     fun observeMcpServers(): Flow<List<McpServerConfig>> =
         mcpDao.observeChanges().map { writeMutex.withLock { mcpDao.getAll() }.map { it.toDomain() } }
 
-    suspend fun saveMcpServer(server: McpServerConfig) = writeMutex.withLock {
-        mcpDao.upsert(server.copy(updatedAt = System.currentTimeMillis()).toEntity())
+    internal val mcpInstallations = taskOutputRoot.resolveSibling("mcp-ssh-installations")
+
+    internal suspend fun mcpServer(id: String) = writeMutex.withLock { mcpDao.findById(id)?.toDomain() }
+
+    suspend fun saveMcpServer(server: McpServerConfig): McpServerConfig = writeMutex.withLock {
+        require(!server.enabled || com.henry.dalapp.agent.McpEndpoint.valid(server))
+        val current = mcpDao.findById(server.id)?.toDomain()
+        check(current == null || current.updatedAt == server.updatedAt)
+        val saved = server.copy(updatedAt = maxOf(System.currentTimeMillis(), (current?.updatedAt ?: 0L) + 1))
+        mcpDao.upsert(saved.toEntity())
+        saved
     }
 
     suspend fun deleteMcpServer(id: String) = writeMutex.withLock {
@@ -1026,6 +1044,12 @@ class DalappRepository internal constructor(
     private val sshInUse = java.util.concurrent.ConcurrentHashMap<String, SshUsers>()
 
     internal fun hostUser() = assistants.observeHomeUser()
+
+    internal suspend fun saveHostUser(before: String, text: String) = writeMutex.withLock {
+        require(text.length <= ResidentProfile.MAX_FIELD_LENGTH)
+        check(assistants.home()?.user.orEmpty() == before)
+        assistants.saveHome(AssistantHomeRow(user = text))
+    }
 
     suspend fun <T> useHostConnection(expected: SshEnvironmentConfig, block: suspend () -> T): T {
         writeMutex.withLock {
@@ -1155,12 +1179,15 @@ class DalappRepository internal constructor(
     }
 
     /** 同 ID 覆盖同一所有者的数据；文件/设置失败须回退，进程被终止时不保证跨存储原子性。 */
-    internal suspend fun restoreFromBackup(payload: DalappBackupPayload): Unit = withContext(Dispatchers.IO) {
+    internal suspend fun restoreFromBackup(payload: DalappBackupPayload, checkNewSkillId: (String) -> Unit = {}): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
             if (payload.sshEnvironments.any { sshInUse.containsKey(it.id) }) {
                 throw BackupRestoreBusyException("有正在使用的 SSH 设备，请先关闭相关连接或停止任务。")
             }
             DalappBackupCodec.validate(payload)
+            // A backup can recreate a skill while the old server is offline. Check before
+            // staging any changes, under the same lock as edits and new grant confirmations.
+            for (id in payload.skills.keys) if (skillRepo.readSkill(id) == null) checkNewSkillId(id)
             groups.validateRestoreLocked(payload.groups)
             validateLocalBackupOwners(payload)
             validateBackupModelOwners(payload.profiles)
@@ -1275,6 +1302,8 @@ class DalappRepository internal constructor(
         }
 
         val priorLocalOrder = if (restored.conversations.isNotEmpty()) legacySidebarSeed() else emptyList()
+        // Keep the previous catalog visible through staging and rollback, even if this is its first reader.
+        val documents = if (payload.skills.isEmpty()) null else skillDocuments
         revokeWorkspaceAccess(workspaces.keys)
         val applied = files.apply()
         var settingsBefore: AppSettings? = null
@@ -1283,6 +1312,7 @@ class DalappRepository internal constructor(
         var droppedGroupAttachments = emptyList<MessageAttachment>()
         val newOwners = workspaces.keys.filterNot(assistantMemory::containsKey)
         try {
+            val nextSkills = documents?.let { skillRepo.listSkills() }
             preferences.update { current ->
                 check(!current.webSearchUnavailable && !current.imageGenUnavailable) { "无法读取本机服务设置" }
                 settingsBefore = current
@@ -1302,6 +1332,7 @@ class DalappRepository internal constructor(
                     assistants.saveHome(AssistantHomeRow(user = restored.assistantHome.user))
                 }
             }
+            if (documents != null && nextSkills != null) documents.value = nextSkills
         } catch (e: Throwable) {
             newOwners.forEach { assistantMemory.remove(it) }
             // The caller already runs this region in NonCancellable.

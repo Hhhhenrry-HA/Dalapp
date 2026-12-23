@@ -170,6 +170,20 @@ class AssistantStorageTest {
         assertNull(repo.memoryFor(next).readMemory("topic.md"))
     }
 
+    @Test fun hostProposalCannotReplaceNewerPhoneProfileOrAnotherAssistantPersona() = runTest {
+        val repo = newRepository()
+        val first = repo.ensureAssistant()
+        val second = repo.createAssistant("Second", identity = "second only")
+        val original = repo.profileFor(first)
+        val other = repo.profileFor(second)
+        repo.saveHostUser(original.user, "saved on phone")
+        assertTrue(runCatching { repo.saveHostUser(original.user, "stale") }.isFailure)
+        assertEquals(original.copy(user = "saved on phone"), repo.profileFor(first))
+        assertEquals(other.copy(user = "saved on phone"), repo.profileFor(second))
+        repo.saveHostUser("saved on phone", "")
+        assertEquals("", repo.profileFor(first).user)
+    }
+
     @Test fun sharedProfileConflictsAndScopedMemoryAreIsolatedAndDeletingDoesNotRecreateNotes() = runTest {
         val repo = newRepository()
         val first = repo.ensureAssistant()
@@ -416,7 +430,7 @@ class AssistantStorageTest {
             repo.backupManager.export(zip, includeSecrets = false)
         }
         val restored = newRepository()
-        restored.backupManager.import(zip.toByteArray().inputStream())
+        restored.backupManager.import(zip.toByteArray().inputStream()) {}
         val log = restored.receivedDelegations(recipient).single().id
         assertEquals(original, restored.getMessages(log).first())
         assertTrue(restored.searchMessages("Review the draft").isEmpty())
@@ -492,7 +506,7 @@ class AssistantStorageTest {
         val buffer = ByteArrayOutputStream()
         src.backupManager.export(buffer, includeSecrets = false)
         val dest = newRepository()
-        dest.backupManager.import(buffer.toByteArray().inputStream())
+        dest.backupManager.import(buffer.toByteArray().inputStream()) {}
 
         assertTrue(dest.ensureAssistant() in setOf(a, b))
         val rows = dest.observeConversations().first().associateBy { it.id }
@@ -550,7 +564,7 @@ class AssistantStorageTest {
         val dest = newRepository()
         val localFile = dest.attachmentStore.fileFor(file.name).apply { writeText("Unrelated local file") }
         val bytes = archive.toByteArray()
-        dest.backupManager.import(bytes.inputStream())
+        dest.backupManager.import(bytes.inputStream()) {}
         val snapshot = dest.snapshotForBackup(false)
         val split = snapshot.conversations.single().copy(messages = listOf(input, batch),
             replyVersions = mapOf(input.id to listOf(ReplyVersion("old", listOf(receipt), interrupted = true))))
@@ -561,7 +575,7 @@ class AssistantStorageTest {
         assertNotEquals(file, copy)
         assertArrayEquals(file.readBytes(), copy.readBytes())
         assertEquals("Unrelated local file", localFile.readText())
-        dest.backupManager.import(bytes.inputStream())
+        dest.backupManager.import(bytes.inputStream()) {}
         assertEquals(copy.path, dest.delegations.find(owner, card.id)?.images?.single()?.localPath)
         assertEquals(setOf(localFile.name, copy.name), dest.attachmentStore.root.list().orEmpty().toSet())
         dest.deleteMessage(owner, batch.id)
@@ -641,10 +655,16 @@ class AssistantStorageTest {
         fun step(sender: GroupMember) = GroupEvent(sender = sender, triggerId = question.id, text = "Checking", progress = true)
         val stopped = step(a)
         val beforeDisconnect = step(b)
-        val afterReconnect = step(b)
-        val final = GroupEvent(sender = b, triggerId = question.id, text = "Done")
-        for (event in listOf(beforeDisconnect, stopped, beforeDisconnect, afterReconnect, final)) store.append(id, event)
-        assertEquals(listOf(question, beforeDisconnect, stopped, afterReconnect, final), checkNotNull(store.get(id)).events.drop(1))
+        val renamed = b.copy(name = "Editor", device = "Work")
+        val roster = GroupEvent(profile = GroupProfile("Group", listOf(a, renamed)))
+        val afterReconnect = step(renamed)
+        val final = GroupEvent(sender = renamed, triggerId = question.id, text = "Done")
+        for (event in listOf(beforeDisconnect, stopped, roster, beforeDisconnect.copy(sender = renamed), afterReconnect, final)) {
+            store.append(id, event)
+        }
+        assertTrue(runCatching { store.append(id, beforeDisconnect.copy(sender = a)) }.isFailure)
+        assertTrue(runCatching { store.append(id, beforeDisconnect.copy(sender = renamed, text = "Changed")) }.isFailure)
+        assertEquals(listOf(question, beforeDisconnect, stopped, roster, afterReconnect, final), checkNotNull(store.get(id)).events.drop(1))
     }
 
     @Test fun syncSnapshotChecksRosterAndGenerationOnEachRead() = runTest {
@@ -730,6 +750,28 @@ class AssistantStorageTest {
         }
     }
 
+    @Test fun invalidRemoteBatchKeepsDraftAndDoesNotRestrictPhoneOnlySend() = runTest {
+        val repo = newRepository()
+        val local = GroupMember(repo.ensureAssistant(), "A", "Phone")
+        val remote = GroupMember(HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString()).key, "B", "VPS")
+        val group = repo.groups.create(GroupProfile("G", listOf(local, remote)))
+        val empty = repo.attachmentStore.fileFor("${GROUP_DRAFT_FILE_PREFIX}empty.txt").apply { createNewFile() }
+        val draft = GroupDraft("Question", listOf(remote.id), attachments = listOf(
+            MessageAttachment(name = empty.name, mimeType = "text/plain", localPath = empty.path)))
+        repo.groups.saveDraft(group, draft)
+        val event = GroupEvent(text = draft.text, mentions = draft.mentions, attachments = draft.attachments,
+            remoteAttachmentRecipients = listOf(remote.id))
+        assertTrue(runCatching { repo.groups.sendDraft(group, draft, event) }.exceptionOrNull() is IllegalArgumentException)
+        assertEquals(draft, repo.groups.loadDraft(group))
+        assertEquals(1, checkNotNull(repo.groups.get(group)).events.size)
+        val localDraft = draft.copy(mentions = listOf(local.id))
+        repo.groups.saveDraft(group, localDraft)
+        repo.groups.sendDraft(group, localDraft, event.copy(mentions = localDraft.mentions, remoteAttachmentRecipients = emptyList()))
+        assertEquals(GroupDraft(), repo.groups.loadDraft(group))
+        assertEquals(localDraft.attachments, checkNotNull(repo.groups.get(group)).events.last().attachments)
+        assertTrue(empty.exists())
+    }
+
     @Test fun groupDraftRemovalAndDeletionReleaseOnlyUnsharedFilesAndStayOutOfBackups() = runTest {
         val repo = newRepository()
         val owner = repo.ensureAssistant()
@@ -779,7 +821,7 @@ class AssistantStorageTest {
 
         val restored = newRepository()
         val unrelated = restored.groups.create(profile.copy(title = "Other project"))
-        restored.backupManager.import(archive.toByteArray().inputStream())
+        restored.backupManager.import(archive.toByteArray().inputStream()) {}
         assertNotNull(restored.groups.get(unrelated))
         val restoredEvent = checkNotNull(restored.groups.get(group)).events.last()
         assertEquals(trigger.copy(attachments = emptyList()), restoredEvent.copy(attachments = emptyList()))
@@ -791,7 +833,7 @@ class AssistantStorageTest {
 
         val old = File(restored.attachmentStore.pathFor("newer.txt")).apply { writeText("newer") }
         restored.groups.append(group, GroupEvent(text = "Not in backup", attachments = listOf(sharedAttachment.copy(localPath = old.path))))
-        restored.backupManager.import(archive.toByteArray().inputStream())
+        restored.backupManager.import(archive.toByteArray().inputStream()) {}
         assertFalse(old.exists())
         assertEquals(restoredEvent, checkNotNull(restored.groups.get(group)).events.last())
         restored.groups.delete(group)
@@ -838,7 +880,8 @@ class AssistantStorageTest {
         val trigger = GroupEvent(text = "Draw and speak", mentions = listOf(member.id))
         val picture = MessageAttachment(name = "image.png", mimeType = "image/png", localPath = "", kind = AttachmentKind.IMAGE, sizeBytes = 3)
         val audio = MessageAttachment(name = "voice.mp3", mimeType = "audio/mpeg", localPath = "", sizeBytes = 3, transcript = "hello")
-        val reply = GroupEvent(sender = member, triggerId = trigger.id, attachments = listOf(picture, audio))
+        val file = MessageAttachment(name = "report.bin", mimeType = com.henry.dalapp.agent.GROUP_FILE_MIME, localPath = "", sizeBytes = 3)
+        val reply = GroupEvent(sender = member, triggerId = trigger.id, attachments = listOf(picture, audio, file))
         val data = byteArrayOf(1, 2, 3)
         val base64 = java.util.Base64.getEncoder()
         val chunk = com.henry.dalapp.host.HostFileChunk(0, 3, base64.encodeToString(data),
@@ -849,10 +892,13 @@ class AssistantStorageTest {
             repo.groups.append(group, trigger)
             val pending = PendingGroupRun(group, member.id, reply.id, trigger.id)
             repo.groups.track(pending)
-            val forged = reply.copy(attachments = listOf(audio.copy(localPath = "/not-local")))
-            assertTrue(runCatching { repo.groups.publishHosted(pending, forged) { chunk } }.isFailure)
+            for (invalid in listOf(file.copy(localPath = "/not-local"), file.copy(name = "../not-local"),
+                    file.copy(sizeBytes = MessageAttachment.MAX_BYTES + 1), file.copy(transcript = "spoof"))) {
+                val forged = reply.copy(attachments = listOf(invalid))
+                assertTrue(runCatching { repo.groups.publishHosted(pending, forged) { chunk } }.isFailure)
+            }
             assertTrue(runCatching { repo.groups.publishHosted(pending, reply) {
-                if (it.attachmentId == audio.id) chunk.copy(digest = "wrong") else chunk
+                if (it.attachmentId == file.id) chunk.copy(digest = "wrong") else chunk
             } }.isFailure)
             assertEquals(trigger, repo.groups.get(group)!!.events.last())
             assertTrue(repo.attachmentStore.root.listFiles().orEmpty().isEmpty())
@@ -864,7 +910,10 @@ class AssistantStorageTest {
             repo.openStorage()
             assertEquals(run, repo.groups.pending().single())
             assertTrue(repo.attachmentStore.root.listFiles().orEmpty().isEmpty())
-            repo.groups.publishHosted(run, reply) { chunk }
+            repo.groups.publishHosted(run, reply) { request ->
+                assertEquals(run.runId, request.groupRunId)
+                chunk
+            }
             assertTrue(repo.groups.pending().isEmpty())
             val committed = repo.groups.get(run.groupId)!!.events.single { it.id == reply.id }
             assertEquals(reply.attachments, committed.attachments.map { it.copy(localPath = "") })
@@ -893,6 +942,14 @@ class AssistantStorageTest {
             repo.groups.record(id, member.id, trigger.id, row.copy(id = "preview", toolName = "read_image"), pending)
             assertTrue(repo.groups.pending().isEmpty())
             repo.groups.record(id, member.id, trigger.id, row, pending)
+            val snapshots = com.henry.dalapp.media.WorkspaceImageSnapshot(repo.attachmentStore)
+            val document = snapshots.saveDocument("report.bin", com.henry.dalapp.agent.GROUP_FILE_MIME, byteArrayOf(3, 4))
+            repo.groups.record(id, member.id, trigger.id, row.copy(id = "published-file",
+                toolName = com.henry.dalapp.agent.PRESENT_TOOL_NAME, attachments = listOf(document)), pending)
+            snapshots.receiptStored(listOf(document))
+            val unpublished = snapshots.saveDocument("discard.bin", com.henry.dalapp.agent.GROUP_FILE_MIME, byteArrayOf(0))
+            snapshots.discardPending()
+            assertFalse(File(unpublished.localPath).exists())
             assertEquals(trigger, repo.groups.get(id)!!.events.last())
             pending
         }
@@ -902,8 +959,12 @@ class AssistantStorageTest {
             val thread = repo.groups.get(run.groupId)!!
             val turn = com.henry.dalapp.agent.GroupTurn(com.henry.dalapp.agent.GroupInput(thread, member.id, trigger.id))
             val media = checkNotNull(turn.recoverMedia(repo.groups.work(run.groupId, member.id)))
-            assertEquals("picture.png", media.attachments.single().name)
+            assertEquals(listOf("picture.png", "report.bin"), media.attachments.map { it.name })
+            val document = media.attachments.last()
+            assertArrayEquals(byteArrayOf(3, 4), File(document.localPath).readBytes())
             val event = GroupEvent(id = run.runId, sender = member, triggerId = trigger.id, attachments = media.attachments)
+            val forged = event.copy(attachments = listOf(media.attachments.first(), document.copy(name = "changed.bin")))
+            assertTrue(runCatching { repo.groups.publishLocal(run, forged) }.isFailure)
             repo.groups.publishLocal(run, event)
             assertTrue(repo.groups.pending().isEmpty())
             assertEquals(event, repo.groups.get(run.groupId)!!.events.last())
@@ -949,7 +1010,7 @@ class AssistantStorageTest {
             repo.groups.forget(peerRun.runId)
             assertEquals(listOf(pending), repo.groups.pending())
             assertTrue(runCatching { repo.groups.delete(pending.groupId) }.isFailure)
-            assertTrue(runCatching { repo.backupManager.import(archive.toByteArray().inputStream()) }
+            assertTrue(runCatching { repo.backupManager.import(archive.toByteArray().inputStream()) {} }
                 .exceptionOrNull() is BackupRestoreBusyException)
             repo.groups.forget(pending.runId)
             assertTrue(repo.groups.stopPending(pending.groupId).isEmpty()) // A late stop cannot recreate a confirmed run.
@@ -958,7 +1019,7 @@ class AssistantStorageTest {
             assertNull(repo.groups.get(pending.groupId))
         }
         val restored = newRepository()
-        restored.backupManager.import(archive.toByteArray().inputStream())
+        restored.backupManager.import(archive.toByteArray().inputStream()) {}
         assertNotNull(restored.groups.get(pending.groupId))
         assertTrue(restored.groups.pending().isEmpty())
     }

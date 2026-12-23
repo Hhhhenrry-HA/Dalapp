@@ -79,10 +79,14 @@ internal class VoiceMessages(context: Context, private val scope: CoroutineScope
     private var ticker: Job? = null
     var state by mutableStateOf(PlaybackState())
         private set
+    private var source: MessageAttachment? = null
+    private var sourceLoader: ChatMediaLoader? = null
+    fun stateFor(attachment: MessageAttachment, load: ChatMediaLoader): PlaybackState? =
+        state.takeIf { source == attachment && sourceLoader == load }
     val output = ChatVoiceOutput({ state.phase.holdsPlayback }, ::stop)
 
     fun toggle(attachment: MessageAttachment, load: ChatMediaLoader) {
-        if (state.sourceId == attachment.id) when (state.phase) {
+        if (source == attachment && sourceLoader == load) when (state.phase) {
             PlaybackPhase.PLAYING -> { pause(); return }
             PlaybackPhase.PAUSED -> { if (beforePlay(output)) start(); return }
             PlaybackPhase.LOADING -> { stop(); return }
@@ -90,6 +94,8 @@ internal class VoiceMessages(context: Context, private val scope: CoroutineScope
         }
         if (!beforePlay(output)) return
         stop()
+        source = attachment
+        sourceLoader = load
         state = PlaybackState(PlaybackPhase.LOADING, attachment.id)
         loading = scope.launch {
             try {
@@ -107,8 +113,12 @@ internal class VoiceMessages(context: Context, private val scope: CoroutineScope
                 }
                 next.setOnCompletionListener { media ->
                     if (player === media) {
+                        val activeSource = source
+                        val activeLoader = sourceLoader
                         val done = state.copy(phase = PlaybackPhase.COMPLETED, positionMs = state.durationMs)
                         stop()
+                        source = activeSource
+                        sourceLoader = activeLoader
                         state = done
                     }
                 }
@@ -138,7 +148,8 @@ internal class VoiceMessages(context: Context, private val scope: CoroutineScope
         }
     }
 
-    fun seekTo(milliseconds: Long) = guarded {
+    fun seekTo(attachment: MessageAttachment, load: ChatMediaLoader, milliseconds: Long) = guarded {
+        if (source != attachment || sourceLoader != load) return@guarded
         if (state.phase != PlaybackPhase.PAUSED && state.phase != PlaybackPhase.PLAYING) return@guarded
         val position = milliseconds.coerceIn(0L, (state.durationMs - 1L).coerceAtLeast(0L))
         player?.seekTo(position, MediaPlayer.SEEK_CLOSEST)
@@ -154,6 +165,8 @@ internal class VoiceMessages(context: Context, private val scope: CoroutineScope
         player = null
         previous?.release()
         abandonFocus()
+        source = null
+        sourceLoader = null
         state = PlaybackState()
     }
 
@@ -188,8 +201,12 @@ internal class VoiceMessages(context: Context, private val scope: CoroutineScope
     }
 
     private fun fail() {
+        val activeSource = source
+        val activeLoader = sourceLoader
         val id = state.sourceId
         stop()
+        source = activeSource
+        sourceLoader = activeLoader
         state = PlaybackState(PlaybackPhase.ERROR, id)
     }
 }

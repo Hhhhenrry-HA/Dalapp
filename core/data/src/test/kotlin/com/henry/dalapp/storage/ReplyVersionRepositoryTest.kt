@@ -144,7 +144,7 @@ class ReplyVersionRepositoryTest {
             // A local cleanup candidate may gain a new reference through content-addressed restore.
             val pendingName = "restored-${DalappBackupCodec.sha256Hex(file.readBytes())}"
             restoredDb.main.attachmentCleanupDao().enqueue(listOf(PendingAttachmentDelete(pendingName)))
-            restored.backupManager.import(ByteArrayInputStream(bytes))
+            restored.backupManager.import(ByteArrayInputStream(bytes)) {}
             restored.openStorage()
             assertTrue(restoredDb.main.attachmentCleanupDao().pending().isEmpty())
             assertEquals(listOf(first, question, current), restored.getMessages(id))

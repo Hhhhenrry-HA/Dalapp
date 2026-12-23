@@ -22,8 +22,14 @@ internal class BrowserIdentity(
     }
 }
 
+/** A group has one visible window, but its members never share run or permission ownership. */
+internal sealed interface BrowserChat {
+    data class Private(val owner: String) : BrowserChat
+    data class Group(val id: String) : BrowserChat
+}
+
 /** Only these names are owned by a run. The shared profile never enters the cleanup set. */
-internal class BrowserRun(val owner: String) {
+internal class BrowserRun(val owner: String, val chat: BrowserChat = BrowserChat.Private(owner)) {
     private val temporary = mutableMapOf<Partition, String>()
     enum class Partition { OFFLINE, PUBLIC, PRIVATE }
 

@@ -3,13 +3,18 @@ package com.henry.dalapp.agent
 import java.io.File
 import java.security.MessageDigest
 
-/** The two starter documents become ordinary, editable user files after the first installation. */
+/** Bundled examples become ordinary, editable user files after installation. */
 internal object StarterSkills {
     fun install(directory: File, repository: MarkdownSkillRepository) {
-        // Per-install marker outside the catalog. Deleting or renaming a starter is a durable choice.
-        val marker = directory.resolve(".starters-v2")
+        installSet(directory, repository, ".starters-v2", listOf("generate-skill", "deploy-dsh"))
+        installSet(directory, repository, ".office-v1", listOf("office"))
+    }
+
+    private fun installSet(directory: File, repository: MarkdownSkillRepository, name: String, ids: List<String>) {
+        // A deletion or rename after installation is a durable user choice.
+        val marker = directory.resolve(name)
         if (marker.exists()) return
-        for (id in listOf("generate-skill", "deploy-dsh")) {
+        for (id in ids) {
             if (directory.resolve("$id.md").exists()) continue
             val text = checkNotNull(javaClass.getResourceAsStream("/dalapp/skills/$id.md")) {
                 "Missing bundled skill $id"

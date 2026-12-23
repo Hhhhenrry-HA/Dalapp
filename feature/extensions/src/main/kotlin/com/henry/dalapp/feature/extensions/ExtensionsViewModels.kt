@@ -26,6 +26,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 
+internal const val SKILL_GENERATION_DRAFT = "把这段对话中可复用的流程整理并保存为技能。"
+
 /** 技能。 */
 data class SkillsUiState(
     val skills: List<SkillDocument> = emptyList(),
@@ -39,6 +41,7 @@ data class SkillsUiState(
 @ContributesIntoMap(AppScope::class)
 class SkillsViewModel(
     private val catalog: SkillCatalog,
+    private val fleet: com.henry.dalapp.storage.HostFleet,
     repo: DalappRepository,
     private val session: ChatSession,
     private val messages: UiMessages,
@@ -51,13 +54,9 @@ class SkillsViewModel(
     val uiState: StateFlow<SkillsUiState> = combine(catalog.skills, activeSkillIds, isMutating, ::SkillsUiState)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SkillsUiState(catalog.skills.value))
 
-    init {
-        catalog.refresh()
-    }
-
     fun save(original: SkillDocument?, skill: SkillDocument, onSuccess: () -> Unit) {
         mutate("未能保存技能，请重试。") {
-            val saved = catalog.save(original, skill)
+            val saved = fleet.saveSkill(original, skill)
             messages.toast("已保存技能「${saved.name}」")
             onSuccess()
         }
@@ -73,7 +72,7 @@ class SkillsViewModel(
         }
     }
 
-    fun prepareGeneration() = session.prepareDraftInsertion("把这段对话中可复用的流程整理并保存为技能。")
+    fun prepareGeneration() = session.prepareDraftInsertion(SKILL_GENERATION_DRAFT)
 
     private fun mutate(failureMessage: String, action: suspend () -> Unit) {
         if (!isMutating.compareAndSet(false, true)) return
@@ -102,14 +101,21 @@ class McpViewModel(
     private val toolbox: McpToolbox,
     private val messages: UiMessages,
 ) : ViewModel() {
+    val sshMcp = toolbox.sshMcp
     val servers: StateFlow<List<McpServerConfig>> = toolbox.servers
     val discoveredTools: StateFlow<Map<String, List<McpToolDescriptor>>> = toolbox.discovered
 
     fun save(server: McpServerConfig) {
         viewModelScope.launch {
-            repo.saveMcpServer(server)
-            messages.toast("已保存 MCP 服务「${server.name}」")
-            if (server.enabled) refreshTools(server)
+            val stored = try { repo.saveMcpServer(server) }
+            catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+            catch (_: Exception) {
+                messages.error("保存失败，请重新打开服务，检查地址和请求头。")
+                return@launch
+            }
+            toolbox.forget(server.id)
+            messages.toast("已保存 MCP 服务「${stored.name}」")
+            if (stored.enabled) refreshTools(stored)
         }
     }
 

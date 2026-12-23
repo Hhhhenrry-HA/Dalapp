@@ -532,9 +532,9 @@ class DalappBackupManager internal constructor(
     }
 
     /** Verify the archive before restore. A failed compensation is reported separately. */
-    suspend fun import(input: InputStream, password: String = ""): BackupSummary = withContext(Dispatchers.IO) {
+    suspend fun import(input: InputStream, password: String = "", checkNewSkillId: (String) -> Unit): BackupSummary = withContext(Dispatchers.IO) {
         val payload = DalappBackupCodec.read(input, password)
-        repo.restoreFromBackup(payload)
+        repo.restoreFromBackup(payload, checkNewSkillId)
         payload.summary()
     }
 }

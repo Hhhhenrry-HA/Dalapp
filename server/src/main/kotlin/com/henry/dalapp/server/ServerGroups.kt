@@ -1,5 +1,7 @@
 package com.henry.dalapp.server
 
+import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.groupMedia
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupOutput
 import com.henry.dalapp.agent.MAX_GROUP_OUTPUT_BYTES
@@ -18,15 +20,21 @@ internal fun GroupInput.validateFor(groupId: String, member: String, refs: List<
     if (events.any { it.id != triggerId && it.remoteAttachmentRecipients.isNotEmpty() }) return "INVALID"
     val authorized = trigger.remoteAttachmentRecipients
     if (authorized.isEmpty()) return if (refs.isEmpty()) null else "INVALID"
-    if (trigger.sender != null || authorized != listOf(memberId) || refs.isEmpty() || refs.size > HostUpload.MAX_FILES ||
-        refs.any { !it.valid() } || refs.map { it.id }.distinct().size != refs.size ||
-        refs.sumOf { it.size } > HostUpload.MAX_BATCH_BYTES || refs.map { it.name } != trigger.attachmentNames.map(::hostAttachmentName)) return "INVALID"
+    if (trigger.sender != null || authorized != listOf(memberId) || refs.isEmpty() || !HostUpload.acceptsRefs(refs) ||
+        refs.map { it.name } != trigger.attachmentNames.map(::hostAttachmentName)) return "INVALID"
     return null
 }
 
 internal fun validGroupRequest(req: HostRequest): Boolean {
     val refs = setOf("groupSend", HOST_GROUP_CONTEXT, HOST_GROUP_COMPACT,
         HOST_GROUP_REPLICA_BEGIN, HOST_GROUP_REPLICA_PAGE, HOST_GROUP_REPLICA_COMMIT)
+    if (req.action == HOST_GROUP_ATTACHMENT) {
+        val answer = req.groupAttachment ?: return false
+        return validUuid(req.groupId) && validUuid(req.runId) && validUuid(req.assistantId) && answer.validFor(req.runId) &&
+            req == HostRequest(HOST_GROUP_ATTACHMENT, req.serverId, req.token, req.assistantId, req.runId,
+                groupId = req.groupId, groupAttachment = answer)
+    }
+    if (req.groupAttachment != null) return false
     val actions = refs + setOf("groupRun", "groupDelete", "stop", "approve")
     if (req.groupId.isNotEmpty() && req.action !in actions) return false
     if ((req.groupRef != null) != (req.action in refs) || req.groupRef?.let { it.groupId != req.groupId } == true) return false
@@ -49,17 +57,27 @@ internal fun HostGroupRef.compactionDigest(): String = "compact:$generation:$thr
 internal fun GroupOutput.validFor(input: GroupInput): Boolean {
     val members = input.thread.profile.members.mapTo(hashSetOf()) { it.id }
     return (text.isNotBlank() || attachments.isNotEmpty()) && mentions.distinct().size == mentions.size &&
-        attachments.all { it.isGroupMediaDescriptor() } && attachments.distinctBy { it.id }.size == attachments.size &&
+        attachments.validGroupMedia() &&
         mentions.all { it != input.memberId && it in members } &&
         (replyTo == null || input.thread.events.any { it.id == replyTo }) &&
         HostWire.json.encodeToString(this).encodeToByteArray().size <= MAX_GROUP_OUTPUT_BYTES
 }
 
+private val HostRun.canRecoverMedia: Boolean
+    get() = isGroup && !compacting && (status == ServerEngine.FAILED || status == ServerEngine.INTERRUPTED)
+
+/** The authenticated caller must also select this exact run and its committed attachment. */
+internal fun HostRun.allowsGroupDownload(receipt: AgentMessage, attachmentId: String): Boolean {
+    val file = receipt.groupMedia().singleOrNull { it.id == attachmentId } ?: return false
+    return file.isGroupMediaDescriptor() && (canRecoverMedia ||
+        (isGroup && status == ServerEngine.SUCCEEDED && groupOutput?.attachments?.contains(file) == true))
+}
+
 internal fun ServerStore.withRecoverableMedia(owner: String, run: HostRun): HostRun {
-    if (!run.isGroup || run.status !in setOf(ServerEngine.FAILED, ServerEngine.INTERRUPTED)) return run
+    if (!run.canRecoverMedia) return run
     // One private journal per admitted run. Read only committed receipts, never staging or drafts.
     val output = recoveredGroupOutput(history(owner, run.journal)) ?: return run
-    if (!output.attachments.all { it.isGroupMediaDescriptor() } ||
+    if (!output.attachments.validGroupMedia() ||
         HostWire.json.encodeToString(output).encodeToByteArray().size > MAX_GROUP_OUTPUT_BYTES) return run
     return run.copy(groupOutput = output)
 }

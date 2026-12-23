@@ -6,7 +6,7 @@
     <string name="hosted_skills_offline">服务器离线。授权变更会在重新连接后同步。</string>
     <string name="hosted_skills_open_catalog">打开手机技能库</string>
     <string name="hosted_skills_phone_preview">手机技能库中的内容。服务器只使用已同步的版本。</string>
-    <string name="hosted_skills_generation_scope">请求会放入聊天草稿。生成后，请在手机技能库导入。</string>
+    <string name="hosted_skills_generation_scope">请求会放入这位助手的聊天草稿。确认保存后，新技能默认关闭。要让这台服务器使用，请在手机技能库启用，并在这里授权。</string>
     <string name="hosted_skills_generation_unavailable">暂时找不到这位助手。重新连接后再试。</string>
     <string name="hosted_skills_generation_failed">未能放入原会话草稿，请稍后重试。</string>
     <string name="hosted_skills_share_switch">将「%1$s」授权给这台服务器</string>

@@ -373,10 +373,11 @@ internal fun taskChangePreview(fields: kotlinx.serialization.json.JsonObject): S
         "run_now" -> R.string.local_tasks_run_now
         "pause" -> R.string.local_tasks_pause
         "resume" -> R.string.local_tasks_resume
-        "delete" -> return stringResource(R.string.local_tasks_delete_prompt, title)
+        "delete" -> R.string.local_tasks_delete
         else -> R.string.local_tasks_manage
     }
-    val rows = mutableListOf(stringResource(R.string.local_tasks_option_qualified, stringResource(action), title))
+    val rows = mutableListOf(if (action == R.string.local_tasks_delete) stringResource(R.string.local_tasks_delete_prompt, title)
+        else stringResource(R.string.local_tasks_option_qualified, stringResource(action), title))
     val kind = TaskKind.entries.find { it.name.equals(fields.text("kind"), ignoreCase = true) }
     if (kind != null) rows += stringResource(kind.label())
     val repeat = TaskRepeat.entries.find { it.name.equals(fields.text("repeat"), ignoreCase = true) }
@@ -387,8 +388,13 @@ internal fun taskChangePreview(fields: kotlinx.serialization.json.JsonObject): S
     }
     if (action == R.string.local_tasks_edit) rows += stringResource(R.string.local_tasks_save_enables)
     val approval = ApprovalMode.entries.find { it.name.equals(fields.text("approval"), ignoreCase = true) }
-    if (approval != null) rows += stringResource(R.string.local_tasks_preview_settings,
-        fields.text("modelName") ?: fields.text("modelId").orEmpty(), fields.text("workspaceName").orEmpty(), stringResource(approval.label()))
+    if (approval != null) {
+        val model = fields.text("modelName") ?: fields.text("modelId").orEmpty()
+        val provider = fields.text("providerName")?.takeIf { it.isNotBlank() }
+        val qualified = if (provider == null) model else stringResource(R.string.local_tasks_option_qualified, provider, model)
+        rows += stringResource(R.string.local_tasks_preview_settings, qualified, fields.text("workspaceName").orEmpty(),
+            stringResource(approval.label()))
+    }
     val notice = TaskNotice.entries.find { it.name.equals(fields.text("notice"), ignoreCase = true) }
     if (notice != null) rows += stringResource(R.string.local_tasks_option_qualified, stringResource(R.string.local_tasks_notice), stringResource(notice.label()))
     rows += fields.text("instruction").orEmpty()

@@ -26,6 +26,17 @@ class HostedShareCapacityTest {
         assertEquals(draft, draft.appendShare("request-100", "duplicate", emptyList()))
     }
 
+    @Test fun remoteGroupUploadRequiresAValidBatchBeforePublishingTheQuestion() {
+        val file = MessageAttachment(name = "report", mimeType = "application/octet-stream", localPath = "", sizeBytes = 1)
+        assertTrue(HostUpload.accepts(List(HostUpload.MAX_FILES) { file.copy(id = it.toString()) }))
+        assertFalse(HostUpload.accepts(List(HostUpload.MAX_FILES + 1) { file.copy(id = it.toString()) }))
+        assertFalse(HostUpload.accepts(listOf(file.copy(sizeBytes = 0))))
+        assertFalse(HostUpload.accepts(listOf(file, file)))
+        val full = List(2) { file.copy(id = it.toString(), sizeBytes = HostUpload.MAX_BATCH_BYTES / 2) }
+        assertTrue(HostUpload.accepts(full))
+        assertFalse(HostUpload.accepts(full + file))
+    }
+
     @Test fun countAndBatchByteLimitsAreIndependentAndAllowExactCapacity() {
         val files = List(HostUpload.MAX_FILES - 1) {
             MessageAttachment(name = "file-$it", mimeType = "application/octet-stream", localPath = "", sizeBytes = 1)

@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,13 +23,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.henry.dalapp.ui.components.DalappSpacing
-import kotlinx.coroutines.flow.filterNotNull
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -62,6 +60,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -71,6 +72,12 @@ import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupMember
 import com.henry.dalapp.agent.GroupThread
 import com.henry.dalapp.agent.publicVoiceTranscripts
+import com.henry.dalapp.feature.chat.browser.BrowserChat
+import com.henry.dalapp.feature.chat.browser.BrowserEntry
+import com.henry.dalapp.feature.chat.browser.BrowserHost
+import com.henry.dalapp.feature.chat.browser.BrowserWindow
+import com.henry.dalapp.agent.withPublicName
+import com.henry.dalapp.host.HostUpload
 import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.storage.GroupDraft
 import androidx.compose.foundation.layout.size
@@ -106,6 +113,9 @@ fun GroupChatScreen(
     val profile = thread.profile
     val events = thread.events
     val editorFocus = remember(thread.id) { FocusRequester() }
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val leaveEditing: () -> Unit = { focus.clearFocus(); keyboard?.hide() }
     val availableIds = remember(candidates) { candidates.filter { it.available }.mapTo(hashSetOf()) { it.member.id } }
     val memberIds = profile.members.map { it.id }
     val list = rememberLazyListState(initialFirstVisibleItemIndex = events.lastIndex.coerceAtLeast(0))
@@ -116,14 +126,7 @@ fun GroupChatScreen(
         onDispose { groups.detach(draft) }
     }
     val value = draft.value
-    val generation = events.firstOrNull()?.id
-    val tail = events.lastOrNull()?.id
-    val canJumpToTail by remember(list, tail) {
-        derivedStateOf { list.canScrollForward && list.layoutInfo.visibleItemsInfo.lastOrNull()?.key != tail }
-    }
-    var observedTail by rememberSaveable(generation) { mutableStateOf(tail) }
-    var readThrough by rememberSaveable(generation) { mutableStateOf(tail) }
-    val unread = remember(events, readThrough) { groupUnreadMessages(events, readThrough) }
+    val scroll = remember(thread.id, events.first().id) { GroupScrollState() }
     val recipients = if (value.everyone) memberIds else value.mentions.filter { it in memberIds }
     val currentMembers = remember(candidates) { candidates.associate { it.member.id to it.member } }
     val authorizedRemotes = if (value.attachments.isEmpty()) emptyList() else profile.members
@@ -145,7 +148,6 @@ fun GroupChatScreen(
         }
     }
     var query by rememberSaveable { mutableStateOf("") }
-    var jumpingTo by remember { mutableStateOf<Pair<Int, Boolean>?>(null) }
     val importPicked: (List<android.net.Uri>) -> Unit = { groups.importInto(draft, it) }
     LaunchedEffect(systemDraft?.id, draft.loaded, draft.sending, draft.importing) {
         val offered = systemDraft ?: return@LaunchedEffect
@@ -155,66 +157,20 @@ fun GroupChatScreen(
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), importPicked)
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), importPicked)
-    LaunchedEffect(events, search, panel, jumpingTo) {
-        if (search || panel != null || events.isEmpty()) return@LaunchedEffect
-        fun markRead(index: Int) {
-            if (index > events.indexOfLast { it.id == readThrough }) readThrough = events[index].id
-        }
-        val previousTail = observedTail
-        observedTail = events.last().id
-        val requested = jumpingTo
-        if (requested != null) {
-            val (index, markOpened) = requested
-            if (index in events.indices) {
-                list.scrollToItem(index)
-                if (markOpened) markRead(index)
-            }
-            jumpingTo = null
-            return@LaunchedEffect
-        }
-        if (previousTail != observedTail && !list.isScrollInProgress) {
-            val viewport = list.layoutInfo
-            val oldTail = viewport.visibleItemsInfo.lastOrNull { it.key == previousTail }
-            // The old tail may already be laid out with the new items. Its end, not the new list's
-            // canScrollForward, tells us whether the reader had reached the previous bottom.
-            val firstNew = groupFollowIndex(events, previousTail, oldTail?.let { it.offset + it.size }, viewport.viewportEndOffset)
-            if (firstNew != null) {
-                list.scrollToItem(firstNew)
-                markRead(firstNew)
-            }
-        }
-        snapshotFlow {
-            val viewport = list.layoutInfo
-            viewport.visibleItemsInfo.lastOrNull { it.offset + it.size <= viewport.viewportEndOffset }?.let { item ->
-                item.index.takeIf { events.getOrNull(it)?.id == item.key }
-            }
-        }.filterNotNull().collect { markRead(it) }
-    }
+    val browserChat = BrowserChat.Group(thread.id)
+    val unread = groupUnread(list, events, scroll,
+        visible = !search && panel == null && BrowserHost.shown(browserChat) == null)
     BackHandler(search && panel == null) { search = false; query = "" }
 
     val managing = activity?.managing == true
     val editable = activity?.canStop != true && !draft.sending && !draft.importing && context.compacting == null &&
         context.reading.isEmpty() && !managing
-    when (panel) {
-        "details" -> {
-            GroupDetailsScreen(profile, candidates, editable, managing, activity?.syncError, onBack = { panel = null },
-                onUpdate = { groups.update(thread.id, it) }, onClear = { groups.clear(thread.id) },
-                onDelete = { groups.delete(thread.id, onDeleted) }, onContext = { contextBackToDetails = true; panel = "context" })
-            return
-        }
-        "context" -> {
-            val stats by produceState<GroupPublicStats?>(null, events) {
-                this.value = withContext(Dispatchers.Default) { thread.publicStats() }
-            }
-            GroupContextScreen(thread, stats, context, editable,
-                onBack = { panel = if (contextBackToDetails) "details" else null },
-                onRefresh = { member -> scope.launch { context.refresh(groups, thread, member, allowRemote = true) } },
-                onCompact = { member -> scope.launch { context.compact(groups, thread, member) } })
-            return
+    val browserLabel: @Composable (String) -> String? = { owner ->
+        profile.members.firstOrNull { it.id == owner }?.let { member ->
+            stringResource(R.string.group_browser_owner, member.approvalLabel(profile.members), profile.title)
         }
     }
-
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+    val chatContent: @Composable ColumnScope.() -> Unit = {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onOpenDrawer) { Icon(Icons.Rounded.Menu, stringResource(R.string.group_drawer)) }
             Column(
@@ -231,24 +187,29 @@ fun GroupChatScreen(
                 Icon(Icons.Rounded.MoreVert, stringResource(R.string.group_details))
             }
         }
+        BrowserEntry(browserChat, leaveEditing, browserLabel)
         if (profile.announcement.isNotBlank()) {
             Text(profile.announcement, Modifier.fillMaxWidth().clickable { panel = "details" }.padding(12.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         if (search) {
-            GroupSearch(events, query, { query = it }, { search = false; query = "" }, Modifier.weight(1f)) { index ->
+            GroupSearch(events, query, { query = it }, { search = false; query = "" }, Modifier.weight(1f)) { eventId ->
                 search = false
                 query = ""
-                jumpingTo = index to false
+                scroll.open(eventId, search = true)
             }
         } else {
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                GroupTranscript(events, list, Modifier.fillMaxSize(), memberIds, draft.canEdit) { member ->
+                GroupTranscript(events, list, Modifier.fillMaxSize().nestedScroll(scroll), memberIds, draft.canEdit) { member ->
                     groups.updateDraft(draft) { it.mention(member) }
                     editorFocus.requestFocus()
                 }
-                if (unread.isNotEmpty() || canJumpToTail) FilledTonalButton(
-                    onClick = { jumpingTo = (unread.firstOrNull() ?: events.lastIndex) to true },
+                if (unread.isNotEmpty() || list.canScrollForward) FilledTonalButton(
+                    onClick = {
+                        val firstUnread = unread.firstOrNull()
+                        if (firstUnread != null) scroll.open(events[firstUnread].id)
+                        else scroll.latest(events.last().id)
+                    },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 8.dp),
                 ) {
                     Text(if (unread.isEmpty()) stringResource(R.string.group_latest)
@@ -256,8 +217,9 @@ fun GroupChatScreen(
                 }
             }
         }
-        GroupRunStatus(activity, profile.title, onStop = { groups.stop(thread.id) },
-            onReconnect = { groups.reconnect(thread.id) }, onApprove = { id, allowed -> groups.approve(thread.id, id, allowed) })
+        GroupRunStatus(activity, profile.title, profile.members, onStop = { groups.stop(thread.id) },
+            onReconnect = { groups.reconnect(thread.id) }, onOpenDetails = leaveEditing,
+            onApprove = { approval, decision -> groups.approve(thread.id, approval, decision) })
         if (!search) {
             if (managing) Text(stringResource(R.string.group_management_working),
                 modifier = Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall,
@@ -291,26 +253,43 @@ fun GroupChatScreen(
             )
         }
     }
+    BrowserWindow(browserChat, browserLabel) {
+        when (panel) {
+            "details" -> GroupDetailsScreen(profile, candidates, editable, managing, activity?.syncError, onBack = { panel = null },
+                onUpdate = { groups.update(thread.id, it) }, onClear = { groups.clear(thread.id) },
+                onDelete = { groups.delete(thread.id, onDeleted) }, onContext = { contextBackToDetails = true; panel = "context" })
+            "context" -> {
+                val stats by produceState<GroupPublicStats?>(null, events) {
+                    this.value = withContext(Dispatchers.Default) { thread.publicStats() }
+                }
+                GroupContextScreen(thread, stats, context, editable,
+                    onBack = { panel = if (contextBackToDetails) "details" else null },
+                    onRefresh = { member -> scope.launch { context.refresh(groups, thread, member, allowRemote = true) } },
+                    onCompact = { member -> scope.launch { context.compact(groups, thread, member) } })
+            }
+            else -> Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding(), content = chatContent)
+        }
+    }
     pendingAttachmentConsent?.let { (confirmedDraft, targets) ->
         val unchanged = draft.value == confirmedDraft && authorizedRemotes == targets && draft.canEdit && !draft.importing &&
             !managing && context.compacting == null
+        val fits = HostUpload.accepts(confirmedDraft.attachments)
         AlertDialog(
             onDismissRequest = { pendingAttachmentConsent = null },
             title = { Text(stringResource(R.string.group_host_attachment_confirm)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(stringResource(R.string.group_host_attachment_scope, confirmedDraft.attachments.size))
-                    for (file in confirmedDraft.attachments) Text(file.name, style = MaterialTheme.typography.bodySmall)
+                    if (!fits) Text(stringResource(R.string.group_host_attachment_limit, HostUpload.MAX_FILES,
+                        HostUpload.MAX_BATCH_BYTES / 1024 / 1024), color = MaterialTheme.colorScheme.error)
+                    else Text(stringResource(R.string.group_host_attachment_scope, confirmedDraft.attachments.size))
+                    for (file in confirmedDraft.attachments) Text(file.withPublicName().name, style = MaterialTheme.typography.bodySmall)
                     for (target in targets) {
-                        val label = stringResource(R.string.group_sender_at_device, target.name, target.device)
-                        val ambiguous = targets.any { other -> other.id != target.id && other.name == target.name && other.device == target.device }
-                        val key = if (ambiguous) HostedId.parse(target.id) else null
-                        Text(if (key == null) label else "$label · ${key.server.takeLast(8)}/${key.assistant.takeLast(8)}")
+                        Text(target.approvalLabel(targets))
                     }
                     if (!unchanged) Text(stringResource(R.string.group_host_attachment_changed))
                 }
             },
-            confirmButton = { TextButton(enabled = unchanged, onClick = {
+            confirmButton = { TextButton(enabled = unchanged && fits, onClick = {
                 if (draft.value == confirmedDraft) {
                     pendingAttachmentConsent = null
                     send(targets)
@@ -321,18 +300,6 @@ fun GroupChatScreen(
             },
         )
     }
-}
-
-internal fun groupFollowIndex(events: List<GroupEvent>, previousTail: String?, tailEnd: Int?, viewportEnd: Int): Int? {
-    if (tailEnd == null || tailEnd > viewportEnd) return null
-    val previous = events.indexOfLast { it.id == previousTail }
-    return (previous + 1).takeIf { previous >= 0 && it in events.indices }
-}
-
-internal fun groupUnreadMessages(events: List<GroupEvent>, readThrough: String?): List<Int> {
-    val anchor = events.indexOfLast { it.id == readThrough }
-    if (anchor < 0) return emptyList()
-    return ((anchor + 1) until events.size).filter { events[it].sender != null }
 }
 
 internal fun GroupDraft.mention(member: String) = copy(
@@ -405,7 +372,7 @@ private fun GroupTranscript(
                         if (event.text.isNotBlank()) {
                             if (isOwner) SelectionContainer { Text(event.text) } else MarkdownText(event.text)
                         }
-                        ChatAttachments(event.attachments, alignEnd = isOwner, shareImages = !isOwner)
+                        ChatAttachments(event.attachments, alignEnd = isOwner, showFileActions = true)
                     }
                     if (isOwner) {
                         Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer) {
@@ -443,12 +410,12 @@ private fun groupExcerpt(event: GroupEvent): String = event.groupExcerptText()
 @Composable
 private fun GroupSearch(
     events: List<GroupEvent>, query: String, onQuery: (String) -> Unit, onClose: () -> Unit,
-    modifier: Modifier, onResult: (Int) -> Unit,
+    modifier: Modifier, onResult: (String) -> Unit,
 ) {
     val matches = remember(events, query) {
         val keyword = query.trim()
-        events.mapIndexedNotNull { index, event ->
-            event.groupSearchExcerpt(keyword)?.let { Triple(index, event, it) }
+        events.mapNotNull { event ->
+            event.groupSearchExcerpt(keyword)?.let { event to it }
         }.asReversed()
     }
     Column(modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
@@ -461,8 +428,8 @@ private fun GroupSearch(
             if (query.isNotBlank() && matches.isEmpty()) item {
                 Text(stringResource(R.string.group_search_empty), Modifier.padding(12.dp))
             }
-            items(matches, key = { it.second.id }) { (index, event, excerpt) ->
-                Column(Modifier.fillMaxWidth().clickable { onResult(index) }.padding(12.dp)) {
+            items(matches, key = { it.first.id }) { (event, excerpt) ->
+                Column(Modifier.fillMaxWidth().clickable { onResult(event.id) }.padding(12.dp)) {
                     Text(event.sender?.name ?: stringResource(R.string.group_owner), style = MaterialTheme.typography.labelLarge)
                     Text(excerpt.ifBlank { groupExcerpt(event) }, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
@@ -473,13 +440,21 @@ private fun GroupSearch(
 }
 
 @Composable
+internal fun GroupMember.approvalLabel(roster: List<GroupMember>): String {
+    val label = stringResource(R.string.group_sender_at_device, name, device)
+    if (roster.none { it.id != id && it.name == name && it.device == device }) return label
+    val key = HostedId.parse(id)
+    return if (key == null) "$label · ${id.takeLast(8)}" else "$label · ${key.server.takeLast(8)}/${key.assistant.takeLast(8)}"
+}
+
+@Composable
 private fun GroupRunStatus(
-    activity: GroupActivity?, title: String, onStop: () -> Unit, onReconnect: () -> Unit, onApprove: (String, Boolean) -> Unit,
+    activity: GroupActivity?, title: String, roster: List<GroupMember>, onStop: () -> Unit, onReconnect: () -> Unit,
+    onOpenDetails: () -> Unit, onApprove: (GroupApproval, GroupDecision) -> Unit,
 ) {
     if (activity == null) return
     val active = activity.responders
     val waiting = activity.waiting
-    val reviewing = activity.approvals.entries.firstOrNull()
     val discussion = activity.discussing && active.isNotEmpty()
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
         activity.error?.let { Text(it, Modifier.heightIn(max = 80.dp).verticalScroll(rememberScrollState()), color = MaterialTheme.colorScheme.error) }
@@ -508,28 +483,61 @@ private fun GroupRunStatus(
                 }
             }
         }
-        if (reviewing != null) androidx.compose.runtime.key(reviewing.value.id) {
-            val (member, approval) = reviewing
-            Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(stringResource(R.string.group_approval, stringResource(R.string.group_sender_at_device, member.name, member.device), title),
-                    style = MaterialTheme.typography.titleSmall)
-                Text(if (approval.recovering) stringResource(R.string.group_recover_media) else approval.tool,
-                    style = MaterialTheme.typography.labelLarge)
-                SelectionContainer {
-                    Text(approval.arguments, Modifier.fillMaxWidth().heightIn(max = 128.dp).verticalScroll(rememberScrollState()))
-                }
-                var submitted by remember(approval.id, activity.error) { mutableStateOf(false) }
-                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                    TextButton(enabled = !submitted, onClick = { submitted = true; onApprove(approval.id, false) }) {
-                        Text(stringResource(if (approval.recovering) R.string.group_skip_media else R.string.group_deny))
-                    }
-                    Button(enabled = !submitted, onClick = { submitted = true; onApprove(approval.id, true) }) {
-                        Text(stringResource(if (approval.recovering) R.string.group_publish_media else R.string.group_approve))
+        if (activity.approvals.isNotEmpty()) {
+            // Multiple members may ask together. Open only the request the user picked.
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 144.dp)) {
+                items(activity.approvals.entries.toList(), key = { it.key.id }) { (member, approval) ->
+                    androidx.compose.runtime.key(approval) {
+                        val requester = stringResource(R.string.group_approval, member.approvalLabel(roster), title)
+                        val decide: (GroupDecision) -> Unit = { onApprove(approval, it) }
+                        when (approval) {
+                            is GroupApproval.Tool -> ToolApprovalInlineCard(
+                                approvalKey = approval, call = approval.call, preview = approval.preview,
+                                requester = requester, groupMembers = roster, compact = true, autoShow = false, onOpenDetails = onOpenDetails,
+                                onApprove = { decide(GroupDecision.ALLOW) }, onDecline = { decide(GroupDecision.DENY) },
+                                onRememberSite = if (HostedId.parse(member.id) == null) {
+                                    { decide(GroupDecision.REMEMBER_SITE) }
+                                } else null,
+                            )
+                            is GroupApproval.Media -> GroupFileReview(requester, approval.names,
+                                R.string.group_review_media, R.string.group_recover_media, R.string.group_publish_media,
+                                onOpenDetails, decide)
+                            is GroupApproval.Upload -> GroupFileReview(requester, listOf(
+                                stringResource(R.string.group_upload_origin,
+                                    java.text.DateFormat.getDateTimeInstance().format(java.util.Date(approval.sentAt)), approval.index),
+                                approval.name),
+                                R.string.group_review_upload, R.string.group_review_upload_scope, R.string.group_upload_once,
+                                onOpenDetails, decide)
+                        }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun GroupFileReview(
+    requester: String, names: List<String>, title: Int, explanation: Int, confirm: Int,
+    onOpenDetails: () -> Unit, decide: (GroupDecision) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    ApprovalReviewButton(stringResource(title), requester) { onOpenDetails(); open = true }
+    if (open) AlertDialog(
+        onDismissRequest = { open = false },
+        title = { Text(stringResource(title)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(requester, style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(explanation))
+                SelectionContainer { Column { for (name in names) Text(name) } }
+            }
+        },
+        confirmButton = { Button(onClick = { open = false; decide(GroupDecision.ALLOW) }) { Text(stringResource(confirm)) } },
+        dismissButton = {
+            TextButton(onClick = { open = false; decide(GroupDecision.DENY) }) { Text(stringResource(R.string.group_skip_media)) }
+        },
+    )
 }
 
 private fun Char?.isGroupMentionMarker() = this == '@' || this == '＠'

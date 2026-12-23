@@ -33,7 +33,9 @@ internal fun ContextUsage.withDraft(cost: Int, emptyHistory: Boolean): ContextUs
 internal fun draftInputCost(preset: ModelPreset?, text: String, files: List<MessageAttachment>, hosted: Boolean): Int {
     if (preset == null || (text.isBlank() && files.isEmpty())) return 0
     val registersReader = if (hosted) files.isNotEmpty() else files.any(MessageAttachment::hasLocalTurnFile)
-    val tools = if (preset.supportsTools && registersReader) listOf(TurnAttachmentTool.schema) else emptyList()
+    val tools = if (preset.supportsTools && registersReader) listOf(
+        TurnAttachmentTool.schema, com.henry.dalapp.env.importAttachmentDefinition,
+    ) else emptyList()
     val question = AgentMessage(role = MessageRole.USER, content = text.trim(), attachments = files)
     return ContextTokens.estimate(LlmChatRequest(preset, "", listOf(question), tools))
 }

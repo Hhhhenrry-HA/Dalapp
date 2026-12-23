@@ -2,9 +2,11 @@ package com.henry.dalapp.agent
 
 const val READ_IMAGE_TOOL_NAME = "read_image"
 const val BROWSER_CAPTURE_TOOL_NAME = "browser_capture"
+const val READ_OFFICE_TOOL_NAME = "read_office"
 
 /** Image evidence can be left out of a model request without changing the delivered attachment. */
-fun isOptionalImageTool(name: String?): Boolean = name == READ_IMAGE_TOOL_NAME || name == BROWSER_CAPTURE_TOOL_NAME
+fun isOptionalImageTool(name: String?): Boolean = name == READ_IMAGE_TOOL_NAME ||
+    name == BROWSER_CAPTURE_TOOL_NAME || name == READ_OFFICE_TOOL_NAME
 
 /** Whether the active model can be offered the workspace image tool. */
 val ModelPreset.canReadWorkspaceImages: Boolean get() = supportsTools && supportsVision

@@ -64,6 +64,7 @@ internal class ServerEngine(
     suspend fun request(req: HostRequest): HostReply {
         if (req.version != HostWire.VERSION) return error("UNSUPPORTED")
         if (req.delegationSource != null && req.action != "send") return error("INVALID")
+        if (req.phoneEdit != null && (req.action != "approve" || !req.approved)) return error("INVALID")
         if (!validGroupRequest(req)) return error("INVALID")
         val workspaceAction = req.action == com.henry.dalapp.host.HOST_WORKSPACE_READ || req.action == com.henry.dalapp.host.HOST_WORKSPACE_WRITE
         if (workspaceAction != (req.workspace != null)) return error("INVALID")
@@ -92,7 +93,7 @@ internal class ServerEngine(
             com.henry.dalapp.host.HOST_CONTEXT_ACTION, com.henry.dalapp.host.HOST_COMPACT_ACTION,
             com.henry.dalapp.host.HOST_GROUP_CONTEXT, com.henry.dalapp.host.HOST_GROUP_COMPACT,
             com.henry.dalapp.host.HOST_GROUP_REPLICA_BEGIN, com.henry.dalapp.host.HOST_GROUP_REPLICA_PAGE,
-            com.henry.dalapp.host.HOST_GROUP_REPLICA_COMMIT,
+            com.henry.dalapp.host.HOST_GROUP_REPLICA_COMMIT, com.henry.dalapp.host.HOST_GROUP_ATTACHMENT,
             com.henry.dalapp.host.HOST_TRANSLATE_ACTION,
             "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask",
             "chat", "download", "upload", "handoff", "run", "update", "delete", "send", "approve", "stop",

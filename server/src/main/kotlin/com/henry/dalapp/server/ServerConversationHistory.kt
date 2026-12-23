@@ -19,7 +19,7 @@ internal fun ServerStore.conversationHistory(owner: String, serverId: String) = 
 /** Admission runs on the assistant lane. The result is embedded in the transaction's original question. */
 internal fun ServerStore.withConversationNotice(owner: String, serverId: String, question: AgentMessage, group: GroupTurn?): AgentMessage {
     val input = group?.input
-    if (input != null && input.thread.events.single { it.id == input.triggerId }.sender != null) return question
+    if (group?.addressedByOwner == false) return question
     val privateHistory = history(owner)
     val window = input?.thread?.id?.let(::groupConversation) ?: PRIVATE_CONVERSATION
     val previous = if (input == null) privateHistory else groupWork(owner, input.thread.id, excluding = "").flatMap { it.records }

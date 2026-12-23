@@ -25,6 +25,32 @@ class ConversationHistoryToolsTest {
         if (it == group.id) listOf(GroupWork(publicMessage.id, listOf(ownWork))) else emptyList()
     }
 
+    @Test fun currentGroupFilePositionsSurvivePublicReplayAndHistoryLookup() = runTest {
+        val file = MessageAttachment(name = "private/report.txt", mimeType = "text/plain", localPath = "/local/path", kind = AttachmentKind.TEXT_DOCUMENT)
+        val first = publicMessage.copy(mentions = listOf(member.id))
+        val published = GroupEvent(sender = member, triggerId = first.id,
+            attachments = listOf(file, file.copy(id = "other", name = "report.txt")))
+        val next = GroupEvent(text = "Review", mentions = listOf(member.id))
+        val input = GroupInput(group.copy(events = listOf(group.events.first(), first, published, next)), member.id, next.id)
+        val prior = GroupTurn(input.copy(triggerId = first.id)).question
+        val names = JsonArray(listOf(JsonPrimitive("report.txt"), JsonPrimitive("report.txt")))
+        val replica = input.forServer()
+        assertEquals(listOf("report.txt", "report.txt"), replica.thread.events.single { it.id == published.id }.attachmentNames)
+        for (view in listOf(input, replica)) {
+            val messages = GroupTurn(view).history(listOf(GroupWork(first.id, listOf(prior))))
+            val row = messages.single { it.id.endsWith(published.id) }
+            assertEquals(names, AgentJson.parseToJsonElement(row.content).jsonObject["files"])
+            assertTrue(row.attachments.isEmpty())
+            granted = listOf(view.thread)
+            val tools = ConversationHistoryTools(source, "group:one").tools().associateBy { it.definition.name }
+            val found = tools.getValue("search_messages").execute(args("query" to "report.txt")).rows("matches").single()
+            assertEquals(JsonPrimitive(published.id), found["message_id"])
+            assertEquals(names, found["files"])
+            val read = tools.getValue("read_messages").execute(args("message_id" to published.id)).rows("messages").single()
+            assertEquals(names, read["files"])
+        }
+    }
+
     @Test fun searchUsesOriginalPrivateAndGroupWorkNotInjectedMetadataOrSummary() = runTest {
         val tools = ConversationHistoryTools(source).tools().associateBy { it.definition.name }
         val search = tools.getValue("search_messages")
@@ -138,6 +164,37 @@ class ConversationHistoryToolsTest {
         assertEquals(1, approvals)
         assertEquals(0, reads)
         assertEquals(ToolOutcomeStatus.SKIPPED, produced.single { it.role == MessageRole.TOOL }.toolStatus)
+    }
+
+    @Test fun approvedPrivateHistoryReachesOnlyTheCurrentModelRequest() = runTest {
+        val trigger = publicMessage.copy(mentions = listOf(member.id))
+        val turn = GroupTurn(GroupInput(group.copy(events = listOf(group.events.first(), trigger)), member.id, trigger.id))
+        val registry = ToolRegistry(ConversationHistoryTools(source, "group:one", true).tools() + turn.tool())
+        val receipts = mutableListOf<AgentMessage>()
+        val adapter = object : LlmAdapter {
+            override suspend fun fetchModels(preset: ModelPreset) = emptyList<String>()
+            override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+                val log = RequestLogEntry(provider = request.preset.provider, model = request.preset.model, url = "mock")
+                val row = request.messages.last()
+                if (row.role != MessageRole.TOOL) return LlmChatResult("", toolCalls = listOf(
+                    ToolCall("read", READ_MESSAGES, """{"conversation_id":"private","message_id":"q"}""")), requestLog = log)
+                assertTrue(row.privateToTurn)
+                assertTrue(row.content.contains(archived.content))
+                return LlmChatResult("Done", requestLog = log)
+            }
+        }
+        val produced = AgentRunner(adapter).run(ModelPreset(name = "Test", model = "mock"), "", turn.history(emptyList()),
+            registry, ApprovalMode.AUTO, object : ApprovalRequester {
+                override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = true
+            }, onEvent = { if (it is AgentRunEvent.ToolFinished) receipts += it.message })
+        val retained = receipts.single()
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, retained.toolStatus)
+        assertEquals(retained, produced.single { it.role == MessageRole.TOOL })
+        assertEquals("read", retained.toolCallId)
+        assertFalse(retained.privateToTurn)
+        assertFalse(retained.content.contains(archived.content))
+        assertTrue(retained.attachments.isEmpty())
+        assertEquals("Done", turn.result(produced).text)
     }
 
     @Test fun oneNoticeIsFrozenAndBodyIsUnchangedOnReplay() {

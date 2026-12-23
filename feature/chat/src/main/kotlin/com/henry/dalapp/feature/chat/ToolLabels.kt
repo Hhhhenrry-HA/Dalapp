@@ -19,16 +19,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 
-internal data class SkillProposal(val id: String, val name: String, val description: String, val body: String, val update: Boolean)
-
-internal fun skillProposal(call: com.henry.dalapp.agent.ToolCall): SkillProposal? {
-    if (call.name != com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME) return null
-    val args = runCatching { Json.parseToJsonElement(call.argumentsJson) as? JsonObject }.getOrNull() ?: return null
-    fun field(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
-    return SkillProposal(field("id") ?: return null, field("name") ?: return null, field("description") ?: return null,
-        field("body") ?: return null, "revision" in args)
-}
-
 @Composable
 internal fun toolAction(name: String, memory: String? = null): String {
     val action = toolActionName(name)
@@ -40,18 +30,31 @@ internal fun toolAction(name: String, memory: String? = null): String {
     return stringResource(R.string.tool_file_scoped_action, stringResource(label), action)
 }
 
+private val profileLabels = mapOf(
+    UpdateProfileTool.NAME to R.string.tool_profile_name,
+    UpdateProfileTool.IDENTITY to R.string.tool_profile_identity,
+    UpdateProfileTool.SOUL to R.string.tool_profile_soul,
+    UpdateProfileTool.USER to R.string.tool_profile_user,
+)
+
+internal data class ProfileChange(val label: Int, val before: String, val after: String)
+
+/** Approval is for the prepared replacement, not the (possibly unnormalised) tool arguments. */
+internal fun profileChangePreview(fields: JsonObject?): List<ProfileChange> {
+    if (fields == null) return emptyList()
+    val before = fields[UpdateProfileTool.BEFORE] as? JsonObject ?: return emptyList()
+    if (before.keys != fields.keys - UpdateProfileTool.BEFORE) return emptyList()
+    return before.keys.map { key ->
+        ProfileChange(profileLabels[key] ?: return emptyList(), before.text(key) ?: return emptyList(),
+            fields.text(key) ?: return emptyList())
+    }
+}
+
 @Composable
 internal fun profileChangesText(fields: JsonObject): String {
     val rows = mutableListOf<String>()
-    for (key in fields.keys) {
+    for ((key, label) in profileLabels) {
         val value = fields.text(key) ?: continue
-        val label = when (key) {
-            UpdateProfileTool.NAME -> R.string.tool_profile_name
-            UpdateProfileTool.IDENTITY -> R.string.tool_profile_identity
-            UpdateProfileTool.SOUL -> R.string.tool_profile_soul
-            UpdateProfileTool.USER -> R.string.tool_profile_user
-            else -> continue
-        }
         rows += stringResource(label) + "\n" + value.ifBlank { stringResource(R.string.tool_profile_clear) }
     }
     return rows.joinToString("\n\n")
@@ -67,9 +70,20 @@ private fun toolActionName(name: String): String = when (name) {
     DELEGATION_STATUS_TOOL -> stringResource(R.string.assistant_delegate_status_action)
     LIST_ASSISTANTS_TOOL -> stringResource(R.string.assistant_list_action)
     UpdateProfileTool.TOOL_NAME -> stringResource(R.string.tool_update_profile)
+    com.henry.dalapp.agent.GROUP_REPLY -> stringResource(R.string.group_ask_members)
+    com.henry.dalapp.agent.LIST_CONVERSATIONS -> stringResource(R.string.tool_list_conversations)
+    com.henry.dalapp.agent.SEARCH_MESSAGES -> stringResource(R.string.tool_search_messages)
+    com.henry.dalapp.agent.READ_MESSAGES -> stringResource(R.string.tool_read_messages)
+    com.henry.dalapp.agent.TURN_ATTACHMENT_TOOL_NAME -> stringResource(R.string.tool_read_attachment)
     com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME -> stringResource(R.string.plan_update)
     ToolNames.READ -> stringResource(R.string.tool_read)
     ToolNames.READ_IMAGE -> stringResource(R.string.tool_read_image)
+    com.henry.dalapp.agent.IMPORT_ATTACHMENT_TOOL_NAME -> stringResource(R.string.tool_import_attachment)
+    ToolNames.READ_OFFICE -> stringResource(R.string.tool_read_office)
+    ToolNames.EDIT_OFFICE -> stringResource(R.string.tool_edit_office)
+    ToolNames.PRESENT -> stringResource(R.string.tool_present)
+    "workspace_runtime" -> stringResource(R.string.tool_runtime)
+    "run_javascript" -> stringResource(R.string.tool_javascript)
     ToolNames.WRITE -> stringResource(R.string.tool_write)
     ToolNames.APPLY_PATCH -> stringResource(R.string.tool_apply_patch)
     ToolNames.MOVE -> stringResource(R.string.tool_move)
@@ -91,7 +105,8 @@ private fun toolActionName(name: String): String = when (name) {
     DeliverResponseProtocol.REQUEST_APPROVAL_TOOL -> stringResource(R.string.tool_deliver_request_approval)
     DeliverResponseProtocol.DELIVER_RESPONSE_TOOL -> stringResource(R.string.tool_deliver_response)
     "" -> stringResource(R.string.tool_other)
-    else -> com.henry.dalapp.feature.chat.browser.BrowserOp.named(name)?.let { stringResource(it.label) } ?: name
+    else -> if (com.henry.dalapp.agent.isMcpTool(name)) stringResource(R.string.tool_mcp)
+        else com.henry.dalapp.feature.chat.browser.BrowserOp.named(name)?.let { stringResource(it.label) } ?: name
 }
 
 @Composable
@@ -144,10 +159,16 @@ internal fun isFileTool(name: String): Boolean = when (name) {
     else -> false
 }
 
-internal fun isCommandTool(name: String) = name == ToolNames.SHELL || name == com.henry.dalapp.env.SHELL_OUTPUT ||
-    name == com.henry.dalapp.env.SHELL_STOP
+internal fun isProductTool(name: String): Boolean = when (name) {
+    com.henry.dalapp.agent.IMPORT_ATTACHMENT_TOOL_NAME, ToolNames.READ_OFFICE, ToolNames.EDIT_OFFICE, ToolNames.PRESENT -> true
+    else -> false
+}
 
-internal fun isWorkspaceTool(name: String): Boolean = isFileTool(name) || isCommandTool(name)
+internal fun isCommandTool(name: String) = name == ToolNames.SHELL || name == com.henry.dalapp.env.SHELL_OUTPUT ||
+    name == com.henry.dalapp.env.SHELL_STOP || name == "workspace_runtime"
+
+internal fun isWorkspaceTool(name: String): Boolean =
+    isFileTool(name) || isCommandTool(name) || isProductTool(name) || name == "run_javascript"
 
 internal fun memoryScope(name: String, args: JsonObject?, receipt: JsonObject? = null): String? =
     (receipt?.text("scope") ?: args?.text("scope"))?.takeIf { isFileTool(name) && (it == MEMORY_SCOPE || it == SHARED_SCOPE) }
@@ -176,6 +197,39 @@ internal fun rememberToolPlace(step: ToolStep): ToolPlace = remember(step.name, 
         step.receipt?.content.toolJson() ?: step.call?.workspace?.receiptFields()
     } else null
     ToolPlace(memoryScope(step.name, args, snapshot), workspaceToolTarget(step.name, args, snapshot))
+}
+
+@Composable
+internal fun officeEditReview(request: JsonObject): String {
+    val extension = request.text("path")?.substringAfterLast('.')?.lowercase()
+    val sections = mutableListOf<String>()
+    for (change in request.objects("changes")) {
+        val id = change.text("id") ?: return request.toString()
+        val previous = change.text("expected") ?: return request.toString()
+        val replacement = change.text("text")
+        val fields = mutableListOf(when (extension) {
+            "pptx" -> stringResource(R.string.tool_slide_item, change.number("page") ?: return request.toString(), id)
+            "docx" -> stringResource(R.string.tool_paragraph_item, id)
+            "xlsx" -> stringResource(R.string.tool_cell_item, id.substringBefore(':'), id.substringAfter(':'))
+            else -> return request.toString()
+        })
+        fields += if (replacement != null) stringResource(R.string.tool_change_text, previous, replacement) else previous
+        for ((key, value) in change) {
+            val label = when (key) {
+                "page", "id", "expected", "text" -> continue
+                "color" -> R.string.tool_change_color
+                "fontSize" -> R.string.tool_change_size
+                "x" -> R.string.tool_change_x
+                "y" -> R.string.tool_change_y
+                "width" -> R.string.tool_change_width
+                "height" -> R.string.tool_change_height
+                else -> return request.toString()
+            }
+            fields += stringResource(label, (value as? JsonPrimitive)?.content ?: return request.toString())
+        }
+        sections += fields.joinToString("\n")
+    }
+    return sections.joinToString("\n\n").ifBlank { request.toString() }
 }
 
 internal enum class FileEffect { CREATE, UPDATE, DELETE, MOVE, WRITE }

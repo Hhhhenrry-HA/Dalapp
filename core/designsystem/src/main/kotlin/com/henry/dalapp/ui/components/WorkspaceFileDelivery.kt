@@ -15,6 +15,7 @@ suspend fun stageWorkspaceFile(
     relativePath: String,
     name: String? = null,
     mimeType: String? = null,
+    expectedDigest: String? = null,
 ): DeliveredFile {
     val segments = deliveryPathSegments(relativePath) ?: throw IOException()
     return FileDelivery.stage(context, name ?: segments.last(), mimeType) { output ->
@@ -33,7 +34,13 @@ suspend fun stageWorkspaceFile(
                 if (!OsConstants.S_ISREG(attributes.st_mode) || attributes.st_nlink.toLong() != 1L) throw IOException()
                 if (attributes.st_size > FileDelivery.MAX_BYTES) throw FileDeliveryLimit()
                 val file = ParcelFileDescriptor.dup(fd)
-                ParcelFileDescriptor.AutoCloseInputStream(file).use { FileDelivery.copy(it, output) }
+                ParcelFileDescriptor.AutoCloseInputStream(file).use { input ->
+                    if (expectedDigest == null) FileDelivery.copy(input, output) else {
+                        val hash = java.security.MessageDigest.getInstance("SHA-256")
+                        FileDelivery.copy(java.security.DigestInputStream(input, hash), output)
+                        if (java.util.Base64.getEncoder().encodeToString(hash.digest()) != expectedDigest) throw IOException()
+                    }
+                }
             } finally {
                 Os.close(fd)
             }
@@ -43,10 +50,7 @@ suspend fun stageWorkspaceFile(
     }
 }
 
-internal fun deliveryPathSegments(path: String): List<String>? {
-    if (path.length !in 1..4096 || path.any(Char::isISOControl)) return null
-    return WorkspacePath.segments(path)?.takeIf { it.size <= 64 }
-}
+internal fun deliveryPathSegments(path: String): List<String>? = WorkspacePath.deliverySegments(path)
 
 private fun openDirectory(path: String): ParcelFileDescriptor {
     val fd = Os.open(path, FILE_FLAGS, 0)

@@ -124,7 +124,7 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
                 }
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (raw || !isFileTool(step.name)) {
+                        if (raw || (!isFileTool(step.name) && !isProductTool(step.name) && !com.henry.dalapp.agent.isMcpTool(step.name))) {
                             SelectionContainer(Modifier.weight(1f)) {
                                 Text(step.name, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                             }
@@ -138,7 +138,7 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
                     item { DetailSection(stringResource(R.string.tool_arguments), it.argumentsJson, raw, web, step.name, result = false) }
                 }
                 step.receipt?.let {
-                    if (!raw && step.name == ToolNames.READ_IMAGE && it.attachments.isNotEmpty()) {
+                    if (!raw && step.name in setOf(ToolNames.READ_IMAGE, ToolNames.READ_OFFICE) && it.attachments.isNotEmpty()) {
                         item { MessageAttachmentsView(it.attachments, alignEnd = false) }
                     }
                     item { DetailSection(stringResource(R.string.tool_result), it.content, raw, web, step.name, result = true) }
@@ -202,8 +202,14 @@ internal fun shellRequestText(args: JsonObject, preview: JsonObject? = null): St
 
 @Composable
 internal fun fileRequestText(name: String, args: JsonObject, includePaths: Boolean = true): String? {
-    if (!isFileTool(name)) return null
+    if (!isFileTool(name) && !isProductTool(name)) return null
     val rows = mutableListOf<String>()
+    if (name == ToolNames.EDIT_OFFICE) {
+        if (includePaths) rows += stringResource(R.string.tool_edit_detail, args.text("path").orEmpty(), args.text("output").orEmpty())
+        rows += officeEditReview(args)
+        return rows.joinToString("\n\n")
+    }
+    if (name == ToolNames.READ_OFFICE) rows += stringResource(R.string.tool_office_page, args.number("page") ?: 1)
     val preview = fileApprovalPreview(name, args)
     if (includePaths) {
         if (preview != null) {
@@ -296,7 +302,25 @@ private fun fileResultText(name: String, fields: JsonObject): String {
             "destination_exists" -> R.string.tool_file_destination_exists
             "invalid_path" -> R.string.tool_file_invalid_path
             "invalid_regex", "invalid_glob" -> R.string.tool_file_invalid_query
-            else -> workspaceFailureLabel(code)
+            "file_unavailable" -> R.string.tool_file_not_found
+            "empty_file" -> R.string.product_empty_file
+            "file_size_limit" -> R.string.product_size_limit
+            "format_mismatch" -> R.string.product_format_mismatch
+            "missing_chart", "missing_chart_data" -> R.string.product_chart_missing
+            "missing_part", "missing_slide" -> R.string.product_part_missing
+            "invalid_zip", "unsupported_zip", "invalid_document", "unsupported_document", "invalid_xml", "unsafe_xml",
+            "unsafe_part", "unsafe_relation", "unsupported_sheet" -> R.string.tool_office_unsupported
+            "read_only_shape", "read_only_item" -> R.string.tool_office_read_only
+            "invalid_page", "missing_shape", "missing_item", "expected_mismatch" -> R.string.tool_office_stale
+            "size_limit" -> R.string.tool_office_too_large
+            "verification_failed" -> R.string.tool_office_not_verified
+            "line_structure" -> R.string.tool_office_lines
+            "invalid_number", "invalid_cell_text", "invalid_changes", "empty_text_style", "missing_geometry", "duplicate_target" -> R.string.tool_office_invalid_change
+            else -> workspaceFailureLabel(code) ?: when {
+                !isProductTool(name) -> null
+                code == "invalid_input" || name !in setOf(ToolNames.READ_OFFICE, ToolNames.EDIT_OFFICE) -> R.string.tool_file_failed
+                else -> R.string.tool_office_unsupported
+            }
         }
         if (FileReceiptNotice.ROLLBACK_UNCONFIRMED !in notices) {
             rows += stringResource(failureLabel ?: if (fields.text("phase") == "failed") R.string.tool_file_patch_failed else R.string.tool_file_failed)
@@ -344,6 +368,18 @@ private fun fileResultText(name: String, fields: JsonObject): String {
             if (directory && fields.flag("hasMoreAfter")) rows += stringResource(R.string.tool_file_more_entries)
             val skipped = fields.strings("skippedPaths")
             if (skipped.isNotEmpty()) rows += stringResource(R.string.tool_file_skipped_paths, skipped.joinToString("\n"))
+        }
+        isProductTool(name) -> {
+            fields.text("path")?.let { rows += stringResource(R.string.tool_file_path, it) }
+            fields.count("sizeBytes")?.let { rows += stringResource(R.string.tool_product_size, it) }
+            if (name == ToolNames.EDIT_OFFICE) rows += stringResource(R.string.tool_office_verified)
+            if (name == ToolNames.READ_OFFICE) {
+                val page = fields.number("page")
+                val count = fields.number("pageCount")
+                if (page != null && count != null) rows += stringResource(R.string.product_page, page, count)
+                rows += fields.officePageText(androidx.compose.ui.platform.LocalContext.current.resources)
+                    .ifBlank { stringResource(R.string.product_empty_page) }
+            }
         }
         name == ToolNames.READ || name == ToolNames.READ_IMAGE -> {
             fields.text("path")?.let { rows += stringResource(R.string.tool_file_path, it) }
@@ -394,7 +430,7 @@ private fun fileResultText(name: String, fields: JsonObject): String {
 
 @Composable
 private fun DetailSection(label: String, text: String, raw: Boolean, web: Boolean, name: String, result: Boolean) {
-    val file = isFileTool(name)
+    val file = isFileTool(name) || isProductTool(name)
     val shell = isCommandTool(name)
     val fields = remember(text, raw, file, shell) {
         if (raw || (!file && !shell && text.length > 65_536)) null else text.toolJson()

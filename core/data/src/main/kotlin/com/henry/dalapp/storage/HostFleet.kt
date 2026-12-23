@@ -8,6 +8,9 @@ import com.henry.dalapp.agent.AssistantWork
 import com.henry.dalapp.agent.DelegationBlock
 import com.henry.dalapp.agent.DelegationTarget
 import com.henry.dalapp.agent.ProviderProfile
+import com.henry.dalapp.agent.SkillDocument
+import com.henry.dalapp.agent.SkillEditException
+import com.henry.dalapp.agent.SkillSaveTool
 import com.henry.dalapp.env.*
 import com.henry.dalapp.host.*
 import com.henry.dalapp.speech.TtsConfig
@@ -167,7 +170,7 @@ internal fun pairingFileAbsent(file: File): Boolean {
     return absent(file) && absent(File("${file.path}.bak")) && absent(File("${file.path}.new"))
 }
 
-data class HostExtension(val key: String, val name: String, val kind: String)
+data class HostExtension(val key: String, val name: String, val kind: String, val skillDigest: String? = null)
 
 class HostFleet(
     private val context: Context, private val repo: DalappRepository, private val scope: CoroutineScope,
@@ -176,12 +179,12 @@ class HostFleet(
 ) {
     val skillCatalog get() = catalog.skills
     val extensions = combine(skillCatalog, repo.observeMcpServers()) { skills, mcp ->
-        skills.map { HostExtension(hostSkillKey(it.id), it.name, "skill") } +
+        skills.map { HostExtension(hostSkillKey(it.id), it.name, "skill", hostSkillDigest(it)) } +
             mcp.map { HostExtension("mcp:${it.id}", it.name, "mcp") }
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     private suspend fun extensionValues(): Map<String, String> {
-        val skills = repo.editSkills { listSkills() }
+        val skills = skillCatalog.value
         val mcp = repo.observeMcpServers().first()
         return buildMap {
             for (item in skills) put(hostSkillKey(item.id), hostSkillPayload(item))
@@ -540,16 +543,47 @@ class HostFleet(
         syncLocked(id)
     }
 
+    /** A new source must not inherit a deleted skill's offline grant. Call while holding the
+     * pairing lock or the repository write lock: a new grant needs both. Never wait for a sync. */
+    fun checkNewSkillId(id: String) {
+        if (!initialized.value || storageFailed.value) throw SkillEditException("暂时无法核对技能授权，请检查设备配对后重试。")
+        val key = hostSkillKey(id)
+        if (saved.value.values.any { it.extensions[key]?.shared == true }) {
+            throw SkillEditException("技能「$id」仍有设备授权。请先在设备管理中撤销旧授权，再重试。")
+        }
+    }
+
+    suspend fun saveSkill(original: SkillDocument?, skill: SkillDocument): SkillDocument {
+        if (original?.id == skill.id) return catalog.save(original, skill)
+        loaded.await()
+        return disk.withLock {
+            checkNewSkillId(skill.id)
+            catalog.save(original, skill)
+        }
+    }
+
+    val skillSaveTool = SkillSaveTool(catalog.read, ::saveSkill)
+
     suspend fun shareExtension(
-        id: String, key: String, allow: Boolean, expectedServerId: String? = null, expectedDigest: String? = null,
+        id: String, key: String, allow: Boolean, expectedServerId: String, expectedDigest: String?,
     ) = serial(id) {
         val row = saved.value.getValue(id)
         require(row.paired && (key in row.extensions || allow))
-        check(expectedServerId == null || row.serverId == expectedServerId)
-        val digest = if (allow) contentDigest(extensionValues().getValue(key)) else null
-        check(expectedDigest == null || digest == expectedDigest)
-        val grant = row.extensions[key]?.change(digest) ?: ServiceGrant(1, digest)
-        persist(row.copy(extensions = row.extensions + (key to grant)))
+        check(row.serverId == expectedServerId)
+        val skill = hostSkillId(key)
+        val other = if (allow && skill == null) contentDigest(extensionValues().getValue(key)) else null
+        disk.withLock {
+            fun commit(digest: String?) {
+                val grant = row.extensions[key]?.change(digest) ?: ServiceGrant(1, digest)
+                writePairing(row.copy(extensions = row.extensions + (key to grant)))
+            }
+            // Compare and grant under the same lock as same-id edits, deletes and restores.
+            if (allow && skill != null) repo.withSkillsLocked {
+                val digest = hostSkillDigest(checkNotNull(readSkill(skill)))
+                check(digest == expectedDigest)
+                commit(digest)
+            } else commit(other)
+        }
         syncLocked(id)
     }
 
@@ -923,12 +957,84 @@ class HostFleet(
         }
     }
 
+    /** Only proposals owned by this phone need to be ordered with device sync. Ordinary approvals
+     * keep the control lane, independent of roster refreshes and group reads. */
+    suspend fun approve(id: String, decision: HostRequest, run: HostRun): HostReply {
+        require(decision.action == "approve" && decision.runId == run.id && decision.groupId == run.groupId &&
+            decision.approvalId.isNotEmpty() && decision.approvalId == run.approvalId)
+        val proposal = if (decision.approved) run.phoneProposal() else null
+        if (proposal == null) return request(id, decision)
+        return serial(id) {
+            val row = saved.value.getValue(id)
+            require(row.paired && row.serverId == decision.serverId)
+            val target = decision.copy(token = row.token)
+            val current = exchange(row, HostRequest(if (run.groupId.isEmpty()) "run" else "groupRun",
+                row.serverId, row.token, decision.assistantId, run.id, groupId = run.groupId)).run
+            if (current?.approvalId != run.approvalId || current.approvalCall != run.approvalCall || current.preview != run.preview) {
+                throw HostFailure("STALE")
+            }
+            val edit = try {
+                saveProposal(row, proposal)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { PhoneSave(HostPhoneEdit(false)) }
+            // Reserve this revision before sending it. A lost reply leaves an ordinary pending
+            // sync, not an approval to replay or a revision that another edit could reuse.
+            val pending = edit.applyTo(row)
+            if (pending != row) {
+                persist(pending)
+                // The catalog observer may already see the new digest. A lost reply must still
+                // cause the next discovery to reconcile this grant, even with an unchanged roster.
+                discovery.remove(id)
+            }
+            val reply = exchange(pending, target.copy(phoneEdit = edit.receipt), DalappConnectionPool.Lane.CONTROL)
+            if (pending != row) {
+                check(reply.revision == edit.receipt.revision)
+                persist(edit.applyTo(pending, reply.revision))
+            }
+            reply
+        }
+    }
+
+    private class PhoneSave(val receipt: HostPhoneEdit, val grant: ServiceGrant? = null) {
+        fun applyTo(row: Pairing, confirmed: Long = 0): Pairing {
+            val next = grant?.confirmed(confirmed) ?: return row
+            val skill = receipt.skill ?: return row.copy(user = next)
+            return row.copy(extensions = row.extensions + (hostSkillKey(skill.id) to next))
+        }
+    }
+
+    private suspend fun saveProposal(row: Pairing, proposal: PhoneProposal): PhoneSave = when (proposal) {
+        is PhoneProposal.User -> {
+            val grant = requireNotNull(row.user).also { require(it.shared && !it.pending) }
+            repo.saveHostUser(proposal.before, proposal.text)
+            val next = grant.change(contentDigest(proposal.text))
+            PhoneSave(HostPhoneEdit(true, next.revision), next)
+        }
+        is PhoneProposal.Skill -> {
+            val skill = proposal.proposal
+            val grant = row.extensions[hostSkillKey(skill.id)]
+            if (skill.updating) require(grant != null && grant.shared && !grant.pending)
+            val original = catalog.read(skill.id)
+            check(skill.matches(original))
+            val saved = saveSkill(original, skill.document)
+            if (!skill.updating) PhoneSave(HostPhoneEdit(true)) else {
+                val next = checkNotNull(grant).change(hostSkillDigest(saved))
+                PhoneSave(HostPhoneEdit(true, next.revision, saved), next)
+            }
+        }
+    }
+
     suspend fun request(id: String, request: HostRequest): HostReply {
         val lane = assistantRequestLane(request.action)
         suspend fun send(): HostReply {
             val row = saved.value.getValue(id)
             require(row.paired && request.serverId == row.serverId)
-            return exchange(row, request.copy(token = row.token), lane)
+            val grant = when (request.action) {
+                "send", "groupSend", HOST_CONTEXT_ACTION, HOST_GROUP_CONTEXT, HOST_COMPACT_ACTION, HOST_GROUP_COMPACT,
+                HostHistoryActions.REGENERATE, HostHistoryActions.RESUBMIT -> row.user?.takeIf { it.shared && !it.pending }?.applied
+                else -> null
+            }
+            return exchange(row, request.copy(token = row.token, userGrant = grant), lane)
         }
         if (lane == DalappConnectionPool.Lane.RPC) return serial(id) { send() }
         // Approval keeps its write lease, but is ordered by the assistant rather than all device traffic.

@@ -58,13 +58,13 @@ internal fun ToolActivityBar(
     activity: ToolActivity,
     onSaveImage: (MessageAttachment) -> Unit,
     workspaceRoot: String?,
+    onReference: ((String) -> Unit)? = null,
 ) {
     ToolHistory(activity)
-    if (workspaceRoot != null) WorkspaceFileDeliveries(activity.steps, workspaceRoot)
+    if (workspaceRoot != null) WorkspaceFileDeliveries(activity.steps, workspaceRoot, onReference)
     for (step in activity.steps) {
         val files = step.receipt?.attachments.orEmpty()
-        if (files.isNotEmpty()) ChatAttachments(files, alignEnd = false, onSaveImage = onSaveImage,
-            deliverFiles = com.henry.dalapp.feature.chat.browser.BrowserOp.named(step.name) != null)
+        if (files.isNotEmpty()) ChatAttachments(files, alignEnd = false, onSaveImage = onSaveImage)
     }
 }
 

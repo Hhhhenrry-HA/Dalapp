@@ -24,8 +24,7 @@ class GroupRoundsTest {
         val partial = GroupOutput("draft", listOf(b.id), "other", listOf(file))
         assertNull(confirmGroupMedia(partial, question.id) { false })
         val approved = confirmGroupMedia(partial, question.id) { card ->
-            assertTrue(card.recovering)
-            assertEquals(file.name, card.arguments)
+            assertEquals(listOf(file.name), (card as GroupApproval.Media).names)
             true
         }
         assertEquals(GroupOutput("", emptyList(), question.id, listOf(file)), approved)
@@ -62,8 +61,8 @@ class GroupRoundsTest {
     }
 
     @Test fun peerWorkKeepsCpuAwakeWithoutHidingAnApprovalNotice() {
-        val approval = GroupApproval("write", "{}")
-        val peerApproval = GroupApproval("draw", "{}")
+        val approval = GroupApproval.Tool(ToolCall("same", "write", "{}"))
+        val peerApproval = GroupApproval.Tool(ToolCall("same", "draw", "{}"))
         val group = GroupActivity(responders = listOf(GroupResponder(a), GroupResponder(b, compacting = true)),
             approvals = mapOf(a to approval))
         fun assertProgress(state: GroupActivity, phase: com.henry.dalapp.session.GenerationPhase, awake: Boolean) {

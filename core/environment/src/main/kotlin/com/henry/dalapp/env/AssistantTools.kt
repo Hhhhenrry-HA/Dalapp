@@ -1,10 +1,15 @@
 package com.henry.dalapp.env
 
 import com.henry.dalapp.agent.AgentTool
+import com.henry.dalapp.agent.ConversationHistorySource
+import com.henry.dalapp.agent.ConversationHistoryTools
+import com.henry.dalapp.agent.GroupTurn
+import com.henry.dalapp.agent.UpdateProfileTool
+import com.henry.dalapp.agent.groupConversation
 import com.henry.dalapp.agent.DeliverResponseConfig
 import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.ModelPreset
-import com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME
+import com.henry.dalapp.agent.SkillSaveTool
 import com.henry.dalapp.agent.SkillDocument
 import com.henry.dalapp.agent.TaskPlanTool
 import com.henry.dalapp.agent.ToolRegistry
@@ -17,10 +22,26 @@ sealed interface AssistantToolWorkspace {
     data class FilesOnly(val workspace: WorkspacePort, val commands: CommandSession? = null) : AssistantToolWorkspace
 }
 
-class AssistantSkillTools(val read: (String) -> SkillDocument?, val write: AgentTool? = null) {
-    init {
-        require(write == null || write.definition.name == SKILL_SAVE_TOOL_NAME)
+/** The same assistant works in both windows. Only the way it contacts peers changes. */
+fun conversationTools(
+    history: ConversationHistorySource,
+    profile: UpdateProfileTool,
+    skillSave: SkillSaveTool,
+    schedules: List<AgentTool>,
+    group: GroupTurn?,
+    interactive: Boolean,
+    ownerTools: () -> List<AgentTool> = { emptyList() },
+    privateTools: () -> List<AgentTool>,
+): List<AgentTool> = buildList {
+    if (interactive && group?.addressedByOwner != false) {
+        add(profile)
+        add(skillSave)
+        addAll(schedules)
+        addAll(ownerTools())
     }
+    addAll(ConversationHistoryTools(history, group?.input?.thread?.id?.let(::groupConversation),
+        group?.addressedByOwner == true).tools())
+    if (group == null) addAll(privateTools()) else add(group.tool())
 }
 
 /**
@@ -33,25 +54,35 @@ fun assembleAssistantTools(
     workspace: AssistantToolWorkspace,
     memory: FileSpace? = null,
     images: ImageSnapshot? = null,
-    skills: AssistantSkillTools? = null,
+    readSkill: ((String) -> SkillDocument?)? = null,
     delivery: DeliverResponseConfig? = null,
     assistantTools: () -> List<AgentTool> = { emptyList() },
     serviceTools: () -> List<AgentTool> = { emptyList() },
     mcp: () -> List<AgentTool> = { emptyList() },
     shared: FileSpace? = null,
     turnAttachmentTool: com.henry.dalapp.agent.TurnAttachmentTool? = null,
+    workProducts: Boolean = true,
+    preview: SlidePreview? = null,
+    groupFile: GroupFileSnapshot? = null,
 ): ToolRegistry {
     if (!preset.supportsTools) return ToolRegistry()
     val imageSnapshot = images.takeIf { preset.canReadWorkspaceImages }
     return ToolRegistry(buildList {
-        addAll(when (workspace) {
-            is AssistantToolWorkspace.Routed -> workspace.turn.createTools(memory, imageSnapshot, shared)
-            is AssistantToolWorkspace.FilesOnly -> workspace.workspace.createTools(memory, imageSnapshot, shared, workspace.commands)
-        })
-        if (skills != null) {
-            add(createReadSkillTool(skills.read))
-            skills.write?.let { add(it) }
+        val renderer = preview.takeIf { preset.canReadWorkspaceImages }
+        when (workspace) {
+            is AssistantToolWorkspace.Routed -> {
+                addAll(workspace.turn.createTools(memory, imageSnapshot, shared))
+                if (workProducts) addAll(workspace.turn.homeTools(turnAttachmentTool, renderer, groupFile))
+            }
+            is AssistantToolWorkspace.FilesOnly -> {
+                val run = RunFiles(workspace.workspace.files)
+                addAll(workspace.workspace.toolsForRun(run, memory, imageSnapshot, shared, workspace.commands))
+                if (workProducts) addAll(WorkProductTools(
+                    workspace.workspace, workspace.commands, turnAttachmentTool, renderer, run, groupFile,
+                ).tools())
+            }
         }
+        if (readSkill != null) add(createReadSkillTool(readSkill))
         addAll(assistantTools())
         if (delivery != null && DeliverResponseProtocol.isActive(delivery, preset)) {
             addAll(createDeliverResponseTools(delivery))

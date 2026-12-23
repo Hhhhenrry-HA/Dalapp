@@ -87,7 +87,7 @@ class ReadImageProtocolTest {
         val small = tmp.newFile().apply { writeBytes(Base64.getDecoder().decode(png)) }
         // Deliberately stale metadata: the byte budget must use the file being sent.
         val image = MessageAttachment(name = "shot.png", mimeType = "image/png", localPath = large.path, kind = AttachmentKind.IMAGE, sizeBytes = 1)
-        for (tool in listOf(READ_IMAGE_TOOL_NAME, BROWSER_CAPTURE_TOOL_NAME)) {
+        for (tool in listOf(READ_IMAGE_TOOL_NAME, BROWSER_CAPTURE_TOOL_NAME, READ_OFFICE_TOOL_NAME)) {
             val batch = assistant.copy(toolCalls = listOf(imageCall.copy(name = tool), otherCall))
             val history = listOf(user, batch, receipt(image), other, user.copy(id = "follow-up"),
                 batch.copy(id = "second"), receipt(image.copy(localPath = small.path)), other.copy(id = "other-2"))

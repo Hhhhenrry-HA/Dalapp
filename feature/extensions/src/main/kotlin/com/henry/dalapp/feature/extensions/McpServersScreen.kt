@@ -45,6 +45,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.henry.dalapp.session.SshMcpManager
+import com.henry.dalapp.agent.McpEndpoint
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.McpToolDescriptor
 import com.henry.dalapp.ui.components.*
@@ -58,17 +61,21 @@ fun McpServersScreen(
     onDeleteServer: (String) -> Unit,
     onRefreshServer: (McpServerConfig, (Result<List<McpToolDescriptor>>) -> Unit) -> Unit,
     onTestServer: suspend (McpServerConfig) -> Result<List<McpToolDescriptor>>,
+    sshMcp: SshMcpManager,
     onBack: () -> Unit,
 ) {
+    val installations by sshMcp.services.collectAsStateWithLifecycle()
+    val storageIssue by sshMcp.storageProblem.collectAsStateWithLifecycle()
+    var installing by remember { mutableStateOf<McpSource.Npm?>(null) }
     var editingServer by remember { mutableStateOf<McpServerConfig?>(null) }
     var loadingServerId by remember { mutableStateOf<String?>(null) }
     var deletingServer by remember { mutableStateOf<McpServerConfig?>(null) }
     val addServer: () -> Unit = {
         editingServer = McpServerConfig(
             name = "新 MCP 服务",
-            url = "https://",
+            url = "",
             headers = emptyMap(),
-            enabled = true,
+            enabled = false,
         )
     }
 
@@ -83,7 +90,7 @@ fun McpServersScreen(
             )
         },
     ) { padding ->
-        if (servers.isEmpty()) {
+        if (servers.isEmpty() && installations.isEmpty() && storageIssue == null) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -95,7 +102,7 @@ fun McpServersScreen(
                     Text("还没有配置 MCP 服务", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "支持 Streamable HTTP / SSE；工具调用受审批模式控制。",
+                        "可粘贴 Streamable HTTP 地址、MCP 配置，或在已核验的 Linux 设备上安装 npm 服务。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -116,7 +123,14 @@ fun McpServersScreen(
                 contentPadding = PaddingValues(DalappSpacing.Page),
                 verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
             ) {
-                items(servers, key = { it.id }) { server ->
+                storageIssue?.let { issue -> item { Text(issue, color = MaterialTheme.colorScheme.error) } }
+                items(installations, key = { "device:${it.installation.id}" }) { service ->
+                    SshMcpCard(sshMcp, service, onUpdate = {
+                        val item = service.installation
+                        installing = McpSource.Npm("${item.pkg}@latest", item.args, previous = item)
+                    })
+                }
+                items(servers, key = { "http:${it.id}" }) { server ->
                     val tools = discoveredTools[server.id].orEmpty()
                     val isLoading = loadingServerId == server.id
                     Surface(
@@ -136,7 +150,7 @@ fun McpServersScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(server.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                     Text(
-                                        text = server.url,
+                                        text = McpEndpoint.host(server.url)?.let { "HTTP · $it" } ?: "请编辑并核对服务地址",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -151,6 +165,13 @@ fun McpServersScreen(
                                 )
                             }
 
+                            if (server.enabled && tools.isEmpty()) {
+                                Text(when {
+                                    isLoading -> "正在获取工具…"
+                                    server.id in discoveredTools -> "服务没有返回可用工具。请检查服务配置或访问权限。"
+                                    else -> "手机尚未获取工具。点「连接并刷新」后，手机助手才能使用。"
+                                }, style = MaterialTheme.typography.bodySmall)
+                            }
                             if (tools.isNotEmpty()) {
                                 Spacer(Modifier.height(8.dp))
                                 Text(
@@ -204,7 +225,14 @@ fun McpServersScreen(
     }
 
     editingServer?.let { initial ->
-        McpServerEditor(initial, onSaveServer, onTestServer, onClose = { editingServer = null })
+        McpServerEditor(initial, onNpm = { installing = it }, onSave = onSaveServer,
+            onTest = onTestServer, onClose = { editingServer = null })
+    }
+    installing?.let { draft ->
+        SshMcpInstallDialog(sshMcp, draft, onClose = { installed ->
+            installing = null
+            if (installed) editingServer = null
+        })
     }
 
     deletingServer?.let { server ->

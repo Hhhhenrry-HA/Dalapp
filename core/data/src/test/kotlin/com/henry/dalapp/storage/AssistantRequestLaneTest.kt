@@ -20,7 +20,7 @@ class AssistantRequestLaneTest {
             assertEquals(Lane.DOWNLOAD, assistantRequestLane(request))
         }
         for (request in listOf(HostHistoryActions.RESUBMIT, HostHistoryActions.DELETE, HostHistoryActions.CLEAR, HostHistoryActions.REGENERATE,
-            HOST_COMPACT_ACTION, HOST_WORKSPACE_WRITE, HOST_PRIVATE_MEMORY_WRITE, "stop", "upload")) {
+            HOST_COMPACT_ACTION, HOST_WORKSPACE_WRITE, HOST_PRIVATE_MEMORY_WRITE, HOST_GROUP_ATTACHMENT, "stop", "upload")) {
             assertEquals(Lane.RPC, assistantRequestLane(request))
         }
         assertThrows(IllegalArgumentException::class.java) { assistantRequestLane("sync") }

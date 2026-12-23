@@ -23,6 +23,7 @@ internal class GroupIssue(val reason: String) : Exception(reason)
 /** Persist only the identity needed to query an uncertain remote write. Never replay a send. */
 internal class RemoteGroup(
     private val fleet: HostFleet, private val store: GroupStore, private val confirmations: GroupReplicaConfirmations,
+    private val attachments: com.henry.dalapp.storage.AttachmentStore,
 ) {
     private fun device(key: HostedId) = fleet.devices.value.values.singleOrNull { it.paired && it.serverId == key.server }
         ?: throw GroupIssue("找不到原设备，请检查配对。")
@@ -246,19 +247,46 @@ internal class RemoteGroup(
                     }
                     return if (run.stopping) null else checkNotNull(state.groupOutput)
                 }
-                "RUNNING" -> check(token.isNotBlank())
+                "RUNNING" -> {
+                    check(token.isNotBlank())
+                    val request = reply.groupAttachment
+                    if (request != null && !run.stopping && !run.compacting) {
+                        check(!state.compacting && request.validFor(run.runId))
+                        val answer = groupAttachmentAnswer(run, request, attachments, snapshot = {
+                            withContext(Dispatchers.IO) {
+                                if (run in store.pending()) store.get(run.groupId) else null
+                            }
+                        }, ask = ask) { file ->
+                            fleet.uploadAttachments(ssh, key.server, key.assistant, request.transferId, listOf(file)).single()
+                        }
+                        suspend fun respond(value: HostGroupAttachmentAnswer) {
+                            fleet.request(ssh, base.copy(action = HOST_GROUP_ATTACHMENT, groupAttachment = value))
+                        }
+                        try {
+                            respond(answer)
+                        } catch (e: HostFailure) {
+                            // A terminal transition can overtake a phone confirmation or file transfer.
+                            when (e.code) {
+                                "STALE" -> Unit
+                                "FILE_UNAVAILABLE" -> respond(HostGroupAttachmentAnswer(request.transferId,
+                                    failure = GroupAttachmentFailure.UNAVAILABLE))
+                                else -> throw e
+                            }
+                        }
+                        token = ""
+                    }
+                }
                 "APPROVAL" -> {
                     if (run.stopping) { check(token.isNotBlank()); continue }
                     val call = checkNotNull(state.approvalCall)
-                    val yes = ask(GroupApproval(call.name,
-                        listOf(call.argumentsJson, state.preview).filter { it.isNotBlank() }.joinToString("\n")))
-                    fleet.request(ssh, base.copy(action = "approve", approvalId = state.approvalId, approved = yes))
+                    val yes = ask(GroupApproval.Tool(call, state.preview.toolJson()))
+                    fleet.approve(ssh, base.copy(action = "approve", approvalId = state.approvalId, approved = yes), state)
                     token = ""
                 }
                 "FAILED", "STOPPED", "INTERRUPTED" -> {
                     val media = state.groupOutput
                     if (!run.stopping && state.status != "STOPPED" && media != null && media.attachments.isNotEmpty() &&
-                        media.attachments.all { it.isGroupMediaDescriptor() }) {
+                        media.attachments.validGroupMedia()) {
                         return confirmGroupMedia(media, run.triggerId, ask)
                     }
                     store.forget(run.runId)

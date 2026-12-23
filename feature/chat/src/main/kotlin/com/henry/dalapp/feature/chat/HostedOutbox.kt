@@ -181,6 +181,6 @@ internal enum class HostedShareResult { Wait, Committed, Full, ImportFailed, Sav
 internal fun HostedDraft.hasShareRoom(extra: String, count: Int, bytes: Long = 0L): Boolean {
     val textLength = (if (text.isBlank()) 0L else text.length.toLong()) + (if (extra.isBlank()) 0L else extra.length.toLong()) +
         (if (text.isNotBlank() && extra.isNotBlank()) 1 else 0)
-    return textLength <= HostWire.MAX_CHAT_CHARS && files.size + count <= HostUpload.MAX_FILES &&
-        files.sumOf { it.sizeBytes } + bytes <= HostUpload.MAX_BATCH_BYTES
+    return textLength <= HostWire.MAX_CHAT_CHARS &&
+        HostUpload.fitsBatch(files.size + count, files.sumOf { it.sizeBytes } + bytes)
 }

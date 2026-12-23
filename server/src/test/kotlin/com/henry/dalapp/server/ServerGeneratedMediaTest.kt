@@ -83,16 +83,30 @@ class ServerGeneratedMediaTest {
             store.publish(owner, group, listOf(AgentMessage(role = MessageRole.TOOL,
                 toolStatus = com.henry.dalapp.agent.ToolOutcomeStatus.SUCCEEDED,
                 toolName = com.henry.dalapp.agent.GENERATE_SPEECH_TOOL, attachments = listOf(voice))))
-            store.saveGeneratedMedia(owner, group.id, "uncommitted.png", "image/png", byteArrayOf(55))
+            val file = store.saveGroupFile(owner, group.id, "result.bin", com.henry.dalapp.agent.GROUP_FILE_MIME, byteArrayOf(7))
+            val receipt = AgentMessage(role = MessageRole.TOOL, toolStatus = com.henry.dalapp.agent.ToolOutcomeStatus.SUCCEEDED,
+                toolName = com.henry.dalapp.agent.PRESENT_TOOL_NAME, attachments = listOf(file))
+            assertThrows(IllegalStateException::class.java) {
+                store.publish(owner, group, listOf(receipt.copy(toolName = com.henry.dalapp.agent.READ_OFFICE_TOOL_NAME)))
+            }
+            val preview = store.saveGeneratedMedia(owner, group.id, "preview.png", "image/png", byteArrayOf(14))
+            store.publish(owner, group, listOf(receipt, receipt.copy(id = id(),
+                toolName = com.henry.dalapp.agent.READ_OFFICE_TOOL_NAME, attachments = listOf(preview))))
+            val request = HostFileRequest(groupRunId = group.id, attachmentId = file.id)
+            assertNull(store.generatedMediaChunk(owner, request))
+            store.saveGroupFile(owner, group.id, "uncommitted.bin", com.henry.dalapp.agent.GROUP_FILE_MIME, byteArrayOf(55))
             store.finishRun(owner, group, "FAILED", "error", AgentMessage(role = MessageRole.ASSISTANT, content = "draft"))
-            voice
+            assertNull(store.generatedMediaChunk(owner, request.copy(attachmentId = preview.id)))
+            listOf(voice, file)
         }
         ServerStore(root).use { store ->
             val failed = checkNotNull(store.runState(owner, group.id))
+            val request = HostFileRequest(groupRunId = group.id, attachmentId = saved.last().id)
+            assertNotNull(store.generatedMediaChunk(owner, request))
             for (status in listOf("FAILED", "INTERRUPTED")) {
                 val recovered = store.withRecoverableMedia(owner, failed.copy(status = status))
                 assertEquals(status, recovered.status)
-                assertEquals(com.henry.dalapp.agent.GroupOutput("", emptyList(), attachments = listOf(saved)), recovered.groupOutput)
+                assertEquals(com.henry.dalapp.agent.GroupOutput("", emptyList(), attachments = saved), recovered.groupOutput)
             }
             assertNull(store.withRecoverableMedia(owner, failed.copy(status = "STOPPED")).groupOutput)
             assertNull(store.withRecoverableMedia(owner, failed.copy(id = id())).groupOutput)

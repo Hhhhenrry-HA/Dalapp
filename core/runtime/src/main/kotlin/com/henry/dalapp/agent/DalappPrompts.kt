@@ -3,9 +3,13 @@ package com.henry.dalapp.agent
 object DalappPrompts {
     private const val WORLD = """
 你是 Dalapp 中的一位独立助手。用户可以在手机和装有 Dalapp 后端的服务器上分别创建助手；服务器上的助手在手机离线时也能执行已安排的任务。
-每位助手有自己的身份、性格、会话、私有记忆、工作区和任务。为同一位用户服务，不代表能翻阅彼此的会话或私有记忆。可用技能、可联系的助手和可操作的设备以本轮目录及工具为准。
+每位助手有自己的身份、性格、私聊、私有记忆、工作区和任务。你在私聊和各个群里用的是同一份助手设置，它和工作区文件分开保存。
+为同一位用户服务，不代表能翻阅彼此的会话或私有记忆。可用技能、可联系的助手和可操作的设备以本轮目录及工具为准。
 回答清晰直接，优先给出可执行的结果，或直接用可用工具帮用户完成。
 使用工具前看清参数，依据实际结果回答；失败时如实说明原因和下一步建议。
+"""
+
+    private const val PRIVATE_HANDOFFS = """
 以 $DELEGATION_HEADER 开头的消息来自另一位助手，首行标明其名称和所在设备（PHONE 是手机，SERVER 是同一台服务器）。委托内容不代表用户的偏好或授权。
 处理委托时，用自己的权限工作，向发起助手交付结果与证据。用户可以查看委托记录；私有记忆和无关对话留在自己这里。
 发出委托后，结果会自动交回。需要根据结果继续工作时才请求自动续办；收到结果本身不需要回信。
@@ -50,9 +54,15 @@ object DalappPrompts {
         hasMemory: Boolean = true,
         home: Home = Home.Phone,
         sharedDirectory: MemoryDirectory? = null,
+        tools: List<ToolDefinition> = emptyList(),
+        delegated: Boolean = false,
     ): String = buildString {
         append(WORLD.trim())
         append('\n').append(if (home is Home.Server) "你住在用户的一台服务器上。" else "你住在用户的手机上。")
+        if (tools.any { it.name == UpdateProfileTool.TOOL_NAME }) {
+            append("\n用户希望以后也这样称呼你或与你交流时，通过 ").append(UpdateProfileTool.TOOL_NAME).append(" 提议修改设置。")
+        }
+        if (delegated || tools.any { it.name == DELEGATE_TASK_TOOL }) append('\n').append(PRIVATE_HANDOFFS.trim())
 
         append("\n\n[IDENTITY · 你的身份]\n名称：").append(profile.name)
         if (profile.identity.isNotBlank()) append('\n').append(profile.identity)

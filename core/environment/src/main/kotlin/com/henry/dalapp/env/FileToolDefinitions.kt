@@ -8,13 +8,13 @@ const val WORKSPACE_SCOPE = "workspace"
 const val MEMORY_SCOPE = "memory"
 const val SHARED_SCOPE = "shared"
 
-private fun field(type: String, description: String, extra: JsonObjectBuilder.() -> Unit = {}) = buildJsonObject {
+internal fun field(type: String, description: String, extra: JsonObjectBuilder.() -> Unit = {}) = buildJsonObject {
     put("type", type)
     put("description", description)
     extra()
 }
 
-private fun schema(vararg required: String, fields: JsonObjectBuilder.() -> Unit) = buildJsonObject {
+internal fun schema(vararg required: String, fields: JsonObjectBuilder.() -> Unit) = buildJsonObject {
     put("type", "object")
     put("properties", buildJsonObject(fields))
     put("required", JsonArray(required.map(::JsonPrimitive)))

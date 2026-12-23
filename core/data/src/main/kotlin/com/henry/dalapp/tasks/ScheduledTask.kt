@@ -1,14 +1,10 @@
 package com.henry.dalapp.tasks
 
 import com.henry.dalapp.agent.AgentMessage
-import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.env.isConfirmedStoppedOutput
 import kotlinx.coroutines.flow.Flow
-import kotlinx.serialization.Serializable
 
-@Serializable enum class TaskKind { REMINDER, ASSISTANT, CHECK, RELEASE }
-@Serializable enum class TaskNotice { ALL, ERRORS, NONE }
 enum class RunStatus { RUNNING, APPROVAL, CONTINUING, SUCCEEDED, QUIET, FAILED, INTERRUPTED, STOPPED;
     val executing get() = this == RUNNING || this == APPROVAL
     val active get() = executing || this == CONTINUING
@@ -19,34 +15,6 @@ fun AgentMessage.canResumeTask(): Boolean = when (toolStatus) {
     ToolOutcomeStatus.SUCCEEDED, ToolOutcomeStatus.FAILED, ToolOutcomeStatus.SKIPPED -> true
     ToolOutcomeStatus.STOPPED -> isConfirmedStoppedOutput()
     else -> false
-}
-
-@Serializable
-data class TaskSpec(
-    val title: String,
-    val kind: TaskKind,
-    val instruction: String,
-    val timing: TaskTiming,
-    val presetId: String? = null,
-    val workspaceId: String? = null, // null = phone, never "follow current selection"
-    val approval: ApprovalMode = ApprovalMode.ASK,
-    val notice: TaskNotice = TaskNotice.ALL,
-    val assistantId: String? = null,
-) {
-    val usesModel get() = kind == TaskKind.ASSISTANT || kind == TaskKind.CHECK
-
-    fun validate() {
-        require(title.isNotBlank() && title.length <= MAX_TITLE && instruction.isNotBlank() && instruction.length <= MAX_INSTRUCTION)
-        require(!usesModel || (!presetId.isNullOrBlank() && (workspaceId == null || workspaceId.isNotBlank())))
-        if (kind == TaskKind.RELEASE) require(validProject(instruction))
-    }
-
-    companion object {
-        const val MAX_TITLE = 100
-        const val MAX_INSTRUCTION = 8000
-        fun validProject(value: String) = value.matches(Regex("[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")) &&
-            value.substringAfter('/') !in setOf(".", "..")
-    }
 }
 
 data class ScheduledTask(

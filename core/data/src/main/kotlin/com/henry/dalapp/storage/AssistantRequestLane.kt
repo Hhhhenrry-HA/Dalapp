@@ -21,6 +21,7 @@ internal fun assistantRequestLane(action: String): Lane = when (action) {
     "create", "update", "delete", "send", "stop", "run", "schedule", "pauseTask", "resumeTask",
     com.henry.dalapp.host.HOST_GROUP_REPLICA_BEGIN, com.henry.dalapp.host.HOST_GROUP_REPLICA_PAGE,
     com.henry.dalapp.host.HOST_GROUP_REPLICA_COMMIT, com.henry.dalapp.host.HOST_GROUP_COMPACT,
+    com.henry.dalapp.host.HOST_GROUP_ATTACHMENT,
     "deleteTask", "cancelContinuations", "groupSend", "groupDelete", "upload", HOST_WORKSPACE_WRITE,
     HOST_PRIVATE_MEMORY_WRITE, HOST_COMPACT_ACTION, HostHistoryActions.DELETE, HostHistoryActions.CLEAR, HostHistoryActions.RESUBMIT,
     HostHistoryActions.REGENERATE -> Lane.RPC

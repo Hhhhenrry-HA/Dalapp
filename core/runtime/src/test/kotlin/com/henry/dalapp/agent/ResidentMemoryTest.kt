@@ -53,7 +53,13 @@ class ResidentMemoryTest {
         val invalid = buildJsonObject { put("name", "B"); put("user", false) }
         assertEquals(ToolOutcomeStatus.FAILED, tool.prepare(invalid).failure?.status)
         val rename = tool.prepare(buildJsonObject { put("name", "B") })
-        assertEquals(mapOf("name" to JsonPrimitive("B")), rename.preview?.toMap())
+        assertEquals(buildJsonObject {
+            put(UpdateProfileTool.BEFORE, buildJsonObject { put("name", "A") })
+            put("name", "B")
+        }, rename.preview)
+        val unshared = UpdateProfileTool(initial, canEditUser = false) { _, _ -> error("not authorized") }
+        assertFalse(UpdateProfileTool.USER in unshared.definition.parametersSchema.getValue("properties").jsonObject)
+        assertEquals(ToolOutcomeStatus.FAILED, unshared.prepare(buildJsonObject { put("user", "new") }).failure?.status)
         assertEquals(initial, stored)
         assertEquals(ToolOutcomeStatus.SUCCEEDED, rename.invoke().status)
         assertEquals(initial.copy(name = "B"), stored)

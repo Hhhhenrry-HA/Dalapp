@@ -11,19 +11,31 @@ internal val EnvironmentKind.outputField: String? get() = when (this) {
     EnvironmentKind.SSH_REMOTE -> null
 }
 
-/** The owner is selected by the host, never by the text of a path. */
-fun localWorkspaceOutputs(receipt: AgentMessage) = workspaceOutputs(receipt, EnvironmentKind.LOCAL_WORKSPACE)
-fun serverWorkspaceOutputs(receipt: AgentMessage) = workspaceOutputs(receipt, EnvironmentKind.SERVER_WORKSPACE)
+data class WorkspaceOutput(val path: String, val digest: String? = null)
 
-private fun workspaceOutputs(receipt: AgentMessage, owner: EnvironmentKind): List<String> {
+/** The owner is selected by the host, never by the text of a path. */
+fun localWorkspaceOutputs(receipt: AgentMessage) = workspaceDeliveries(receipt, EnvironmentKind.LOCAL_WORKSPACE).map { it.path }
+fun serverWorkspaceOutputs(receipt: AgentMessage) = workspaceDeliveries(receipt, EnvironmentKind.SERVER_WORKSPACE).map { it.path }
+
+fun workspaceDeliveries(receipt: AgentMessage, owner: EnvironmentKind): List<WorkspaceOutput> {
     if (receipt.role != MessageRole.TOOL || receipt.isError || receipt.toolStatus != ToolOutcomeStatus.SUCCEEDED ||
-        receipt.toolName !in setOf(ToolNames.WRITE, ToolNames.APPLY_PATCH, ToolNames.MOVE)) return emptyList()
+        receipt.toolName !in setOf(ToolNames.WRITE, ToolNames.APPLY_PATCH, ToolNames.MOVE, ToolNames.PRESENT)) return emptyList()
     val json = runCatching { Json.parseToJsonElement(receipt.content) as? JsonObject }.getOrNull() ?: return emptyList()
     if (json["ok"] != JsonPrimitive(true) || json["scope"] != JsonPrimitive(WORKSPACE_SCOPE)) return emptyList()
     if ("workspace" in json && json["workspace"] != JsonPrimitive(LOCAL_WORKSPACE_ID)) return emptyList()
     val paths = json[owner.outputField ?: return emptyList()] as? JsonArray ?: return emptyList()
+    if (receipt.toolName == ToolNames.PRESENT) {
+        if (json["workspace"] != JsonPrimitive(LOCAL_WORKSPACE_ID)) return emptyList()
+        val path = paths.singleOrNull().patchString() ?: return emptyList()
+        val digest = json["digest"].patchString() ?: return emptyList()
+        val bytes = (json["sizeBytes"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull ?: return emptyList()
+        if (json["path"].patchString() != path || com.henry.dalapp.model.WorkspacePath.deliverySegments(path) == null ||
+            bytes !in 1..com.henry.dalapp.model.WorkspacePath.MAX_DELIVERY_BYTES || digest.length != 44 ||
+            runCatching { java.util.Base64.getDecoder().decode(digest).size }.getOrNull() != 32) return emptyList()
+        return listOf(WorkspaceOutput(path, digest))
+    }
     return paths.mapNotNull { value ->
         val path = value.patchString() ?: return@mapNotNull null
-        runCatching { relativePath(path) }.getOrNull()
+        runCatching { WorkspaceOutput(relativePath(path)) }.getOrNull()
     }.distinct()
 }

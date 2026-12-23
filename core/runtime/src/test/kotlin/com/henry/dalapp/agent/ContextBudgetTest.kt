@@ -132,7 +132,7 @@ class ContextBudgetTest {
     }
 
     @Test fun autoCompactionDoesNotArchiveAnUnseenImageEvidenceBatch() = runTest {
-        for (tool in listOf(READ_IMAGE_TOOL_NAME, BROWSER_CAPTURE_TOOL_NAME)) {
+        for (tool in listOf(READ_IMAGE_TOOL_NAME, BROWSER_CAPTURE_TOOL_NAME, READ_OFFICE_TOOL_NAME)) {
             val model = Model { "earlier work" }
             val run = ContextCompactor(model).newRun(80, auxiliary, {}, {})
             val question = user("look at the image")

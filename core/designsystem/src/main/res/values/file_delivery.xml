@@ -13,4 +13,10 @@
     <string name="delivery_unavailable">无法获取文件，请返回并重试。</string>
     <string name="delivery_workspace_action">预览、另存或分享</string>
     <string name="delivery_attach_chat">添加到聊天草稿</string>
+    <string name="delivery_continue_editing">继续修改</string>
+    <string name="delivery_save_gallery">保存到相册</string>
+    <string name="delivery_fullscreen_image">全屏查看图片</string>
+    <string name="delivery_open_file">打开文件</string>
+    <string name="delivery_message_actions">消息操作</string>
+    <string name="delivery_more_actions">更多操作</string>
 </resources>

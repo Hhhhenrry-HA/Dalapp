@@ -5,12 +5,16 @@ import com.henry.dalapp.env.ToolNames
 import com.henry.dalapp.env.ShellExecutionPort
 import com.henry.dalapp.env.ShellExecResult
 import com.henry.dalapp.env.PreparedCommand
+import com.henry.dalapp.host.HostFileChunk
 import com.henry.dalapp.host.HostFileRequest
 import com.henry.dalapp.host.copyTo
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostHistoryActions
 import com.henry.dalapp.host.HostHistoryRequest
 import com.henry.dalapp.host.HostRequest
+import com.henry.dalapp.host.HostPhoneEdit
+import com.henry.dalapp.host.PhoneProposal
+import com.henry.dalapp.host.phoneProposal
 import com.henry.dalapp.host.HostModelGrant
 import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostTask
@@ -353,7 +357,8 @@ class ServerEngineTest {
         withContext(Dispatchers.Default) { withTimeout(5_000) { while (seen.isEmpty()) delay(10) } }
         val tools = seen.single().tools.map { it.name }
         assertTrue(tools.containsAll(listOf(ToolNames.READ, ToolNames.WRITE, ToolNames.SHELL, TASK_PLAN_TOOL_NAME, SKILL_READ_TOOL_NAME, "mcp__search__find")))
-        assertTrue(tools.none { it in setOf(SKILL_SAVE_TOOL_NAME, DeliverResponseProtocol.DELIVER_RESPONSE_TOOL) })
+        assertTrue(tools.containsAll(listOf(SKILL_SAVE_TOOL_NAME, UpdateProfileTool.TOOL_NAME)))
+        assertFalse(DeliverResponseProtocol.DELIVER_RESPONSE_TOOL in tools)
         assertTrue(skill.id in seen.single().systemPrompt)
         assertEquals(listOf(mcp), opened)
 
@@ -1002,6 +1007,34 @@ class ServerEngineTest {
         assertEquals("FILE_UNAVAILABLE", engine.request(fetch).error)
     }
 
+    @Test fun `present binds a binary deliverable to the bytes checked by the assistant`() = runTest {
+        org.junit.Assume.assumeTrue(System.getProperty("os.name") == "Linux")
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(store, worker, fake { request ->
+            if (request.messages.last().role == MessageRole.TOOL) response(request, "Done")
+            else response(request, "", listOf(ToolCall("result", ToolNames.PRESENT, """{"path":"chart.bin"}""")))
+        })
+        val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "Assistant", modelId = model.id)
+        assertTrue(engine.request(create).ok)
+        val original = ByteArray(HostFileChunk.BYTES + 5) { (it % 251).toByte() }
+        val file = Files.write(store.files.directory(create.assistantId, "workspace").resolve("chart.bin"), original)
+        val run = create.copy(action = "send", runId = uuid(), text = "Give me the result")
+        assertTrue(engine.request(run).ok)
+        awaitRun(engine, run, "SUCCEEDED")
+        val receipt = store.history(create.assistantId).single { it.toolName == ToolNames.PRESENT && it.role == MessageRole.TOOL }
+        val download = create.copy(action = "download", download = HostFileRequest(receipt.id, 0))
+        val chunk = checkNotNull(engine.request(download).file)
+        val tail = download.copy(download = HostFileRequest(receipt.id, 0, offset = HostFileChunk.BYTES.toLong()))
+        val decoder = java.util.Base64.getDecoder()
+        assertTrue(original.copyOf(HostFileChunk.BYTES).contentEquals(decoder.decode(chunk.data)))
+        assertTrue(original.copyOfRange(HostFileChunk.BYTES, original.size)
+            .contentEquals(decoder.decode(checkNotNull(engine.request(tail).file).data)))
+        Files.write(file, original.reversedArray())
+        assertEquals("FILE_UNAVAILABLE", engine.request(tail).error)
+        assertEquals("FILE_UNAVAILABLE", engine.request(download).error)
+    }
+
     @Test fun `overdue schedule admits once, isolates tool output and retires its journal with the task`() = runTest {
         val store = open()
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
@@ -1418,6 +1451,165 @@ class ServerEngineTest {
         assertTrue(older.hasLater)
         assertEquals(latest, engine.request(list.copy(after = older.lastSequence)))
         assertEquals("CURSOR_INVALID", engine.request(list.copy(before = 2, after = 1)).error)
+    }
+
+    @Test fun `group persona changes require the matching phone receipt and survive a lost approval reply`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(store, worker, fake { request ->
+            if (request.messages.last().role == MessageRole.TOOL) response(request, "Done")
+            else response(request, "", listOf(ToolCall("edit", UpdateProfileTool.TOOL_NAME,
+                """{"name":"  Renamed  ","identity":"Editor","user":"new owner profile"}""")))
+        })
+        val base = setup(engine)
+        val sync = base.copy(action = "user", revision = 1, text = "old owner profile")
+        assertTrue(engine.request(sync).ok)
+        val assistant = base.copy(action = "create", assistantId = uuid(), name = "Writer", modelId = model.id, mode = ApprovalMode.AUTO)
+        assertTrue(engine.request(assistant).ok)
+        val send = groupRequest(engine, assistant).first.copy(userGrant = 1)
+        assertTrue(engine.request(send).ok)
+        val pending = awaitRun(engine, send, "APPROVAL")
+        assertEquals(PhoneProposal.User(sync.text, "new owner profile"), pending.phoneProposal())
+        val roster = checkNotNull(engine.request(base.copy(action = "list")).assistants.single().active)
+        assertNull(roster.approvalCall)
+        assertTrue(roster.preview.isEmpty())
+        val allow = send.copy(action = "approve", groupRef = null, approvalId = pending.approvalId, approved = true)
+        assertEquals("INVALID", engine.request(allow).error)
+        val approved = allow.copy(phoneEdit = HostPhoneEdit(true, revision = 2))
+        assertEquals("STALE", engine.request(approved.copy(approvalId = uuid())).error)
+        assertEquals(sync.text, store.config().user)
+        assertEquals(assistant.name, store.assistants().single().name)
+        assertEquals(2L, engine.request(approved).revision)
+        assertEquals("STALE", engine.request(approved).error)
+        val retry = sync.copy(revision = 2, text = "new owner profile")
+        assertEquals(2L, engine.request(retry).revision)
+        assertEquals("STALE", engine.request(sync).error)
+        val output = checkNotNull(awaitRun(engine, send, "SUCCEEDED").groupOutput)
+        assertEquals("Done", output.text)
+        assertTrue(output.mentions.isEmpty())
+        assertEquals(retry.text, store.config().user)
+        val updated = store.assistants().single()
+        assertEquals("Renamed", updated.name)
+        assertEquals("Editor", updated.identity)
+        assertEquals(1L, updated.revision)
+        assertTrue(store.history(updated.id).isEmpty())
+    }
+
+    @Test fun `a phone skill creation stays private and an edit replaces only its approved shared revision`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val shared = SkillDocument("guide", "Guide", "Checklist", "Old steps")
+        val read = buildJsonObject { put("id", JsonPrimitive(shared.id)) }
+        val revision = AgentJson.parseToJsonElement(createReadSkillTool { shared }.execute(read).contentJson)
+            .jsonObject.getValue("revision")
+        val engine = ServerEngine(store, worker, fake { request ->
+            val last = request.messages.last()
+            if (last.role == MessageRole.TOOL) response(request, "Done") else {
+                val args = buildJsonObject {
+                    put("id", JsonPrimitive(last.content)); put("name", JsonPrimitive(shared.name))
+                    put("description", JsonPrimitive(shared.description)); put("body", JsonPrimitive("New steps"))
+                    if (last.content == shared.id) put("revision", revision)
+                }
+                response(request, "", listOf(ToolCall(uuid(), SKILL_SAVE_TOOL_NAME, args.toString())))
+            }
+        })
+        val base = setup(engine)
+        val grant = base.copy(action = "skill", itemId = shared.id, text = HostWire.json.encodeToString(shared), revision = 1)
+        assertTrue(engine.request(grant).ok)
+        val assistant = base.copy(action = "create", assistantId = uuid(), name = "Writer", modelId = model.id, mode = ApprovalMode.AUTO)
+        assertTrue(engine.request(assistant).ok)
+        for (id in listOf("new-guide", shared.id)) {
+            val send = assistant.copy(action = "send", runId = uuid(), text = id)
+            assertTrue(engine.request(send).ok)
+            val run = awaitRun(engine, send, "APPROVAL")
+            val proposal = (run.phoneProposal() as PhoneProposal.Skill).proposal
+            assertEquals(id, proposal.id)
+            assertEquals(id == shared.id, proposal.document.enabled)
+            val approve = send.copy(action = "approve", approvalId = run.approvalId, approved = true)
+            assertEquals("INVALID", engine.request(approve).error)
+            val document = proposal.document.copy(updatedAt = 123L)
+            val receipt = if (proposal.updating) HostPhoneEdit(true, 2, document) else HostPhoneEdit(true)
+            assertEquals("INVALID", engine.request(approve.copy(phoneEdit = receipt.copy(skill = document.copy(body = "other")))).error)
+            assertEquals(shared, store.config().skills.getValue(shared.id).item)
+            assertTrue(engine.request(approve.copy(phoneEdit = receipt)).ok)
+            awaitRun(engine, send, "SUCCEEDED")
+            assertEquals(setOf(shared.id), store.config().skills.keys)
+            if (proposal.updating) {
+                assertEquals(document, store.config().skills.getValue(id).item)
+                assertTrue(engine.request(grant.copy(text = HostWire.json.encodeToString(document), revision = 2)).ok)
+            }
+        }
+    }
+
+    @Test fun `phone save failure or decline never applies the other proposed fields`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(store, worker, fake { request ->
+            if (request.messages.last().role == MessageRole.TOOL) response(request, "Done")
+            else response(request, "", listOf(ToolCall(uuid(), UpdateProfileTool.TOOL_NAME,
+                """{"soul":"edited","user":"changed"}""")))
+        })
+        val base = setup(engine)
+        assertTrue(engine.request(base.copy(action = "user", revision = 1, text = "unchanged")).ok)
+        val assistant = base.copy(action = "create", assistantId = uuid(), name = "Writer", modelId = model.id)
+        assertTrue(engine.request(assistant).ok)
+        for (accept in listOf(false, true)) {
+            val send = assistant.copy(action = "send", text = "edit", runId = uuid(), userGrant = 1)
+            assertTrue(engine.request(send).ok)
+            val pending = awaitRun(engine, send, "APPROVAL")
+            assertTrue(engine.request(send.copy(action = "approve", approvalId = pending.approvalId, approved = accept,
+                phoneEdit = if (accept) HostPhoneEdit(false) else null)).ok)
+            awaitRun(engine, send, "SUCCEEDED")
+            val result = store.history(assistant.assistantId).last { it.role == MessageRole.TOOL }
+            assertEquals(if (accept) ToolOutcomeStatus.FAILED else ToolOutcomeStatus.SKIPPED, result.toolStatus)
+            assertEquals("unchanged", store.config().user)
+            assertEquals("", store.assistants().single().soul)
+        }
+    }
+
+    @Test fun `a group file reply downloads the presented version only through its original run`() = runTest {
+        val canVerifyLinks = "unix" in folder.root.toPath().fileSystem.supportedFileAttributeViews()
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(store, worker, fake { request ->
+            if (request.messages.last().role == MessageRole.TOOL) {
+                val result = request.messages.last()
+                assertEquals(if (canVerifyLinks) ToolOutcomeStatus.SUCCEEDED else ToolOutcomeStatus.FAILED, result.toolStatus)
+                response(request, if (canVerifyLinks) "" else "Unavailable")
+            } else response(request, "", listOf(ToolCall("present", ToolNames.PRESENT, """{"path":"drafts/report.bin"}""")))
+        })
+        val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Author", modelId = model.id,
+            mode = ApprovalMode.AUTO)
+        assertTrue(engine.request(assistant).ok)
+        val original = ByteArray(HostFileChunk.BYTES + 7) { it.toByte() }
+        val folder = Files.createDirectory(store.files.directory(assistant.assistantId, "workspace").resolve("drafts"))
+        val workingCopy = Files.write(folder.resolve("report.bin"), original)
+        val (send, input) = groupRequest(engine, assistant)
+        assertTrue(engine.request(send).ok)
+        val done = awaitRun(engine, send, "SUCCEEDED")
+        if (!canVerifyLinks) {
+            assertTrue(checkNotNull(done.groupOutput).attachments.isEmpty())
+            val receipt = store.groupWork(assistant.assistantId, send.groupId, "").single().records.single { it.role == MessageRole.TOOL }
+            assertEquals(ToolOutcomeStatus.FAILED, receipt.toolStatus)
+            assertTrue(receipt.attachments.isEmpty())
+            return@runTest
+        }
+        val file = checkNotNull(done.groupOutput).attachments.single()
+        assertEquals("report.bin", file.name)
+        assertEquals("", file.localPath)
+        assertEquals(GroupOutput("", emptyList(), input.triggerId, listOf(file)), done.groupOutput)
+        Files.write(workingCopy, original.reversedArray())
+        assertEquals(done, engine.request(send).run)
+        val request = HostFileRequest(attachmentId = file.id, groupRunId = send.runId)
+        suspend fun download(part: HostFileRequest) = engine.request(assistant.copy(action = "download", download = part))
+        assertFalse(download(request.copy(groupRunId = "")).ok)
+        assertFalse(download(request.copy(groupRunId = uuid())).ok)
+        val copy = java.io.ByteArrayOutputStream()
+        request.copyTo(copy, file.sizeBytes) { checkNotNull(download(it).file) }
+        assertArrayEquals(original, copy.toByteArray())
+        assertTrue(store.history(assistant.assistantId).isEmpty())
+        assertTrue(engine.request(assistant.copy(action = "groupDelete", groupId = send.groupId)).ok)
+        assertFalse(download(request).ok)
     }
 
     @Test fun `group replies survive reboot and use only that group's private work with a durable public replica`() = runTest {

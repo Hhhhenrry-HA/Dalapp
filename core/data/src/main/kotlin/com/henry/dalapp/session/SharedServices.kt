@@ -1,6 +1,7 @@
 package com.henry.dalapp.session
 
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.update
 import com.henry.dalapp.agent.AgentTool
 import com.henry.dalapp.agent.McpHttpClient
 import com.henry.dalapp.agent.McpServerConfig
@@ -114,47 +115,47 @@ class ExecutionEnvironments(
 
 /** 技能目录（文件系统里的 SKILL.md）。 */
 class SkillCatalog(private val repo: DalappRepository) {
-    private val _skills = MutableStateFlow(repo.skillRepo.listSkills())
-    val skills: StateFlow<List<SkillDocument>> = _skills.asStateFlow()
+    val skills: StateFlow<List<SkillDocument>> = repo.committedSkills
 
-    fun refresh() {
-        _skills.value = repo.skillRepo.listSkills()
-    }
+    internal suspend fun save(original: SkillDocument?, skill: SkillDocument): SkillDocument =
+        repo.editSkills { saveSkill(original, skill) }
 
-    suspend fun save(original: SkillDocument?, skill: SkillDocument): SkillDocument = repo.editSkills {
-        saveSkill(original, skill).also { refresh() }
-    }
+    suspend fun delete(original: SkillDocument) = repo.editSkills { deleteSkill(original) }
 
-    suspend fun delete(original: SkillDocument) = repo.editSkills {
-        deleteSkill(original)
-        refresh()
-    }
-
-    val tools = com.henry.dalapp.env.AssistantSkillTools(
-        read = repo.skillRepo::readSkill,
-        write = com.henry.dalapp.agent.SkillSaveTool(repo.skillRepo, ::save),
-    )
+    val read: (String) -> SkillDocument? = { id -> skills.value.singleOrNull { it.id == id } }
 }
 
 /** MCP 服务配置和已发现的工具；聊天运行时把启用服务的工具交给模型。 */
 class McpToolbox(
-    repo: DalappRepository,
+    private val repo: DalappRepository,
     private val client: McpHttpClient,
     scope: CoroutineScope,
 ) {
+    val sshMcp = SshMcpManager(repo, scope)
     val servers: StateFlow<List<McpServerConfig>> =
         repo.observeMcpServers().stateIn(scope, SharingStarted.Eagerly, emptyList())
-    private val _discovered = MutableStateFlow<Map<String, List<McpToolDescriptor>>>(emptyMap())
-    val discovered: StateFlow<Map<String, List<McpToolDescriptor>>> = _discovered.asStateFlow()
+    private class Discovery(val server: McpServerConfig, val descriptors: List<McpToolDescriptor>)
+    private val cache = MutableStateFlow<Map<String, Discovery>>(emptyMap())
+    val discovered = combine(servers, cache) { current, entries ->
+        entries.filterValues { it.server in current }.mapValues { it.value.descriptors }
+    }.stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
-    suspend fun discover(server: McpServerConfig): Result<List<McpToolDescriptor>> =
-        runCatching { client.discoverTools(server) }
-            .onSuccess { list -> _discovered.value = _discovered.value + (server.id to list) }
+    suspend fun discover(server: McpServerConfig): Result<List<McpToolDescriptor>> = try {
+        check(repo.mcpServer(server.id) == server) { "服务已更改，请重新连接" }
+        val list = client.discoverTools(server)
+        check(repo.mcpServer(server.id) == server) { "服务已更改，请重新连接" }
+        cache.update { it + (server.id to Discovery(server, list)) }
+        Result.success(list)
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        throw cancel
+    } catch (failure: Exception) {
+        Result.failure(failure)
+    }
 
     /** 编辑中的配置试连：只返回结果，不写入已发现工具，避免未保存的配置进入聊天。 */
     suspend fun probe(server: McpServerConfig): Result<List<McpToolDescriptor>> =
         try {
-            Result.success(client.discoverTools(server))
+            Result.success(client.discoverTools(server, retain = false))
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -162,14 +163,17 @@ class McpToolbox(
         }
 
     fun forget(serverId: String) {
-        _discovered.value = _discovered.value - serverId
+        cache.update { it - serverId }
+        client.forget(serverId)
     }
 
-    fun agentTools(): List<AgentTool> {
-        val enabledById = servers.value.filter { it.enabled }.associateBy { it.id }
-        return _discovered.value.flatMap { (serverId, descriptors) ->
-            val cfg = enabledById[serverId] ?: return@flatMap emptyList()
-            descriptors.map { client.toAgentTool(cfg, it) }
+    fun agentTools(): List<AgentTool> = cache.value.values.flatMap { entry ->
+        val cfg = entry.server
+        if (!cfg.enabled || cfg !in servers.value) return@flatMap emptyList()
+        entry.descriptors.map { descriptor ->
+            client.toAgentTool(cfg, descriptor) {
+                repo.mcpServer(cfg.id) == cfg && cache.value[cfg.id] === entry
+            }
         }
     }
 }

@@ -42,7 +42,7 @@ suspend fun HostFleet.uploadAttachments(
             require(size in 1..MessageAttachment.MAX_BYTES)
             require(item.sizeBytes == 0L || item.sizeBytes == size)
             total += size
-            require(total <= HostUpload.MAX_BATCH_BYTES)
+            require(HostUpload.fitsBatch(attachments.size, total))
             val digest = MessageDigest.getInstance("SHA-256")
             Files.newInputStream(path, READ, NOFOLLOW_LINKS).use { source ->
                 val buffer = ByteArray(64 * 1024)

@@ -81,8 +81,9 @@
     <string name="host_mcp">MCP 服务</string>
     <string name="host_extension_share">在这台设备共享？</string>
     <string name="host_extension_remove">停止向这台设备共享？</string>
-    <string name="host_extension_source_changed">手机上的此项配置已移除或改名。请关闭后重新查看。</string>
-    <string name="host_skill_share_scope">此技能会复制到「%1$s」，供设备上的助手读取。服务器上的副本是只读的，请在手机上编辑原技能。</string>
+    <string name="host_extension_source_changed">手机上的配置已更改或移除。请关闭后重新查看。</string>
+    <string name="host_skill_share_scope">此技能和之后的修改都会同步到「%1$s」。这台设备上的所有助手都能读取已启用的技能。服务器助手提出的修改仍需你在手机上确认。</string>
+    <string name="host_revoke_missing_skill">撤销技能授权</string>
     <string name="host_skill_remove_scope">将移除「%1$s」上的技能副本。设备离线时，助手可能仍能读取旧副本，直到设备确认移除。</string>
     <string name="host_mcp_share_scope">MCP 配置及其中保存的凭据会复制到「%1$s」。连接由这台设备发起，不是由手机发起；设备上的助手可使用该凭据和 MCP 服务授予的权限调用工具。仅在你信任此设备及该 MCP 服务时共享。</string>
     <string name="host_mcp_remove_scope">将移除「%1$s」上的 MCP 配置和凭据副本。设备离线时，旧连接权限可能仍可使用，直到设备确认移除。如需立即停用，请向 MCP 服务撤销相应的凭据或权限。</string>

@@ -32,6 +32,7 @@ interface AgentTool {
     val definition: ToolDefinition
     val turnWork: TurnToolWork? get() = null
     val concludesTurn: Boolean get() = false
+    val requiresSettledWork: Boolean get() = concludesTurn
     fun requiresApproval(mode: ApprovalMode): Boolean = !definition.readOnly && mode == ApprovalMode.ASK
     /** Pure admission. Opt in only if preparation and execution are concurrent-safe and cannot ask for approval. */
     fun supportsParallelExecution(arguments: JsonObject): Boolean = false
@@ -96,6 +97,9 @@ class ToolRegistry(tools: List<AgentTool> = emptyList()) {
         }
     }
 }
+
+/** Approval was granted, but the device owning the proposed change could not commit it. */
+class ApprovalSaveFailed : Exception()
 
 interface ApprovalRequester {
     suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean
@@ -237,7 +241,8 @@ class AgentRunner(
                 val tool = toolRegistry.find(call.name)
                 val replay = feedback.forModel(call, toolMsg)
                 working.add(if (group) replay.forGroupReplay() else replay)
-                val retained = (tool as? TurnAttachmentTool)?.durableReceipt(toolMsg) ?: toolMsg
+                // Only working may hold turn-private results. Neither host receives those bytes or rows.
+                val retained = (tool as? TurnAttachmentTool)?.durableReceipt(toolMsg) ?: toolMsg.withoutTurnPrivateHistory()
                 produced.add(retained)
                 if (group && toolMsg.groupMedia().isNotEmpty()) hasGroupMedia = true
                 onEvent(AgentRunEvent.ToolFinished(retained))
@@ -364,7 +369,7 @@ class AgentRunner(
             put("error", JsonPrimitive(message))
         }.toString())
         val tool = toolRegistry.find(call.name) ?: return failure("Unknown tool: ${call.name}")
-        if (tool.concludesTurn && (launchAhead || toolRegistry.hasPendingWork)) return failure("tool_work_pending")
+        if (tool.requiresSettledWork && (launchAhead || toolRegistry.hasPendingWork)) return failure("tool_work_pending")
         val execute = try {
             if (parallel) tool.prepareParallel(parsedArgs) else tool.prepare(parsedArgs)
         } catch (e: CancellationException) {
@@ -375,8 +380,12 @@ class AgentRunner(
         execute.failure?.let { return toolResultMessage(call, it.status, it.contentJson) }
         if (execute.requiresExplicitApproval || tool.requiresApproval(approvalMode)) {
             if (parallel) return failure("Parallel operation now requires approval; request it separately.")
-            val approved = execute.preview?.let { approvalRequester.requestPreparedApproval(call, tool.definition, it) }
-                ?: approvalRequester.requestApproval(call, tool.definition)
+            val approved = try {
+                execute.preview?.let { approvalRequester.requestPreparedApproval(call, tool.definition, it) }
+                    ?: approvalRequester.requestApproval(call, tool.definition)
+            } catch (_: ApprovalSaveFailed) {
+                return failure("The phone could not save the approved change. Check the current profile or skill before retrying.")
+            }
             if (!approved) {
                 return toolResultMessage(
                     call = call,

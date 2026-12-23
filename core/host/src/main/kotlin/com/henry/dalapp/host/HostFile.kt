@@ -2,6 +2,7 @@ package com.henry.dalapp.host
 
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.isGroupFileSnapshot
 import com.henry.dalapp.model.WorkspacePath
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -18,9 +19,12 @@ data class HostFileRequest(
     val offset: Long = 0,
     val taskRunId: String = "",
     val attachmentId: String? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val groupRunId: String = "",
 )
 
-/** Only provider-generated images and synthesized audio use the attachment download protocol. */
+/** Known encodings of generated images and synthesized speech. */
 fun MessageAttachment.hostedMediaExtension(): String? = when (kind) {
     AttachmentKind.IMAGE -> when (mimeType) {
         "image/png" -> "png"
@@ -45,11 +49,15 @@ fun MessageAttachment.hostedAttachmentExtension(): String? {
         .takeIf { it.length in 1..10 && it.all { ch -> ch in 'a'..'z' || ch in '0'..'9' } } ?: "bin"
 }
 
-/** Group replies carry only generated media descriptors. A server path must never become a phone path. */
-fun MessageAttachment.isGroupMediaDescriptor(): Boolean = localPath.isEmpty() && hostedMediaExtension() != null &&
-    sizeBytes in 1L..MessageAttachment.MAX_BYTES && runCatching { java.util.UUID.fromString(id).toString() == id }.getOrDefault(false) &&
-    name.isNotBlank() && name.length <= 255 && name.none { it.isISOControl() || it == '/' || it == '\\' } &&
-    (if (kind == AttachmentKind.IMAGE) transcript.isEmpty() else transcript.isNotBlank())
+/** A group reply names complete attachments, never paths on either host. */
+fun MessageAttachment.isGroupMediaDescriptor(): Boolean = hostedAttachmentExtension() != null && when {
+    isGroupFileSnapshot() -> true
+    hostedMediaExtension() == null || name.isBlank() || name.length > 255 || name.any { it.isISOControl() || it == '/' || it == '\\' } -> false
+    kind == AttachmentKind.IMAGE -> transcript.isEmpty()
+    else -> transcript.isNotBlank()
+}
+
+fun List<MessageAttachment>.validGroupMedia(): Boolean = all { it.isGroupMediaDescriptor() } && distinctBy { it.id }.size == size
 
 @Serializable
 data class HostFileChunk(val offset: Long, val size: Long, val data: String, val digest: String? = null) {

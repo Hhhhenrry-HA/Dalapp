@@ -14,6 +14,28 @@ import org.junit.Test
 class FileToolPresentationTest {
     private fun args(json: String) = requireNotNull(json.toolJson())
 
+    @Test fun finalFileOpensOnEditedPageAndFailedPresentationDoesNotPromoteIntermediateFiles() {
+        val local = com.henry.dalapp.env.EnvironmentKind.LOCAL_WORKSPACE
+        val digest = java.util.Base64.getEncoder().encodeToString(ByteArray(32))
+        fun step(name: String, arguments: String, content: String, status: ToolOutcomeStatus = ToolOutcomeStatus.SUCCEEDED): ToolStep {
+            val call = ToolCall(name, name, arguments)
+            val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call))
+            val receipt = AgentMessage(role = MessageRole.TOOL, toolName = name, toolCallId = call.id, content = content, toolStatus = status)
+            return ToolStep(batch, call, receipt, status)
+        }
+        val script = step(ToolNames.WRITE, "{}", """{"ok":true,"scope":"workspace","localWorkspaceOutputs":["tmp.py"]}""")
+        val edit = step(ToolNames.EDIT_OFFICE, """{"output":"deck.pptx","changes":[{"page":3}]}""", """{"ok":true,"path":"deck.pptx"}""")
+        val result = """{"ok":true,"workspace":"local","scope":"workspace","localWorkspaceOutputs":["deck.pptx"],"path":"deck.pptx","sizeBytes":125,"digest":"$digest"}"""
+        val steps = listOf(script, edit, step(ToolNames.PRESENT, "{}", result))
+        assertEquals("tmp.py", deliveryLinks(listOf(script), local).single().output.path)
+        val link = deliveryLinks(steps, local).single()
+        assertEquals("deck.pptx", link.output.path)
+        assertEquals(3, link.startPage)
+        assertEquals(digest, link.output.digest)
+        assertTrue(deliveryLinks(steps, com.henry.dalapp.env.EnvironmentKind.SERVER_WORKSPACE).isEmpty())
+        assertTrue(deliveryLinks(listOf(script, step(ToolNames.PRESENT, "{}", result, ToolOutcomeStatus.FAILED)), local).isEmpty())
+    }
+
     @Test fun memoryRoutingUsesExplicitScopeOnTheCallOrReceipt() {
         val memory = args("""{"scope":"memory","path":"user.md"}""")
         val workspace = args("""{"scope":"workspace","path":"memory/user.md"}""")
@@ -46,6 +68,14 @@ class FileToolPresentationTest {
         assertNull(workspaceToolTarget(ToolNames.WRITE, args("""{"path":"report.txt"}"""), null))
         assertNull(workspaceToolTarget(ToolNames.WRITE, args("""{"scope":"memory","path":"user.md"}"""), null))
         assertNull(workspaceToolTarget(ToolNames.WRITE, null, args("""{"scope":"memory","path":"user.md"}""")))
+    }
+
+    @Test fun profileReviewPairsThePreparedFieldsIncludingClearsAndRejectsPartialComparisons() {
+        val prepared = args("""{"identity":"","name":"B","before":{"name":"A","identity":"helper"}}""")
+        val changes = profileChangePreview(prepared)
+        assertEquals(setOf("A" to "B", "helper" to ""), changes.map { it.before to it.after }.toSet())
+        assertTrue(profileChangePreview(args("""{"name":"B","before":{"identity":"helper"}}""")).isEmpty())
+        assertTrue(profileChangePreview(args("""{"user":""}""")).isEmpty())
     }
 
     @Test fun approvalReportsDestructiveEffectsBeforeExecutionWithoutClaimingAnActualOverwrite() {
@@ -126,5 +156,30 @@ class FileToolPresentationTest {
             """{"ok":true,"mode":"directory","movedCount":0,"noOp":false}"""))
         assertEquals(setOf(FileReceiptNotice.ROLLBACK_UNCONFIRMED), notices(ToolNames.APPLY_PATCH,
             """{"ok":false,"phase":"failed","error":"rollback_unconfirmed","recoveryPath":".dalapp-txn-1"}"""))
+    }
+
+    @Test fun slideTextBoxGeometryAppliesExplicitOrDefaultInsetsAndAlignmentWithoutMutatingBounds() {
+        val explicit = args("""{"align":"center","verticalAlign":"middle","wrap":"none","insets":{"left":0,"top":5,"right":10}}""")
+            .textBoxGeometry(20f, 40f, 220f, 140f, 2f)
+        assertEquals(20f, explicit.left, 0.001f)
+        assertEquals(50f, explicit.top, 0.001f)
+        assertEquals(200f, explicit.right, 0.001f)
+        assertEquals(132.8f, explicit.bottom, 0.001f)
+        assertEquals("center", explicit.align)
+        assertEquals("middle", explicit.verticalAlign)
+        assertFalse(explicit.wrap)
+        val defaults = args("""{}""").textBoxGeometry(20f, 40f, 220f, 140f, 1f)
+        assertEquals(27.2f, defaults.left, 0.001f)
+        assertEquals(43.6f, defaults.top, 0.001f)
+        assertEquals(212.8f, defaults.right, 0.001f)
+        assertEquals(136.4f, defaults.bottom, 0.001f)
+        assertTrue(defaults.wrap)
+        assertEquals(-25f, alignOffsetX("center", 100f, 150f), 0.001f)
+        assertEquals(-50f, alignOffsetX("right", 100f, 150f), 0.001f)
+        assertEquals(20f, alignOffsetY("middle", 100f, 60f), 0.001f)
+        assertEquals(40f, alignOffsetY("bottom", 100f, 60f), 0.001f)
+        assertEquals(0f, alignOffsetY("middle", 60f, 100f), 0.001f)
+        assertTrue(slideIntersects(-20f, 10f, 80f, 50f, 720f, 540f))
+        assertFalse(slideIntersects(720f, 10f, 800f, 50f, 720f, 540f))
     }
 }

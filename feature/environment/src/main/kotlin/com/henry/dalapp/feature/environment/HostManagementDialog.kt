@@ -97,7 +97,7 @@ internal fun HostManagementDialog(
     val serviceAvailability by fleet.serviceAvailability.collectAsStateWithLifecycle()
     var serviceChange by remember { mutableStateOf<HostServiceChange?>(null) }
     var change by remember { mutableStateOf<HostChange?>(null) }
-    var extensionChange by remember { mutableStateOf<HostExtensionChange?>(null) }
+    var extensionChange by remember(config.id, device.serverId) { mutableStateOf<HostExtensionChange?>(null) }
     var busy by remember { mutableStateOf<Int?>(null) }
     var notice by remember { mutableStateOf<Pair<Int, Boolean>?>(null) }
     val profilesById = profiles.associateBy { it.id }
@@ -307,7 +307,8 @@ internal fun HostManagementDialog(
                     run(R.string.host_syncing, R.string.host_sync_failed) {
                         check(fleet.devices.value[config.id]?.paired == true)
                         if (request.allow) check(request.extension in fleet.extensions.value)
-                        fleet.shareExtension(config.id, request.extension.key, request.allow)
+                        fleet.shareExtension(config.id, request.extension.key, request.allow,
+                            expectedServerId = device.serverId, expectedDigest = request.extension.skillDigest.takeIf { request.allow })
                     }
                 }, enabled = device.paired && (!request.allow || available), danger = !request.allow)
             },
@@ -341,17 +342,34 @@ private fun HostExtensionGrants(
             }
         }
     }
-    val unlisted = device.extensions.filterKeys { it !in visibleKeys }.values
-    val missing = unlisted.count { it.shared }
-    val removing = unlisted.count { !it.shared && it.pending }
-    val removed = unlisted.count { !it.shared && !it.pending }
-    if (missing + removing + removed > 0) {
+    val unlisted = device.extensions.filterKeys { it !in visibleKeys }
+    if (unlisted.isNotEmpty()) {
         Text(stringResource(R.string.host_unlisted_extensions), style = MaterialTheme.typography.titleSmall)
+        var missing = 0
+        for ((key, grant) in unlisted) {
+            val id = com.henry.dalapp.storage.hostSkillId(key)
+            if (id == null && (grant.shared || grant.pending)) pendingMcpRemoval = true
+            if (!grant.shared) continue
+            if (id == null) {
+                missing++
+                continue
+            }
+            // A paired server may have no assistants, so its chat skill page need not exist.
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(id, Modifier.weight(1f))
+                HostDialogButton(R.string.host_revoke_missing_skill, {
+                    val group = HostExtensionGroup.SKILL
+                    onChange(HostExtensionChange(HostExtension(key, id, group.kind), group, allow = false))
+                }, enabled = enabled)
+            }
+        }
+        val removing = unlisted.values.count { !it.shared && it.pending }
+        val removed = unlisted.values.count { !it.shared && !it.pending }
         if (missing > 0) HostMessage(R.string.host_extensions_unverified, missing)
         if (removing > 0) HostMessage(R.string.host_extensions_pending, removing)
         if (removed > 0) HostMessage(R.string.host_extensions_removed, removed)
     }
-    if (pendingMcpRemoval || missing > 0 || removing > 0) HostMessage(R.string.host_mcp_revoke_credential)
+    if (pendingMcpRemoval) HostMessage(R.string.host_mcp_revoke_credential)
 }
 
 @Composable

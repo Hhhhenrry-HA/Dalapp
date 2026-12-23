@@ -143,11 +143,14 @@ internal class RunFiles(val space: FileSpace) {
         }
     }
 
-    fun observeImage(path: String, entry: FileEntry?, bytes: ByteArray) = observe(path, entry, bytes.fingerprint())
+    fun observeBinary(path: String, entry: FileEntry?, bytes: ByteArray) = observe(path, entry, bytes.fingerprint())
 
     fun observedRows(path: String, current: String): java.util.BitSet? = partial[path]?.takeIf {
         current.encodeToByteArray().fingerprint() == it.digest
     }?.rows
+
+    // A prior directory listing is not evidence of the content of a later script output.
+    fun contentChanged(path: String, now: FileVersion): Boolean = seen[path]?.digest != null && changed(path, now)
 
     fun changed(path: String, now: FileVersion): Boolean {
         val previous = seen[path]

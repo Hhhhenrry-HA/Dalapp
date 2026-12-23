@@ -86,11 +86,6 @@ internal data class HostedSkillControls(
 
 private data class SkillSharingChange(val id: String, val source: SkillDocument?, val allow: Boolean)
 
-// Server skills are shared snapshots. Generation produces portable Markdown for deliberate import and sharing.
-private const val HOSTED_SKILL_GENERATION = "请把这段对话中可复用的流程整理成一份 SKILL.md。" +
-    "文件的 YAML 前置区写出 name 和 description，正文用 Markdown 写清流程。" +
-    "请给我完整的文件内容；我会在手机技能库中导入，并决定是否授权给这台服务器。"
-
 /** This page shares a phone catalogue with one paired server. It never reads or changes local chat selection. */
 @Composable
 fun HostedSkillsScreen(
@@ -112,7 +107,7 @@ fun HostedSkillsScreen(
 
     val generate: (() -> Unit)? = if (device?.assistants?.any { it.id == target.assistant } != true) null else ({
         val current = fleet.devices.value.values.pairedServer(target)
-        if (current?.assistants?.any { it.id == target.assistant } != true || !onGenerate(target, HOSTED_SKILL_GENERATION)) {
+        if (current?.assistants?.any { it.id == target.assistant } != true || !onGenerate(target, SKILL_GENERATION_DRAFT)) {
             notice = R.string.hosted_skills_generation_failed
         }
     })

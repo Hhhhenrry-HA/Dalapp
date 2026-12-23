@@ -21,12 +21,12 @@ class DeliveredFile internal constructor(internal val file: File, val name: Stri
 class FileDeliveryLimit : IOException()
 
 object FileDelivery {
-    // Only successfully staged copies live in the FileProvider subtree.
+    // Only successfully staged copies live in the FileProvider cache subtree.
     private const val DIRECTORY = "file-delivery"
     const val MAX_BYTES = com.henry.dalapp.model.WorkspacePath.MAX_DELIVERY_BYTES
-    private const val MAX_COPIES = 8
-    private const val MAX_CACHE_BYTES = 4 * MAX_BYTES
-    private const val RETENTION_MILLIS = 60 * 60 * 1000L
+    internal const val MAX_COPIES = 256
+    internal const val MAX_CACHE_BYTES = 4 * MAX_BYTES
+    internal const val RETENTION_MILLIS = 60 * 60 * 1000L
     private val lock = Mutex()
 
     fun name(value: String): String = value.substringAfterLast('/').substringAfterLast('\\')
@@ -45,38 +45,93 @@ object FileDelivery {
                 ?.takeIf { it != "application/octet-stream" && it.matches(MIME) }
                 ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase(Locale.ROOT))
                 ?: "application/octet-stream"
-            val root = File(context.cacheDir, DIRECTORY)
-            if (!root.mkdirs() && !Files.isDirectory(root.toPath(), NOFOLLOW_LINKS)) throw IOException()
-            val staging = File(context.cacheDir, "$DIRECTORY-staging")
-            if (!staging.mkdirs() && !Files.isDirectory(staging.toPath(), NOFOLLOW_LINKS)) throw IOException()
-            val abandoned = staging.listFiles() ?: throw IOException()
-            for (entry in abandoned) if (!entry.delete()) throw IOException()
-            val expiry = System.currentTimeMillis() - RETENTION_MILLIS
-            val copies = root.listFiles()?.filter { Files.isDirectory(it.toPath(), NOFOLLOW_LINKS) && it.name.startsWith("copy-") }
-                ?: throw IOException()
-            for (copy in copies) if (copy.lastModified() < expiry) copy.deleteRecursively()
-            val retained = copies.filter { it.exists() }
-            if (retained.size >= MAX_COPIES || retained.sumOf { dir -> dir.listFiles().orEmpty().sumOf { it.length() } } > MAX_CACHE_BYTES - MAX_BYTES) {
-                throw FileDeliveryLimit()
-            }
-            // Use an unexposed sibling for partial files and publish by rename only when complete.
-            val part = File.createTempFile("delivery-", ".part", staging)
-            var publishedDir: File? = null
-            var complete = false
-            try {
-                part.outputStream().use { output -> write(LimitedDeliveryOutput(output, MAX_BYTES)) }
-                currentCoroutineContext().ensureActive()
-                val copy = Files.createTempDirectory(root.toPath(), "copy-").toFile()
-                publishedDir = copy
-                val file = File(copy, name)
-                if (!part.renameTo(file)) throw IOException()
-                complete = true
-                DeliveredFile(file, name, mime)
-            } finally {
-                part.delete()
-                if (!complete) publishedDir?.deleteRecursively()
-            }
+            stageInto(
+                root = File(context.cacheDir, DIRECTORY),
+                staging = File(context.cacheDir, "$DIRECTORY-staging"),
+                name = name,
+                mime = mime,
+                now = System.currentTimeMillis(),
+                write = write,
+            )
         }
+    }
+
+    internal suspend fun stageInto(
+        root: File,
+        staging: File,
+        name: String,
+        mime: String,
+        now: Long = System.currentTimeMillis(),
+        maxCopies: Int = MAX_COPIES,
+        maxCacheBytes: Long = MAX_CACHE_BYTES,
+        retentionMillis: Long = RETENTION_MILLIS,
+        write: suspend (OutputStream) -> Unit,
+    ): DeliveredFile {
+        if (!root.mkdirs() && !Files.isDirectory(root.toPath(), NOFOLLOW_LINKS)) throw IOException()
+        if (!staging.mkdirs() && !Files.isDirectory(staging.toPath(), NOFOLLOW_LINKS)) throw IOException()
+        val abandoned = staging.listFiles() ?: throw IOException()
+        for (entry in abandoned) if (!entry.delete()) throw IOException()
+        val expiry = now - retentionMillis
+        val copies = root.listFiles()?.filter { Files.isDirectory(it.toPath(), NOFOLLOW_LINKS) && it.name.startsWith("copy-") }
+            ?: throw IOException()
+        for (copy in copies) if (copy.lastModified() < expiry) copy.deleteRecursively()
+        val retained = copies.filter { it.exists() }
+        // Use an unexposed sibling for partial files and publish by rename only when complete.
+        val part = File.createTempFile("delivery-", ".part", staging)
+        var publishedDir: File? = null
+        var complete = false
+        try {
+            part.outputStream().use { output -> write(LimitedDeliveryOutput(output, MAX_BYTES)) }
+            currentCoroutineContext().ensureActive()
+            val matching = retained.asSequence().map { it to File(it, name) }.firstOrNull { (_, existing) ->
+                Files.isRegularFile(existing.toPath(), NOFOLLOW_LINKS) && existing.length() == part.length() &&
+                    existing.inputStream().buffered().use { a ->
+                        part.inputStream().buffered().use { b -> streamsEqual(a, b) }
+                    }
+            }
+            if (matching != null) {
+                val (dir, existing) = matching
+                dir.setLastModified(now)
+                existing.setLastModified(now)
+                return DeliveredFile(existing, name, mime)
+            }
+            val usedBytes = retained.sumOf { dir -> dir.listFiles().orEmpty().sumOf { it.length() } }
+            if (retained.size >= maxCopies || part.length() > maxCacheBytes - usedBytes) throw FileDeliveryLimit()
+            val copy = Files.createTempDirectory(root.toPath(), "copy-").toFile()
+            publishedDir = copy
+            val file = File(copy, name)
+            if (!part.renameTo(file)) throw IOException()
+            copy.setLastModified(now)
+            file.setLastModified(now)
+            complete = true
+            return DeliveredFile(file, name, mime)
+        } finally {
+            part.delete()
+            if (!complete) publishedDir?.deleteRecursively()
+        }
+    }
+
+    private suspend fun streamsEqual(a: InputStream, b: InputStream): Boolean {
+        val first = ByteArray(64 * 1024)
+        val second = ByteArray(first.size)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val count = readBlock(a, first)
+            if (count != readBlock(b, second)) return false
+            if (count == 0) return true
+            for (index in 0 until count) if (first[index] != second[index]) return false
+        }
+    }
+
+    private fun readBlock(input: InputStream, buffer: ByteArray): Int {
+        var size = 0
+        while (size < buffer.size) {
+            val count = input.read(buffer, size, buffer.size - size)
+            if (count < 0) break
+            if (count == 0) throw IOException()
+            size += count
+        }
+        return size
     }
 
     suspend fun copy(input: InputStream, output: OutputStream) {

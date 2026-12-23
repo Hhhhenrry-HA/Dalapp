@@ -12,6 +12,7 @@ import java.net.URI
 internal class BrowserUploads {
     internal class Request(val page: BrowserPage, val url: String, val origin: String, val callback: ValueCallback<Array<Uri>>) {
         val token = Any()
+        val revision = page.rendered.revision
         var selected by mutableStateOf<Uri?>(null)
     }
 
@@ -28,7 +29,8 @@ internal class BrowserUploads {
     }
 
     fun startPicker(request: Request, launch: () -> Unit) {
-        if (this.request !== request || picking != null) return
+        if (this.request !== request || picking != null || request.selected != null) return
+        if (!valid(request)) return complete(request, null)
         picking = request.token
         try {
             launch()
@@ -53,7 +55,7 @@ internal class BrowserUploads {
     }
 
     private fun valid(request: Request) = BrowserHost.isManual(request.page.view) &&
-        request.page.view.url == request.url
+        request.page.rendered.revision == request.revision && request.page.view.url == request.url
 
     private fun complete(request: Request, uri: Uri?) {
         if (this.request !== request) return

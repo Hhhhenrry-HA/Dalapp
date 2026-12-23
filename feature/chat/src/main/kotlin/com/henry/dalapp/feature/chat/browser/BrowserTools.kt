@@ -10,12 +10,15 @@ import java.nio.file.Files
 
 private val captureFileBudget = ReadByteBudget(MessageAttachment.MAX_BYTES)
 
-/** Installed only for direct, phone-hosted private turns. Tool closures never retain a WebView. */
+/** Each phone turn targets its originating chat. Tool closures never retain a WebView. */
 internal class BrowserTools(
     private val owner: String,
     private val run: String,
     private val snapshots: WorkspaceImageSnapshot,
+    groupId: String? = null,
 ) {
+    private val chat = if (groupId == null) BrowserChat.Private(owner) else BrowserChat.Group(groupId)
+
     fun tools(): List<AgentTool> = BrowserOp.entries.map { op -> object : AgentTool {
         override val definition = op.definition()
         // ACT classifies the actual action at preparation, including in automatic approval mode.
@@ -93,14 +96,14 @@ internal class BrowserTools(
 
     private suspend fun withoutPage(op: BrowserOp, args: JsonObject, access: BrowserAccess?): ToolExecutionResult {
         if (op == BrowserOp.FILES && args.str("action") == "download") {
-            val network = BrowserNetwork(BrowserAccess(BrowserMode.STATIC), BrowserHost.applicationContext(owner))
+            val network = BrowserNetwork(BrowserAccess(BrowserMode.STATIC), BrowserHost.applicationContext(chat))
             val (name, mime, bytes) = try { network.download(requireNotNull(args.str("url"))) }
                 finally { network.close() }
             return withContext(Dispatchers.IO) { delivered(snapshots.saveDocument(name, mime, bytes)) }
         }
         requireNotNull(access) { "Missing page" }
         val page = browserStage("${op.tool}.create") {
-            BrowserHost.create(owner, run, args.side("width", DEFAULT_WIDTH), args.side("height", DEFAULT_HEIGHT), access)
+            BrowserHost.create(owner, run, chat, args.side("width", DEFAULT_WIDTH), args.side("height", DEFAULT_HEIGHT), access)
         }
         return useBrowserPage(op, { BrowserHost.close(page.view) }) {
             BrowserHost.controlled(page.view) {

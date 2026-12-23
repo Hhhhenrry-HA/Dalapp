@@ -25,7 +25,10 @@ sealed interface Route : NavKey {
     @Serializable data object About : Route
     @Serializable data object SharedMemory : Route
     @Serializable data class Presets(val ownerId: String? = null) : Route
-    @Serializable data class MemoryPersona(val key: String) : Route
+    /** 好友设定：name, identity and style. */
+    @Serializable data class Persona(val key: String) : Route
+    /** 私有记忆 of one friend. */
+    @Serializable data class PrivateMemory(val key: String) : Route
     @Serializable data class HostedSkills(val key: String) : Route
     @Serializable data object Skills : Route
     @Serializable data object Mcp : Route
@@ -97,7 +100,8 @@ class AppNavigator {
     private fun Route.ownerKey(): String? = when (this) {
         is Route.Chat -> key
         is Route.Contact -> key
-        is Route.MemoryPersona -> key
+        is Route.Persona -> key
+        is Route.PrivateMemory -> key
         is Route.HostedSkills -> key
         is Route.HostedWorkspace -> com.henry.dalapp.host.HostedId(serverId, assistantId).key
         is Route.Search -> ownerId

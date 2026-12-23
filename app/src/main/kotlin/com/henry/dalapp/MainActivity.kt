@@ -68,7 +68,6 @@ import com.henry.dalapp.feature.settings.DiagnosticsScreen
 import com.henry.dalapp.feature.environment.EnvironmentsScreen
 import com.henry.dalapp.feature.environment.DshWebEntry
 import com.henry.dalapp.feature.extensions.McpServersScreen
-import com.henry.dalapp.feature.memory.MemoryAndPersonaScreen
 import com.henry.dalapp.session.resolvePreset
 import com.henry.dalapp.feature.providers.PresetsScreen
 import com.henry.dalapp.ui.screens.SettingsHubScreen
@@ -388,7 +387,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(creation) {
             if (creation == ChatViewModel.Creation.COMPLETE) {
                 createDialog = false
-                openConversation(checkNotNull(chatViewModel.createdId))
+                navigate(Route.Contact(checkNotNull(chatViewModel.createdId)))
                 chatViewModel.clearCreation()
             }
         }
@@ -397,7 +396,7 @@ class MainActivity : ComponentActivity() {
         }
         if (createDialog) CreateAssistantDialog(
             submission = creation, fleet = fleet, initialHost = initialHost,
-            onHosted = { createDialog = false; openConversation(it) },
+            onHosted = { createDialog = false; navigate(Route.Contact(it)) },
             onDismiss = { createDialog = false; chatViewModel.clearCreation() },
             onCreate = chatViewModel::createAssistant,
             visible = !installingForDraft,
@@ -536,7 +535,8 @@ class MainActivity : ComponentActivity() {
                                 thread = group, activity = groupActivity[group.id], candidates = availableGroupMembers,
                                 systemDraft = restoreDraft, onSystemDraftConsumed = consumed,
                                 groups = groups, speech = chat.speech, onSpeech = { navigate(Route.Speech) },
-                                onBack = back, onDeleted = removed, onProfile = profile,
+                                onBack = back, onDeleted = removed,
+                                preferences = { inbox.byKey[id]?.let { GroupPreferences(it, inbox) } },
                                 unreadElsewhere = elsewhere, onReadThrough = readThrough,
                                 initialMessageId = location, onInitialMessageConsumed = located,
                             )
@@ -547,7 +547,6 @@ class MainActivity : ComponentActivity() {
                                 onOpenRecipient = openRecipient, speech = chat.speech,
                                 onWorkspace = { navigate(Route.HostedWorkspace(device.sshId, target.server, target.assistant)) },
                                 onSearch = { navigate(Route.Search(id)) },
-                                onMemory = { navigate(Route.MemoryPersona(id)) },
                                 onSkills = { navigate(Route.HostedSkills(id)) }, onSpeech = { navigate(Route.Speech) },
                                 unreadElsewhere = elsewhere, onReadThrough = readThrough, onProfile = profile,
                                 initialMessageId = location, onInitialMessageConsumed = located,
@@ -723,7 +722,7 @@ class MainActivity : ComponentActivity() {
                 }
                 entry<Route.Contact> { route ->
                     val row = inbox.byKey[route.key]
-                    if (row == null) MissingChat(shell::navigateBack) else ContactScreen(
+                    if (row == null || row.group) MissingChat(shell::navigateBack) else ContactScreen(
                         row, inbox, shell::navigateBack, openConversation, shell::navigate,
                         onDelete = { chat.deleteConversation(route.key) { nav.removed(route.key) } },
                         canDelete = chatState.ready && route.key !in chatState.activities &&
@@ -738,10 +737,16 @@ class MainActivity : ComponentActivity() {
                     val vm: MemoryViewModel = metroViewModel()
                     com.henry.dalapp.feature.memory.SharedMemoryScreen(vm, shell::navigateBack)
                 }
-                entry<Route.MemoryPersona> { route ->
+                entry<Route.Persona> { route ->
                     val vm: MemoryViewModel = metroViewModel()
                     val hosted = HostedId.parse(route.key)
-                    MemoryAndPersonaScreen(vm, hosted?.assistant ?: route.key, shell::navigateBack, hosted, fleet)
+                    com.henry.dalapp.feature.memory.PersonaScreen(vm, hosted?.assistant ?: route.key, shell::navigateBack,
+                        hosted = hosted, fleet = fleet)
+                }
+                entry<Route.PrivateMemory> { route ->
+                    val vm: MemoryViewModel = metroViewModel()
+                    val hosted = HostedId.parse(route.key)
+                    com.henry.dalapp.feature.memory.PrivateMemoryScreen(vm, hosted?.assistant ?: route.key, shell::navigateBack, hosted, fleet)
                 }
                 entry<Route.HostedSkills> { route ->
                     val target = checkNotNull(com.henry.dalapp.host.HostedId.parse(route.key))

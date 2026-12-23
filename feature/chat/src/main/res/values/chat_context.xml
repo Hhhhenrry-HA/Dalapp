@@ -15,10 +15,8 @@
     <string name="composer_switch_model">切换模型</string>
     <string name="chat_back_unread">返回，其他聊天有 %1$d 条未读</string>
     <string name="chat_self_name">我</string>
-    <string name="chat_profile">人物资料</string>
-    <string name="chat_context_settings">聊天设置与上下文</string>
+    <string name="chat_profile">好友资料</string>
     <string name="chat_settings_done">完成</string>
-    <string name="chat_group_profile">群头像与提醒</string>
     <string name="chat_menu_model_value">模型 · %1$s</string>
     <string name="chat_menu_approval_value">权限模式 · %1$s</string>
     <string name="composer_model_and_reasoning">%1$s，%2$s</string>
@@ -46,16 +44,13 @@
     <string name="context_remaining">剩余可用　%1$s</string>
     <string name="context_clear">清空聊天记录</string>
     <string name="context_clear_title">清空与%1$s的聊天记录？</string>
-    <string name="context_clear_body">将永久删除全部私聊消息、旧回复、压缩摘要和仅用于这段聊天的附件，并重置对话用量。\n\n助手设定、长期记忆、工作区、定时任务和群聊都会保留。</string>
+    <string name="context_clear_body">将永久删除全部私聊消息、旧回复、压缩摘要和仅用于这段聊天的附件，并重置对话用量。\n\n好友设定、长期记忆、工作区、定时任务和群聊都会保留。</string>
     <string name="context_clear_confirm">清空记录</string>
     <string name="context_clear_handoff">委托尚未结束，请等待回执后再清空。</string>
     <string name="context_cache_last">上次缓存命中</string>
     <string name="context_cache_total">累计缓存命中</string>
     <string name="context_cache_counts">%1$s / %2$s</string>
-    <string name="context_generating">正在生成回复…</string>
-    <string name="context_compacting">正在压缩对话…</string>
     <string name="context_stop_compacting">取消压缩</string>
-    <string name="context_stop_generating">停止生成</string>
     <string name="context_compact_now">立即压缩</string>
     <string name="context_compact_unavailable">需要至少两轮对话且无任务运行</string>
     <string name="context_model_title">压缩模型</string>
@@ -81,4 +76,12 @@
     <string name="context_row_usage">%1$s → %2$s tokens</string>
     <string name="context_row_expanded">摘要已展开</string>
     <string name="context_row_collapsed">摘要已收起</string>
+    <string name="retry_connection_failed">连接失败</string>
+    <string name="retry_rate_limited">请求过多</string>
+    <string name="retry_service_error">服务异常（%1$d）</string>
+    <string name="retry_waiting">%1$d 秒后重试</string>
+    <string name="retry_waiting_continue">%1$d 秒后续写</string>
+    <string name="retry_now">正在重试</string>
+    <string name="retry_now_continue">正在续写</string>
+    <string name="retry_status">%1$s · %2$s %3$d/%4$d</string>
 </resources>

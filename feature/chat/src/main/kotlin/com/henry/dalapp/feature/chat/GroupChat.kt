@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.designsystem.R as DesignR
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -12,6 +13,17 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.JsonObject
 import java.util.UUID
+
+internal class GroupReplyRecovery {
+    private val attempted = mutableSetOf<String>()
+
+    fun claim(runs: List<PendingGroupRun>, servers: Set<String>): Boolean {
+        if (runs.isEmpty() || runs.any { it.stopping || it.compacting || it.runId in attempted ||
+                HostedId.parse(it.memberId)?.server !in servers }) return false
+        runs.forEach { attempted.add(it.runId) }
+        return true
+    }
+}
 
 internal enum class GroupDecision { DENY, ALLOW, REMEMBER_SITE }
 
@@ -74,6 +86,7 @@ private const val UNCONFIRMED_REPLY = "有未完成的回复，请核对。不�
 /** Main-confined group lifetime. Only newly committed mentions schedule replies. */
 class GroupChat internal constructor(
     private val scope: CoroutineScope,
+    private val resources: android.content.res.Resources,
     private val repo: DalappRepository,
     private val fleet: HostFleet,
     private val generation: GenerationState,
@@ -87,7 +100,7 @@ class GroupChat internal constructor(
     private val store = repo.groups
     internal val readingPositions = ChatReadingPositions()
     private val confirmations = GroupReplicaConfirmations()
-    private val remote = RemoteGroup(fleet, store, confirmations, repo.attachmentStore)
+    private val remote = RemoteGroup(resources, fleet, store, confirmations, repo.attachmentStore)
     private val rosterAttempt = MutableStateFlow(0)
     private val rosterError = MutableStateFlow(false)
     val rosterFailed = rosterError.asStateFlow()
@@ -106,9 +119,13 @@ class GroupChat internal constructor(
     private var editing by mutableStateOf(emptySet<String>())
     private val sending = mutableMapOf<String, GroupSendAdmission>()
     private var creating = false
+    private val onlineServers = fleet.devices.map { devices ->
+        devices.values.filter { it.online && it.paired }.mapTo(hashSetOf()) { it.serverId }
+    }.distinctUntilChanged()
 
     init {
         scope.launch { syncReplicas() }
+        scope.launch { resumeHostedReplies() }
         scope.launch {
             try {
                 for (run in store.pending()) if (run.groupId !in lanes) {
@@ -119,10 +136,27 @@ class GroupChat internal constructor(
         }
     }
 
+    private suspend fun resumeHostedReplies() {
+        val unresolved = states.map { map -> map.filterValues { it.canReconnect }.keys }.distinctUntilChanged()
+        fleet.foreground.collectLatest { visible ->
+            if (!visible) return@collectLatest
+            // One automatic attempt per original run per foreground visit. A failed lookup can
+            // toggle device reachability; that must not start an endless series of workers.
+            val recovery = GroupReplyRecovery()
+            combine(unresolved, onlineServers) { groups, servers -> groups to servers }.collect { (groups, servers) ->
+                if (groups.isEmpty() || servers.isEmpty()) return@collect
+                val pending = try { store.pending() } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { messages.error("无法读取群聊中的服务器任务。"); return@collect }
+                for ((id, runs) in pending.groupBy { it.groupId }) {
+                    if (id !in groups || states.value[id]?.canReconnect != true || id in lanes || id in editing || id in sending) continue
+                    if (recovery.claim(runs, servers)) reconnect(id)
+                }
+            }
+        }
+    }
+
     private suspend fun syncReplicas() = coroutineScope {
-        val online = fleet.devices.map { devices ->
-            devices.values.filter { it.online && it.paired }.mapTo(hashSetOf()) { it.serverId }
-        }.distinctUntilChanged()
+        val online = onlineServers
         val foreground = flow {
             var epoch = 0L
             emit(epoch)
@@ -273,21 +307,23 @@ class GroupChat internal constructor(
         }
     }
 
-    private fun edit(id: String, block: suspend (GroupThread) -> Unit) {
+    private fun edit(id: String, block: suspend (GroupThread) -> Unit): kotlinx.coroutines.Deferred<Boolean>? {
         if (id in lanes || id in sending || id in editing || composers[id]?.importing == true) {
-            return messages.toast("请等群内工作结束再修改。")
+            messages.toast("请等群内工作结束再修改。")
+            return null
         }
         editing += id
         change(id) { it.copy(managing = true) }
-        scope.launch {
+        return scope.async {
             val release = generation.tryAcquireChatOperation("group:$id")
             try {
                 check(release != null)
                 if (store.pending().any { it.groupId == id }) throw GroupIssue(UNCONFIRMED_REPLY)
                 val thread = checkNotNull(store.get(id))
                 remote.manage(thread) { block(thread) }
+                true
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { messages.toast((e as? GroupIssue)?.reason ?: "未能修改群聊，请稍后重试。") }
+            catch (e: Exception) { messages.toast((e as? GroupIssue)?.reason ?: "未能修改群聊，请稍后重试。"); false }
             finally {
                 release?.invoke()
                 editing -= id
@@ -301,6 +337,14 @@ class GroupChat internal constructor(
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { throw GroupIssue("未能确认所有设备的清理结果。手机记录仍保留，部分设备可能已清理，请连接原设备后重试。") }
     }
+
+    suspend fun saveAnnouncement(id: String, original: String, draft: String): Boolean = edit(id) { thread ->
+        val profile = thread.profile
+        check(profile.announcement == original)
+        val next = profile.copy(announcement = draft.trim())
+        require(next.isValid())
+        if (next != profile) store.append(id, GroupEvent(profile = next))
+    }?.await() == true
 
     fun update(id: String, profile: GroupProfile) = edit(id) { thread ->
         require(profile.isValid())
@@ -686,7 +730,7 @@ class GroupChat internal constructor(
             val servers = inputs.mapNotNull { HostedId.parse(it.memberId)?.server }.groupingBy { it }.eachCount()
             runGroupRound(inputs, { input, e ->
                 val name = roster.getValue(input.memberId).name
-                val reason = (e as? GroupIssue)?.reason ?: "未能完成回复，请检查助手的模型和权限。"
+                val reason = (e as? GroupIssue)?.reason ?: "未能完成回复，请检查这位成员的模型和权限。"
                 change(id) { it.copy(error = listOfNotNull(it.error, "$name：$reason").joinToString("\n")) }
             }) { input ->
                 val member = input.memberId
@@ -716,7 +760,7 @@ class GroupChat internal constructor(
                 store.forget(prior.runId)
                 return
             }
-            val release = generation.tryAcquireChatOperation(sender.id) ?: throw GroupIssue("正在忙，请稍后再点名。")
+            val release = generation.tryAcquireChatOperation(sender.id) ?: throw GroupIssue(resources.getString(DesignR.string.status_busy))
             try {
                 val hosted = HostedId.parse(sender.id) != null
                 val run = prior ?: if (hosted) remote.start(input) { sent, total ->

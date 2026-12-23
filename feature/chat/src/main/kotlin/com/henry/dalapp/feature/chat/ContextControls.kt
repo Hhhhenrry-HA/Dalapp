@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.designsystem.R as DesignR
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -180,7 +181,7 @@ internal fun ContextSheetContent(
             Text(stringResource(R.string.context_title), style = MaterialTheme.typography.titleLarge)
             if (isCompacting || isGenerating) {
                 if (onStop != null) FilledTonalButton(onClick = onStop) {
-                    Text(stringResource(if (isCompacting) R.string.context_stop_compacting else R.string.context_stop_generating))
+                    Text(stringResource(if (isCompacting) R.string.context_stop_compacting else DesignR.string.status_stop_replying))
                 }
             } else {
                 FilledTonalButton(onClick = { confirm = true }, enabled = canCompact && modelLabel != null) {
@@ -206,7 +207,7 @@ internal fun ContextSheetContent(
         receipts.lastInput?.let { ContextHint(stringResource(R.string.context_last_input, number(it))) }
         receipts.cache?.let { CacheUsageRows(it) }
         if (isCompacting || isGenerating) {
-            val label = stringResource(if (isCompacting) R.string.context_compacting else R.string.context_generating)
+            val label = stringResource(if (isCompacting) DesignR.string.status_compacting else DesignR.string.status_replying_placeholder)
             Text(label, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
         } else if (!canCompact && modelLabel != null) {
             ContextHint(stringResource(R.string.context_compact_unavailable))

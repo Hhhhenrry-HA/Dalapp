@@ -14,6 +14,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -252,6 +255,67 @@ private fun FileDeliveryDialogInternal(
             error = unavailableMessage ?: R.string.delivery_unavailable
         }
     }
+    val actions: @Composable () -> Unit = {
+        FlowRow {
+            file?.let { output ->
+                if (onContinueEditing != null) TextButton(enabled = !saving, onClick = {
+                    onContinueEditing()
+                    onDismiss()
+                }) { Text(stringResource(R.string.delivery_continue_editing)) }
+                if (onAttach != null) TextButton(enabled = !saving && output.file.canRead() &&
+                    output.file.length() <= com.henry.dalapp.agent.MessageAttachment.MAX_BYTES, onClick = {
+                    val uri = try { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", output.file) }
+                    catch (_: IllegalArgumentException) { null }
+                    if (uri == null || !output.file.canRead()) error = R.string.delivery_unavailable
+                    else { onAttach(uri); onDismiss() }
+                }) { Text(stringResource(R.string.delivery_attach_chat)) }
+                if (preview == FilePreview.External || preview is FilePreview.Text) {
+                    TextButton(enabled = !saving, onClick = {
+                        if (!openDelivered(context, output, null)) error = R.string.delivery_open_failed
+                    }) { Text(stringResource(R.string.delivery_open)) }
+                }
+                TextButton(enabled = !saving, onClick = {
+                    saved = false
+                    error = null
+                    saving = true
+                    try {
+                        save.launch(output.name)
+                    } catch (_: Exception) {
+                        saving = false
+                        error = R.string.delivery_save_failed
+                    }
+                }) { Text(stringResource(R.string.delivery_save)) }
+                TextButton(enabled = !saving, onClick = {
+                    if (!openDelivered(context, output, chooserTitle)) error = R.string.delivery_share_failed
+                }) { Text(stringResource(R.string.delivery_share)) }
+            }
+            TextButton(enabled = !saving, onClick = onDismiss) { Text(stringResource(R.string.delivery_close)) }
+        }
+    }
+    val document = preview as? FilePreview.Text
+    if (document != null) {
+        val close = { if (!saving) onDismiss() }
+        androidx.compose.ui.window.Dialog(onDismissRequest = close,
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+            val title = file?.name ?: FileDelivery.name(name)
+            SubPageScaffold(title, close) { padding ->
+                Column(Modifier.fillMaxSize().padding(padding).dalappPageWidth().padding(DalappSpacing.Page)) {
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                        SelectionContainer {
+                            if (title.endsWith(".md", true) || title.endsWith(".markdown", true)) {
+                                com.henry.dalapp.ui.markdown.MarkdownText(document.text, Modifier.fillMaxWidth())
+                            } else Text(document.text)
+                        }
+                    }
+                    if (saving) Text(stringResource(R.string.delivery_saving))
+                    if (saved) Text(stringResource(R.string.delivery_saved))
+                    error?.let { Text(stringResource(it)) }
+                    actions()
+                }
+            }
+        }
+        return
+    }
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
         title = { Text(file?.name ?: FileDelivery.name(name), maxLines = 3) },
@@ -266,9 +330,7 @@ private fun FileDeliveryDialogInternal(
                             fullScreenFile = file
                         },
                     )
-                    is FilePreview.Text -> SelectionContainer {
-                        Text(content.text, Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()))
-                    }
+                    is FilePreview.Text -> Unit // Full-page preview above.
                     FilePreview.External -> {
                         val output = file
                         if (externalPreview != null && output != null) externalPreview { output.file.readBytes() }
@@ -281,43 +343,7 @@ private fun FileDeliveryDialogInternal(
                 error?.let { Text(stringResource(it)) }
             }
         },
-        confirmButton = {
-            FlowRow {
-                file?.let { output ->
-                    if (onContinueEditing != null) TextButton(enabled = !saving, onClick = {
-                        onContinueEditing()
-                        onDismiss()
-                    }) { Text(stringResource(R.string.delivery_continue_editing)) }
-                    if (onAttach != null) TextButton(enabled = !saving && output.file.canRead() &&
-                        output.file.length() <= com.henry.dalapp.agent.MessageAttachment.MAX_BYTES, onClick = {
-                        val uri = try { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", output.file) }
-                        catch (_: IllegalArgumentException) { null }
-                        if (uri == null || !output.file.canRead()) error = R.string.delivery_unavailable
-                        else { onAttach(uri); onDismiss() }
-                    }) { Text(stringResource(R.string.delivery_attach_chat)) }
-                    if (preview == FilePreview.External || preview is FilePreview.Text) {
-                        TextButton(enabled = !saving, onClick = {
-                            if (!openDelivered(context, output, null)) error = R.string.delivery_open_failed
-                        }) { Text(stringResource(R.string.delivery_open)) }
-                    }
-                    TextButton(enabled = !saving, onClick = {
-                        saved = false
-                        error = null
-                        saving = true
-                        try {
-                            save.launch(output.name)
-                        } catch (_: Exception) {
-                            saving = false
-                            error = R.string.delivery_save_failed
-                        }
-                    }) { Text(stringResource(R.string.delivery_save)) }
-                    TextButton(enabled = !saving, onClick = {
-                        if (!openDelivered(context, output, chooserTitle)) error = R.string.delivery_share_failed
-                    }) { Text(stringResource(R.string.delivery_share)) }
-                }
-                TextButton(enabled = !saving, onClick = onDismiss) { Text(stringResource(R.string.delivery_close)) }
-            }
-        },
+        confirmButton = actions,
     )
     fullScreenFile?.let { output ->
         FullScreenImageDialog(

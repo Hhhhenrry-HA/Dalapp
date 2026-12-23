@@ -77,6 +77,26 @@ class ComposerMediaTest {
         assertEquals(15, editorLineLimit(360.dp, 24.dp, expanded = true))
     }
 
+    @Test fun compactComposerLeavesMostOfThePhoneWidthForTheEditor() {
+        val page = 360.dp
+        val width = page - ComposerPageGutter * 2
+        val regular = composerGeometry(width, 320.dp, hasContext = true, expanded = false, toggle = false, inlineToggle = false)
+        assertFalse(regular.stacked)
+        assertTrue(width - regular.before - regular.after >= page * .60f)
+        val withoutContext = composerGeometry(width, 320.dp, hasContext = false, expanded = false, toggle = false, inlineToggle = false)
+        assertTrue(withoutContext.after < regular.after)
+    }
+
+    @Test fun expandedComposerFreesTheEditorWidthWhenThereIsRoomForTheControlsBelow() {
+        val expanded = composerGeometry(320.dp, 320.dp, hasContext = true, expanded = true, toggle = true, inlineToggle = false)
+        assertTrue(expanded.stacked)
+        assertEquals(0.dp, expanded.before)
+        assertEquals(0.dp, expanded.after)
+        val constrained = composerGeometry(180.dp, 70.dp, hasContext = true, expanded = true, toggle = true, inlineToggle = true)
+        assertFalse(constrained.stacked)
+        assertTrue(constrained.before + constrained.after < 180.dp)
+    }
+
     @Test fun attachmentOnlyMessageCanBeSentButNeverWhileImportOrUploadIsPending() {
         assertTrue(canSendComposer(editable = true, blocked = false, importing = false, hasModel = true,
             text = "", hasAttachments = true))

@@ -357,23 +357,23 @@ object DalappBackupCodec {
         val sidebarPositions = HashSet<Int>()
         for (conversation in payload.conversations) {
             if (!validPhoneAssistantId(conversation.id) || !owners.add(conversation.id)) {
-                throw BackupFormatException("备份中的助手编号无效")
+                throw BackupFormatException("备份中的好友编号无效")
             }
             conversation.sidebarPosition?.let { position ->
                 if (position < 0 || !sidebarPositions.add(position)) {
-                    throw BackupFormatException("备份中的助手顺序无效")
+                    throw BackupFormatException("备份中的好友顺序无效")
                 }
             }
             try {
                 validateAssistantName(conversation.title)
                 com.henry.dalapp.agent.ReasoningLevel.valueOf(conversation.reasoningLevel)
                 com.henry.dalapp.agent.ApprovalMode.valueOf(conversation.approvalMode)
-            } catch (_: IllegalArgumentException) { throw BackupFormatException("备份中的助手配置无效") }
+            } catch (_: IllegalArgumentException) { throw BackupFormatException("备份中的好友配置无效") }
         }
         if (sidebarPositions.isNotEmpty() && sidebarPositions.size != owners.size) {
-            throw BackupFormatException("备份中的助手顺序不完整")
+            throw BackupFormatException("备份中的好友顺序不完整")
         }
-        if (!owners.containsAll(payload.assistantMemories.keys)) throw BackupFormatException("备份中的私有记忆没有对应助手")
+        if (!owners.containsAll(payload.assistantMemories.keys)) throw BackupFormatException("备份中的私有记忆没有对应好友")
         for ((path, body) in payload.sharedMemories) {
             requireSafeRelPath(path)
             if (com.henry.dalapp.model.WorkspacePath.segments(path) == null || !path.endsWith(".md", true) || '\u0000' in body) {
@@ -420,7 +420,7 @@ object DalappBackupCodec {
                     item.targetId.isBlank() || item.targetId == conversation.id || item.detail.length > DelegationStore.MAX_DETAIL ||
                     !receiptIds.add(item.receiptId) || receipts[item.receiptId]?.matches(item) != true ||
                     item.images.any { it.kind != AttachmentKind.IMAGE || item.status != DelegationStatus.SUCCEEDED }) {
-                    throw BackupFormatException("备份中的委托记录与助手不匹配")
+                    throw BackupFormatException("备份中的委托记录与好友不匹配")
                 }
             }
         }
@@ -432,7 +432,7 @@ object DalappBackupCodec {
         for (conversation in conversations) {
             for (history in conversation.received) {
                 if (history.firstOrNull()?.delegationSource == null || history.drop(1).any { it.role == MessageRole.USER } ||
-                    history.any { it.id.isBlank() || !messageIds.add(it.id) }) throw BackupFormatException("备份中的助手通讯无效")
+                    history.any { it.id.isBlank() || !messageIds.add(it.id) }) throw BackupFormatException("备份中的好友通讯无效")
             }
             val questions = conversation.messages.filter { it.role == MessageRole.USER && it.delegationSource == null }
                 .mapTo(HashSet()) { it.id }

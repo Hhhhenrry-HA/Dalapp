@@ -58,7 +58,7 @@ internal fun SshMcpInstallDialog(manager: SshMcpManager, source: McpSource.Npm, 
             DalappDialogBody {
                 Text(source.coordinate, style = MaterialTheme.typography.titleSmall)
                 if (previous != null) Text("已安装 ${previous.version}。新版本将另装，不覆盖旧目录、不继承授权。")
-                if (candidates.isEmpty()) Text("请先到设备管理中添加 SSH 设备并核验主机指纹。无需授予助手终端权限。")
+                if (candidates.isEmpty()) Text("请先到设备管理中添加 SSH 设备并核验主机指纹。无需授予好友终端权限。")
                 candidates.forEach { device ->
                     Choice("${device.name}\n${device.address}", device === target, !checking) { selected = device; reset() }
                 }
@@ -81,7 +81,7 @@ internal fun SshMcpInstallDialog(manager: SshMcpManager, source: McpSource.Npm, 
                     Text("${plan.pkg}@${plan.version} · 选择项目说明中的启动入口", style = MaterialTheme.typography.titleSmall)
                     plan.entries.forEach { name -> Choice(name, name == bin) { entry = name } }
                     Text("将在 ${plan.target.address} 的 ~/.dalapp-mcp 下新建独立目录，联网下载软件包及其依赖。不会运行安装脚本，也不修改系统环境。")
-                    Text("安装不启动服务、不授予助手权限。后续启动时第三方程序拥有此 SSH 账号的文件与网络权限。", color = MaterialTheme.colorScheme.error)
+                    Text("安装不启动服务、不授予好友权限。后续启动时第三方程序拥有此 SSH 账号的文件与网络权限。", color = MaterialTheme.colorScheme.error)
                 }
                 if (checking) LinearProgressIndicator(Modifier.fillMaxWidth())
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -126,7 +126,7 @@ internal fun SshMcpCard(manager: SshMcpManager, service: McpDeviceService, onUpd
             Text(when {
                 service.busy -> if (service.running) "正在运行" else "正在处理安装目录"
                 !item.installed -> "安装未确认，可核对设备后卸载"
-                service.enabled -> "已启用 · ${service.toolNames.size} 个工具 · ${service.allowed.size} 位手机助手获准使用"
+                service.enabled -> "已启用 · ${service.toolNames.size} 个工具 · ${service.allowed.size} 位手机好友获准使用"
                 else -> "已安装 · 未启用"
             })
             if (service.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -134,7 +134,7 @@ internal fun SshMcpCard(manager: SshMcpManager, service: McpDeviceService, onUpd
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (service.enabled || service.running) {
                     TextButton(onClick = { manager.stop(service) }) { Text("停止并撤权") }
-                    if (service.enabled) TextButton(onClick = { detail = Manage.ACCESS }) { Text("助手授权") }
+                    if (service.enabled) TextButton(onClick = { detail = Manage.ACCESS }) { Text("好友授权") }
                 } else {
                     if (item.installed) TextButton(enabled = !service.busy, onClick = { detail = Manage.START }) { Text("测试启动") }
                     TextButton(enabled = !service.busy, onClick = { detail = Manage.REMOVE }) { Text("卸载") }
@@ -153,7 +153,7 @@ internal fun SshMcpCard(manager: SshMcpManager, service: McpDeviceService, onUpd
         onDismissRequest = { detail = null },
         title = { Text(when (action) {
             Manage.START -> "启动并读取工具？"
-            Manage.ACCESS -> "助手授权"
+            Manage.ACCESS -> "好友授权"
             Manage.REMOVE -> if (forgetOnly) "只移除手机记录？" else "卸载设备上的服务？"
             Manage.LOG -> "服务详情"
         }) },
@@ -169,9 +169,9 @@ internal fun SshMcpCard(manager: SshMcpManager, service: McpDeviceService, onUpd
                     }
                     Manage.ACCESS -> {
                         val roster by manager.assistants.collectAsStateWithLifecycle()
-                        Text("授权的手机助手在私聊和群聊中都能使用，每次调用都需要你确认。停止服务即撤销全部授权，不影响终端授权。")
+                        Text("授权的手机好友在私聊和群聊中都能使用，每次调用都需要你确认。停止服务即撤销全部授权，不影响终端授权。")
                         Text("可用工具：${service.toolNames.joinToString("、")}", style = MaterialTheme.typography.bodySmall)
-                        if (roster.isEmpty()) Text("还没有可授权的手机助手。")
+                        if (roster.isEmpty()) Text("还没有可授权的手机好友。")
                         roster.forEach { assistant ->
                             val granted = assistant.id in service.allowed
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

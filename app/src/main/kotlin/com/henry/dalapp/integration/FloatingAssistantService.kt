@@ -10,7 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
-import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.drawable.GradientDrawable
@@ -106,10 +105,7 @@ class FloatingAssistantService : Service() {
             layout = this
         }
         val view = LinearLayout(this).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.rgb(37, 56, 88))
-                cornerRadius = size / 2f
-            }
+            background = GradientDrawable().apply { cornerRadius = size / 2f }
             elevation = dp(4).toFloat()
             clipToOutline = true
             addView(button(android.R.drawable.ic_dialog_email, R.string.quick_assistant_expand).apply {
@@ -120,6 +116,7 @@ class FloatingAssistantService : Service() {
                 setOnClickListener { stopSelf() }
             }, size, size)
         }
+        paint(view)
         try {
             clamp(window)
             windows.addView(view, window)
@@ -133,7 +130,13 @@ class FloatingAssistantService : Service() {
     private fun button(icon: Int, label: Int) = ImageButton(this, null, android.R.attr.borderlessButtonStyle).apply {
         contentDescription = getString(label)
         setImageResource(icon)
-        setColorFilter(Color.WHITE)
+    }
+
+    /** Colors come from res/values(-night), so the bubble follows the system light or dark mode. */
+    private fun paint(view: LinearLayout) {
+        (view.background as GradientDrawable).setColor(getColor(R.color.floating_bubble_background))
+        val icon = getColor(R.color.floating_bubble_icon)
+        for (i in 0 until view.childCount) (view.getChildAt(i) as ImageButton).setColorFilter(icon)
     }
 
     private fun expand() {
@@ -214,6 +217,7 @@ class FloatingAssistantService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        bubble?.let(::paint)
         updatePosition()
     }
 

@@ -14,7 +14,7 @@
     <string name="local_tasks_delay">受手机省电、网络和其他正在执行的任务影响，实际开始时间可能晚于计划时间。</string>
     <string name="local_tasks_waiting">已到计划时间，等待执行</string>
     <string name="local_tasks_chat">手动对话</string>
-    <string name="local_tasks_untitled_chat">正在处理对话</string>
+    <string name="local_tasks_untitled_chat">当前对话</string>
     <string name="local_tasks_open_chat">查看对话</string>
     <string name="local_tasks_open_result">查看结果</string>
     <string name="local_tasks_journal_missing">结果日志已不可用。</string>
@@ -59,7 +59,6 @@
     <string name="local_tasks_preview_time">%1$s · %2$s（%3$s）</string>
     <string name="local_tasks_preview_settings">%1$s · %2$s · %3$s</string>
     <string name="local_tasks_run_interrupted_hint">上次执行中断。请先核对工作区和对话中已完成的操作。</string>
-    <string name="local_tasks_run_approval">等待审批</string>
     <string name="local_tasks_run_succeeded">已完成</string>
     <string name="local_tasks_run_quiet">未触发</string>
     <string name="local_tasks_run_failed">执行失败</string>
@@ -72,7 +71,7 @@
     <string name="local_tasks_field_title">任务名称</string>
     <string name="local_tasks_kind">任务类型</string>
     <string name="local_tasks_kind_reminder">提醒</string>
-    <string name="local_tasks_kind_assistant">让助手做事</string>
+    <string name="local_tasks_kind_assistant">让好友做事</string>
     <string name="local_tasks_kind_check">条件检查</string>
     <string name="local_tasks_kind_release">GitHub 新版本</string>
     <string name="local_tasks_instruction_reminder">提醒内容</string>
@@ -107,10 +106,10 @@
     <string name="local_tasks_option_qualified">%1$s · %2$s</string>
     <string name="local_tasks_workspace">操作目标</string>
     <string name="local_tasks_workspace_unavailable">原设备不可用</string>
-    <string name="local_tasks_phone">助手自己的手机工作区</string>
+    <string name="local_tasks_phone">好友自己的手机工作区</string>
     <string name="local_tasks_workspace_missing">所选设备已删除，请明确选择其他操作目标。</string>
-    <string name="local_tasks_workspace_revoked">这位助手没有所选设备的操作权限。请重新授权或明确选择其他操作目标。</string>
-    <string name="local_tasks_workspace_confirm">已更换执行助手，请重新选择操作目标。</string>
+    <string name="local_tasks_workspace_revoked">这位好友没有所选设备的操作权限。请重新授权或明确选择其他操作目标。</string>
+    <string name="local_tasks_workspace_confirm">已更换执行好友，请重新选择操作目标。</string>
     <string name="local_tasks_approval">审批模式</string>
     <string name="local_tasks_approval_ask">需要时询问</string>
     <string name="local_tasks_approval_auto">自动执行</string>

@@ -17,3 +17,10 @@ enum class StaticPalette(val labelZh: String) {
     FOREST_SAGE("松石绿"),
     ROSE_QUARTZ("暮玫瑰"),
 }
+
+/** 外观偏好的默认值，设置存储、一次性升级和主题入口共用这一处。 */
+object AppearanceDefaults {
+    const val DYNAMIC_COLOR = false
+    const val AMOLED_DARK = false
+    val PALETTE = StaticPalette.SLATE_BLUE
+}

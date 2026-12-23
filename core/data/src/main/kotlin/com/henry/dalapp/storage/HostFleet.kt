@@ -709,7 +709,7 @@ class HostFleet(
             repo.delegations.reconcile(item, checkNotNull(reply.run))
         } catch (error: HostFailure) {
             if (error.code !in setOf("BUSY", "MODEL_UNAVAILABLE", "NOT_FOUND", "INVALID", "STALE")) throw error
-            repo.delegations.finish(item.id, DelegationStatus.FAILED, "接手助手忙碌、配置已变化或不可用，未接手任务。")
+            repo.delegations.finish(item.id, DelegationStatus.FAILED, "${item.targetName} 正在回复、配置已变化或不可用，未接手任务。")
         }
     }
 

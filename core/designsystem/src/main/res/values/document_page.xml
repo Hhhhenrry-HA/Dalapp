@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 全屏文档页：记忆、好友设定、群公告、技能共用。见决策 #171。 -->
+<resources>
+    <string name="document_edit">编辑</string>
+    <string name="document_save">保存</string>
+    <string name="document_saving">保存中…</string>
+    <string name="document_empty">还没有内容。点右上角「编辑」开始写。</string>
+    <string name="document_body">正文（支持 Markdown）</string>
+    <string name="document_discard_title">要保存修改吗？</string>
+    <string name="document_discard_body">放弃后无法恢复这次修改。</string>
+    <string name="document_discard">放弃修改</string>
+    <string name="document_keep">继续编辑</string>
+    <string name="document_dirty">未保存 · %1$s</string>
+    <string name="document_preview">预览</string>
+    <string name="document_blank">暂无内容</string>
+</resources>

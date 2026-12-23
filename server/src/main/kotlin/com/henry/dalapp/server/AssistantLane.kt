@@ -766,13 +766,13 @@ internal class AssistantLane(
                 if (group != null) {
                     groupOutput = group.result(produced).takeIf { it.validFor(group.input) }
                     status = if (groupOutput == null) FAILED else SUCCEEDED
-                    detail = if (groupOutput == null) "助手没有返回有效的群聊发言。" else ""
+                    detail = if (groupOutput == null) "好友没有返回有效的群聊发言。" else ""
                 } else {
                     val answer = produced.lastOrNull { it.role == MessageRole.ASSISTANT }?.let {
                         DeliverResponseProtocol.readableText(it, ToolReceipts(produced))
                     }.orEmpty()
                     status = if (answer.isBlank()) FAILED else SUCCEEDED
-                    detail = answer.ifBlank { "助手没有返回可读结果。" }
+                    detail = answer.ifBlank { "好友没有返回可读结果。" }
                 }
             }
         } catch (_: CancellationException) {
@@ -789,8 +789,9 @@ internal class AssistantLane(
             detail = failure.detail
         } catch (_: InterruptedReply) {
             // A partial stream never authorizes the provisional tool calls.
+            if (!unconfirmed && awaitingReceipts.isEmpty()) detail = "模型没有返回完整回复。请核对已有结果后再决定是否重试。"
         } catch (_: Exception) {
-            if (!unconfirmed && awaitingReceipts.isEmpty()) { status = FAILED; detail = "助手未能完成请求，请核对模型服务或查看对话。" }
+            if (!unconfirmed && awaitingReceipts.isEmpty()) { status = FAILED; detail = "好友未能完成请求，请核对模型服务或查看对话。" }
         } finally {
             handoffs.release()
             withContext(NonCancellable) {

@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.designsystem.R as DesignR
 
 import com.henry.dalapp.ui.chat.ChatNotice
 import com.henry.dalapp.ui.chat.GeneratingIndicator
@@ -194,7 +195,7 @@ fun ChatScreen(
     val pending by communications.pendingDelegationContinuations.collectAsStateWithLifecycle()
     var showLogs by remember(conversation.id) { mutableStateOf(false) }
     if (showLogs) key(conversation.id) {
-        CommunicationsDialog({ communications.received(conversation.id) },
+        CommunicationsDialog(conversation.title, { communications.received(conversation.id) },
             { communications.communication(conversation.id, it) }) { showLogs = false }
     }
     val currentActivity = state.activities[conversation.id]
@@ -341,7 +342,6 @@ fun ChatScreen(
                         onWorkspaceClick = { leaveEditing(); onOpenWorkspace() },
                         assistantActions = AssistantTopBarActions(
                             onProfile = leaveThen(onProfile),
-                            onContext = { leaveEditing(); showContextSheet = true },
                             settings = ChatQuickSettings(
                                 model = state.activePreset?.let { ComposerModel(it.name, it.provider, it.supportsReasoning, state.activeReasoningLevel) },
                                 onModel = { leaveEditing(); showModelPicker = true },
@@ -793,7 +793,10 @@ internal fun FloatingTopBar(
                     Column(Modifier.weight(1f)) {
                         Text(displayTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (onOpenActivity == null) PresenceLabel(presence)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (onOpenActivity == null) PresenceLabel(presence)
+                            if (assistantActions.settings?.approvalMode == ApprovalMode.AUTO) FullPermissionTag(assistantActions)
+                        }
                     }
                 }
                 if (onOpenActivity != null) IconButton(onClick = onOpenActivity, modifier = Modifier.size(40.dp)) {
@@ -1064,14 +1067,17 @@ private fun RetryIndicator(retry: ChatRetry, hasText: Boolean) {
     }
     if (hasText && ms == 0L) return
     val event = retry.event
-    val reason = when (event.status) {
-        null -> event.issue?.label ?: "连接失败"
-        429 -> "请求过多"
-        else -> "服务异常（${event.status}）"
+    val status = event.status
+    val reason = when (status) {
+        null -> event.issue?.label ?: stringResource(R.string.retry_connection_failed)
+        429 -> stringResource(R.string.retry_rate_limited)
+        else -> stringResource(R.string.retry_service_error, status)
     }
-    val operation = if (event.continuing) "续写" else "重试"
-    val action = if (ms > 0) "${(ms + 999) / 1000} 秒后$operation" else "正在$operation"
-    GeneratingIndicator("$reason · $action ${event.attempt}/${event.limit}")
+    val action = when {
+        ms > 0 -> stringResource(if (event.continuing) R.string.retry_waiting_continue else R.string.retry_waiting, ((ms + 999) / 1000).toInt())
+        else -> stringResource(if (event.continuing) R.string.retry_now_continue else R.string.retry_now)
+    }
+    GeneratingIndicator(stringResource(R.string.retry_status, reason, action, event.attempt, event.limit))
 }
 
 @Composable
@@ -1106,7 +1112,7 @@ internal fun NoticeBanner(
 internal fun ApprovalReviewButton(title: String, requester: String?, onClick: () -> Unit) {
     FilledTonalButton(onClick = onClick, modifier = Modifier.heightIn(min = ChatTouchTarget)) {
         Column {
-            Text(stringResource(R.string.tool_file_waiting, title), maxLines = if (requester == null) 2 else 1,
+            Text(stringResource(DesignR.string.status_waiting_for_you_topic, title), maxLines = if (requester == null) 2 else 1,
                 overflow = TextOverflow.Ellipsis)
             if (requester != null) Text(requester, style = MaterialTheme.typography.labelMedium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)

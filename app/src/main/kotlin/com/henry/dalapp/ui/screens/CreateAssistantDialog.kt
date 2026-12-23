@@ -1,5 +1,6 @@
 package com.henry.dalapp.ui.screens
 
+import com.henry.dalapp.designsystem.R as DesignR
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -56,8 +57,9 @@ internal fun CreateAssistantDialog(
     var unknown by rememberSaveable(hostId) { mutableStateOf(false) }
     var error by rememberSaveable(hostId) { mutableStateOf(false) }
     var name by rememberSaveable { mutableStateOf("") }
-    var identity by rememberSaveable { mutableStateOf("") }
-    var soul by rememberSaveable { mutableStateOf("") }
+    var template by rememberSaveable { mutableStateOf(AssistantTemplate.GENERAL) }
+    val identity = stringResource(template.identity)
+    val soul = stringResource(template.soul)
     val submitted = sending || submission == Creation.SAVING || submission == Creation.COMPLETE
     val trimmedName = name.trim()
     val malformed = name.isNotEmpty() && !ResidentProfile.validEditedName(name)
@@ -102,38 +104,28 @@ internal fun CreateAssistantDialog(
                 }
                 Text(stringResource(R.string.assistant_template_title), style = MaterialTheme.typography.titleSmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (template in AssistantTemplate.entries) {
-                        val templateName = stringResource(template.label)
-                        val templateIdentity = stringResource(template.identity)
-                        val templateSoul = stringResource(template.soul)
+                    for (option in AssistantTemplate.entries) {
+                        val templateName = stringResource(option.label)
                         FilterChip(
-                            selected = identity == templateIdentity && soul == templateSoul,
+                            selected = template == option,
                             enabled = !submitted,
                             onClick = {
                                 if (name.isBlank() || AssistantTemplate.entries.any { name == templateNames[it] }) name = templateName
-                                identity = templateIdentity
-                                soul = templateSoul
+                                template = option
                             },
                             label = { Text(templateName) },
                         )
                     }
                 }
+                Text(identity, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 OutlinedTextField(
                     value = name, onValueChange = { name = it }, enabled = !submitted, singleLine = true,
-                    label = { Text(stringResource(R.string.assistant_create_name)) }, isError = malformed,
-                    supportingText = if (malformed) ({ Text(stringResource(com.henry.dalapp.designsystem.R.string.assistant_name_limit, ResidentProfile.DISPLAY_NAME_UNITS / 2, ResidentProfile.DISPLAY_NAME_UNITS)) }) else null,
+                    label = { Text(stringResource(DesignR.string.persona_name)) }, isError = malformed,
+                    supportingText = if (malformed) ({ Text(stringResource(DesignR.string.assistant_name_limit, ResidentProfile.DISPLAY_NAME_UNITS / 2, ResidentProfile.DISPLAY_NAME_UNITS)) }) else null,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = identity, onValueChange = { identity = it }, enabled = !submitted,
-                    label = { Text(stringResource(R.string.assistant_create_identity)) },
-                    minLines = 2, maxLines = 5, modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = soul, onValueChange = { soul = it }, enabled = !submitted,
-                    label = { Text(stringResource(R.string.assistant_create_soul)) },
-                    minLines = 2, maxLines = 5, modifier = Modifier.fillMaxWidth(),
-                )
+                Text(stringResource(R.string.assistant_create_persona_later), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (error || unknown) Text(stringResource(if (unknown) R.string.host_check_creation else R.string.assistant_create_failed), color = MaterialTheme.colorScheme.error)
                 if (submission == Creation.FAILED) {
                     Text(stringResource(R.string.assistant_create_failed), color = MaterialTheme.colorScheme.error)

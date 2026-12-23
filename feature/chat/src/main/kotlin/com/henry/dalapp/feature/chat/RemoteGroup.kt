@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.designsystem.R as DesignR
 import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupOutput
@@ -22,6 +23,7 @@ internal class GroupIssue(val reason: String) : Exception(reason)
 
 /** Persist only the identity needed to query an uncertain remote write. Never replay a send. */
 internal class RemoteGroup(
+    private val resources: android.content.res.Resources,
     private val fleet: HostFleet, private val store: GroupStore, private val confirmations: GroupReplicaConfirmations,
     private val attachments: com.henry.dalapp.storage.AttachmentStore,
 ) {
@@ -44,7 +46,7 @@ internal class RemoteGroup(
         is HostFailure -> when (code) {
             "AUTH" -> "原设备未通过验证，请检查配对。"
             "OUTDATED", "UNSUPPORTED" -> "原设备版本不匹配，请检查手机和服务器更新。"
-            else -> "原设备未接受请求，请检查设备和助手授权。"
+            else -> "原设备未接受请求，请检查设备和好友授权。"
         }
         else -> "暂时无法连接原设备，请稍后重试。"
     })
@@ -125,9 +127,9 @@ internal class RemoteGroup(
 
     suspend fun context(thread: GroupThread, key: HostedId, compact: Boolean): HostContext {
         val host = availableForNewOperation(key)
-        val member = host.assistants.singleOrNull { it.id == key.assistant } ?: throw GroupIssue("助手已不在原设备上。")
+        val member = host.assistants.singleOrNull { it.id == key.assistant } ?: throw GroupIssue("这位成员已不在原设备上。")
         val model = host.models(fleet.profiles.value).singleOrNull { it.id == member.modelId }
-            ?: throw GroupIssue("请先在设备管理中共享这位助手使用的模型。")
+            ?: throw GroupIssue("请先在设备管理中共享这位成员使用的模型。")
         val ref = sync(thread, key)
         val request = HostRequest(HOST_GROUP_CONTEXT, key.server, assistantId = key.assistant, groupId = thread.id,
             groupRef = ref, modelId = model.id, modelGrant = model.grant, revision = member.revision)
@@ -157,9 +159,9 @@ internal class RemoteGroup(
     suspend fun start(input: GroupInput, progress: (Long, Long) -> Unit): PendingGroupRun {
         val key = checkNotNull(HostedId.parse(input.memberId))
         val host = availableForNewOperation(key)
-        val member = host.assistants.singleOrNull { it.id == key.assistant } ?: throw GroupIssue("助手已不在原设备上。")
+        val member = host.assistants.singleOrNull { it.id == key.assistant } ?: throw GroupIssue("这位成员已不在原设备上。")
         val model = host.models(fleet.profiles.value).singleOrNull { it.id == member.modelId }
-            ?: throw GroupIssue("请先在设备管理中共享这位助手使用的模型。")
+            ?: throw GroupIssue("请先在设备管理中共享这位成员使用的模型。")
         val pending = PendingGroupRun(input.thread.id, input.memberId, UUID.randomUUID().toString(), input.triggerId)
         val ref = sync(input.thread, key)
         val files = input.authorizedAttachments()
@@ -169,7 +171,7 @@ internal class RemoteGroup(
             throw e
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
-            throw GroupIssue("本轮附件未完整送达，该助手未开始回答。请检查文件和原设备后再发送。")
+            throw GroupIssue("本轮附件未完整送达，该成员未开始回复。请检查文件和原设备后再发送。")
         }
         val req = HostRequest("groupSend", key.server, assistantId = key.assistant, groupId = pending.groupId,
             runId = pending.runId, groupRef = ref, itemId = input.triggerId, modelId = model.id, modelGrant = model.grant,
@@ -187,10 +189,10 @@ internal class RemoteGroup(
                 store.forget(pending.runId)
                 throw GroupIssue(when (e.code) {
                     "NO_COMPACTION" -> "暂时没有可压缩的早期内容。"
-                    "BUSY" -> "助手正在处理其他任务，请稍后再点名。"
+                    "BUSY" -> resources.getString(DesignR.string.status_busy)
                     "STALE_GROUP_HISTORY" -> "群记录与服务器已有工作不一致，未开始新任务。"
-                    "FILE_UNAVAILABLE" -> "服务器无法读取本轮附件，该助手未开始回答。请检查文件和原设备后再发送。"
-                    else -> "服务器未接手，请检查助手和共享配置。"
+                    "FILE_UNAVAILABLE" -> "服务器无法读取本轮附件，该成员未开始回复。请检查文件和原设备后再发送。"
+                    else -> "服务器未接手，请检查成员和共享配置。"
                 })
             }
             throw e
@@ -224,6 +226,10 @@ internal class RemoteGroup(
                 if (e.code != "NOT_FOUND") throw e
                 // A read may overtake a send on a different bridge; it cannot confirm non-execution.
                 throw GroupIssue("暂未查到原任务。可再次核对，或停止该任务；不会重发。")
+            } catch (e: java.io.IOException) {
+                currentCoroutineContext().ensureActive()
+                if (e is SshHostChanged || e is SshHostUnverified) throw e.groupConnectionIssue()
+                throw GroupIssue("暂时无法取回回复，任务可能仍在运行。恢复连接后可核对原任务。")
             }
             val state = checkNotNull(reply.run)
             check(state.id == run.runId && state.groupId == run.groupId)

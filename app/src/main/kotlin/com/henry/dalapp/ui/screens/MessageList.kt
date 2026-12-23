@@ -22,6 +22,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.ChatPreview
 import com.henry.dalapp.agent.PreviewKind
+import com.henry.dalapp.designsystem.R as DesignR
 import com.henry.dalapp.feature.chat.R as ChatR
 import com.henry.dalapp.feature.chat.hostedTaskStatusLabel
 import com.henry.dalapp.feature.chat.taskRunStatusLabel
@@ -90,16 +91,15 @@ internal fun MessageList(
 @Composable
 private fun InboxRow.caption(): String = when {
     reconnect -> stringResource(R.string.inbox_reconnect)
-    attention -> stringResource(if (journal == null) R.string.inbox_approval else R.string.inbox_task_approval)
+    attention -> stringResource(DesignR.string.status_waiting_for_you).let { if (journal == null) it else stringResource(R.string.inbox_task_approval, it) }
     awaitingImport -> stringResource(R.string.integration_draft_waiting)
     draft != null -> stringResource(R.string.inbox_draft, draft.text.ifBlank {
         stringResource(if (draft.hasAttachments) R.string.inbox_attachment else R.string.inbox_mention)
     })
-    phase != null -> stringResource(R.string.inbox_busy)
+    phase != null -> stringResource(if (phase == com.henry.dalapp.session.GenerationPhase.COMPACTING) DesignR.string.status_compacting else DesignR.string.status_replying)
     preview != null -> preview.excerpt()
     task != null -> stringResource(R.string.inbox_task, task.title)
     hostedTask != null -> stringResource(R.string.inbox_task, hostedTask.taskTitle)
-    connection != null -> stringResource(R.string.inbox_unavailable)
     else -> stringResource(R.string.inbox_empty_history)
 }
 
@@ -162,8 +162,6 @@ private fun MessageRow(
                             row.draft != null || row.phase != null -> colors.primary
                             else -> colors.onSurfaceVariant
                         })
-                    row.connection?.let { Text(stringResource(it.label), style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     if (muted) Icon(Icons.Rounded.NotificationsOff, stringResource(R.string.inbox_mute),
                         Modifier.size(15.dp), tint = colors.outline)
                 }
@@ -201,7 +199,7 @@ private fun InboxRow.options(actions: InboxActions, onProfile: () -> Unit): List
     options += Option(stringResource(if (prefs.muted) R.string.inbox_unmute else R.string.inbox_mute)) {
         actions.change(key) { it.copy(muted = !prefs.muted) }
     }
-    options += Option(stringResource(if (group) R.string.home_group_preferences else R.string.home_contact), onProfile)
+    if (!group) options += Option(stringResource(R.string.home_contact), onProfile)
     if (!attention && !awaitingImport && phase == null) options += Option(stringResource(R.string.inbox_hide)) {
         actions.change(key) { it.copy(hiddenUntilId = lastId) }
     }
@@ -218,7 +216,7 @@ internal fun InboxRow.hostedReceipt(): (@Composable (((com.henry.dalapp.host.Hos
     return { onOpen ->
         Receipt(run.taskTitle, stringResource(hostedTaskStatusLabel(run.status)),
             stringResource(ChatR.string.local_tasks_run_started, moment(run.startedAt, LocalDate.now())),
-            if (onOpen == null) stringResource(R.string.inbox_offline_note) else null, onOpen?.let { open -> { open(run) } })
+            if (onOpen == null) stringResource(R.string.inbox_task_details_unavailable) else null, onOpen?.let { open -> { open(run) } })
     }
 }
 

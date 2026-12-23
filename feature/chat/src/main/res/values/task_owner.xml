@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="task_owner_field">执行助手</string>
-    <string name="task_owner_choose">请选择执行助手</string>
-    <string name="task_owner_deleted">原助手已删除。请选择另一位助手，确认任务内容和权限后再保存。</string>
+    <string name="task_owner_field">执行好友</string>
+    <string name="task_owner_choose">请选择执行好友</string>
+    <string name="task_owner_deleted">原好友已删除。请选择另一位好友，确认任务内容和权限后再保存。</string>
 </resources>

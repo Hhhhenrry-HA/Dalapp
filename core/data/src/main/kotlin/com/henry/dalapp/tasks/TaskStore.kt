@@ -259,7 +259,7 @@ class TaskStore internal constructor(
             // A running worker owns this assistant's reservation. Only parked continuations
             // may be retired here; never delete a workspace out from under an executing tool.
             check(run.status == RunStatus.CONTINUING) { "Assistant task still executing" }
-            dao.update(run.ended(RunStatus.STOPPED, "原助手已删除，任务已停止。", System.currentTimeMillis(), false))
+            dao.update(run.ended(RunStatus.STOPPED, "原好友已删除，任务已停止。", System.currentTimeMillis(), false))
         }
         for (row in plans) dao.update(row.copy(revision = newId(), nextAt = null, manualAt = null))
         // The caller owns the deleting-assistant transaction. Trim its stopped records on

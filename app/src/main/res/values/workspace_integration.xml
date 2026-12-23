@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="integration_workspace_access">在系统文件中共享</string>
-    <string name="integration_workspace_access_hint">只读共享一个手机工作区。助手记忆、隐藏项和常见密钥文件不会显示。撤销后不能再访问；已读取或缓存的内容无法收回。</string>
+    <string name="integration_workspace_access_hint">只读共享一个手机工作区。好友记忆、隐藏项和常见密钥文件不会显示。撤销后不能再访问；已读取或缓存的内容无法收回。</string>
     <string name="integration_workspace_not_shared">未共享任何工作区</string>
     <string name="integration_workspace_choose_shared">选择要共享的工作区</string>
     <string name="integration_workspace_share_confirm">开启后，可在系统文件选择器中打开这个工作区。其他应用只能读取你在系统中授权的文件。开启前请检查文件中是否有私密内容。</string>

@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.designsystem.R as DesignR
 import com.henry.dalapp.feature.chat.browser.label
 
 import androidx.compose.runtime.Composable
@@ -31,9 +32,9 @@ internal fun toolAction(name: String, memory: String? = null): String {
 }
 
 private val profileLabels = mapOf(
-    UpdateProfileTool.NAME to R.string.tool_profile_name,
-    UpdateProfileTool.IDENTITY to R.string.tool_profile_identity,
-    UpdateProfileTool.SOUL to R.string.tool_profile_soul,
+    UpdateProfileTool.NAME to DesignR.string.persona_name,
+    UpdateProfileTool.IDENTITY to DesignR.string.persona_identity,
+    UpdateProfileTool.SOUL to DesignR.string.persona_soul,
     UpdateProfileTool.USER to R.string.tool_profile_user,
 )
 
@@ -112,7 +113,7 @@ private fun toolActionName(name: String): String = when (name) {
 @Composable
 internal fun ToolOutcomeStatus.label() = stringResource(when (this) {
     ToolOutcomeStatus.PENDING -> R.string.tool_pending
-    ToolOutcomeStatus.AWAITING_APPROVAL -> R.string.tool_waiting
+    ToolOutcomeStatus.AWAITING_APPROVAL -> DesignR.string.status_waiting_for_you
     ToolOutcomeStatus.RUNNING -> R.string.tool_running
     ToolOutcomeStatus.SUCCEEDED -> R.string.tool_complete
     ToolOutcomeStatus.FAILED -> R.string.tool_failed

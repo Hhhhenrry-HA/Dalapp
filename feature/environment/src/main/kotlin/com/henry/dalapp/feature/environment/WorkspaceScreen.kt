@@ -83,7 +83,6 @@ import com.henry.dalapp.env.SshRemoteWorkspace
 import kotlinx.coroutines.CancellationException
 import com.henry.dalapp.model.WorkspacePath
 import com.henry.dalapp.ui.components.DeliveredFile
-import com.henry.dalapp.storage.MemoryDocEntity
 import com.henry.dalapp.ui.components.*
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -102,18 +101,10 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.attribute.BasicFileAttributes
 import java.io.File
 
-internal enum class WorkspaceTab(val label: String) {
-    FILES("文件"),
-    MEMORIES("助手记忆"),
-}
-
 private sealed interface WorkspaceRemoval {
     val path: String
 
     data class Entry(val item: WorkspaceEntry) : WorkspaceRemoval { override val path get() = item.path }
-    data class Memory(val doc: MemoryDocEntity) : WorkspaceRemoval {
-        override val path get() = doc.path
-    }
 }
 
 internal data class WorkspaceEntry(
@@ -169,28 +160,13 @@ fun WorkspaceScreen(
         ?: return UnavailableWorkspace(onBack)
     val files = remember(owner.id) { vm.open(owner.id) }
     key(files) {
-        var activeTab by remember { mutableStateOf(WorkspaceTab.FILES) }
         var currentDir by remember { mutableStateOf("") }
-        var retry by remember { mutableIntStateOf(0) }
-        var memories by remember { mutableStateOf<List<MemoryDocEntity>?>(null) }
-        var failed by remember { mutableStateOf(false) }
-        LaunchedEffect(retry) {
-            failed = false
-            try { files.memories().collect { memories = it } }
-            catch (e: CancellationException) { throw e }
-            catch (_: Exception) { memories = null; failed = true }
-        }
         val context = androidx.compose.ui.platform.LocalContext.current
         val root = remember(files) { File(files.status.rootPath).canonicalFile }
         WorkspaceContent(
-            activeTab = activeTab,
-            onTabChange = { activeTab = it },
             currentDir = currentDir,
             onDirectoryChange = { currentDir = it },
-            memoryAssistantName = owner.title,
-            memories = memories,
-            memoryReadFailed = failed,
-            retryMemories = { retry++ },
+            ownerName = owner.title,
             listEntries = { dir -> withContext(Dispatchers.IO) { localListing(root, files.listEntries(dir)) } },
             searchFiles = { query -> withContext(Dispatchers.IO) { localListing(root, files.searchFiles(query)) } },
             readFile = files::readFile,
@@ -203,8 +179,6 @@ fun WorkspaceScreen(
             },
             stageFile = { stageWorkspaceFile(context, root, it.path) },
             deleteEntry = { entry -> entry.localVersion?.let { files.deleteEntry(entry.path, it) } ?: false },
-            saveMemory = files::saveMemory,
-            deleteMemory = files::deleteMemory,
             onQuoteToChat = onQuoteToChat,
             onAttachToChat = onAttachToChat,
             onBack = onBack,
@@ -222,14 +196,9 @@ internal fun UnavailableWorkspace(onBack: () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun WorkspaceContent(
-    activeTab: WorkspaceTab,
-    onTabChange: (WorkspaceTab) -> Unit,
     currentDir: String,
     onDirectoryChange: (String) -> Unit,
-    memoryAssistantName: String,
-    memories: List<MemoryDocEntity>?,
-    memoryReadFailed: Boolean,
-    retryMemories: () -> Unit,
+    ownerName: String,
     listEntries: suspend (String) -> WorkspaceListing,
     searchFiles: suspend (String) -> WorkspaceListing,
     readFile: suspend (String) -> String?,
@@ -239,15 +208,12 @@ internal fun WorkspaceContent(
     importFile: suspend (String, String, Uri) -> WorkspacePickerImportResult,
     stageFile: suspend (WorkspaceEntry) -> DeliveredFile,
     deleteEntry: suspend (WorkspaceEntry) -> Boolean,
-    saveMemory: suspend (String, String, String?) -> Boolean,
-    deleteMemory: suspend (MemoryDocEntity) -> Boolean,
     onQuoteToChat: (String) -> Unit,
     onBack: () -> Unit,
     onAttachToChat: ((Uri) -> Unit)? = null,
     connectionNotice: String? = null,
     transferNotice: String? = null,
-    openMemory: (suspend (String) -> String?)? = null,
-    onMemorySearch: ((String) -> Unit)? = null,
+
     retryConnection: (() -> Unit)? = null,
     importBlocked: Boolean = false,
     importStatusContent: (@Composable () -> Unit)? = null,
@@ -262,10 +228,10 @@ internal fun WorkspaceContent(
     delivering?.let { entry ->
         FileDeliveryDialog(entry.name, { stageFile(entry) }, onAttach = onAttachToChat) { delivering = null }
     }
-    var requestedRead by remember(activeTab, currentDir, searchQuery) { mutableStateOf<WorkspaceEntry?>(null) }
-    var openRequest by remember(activeTab, currentDir, searchQuery) { mutableStateOf<Pair<WorkspaceEntry, Int>?>(null) }
+    var requestedRead by remember(currentDir, searchQuery) { mutableStateOf<WorkspaceEntry?>(null) }
+    var openRequest by remember(currentDir, searchQuery) { mutableStateOf<Pair<WorkspaceEntry, Int>?>(null) }
     var openSequence by remember { mutableIntStateOf(0) }
-    var openingEntryPath by remember(activeTab, currentDir, searchQuery) { mutableStateOf<String?>(null) }
+    var openingEntryPath by remember(currentDir, searchQuery) { mutableStateOf<String?>(null) }
     LaunchedEffect(openedFilePath, delivering) {
         if (openedFilePath != null || delivering != null) {
             requestedRead = null
@@ -295,7 +261,6 @@ internal fun WorkspaceContent(
             LaunchedEffect(sequence) { actions.open() }
         } }
     }
-    var openedFileIsMemory by remember { mutableStateOf(false) }
     var fileOriginalContent by remember { mutableStateOf("") }
     var fileDraftContent by remember { mutableStateOf("") }
     var isEditingFile by remember { mutableStateOf(false) }
@@ -358,7 +323,6 @@ internal fun WorkspaceContent(
                 scope.launch {
                     val deleted = when (target) {
                         is WorkspaceRemoval.Entry -> deleteEntry(target.item)
-                        is WorkspaceRemoval.Memory -> deleteMemory(target.doc)
                     }
                     pendingDeletion = null
                     isDeleting = false
@@ -418,7 +382,7 @@ internal fun WorkspaceContent(
             },
         )
     }
-    val canGoUp = activeTab == WorkspaceTab.FILES && currentDir.isNotEmpty()
+    val canGoUp = currentDir.isNotEmpty()
     val goUp: () -> Unit = { onDirectoryChange(currentDir.substringBeforeLast('/', "")) }
     BackHandler(enabled = openedPath != null || canGoUp || pendingDeletion != null) {
         when {
@@ -452,7 +416,7 @@ internal fun WorkspaceContent(
                                     Spacer(Modifier.width(6.dp))
                                 }
                                 Text(
-                                    text = (if (openedFileIsMemory) "$memoryAssistantName 的记忆 · " else "工作区 · ") +
+                                    text = "工作区 · " +
                                         openedPath.substringBeforeLast('/', "").ifEmpty { "根目录" },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -470,14 +434,12 @@ internal fun WorkspaceContent(
                         )
                     },
                     actions = {
-                        if (!openedFileIsMemory) {
-                            DalappIconButton(
-                                icon = Icons.AutoMirrored.Rounded.Chat,
-                                label = "引用到对话",
-                                onClick = { requestFileExit(EditorExit.QUOTE) },
-                                enabled = !isSaving,
-                            )
-                        }
+                        DalappIconButton(
+                            icon = Icons.AutoMirrored.Rounded.Chat,
+                            label = "引用到对话",
+                            onClick = { requestFileExit(EditorExit.QUOTE) },
+                            enabled = !isSaving,
+                        )
                         DalappIconButton(
                                 icon = Icons.Rounded.ContentCopy,
                                 label = "复制内容",
@@ -494,11 +456,7 @@ internal fun WorkspaceContent(
                                     if (!isSaving) {
                                         isSaving = true
                                         scope.launch {
-                                            val saved = if (openedFileIsMemory) {
-                                                saveMemory(openedPath, fileDraftContent, fileOriginalContent)
-                                            } else {
-                                                saveFile(openedPath, fileDraftContent, fileOriginalContent)
-                                            }
+                                            val saved = saveFile(openedPath, fileDraftContent, fileOriginalContent)
                                             isSaving = false
                                             if (saved) {
                                                 fileOriginalContent = fileDraftContent
@@ -564,7 +522,7 @@ internal fun WorkspaceContent(
     }
 
     // 主工作区浏览页（文件 / 记忆双模式 + 目录层级 + 搜索 + 操作菜单）
-    LaunchedEffect(requestedRead, activeTab, currentDir, searchQuery) {
+    LaunchedEffect(requestedRead, currentDir, searchQuery) {
         val entry = requestedRead ?: return@LaunchedEffect
         val content = readFile(entry.path)
         if (requestedRead != entry || openedFilePath != null || delivering != null) return@LaunchedEffect
@@ -575,15 +533,14 @@ internal fun WorkspaceContent(
         } else {
             openRequest = null
             openedFilePath = entry.path
-            openedFileIsMemory = false
             fileOriginalContent = content
             fileDraftContent = content
             isEditingFile = false
         }
     }
-    val listing by produceState<Result<WorkspaceListing>?>(null, activeTab, currentDir, searchQuery, refreshTick, connectionNotice, externalRefresh) {
+    val listing by produceState<Result<WorkspaceListing>?>(null, currentDir, searchQuery, refreshTick, connectionNotice, externalRefresh) {
         value = null
-        if (activeTab == WorkspaceTab.FILES && connectionNotice == null) {
+        if (connectionNotice == null) {
             try {
                 val query = searchQuery.trim()
                 if (query.isNotEmpty()) kotlinx.coroutines.delay(250)
@@ -594,51 +551,20 @@ internal fun WorkspaceContent(
     }
     val pendingEntry = pendingDeletion as? WorkspaceRemoval.Entry
     val entries = listing?.getOrNull()?.entries.orEmpty().filterNot { it.path == pendingEntry?.path }
-    LaunchedEffect(activeTab, searchQuery) {
-        onMemorySearch?.invoke(if (activeTab == WorkspaceTab.MEMORIES) searchQuery.trim() else "")
-    }
-    var memoryIntent by remember(activeTab, connectionNotice) { mutableStateOf<Pair<MemoryDocEntity, Boolean>?>(null) }
-    LaunchedEffect(memoryIntent) {
-        val (doc, delete) = memoryIntent ?: return@LaunchedEffect
-        val body = if (openMemory == null) doc.body else openMemory(doc.path)
-        memoryIntent = null
-        if (body == null) errorMessage = importContext.getString(R.string.workspace_memory_open_failed)
-        else if (delete) deletingTarget = WorkspaceRemoval.Memory(doc.copy(body = body))
-        else {
-            openedFilePath = doc.path
-            openedFileIsMemory = true
-            fileOriginalContent = body
-            fileDraftContent = body
-            isEditingFile = false
-        }
-    }
-    val filteredMemories = remember(activeTab, memories, searchQuery, pendingDeletion) {
-        if (activeTab != WorkspaceTab.MEMORIES) emptyList() else {
-            val q = searchQuery.trim()
-            val pendingMemory = pendingDeletion as? WorkspaceRemoval.Memory
-            memories.orEmpty().filter {
-                it.path != pendingMemory?.path && (onMemorySearch != null || q.isEmpty() || it.path.contains(q, ignoreCase = true) ||
-                    it.title.contains(q, ignoreCase = true) || it.body.contains(q, ignoreCase = true))
-            }
-        }
-    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar, Modifier.imePadding()) },
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.workspace_title_for_assistant, memoryAssistantName), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                title = { Text(stringResource(R.string.workspace_title_for_assistant, ownerName), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     DalappIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", if (canGoUp) goUp else ::leaveWorkspace)
                 },
                 actions = {
-                    if (connectionNotice == null && activeTab == WorkspaceTab.FILES) {
+                    if (connectionNotice == null) {
                         DalappIconButton(Icons.Rounded.FileUpload, "从手机导入文件", { importLauncher.launch(arrayOf("*/*")) }, enabled = !importing && !importBlocked)
                         DalappIconButton(Icons.Rounded.CreateNewFolder, "新建文件夹", { showNewDirDialog = true })
-                    }
-                    if (connectionNotice == null && (activeTab == WorkspaceTab.FILES || memories != null)) {
-                        val label = if (activeTab == WorkspaceTab.FILES) "新建文件" else "新建记忆"
-                        DalappIconButton(Icons.Rounded.Add, label, { showNewFileDialog = true })
+                        DalappIconButton(Icons.Rounded.Add, "新建文件", { showNewFileDialog = true })
                     }
                 },
             )
@@ -655,38 +581,18 @@ internal fun WorkspaceContent(
             }
             if (transferNotice != null) item { Text(transferNotice) }
             if (importStatusContent != null) item { importStatusContent() }
-            item {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
-                    WorkspaceTab.entries.forEach { tab ->
-                        FilterChip(
-                            selected = activeTab == tab,
-                            onClick = { onTabChange(tab); searchQuery = "" },
-                            label = { Text(tab.label) },
-                        )
-                    }
-                }
-            }
-            if (connectionNotice == null && activeTab == WorkspaceTab.MEMORIES) {
-                item {
-                    Text("$memoryAssistantName 的记忆", style = MaterialTheme.typography.titleMedium)
-                    if (memoryReadFailed) {
-                        Text("无法读取这位助手的记忆。", color = MaterialTheme.colorScheme.error)
-                        TextButton(onClick = retryMemories) { Text(stringResource(R.string.workspace_retry)) }
-                    }
-                }
-            }
-            if (connectionNotice == null && (activeTab == WorkspaceTab.FILES || memories != null || onMemorySearch != null)) item {
+            if (connectionNotice == null) item {
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    label = { Text(if (activeTab == WorkspaceTab.FILES) "搜索工作区文件" else "搜索记忆文件") },
+                    label = { Text("搜索工作区文件") },
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                     singleLine = true,
                     shape = MaterialTheme.shapes.medium,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            if (activeTab == WorkspaceTab.FILES && searchQuery.isBlank()) {
+            if (searchQuery.isBlank()) {
                 item {
                     val dirs = currentDir.split('/').filter { it.isNotBlank() }
                     Row(
@@ -705,7 +611,7 @@ internal fun WorkspaceContent(
                 }
             }
             if (connectionNotice != null) Unit
-            else if (activeTab == WorkspaceTab.FILES) {
+            else {
                 if (listing == null) {
                     item { CircularProgressIndicator() }
                 } else if (listing?.isFailure == true) {
@@ -830,90 +736,34 @@ internal fun WorkspaceContent(
                         }
                     }
                 }
-            } else if (memories == null && !memoryReadFailed) {
-                item { CircularProgressIndicator() }
-            } else if (memories != null) {
-                if (memoryIntent != null) item { CircularProgressIndicator() }
-                // 记忆 Tab：同套清爽浏览/点开直接阅读与编辑
-                if (filteredMemories.isEmpty()) {
-                    item {
-                        Box(Modifier.fillMaxWidth().padding(DalappSpacing.Page), contentAlignment = Alignment.Center) {
-                            Text(
-                                text = if (searchQuery.isNotBlank()) "没有匹配的记忆" else "还没有记忆文件",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                } else {
-                    items(filteredMemories, key = { it.path }) { doc ->
-                        Surface(
-                            onClick = {
-                                openedFilePath = doc.path
-                                openedFileIsMemory = true
-                                fileOriginalContent = doc.body
-                                fileDraftContent = doc.body
-                                isEditingFile = false
-                            },
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(Icons.Rounded.Visibility, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(doc.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
-                                    Text(
-                                        doc.path,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                DalappIconButton(
-                                    Icons.Rounded.DeleteOutline, "删除记忆 ${doc.title}",
-                                    { memoryIntent = doc to true }, enabled = pendingDeletion == null && memoryIntent == null,
-                                )
-                            }
-                        }
-                    }
-                }
             }
         }
     }
 
     // 新建文件弹窗
     if (showNewFileDialog) {
-        val inFiles = activeTab == WorkspaceTab.FILES
-        // 文件页只填名字，位置就是当前文件夹；记忆页没有当前文件夹，仍可写子目录。
-        var pathDraft by remember { mutableStateOf(if (inFiles) "note.md" else "notes/memo.md") }
-        val nameOk = if (inFiles) safeFileName(pathDraft) != null else pathDraft.isNotBlank()
+        // 只填名字，位置就是当前文件夹。
+        var pathDraft by remember { mutableStateOf("note.md") }
+        val nameOk = safeFileName(pathDraft) != null
         var bodyDraft by remember { mutableStateOf("# 笔记\n") }
         var isCreating by remember { mutableStateOf(false) }
         var creationFailed by remember { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { if (!isCreating) showNewFileDialog = false },
-            title = { Text(if (activeTab == WorkspaceTab.FILES) "新建工作区文件" else "新建记忆文件") },
+            title = { Text("新建工作区文件") },
             text = {
                 DalappDialogBody {
                     OutlinedTextField(
                         value = pathDraft,
                         onValueChange = { pathDraft = it; creationFailed = false },
-                        label = { Text(if (inFiles) "文件名" else "路径") },
+                        label = { Text("文件名") },
                         supportingText = {
                             Text(
-                                when {
-                                    inFiles && !nameOk -> "名字不能为空，也不能包含 / 或 \\"
-                                    inFiles -> "将建在 ${currentDir.ifBlank { "工作区根目录" }}"
-                                    else -> "可以包含子文件夹，例如 notes/memo.md"
-                                },
+                                if (!nameOk) "名字不能为空，也不能包含 / 或 \\"
+                                else "将建在 ${currentDir.ifBlank { "工作区根目录" }}",
                             )
                         },
-                        isError = inFiles && !nameOk,
+                        isError = !nameOk,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -935,14 +785,10 @@ internal fun WorkspaceContent(
                     onClick = {
                         if (!isCreating) {
                             isCreating = true
-                            val path = if (inFiles) childPath(currentDir, pathDraft.trim()) else pathDraft
+                            val path = childPath(currentDir, pathDraft.trim())
                             val body = bodyDraft
                             scope.launch {
-                                val created = if (activeTab == WorkspaceTab.FILES) {
-                                    saveFile(path, body, null)
-                                } else {
-                                    saveMemory(path, body, null)
-                                }
+                                val created = saveFile(path, body, null)
                                 isCreating = false
                                 creationFailed = !created
                                 if (created) {
@@ -1066,7 +912,6 @@ internal fun WorkspaceContent(
             title = { Text("确认删除") },
             text = {
                 Text(when {
-                    target is WorkspaceRemoval.Memory -> "删除 $memoryAssistantName 的记忆 ${target.path}？稍后可点「撤销」。"
                     isDirectory -> "删除空文件夹 ${target.path}？稍后可点「撤销」。"
                     else -> "删除 ${target.path}？稍后可点「撤销」。"
                 })

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="notification_reply_setting">在通知中直接回复</string>
-    <string name="notification_reply_setting_note">需要开启任务通知和系统通知权限。当前选中的手机助手可快捷发送时，任务完成通知会提供回复入口；否则可打开原会话。</string>
+    <string name="notification_reply_setting_note">需要开启任务通知和系统通知权限。当前选中的手机好友可快捷发送时，任务完成通知会提供回复入口；否则可打开原会话。</string>
     <string name="notification_reply_action">回复</string>
     <string name="notification_reply_open">打开原会话</string>
     <string name="notification_reply_retained">未发送，已暂存输入。请打开原会话继续。</string>

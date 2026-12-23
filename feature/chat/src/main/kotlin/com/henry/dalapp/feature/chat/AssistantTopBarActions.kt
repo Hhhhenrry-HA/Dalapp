@@ -2,7 +2,14 @@ package com.henry.dalapp.feature.chat
 
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
@@ -39,16 +46,14 @@ import com.henry.dalapp.ui.components.DalappSpacing
 
 /** The same affordances for every assistant. Availability comes from the owner of the action. */
 internal class AssistantTopBarActions(
-    val onEdit: (() -> Unit)? = null,
-    val onMemory: (() -> Unit)? = null,
     val onTasks: (() -> Unit)? = null,
     val onSearch: (() -> Unit)? = null,
     val onRefresh: (() -> Unit)? = null,
     val onDelete: (() -> Unit)? = null,
     val onProfile: (() -> Unit)? = null,
     val settings: ChatQuickSettings? = null,
-    val onContext: (() -> Unit)? = null,
-    val remote: Boolean = false,
+    /** Why a supported action is unavailable right now. Without one, a missing action is not offered here. */
+    @StringRes val unavailable: Int? = null,
 )
 
 internal class ChatQuickSettings(
@@ -116,60 +121,98 @@ internal fun AssistantTopBarRight(
     Box {
         var open by remember { mutableStateOf(false) }
         IconButton(onClick = { settings?.leaveEditing?.invoke(); open = true }, modifier = Modifier.size(target)) {
+            // The dot repeats the persistent tag beside the name; the menu row below explains it.
             BadgedBox(badge = { if (settings?.approvalMode == ApprovalMode.AUTO) Badge() }) {
-                Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.assistant_menu_title))
+                Icon(Icons.Rounded.MoreVert, contentDescription = if (settings?.approvalMode == ApprovalMode.AUTO)
+                    stringResource(R.string.assistant_menu_full, ApprovalMode.AUTO.labelZh) else stringResource(R.string.assistant_menu_title))
             }
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             val dismiss = { open = false }
+            val reason = actions.unavailable?.let { stringResource(it) }
             if (settings != null) {
-                SettingsMenuItem(if (model == null) stringResource(R.string.composer_choose_model) else
-                    stringResource(R.string.chat_menu_model_value, model.name), settings.onModel, dismiss)
-                if (model?.supportsReasoning == true) SettingsMenuItem(
+                MenuEntry(if (model == null) stringResource(R.string.composer_choose_model) else
+                    stringResource(R.string.chat_menu_model_value, model.name), settings.onModel, dismiss, reason)
+                if (model?.supportsReasoning == true) MenuEntry(
                     stringResource(R.string.composer_reasoning_level, model.reasoning.labelZh),
-                    if (settings.onReasoning != null) ({ reasoning = true }) else null, dismiss)
-                SettingsMenuItem(stringResource(R.string.chat_menu_approval_value, settings.approvalMode.labelZh),
+                    if (settings.onReasoning != null) ({ reasoning = true }) else null, dismiss, reason)
+                val full = settings.approvalMode == ApprovalMode.AUTO
+                MenuEntry(stringResource(R.string.chat_menu_approval_value, settings.approvalMode.labelZh),
                     settings.onApproval?.let { change ->
                         { if (settings.approvalMode == ApprovalMode.ASK) automatic = true else change() }
-                    }, dismiss)
+                    }, dismiss, reason, detail = settings.approvalMode.descZh, alert = full, badge = full)
                 HorizontalDivider()
             }
-            actions.onContext?.let { AssistantMenuItem(R.string.chat_context_settings, it, dismiss) }
-            actions.onProfile?.let { AssistantMenuItem(R.string.chat_profile, it, dismiss) }
-            AssistantMenuItem(R.string.assistant_menu_edit, actions.onEdit, dismiss, hideIfAbsent = !actions.remote)
-            AssistantMenuItem(R.string.assistant_menu_memory, actions.onMemory, dismiss, hideIfAbsent = !actions.remote)
-            AssistantMenuItem(R.string.assistant_menu_tasks, actions.onTasks, dismiss, hideIfAbsent = !actions.remote)
-            AssistantMenuItem(R.string.assistant_menu_search, actions.onSearch, dismiss, hideIfAbsent = !actions.remote)
-            AssistantMenuItem(R.string.communication_title, onCommunications, dismiss)
-            actions.onRefresh?.let { AssistantMenuItem(R.string.assistant_menu_refresh, it, dismiss) }
-            AssistantMenuItem(R.string.assistant_menu_delete, actions.onDelete, dismiss, destructive = true, hideIfAbsent = !actions.remote)
+            actions.onProfile?.let { MenuEntry(stringResource(R.string.chat_profile), it, dismiss) }
+            MenuEntry(stringResource(R.string.assistant_menu_tasks), actions.onTasks, dismiss, reason)
+            MenuEntry(stringResource(R.string.assistant_menu_search), actions.onSearch, dismiss, reason)
+            onCommunications?.let { MenuEntry(stringResource(R.string.communication_title), it, dismiss) }
+            actions.onRefresh?.let { MenuEntry(stringResource(R.string.assistant_menu_refresh), it, dismiss) }
+            MenuEntry(stringResource(R.string.assistant_menu_delete), actions.onDelete, dismiss, reason, alert = true)
         }
     }
 }
 
+/**
+ * An action that is supported but unavailable stays visible, disabled, with [unavailable] saying why.
+ * An action with neither a handler nor a reason does not apply to this chat and is not shown.
+ */
 @Composable
-private fun SettingsMenuItem(label: String, action: (() -> Unit)?, dismiss: () -> Unit) {
-    DropdownMenuItem(text = { Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-        enabled = action != null, onClick = { dismiss(); action?.invoke() })
-}
-
-@Composable
-private fun AssistantMenuItem(
-    @StringRes label: Int,
+private fun MenuEntry(
+    label: String,
     action: (() -> Unit)?,
     dismiss: () -> Unit,
-    destructive: Boolean = false,
-    hideIfAbsent: Boolean = false,
+    unavailable: String? = null,
+    detail: String? = null,
+    alert: Boolean = false,
+    badge: Boolean = false,
 ) {
-    if (hideIfAbsent && action == null) return
+    if (action == null && unavailable == null) return
+    val colors = MaterialTheme.colorScheme
     DropdownMenuItem(
         text = {
-            if (destructive && action != null) Text(stringResource(label), color = MaterialTheme.colorScheme.error)
-            else Text(stringResource(label))
+            Column(Modifier.widthIn(max = 280.dp)) {
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (badge) Badge()
+                    Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        color = if (alert && action != null) colors.error else Color.Unspecified)
+                }
+                val note = if (action == null) unavailable else detail
+                if (note != null) Text(note, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
         },
         onClick = { dismiss(); action?.invoke() },
         enabled = action != null,
     )
+}
+
+/** Persistent reminder beside the name while the assistant runs without per-step confirmation. */
+@Composable
+internal fun FullPermissionTag(actions: AssistantTopBarActions? = null) {
+    var show by remember { mutableStateOf(false) }
+    val settings = actions?.settings
+    val modifier = if (settings == null) Modifier else Modifier.clickable(role = androidx.compose.ui.semantics.Role.Button) { show = true }
+    if (show && settings != null) AlertDialog(
+        onDismissRequest = { show = false },
+        title = { Text(ApprovalMode.AUTO.labelZh) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(settings.automaticDescription))
+                settings.automaticWarning?.let { Text(stringResource(it)) }
+                if (settings.onApproval == null) actions.unavailable?.let { Text(stringResource(it)) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = settings.onApproval != null, onClick = {
+                show = false
+                settings.onApproval?.invoke()
+            }) { Text(stringResource(R.string.assistant_permission_off, ApprovalMode.AUTO.labelZh)) }
+        },
+        dismissButton = { TextButton(onClick = { show = false }) { Text(stringResource(R.string.context_cancel)) } },
+    )
+    Text(ApprovalMode.AUTO.labelZh, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onError,
+        maxLines = 1, modifier = modifier.background(MaterialTheme.colorScheme.error, RoundedCornerShape(6.dp))
+            .padding(horizontal = 6.dp, vertical = 1.dp))
 }
 
 @Composable

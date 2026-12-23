@@ -72,9 +72,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.henry.dalapp.ui.components.DalappIconButton
 import com.henry.dalapp.ui.components.DalappSpacing
+import com.henry.dalapp.ui.components.DocumentPage
 import com.henry.dalapp.ui.components.SubPageScaffold
 import com.henry.dalapp.ui.components.dalappPageWidth
-import com.henry.dalapp.ui.markdown.MarkdownText
 
 /** [draft] 是导入文件得到的未保存内容；[original] 为空表示新建。 */
 private class SkillEditSession(val original: SkillDocument?, val draft: SkillDocument? = null)
@@ -154,18 +154,17 @@ internal fun SkillsContent(
         }
     }
     val viewed = skills.firstOrNull { it.id == viewing }
-    if (viewed != null) {
-        SubPageScaffold(title = viewed.name, onBack = { viewing = null }) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding).dalappPageWidth().verticalScroll(rememberScrollState())
-                .padding(DalappSpacing.Page), verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
-                Text(stringResource(R.string.hosted_skills_phone_preview), style = MaterialTheme.typography.bodySmall)
-                MarkdownText(viewed.body, Modifier.fillMaxWidth())
-            }
-        }
-        BackHandler { viewing = null }
+    val opened = editor
+    if (viewed != null && opened == null) {
+        DocumentPage(
+            title = viewed.name, text = viewed.body, onBack = { viewing = null }, onSave = null, failure = "",
+            subtitle = if (hosted != null) stringResource(R.string.hosted_skills_phone_preview) else viewed.description.ifBlank { null },
+            readActions = if (hosted == null && onSaveSkill != null) ({
+                TextButton(enabled = !isMutating, onClick = { editor = SkillEditSession(viewed) }) { Text(stringResource(R.string.skills_edit)) }
+            }) else null,
+        )
         return
     }
-    val opened = editor
     if (opened != null && onSaveSkill != null) {
         key(opened) {
             SkillEditor(
@@ -243,7 +242,7 @@ internal fun SkillsContent(
                     checked = status?.shared ?: skill.enabled,
                     switchLabel = stringResource(if (hosted == null) R.string.skills_enable_switch else R.string.hosted_skills_share_switch, skill.name),
                     enabled = !isMutating,
-                    onOpen = { if (hosted == null) editor = SkillEditSession(skill) else viewing = skill.id },
+                    onOpen = { viewing = skill.id },
                     onToggle = if (hosted?.canChange == false) null else ({ onToggleSkill(skill, it) }),
                     onDelete = onDeleteSkill?.let { { deleting = skill } },
                 )
@@ -350,10 +349,8 @@ private fun SkillEditor(
     val id = customId ?: suggestSkillId(name, takenIds)
     var description by remember { mutableStateOf(start?.description.orEmpty()) }
     var body by remember { mutableStateOf(TextFieldValue(start?.body.orEmpty())) }
-    var preview by remember { mutableStateOf(false) }
     var confirmDiscard by remember { mutableStateOf(false) }
     val editorScroll = rememberScrollState()
-    val previewScroll = rememberScrollState()
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val focusManager = LocalFocusManager.current
     // 自动生成的标识只是名称的派生值，不单独算作修改；导入的草稿本身就是未保存内容。
@@ -364,7 +361,6 @@ private fun SkillEditor(
         when {
             isSaving -> Unit
             imeVisible -> focusManager.clearFocus()
-            preview -> preview = false
             dirty -> confirmDiscard = true
             else -> onClose()
         }
@@ -375,9 +371,6 @@ private fun SkillEditor(
         title = stringResource(if (original == null) R.string.skills_create else R.string.skills_edit),
         onBack = back,
         actions = {
-            TextButton(onClick = { focusManager.clearFocus(); preview = !preview }) {
-                Text(stringResource(if (preview) R.string.skills_back_to_edit else R.string.skills_preview))
-            }
             TextButton(
                 enabled = canSave,
                 onClick = {
@@ -389,16 +382,9 @@ private fun SkillEditor(
     ) { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding().dalappPageWidth()
-                .verticalScroll(if (preview) previewScroll else editorScroll).padding(DalappSpacing.Page),
+                .verticalScroll(editorScroll).padding(DalappSpacing.Page),
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
-            if (preview) {
-                if (name.isNotBlank()) Text(name, style = MaterialTheme.typography.headlineSmall)
-                if (description.isNotBlank()) Text(description, style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (body.text.isBlank()) Text(stringResource(R.string.skills_empty_preview))
-                else MarkdownText(body.text, Modifier.fillMaxWidth())
-            } else {
                 OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(),
                     label = { Text(stringResource(R.string.skills_name)) }, singleLine = true, readOnly = isSaving)
                 if (editingId) {
@@ -422,7 +408,6 @@ private fun SkillEditor(
                 OutlinedTextField(body, { body = it }, Modifier.fillMaxWidth(),
                     label = { Text(stringResource(R.string.skills_body)) }, minLines = 10, readOnly = isSaving,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace))
-            }
         }
     }
     if (confirmDiscard) {

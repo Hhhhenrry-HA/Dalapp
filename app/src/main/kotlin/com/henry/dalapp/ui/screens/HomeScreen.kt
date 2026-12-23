@@ -144,12 +144,7 @@ private fun Directory(
                 ChatAvatar(row.key, row.target.displayName, Modifier.size(46.dp))
                 Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
                     PrimaryName(row.target.displayName)
-                    val connection = row.connection
-                    val info = when {
-                        row.group -> stringResource(R.string.home_group_count, row.members)
-                        connection != null -> stringResource(R.string.inbox_search_target_label, row.target.device, stringResource(connection.label))
-                        else -> row.target.device
-                    }
+                    val info = if (row.group) stringResource(R.string.home_group_count, row.members) else row.target.device
                     Text(info, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }

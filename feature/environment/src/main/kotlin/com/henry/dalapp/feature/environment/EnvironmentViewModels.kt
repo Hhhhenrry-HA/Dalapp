@@ -10,7 +10,6 @@ import com.henry.dalapp.session.ChatSession
 import com.henry.dalapp.session.ExecutionEnvironments
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.DalappRepository
-import com.henry.dalapp.storage.MemoryDocEntity
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -48,7 +47,7 @@ class EnvironmentsViewModel(
     private suspend fun changeSsh(change: suspend () -> Boolean): Boolean {
         try {
             if (!change()) {
-                messages.toast("助手正在使用这台服务器，请先停止相关任务或等待任务结束。")
+                messages.toast("有好友正在使用这台服务器，请先停止相关任务或等待任务结束。")
                 return false
             }
             return true
@@ -220,7 +219,6 @@ internal class AssistantFiles(
     private val workspace: LocalDirectoryWorkspace,
 ) {
     val status = workspace.status
-    fun memories() = repo.observeMemories(owner)
 
     private val root: File get() = File(workspace.status.rootPath).canonicalFile
 
@@ -310,20 +308,6 @@ internal class AssistantFiles(
                 true
             }
         }
-
-    internal suspend fun saveMemory(path: String, content: String, original: String?): Boolean = workspaceResult(false) {
-        if (repo.workspaceFor(owner) !== workspace || path.isBlank() || !repo.memoryFor(owner).saveIfCurrent(path, content, original)) {
-            return@workspaceResult false
-        }
-        messages.toast("已保存记忆文件")
-        true
-    }
-
-    internal suspend fun deleteMemory(expected: MemoryDocEntity): Boolean = workspaceResult(false) {
-        if (repo.workspaceFor(owner) !== workspace || !repo.memoryFor(owner).deleteIfCurrent(expected)) return@workspaceResult false
-        messages.toast("已删除记忆文件")
-        true
-    }
 
     private inline fun <T> workspaceResult(fallback: T, operation: () -> T): T = try {
         operation()

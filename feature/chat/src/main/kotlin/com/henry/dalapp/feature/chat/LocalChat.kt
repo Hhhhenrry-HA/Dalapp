@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.designsystem.R as DesignR
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -200,7 +201,7 @@ class LocalChat(
     private val scope = CoroutineScope(appScope.coroutineContext + Dispatchers.Main.immediate)
 
     internal val systemDraftInbox = SystemDraftInbox()
-    val groups = GroupChat(scope, repo, fleet, generation, host, messages, attachmentImporter, systemDraftInbox,
+    val groups = GroupChat(scope, application.resources, repo, fleet, generation, host, messages, attachmentImporter, systemDraftInbox,
         ::runGroupMember, ::inspectGroupMember)
     private val settings = settingsState.settings
     private val activeConvId = session.activeConversationId
@@ -285,6 +286,11 @@ class LocalChat(
     private val runs = MutableStateFlow<Map<String, ChatRun>>(emptyMap())
     private val translatingId = MutableStateFlow<String?>(null)
     private fun busy(id: String) = id in deleting || id in runs.value || generation.isBusy(id)
+    private fun replyingNotice(id: String) {
+        val name = session.conversations.value.firstOrNull { it.id == id }?.title
+        messages.toast(if (name.isNullOrBlank()) application.getString(DesignR.string.status_busy)
+            else application.getString(DesignR.string.status_busy_named, name))
+    }
     private fun cannotDelete(id: String) = busy(id) || runs.value.values.any { it.delegation?.ownerId == id }
 
     private fun register(run: ChatRun) {
@@ -518,7 +524,7 @@ class LocalChat(
 
     fun deleteConversation(id: String, onDeleted: () -> Unit) {
         if (cannotDelete(id)) {
-            messages.toast("请等当前操作完成，或先回到对话停止生成")
+            messages.toast("请等当前操作完成，或先回到对话停止回复")
             return
         }
         val draft = editors[id]
@@ -565,7 +571,7 @@ class LocalChat(
 
     fun selectPresetForCurrent(preset: ModelPreset) {
         val owner = currentState()?.currentConversation?.takeIf { it.isAssistant }?.id ?: return
-        if (busy(owner)) return messages.toast("请在这位助手空闲时切换模型。")
+        if (busy(owner)) return replyingNotice(owner)
         scope.launch {
             try { session.selectPreset(preset, owner) }
             catch (e: CancellationException) { throw e }
@@ -578,7 +584,7 @@ class LocalChat(
     fun setReasoningLevel(level: ReasoningLevel) {
         val state = currentState() ?: return
         val convId = state.currentConversation?.takeIf { it.isAssistant }?.id ?: return
-        val release = generation.tryAcquireChatOperation(convId) ?: return messages.toast("请在这位助手空闲时调整思考强度。")
+        val release = generation.tryAcquireChatOperation(convId) ?: return replyingNotice(convId)
         scope.launch {
             try { repo.updateConversation(convId) { it.copy(reasoningLevel = level) } }
             catch (e: CancellationException) { throw e }
@@ -590,7 +596,7 @@ class LocalChat(
     fun toggleApprovalMode() {
         val state = currentState() ?: return
         val id = state.currentConversation?.takeIf { it.isAssistant }?.id ?: return
-        val release = generation.tryAcquireChatOperation(id) ?: return messages.toast("请先停止当前任务或等待它结束，再更改审批模式。")
+        val release = generation.tryAcquireChatOperation(id) ?: return replyingNotice(id)
         val next = if (state.activeApprovalMode == ApprovalMode.ASK) ApprovalMode.AUTO else ApprovalMode.ASK
         scope.launch {
             try {
@@ -734,7 +740,7 @@ class LocalChat(
         val owner = state.currentConversation?.takeIf { it.isAssistant }?.id ?: return null
         if (owner != draft.owner || draft.saving || draft.imports != 0) return null
         if (busy(owner)) {
-            messages.toast("这位助手正在处理任务，请稍后再发送。")
+            replyingNotice(owner)
             return null
         }
         val preset = state.activePreset
@@ -745,7 +751,7 @@ class LocalChat(
 
         // Freeze what the user saw before the foreground service, checkpoint or approval can suspend.
         if (state.workspaceStatus == null || state.workspaceStatus != repo.workspaceStatusFor(state.currentConversation)) {
-            draft.error = "这位助手的工作区不可用，请重新打开助手。"
+            draft.error = "这位好友的工作区不可用，请重新打开聊天。"
             return null
         }
         val env = environments.forTurn(owner)
@@ -854,7 +860,7 @@ class LocalChat(
             try {
                 repo.deleteMessage(convId, messageId)
             } catch (_: DalappRepository.HandoffInProgress) {
-                messages.toast("委托还在进行，请先等待完成或停止接手助手的工作。")
+                messages.toast("委托还在进行，请先等待完成或停止对方的工作。")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -876,7 +882,7 @@ class LocalChat(
         val spec = task.spec
         val assistantId = spec.assistantId
         if (assistantId == null || repo.getConversation(assistantId)?.isAssistant != true) {
-            return TaskResult.failure("原助手已删除，请编辑任务并重新选择助手。")
+            return TaskResult.failure("原好友已删除，请编辑任务并重新选择好友。")
         }
         val presets = repo.getProviderProfiles().flatMap { it.toPresets() }
         val preset = presets.firstOrNull { it.id == spec.presetId && it.model.isNotBlank() }
@@ -1220,7 +1226,7 @@ class LocalChat(
                     val presets = profiles.flatMap { it.toPresets() }
                     val preset = target.resolvePreset(presets, current.defaultPresetId)
                     if (preset == null || preset.model.isBlank()) {
-                        endHandoff(item, DelegationStatus.FAILED, "接手助手的模型不可用，请先选择模型。")
+                        endHandoff(item, DelegationStatus.FAILED, "${item.targetName} 的模型不可用，请先选择模型。")
                         return@run
                     }
                     // Delegation conveys the instruction, never the issuer's directory or device grants.
@@ -1245,7 +1251,7 @@ class LocalChat(
                 else endHandoff(item, DelegationStatus.INTERRUPTED, "委托中断，请核对进度，操作不会自动重做。")
                 throw e
             } catch (_: Exception) {
-                endHandoff(item, DelegationStatus.FAILED, "委托未完成，请检查接手助手的通讯记录与设置。")
+                endHandoff(item, DelegationStatus.FAILED, "委托未完成，请检查 ${item.targetName} 的通讯记录与设置。")
             } finally {
                 unregister(turn)
                 handoff.release()
@@ -1257,7 +1263,7 @@ class LocalChat(
                                    images: List<MessageAttachment> = emptyList()) {
         withContext(NonCancellable) {
             try { repo.delegations.finish(item.id, status, detail, images) }
-            catch (_: Exception) { messages.error("未能保存委托结果，请打开接手助手的通讯记录查看最新回复。") }
+            catch (_: Exception) { messages.error("未能保存委托结果，请打开 ${item.targetName} 的通讯记录查看最新回复。") }
         }
     }
 
@@ -1323,7 +1329,7 @@ class LocalChat(
                             val profiles = repo.getProviderProfiles()
                             val preset = assistant.resolvePreset(profiles.flatMap { it.toPresets() }, current.defaultPresetId)
                             if (preset == null || preset.model.isBlank()) {
-                                messages.toast("委托结果已保留；请为发起助手选择模型后手动继续。")
+                                messages.toast("委托结果已保留；请为发起委托的好友选择模型后手动继续。")
                                 return@run
                             }
                             val env = environments.forStoredTurn(owner, null)
@@ -1332,7 +1338,7 @@ class LocalChat(
                                 val actual = delegationExecution(preset, summary, assistant.reasoningLevel, assistant.approvalMode, env, current)
                                 val storedMcp = repo.observeMcpServers().first().filter { it.enabled }.sortedBy { it.id }
                                 if (actual != pending.execution || storedMcp != actual.mcp) {
-                                    messages.toast("助手的模型、工作区或权限已更改；委托结果已保留，请手动继续。")
+                                    messages.toast("好友的模型、工作区或权限已更改；委托结果已保留，请手动继续。")
                                     return@run
                                 }
                                 val compression = compressionRun(turn, current, preset.copy(reasoningLevel = assistant.reasoningLevel), profiles)
@@ -1344,7 +1350,7 @@ class LocalChat(
                                     withContext(NonCancellable) { admitted = repo.startDelegationContinuation(assistant, results, originalQuestionId) }
                                     currentCoroutineContext().ensureActive()
                                     if (!admitted) {
-                                        messages.toast("发起助手的对话已变更；委托结果已保留，请打开对话继续。")
+                                        messages.toast("原对话已变更；委托结果已保留，请打开对话继续。")
                                         return@run
                                     }
                                     runAgent(turn, preset, assistant.reasoningLevel, assistant.approvalMode, env, compression, current.deliverResponse, emptyList())
@@ -1356,7 +1362,7 @@ class LocalChat(
                     } finally { unregister(turn) }
                 } finally { release() }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { messages.toast("未能继续处理委托，请在发起助手的对话查看结果。") }
+            catch (_: Exception) { messages.toast("未能继续处理委托，请在原对话查看结果。") }
             finally { removeContinuation(owner, origin.runId) }
         }
         waitingContinuations.getOrPut(owner) { mutableMapOf() }[origin.runId] = group
@@ -1422,7 +1428,7 @@ class LocalChat(
                 } else null
                 val requiredExecution = turn.continuation?.execution
                 if (requiredExecution != null && requiredExecution != execution) {
-                    messages.toast("助手的模型、工作区或权限已更改；委托结果已保留，请手动继续。")
+                    messages.toast("好友的模型、工作区或权限已更改；委托结果已保留，请手动继续。")
                     return@coroutineScope
                 }
                 val currentAttachments = baseHistory.lastOrNull()?.takeIf { it.role == MessageRole.USER }?.attachments.orEmpty()
@@ -1591,7 +1597,7 @@ class LocalChat(
                             val uncertain = produced.any { it.toolStatus == com.henry.dalapp.agent.ToolOutcomeStatus.UNCONFIRMED }
                             when {
                                 uncertain -> endHandoff(item, DelegationStatus.INTERRUPTED, "有操作未收到回执，请核对结果。")
-                                answer.isBlank() && images.isEmpty() -> endHandoff(item, DelegationStatus.FAILED, "未收到文字结论，请查看接手助手的通讯记录。")
+                                answer.isBlank() && images.isEmpty() -> endHandoff(item, DelegationStatus.FAILED, "未收到文字结论，请查看 ${item.targetName} 的通讯记录。")
                                 else -> endHandoff(item, DelegationStatus.SUCCEEDED, answer, images)
                             }
                         }
@@ -1624,7 +1630,7 @@ class LocalChat(
                             else "回复已停止，已执行的操作不会撤销。"))
                         if (regenerationHistory != null) messages.toast("已停止重答，保留了原回答。")
                     } catch (storageError: Exception) {
-                        editor(turn.id).error = "已停止生成，部分回复未能保存。"
+                        editor(turn.id).error = "已停止回复，部分回复未能保存。"
                     }
                 }
                 throw e
@@ -1634,7 +1640,7 @@ class LocalChat(
                 val uncertain = unfinished?.unconfirmed == true
                 turn.delegation?.let {
                     if (uncertain) endHandoff(it, DelegationStatus.INTERRUPTED, "有操作未收到回执，请核对结果。")
-                    else endHandoff(it, DelegationStatus.FAILED, "未能完成委托，请打开接手助手的通讯记录查看详情。")
+                    else endHandoff(it, DelegationStatus.FAILED, "未能完成委托，请打开 ${it.targetName} 的通讯记录查看详情。")
                 }
                 try {
                     val marker = if (scheduled != null) null else (e as? CompactionFailure)?.marker
@@ -1657,7 +1663,7 @@ class LocalChat(
                 runningTools.value = null
                 plan.finish()
                 turn.handoff?.let { pending ->
-                    try { endHandoff(pending.item, DelegationStatus.INTERRUPTED, "交接中断，接手助手未开始执行。") }
+                    try { endHandoff(pending.item, DelegationStatus.INTERRUPTED, "交接中断，${pending.item.targetName} 未开始执行。") }
                     finally { pending.release(); turn.handoff = null }
                 }
             }
@@ -1672,7 +1678,7 @@ class LocalChat(
             error is com.henry.dalapp.agent.IncompleteToolWork -> error.detail
             error is CompactionFailure -> error.reason
             error is com.henry.dalapp.agent.ModelInputTooLarge -> error.message.orEmpty()
-            error is DalappRepository.HistoryChanged -> "压缩期间对话有变化，已停止生成。请核对后重试。"
+            error is DalappRepository.HistoryChanged -> "压缩期间对话有变化，已停止回复。请核对后重试。"
             error is InterruptedReply -> "${error.issue.label}。请从当前进度继续。"
             code == 401 || code == 403 -> "模型服务未授权访问，请检查密钥和模型权限（$code）。"
             failure?.retryable == true && waitMs != null && waitMs > MODEL_RETRY_MAX_WAIT_MS ->

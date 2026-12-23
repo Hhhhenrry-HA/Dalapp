@@ -397,6 +397,39 @@ class ServerEngineTest {
         assertTrue(request.tools.isEmpty())
     }
 
+    @Test fun `cancelled phone subscription leaves the accepted run to finish exactly once`() = runTest {
+        val finish = CompletableDeferred<Unit>()
+        var calls = 0
+        val engine = ServerEngine(open(), backgroundScope, fake { request ->
+            calls++
+            finish.await()
+            response(request, "answer")
+        })
+        val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "测试", modelId = model.id)
+        assertTrue(engine.request(create).ok)
+        val send = create.copy(action = "send", runId = uuid(), text = "hello")
+        assertTrue(engine.request(send).ok)
+        runCurrent()
+        val read = create.copy(action = "chat")
+        val snapshot = engine.request(read)
+        assertEquals(send.runId, snapshot.assistants.single().active?.id)
+        val subscription = async(start = CoroutineStart.UNDISPATCHED) {
+            engine.request(read.copy(after = snapshot.lastSequence, changeToken = snapshot.changeToken,
+                waitMillis = HostWire.MAX_WAIT_MILLIS))
+        }
+        assertFalse(subscription.isCompleted)
+        subscription.cancelAndJoin()
+        finish.complete(Unit)
+        runCurrent()
+        val receipt = checkNotNull(engine.request(create.copy(action = "run", runId = send.runId)).run)
+        assertEquals(send.runId, receipt.id)
+        assertEquals("SUCCEEDED", receipt.status)
+        val tail = engine.request(read.copy(after = snapshot.lastSequence))
+        assertNull(tail.assistants.single().active)
+        assertEquals("answer", tail.messages.single().content)
+        assertEquals(1, calls)
+    }
+
     @Test fun `subscription releases control and reconnect returns only committed rows`() = runTest {
         val started = CompletableDeferred<Unit>()
         val releaseStop = CompletableDeferred<Unit>()

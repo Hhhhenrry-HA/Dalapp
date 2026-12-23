@@ -13,7 +13,6 @@ import com.henry.dalapp.agent.GroupThread
 import com.henry.dalapp.agent.chatPreview
 import com.henry.dalapp.agent.groupConversation
 import com.henry.dalapp.feature.chat.AssistantActivity
-import com.henry.dalapp.feature.chat.AssistantPresence
 import com.henry.dalapp.feature.chat.GroupActivity
 import com.henry.dalapp.feature.chat.LocalChat
 import com.henry.dalapp.feature.chat.SystemDestination
@@ -44,7 +43,6 @@ internal data class InboxRow(
     val draft: InboxDraft? = null,
     val phase: GenerationPhase? = null,
     val reconnect: Boolean = false,
-    val connection: AssistantPresence? = null,
     val journal: String? = null,
     val task: InboxTaskReceipt? = null,
     val hostedTask: HostTaskReceipt? = null,
@@ -245,13 +243,6 @@ internal fun rememberInbox(
             val (device, assistant) = remote[id] ?: (null to null)
             val local = runs[id]?.takeIf { target.phone }
             val group = groupRuns[id.removePrefix("group:")].takeIf { target.destination == SystemDestination.GROUP }
-            val connection = when {
-                device == null -> null
-                device.outdated -> AssistantPresence.UPGRADE
-                !device.online && device.connectionChecked -> AssistantPresence.OFFLINE
-                !device.hasCurrentRoster -> AssistantPresence.CONNECTING
-                else -> null
-            }
             val preview = when (target.destination) {
                 SystemDestination.PHONE -> phone.value?.get(id)
                 SystemDestination.GROUP -> publicHeads.value?.get(id)
@@ -259,8 +250,8 @@ internal fun rememberInbox(
             }
             id to InboxRow(target, preview, presentation.forChat(id), drafts.value?.get(id),
                 inboxPhase(target.destination, local, group, device, assistant), group?.canReconnect == true,
-                connection, local?.conversationId?.takeIf { local.scheduled && it != id }, latest[id],
-                assistant?.latestTask, avatars.groups[id]?.size ?: 0, awaitingImport = id in pendingDrafts)
+                journal = local?.conversationId?.takeIf { local.scheduled && it != id }, task = latest[id],
+                hostedTask = assistant?.latestTask, members = avatars.groups[id]?.size ?: 0, awaitingImport = id in pendingDrafts)
         }
     }
 

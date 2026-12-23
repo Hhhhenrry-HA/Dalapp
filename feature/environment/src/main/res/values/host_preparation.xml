@@ -1,5 +1,5 @@
 <resources>
-    <string name="host_choose_server_for_install">选择一台已有的 SSH 服务器安装 Dalapp 后端，或先添加新服务器。创建助手的内容会保留。</string>
+    <string name="host_choose_server_for_install">选择一台已有的 SSH 服务器安装 Dalapp 后端，或先添加新服务器。添加好友的内容会保留。</string>
     <string name="host_choose_other_server">换一台服务器</string>
     <string name="host_edit_connection">修改 SSH 连接信息</string>
     <string name="host_space_insufficient">可用空间不足以同时保存安装包和解包后的后端。请清理空间或换一台服务器，App 不会自动删除文件。</string>
@@ -15,9 +15,9 @@
     <string name="host_stuck_no_admin">这个账户没有管理员权限，App 不能替你安装。请用有管理员权限的账户运行下面的命令，再点「重新检查环境」。</string>
     <string name="host_stuck_failed">App 没能自动装好剩下的组件。请登录服务器运行下面的命令，再点「重新检查环境」。</string>
     <string name="host_stuck_manual">App 不能自动处理这台服务器上的问题。请按上面列出的项目在服务器上处理，再点「重新检查环境」。</string>
-    <string name="host_ask_in_chat">去聊天里问助手</string>
-    <string name="host_choose_chat_assistant">问哪位助手？</string>
-    <string name="host_chat_prefill_note">会打开这位助手的聊天，并把问题填进输入框。发不发由你决定。</string>
+    <string name="host_ask_in_chat">去聊天里问好友</string>
+    <string name="host_choose_chat_assistant">问哪位好友？</string>
+    <string name="host_chat_prefill_note">会打开这位好友的聊天，并把问题填进输入框。发不发由你决定。</string>
     <string name="host_open_chat">去聊天</string>
     <string name="host_chat_question">我想在服务器「%1$s」上安装 Dalapp 后端，但检查没通过，该怎么处理？</string>
     <string name="host_chat_commands">App 建议运行的命令：</string>

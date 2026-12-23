@@ -169,7 +169,7 @@ fun McpServersScreen(
                                 Text(when {
                                     isLoading -> "正在获取工具…"
                                     server.id in discoveredTools -> "服务没有返回可用工具。请检查服务配置或访问权限。"
-                                    else -> "手机尚未获取工具。点「连接并刷新」后，手机助手才能使用。"
+                                    else -> "手机尚未获取工具。点「连接并刷新」后，手机好友才能使用。"
                                 }, style = MaterialTheme.typography.bodySmall)
                             }
                             if (tools.isNotEmpty()) {

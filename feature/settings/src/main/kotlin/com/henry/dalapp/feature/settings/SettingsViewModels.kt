@@ -113,7 +113,7 @@ class BackupViewModel(
                     val out = contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入所选位置")
                     out.use { repo.backupManager.export(it, includeSecrets, password) }
                 }
-                messages.toast("备份完成：${summary.conversations} 位助手、${summary.profiles} 个模型服务、${summary.attachments} 份附件")
+                messages.toast("备份完成：${summary.conversations} 位好友、${summary.profiles} 个模型服务、${summary.attachments} 份附件")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: BackupFormatException) {
@@ -140,7 +140,7 @@ class BackupViewModel(
                     // The codec closes the input before the repository begins the restore.
                     repo.backupManager.import(input, password, fleet::checkNewSkillId)
                 }
-                messages.toast("已恢复 ${summary.conversations} 位助手、${summary.profiles} 个模型服务")
+                messages.toast("已恢复 ${summary.conversations} 位好友、${summary.profiles} 个模型服务")
             } catch (e: CancellationException) {
                 throw e
             } catch (_: RestoreIncompleteException) {

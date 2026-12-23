@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.designsystem.R as DesignR
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -35,7 +36,6 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.storage.HostedModel
-import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.host.HostHistoryRequest
 import com.henry.dalapp.host.HostHistoryActions
 import com.henry.dalapp.host.HostContext
@@ -80,7 +80,7 @@ fun HostedChatScreen(
     onBack: () -> Unit,
     onOpenProviders: () -> Unit,
     onSearch: () -> Unit,
-    onWorkspace: () -> Unit, onMemory: () -> Unit, onSkills: () -> Unit, onSpeech: () -> Unit,
+    onWorkspace: () -> Unit, onSkills: () -> Unit, onSpeech: () -> Unit,
     onDeleted: () -> Unit,
     onOpenRecipient: (String) -> Unit,
     speech: ChatSpeech,
@@ -126,7 +126,7 @@ fun HostedChatScreen(
     val models = remember(device, profiles) { device.models(profiles) }
     val media: ChatMediaLoader = remember(session) { session::mediaFile }
     CompositionLocalProvider(LocalHostedMedia provides media) {
-        HostedContent(session, device, models, onBack, onOpenProviders, onSearch, onOpenRecipient, speech, onWorkspace, onMemory,
+        HostedContent(session, device, models, onBack, onOpenProviders, onSearch, onOpenRecipient, speech, onWorkspace,
             onSkills, onSpeech, systemDraft, onSystemDraftConsumed, unreadElsewhere, onReadThrough, onProfile,
             initialMessageId != null, taskReceipt)
     }
@@ -150,7 +150,7 @@ private class HostedSessions(private val app: android.content.Context) : ViewMod
 
 private data class HostedTranscript(val rows: List<AgentMessage>, val attachments: Set<String>)
 
-private enum class HostedDialog { MODEL, EDIT, TASKS, DELETE, RELEASE }
+private enum class HostedDialog { MODEL, TASKS, DELETE, RELEASE }
 private enum class HostedCommand(val wire: String) {
     COMPACT(HOST_COMPACT_ACTION), RESUBMIT(HostHistoryActions.RESUBMIT), REGENERATE(HostHistoryActions.REGENERATE), REMOVE(HostHistoryActions.DELETE),
     CLEAR(HostHistoryActions.CLEAR), CANCEL("cancelContinuations"), SEND("send"), APPROVE("approve"), STOP("stop"), UPDATE("update"), DELETE("delete");
@@ -200,9 +200,6 @@ private class HostedSession(
     fun removeAttachment(file: MessageAttachment) { if (editable) outbox.remove(file) }
     var dialog by mutableStateOf<HostedDialog?>(null)
         private set
-    var edit by mutableStateOf<HostedPersona?>(null)
-        private set
-    private var editBase: HostedPersona? = null
     var working by mutableStateOf(false)
         private set
     private fun currentOwner() = fleet.devices.value[key.sshId]?.let { device ->
@@ -226,6 +223,12 @@ private class HostedSession(
 
     val actionable get() = outbox.ready && verified && !working && !approvalInFlight && !deleted && pending == null
     val manageable get() = actionable && assistant?.let { it.active == null } == true
+    /** Why management is disabled while the chat is still usable; null when nothing is disabled or the chat is gone. */
+    val unavailable: Int? get() = when {
+        deleted || manageable -> null
+        !verified -> R.string.assistant_menu_offline
+        else -> R.string.assistant_menu_busy
+    }
 
     suspend fun observe() = coroutineScope {
         wake.tryReceive()
@@ -467,16 +470,9 @@ private class HostedSession(
         if (!editable || !currentOwner()) return DraftImportResult.Wait
         return outbox.appendShare(item)
     }
-    fun updateEdit(value: HostedPersona) { if (!working && pending == null) edit = value }
     fun show(which: HostedDialog) {
         when (which) {
             HostedDialog.MODEL -> if (deleted) return
-            HostedDialog.EDIT -> {
-                if (!manageable) return
-                val base = assistant?.persona() ?: return
-                editBase = base
-                edit = base
-            }
             HostedDialog.TASKS -> if (!actionable) return
             HostedDialog.DELETE -> if (!manageable) return
             HostedDialog.RELEASE -> {
@@ -495,7 +491,6 @@ private class HostedSession(
             dialogBeforeRelease = null
             return
         }
-        if (dialog == HostedDialog.EDIT) { edit = null; editBase = null }
         dialog = null
     }
 
@@ -562,14 +557,6 @@ private class HostedSession(
         val assistant = this.assistant ?: return
         if (!manageable || assistant.mode == mode) return
         update(assistant, assistant.persona(), assistant.modelId, mode)
-    }
-
-    fun saveEdits() {
-        val assistant = this.assistant ?: return
-        val value = edit ?: return
-        if (!manageable || !ResidentProfile.validEditedName(value.name, assistant.name)) return
-        if (assistant.persona() != editBase) { actionIssue = R.string.hosted_chat_edit_changed; return }
-        update(assistant, value, assistant.modelId, assistant.mode)
     }
 
     fun setReasoning(level: ReasoningLevel) {
@@ -847,8 +834,7 @@ private class HostedSession(
     }
 
     private fun closeAfterUpdate() {
-        if (dialog == HostedDialog.EDIT) { edit = null; editBase = null }
-        if (dialog == HostedDialog.EDIT || dialog == HostedDialog.MODEL) dialog = null
+        if (dialog == HostedDialog.MODEL) dialog = null
     }
 
     private fun disconnected(issue: Int) {
@@ -860,8 +846,6 @@ private class HostedSession(
     private fun markDeleted() {
         pages = HostedChatPages()
         outbox.retire()
-        edit = null
-        editBase = null
         pending = null
         dialog = null
         deleted = true
@@ -883,7 +867,7 @@ private fun readIssue(code: String) = when (code) {
 private fun actionFailure(code: String) = when (code) {
     "AUTH", "UNSUPPORTED", "OUTDATED" -> readIssue(code)
     "FILE_UNAVAILABLE", "FILE_LIMIT" -> R.string.host_upload_failed
-    "BUSY" -> R.string.hosted_chat_busy
+    "BUSY" -> DesignR.string.status_busy
     "DELEGATION_PENDING" -> R.string.context_clear_handoff
     "NO_COMPACTION" -> R.string.host_no_compaction
     "INVALID" -> R.string.hosted_chat_invalid
@@ -895,7 +879,7 @@ private fun actionFailure(code: String) = when (code) {
 @Composable
 private fun HostedContent(session: HostedSession, device: HostDevice, models: List<HostedModel>, onBack: () -> Unit,
     onProviders: () -> Unit, onSearch: () -> Unit, onOpenRecipient: (String) -> Unit, speech: ChatSpeech,
-    onWorkspace: () -> Unit, onMemory: () -> Unit, onSkills: () -> Unit, onSpeech: () -> Unit,
+    onWorkspace: () -> Unit, onSkills: () -> Unit, onSpeech: () -> Unit,
     systemDraft: SystemDraft?, onSystemDraftConsumed: (String) -> Unit,
     unreadElsewhere: Int, onReadThrough: (String) -> Unit, onProfile: (() -> Unit)?,
     locating: Boolean, taskReceipt: (@Composable (((com.henry.dalapp.host.HostTaskReceipt) -> Unit)?) -> Unit)?,
@@ -969,7 +953,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
             onDismiss = { contextOpen = false })
     }
     var showLogs by remember(session) { mutableStateOf(false) }
-    if (showLogs) key(session) { CommunicationsDialog(session::received, session::communication) { showLogs = false } }
+    if (showLogs) key(session) { CommunicationsDialog(session.assistant?.name.orEmpty(), session::received, session::communication) { showLogs = false } }
     val leaveEditing: () -> Unit = { focus.clearFocus(force = true); keyboard?.hide() }
     val onOpenTasks: (() -> Unit)? = if (session.actionable) ({ leaveEditing(); session.show(HostedDialog.TASKS) }) else null
     val openReceipt: ((com.henry.dalapp.host.HostTaskReceipt) -> Unit)? = if (session.actionable) ({ receipt ->
@@ -990,8 +974,6 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                 presence = presence,
                 onWorkspaceClick = onWorkspace, assistantKey = HostedId(session.key.serverId, session.key.assistantId).key,
                 assistantActions = AssistantTopBarActions(
-                    remote = true,
-                    onContext = { leaveEditing(); contextOpen = true },
                     onProfile = onProfile?.let { action -> { leaveEditing(); action() } },
                     settings = ChatQuickSettings(
                         model = model?.let { ComposerModel(it.name, null, it.supportsReasoning, reasoning) },
@@ -1003,8 +985,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                         automaticDescription = R.string.hosted_permission_confirm_text,
                         automaticWarning = R.string.hosted_schedule_grant_change,
                     ),
-                    onEdit = if (session.manageable) ({ session.show(HostedDialog.EDIT) }) else null,
-                    onMemory = onMemory, onTasks = onOpenTasks,
+                    unavailable = session.unavailable, onTasks = onOpenTasks,
                     onSearch = if (session.actionable) ({ leaveEditing(); onSearch() }) else null, onRefresh = session::refresh,
                     onDelete = if (session.manageable) ({ session.show(HostedDialog.DELETE) }) else null,
                 ),
@@ -1333,7 +1314,7 @@ private fun HostedDialogs(session: HostedSession, device: HostDevice, models: Li
                     if (issue != null && !device.outdated) ChatNotice(stringResource(issue), true)
                     if (session.pending != null || session.working) HostedPendingNotice(session)
                     if (models.isEmpty()) Text(stringResource(R.string.hosted_chat_models_empty))
-                    else if (assistant?.active != null && session.verified) Text(stringResource(R.string.hosted_chat_busy))
+                    else if (assistant?.active != null && session.verified) Text(stringResource(DesignR.string.status_busy_named, assistant.name))
                     else if (models.any { it.id != assistant?.modelId }) Text(stringResource(R.string.hosted_schedule_grant_change))
                     for (model in models) {
                         val selected = model.id == assistant?.modelId
@@ -1347,29 +1328,6 @@ private fun HostedDialogs(session: HostedSession, device: HostDevice, models: Li
             confirmButton = { TextButton(onClick = onProviders, enabled = !session.working) { Text(stringResource(R.string.hosted_chat_providers)) } },
             dismissButton = { TextButton(onClick = session::close, enabled = !session.working) { Text(stringResource(R.string.hosted_chat_close)) } },
         )
-        HostedDialog.EDIT -> session.edit?.let { edit ->
-            val validName = ResidentProfile.validEditedName(edit.name, assistant?.name)
-            AlertDialog(onDismissRequest = session::close, title = { Text(stringResource(R.string.hosted_chat_edit)) }, text = {
-                DalappDialogBody {
-                    val issue = session.actionIssue ?: session.connectionIssue
-                    if (issue != null) ChatNotice(stringResource(issue), true)
-                    if (session.pending != null || session.working) HostedPendingNotice(session)
-                    val enabled = !session.working && session.pending == null
-                    OutlinedTextField(edit.name, { session.updateEdit(edit.copy(name = it)) }, Modifier.fillMaxWidth(), singleLine = true,
-                        enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_assistant_name)) },
-                        isError = !validName, supportingText = if (validName) null else ({
-                            Text(stringResource(com.henry.dalapp.designsystem.R.string.assistant_name_limit,
-                                ResidentProfile.DISPLAY_NAME_UNITS / 2, ResidentProfile.DISPLAY_NAME_UNITS))
-                        }))
-                    OutlinedTextField(edit.identity, { session.updateEdit(edit.copy(identity = it)) }, Modifier.fillMaxWidth(), maxLines = 4,
-                        enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_identity)) })
-                    OutlinedTextField(edit.soul, { session.updateEdit(edit.copy(soul = it)) }, Modifier.fillMaxWidth(), maxLines = 5,
-                        enabled = enabled, label = { Text(stringResource(R.string.hosted_chat_soul)) })
-                }
-            }, confirmButton = { TextButton(onClick = session::saveEdits,
-                enabled = session.manageable && validName) { Text(stringResource(R.string.hosted_chat_save)) } },
-                dismissButton = cancel)
-        }
         HostedDialog.TASKS -> if (assistant != null) {
             val model = models.singleOrNull { it.id == assistant.modelId }
             HostedTasksDialog(assistant, device.name, model, session.actionable,

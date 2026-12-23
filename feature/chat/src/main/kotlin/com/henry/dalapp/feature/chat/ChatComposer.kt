@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.designsystem.R as DesignR
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
@@ -27,7 +28,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.constrainWidth
+import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ProviderType
@@ -113,7 +117,7 @@ internal fun ChatComposer(
                 }
             }
         }
-    }, leading = { target ->
+    }, hasContext = context != null, leading = { target ->
         ComposerMoreMenu(target, !saving && !isImportingAttachment, media.pickImages, media.pickFiles, media.takePhoto,
             onOpenSkills, media.voiceInput, onOpenSpeech)
     }, trailing = { target ->
@@ -123,10 +127,13 @@ internal fun ChatComposer(
     })
 }
 
+internal val ComposerPageGutter = 8.dp
+
 /** Status rows share the remaining space above the editor. They never measure before the send row. */
 @Composable
 internal fun ChatDock(
     notices: @Composable ColumnScope.() -> Unit,
+    editorOutset: Dp = DalappSpacing.Page - ComposerPageGutter,
     editor: @Composable () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -137,7 +144,13 @@ internal fun ChatDock(
         Column(Modifier.fillMaxWidth().heightIn(max = dock)) {
             Column(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 208.dp)
                 .verticalScroll(rememberScrollState()), content = notices)
-            Box(Modifier.fillMaxWidth().heightIn(max = composer)) { editor() }
+            // Expand only the editor into the unused page gutters; transcript and notices keep theirs.
+            Box(Modifier.fillMaxWidth().heightIn(max = composer).layout { measurable, constraints ->
+                val room = (DalappSpacing.ContentMaxWidth.roundToPx() - constraints.maxWidth).coerceAtLeast(0) / 2
+                val outset = editorOutset.roundToPx().coerceIn(0, room)
+                val child = measurable.measure(constraints.offset(horizontal = 2 * outset))
+                layout(constraints.constrainWidth(child.width), child.height) { child.placeRelative(-outset, 0) }
+            }) { editor() }
         }
     }
 }
@@ -146,6 +159,24 @@ internal fun ChatDock(
 internal fun editorLineLimit(available: Dp, line: Dp, expanded: Boolean): Int {
     val capacity = (available / line).toInt().coerceAtLeast(1)
     return if (expanded) capacity else capacity.coerceAtMost(10)
+}
+
+private val ComposerControlWidth = 40.dp
+private val ComposerFieldVerticalInset = 6.dp
+
+internal data class ComposerGeometry(val stacked: Boolean, val control: Dp, val before: Dp, val after: Dp)
+
+/** Keep all visible actions separate; reserve exactly the slots present, not empty button space. */
+internal fun composerGeometry(
+    width: Dp, height: Dp, hasContext: Boolean, expanded: Boolean, toggle: Boolean, inlineToggle: Boolean,
+): ComposerGeometry {
+    val trailing = if (hasContext) 2 else 1
+    val availableRows = height >= DalappSpacing.TouchTarget * 2
+    val stacked = availableRows && (expanded || width < ComposerControlWidth * (1 + trailing) + 92.dp)
+    val leading = 1 + if (toggle && (stacked || inlineToggle)) 1 else 0
+    val control = minOf(ComposerControlWidth, width / (leading + trailing + if (stacked) 0 else 1))
+    return ComposerGeometry(stacked, control, if (stacked) 0.dp else control * leading,
+        if (stacked) 0.dp else control * trailing)
 }
 
 /** Widen in place instead of popping a second TextField: the input connection, composing text,
@@ -157,7 +188,7 @@ internal fun ComposerFrame(
     onValueChange: (TextFieldValue) -> Unit,
     readOnly: Boolean,
     attachments: @Composable () -> Unit = {},
-    leadingCount: Int = 1,
+    hasContext: Boolean = true,
     editorFocus: FocusRequester = remember { FocusRequester() },
     leading: @Composable (Dp) -> Unit,
     trailing: @Composable (Dp) -> Unit,
@@ -177,48 +208,46 @@ internal fun ComposerFrame(
             .verticalScroll(rememberScrollState())) { attachments() }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val touch = DalappSpacing.TouchTarget
+            val compactRoom = (minOf(textHeightBudget, maxHeight) - ComposerFieldVerticalInset * 2).coerceAtLeast(line)
             val toggle = (longText || expanded) && value.text.isNotEmpty()
-            val compactRoom = (minOf(textHeightBudget, maxHeight) - 16.dp).coerceAtLeast(line)
-            // Never make the layout mode depend on wrapping: widening a short editor can remove a
-            // line, which would otherwise switch it back to the narrow mode on the very next frame.
-            val stack = (expanded || maxWidth < touch * (leadingCount + 2) + 92.dp) && maxHeight >= touch * 2
-            val expandInline = !stack && toggle && (compactRoom < line * 3 || line * 3 + 16.dp < touch * 2 || maxHeight < touch * 2)
-            val startSlots = leadingCount + if (expandInline) 1 else 0
-            val target = minOf(touch, maxWidth / (leadingCount + 3))
-            val room = (compactRoom - if (stack) touch else 0.dp).coerceAtLeast(line)
+            val base = composerGeometry(maxWidth, maxHeight, hasContext, expanded, toggle, inlineToggle = false)
+            // Only put Expand above + when two vertical touch targets can fit without overlap.
+            val expandInline = !base.stacked && toggle && (compactRoom < line * 3 ||
+                line * 3 + ComposerFieldVerticalInset * 2 < touch * 2 || maxHeight < touch * 2)
+            val geometry = if (expandInline) composerGeometry(maxWidth, maxHeight, hasContext, expanded, toggle, inlineToggle = true) else base
+            val room = (compactRoom - if (geometry.stacked) touch else 0.dp).coerceAtLeast(line)
             val lines = editorLineLimit(room, line, expanded)
-            Surface(
-                modifier = Modifier.fillMaxWidth().padding(start = if (stack) 0.dp else target * startSlots,
-                    end = if (stack) 0.dp else target * 2, bottom = if (stack) touch else 0.dp),
-                shape = RoundedCornerShape(20.dp),
-                color = colors.surfaceContainer,
-                border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .55f)),
-            ) {
-                BasicTextField(
-                    value = value, onValueChange = onValueChange, readOnly = readOnly,
-                    textStyle = style.copy(color = colors.onSurface), cursorBrush = SolidColor(colors.primary),
-                    maxLines = lines, minLines = if (expanded) lines else 1,
-                    onTextLayout = { longText = it.lineCount >= 3 || it.didOverflowHeight },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = touch).focusRequester(editorFocus)
-                        .semantics { contentDescription = label },
-                    decorationBox = { field ->
-                        Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                            contentAlignment = Alignment.CenterStart) {
-                            if (value.text.isEmpty()) Text(stringResource(R.string.composer_placeholder),
-                                color = colors.onSurfaceVariant, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            field()
+            BasicTextField(
+                value = value, onValueChange = onValueChange, readOnly = readOnly,
+                textStyle = style.copy(color = colors.onSurface), cursorBrush = SolidColor(colors.primary),
+                maxLines = lines, minLines = if (expanded) lines else 1,
+                onTextLayout = { longText = it.lineCount >= 3 || it.didOverflowHeight },
+                modifier = Modifier.fillMaxWidth().padding(start = geometry.before, end = geometry.after,
+                    bottom = if (geometry.stacked) touch else 0.dp).heightIn(min = touch).focusRequester(editorFocus)
+                    .semantics { contentDescription = label },
+                decorationBox = { field ->
+                    Box(Modifier.fillMaxWidth().heightIn(min = touch), contentAlignment = Alignment.Center) {
+                        Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp), color = colors.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, colors.outlineVariant)) {
+                            Box(Modifier.fillMaxWidth().heightIn(min = 40.dp)
+                                .padding(horizontal = 10.dp, vertical = ComposerFieldVerticalInset),
+                                contentAlignment = Alignment.CenterStart) {
+                                if (value.text.isEmpty()) Text(stringResource(R.string.composer_placeholder),
+                                    color = colors.onSurfaceVariant, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                field()
+                            }
                         }
-                    },
-                )
-            }
+                    }
+                },
+            )
             Row(Modifier.align(Alignment.BottomStart), verticalAlignment = Alignment.CenterVertically) {
-                leading(target)
-                if ((stack || expandInline) && toggle) ExpandButton(expanded, target) { expanded = !expanded }
+                leading(geometry.control)
+                if ((geometry.stacked || expandInline) && toggle) ExpandButton(expanded, geometry.control) { expanded = !expanded }
             }
-            if (!stack && !expandInline && toggle) {
-                Box(Modifier.align(Alignment.TopStart)) { ExpandButton(false, target) { expanded = true } }
+            if (!geometry.stacked && !expandInline && toggle) {
+                Box(Modifier.align(Alignment.TopStart)) { ExpandButton(false, geometry.control) { expanded = true } }
             }
-            Row(Modifier.align(Alignment.BottomEnd), verticalAlignment = Alignment.CenterVertically) { trailing(target) }
+            Row(Modifier.align(Alignment.BottomEnd), verticalAlignment = Alignment.CenterVertically) { trailing(geometry.control) }
         }
     }
 }
@@ -250,7 +279,7 @@ internal fun ComposerSendButton(
                 Icon(if (running) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
                     contentDescription = stringResource(when {
                         compacting -> R.string.context_stop_compacting
-                        running -> R.string.context_stop_generating
+                        running -> DesignR.string.status_stop_replying
                         else -> R.string.composer_send
                     }), modifier = Modifier.size(20.dp))
             }
@@ -268,6 +297,8 @@ internal fun ComposerMoreMenu(
     onOpenSkills: (() -> Unit)? = null,
     onVoiceInput: (() -> Unit)? = null,
     onOpenSpeech: (() -> Unit)? = null,
+    onMention: (() -> Unit)? = null,
+    canMention: Boolean = enabled,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
@@ -279,6 +310,7 @@ internal fun ComposerMoreMenu(
                 if (action != null) DropdownMenuItem(text = { Text(stringResource(label)) },
                     leadingIcon = { Icon(icon, null) }, enabled = available, onClick = { expanded = false; action() })
             }
+            choice(R.string.group_mention, Icons.Rounded.AlternateEmail, onMention, canMention)
             choice(R.string.composer_pick_images, Icons.Rounded.Image, onPickImages)
             choice(R.string.composer_take_photo, Icons.Rounded.PhotoCamera, onTakePhoto)
             choice(R.string.composer_pick_files, Icons.Rounded.AttachFile, onPickFiles)

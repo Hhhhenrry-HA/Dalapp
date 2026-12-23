@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 好友人设字段：本机人设页、VPS 编辑弹窗、添加好友对话框和资料修改审批共用。 -->
+<resources>
+    <string name="persona_name">名字</string>
+    <string name="persona_identity">身份</string>
+    <string name="persona_soul">性格</string>
+</resources>

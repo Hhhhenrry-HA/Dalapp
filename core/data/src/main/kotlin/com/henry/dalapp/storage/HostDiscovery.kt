@@ -44,7 +44,10 @@ internal suspend fun StateFlow<Map<String, HostDevice>>.awaitDiscovery(id: Strin
     return withTimeoutOrNull(DISCOVERY_IDLE_MS) { waitForChange() } ?: false
 }
 
-internal fun canReopenHostChannel(action: String) = action == "list" || action == HOST_GROUP_REPLICA_BEGIN
+internal fun canReopenHostChannel(action: String) = when (action) {
+    "list", "chat", "run", "groupRun", "handoff", HOST_GROUP_REPLICA_BEGIN -> true
+    else -> false
+}
 
 /** Only meaningful alongside the corresponding in-memory roster. Never persisted across processes. */
 internal class HostDiscovery(

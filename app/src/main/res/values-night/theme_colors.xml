@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 取值同 DalappTheme 的晨雾蓝深色：surface、primaryContainer、onPrimaryContainer。 -->
+    <color name="dalapp_window_background">#FF1C1A17</color>
+    <color name="floating_bubble_background">#FF2F4A70</color>
+    <color name="floating_bubble_icon">#FFD6E3F7</color>
+</resources>

@@ -122,8 +122,9 @@ class HostDiscoveryTest {
     }
 
     @Test fun lostAcknowledgmentsNeverReplayModelActions() {
-        assertTrue(canReopenHostChannel("list"))
-        assertTrue(canReopenHostChannel(HOST_GROUP_REPLICA_BEGIN))
+        for (action in listOf("list", "chat", "run", "groupRun", "handoff", HOST_GROUP_REPLICA_BEGIN)) {
+            assertTrue(canReopenHostChannel(action))
+        }
         for (action in listOf("send", "groupSend", "approve", "stop", "upload", "sync", "memoryPush")) {
             assertFalse(canReopenHostChannel(action))
         }

@@ -33,7 +33,7 @@ internal class ServerEngine(
         for (profile in store.assistants()) assistants[profile.id] = lane(profile)
         for ((owner, run) in store.activeRuns()) {
             check(owner in assistants.keys)
-            store.finishRun(owner, run, INTERRUPTED, INTERRUPTED_DETAIL)
+            store.finishRun(owner, run, INTERRUPTED, "服务器上的 Dalapp 已重启，未能确认上次任务完成。没有回执的操作需要先核对。")
         }
         for (id in store.retired()) {
             store.files.remove(id)

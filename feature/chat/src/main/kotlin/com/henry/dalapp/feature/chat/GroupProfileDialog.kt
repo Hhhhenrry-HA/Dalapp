@@ -32,7 +32,7 @@ import com.henry.dalapp.agent.GroupProfile
 import com.henry.dalapp.host.HostedId
 
 /** An offline entry is still selectable; its stable identity is never inferred from its display name. */
-data class GroupCandidate(val member: GroupMember, val available: Boolean)
+data class GroupCandidate(val member: GroupMember, val available: Boolean, val fullPermission: Boolean = false)
 
 @Composable
 fun GroupProfileDialog(

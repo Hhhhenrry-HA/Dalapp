@@ -34,7 +34,7 @@
     <string name="speech_settings_voice_empty">没有找到音色。试试其他关键词，或直接输入音色 ID。</string>
     <string name="speech_settings_voice_searching">正在查找音色…</string>
     <string name="speech_settings_auto_speak">自动朗读</string>
-    <string name="speech_settings_auto_speak_help">助手完成回复后自动朗读。</string>
+    <string name="speech_settings_auto_speak_help">好友完成回复后自动朗读。</string>
     <string name="speech_settings_rate">系统朗读速度</string>
     <string name="speech_settings_rate_summary">%1$s · %2$s×</string>
     <string name="speech_settings_required">此项必填</string>

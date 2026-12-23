@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -19,11 +18,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.PersonAdd
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -33,11 +30,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import com.henry.dalapp.designsystem.R as DesignR
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -51,20 +49,23 @@ import com.henry.dalapp.storage.DelegationStatus
 import com.henry.dalapp.ui.components.MessageAttachmentsView
 
 enum class AssistantPresence(val label: Int) {
-    IDLE(R.string.assistant_idle), BUSY(R.string.assistant_busy), APPROVAL(R.string.assistant_waiting),
+    IDLE(DesignR.string.status_idle), BUSY(DesignR.string.status_replying), APPROVAL(DesignR.string.status_waiting_for_you),
+    COMPACTING(DesignR.string.status_compacting),
     OFFLINE(R.string.assistant_offline), CONNECTING(R.string.assistant_connecting), UPGRADE(R.string.assistant_upgrade);
 
     companion object {
-        fun local(activity: AssistantActivity?) = when {
-            activity == null -> IDLE
-            activity.awaitingApproval -> APPROVAL
-            else -> BUSY
+        fun local(activity: AssistantActivity?) = when (activity?.phase) {
+            null -> IDLE
+            GenerationPhase.APPROVAL -> APPROVAL
+            GenerationPhase.COMPACTING -> COMPACTING
+            GenerationPhase.PREPARING, GenerationPhase.GENERATING -> BUSY
         }
 
         fun hosted(run: com.henry.dalapp.host.HostRun?) = when {
             run == null -> IDLE
             run.groupId.isNotEmpty() -> BUSY
             run.status == "APPROVAL" -> APPROVAL
+            run.compacting -> COMPACTING
             else -> BUSY
         }
     }
@@ -76,7 +77,7 @@ fun PresenceLabel(presence: AssistantPresence) {
     Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(6.dp).background(when (presence) {
             AssistantPresence.IDLE -> colors.outline
-            AssistantPresence.BUSY -> colors.primary
+            AssistantPresence.BUSY, AssistantPresence.COMPACTING -> colors.primary
             AssistantPresence.APPROVAL, AssistantPresence.UPGRADE -> colors.tertiary
             AssistantPresence.OFFLINE -> colors.error
             AssistantPresence.CONNECTING -> colors.outlineVariant
@@ -91,11 +92,10 @@ fun AssistantWorkStatus(activity: AssistantActivity?, modifier: Modifier = Modif
     val color = MaterialTheme.colorScheme
     val topic = activity?.topic?.takeIf { it.isNotBlank() } ?: stringResource(R.string.assistant_work_default)
     val caption = when (activity?.phase) {
-        null -> stringResource(R.string.assistant_idle)
-        GenerationPhase.PREPARING -> stringResource(R.string.assistant_work_preparing, topic)
-        GenerationPhase.GENERATING -> stringResource(R.string.assistant_work_active, topic)
-        GenerationPhase.COMPACTING -> stringResource(R.string.assistant_work_compacting)
-        GenerationPhase.APPROVAL -> stringResource(R.string.assistant_work_approval, topic)
+        null -> stringResource(DesignR.string.status_idle)
+        GenerationPhase.PREPARING, GenerationPhase.GENERATING -> stringResource(DesignR.string.status_replying_topic, topic)
+        GenerationPhase.COMPACTING -> stringResource(DesignR.string.status_compacting)
+        GenerationPhase.APPROVAL -> stringResource(DesignR.string.status_waiting_for_you_topic, topic)
     }
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(7.dp).background(when {
@@ -207,7 +207,7 @@ internal fun DelegationCard(
                 maxLines = 3, overflow = TextOverflow.Ellipsis, onTextLayout = { overflow = it.hasVisualOverflow })
             MessageAttachmentsView(record?.images.orEmpty(), alignEnd = false, onSaveImage = onSaveImage)
             if (status == DelegationStatus.APPROVAL) {
-                Text(stringResource(R.string.assistant_delegate_request), style = MaterialTheme.typography.bodyMedium)
+                Text(stringResource(R.string.assistant_delegate_request, name), style = MaterialTheme.typography.bodyMedium)
                 TextButton(onClick = { onOpen(receipt.assistantId) }) {
                     Text(stringResource(R.string.assistant_delegate_review))
                 }
@@ -216,24 +216,15 @@ internal fun DelegationCard(
             }
         }
     }
-    if (showResult && result.isNotBlank()) AlertDialog(
-        onDismissRequest = { showResult = false },
-        title = { Text(receipt.title) },
-        text = {
-            SelectionContainer {
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                    Text(result)
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = { showResult = false }) { Text(stringResource(R.string.tool_close)) } },
-    )
+    if (showResult && result.isNotBlank()) {
+        com.henry.dalapp.ui.components.DocumentReader(receipt.title, result) { showResult = false }
+    }
 }
 
 private fun DelegationStatus.labelRes() = when (this) {
     DelegationStatus.QUEUED -> R.string.assistant_delegate_queued
     DelegationStatus.RUNNING -> R.string.assistant_delegate_running
-    DelegationStatus.APPROVAL -> R.string.assistant_delegate_approval
+    DelegationStatus.APPROVAL -> DesignR.string.status_waiting_for_you
     DelegationStatus.SUCCEEDED -> R.string.assistant_delegate_succeeded
     DelegationStatus.FAILED -> R.string.assistant_delegate_failed
     DelegationStatus.INTERRUPTED -> R.string.assistant_delegate_interrupted

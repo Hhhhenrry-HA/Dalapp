@@ -4,19 +4,17 @@
     <string name="local_storage_retry">重新打开</string>
     <string name="assistant_drawer_title">助手</string>
     <string name="drawer_new">新建</string>
-    <string name="assistant_drawer_empty">还没有助手。创建一位，开始你们的对话。</string>
+    <string name="assistant_drawer_empty">还没有好友。添加一位，开始你们的对话。</string>
     <string name="assistant_drawer_devices">设备管理</string>
     <string name="assistant_drawer_settings">设置</string>
     <string name="assistant_drawer_search">搜索</string>
-    <string name="assistant_drawer_delete_title">删除这位助手？</string>
-    <string name="assistant_drawer_delete_body">将删除「%1$s」及其对话、私有记忆和工作区文件。该助手的模型任务将暂停，普通提醒、版本关注、已有任务记录和交给其他助手的结果会保留。已执行的外部操作不会撤销。</string>
-    <string name="assistant_drawer_delete">删除助手</string>
-    <string name="assistant_drawer_delete_busy">请先完成或停止这位助手正在处理或委托出去的工作。</string>
-    <string name="assistant_create_name">名字</string>
-    <string name="assistant_create_identity">身份（可选）</string>
-    <string name="assistant_create_soul">性格与做事方式（可选）</string>
+    <string name="assistant_drawer_delete_title">删除这位好友？</string>
+    <string name="assistant_drawer_delete_body">将删除「%1$s」及其对话、私有记忆和工作区文件。该好友的模型任务将暂停，普通提醒、版本关注、已有任务记录和交给其他好友的结果会保留。已执行的外部操作不会撤销。</string>
+    <string name="assistant_drawer_delete">删除好友</string>
+    <string name="assistant_drawer_delete_busy">请先完成或停止这位好友正在处理或委托出去的工作。</string>
     <string name="assistant_create_submit">创建并打开</string>
-    <string name="assistant_template_title">从模板开始（可选）</string>
+    <string name="assistant_template_title">性格起点</string>
+    <string name="assistant_create_persona_later">身份与性格可以随时在「好友设定」里修改。</string>
     <string name="assistant_template_general">通用助手</string>
     <string name="assistant_template_general_identity">你是主人的日常助手，帮忙解答问题、整理信息和安排事情。</string>
     <string name="assistant_template_general_soul">回答简洁直接，先给结论再补充必要细节；不确定时说明并给出查证办法。</string>
@@ -31,6 +29,6 @@
     <string name="assistant_template_tutor_soul">先了解主人已经知道什么；一步步讲解并举例；讲完用一两个小问题确认理解。</string>
     <string name="assistant_create_saving">正在创建…</string>
     <string name="assistant_create_failed">没有创建成功。已保留填写的内容，可以再试一次。</string>
-    <string name="assistant_draft_needs_owner">请先从侧栏打开一位本机助手，再把内容放入聊天输入框。</string>
-    <string name="assistant_recipient_missing">找不到接手的助手，可能已经删除。</string>
+    <string name="assistant_draft_needs_owner">请先从通讯录打开一位手机好友，再把内容放入聊天输入框。</string>
+    <string name="assistant_recipient_missing">找不到这位好友，可能已经删除。</string>
 </resources>

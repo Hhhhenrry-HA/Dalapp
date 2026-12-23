@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 好友的同一真实状态在列表、顶栏、气泡、通知、群底部和任务中心都用这里的词。见决策 #169。 -->
+<resources>
+    <string name="status_idle">空闲</string>
+    <string name="status_replying">正在回复</string>
+    <string name="status_replying_topic">正在回复 · %1$s</string>
+    <string name="status_replying_placeholder">正在回复…</string>
+    <string name="status_replying_named">%1$s 正在回复…</string>
+    <string name="status_stop_replying">停止回复</string>
+    <string name="status_waiting_for_you">等你确认</string>
+    <string name="status_waiting_for_you_topic">等你确认 · %1$s</string>
+    <string name="status_compacting">正在压缩对话</string>
+    <string name="status_busy">正在回复，结束后再试。</string>
+    <string name="status_busy_named">%1$s 正在回复，结束后再试。</string>
+    <string name="status_thinking">思考中…</string>
+    <string name="status_thought">思考过程</string>
+</resources>

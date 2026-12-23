@@ -140,7 +140,7 @@ internal fun McpServerEditor(
                 if (endpoint != null && !url.trim().startsWith("https:", true)) {
                     Text("HTTP 连接未加密，地址、请求头和工具数据可能被读取。", color = MaterialTheme.colorScheme.error)
                 }
-                if (endpoint != null && !draft().enabled) Text("保存后暂不启用。打开服务开关后，手机助手可使用它。", style = MaterialTheme.typography.bodySmall)
+                if (endpoint != null && !draft().enabled) Text("保存后暂不启用。打开服务开关后，手机好友可使用它。", style = MaterialTheme.typography.bodySmall)
                 if (endpoint != null) {
                 Text("请求头（可选，加密保存）", style = MaterialTheme.typography.titleSmall)
                 rows.forEachIndexed { index, row ->

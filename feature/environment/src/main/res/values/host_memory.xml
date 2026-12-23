@@ -1,7 +1,7 @@
 <resources>
     <string name="host_memory_title">共享长期记忆 · 双向同步</string>
     <string name="host_memory_allow">允许读写共享记忆？</string>
-    <string name="host_memory_allow_body">手机会把全部共享记忆同步到「%1$s」。这台服务器上的助手可查阅和修改，离线修改会在重连后传回手机和其他已授权设备。主人档案和私有记忆不随此开关发送。</string>
+    <string name="host_memory_allow_body">手机会把全部共享记忆同步到「%1$s」。这台服务器上的好友可查阅和修改，离线修改会在重连后传回手机和其他已授权设备。主人档案和私有记忆不随此开关发送。</string>
     <string name="host_memory_revoke">停止共享记忆？</string>
     <string name="host_memory_revoke_body">「%1$s」收到请求后会中断当前运行并关闭共享记忆，待手机接收离线修改后清除副本。离线时撤销尚未生效。已写入聊天或其他文件的内容不会随之清除。</string>
     <string name="host_memory_failed">共享记忆尚未同步完成。请检查连接后重试；若记忆过大，请先精简。撤销以设备确认为准。</string>

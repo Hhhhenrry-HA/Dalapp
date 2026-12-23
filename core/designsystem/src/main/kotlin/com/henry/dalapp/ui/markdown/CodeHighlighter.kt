@@ -1,11 +1,11 @@
 package com.henry.dalapp.ui.markdown
 
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.withStyle
+import com.henry.dalapp.ui.theme.CodeColors
 
 enum class CodeTokenKind { PLAIN, KEYWORD, STRING, COMMENT, NUMBER }
 
@@ -94,13 +94,13 @@ object CodeHighlighter {
         return out
     }
 
-    fun highlight(code: String, language: String): AnnotatedString = buildAnnotatedString {
+    fun highlight(code: String, language: String, colors: CodeColors): AnnotatedString = buildAnnotatedString {
         for (t in tokenize(code, language)) {
             val style = when (t.kind) {
-                CodeTokenKind.KEYWORD -> SpanStyle(color = Color(0xFF7C4DFF))
-                CodeTokenKind.STRING -> SpanStyle(color = Color(0xFF2E7D32))
-                CodeTokenKind.COMMENT -> SpanStyle(color = Color(0xFF8D8D8D), fontStyle = FontStyle.Italic)
-                CodeTokenKind.NUMBER -> SpanStyle(color = Color(0xFFD84315))
+                CodeTokenKind.KEYWORD -> SpanStyle(color = colors.keyword)
+                CodeTokenKind.STRING -> SpanStyle(color = colors.string)
+                CodeTokenKind.COMMENT -> SpanStyle(color = colors.comment, fontStyle = FontStyle.Italic)
+                CodeTokenKind.NUMBER -> SpanStyle(color = colors.number)
                 CodeTokenKind.PLAIN -> null
             }
             if (style == null) append(t.text) else withStyle(style) { append(t.text) }

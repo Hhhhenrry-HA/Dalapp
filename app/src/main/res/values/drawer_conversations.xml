@@ -1,7 +1,7 @@
 <resources>
-    <string name="drawer_conversation_actions">「%1$s」的助手操作</string>
+    <string name="drawer_conversation_actions">「%1$s」的好友操作</string>
     <string name="drawer_assistant_move_up">上移</string>
     <string name="drawer_assistant_move_down">下移</string>
-    <string name="drawer_assistant_order_failed">未能保存助手顺序</string>
+    <string name="drawer_assistant_order_failed">未能保存好友顺序</string>
     <string name="drawer_cancel">取消</string>
 </resources>

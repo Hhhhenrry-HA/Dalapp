@@ -1,6 +1,7 @@
 package com.henry.dalapp.storage
 
 import android.content.Context
+import androidx.datastore.core.DataMigration
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
@@ -14,6 +15,7 @@ import com.henry.dalapp.agent.ContextBudget
 import com.henry.dalapp.agent.DeliverResponseConfig
 import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.WebSearchConfig
+import com.henry.dalapp.model.AppearanceDefaults
 import com.henry.dalapp.model.StaticPalette
 import com.henry.dalapp.model.ThemeMode
 import kotlinx.coroutines.Dispatchers
@@ -27,14 +29,41 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 
-private val Context.dalappPrefs by preferencesDataStore(name = "dalapp_preferences")
+private val Context.dalappPrefs by preferencesDataStore(
+    name = "dalapp_preferences",
+    produceMigrations = { listOf(WarmThemeUpgrade) },
+)
+
+private val PREFERENCES_VERSION = intPreferencesKey("preferences_version")
+private const val WARM_THEME_VERSION = 1
+
+/**
+ * 兼容对象：v0.0.25 及更早写入的偏好（无版本号，壁纸取色默认开启）。DataStore 在首次读取前执行一次，
+ * 关闭壁纸取色并回到默认色板，写入版本号后不再运行；之后用户可再手动开启。
+ * 退出条件：不再支持从 v0.0.25 及更早版本直接升级时，与版本号判断一起删除。
+ */
+internal object WarmThemeUpgrade : DataMigration<Preferences> {
+    private val dynamicColor = booleanPreferencesKey("dynamic_color")
+    private val staticPalette = stringPreferencesKey("static_palette")
+
+    override suspend fun shouldMigrate(currentData: Preferences) =
+        (currentData[PREFERENCES_VERSION] ?: 0) < WARM_THEME_VERSION
+
+    override suspend fun migrate(currentData: Preferences): Preferences = currentData.toMutablePreferences().apply {
+        remove(dynamicColor)
+        remove(staticPalette)
+        this[PREFERENCES_VERSION] = WARM_THEME_VERSION
+    }.toPreferences()
+
+    override suspend fun cleanUp() = Unit
+}
 
 @Serializable
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val dynamicColor: Boolean = true,
-    val amoledDark: Boolean = false,
-    val staticPalette: StaticPalette = StaticPalette.SLATE_BLUE,
+    val dynamicColor: Boolean = AppearanceDefaults.DYNAMIC_COLOR,
+    val amoledDark: Boolean = AppearanceDefaults.AMOLED_DARK,
+    val staticPalette: StaticPalette = AppearanceDefaults.PALETTE,
     val fontScale: Float = 1.0f,
     val sendOnEnter: Boolean = false,
     val hapticFeedback: Boolean = true,
@@ -80,9 +109,9 @@ class AppPreferencesStore internal constructor(
         val image = providers.readImage(p)
         return AppSettings(
             themeMode = p[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.SYSTEM,
-            dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
-            amoledDark = p[Keys.AMOLED_DARK] ?: false,
-            staticPalette = p[Keys.STATIC_PALETTE]?.let { runCatching { StaticPalette.valueOf(it) }.getOrNull() } ?: StaticPalette.SLATE_BLUE,
+            dynamicColor = p[Keys.DYNAMIC_COLOR] ?: AppearanceDefaults.DYNAMIC_COLOR,
+            amoledDark = p[Keys.AMOLED_DARK] ?: AppearanceDefaults.AMOLED_DARK,
+            staticPalette = p[Keys.STATIC_PALETTE]?.let { runCatching { StaticPalette.valueOf(it) }.getOrNull() } ?: AppearanceDefaults.PALETTE,
             fontScale = (p[Keys.FONT_SCALE] ?: 1.0f).coerceIn(0.85f, 1.3f),
             sendOnEnter = p[Keys.SEND_ON_ENTER] ?: false,
             hapticFeedback = p[Keys.HAPTIC_FEEDBACK] ?: true,

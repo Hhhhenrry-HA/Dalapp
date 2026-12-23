@@ -11,8 +11,6 @@
     <string name="skills_delete">删除技能</string>
     <string name="skills_delete_confirm">删除「%1$s」？</string>
     <string name="skills_cancel">取消</string>
-    <string name="skills_preview">预览</string>
-    <string name="skills_back_to_edit">编辑</string>
     <string name="skills_save">保存</string>
     <string name="skills_name">技能名称</string>
     <string name="skills_id">标识</string>
@@ -24,7 +22,6 @@
     <string name="skills_description">触发说明</string>
     <string name="skills_description_help">说明技能做什么、什么时候使用。</string>
     <string name="skills_body">技能正文（Markdown）</string>
-    <string name="skills_empty_preview">填写技能正文后可预览。</string>
     <string name="skills_unsaved">有未保存的修改</string>
     <string name="skills_discard_confirm">放弃修改并返回技能列表？</string>
     <string name="skills_discard">放弃修改</string>

@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Dalapp" parent="android:Theme.Material.Light.NoActionBar">
+    <!-- 启动窗口底色与 Compose 默认色板 surface 一致，深色见 values-night。 -->
+    <style name="Base.Theme.Dalapp" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <style name="Theme.Dalapp" parent="Base.Theme.Dalapp">
+        <item name="android:windowBackground">@color/dalapp_window_background</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>

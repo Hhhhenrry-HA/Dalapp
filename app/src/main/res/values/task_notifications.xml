@@ -20,7 +20,6 @@
     <string name="task_notice_completed">本机任务已完成</string>
     <string name="task_notice_remote_ended">远程任务已结束</string>
     <string name="task_notice_remote_error">远程任务因错误结束</string>
-    <string name="task_notice_approval">有请求等待审批</string>
     <string name="task_notice_input">有请求等待输入</string>
     <string name="task_notice_local_body">点击查看本机会话</string>
     <string name="task_notice_remote_body">点击打开设备</string>

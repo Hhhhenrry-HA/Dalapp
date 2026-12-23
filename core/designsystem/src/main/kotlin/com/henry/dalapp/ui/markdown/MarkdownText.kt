@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.unit.sp
+import com.henry.dalapp.ui.theme.LocalCodeColors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -203,7 +204,8 @@ private fun CodeBlockView(block: MdBlock.CodeBlock) {
                     }
                 }
             }
-            val highlighted = remember(block.code, block.language) { CodeHighlighter.highlight(block.code, block.language) }
+            val codeColors = LocalCodeColors.current
+            val highlighted = remember(block.code, block.language, codeColors) { CodeHighlighter.highlight(block.code, block.language, codeColors) }
             Text(
                 highlighted,
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),

@@ -26,7 +26,7 @@ internal fun ContinuationBar(count: Int, enabled: Boolean, cancel: () -> Unit) {
 
 @Composable
 internal fun CommunicationsDialog(
-    list: suspend () -> List<Communication>, load: suspend (String) -> List<AgentMessage>, close: () -> Unit,
+    receiver: String, list: suspend () -> List<Communication>, load: suspend (String) -> List<AgentMessage>, close: () -> Unit,
 ) {
     var selected by remember { mutableStateOf<Communication?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
@@ -66,7 +66,7 @@ internal fun CommunicationsDialog(
                             TextButton(onClick = { selected = item }) { Text(item.title) }
                         } else items(rows, key = { it.id }) { row ->
                             Column {
-                                Text(row.delegationSource?.assistantName ?: stringResource(R.string.communication_receiver),
+                                Text(row.delegationSource?.assistantName ?: receiver,
                                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                                 SelectionContainer { Text(row.content.ifBlank { row.toolCalls.joinToString { it.name } }) }
                             }

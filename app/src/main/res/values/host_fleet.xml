@@ -1,9 +1,9 @@
 <resources>
-    <string name="host_location">助手住在哪？</string>
+    <string name="host_location">好友住在哪？</string>
     <string name="host_location_fixed">创建后不能更换住处。</string>
     <string name="host_vps_device">VPS · %1$s</string>
     <string name="host_vps_loading">正在读取已配对的服务器…</string>
-    <string name="host_setup_select">让助手住在 VPS 上，需要先在服务器安装 Dalapp 后端，并同步至少一个模型服务。</string>
+    <string name="host_setup_select">让好友住在 VPS 上，需要先在服务器安装 Dalapp 后端，并同步至少一个模型服务。</string>
     <string name="host_phone">此手机</string>
     <string name="host_offline">暂时联系不上，请检查设备连接</string>
     <string name="host_no_model">暂无可用模型。请检查同步状态，或在手机上添加模型。</string>
@@ -13,5 +13,5 @@
     <string name="host_lives_on">%1$s · %2$s</string>
     <string name="host_storage_issue">设备配对记录无法读取，已暂停同步。</string>
     <string name="host_choose_device">选择设备</string>
-    <string name="host_stop_unknown">未确认停止结果，请打开原助手核实。</string>
+    <string name="host_stop_unknown">未确认停止结果，请打开原好友的聊天核实。</string>
 </resources>

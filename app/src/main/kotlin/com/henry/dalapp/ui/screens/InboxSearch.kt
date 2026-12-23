@@ -187,14 +187,14 @@ internal fun InboxSearch(
         remoteError = null
         try {
             if (inboxSearchHost(fleet.devices.value.values, search.host)?.sshId != search.sshId) {
-                remoteError = R.string.inbox_search_remote_offline
+                remoteError = R.string.inbox_search_remote_unavailable
                 return@LaunchedEffect
             }
             val reply = fleet.request(search.sshId, HostRequest(HostHistoryActions.SEARCH,
                 serverId = search.host.server, assistantId = search.host.assistant,
                 history = HostHistoryRequest(query = search.keyword)))
             if (inboxSearchHost(fleet.devices.value.values, search.host)?.sshId != search.sshId) {
-                remoteError = R.string.inbox_search_remote_offline
+                remoteError = R.string.inbox_search_remote_unavailable
                 return@LaunchedEffect
             }
             val history = checkNotNull(reply.history)
@@ -209,7 +209,7 @@ internal fun InboxSearch(
             remoteError = when ((e as? HostFailure)?.code) {
                 "AUTH", "NOT_FOUND" -> R.string.inbox_search_missing
                 else -> if (inboxSearchHost(fleet.devices.value.values, search.host)?.sshId != search.sshId)
-                    R.string.inbox_search_remote_offline else R.string.inbox_search_failed
+                    R.string.inbox_search_remote_unavailable else R.string.inbox_search_failed
             }
         }
     }
@@ -256,9 +256,7 @@ internal fun InboxSearch(
                         item("remote-policy") { Text(stringResource(R.string.inbox_search_remote_explain)) }
                         if (remoteTargets.isEmpty()) item("no-targets") { Text(stringResource(R.string.inbox_search_empty)) }
                         items(remoteTargets, key = { it.id }) { item ->
-                            InboxSearchTarget(item, offline = HostedId.parse(item.id)?.let {
-                                inboxSearchHost(devices.values, it)
-                            } == null) { remoteKey = item.id; choosing = false }
+                            InboxSearchTarget(item) { remoteKey = item.id; choosing = false }
                         }
                     }
                     targetKey != null && target == null -> item("missing") { Text(stringResource(R.string.inbox_search_missing)) }
@@ -266,7 +264,7 @@ internal fun InboxSearch(
                         item("target") {
                             InboxSearchHeading(stringResource(R.string.inbox_search_target_label, target.displayName, target.device))
                         }
-                        if (remoteDevice == null) item("offline") { Text(stringResource(R.string.inbox_search_remote_offline)) }
+                        if (remoteDevice == null) item("offline") { Text(stringResource(R.string.inbox_search_remote_unavailable)) }
                         else if (request == null) item("remote-send") {
                             Text(stringResource(R.string.inbox_search_remote_explain))
                             TextButton(onClick = ::startRemoteSearch, enabled = keyword.isNotEmpty()) {
@@ -325,13 +323,12 @@ private fun InboxSearchHeading(text: String) {
 }
 
 @Composable
-private fun InboxSearchTarget(item: SystemTarget, offline: Boolean = false, onClick: () -> Unit) {
+private fun InboxSearchTarget(item: SystemTarget, onClick: () -> Unit) {
     Surface(onClick = onClick, modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(item.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(item.device, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (offline) Text(stringResource(R.string.inbox_search_remote_offline), style = MaterialTheme.typography.bodySmall)
         }
     }
 }

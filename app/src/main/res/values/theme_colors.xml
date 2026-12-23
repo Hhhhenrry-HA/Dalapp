@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- View 层（启动窗口、悬浮球）用的默认色板颜色，取值同 DalappTheme 的晨雾蓝浅色。 -->
+    <color name="dalapp_window_background">#FFFAF7F2</color>
+    <color name="floating_bubble_background">#FF285EA8</color>
+    <color name="floating_bubble_icon">#FFFFFFFF</color>
+</resources>

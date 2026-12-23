@@ -12,17 +12,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.window.DialogProperties
 import com.henry.dalapp.agent.MemoryDescription
 import com.henry.dalapp.host.HOST_MEMORY_MAX_QUERY_LENGTH
 import com.henry.dalapp.storage.MemoryDocEntity
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
 
 @Composable
 internal fun MemoryBrowserScreen(
@@ -36,7 +32,6 @@ internal fun MemoryBrowserScreen(
     onDeleteMemory: (MemoryDocEntity) -> Unit,
     onBack: () -> Unit,
     remoteDocuments: Boolean = false,
-    profilePanel: (@Composable () -> Unit)? = null,
 ) {
     var query by remember { mutableStateOf("") }
     var searchRetry by remember { mutableIntStateOf(0) }
@@ -62,7 +57,7 @@ internal fun MemoryBrowserScreen(
         cursor = null
     }
 
-    var editing by remember { mutableStateOf<MemoryEdit?>(null) }
+    var opened by remember { mutableStateOf<MemoryOpen?>(null) }
     var pendingDelete by remember { mutableStateOf<MemoryDocEntity?>(null) }
     var opening by remember { mutableStateOf<Pair<MemoryDocEntity, Boolean>?>(null) }
     var openFailed by remember { mutableStateOf(false) }
@@ -70,7 +65,7 @@ internal fun MemoryBrowserScreen(
         val (doc, delete) = opening ?: return@LaunchedEffect
         try {
             val current = onReadMemory(doc)
-            if (delete) pendingDelete = current else editing = MemoryEdit(current.path, current.body, false)
+            if (delete) pendingDelete = current else opened = MemoryOpen(current.path, current.body, false)
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { openFailed = true }
         finally { opening = null }
@@ -79,25 +74,24 @@ internal fun MemoryBrowserScreen(
         if (opening == null) { openFailed = false; opening = doc to delete }
     }
     val example = stringResource(R.string.memory_new_example)
-    val newMemory = { editing = MemoryEdit("notes/preference.md", example, true) }
-    val title = when {
-        isShared -> R.string.memory_shared_title
-        profilePanel != null -> R.string.memory_persona_title
-        else -> R.string.memory_private_title
+    val newMemory = { opened = MemoryOpen("notes/preference.md", example, true) }
+    opened?.let { doc ->
+        key(doc.path, doc.isNew) {
+            MemoryDocumentPage(doc, onSaveMemory, onSaved = { opened = it }, onClose = { opened = null })
+        }
+        return
     }
-    SubPageScaffold(title = stringResource(title), onBack = onBack, actions = {
-        DalappIconButton(Icons.Rounded.Add, stringResource(R.string.memory_new), newMemory, enabled = memories != null)
-    }) { padding ->
+    SubPageScaffold(title = stringResource(if (isShared) R.string.memory_shared_title else R.string.memory_private_title),
+        onBack = onBack, actions = {
+            DalappIconButton(Icons.Rounded.Add, stringResource(R.string.memory_new), newMemory, enabled = memories != null)
+        }) { padding ->
         LazyColumn(
             modifier = Modifier.dalappPageWidth().fillMaxSize().padding(padding),
             contentPadding = PaddingValues(DalappSpacing.Page),
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
-            if (profilePanel != null) item { profilePanel() }
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
-                    if (profilePanel != null) Text(stringResource(R.string.memory_private_title),
-                        style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
                     Text(stringResource(if (isShared) R.string.memory_shared_scope else R.string.memory_private_scope),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     OutlinedTextField(value = query,
@@ -166,63 +160,51 @@ internal fun MemoryBrowserScreen(
                 }
             }, dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text(stringResource(R.string.memory_cancel)) } })
     }
-    editing?.let { edit -> MemoryDocumentDialog(edit, onSaveMemory, onClose = { editing = null }) }
 }
 
-private data class MemoryEdit(val path: String, val body: String, val isNew: Boolean)
+/** [markdown] is the whole stored file, including the optional directory description line. */
+private data class MemoryOpen(val path: String, val markdown: String, val isNew: Boolean)
 
+/** Reads first. The directory description is edited beside the body, never inside it. */
 @Composable
-private fun MemoryDocumentDialog(edit: MemoryEdit, save: suspend (String, String, String?) -> Boolean, onClose: () -> Unit) {
-    var path by remember(edit) { mutableStateOf(edit.path) }
-    val originalDescription = remember(edit) { MemoryDescription.parse(edit.body).orEmpty() }
-    val originalBody = remember(edit) { MemoryDescription.body(edit.body) }
-    var description by remember(edit) { mutableStateOf(originalDescription) }
-    var body by remember(edit) { mutableStateOf(originalBody) }
-    var discard by remember(edit) { mutableStateOf(false) }
-    var saving by remember(edit) { mutableStateOf(false) }
-    var failed by remember(edit) { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+private fun MemoryDocumentPage(
+    doc: MemoryOpen,
+    save: suspend (String, String, String?) -> Boolean,
+    onSaved: (MemoryOpen) -> Unit,
+    onClose: () -> Unit,
+) {
+    val savedDescription = MemoryDescription.parse(doc.markdown).orEmpty()
+    var path by remember { mutableStateOf(doc.path) }
+    var description by remember { mutableStateOf(savedDescription) }
     val valid = MemoryDescription.valid(description)
-    val dirty = path != edit.path || description != originalDescription || body != originalBody
-    val close = { if (!saving) { if (dirty) discard = true else onClose() } }
-    AlertDialog(
-        onDismissRequest = close,
-        properties = DialogProperties(dismissOnClickOutside = !dirty),
-        title = { Text(stringResource(if (edit.isNew) R.string.memory_new_document else R.string.memory_edit_document)) },
-        text = { DalappDialogBody {
-            OutlinedTextField(value = path, onValueChange = { path = it; failed = false },
-                label = { Text(stringResource(R.string.memory_path)) },
-                supportingText = if (!edit.isNew) ({ Text(stringResource(R.string.memory_path_locked)) }) else null,
-                readOnly = !edit.isNew || saving, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = description, onValueChange = { description = it; failed = false },
-                readOnly = saving, label = { Text(stringResource(R.string.memory_description)) },
-                singleLine = true, isError = !valid, modifier = Modifier.fillMaxWidth(), supportingText = {
-                    Text(when {
-                        description.length > MemoryDescription.MAX_LENGTH -> stringResource(R.string.memory_description_limit, MemoryDescription.MAX_LENGTH)
-                        !valid -> stringResource(R.string.memory_description_invalid)
-                        else -> stringResource(R.string.memory_description_hint)
-                    })
+    DocumentPage(
+        title = if (doc.isNew) stringResource(R.string.memory_new_document) else doc.path,
+        text = MemoryDescription.body(doc.markdown),
+        onBack = onClose,
+        startEditing = doc.isNew,
+        failure = stringResource(if (doc.isNew) R.string.memory_create_failed else R.string.memory_edit_failed),
+        canSave = { path.isNotBlank() && valid },
+        headerDirty = description != savedDescription || path != doc.path,
+        onDiscard = { description = savedDescription; path = doc.path },
+        onSave = { _, body ->
+            val markdown = MemoryDescription.compose(description, body, doc.markdown)
+            save(path.trim(), markdown, doc.markdown.takeUnless { doc.isNew }).also { saved ->
+                if (saved) onSaved(MemoryOpen(path.trim(), markdown, false))
+            }
+        },
+    ) { editing, saving ->
+        if (doc.isNew) OutlinedTextField(value = path, onValueChange = { path = it }, readOnly = saving,
+            label = { Text(stringResource(R.string.memory_path)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        if (editing) OutlinedTextField(value = description, onValueChange = { description = it },
+            readOnly = saving, label = { Text(stringResource(R.string.memory_description)) },
+            singleLine = true, isError = !valid, modifier = Modifier.fillMaxWidth(), supportingText = {
+                Text(when {
+                    description.length > MemoryDescription.MAX_LENGTH -> stringResource(R.string.memory_description_limit, MemoryDescription.MAX_LENGTH)
+                    !valid -> stringResource(R.string.memory_description_invalid)
+                    else -> stringResource(R.string.memory_description_hint)
                 })
-            OutlinedTextField(value = body, onValueChange = { body = it; failed = false }, readOnly = saving,
-                label = { Text(stringResource(R.string.memory_body)) }, minLines = 3, maxLines = 6, modifier = Modifier.fillMaxWidth())
-            if (failed) Text(stringResource(if (edit.isNew) R.string.memory_create_failed else R.string.memory_edit_failed),
-                color = MaterialTheme.colorScheme.error)
-        } },
-        confirmButton = {
-            Button(enabled = !saving && path.isNotBlank() && valid, onClick = {
-                saving = true
-                scope.launch {
-                    try {
-                        val markdown = MemoryDescription.compose(description, body, edit.body)
-                        failed = !save(path, markdown, edit.body.takeUnless { edit.isNew })
-                        if (!failed) onClose()
-                    } finally { saving = false }
-                }
-            }) { Text(stringResource(if (saving) R.string.profile_saving else R.string.memory_save)) }
-        }, dismissButton = { TextButton(onClick = close, enabled = !saving) { Text(stringResource(R.string.memory_cancel)) } },
-    )
-    if (discard) AlertDialog(onDismissRequest = { discard = false }, title = { Text(stringResource(R.string.memory_discard_title)) },
-        text = { Text(stringResource(R.string.memory_discard_body, path.ifBlank { edit.path })) },
-        confirmButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.profile_discard)) } },
-        dismissButton = { TextButton(onClick = { discard = false }) { Text(stringResource(R.string.profile_continue)) } })
+            })
+        else if (savedDescription.isNotBlank()) Text(stringResource(R.string.memory_description_shown, savedDescription),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }

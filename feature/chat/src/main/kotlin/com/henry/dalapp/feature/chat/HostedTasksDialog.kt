@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.designsystem.R as DesignR
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import androidx.compose.foundation.layout.*
@@ -508,7 +509,7 @@ private fun HostedTaskListRow(task: HostTask, enabled: Boolean, hasModel: Boolea
 
 fun hostedTaskStatusLabel(status: String) = when (status) {
     "RUNNING" -> R.string.local_tasks_run_running
-    "APPROVAL" -> R.string.local_tasks_run_approval
+    "APPROVAL" -> DesignR.string.status_waiting_for_you
     "SUCCEEDED" -> R.string.local_tasks_run_succeeded
     "FAILED" -> R.string.local_tasks_run_failed
     "INTERRUPTED" -> R.string.local_tasks_run_interrupted

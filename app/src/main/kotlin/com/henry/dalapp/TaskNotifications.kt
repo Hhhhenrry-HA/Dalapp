@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
+import com.henry.dalapp.designsystem.R as DesignR
 import com.henry.dalapp.integration.ReplyNotifications
 import com.henry.dalapp.integration.SYSTEM_DRAFT_TEXT_LIMIT
 import com.henry.dalapp.session.TaskAlerts
@@ -242,7 +243,7 @@ internal class TaskNotifications(
         TaskNoticeKind.REMINDER -> R.string.task_notice_reminder
         TaskNoticeKind.REMOTE_ENDED -> R.string.task_notice_remote_ended
         TaskNoticeKind.REMOTE_ERROR -> R.string.task_notice_remote_error
-        TaskNoticeKind.APPROVAL -> if (target is TaskNotificationTarget.Local) R.string.generation_approval_title else R.string.task_notice_approval
+        TaskNoticeKind.APPROVAL -> DesignR.string.status_waiting_for_you
         TaskNoticeKind.INPUT -> R.string.task_notice_input
     }
 

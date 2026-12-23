@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import com.henry.dalapp.designsystem.R as DesignR
 import com.henry.dalapp.session.GenerationPhase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -110,12 +111,11 @@ class GenerationService : Service() {
     private fun notification(operation: OperationNotice): Notification {
         val text = when (operation.phase) {
             null -> R.string.generation_in_app
-            GenerationPhase.PREPARING -> R.string.generation_preparing
-            GenerationPhase.GENERATING -> R.string.generation_running
-            GenerationPhase.COMPACTING -> R.string.generation_compacting
+            GenerationPhase.PREPARING, GenerationPhase.GENERATING -> DesignR.string.status_replying
+            GenerationPhase.COMPACTING -> DesignR.string.status_compacting
             GenerationPhase.APPROVAL -> R.string.generation_approval_body
         }
-        val title = if (operation.phase == GenerationPhase.APPROVAL) R.string.generation_approval_title else R.string.generation_title
+        val title = if (operation.phase == GenerationPhase.APPROVAL) DesignR.string.status_waiting_for_you else R.string.generation_title
         val stop = Intent(this, GenerationService::class.java).setAction(STOP)
             .setData(Uri.fromParts("dalapp-generation", operation.id, null)).putExtra(WORK_ID, operation.id)
         val stopAction = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -127,7 +127,7 @@ class GenerationService : Service() {
             .apply {
                 if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED)
             }
-            .addAction(Notification.Action.Builder(null, getString(R.string.generation_stop), stopAction).build())
+            .addAction(Notification.Action.Builder(null, getString(if (operation.phase == GenerationPhase.COMPACTING) com.henry.dalapp.feature.chat.R.string.context_stop_compacting else DesignR.string.status_stop_replying), stopAction).build())
             .setCategory(Notification.CATEGORY_SERVICE)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOngoing(true)

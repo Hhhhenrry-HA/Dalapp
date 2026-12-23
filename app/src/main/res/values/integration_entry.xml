@@ -9,8 +9,8 @@
     <string name="integration_selection_handoff">带到 Dalapp</string>
     <string name="integration_selection_replace">替换选中文字</string>
     <string name="integration_incoming_title">打开到…</string>
-    <string name="integration_incoming_voice">选择助手并开始语音输入</string>
-    <string name="integration_incoming_camera">选择助手并拍照</string>
+    <string name="integration_incoming_voice">选择好友并开始语音输入</string>
+    <string name="integration_incoming_camera">选择好友并拍照</string>
     <string name="integration_incoming_unnamed">未命名文件 %1$d</string>
     <plurals name="integration_incoming_files">
         <item quantity="other">%1$d 个文件</item>

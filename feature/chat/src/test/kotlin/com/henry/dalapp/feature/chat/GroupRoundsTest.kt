@@ -11,6 +11,21 @@ class GroupRoundsTest {
     private val question = GroupEvent(text = "?", mentions = listOf(a.id, b.id))
     private val thread = GroupThread("group", listOf(GroupEvent(profile = GroupProfile("G", listOf(a,b))), question))
 
+    @Test fun foregroundRecoveryOnlyClaimsReachableHostedRepliesOnce() {
+        val server = java.util.UUID.randomUUID().toString()
+        val member = com.henry.dalapp.host.HostedId(server, java.util.UUID.randomUUID().toString()).key
+        val run = com.henry.dalapp.storage.PendingGroupRun(thread.id, member, "original", question.id)
+        val recovery = GroupReplyRecovery()
+        val online = setOf(server)
+        assertFalse(recovery.claim(listOf(run), emptySet()))
+        assertFalse(recovery.claim(listOf(run.copy(stopping = true)), online))
+        assertFalse(recovery.claim(listOf(run.copy(compacting = true)), online))
+        assertFalse(recovery.claim(listOf(run, run.copy(memberId = a.id, runId = "local")), online))
+        assertTrue(recovery.claim(listOf(run), online))
+        assertFalse(recovery.claim(listOf(run), online))
+        assertTrue(GroupReplyRecovery().claim(listOf(run), online))
+    }
+
     @Test fun directMentionKeepsDraftAndSelectsOnlyIntendedRecipients() {
         val original = com.henry.dalapp.storage.GroupDraft(text = "continue", everyone = true, replyTo = question.id)
         val one = original.mention(a.id)

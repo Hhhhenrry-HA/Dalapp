@@ -43,19 +43,19 @@ internal fun ContactScreen(
     val actions = inbox.actions
     val phone = row.target.phone
     var confirm by remember(id) { mutableStateOf(false) }
-    SubPageScaffold(stringResource(if (row.group) R.string.home_group_preferences else R.string.home_contact), onBack) { padding ->
+    SubPageScaffold(stringResource(R.string.home_contact), onBack) { padding ->
         Column(Modifier.dalappPageWidth().fillMaxHeight().padding(padding).verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Column(Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 ChatProfileHeader(id, row.target.displayName, { actions.avatar(id, it) }, enabled = inbox.presentation.loaded)
-                Text(if (row.group) stringResource(R.string.home_group_count, row.members) else row.target.device,
-                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                Text(row.target.device, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             }
             Button(onClick = { onOpen(id) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Text(stringResource(R.string.home_start_chat))
             }
             PreferenceBlock {
-                if (!row.group) LinkRow(Icons.Rounded.Person, R.string.home_edit_persona) { onNavigate(Route.MemoryPersona(id)) }
+                LinkRow(Icons.Rounded.Person, R.string.home_persona) { onNavigate(Route.Persona(id)) }
+                LinkRow(Icons.Rounded.Psychology, R.string.home_private_memory) { onNavigate(Route.PrivateMemory(id)) }
                 LinkRow(Icons.Rounded.Search, R.string.home_search_history) { onNavigate(Route.Search(id)) }
                 if (phone) {
                     LinkRow(Icons.Rounded.Tune, R.string.home_models) { onNavigate(Route.Presets(id)) }
@@ -63,24 +63,14 @@ internal fun ContactScreen(
                     LinkRow(Icons.Rounded.FolderOpen, R.string.home_files) { onNavigate(Route.Workspace(id, null)) }
                 }
             }
-            PreferenceBlock {
-                ChatSwitch(R.string.inbox_pin, row.prefs.pinned) { pin ->
-                    actions.change(id) { it.copy(pinned = pin, hiddenUntilId = if (pin) null else it.hiddenUntilId) }
-                }
-                ChatSwitch(R.string.inbox_mute, row.prefs.muted, R.string.home_mute_hint) { mute ->
-                    actions.change(id) { it.copy(muted = mute) }
-                }
-                if (row.hidden) LinkRow(Icons.Rounded.Forum, R.string.inbox_restore) {
-                    actions.change(id) { it.copy(hiddenUntilId = null) }
-                }
-            }
+            PreferenceBlock { ChatPreferences(row, inbox) }
             if (phone) {
                 TextButton(onClick = { confirm = true }, enabled = canDelete, modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.textButtonColors(contentColor = colors.error)) {
                     Text(stringResource(R.string.assistant_drawer_delete))
                 }
                 if (!canDelete) Text(stringResource(R.string.assistant_drawer_delete_busy), style = MaterialTheme.typography.bodySmall)
-            } else if (!row.group) Text(stringResource(R.string.home_vps_details), color = colors.onSurfaceVariant,
+            } else Text(stringResource(R.string.home_vps_details), color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall)
         }
     }
@@ -92,6 +82,32 @@ internal fun ContactScreen(
             Text(stringResource(R.string.assistant_drawer_delete), color = colors.error)
         } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.drawer_cancel)) } })
+}
+
+/** Avatar, pin and mute for a group, shown at the top of the group's own settings page. */
+@Composable
+internal fun GroupPreferences(row: InboxRow, inbox: Inbox) {
+    Column(Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        ChatProfileHeader(row.key, row.target.displayName, { inbox.actions.avatar(row.key, it) }, enabled = inbox.presentation.loaded)
+        Text(stringResource(R.string.home_local_look), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    PreferenceBlock { ChatPreferences(row, inbox) }
+}
+
+@Composable
+private fun ChatPreferences(row: InboxRow, inbox: Inbox) {
+    val id = row.key
+    val actions = inbox.actions
+    ChatSwitch(R.string.inbox_pin, row.prefs.pinned) { pin ->
+        actions.change(id) { it.copy(pinned = pin, hiddenUntilId = if (pin) null else it.hiddenUntilId) }
+    }
+    ChatSwitch(R.string.inbox_mute, row.prefs.muted, R.string.home_mute_hint) { mute ->
+        actions.change(id) { it.copy(muted = mute) }
+    }
+    if (row.hidden) LinkRow(Icons.Rounded.Forum, R.string.inbox_restore) {
+        actions.change(id) { it.copy(hiddenUntilId = null) }
+    }
 }
 
 @Composable

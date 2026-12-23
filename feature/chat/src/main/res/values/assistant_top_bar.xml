@@ -1,15 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="assistant_toolbar_open_drawer">打开菜单</string>
-    <string name="assistant_menu_title">更多助手操作</string>
-    <string name="assistant_menu_edit">编辑助手</string>
-    <string name="assistant_menu_memory">记忆</string>
+    <string name="assistant_menu_title">更多操作</string>
     <string name="assistant_menu_tasks">定时任务</string>
     <string name="assistant_menu_search">搜索聊天记录</string>
+    <!-- 灰显条目下的原因。见决策 #171。 -->
+    <string name="assistant_menu_offline">连上服务器后可用</string>
+    <string name="assistant_menu_busy">正在回复，结束后可用</string>
     <string name="assistant_menu_refresh">刷新</string>
-    <string name="assistant_menu_delete">删除助手</string>
+    <string name="assistant_menu_delete">删除好友</string>
     <string name="assistant_delete_body">删除「%1$s」及其聊天记录、草稿、记忆和工作区？</string>
-    <string name="assistant_delete_busy">这位助手还有操作未完成。请先等待操作完成或停止正在运行的任务。</string>
+    <string name="assistant_delete_busy">这位好友还有操作未完成。请先等待操作完成或停止正在运行的任务。</string>
     <string name="assistant_dialog_cancel">取消</string>
     <string name="assistant_delete_confirm">删除</string>
+    <string name="assistant_menu_full">更多操作，已开启%1$s</string>
+    <string name="assistant_permission_off">关闭%1$s</string>
 </resources>

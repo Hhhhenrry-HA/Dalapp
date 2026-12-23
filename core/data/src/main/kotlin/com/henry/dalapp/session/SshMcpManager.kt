@@ -152,7 +152,7 @@ class SshMcpManager internal constructor(private val repo: DalappRepository, pri
         while (true) {
             val current = find(service.installation.id) ?: return
             if (current.grants[owner] !== grant) return
-            if (change(current, current.updated(grants = current.grants - owner, event = "已撤销该助手的调用权限。"))) {
+            if (change(current, current.updated(grants = current.grants - owner, event = "已撤销该好友的调用权限。"))) {
                 current.invocation?.takeIf { it.owner == owner }?.let { requestStop(current.installation, it) }
                 return
             }

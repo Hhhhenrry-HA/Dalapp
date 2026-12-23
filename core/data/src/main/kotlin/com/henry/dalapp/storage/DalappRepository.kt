@@ -1273,10 +1273,10 @@ class DalappRepository internal constructor(
         for (item in payload.conversations) {
             val existing = convDao.findById(item.id)
             if (existing != null && (existing.journalHomeKey != null || assistants.find(item.id) == null)) {
-                throw BackupFormatException("备份中的助手编号与本机任务日志冲突")
+                throw BackupFormatException("备份中的好友编号与本机任务日志冲突")
             }
             if (local.isRunning(item.id) || delegations.involves(item.id)) {
-                throw BackupRestoreBusyException("请等待相关助手结束运行或委托后再恢复。")
+                throw BackupRestoreBusyException("请等待相关好友结束回复或委托后再恢复。")
             }
             // The message query binds the list twice; keep it below SQLite's smallest supported limit.
             for (history in item.received) {
@@ -1285,24 +1285,24 @@ class DalappRepository internal constructor(
                 if (existingLog != null && (existingLog.journalHomeKey == null ||
                         existingLog.journalHomeKey != assistants.find(item.id)?.memoryKey || local.isRunning(log.id)) ||
                     history.map { it.id }.chunked(400).any { convDao.hasForeignMessageIds(log.id, it) }) {
-                    throw BackupFormatException("备份中的助手通讯与本机记录冲突")
+                    throw BackupFormatException("备份中的好友通讯与本机记录冲突")
                 }
             }
             for (ids in item.copy(received = emptyList()).backupMessages().map { it.id }.chunked(400)) {
                 if (convDao.hasForeignMessageIds(item.id, ids)) {
-                    throw BackupFormatException("备份中的消息属于本机其他助手或任务日志")
+                    throw BackupFormatException("备份中的消息属于本机其他好友或任务日志")
                 }
             }
             for (ids in item.replyVersions.values.asSequence().flatten().map { it.id }.chunked(400)) {
                 if (versions.hasForeignVersionIds(item.id, ids)) {
-                    throw BackupFormatException("备份中的回复版本属于本机其他助手或任务日志")
+                    throw BackupFormatException("备份中的回复版本属于本机其他好友或任务日志")
                 }
             }
             if (item.assistant.delegations.any { card ->
                     byId[card.id]?.ownerId?.let { it != item.id } == true ||
                         byReceipt[card.receiptId]?.ownerId?.let { it != item.id } == true
                 }) {
-                throw BackupFormatException("备份中的委托属于本机其他助手")
+                throw BackupFormatException("备份中的委托属于本机其他好友")
             }
         }
     }

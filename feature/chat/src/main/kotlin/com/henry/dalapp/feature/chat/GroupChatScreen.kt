@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.designsystem.R as DesignR
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -120,7 +121,8 @@ fun GroupChatScreen(
     onSystemDraftConsumed: (String) -> Unit = {},
     unreadElsewhere: Int = 0,
     onReadThrough: (String) -> Unit = {},
-    onProfile: (() -> Unit)? = null,
+    /** App-owned avatar, pin and mute rows shown at the top of the one group settings page. */
+    preferences: @Composable () -> Unit = {},
     initialMessageId: String? = null,
     onInitialMessageConsumed: () -> Unit = {},
 ) {
@@ -154,7 +156,6 @@ fun GroupChatScreen(
     }
     var search by rememberSaveable { mutableStateOf(false) }
     var panel by rememberSaveable(thread.id) { mutableStateOf<String?>(null) }
-    var contextBackToDetails by rememberSaveable(thread.id) { mutableStateOf(false) }
     val context = remember(groups, thread.id, events.firstOrNull()?.id, profile.members.map { it.id }) { GroupContextUi() }
     val selection = recipients.singleOrNull()
     LaunchedEffect(context, selection) {
@@ -197,9 +198,8 @@ fun GroupChatScreen(
     val chatContent: @Composable ColumnScope.(Dp) -> Unit = { availableHeight ->
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             ChatBackButton({ leaveEditing(); onBack() }, unreadElsewhere)
-            val openGroup = onProfile ?: { panel = "details" }
             Row(
-                Modifier.weight(1f).heightIn(min = DalappSpacing.TouchTarget).clickable { leaveEditing(); openGroup() }
+                Modifier.weight(1f).heightIn(min = DalappSpacing.TouchTarget).clickable { leaveEditing(); panel = "details" }
                     .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -212,7 +212,7 @@ fun GroupChatScreen(
                 }
             }
             GroupTopMenu(onSearch = { leaveEditing(); search = !search; if (!search) query = "" },
-                onDetails = { leaveEditing(); panel = "details" }, onProfile = onProfile?.let { action -> { leaveEditing(); action() } })
+                onDetails = { leaveEditing(); panel = "details" })
         }
         BrowserEntry(browserChat, leaveEditing, browserLabel)
         if (profile.announcement.isNotBlank() && availableHeight >= 440.dp && !search) {
@@ -244,7 +244,7 @@ fun GroupChatScreen(
                 }
             }
         }
-        ChatDock(notices = {
+        ChatDock(editorOutset = 0.dp, notices = {
             ChatAudioBar(speech)
             DraftImportNotice(draft, systemDraft, { draft.canImport && pendingAttachmentConsent == null && !recording }, onSystemDraftConsumed) {
                 groups.importInto(draft, it)
@@ -262,7 +262,7 @@ fun GroupChatScreen(
                         draft.input = next
                         groups.updateDraft(draft) { it.copy(text = next.text) }
                     }
-                }, profile.members, availableIds,
+                }, profile.members, availableIds, candidates,
                 recipients, { ids -> groups.updateDraft(draft) { it.copy(mentions = ids, everyone = false) } },
                 value.everyone, { all -> groups.updateDraft(draft) { it.copy(everyone = all, mentions = emptyList()) } },
                 editorFocus, { id -> groups.updateDraft(draft) { it.mention(id) } }, draft,
@@ -270,7 +270,6 @@ fun GroupChatScreen(
                 contextButton = { target ->
                     GroupContextButton(profile.members, recipients, context, activity, events.lastOrNull()?.id,
                         modifier = Modifier.size(target, DalappSpacing.TouchTarget)) {
-                        contextBackToDetails = false
                         panel = "context"
                     }
                 },
@@ -288,13 +287,15 @@ fun GroupChatScreen(
         when (panel) {
             "details" -> GroupDetailsScreen(profile, candidates, editable, managing, activity?.syncError, onBack = { panel = null },
                 onUpdate = { groups.update(thread.id, it) }, onClear = { groups.clear(thread.id) },
-                onDelete = { groups.delete(thread.id, onDeleted) }, onContext = { contextBackToDetails = true; panel = "context" })
+                onDelete = { groups.delete(thread.id, onDeleted) },
+                saveAnnouncement = com.henry.dalapp.ui.components.DocumentSave { original, draft -> groups.saveAnnouncement(thread.id, original, draft) },
+                preferences = preferences)
             "context" -> {
                 val stats by produceState<GroupPublicStats?>(null, events) {
                     this.value = withContext(Dispatchers.Default) { thread.publicStats() }
                 }
                 GroupContextScreen(thread, stats, context, editable,
-                    onBack = { panel = if (contextBackToDetails) "details" else null },
+                    onBack = { panel = null },
                     onRefresh = { member -> scope.launch { context.refresh(groups, thread, member, allowRemote = true) } },
                     onCompact = { member -> scope.launch { context.compact(groups, thread, member) } })
             }
@@ -339,14 +340,13 @@ fun GroupChatScreen(
 }
 
 @Composable
-private fun GroupTopMenu(onSearch: () -> Unit, onDetails: () -> Unit, onProfile: (() -> Unit)?) {
+private fun GroupTopMenu(onSearch: () -> Unit, onDetails: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { open = true }) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.group_details)) }
         DropdownMenu(open, onDismissRequest = { open = false }) {
             DropdownMenuItem(text = { Text(stringResource(R.string.group_details)) }, onClick = { open = false; onDetails() })
-            if (onProfile != null) DropdownMenuItem(text = { Text(stringResource(R.string.chat_group_profile)) },
-                onClick = { open = false; onProfile() })
+
             DropdownMenuItem(text = { Text(stringResource(R.string.group_search)) }, onClick = { open = false; onSearch() })
         }
     }
@@ -504,7 +504,7 @@ private fun GroupRunStatus(
                 val status = when {
                     upload != null -> stringResource(R.string.group_host_attachment_uploading, upload.member.labelIn(roster), checkNotNull(upload.uploadPercent))
                     discussion -> stringResource(R.string.group_discussing, names)
-                    active.isNotEmpty() -> stringResource(R.string.group_active, names)
+                    active.isNotEmpty() -> stringResource(DesignR.string.status_replying_named, names)
                     else -> null
                 }
                 val queued = if (waiting.isEmpty()) null else stringResource(R.string.group_waiting, waiting.joinToString("、") { it.labelIn(roster) })
@@ -514,7 +514,7 @@ private fun GroupRunStatus(
                 IconButton(onClick = onStop) {
                     Icon(Icons.Rounded.Stop, stringResource(when {
                         discussion -> R.string.group_stop_discussion
-                        active.size == 1 && waiting.isEmpty() -> R.string.group_stop
+                        active.size == 1 && waiting.isEmpty() -> DesignR.string.status_stop_replying
                         else -> R.string.group_stop_all
                     }), tint = MaterialTheme.colorScheme.error)
                 }
@@ -591,7 +591,7 @@ internal fun groupMentionInsertion(previous: String, next: TextFieldValue): Int?
 @Composable
 private fun GroupMessageComposer(
     input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
-    members: List<GroupMember>, availableIds: Set<String>, mentions: List<String>, onMentions: (List<String>) -> Unit,
+    members: List<GroupMember>, availableIds: Set<String>, candidates: List<GroupCandidate>, mentions: List<String>, onMentions: (List<String>) -> Unit,
     everyone: Boolean, onEveryone: (Boolean) -> Unit,
     editorFocus: FocusRequester, onMention: (String) -> Unit, draft: GroupComposer,
     textHeightBudget: Dp, contextButton: @Composable (Dp) -> Unit, onRetry: () -> Unit, sendingAllowed: Boolean,
@@ -610,12 +610,12 @@ private fun GroupMessageComposer(
         marker = null
         editorFocus.requestFocus()
     }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = ComposerPageGutter)) {
         val colors = MaterialTheme.colorScheme
         ComposerFrame(textHeightBudget, input, onValueChange = { next ->
             onInput(next)
             groupMentionInsertion(input.text, next)?.let { at -> marker = at; choosing = true }
-        }, readOnly = !enabled, leadingCount = 2, editorFocus = editorFocus, attachments = {
+        }, readOnly = !enabled, editorFocus = editorFocus, attachments = {
         if (everyone) FilterChip(selected = true, enabled = enabled, onClick = { onEveryone(false) },
             label = { Text(stringResource(R.string.group_mention_chip, stringResource(R.string.group_everyone))) })
         else if (mentions.isNotEmpty()) {
@@ -645,12 +645,10 @@ private fun GroupMessageComposer(
                 }
             }
         }, leading = { target ->
-                ComposerMoreMenu(target, enabled && !draft.importing, media.pickImages, media.pickFiles,
-                    onVoiceInput = media.voiceInput, onOpenSpeech = onSpeech)
                 Box {
-                    IconButton(enabled = enabled, modifier = Modifier.size(target), onClick = { marker = null; choosing = true }) {
-                        Icon(Icons.Rounded.AlternateEmail, stringResource(R.string.group_mention), tint = colors.primary)
-                    }
+                    ComposerMoreMenu(target, enabled && !draft.importing, media.pickImages, media.pickFiles,
+                        onVoiceInput = media.voiceInput, onOpenSpeech = onSpeech,
+                        onMention = { marker = null; choosing = true }, canMention = enabled && members.isNotEmpty())
                     DropdownMenu(expanded = enabled && choosing, onDismissRequest = { choosing = false; marker = null }) {
                         DropdownMenuItem(text = { Text(stringResource(R.string.group_everyone)) },
                             enabled = members.isNotEmpty(), onClick = { chooseMember(null) })
@@ -662,7 +660,8 @@ private fun GroupMessageComposer(
                                         "${member.device} · ${stringResource(R.string.group_unavailable)}"
                                     Text(detail, style = MaterialTheme.typography.bodySmall)
                                 }
-                            }, onClick = { chooseMember(member.id) },
+                            }, trailingIcon = if (candidates.any { it.member.id == member.id && it.fullPermission }) ({ FullPermissionTag() }) else null,
+                            onClick = { chooseMember(member.id) },
                         )
                     }
                 }

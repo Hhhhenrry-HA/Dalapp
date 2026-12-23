@@ -20,17 +20,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-internal enum class ProfileProblem { ReadFailed, SaveFailed, Conflict }
 internal data class ProfileDraft<T : Any>(val base: T, val value: T)
-internal data class ProfileEditorState<T : Any>(
-    val saved: T? = null,
-    val draft: ProfileDraft<T>? = null,
-    val saving: Boolean = false,
-    val problem: ProfileProblem? = null,
-    val savedFeedback: Boolean = false,
-) {
-    val conflict: Boolean get() = draft != null && (draft.base != saved || problem == ProfileProblem.Conflict)
-}
+internal data class ProfileEditorState<T : Any>(val saved: T? = null, val readFailed: Boolean = false)
 
 internal fun ProfileDraft<AssistantPersona>.replacement(expected: AssistantPersona) = AssistantPersona(
     name = if (value.name != base.name) value.name.trim() else expected.name,
@@ -38,7 +29,10 @@ internal fun ProfileDraft<AssistantPersona>.replacement(expected: AssistantPerso
     soul = if (value.soul != base.soul) value.soul else expected.soul,
 )
 
-/** Drafts compare only values owned by this editor. A conflicting replacement needs an exact reviewed snapshot. */
+/**
+ * Each document page edits from the snapshot it opened. A save replaces only what that page changed and
+ * only while the stored value still equals the snapshot; otherwise it fails and the page keeps the draft.
+ */
 internal class ProfileEditor<T : Any>(
     private val scope: CoroutineScope,
     private val observe: () -> Flow<T>,
@@ -51,60 +45,25 @@ internal class ProfileEditor<T : Any>(
 
     fun load() {
         observer?.cancel()
-        state.value = state.value.copy(problem = null)
+        state.value = state.value.copy(readFailed = false)
         observer = scope.launch {
-            try {
-                observe().collect { saved ->
-                    val current = state.value
-                    val draft = current.draft?.takeUnless { !current.saving && it.value == saved }
-                    state.value = current.copy(saved = saved, draft = draft, problem = current.problem.takeIf { draft != null },
-                        savedFeedback = current.savedFeedback && current.saved == saved)
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { state.value = state.value.copy(problem = ProfileProblem.ReadFailed) }
+            try { observe().collect { state.value = ProfileEditorState(saved = it) } }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { state.value = state.value.copy(readFailed = true) }
         }
     }
 
-    fun edit(transform: (T) -> T) {
-        val current = state.value
-        val saved = current.saved ?: return
-        if (current.saving || current.problem == ProfileProblem.ReadFailed) return
-        val value = transform(current.draft?.value ?: saved)
-        val draft = if (value == saved) null else ProfileDraft(current.draft?.base ?: saved, value)
-        state.value = current.copy(draft = draft, savedFeedback = false,
-            problem = current.problem.takeIf { it == ProfileProblem.Conflict && draft != null })
-    }
-
-    fun discard() {
-        val current = state.value
-        if (!current.saving) state.value = current.copy(draft = null, problem = current.problem.takeIf { it == ProfileProblem.ReadFailed })
-    }
-
-    fun save(reviewed: T?) {
-        val current = state.value
-        val draft = current.draft ?: return
-        if (current.saving || current.problem == ProfileProblem.ReadFailed || (current.conflict && reviewed == null)) return
-        state.value = current.copy(saving = true, problem = null)
-        scope.launch {
-            val expected = reviewed ?: draft.base
-            try {
-                val next = replacement(draft, expected)
-                val committed = replace(expected, next)
-                if (committed != null) {
-                    state.value = ProfileEditorState(saved = committed, savedFeedback = true)
-                    // Restart a streaming read so a queued pre-save emission cannot replace the receipt.
-                    if (observer?.isActive == true) load()
-                } else {
-                    val latest = observe().first()
-                    state.value = when {
-                        latest == next -> ProfileEditorState(saved = latest, savedFeedback = true)
-                        latest == expected -> state.value.copy(saved = latest, saving = false, problem = ProfileProblem.SaveFailed)
-                        else -> state.value.copy(saved = latest, saving = false, problem = ProfileProblem.Conflict)
-                    }
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { state.value = state.value.copy(saving = false, problem = ProfileProblem.SaveFailed) }
-        }
+    suspend fun commit(base: T, value: T): Boolean {
+        if (value == base) return true
+        val next = replacement(ProfileDraft(base, value), base)
+        val committed = try { replace(base, next) ?: observe().first().takeIf { it == next } }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null }
+            ?: return false
+        state.value = ProfileEditorState(saved = committed)
+        // Restart a streaming read so a queued pre-save emission cannot replace the receipt.
+        if (observer?.isActive == true) load()
+        return true
     }
 }
 

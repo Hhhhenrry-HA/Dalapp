@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.designsystem.R as DesignR
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -510,7 +511,7 @@ private fun RunActions(
 fun taskRunStatusLabel(status: RunStatus): Int = when (status) {
     RunStatus.CONTINUING -> R.string.local_tasks_run_continuing
     RunStatus.RUNNING -> R.string.local_tasks_run_running
-    RunStatus.APPROVAL -> R.string.local_tasks_run_approval
+    RunStatus.APPROVAL -> DesignR.string.status_waiting_for_you
     RunStatus.SUCCEEDED -> R.string.local_tasks_run_succeeded
     RunStatus.QUIET -> R.string.local_tasks_run_quiet
     RunStatus.FAILED -> R.string.local_tasks_run_failed

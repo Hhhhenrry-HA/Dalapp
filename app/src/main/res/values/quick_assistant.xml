@@ -16,7 +16,7 @@
     <string name="quick_assistant_expand">展开悬浮助手</string>
     <string name="quick_assistant_choose">选择会话</string>
     <string name="quick_assistant_target">%1$s · %2$s</string>
-    <string name="quick_assistant_no_targets">还没有可用会话。请先在 Dalapp 中创建助手。</string>
+    <string name="quick_assistant_no_targets">还没有可用会话。请先在 Dalapp 中添加好友。</string>
     <string name="quick_assistant_load_failed">无法读取会话列表，请打开 Dalapp 重试。</string>
     <string name="quick_assistant_question">写下你的问题</string>
     <string name="quick_assistant_draft_too_long">草稿太长，请缩短后再试。</string>

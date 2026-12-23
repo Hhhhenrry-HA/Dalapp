@@ -6,12 +6,11 @@
     <string name="workspace_move">移动</string>
     <string name="workspace_move_path">目标路径（相对于工作区）</string>
     <string name="workspace_move_failed">请检查目标路径、目录是否存在以及是否同名。</string>
-    <string name="workspace_memory_open_failed">无法打开这份记忆。请刷新后再试一次。</string>
     <string name="workspace_create_directory_failed">无法创建文件夹。请检查目录权限或换一个名字。</string>
     <string name="hosted_workspace_upgrade">请到设备管理更新服务器后端，再打开工作区。</string>
     <string name="hosted_workspace_offline">服务器未连接。请检查网络后重试。</string>
     <string name="hosted_workspace_refreshing">正在连接服务器…</string>
-    <string name="hosted_workspace_busy">助手正在运行。结束后可继续管理文件。</string>
+    <string name="hosted_workspace_busy">正在回复，结束后可继续管理文件。</string>
     <string name="hosted_workspace_upload_progress">正在导入：%1$d%%</string>
     <string name="hosted_workspace_upload_preparing">正在读取所选文件…</string>
     <string name="hosted_workspace_check_import">查询导入结果</string>

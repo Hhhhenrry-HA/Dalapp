@@ -2,6 +2,10 @@ package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.PreviewKind
+import com.henry.dalapp.agent.ReplyKind
+import com.henry.dalapp.agent.ReplyLayout
+import com.henry.dalapp.agent.ReplyPart
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostAttachmentRef
 import com.henry.dalapp.host.HostReply
@@ -50,6 +54,44 @@ class ServerChatHistoryTest {
             assertEquals(listOf(question.id), page.messages.map { it.id })
             assertTrue(page.hasLater)
             assertEquals("NOT_FOUND", exchange(requests, owner, address.copy(history = HostHistoryRequest(messageId = hidden.id))).error)
+        }
+    }
+
+    @Test fun `pure voice is searchable as one unread reply and survives replacement as one version`() {
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            val owner = owner(store)
+            val requests = ServerHistoryRequests(owner.id, store)
+            val question = question("What did you find?")
+            val run = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, run)
+            val voice = store.saveGeneratedMedia(owner.id, run.id, "short.mp3", "audio/mpeg", byteArrayOf(1, 2),
+                transcript = "The résumé is ready.")
+            val reply = response("").copy(attachments = listOf(voice), expression = ReplyLayout(listOf(ReplyPart(ReplyKind.VOICE))))
+            store.publish(owner.id, run.copy(status = SUCCEEDED), listOf(reply), finished = true)
+            val preview = store.rosterRecords().first.getValue(owner.id)
+            assertEquals(reply.id, preview.lastIncomingId)
+            assertEquals(1, preview.incoming)
+            assertEquals(PreviewKind.VOICE, preview.kind)
+            assertEquals("", preview.text)
+            fun search() = requests.search(HostRequest(HostHistoryActions.SEARCH,
+                history = HostHistoryRequest(query = "RÉSUMÉ"))).history!!.hits
+            assertEquals(reply.id, search().single().messageId)
+            val metadata = requests.metadata()
+            val replacement = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, replacement, history = HistoryOperation(HostHistoryActions.REGENERATE,
+                question.id, metadata.epoch, reply.id))
+            val draftText = "Undelivered voice fallback"
+            val redone = response(draftText).copy(expression = ReplyLayout(listOf(ReplyPart(ReplyKind.VOICE_FAILED, draftText.length))))
+            store.publish(owner.id, replacement.copy(status = SUCCEEDED), listOf(redone), finished = true)
+            assertEquals(redone.id, store.rosterRecords().first.getValue(owner.id).id)
+            assertEquals("", store.rosterRecords().first.getValue(owner.id).text)
+            assertTrue(search().isEmpty())
+            val version = store.readHistory { historyVersions(owner.id, question.id, Long.MAX_VALUE) }.single()
+            val archived = exchange(requests, owner, HostRequest(HostHistoryActions.VERSION,
+                history = HostHistoryRequest(messageId = question.id, versionId = version.id))).messages.single()
+            assertEquals(reply.id, archived.id)
+            assertEquals(reply.expression, archived.expression)
+            assertEquals(voice.transcript, archived.attachments.single().transcript)
         }
     }
 

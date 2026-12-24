@@ -5,6 +5,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 
+/** Ordered replies and older media-only replies have model-visible content outside the stored body. */
+fun AgentMessage.assistantExpressionTextOrNull(): String? = if (role == MessageRole.ASSISTANT && toolCalls.isEmpty() &&
+    (hasExpression || (!hasVisibleText() && attachments.isNotEmpty()))) expressionText() else null
+
 /** The full transcript stays on disk. Only the latest applied checkpoint changes the model view. */
 object HistoryProjector {
     private fun unconfirmedResult(call: ToolCall): String = buildJsonObject {
@@ -83,7 +87,8 @@ object HistoryProjector {
                 if (context.isNotEmpty()) result.add(AgentMessage(id = message.id, role = MessageRole.USER, content = context))
             }
             MessageRole.ASSISTANT -> {
-                if (message.toolCalls.isEmpty() && !message.hasVisibleText()) continue
+                if (message.toolCalls.isEmpty() && !message.hasVisibleText() &&
+                    message.assistantExpressionTextOrNull().isNullOrBlank()) continue
                 closeOpenBatch()
                 calls = message.toolCalls
                 receipts = arrayOfNulls(calls.size)

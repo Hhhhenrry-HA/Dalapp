@@ -9,6 +9,7 @@ data class ResidentProfile(
     val identity: String = "",
     val soul: String = "",
     val user: String = "",
+    val expression: FriendExpression = FriendExpression(),
 ) {
     fun normalized() = if (name.isBlank()) copy(name = DEFAULT_NAME) else this
 

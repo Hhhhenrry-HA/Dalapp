@@ -37,7 +37,7 @@
     <string name="home_group_count">%1$d 位成员</string>
     <string name="home_phone_target">选择接收草稿的手机好友</string>
     <string name="home_mute_hint">不提醒普通消息。需要确认的操作和定时提醒仍会通知。</string>
-    <string name="home_vps_details">模型、权限和删除操作请在聊天右上角菜单中管理。</string>
+    <string name="home_vps_details">聊天页点盾牌或闪电切换权限。选择模型和删除好友在「更多」里。</string>
     <string name="inbox_save_failed">未能保存，请检查可用空间后重新操作。</string>
     <string name="inbox_load_failed">部分聊天信息未能加载，点此重试</string>
     <string name="inbox_pin">置顶聊天</string>

@@ -243,6 +243,7 @@ fun FullScreenImageDialog(
     onShare: (() -> Unit)? = null,
     onMore: (() -> Unit)? = null,
     errorMessage: String? = null,
+    extraImageActions: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
 ) {
     var decoded by remember(file.absolutePath, mimeType) { mutableStateOf<DecodedFullImage?>(null) }
     var failed by remember(file.absolutePath, mimeType) { mutableStateOf(false) }
@@ -268,6 +269,7 @@ fun FullScreenImageDialog(
             onShare = onShare,
             onMore = onMore,
             errorMessage = errorMessage,
+            extraImageActions = extraImageActions,
         )
     } else {
         Dialog(
@@ -294,11 +296,7 @@ fun FullScreenImageDialog(
                             Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.delivery_share), tint = Color.White)
                         }
                     }
-                    if (onMore != null) {
-                        IconButton(onClick = onMore) {
-                            Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.delivery_more_actions), tint = Color.White)
-                        }
-                    }
+                    ImageViewerMore(onMore, extraImageActions)
                 }
             }
         }
@@ -311,6 +309,7 @@ fun FullScreenImageDialog(
     onDismiss: () -> Unit,
     onSave: (() -> Unit)? = null,
     resolveFile: (suspend () -> File)? = null,
+    extraImageActions: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -377,6 +376,7 @@ fun FullScreenImageDialog(
             onSave = onSave,
             onShare = share,
             errorMessage = feedbackError?.let { stringResource(it) },
+            extraImageActions = extraImageActions,
         )
     } else {
         Dialog(
@@ -407,7 +407,28 @@ fun FullScreenImageDialog(
                     IconButton(onClick = share) {
                         Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.delivery_share), tint = Color.White)
                     }
+                    ImageViewerMore(null, extraImageActions)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImageViewerMore(
+    onMore: (() -> Unit)?,
+    actions: (@Composable (dismiss: () -> Unit) -> Unit)?,
+) {
+    if (onMore == null && actions == null) return
+    var expanded by remember { mutableStateOf(false) }
+    val dismiss = { expanded = false }
+    Box {
+        IconButton(onClick = if (actions != null) ({ expanded = true }) else checkNotNull(onMore)) {
+            Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.delivery_more_actions), tint = Color.White)
+        }
+        if (actions != null) {
+            androidx.compose.material3.DropdownMenu(expanded = expanded, onDismissRequest = dismiss) {
+                actions(dismiss)
             }
         }
     }
@@ -422,6 +443,7 @@ private fun FullScreenDecodedImageDialog(
     onShare: (() -> Unit)? = null,
     onMore: (() -> Unit)? = null,
     errorMessage: String? = null,
+    extraImageActions: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
 ) {
     var scale by remember(content) { mutableFloatStateOf(1f) }
     var offset by remember(content) { mutableStateOf(Offset.Zero) }
@@ -561,11 +583,7 @@ private fun FullScreenDecodedImageDialog(
                             Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.delivery_share), tint = Color.White)
                         }
                     }
-                    if (onMore != null) {
-                        IconButton(onClick = onMore) {
-                            Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.delivery_more_actions), tint = Color.White)
-                        }
-                    }
+                    ImageViewerMore(onMore, extraImageActions)
                 }
             }
             if (errorMessage != null) {

@@ -175,6 +175,10 @@ internal object ServerGroupReplica {
             member.key in db.latestMembers(ref.groupId, head.through) && member.key in db.latestMembers(ref.groupId, ref.through)
     }
 
+    fun canUseGuests(db: Connection, member: HostedId, ref: HostGroupRef,
+                     guests: Collection<com.henry.dalapp.agent.GroupMember>, now: Long): Boolean =
+        canRead(db, member, ref, now) && db.latestRoster(ref.groupId, checkNotNull(db.head(ref.groupId)).through).containsAll(guests)
+
     fun read(db: Connection, member: HostedId, ref: HostGroupRef, now: Long): GroupThread? =
         if (canRead(db, member, ref, now)) GroupThread(ref.groupId, db.rows(ref.groupId, ref.through).map { it.event() }) else null
 
@@ -229,9 +233,10 @@ internal object ServerGroupReplica {
     private fun Connection.rows(group: String, through: Int) = query("SELECT seq,body,digest FROM group_replica_event WHERE group_id=? AND seq<=? ORDER BY seq", group, through, decode = ::row)
     private fun Connection.confirmedDigest(group: String, through: Int) = query("SELECT digest FROM group_replica_event WHERE group_id=? AND seq=?", group, through) { it.getString(1) }.singleOrNull()
     private fun Connection.allowed(group: String, owner: String, now: Long) = query("SELECT through FROM group_replica_grant WHERE group_id=? AND owner=? AND expires>?", group, owner, now) { it.getInt(1) }.singleOrNull()
-    private fun Connection.latestMembers(group: String, through: Int) = query("""SELECT body FROM group_replica_event WHERE group_id=? AND seq<=?
+    private fun Connection.latestMembers(group: String, through: Int) = latestRoster(group, through).map { it.id }
+    private fun Connection.latestRoster(group: String, through: Int) = query("""SELECT body FROM group_replica_event WHERE group_id=? AND seq<=?
         AND json_type(body,'$.profile')='object' ORDER BY seq DESC LIMIT 1""", group, through) {
-        HostWire.json.decodeFromString(GroupEvent.serializer(), it.getString(1)).profile!!.members.map { member -> member.id }
+        HostWire.json.decodeFromString(GroupEvent.serializer(), it.getString(1)).profile!!.members
     }.singleOrNull().orEmpty()
     private fun Connection.ticket(ref: HostGroupRef, owner: String) = query("""SELECT id,base,through,digest,done FROM group_replica_ticket
         WHERE group_id=? AND owner=? AND generation=? AND target=? AND target_digest=?""", ref.groupId, owner, ref.generation, ref.through, ref.digest) {

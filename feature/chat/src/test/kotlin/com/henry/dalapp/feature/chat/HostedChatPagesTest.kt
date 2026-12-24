@@ -172,9 +172,11 @@ class HostedChatPagesTest {
         val draft = message(5).copy(content = "Draft", isStreaming = true)
         val loaded = latest(page(2, 4).copy(messages = listOf(old, committed, newTool), draft = draft))
         val older = loaded.prepend(page(1, 1).copy(messages = listOf(message(1).copy(content = "History"))))
-        fun text(row: AgentMessage) = if (row.id == committed.id) "Delivered text" else row.content
-        assertEquals(committed to "Delivered text", hostedAutoRead(older, 2L, ::text))
-        assertNull(hostedAutoRead(older, 3L, ::text))
-        assertNull(hostedAutoRead(older, loaded.last, ::text))
+        val owner = "qualified-owner"
+        fun delivered(row: AgentMessage) = "Delivered text".takeIf { row.id == committed.id }
+        assertNull(hostedAutoRead(older, 2L, owner))
+        assertEquals(ChatWrittenReply(committed.id, "Delivered text", owner), hostedAutoRead(older, 2L, owner, ::delivered))
+        assertNull(hostedAutoRead(older, 3L, owner, ::delivered))
+        assertNull(hostedAutoRead(older, loaded.last, owner, ::delivered))
     }
 }

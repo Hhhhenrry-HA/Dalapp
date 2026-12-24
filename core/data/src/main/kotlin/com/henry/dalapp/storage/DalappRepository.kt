@@ -7,6 +7,7 @@ import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MarkdownSkillRepository
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.ProviderProfile
+import com.henry.dalapp.agent.PortraitRef
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.agent.ResidentProfile
@@ -17,6 +18,7 @@ import com.henry.dalapp.agent.delegationContinuationMessage
 import com.henry.dalapp.agent.delegationResultId
 import com.henry.dalapp.agent.delegationResultMessage
 import com.henry.dalapp.agent.isDelegationEvent
+import com.henry.dalapp.agent.validExpression
 import com.henry.dalapp.agent.withoutDelegationQuestion
 import com.henry.dalapp.env.CommandSession
 import com.henry.dalapp.env.SshEnvironmentConfig
@@ -316,37 +318,86 @@ class DalappRepository internal constructor(
     }
 
     fun observePersona(owner: String): Flow<AssistantPersona> = assistants.observePersona(owner).map {
-        checkNotNull(it) { "Assistant does not exist" }
+        checkNotNull(it) { "Assistant does not exist" }.persona()
     }.distinctUntilChanged()
 
     /** Manual assistant edits compare only assistant-owned fields, not the installation profile. */
-    suspend fun replacePersona(owner: String, expected: AssistantPersona, replacement: AssistantPersona): Boolean = writeMutex.withLock {
+    suspend fun replacePersona(
+        owner: String,
+        expected: AssistantPersona,
+        replacement: AssistantPersona,
+        portraits: Map<String, ByteArray> = emptyMap(),
+    ): Boolean = writeMutex.withLock {
         db.withTransaction {
-            val current = assistants.persona(owner) ?: return@withTransaction false
+            val current = assistants.persona(owner)?.persona() ?: return@withTransaction false
             if (current != expected) return@withTransaction false
-            writePersonaLocked(owner, current, replacement)
+            val next = replacement.copy(expression = replacement.expression.copy(portraits = replacement.expression.portraits.toList()))
+            val expressionJson = next.expression.storageJson()
+            val refs = next.expression.portraits
+            if (refs != current.expression.portraits || portraits.isNotEmpty()) {
+                val retained = current.expression.portraits.toSet()
+                require(refs.mapTo(HashSet()) { it.id }.containsAll(portraits.keys)) { "Unreferenced portrait" }
+                val additions = refs.mapNotNull { ref ->
+                    val input = portraits[ref.id]
+                    if (input == null) {
+                        require(ref in retained) { "Missing new portrait" }
+                        checkedPortrait(owner, ref)
+                        null
+                    } else {
+                        require(input.size <= PortraitRef.MAX_BYTES) { "Portrait is too large" }
+                        val bytes = input.copyOf()
+                        require(ref.matches(bytes)) { "Portrait does not match its reference" }
+                        AssistantPortraitRow(owner, ref.id, bytes)
+                    }
+                }
+                for (portrait in additions) assistants.savePortrait(portrait)
+                if (refs.isEmpty()) assistants.removePortraits(owner)
+                else assistants.removeOtherPortraits(owner, refs.map { it.id })
+            }
+            writePersonaLocked(owner, current, next, expressionJson)
             true
         }
     }
 
-    private suspend fun writePersonaLocked(owner: String, current: AssistantPersona, replacement: AssistantPersona) {
+    /** Never read an orphaned blob or a reference that the owner no longer has saved. */
+    suspend fun readPortrait(owner: String, ref: PortraitRef): ByteArray = db.withTransaction {
+        val current = assistants.find(owner)?.expression()
+        require(current != null && ref in current.portraits) { "Portrait is not saved for this assistant" }
+        checkedPortrait(owner, ref)
+    }
+
+    private suspend fun checkedPortrait(owner: String, ref: PortraitRef): ByteArray {
+        val bytes = checkNotNull(assistants.portrait(owner, ref.id)) { "Saved portrait is missing" }
+        check(ref.matches(bytes)) { "Saved portrait does not match its reference" }
+        return bytes
+    }
+
+    private suspend fun writePersonaLocked(
+        owner: String, current: AssistantPersona, replacement: AssistantPersona, expressionJson: String?,
+    ) {
         val nextName = validateAssistantName(replacement.name)
         if (nextName != current.name) {
             val conversation = checkNotNull(convDao.findById(owner))
             convDao.upsert(conversation.copy(title = nextName))
         }
-        if (current.identity != replacement.identity || current.soul != replacement.soul) {
+        if (current.identity != replacement.identity || current.soul != replacement.soul ||
+            current.expression != replacement.expression) {
             val row = checkNotNull(assistants.find(owner))
-            assistants.update(row.copy(identity = replacement.identity, soul = replacement.soul))
+            assistants.update(row.copy(identity = replacement.identity, soul = replacement.soul, expressionJson = expressionJson))
         }
     }
 
-    /** Assistant proposals still compare and commit both scopes together. */
+    /** Assistant proposals may change text, but cannot change binding, portraits or permissions. */
     suspend fun replaceProfile(owner: String, expected: ResidentProfile, replacement: ResidentProfile): Boolean = writeMutex.withLock {
         db.withTransaction {
             val current = assistants.profile(owner) ?: return@withTransaction false
-            if (current.profile() != expected) return@withTransaction false
-            writePersonaLocked(owner, current.persona(), AssistantPersona(replacement.name, replacement.identity, replacement.soul))
+            val profile = current.profile()
+            if (profile != expected) return@withTransaction false
+            val proposed = replacement.expression
+            val nextExpression = profile.expression.withDescription(proposed)
+            if (nextExpression != proposed) return@withTransaction false
+            writePersonaLocked(owner, current.persona(),
+                AssistantPersona(replacement.name, replacement.identity, replacement.soul, nextExpression), nextExpression.storageJson())
             if (current.user != replacement.user) assistants.saveHome(checkNotNull(assistants.home()).copy(user = replacement.user))
             true
         }
@@ -743,7 +794,7 @@ class DalappRepository internal constructor(
     }
 
     suspend fun checkpointReply(id: String, reply: AgentMessage) = writeMutex.withLock {
-        local.checkpoint(id, reply.id, reply.content)
+        if (reply.expression == null) local.checkpoint(id, reply.id, reply.content)
     }
 
     /** Append local delivery prelude messages to main history or the active regeneration draft. */
@@ -825,7 +876,8 @@ class DalappRepository internal constructor(
     suspend fun finishRun(id: String, partial: AgentMessage? = null, notice: AgentMessage? = null) = writeMutex.withLock {
         db.withTransaction {
             if (local.finish(id) == 0) return@withTransaction
-            val retained = partial?.takeIf { it.isStreaming && (it.content.isNotBlank() || it.thoughts.isNotEmpty()) }
+            val retained = partial?.takeIf { it.isStreaming && it.expression == null &&
+                (it.content.isNotBlank() || it.thoughts.isNotEmpty()) }
                 ?.copy(isStreaming = false, toolCalls = emptyList())
             val draft = versions.draft(id)
             if (draft != null) {
@@ -958,11 +1010,15 @@ class DalappRepository internal constructor(
         db.withTransaction {
             val draft = versions.draft(conversationId)
             if (draft != null) {
-                check(message.role == MessageRole.TOOL)
+                check(message.role == MessageRole.TOOL ||
+                    (message.expression != null && message.validExpression() && message.attachments.isNotEmpty()))
                 appendVersionMessage(draft.id, message)
             } else {
                 convDao.appendToHistory(conversationId, message.toEntity(conversationId, 0))
             }
+            // The same draft ID may already have a streamed preamble. Never recover that text
+            // over a paid result if the process dies between this transaction and finishRun.
+            if (message.expression != null) local.checkpoint(conversationId, null, "")
             if (handoff != null) {
                 val turn = if (draft == null) convDao.latestTurn(conversationId).map { it.toDomain() }
                     else versions.messages(draft.id).map { it.decode() }
@@ -1171,6 +1227,10 @@ class DalappRepository internal constructor(
       writeMutex.withLock {
         openAssistantMemory()
         val assistantRows = assistants.all().associateBy { it.conversationId }
+        val expressions = assistantRows.mapValues { (_, row) -> row.expression() }
+        val assistantPortraits = expressions.mapValues { (owner, expression) ->
+            expression.portraits.associate { ref -> ref.id to checkedPortrait(owner, ref) }
+        }.filterValues { it.isNotEmpty() }
         val settings = preferences.current()
         val sidebarPositions = AssistantSidebarOrder.reconcile(settings.assistantSidebarOrder ?: legacySidebarSeed(),
             assistantRows.keys.toList()).withIndex().associate { it.value to it.index }
@@ -1204,7 +1264,10 @@ class DalappRepository internal constructor(
                 messages = convDao.getMessages(c.id).map { it.toDomain() },
                 replyVersions = archive,
                 received = receivedDelegations(c.id).map { log -> convDao.getMessages(log.id).map { it.toDomain() } },
-                assistant = assistantRows.getValue(c.id).let { AssistantBackupProfile(it.identity, it.soul, handoffs[c.id].orEmpty()) },
+                assistant = assistantRows.getValue(c.id).let {
+                    AssistantBackupProfile(it.identity, it.soul, handoffs[c.id].orEmpty(),
+                        AssistantBackupExpression(expressions.getValue(c.id)))
+                },
             )
         }
         val attachments = LinkedHashMap<String, ByteArray>()
@@ -1238,6 +1301,7 @@ class DalappRepository internal constructor(
             assistantHome = AssistantBackupHome(assistants.home()?.user.orEmpty()),
             sharedMemories = sharedMemory.sharedSnapshot(),
             groups = portableGroups,
+            assistantPortraits = assistantPortraits,
         )
       }
     }
@@ -1471,7 +1535,26 @@ class DalappRepository internal constructor(
                     updatedAt = item.updatedAt,
                 ),
             )
-            assistants.update(AssistantRow(item.id, item.assistant.identity, item.assistant.soul, workspaces.getValue(item.id).scope))
+            val importedExpression = item.assistant.expression
+            val existing = assistants.find(item.id)
+            val expressionJson = when {
+                importedExpression == null && existing != null -> existing.expressionJson
+                else -> {
+                    val restored = (importedExpression ?: AssistantBackupExpression()).restore()
+                    val localExpression = existing?.expression()
+                    (if (localExpression == null) restored else restored.copy(
+                        images = localExpression.images, speech = localExpression.speech,
+                    )).storageJson()
+                }
+            }
+            assistants.update(AssistantRow(item.id, item.assistant.identity, item.assistant.soul,
+                workspaces.getValue(item.id).scope, expressionJson))
+            if (importedExpression != null) {
+                assistants.removePortraits(item.id)
+                for ((id, bytes) in payload.assistantPortraits[item.id].orEmpty()) {
+                    assistants.savePortrait(AssistantPortraitRow(item.id, id, bytes))
+                }
+            }
             val home = workspaces.getValue(item.id).scope
             for (old in convDao.received(home)) {
                 attachmentCleanup.enqueue(historyAttachmentPaths(old.id))

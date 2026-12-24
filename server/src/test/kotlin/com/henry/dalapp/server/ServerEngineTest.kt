@@ -1494,7 +1494,7 @@ class ServerEngineTest {
         val engine = ServerEngine(store, worker, fake { request ->
             if (request.messages.last().role == MessageRole.TOOL) response(request, "Done")
             else response(request, "", listOf(ToolCall("edit", UpdateProfileTool.TOOL_NAME,
-                """{"name":"  Renamed  ","identity":"Editor","user":"new owner profile"}""")))
+                """{"name":"  Renamed  ","identity":"Editor","gender":"女","appearance":"银发","user":"new owner profile"}""")))
         })
         val base = setup(engine)
         val sync = base.copy(action = "user", revision = 1, text = "old owner profile")
@@ -1505,6 +1505,10 @@ class ServerEngineTest {
         assertTrue(engine.request(send).ok)
         val pending = awaitRun(engine, send, "APPROVAL")
         assertEquals(PhoneProposal.User(sync.text, "new owner profile"), pending.phoneProposal())
+        val changes = HostWire.json.parseToJsonElement(pending.preview).jsonObject
+        assertEquals("女", changes.getValue(UpdateProfileTool.GENDER).jsonPrimitive.content)
+        assertEquals("银发", changes.getValue(UpdateProfileTool.APPEARANCE).jsonPrimitive.content)
+        assertEquals("", changes.getValue(UpdateProfileTool.BEFORE).jsonObject.getValue(UpdateProfileTool.APPEARANCE).jsonPrimitive.content)
         val roster = checkNotNull(engine.request(base.copy(action = "list")).assistants.single().active)
         assertNull(roster.approvalCall)
         assertTrue(roster.preview.isEmpty())
@@ -1526,6 +1530,7 @@ class ServerEngineTest {
         val updated = store.assistants().single()
         assertEquals("Renamed", updated.name)
         assertEquals("Editor", updated.identity)
+        assertEquals(FriendExpression(gender = "女", appearance = "银发"), updated.expression)
         assertEquals(1L, updated.revision)
         assertTrue(store.history(updated.id).isEmpty())
     }
@@ -1582,7 +1587,7 @@ class ServerEngineTest {
         val engine = ServerEngine(store, worker, fake { request ->
             if (request.messages.last().role == MessageRole.TOOL) response(request, "Done")
             else response(request, "", listOf(ToolCall(uuid(), UpdateProfileTool.TOOL_NAME,
-                """{"soul":"edited","user":"changed"}""")))
+                """{"soul":"edited","appearance":"new appearance","user":"changed"}""")))
         })
         val base = setup(engine)
         assertTrue(engine.request(base.copy(action = "user", revision = 1, text = "unchanged")).ok)
@@ -1598,7 +1603,9 @@ class ServerEngineTest {
             val result = store.history(assistant.assistantId).last { it.role == MessageRole.TOOL }
             assertEquals(if (accept) ToolOutcomeStatus.FAILED else ToolOutcomeStatus.SKIPPED, result.toolStatus)
             assertEquals("unchanged", store.config().user)
-            assertEquals("", store.assistants().single().soul)
+            val persisted = store.assistants().single()
+            assertEquals("", persisted.soul)
+            assertEquals(FriendExpression(), persisted.expression)
         }
     }
 

@@ -88,7 +88,8 @@ private class SummarySourcePrivacy(
             MessageRole.ASSISTANT -> {
                 val byCall = receipts[message.id]
                 val parts = buildList {
-                    withAttachments(message).takeIf { it.isNotEmpty() }?.let(::add)
+                    val reply = message.assistantExpressionTextOrNull()?.let(::clean) ?: withAttachments(message)
+                    reply.takeIf { it.isNotEmpty() }?.let(::add)
                     message.toolCalls.filterNot { it.name == TASK_PLAN_TOOL_NAME }.forEach { call ->
                         val delivered = DeliverResponseProtocol.deliveredBodyOrNull(call, byCall[call.id])
                         if (delivered != null) {

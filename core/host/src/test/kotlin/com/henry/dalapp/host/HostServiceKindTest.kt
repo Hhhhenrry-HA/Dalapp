@@ -1,5 +1,7 @@
 package com.henry.dalapp.host
 
+import com.henry.dalapp.agent.FriendExpression
+import com.henry.dalapp.agent.VoiceBinding
 import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.ImageGenProvider
 import com.henry.dalapp.agent.ImageGenProviderProfile
@@ -38,10 +40,32 @@ class HostServiceKindTest {
         assertEquals(HostService(web = true), HostServiceKind.WEB.project(source))
     }
 
+    @Test fun `image sharing rejects invalid endpoints and an unauthenticated official endpoint`() {
+        val openAi = ImageGenConfig(ImageGenProvider.OPENAI)
+        fun project(image: ImageGenConfig) = HostServiceKind.IMAGE.project(HostService(image = image))
+        assertNull(project(openAi))
+        assertNull(project(openAi.copy(baseUrl = "https://API.OPENAI.COM./v1")))
+        assertNull(project(openAi.copy(baseUrl = "not a URL", apiKey = "key")))
+        assertNotNull(project(openAi.copy(baseUrl = "https://images.example/v1")))
+    }
+
     @Test fun `configured speech is shareable without an extra opt-in`() {
         val tts = TtsConfig(provider = TtsProvider.OPENAI, apiKey = "active")
         assertNull(HostServiceKind.SPEECH.project(HostService(speech = tts.copy(apiKey = ""))))
         assertNull(HostServiceKind.SPEECH.project(HostService(speech = tts.copy(provider = TtsProvider.SYSTEM))))
         assertNotNull(HostServiceKind.SPEECH.project(HostService(speech = tts)))
+    }
+
+    @Test fun `Fish connection without a default voice is shared only for friends with a matching binding`() {
+        val connection = TtsConfig(provider = TtsProvider.FISH_AUDIO, apiKey = "fish-connection")
+        val projected = checkNotNull(HostServiceKind.SPEECH.project(HostService(speech = connection))?.speech)
+        assertEquals(connection, projected)
+        assertTrue(projected.hasCloudConnection)
+        assertFalse(projected.canGenerateVoice)
+        assertNull(FriendExpression().resolveSpeech(projected))
+        val binding = VoiceBinding(TtsProvider.FISH_AUDIO, "friend-voice")
+        assertEquals(connection.copy(voiceId = binding.voiceId), FriendExpression(voice = binding).resolveSpeech(projected))
+        assertNull(VoiceBinding(TtsProvider.OPENAI, "coral").resolve(projected))
+        assertNull(HostServiceKind.SPEECH.project(HostService(speech = connection.copy(apiKey = " "))))
     }
 }

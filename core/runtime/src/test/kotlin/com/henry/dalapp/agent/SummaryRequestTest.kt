@@ -52,6 +52,31 @@ class SummaryRequestTest {
     }
 
     @Test
+    fun orderedMediaSurvivesAsSummaryEvidenceWithoutExposingFiles() {
+        val image = MessageAttachment(name = "latest.png", mimeType = "image/png", localPath = "/private/unshared.png",
+            kind = AttachmentKind.IMAGE)
+        val voice = MessageAttachment(name = "spoken.mp3", mimeType = "audio/mpeg", localPath = "/private/unshared.mp3",
+            transcript = "I forgot the bread")
+        val first = "Look at breakfast"
+        val last = "Let's try tomorrow"
+        val ordered = AgentMessage(role = MessageRole.ASSISTANT, content = first + ReplyLayout.SEPARATOR + last,
+            attachments = listOf(image, voice), expression = ReplyLayout(listOf(
+                ReplyPart(ReplyKind.TEXT, first.length), ReplyPart(ReplyKind.IMAGE), ReplyPart(ReplyKind.VOICE),
+                ReplyPart(ReplyKind.TEXT, last.length),
+            )))
+        val pure = AgentMessage(role = MessageRole.ASSISTANT, attachments = listOf(image.copy(name = "prior.png")))
+        val records = SummaryRecords.from("", listOf(pure), listOf(ordered), emptySet())
+        assertTrue(records.archive.contains("prior.png"))
+        assertFalse(records.archive.contains(image.name))
+        val background = records.background
+        val sequence = listOf(first, image.name, voice.transcript, last).map { background.indexOf(it) }
+        assertTrue(sequence.first() >= 0 && sequence.zipWithNext().all { (a, b) -> a < b })
+        assertEquals(1, Regex(voice.transcript).findAll(background).count())
+        assertFalse(background.contains(image.localPath))
+        assertFalse(background.contains(voice.localPath))
+    }
+
+    @Test
     fun onlyValidReceiptsAndAttachmentMetadataEnterEvidence() = runTest {
         val path = "/data/user/0/com.example/files/secret-folder/private.bin"
         val evidence = listOf(

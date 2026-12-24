@@ -35,6 +35,8 @@ private val profileLabels = mapOf(
     UpdateProfileTool.NAME to DesignR.string.persona_name,
     UpdateProfileTool.IDENTITY to DesignR.string.persona_identity,
     UpdateProfileTool.SOUL to DesignR.string.persona_soul,
+    UpdateProfileTool.GENDER to DesignR.string.persona_gender,
+    UpdateProfileTool.APPEARANCE to DesignR.string.persona_appearance,
     UpdateProfileTool.USER to R.string.tool_profile_user,
 )
 

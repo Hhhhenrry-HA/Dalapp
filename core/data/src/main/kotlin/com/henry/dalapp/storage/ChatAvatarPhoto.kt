@@ -53,7 +53,7 @@ internal fun prepareChatAvatar(context: Context, uri: Uri): File {
             } catch (_: IOException) { ExifInterface.ORIENTATION_NORMAL } // EXIF is optional, not present in all decodable formats.
             val edge = minOf(decoded.width, decoded.height)
             if (edge <= 0 || maxOf(decoded.width, decoded.height) > MAX_DECODE_EDGE) throw IOException("Invalid photo dimensions")
-            val matrix = avatarOrientation(orientation).apply {
+            val matrix = photoOrientation(orientation).apply {
                 val scale = minOf(1f, AVATAR_EDGE.toFloat() / edge)
                 postScale(scale, scale)
             }
@@ -86,7 +86,7 @@ internal fun avatarSampleSize(width: Int, height: Int): Int {
     return sample
 }
 
-private fun avatarOrientation(orientation: Int) = Matrix().apply {
+internal fun photoOrientation(orientation: Int) = Matrix().apply {
     when (orientation) {
         ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
         ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)

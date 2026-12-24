@@ -46,7 +46,6 @@ import com.henry.dalapp.session.GenerationPhase
 import com.henry.dalapp.storage.DelegationReceipt
 import com.henry.dalapp.storage.Delegation
 import com.henry.dalapp.storage.DelegationStatus
-import com.henry.dalapp.ui.components.MessageAttachmentsView
 
 enum class AssistantPresence(val label: Int) {
     IDLE(DesignR.string.status_idle), BUSY(DesignR.string.status_replying), APPROVAL(DesignR.string.status_waiting_for_you),
@@ -68,22 +67,6 @@ enum class AssistantPresence(val label: Int) {
             run.compacting -> COMPACTING
             else -> BUSY
         }
-    }
-}
-
-@Composable
-fun PresenceLabel(presence: AssistantPresence) {
-    val colors = MaterialTheme.colorScheme
-    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(6.dp).background(when (presence) {
-            AssistantPresence.IDLE -> colors.outline
-            AssistantPresence.BUSY, AssistantPresence.COMPACTING -> colors.primary
-            AssistantPresence.APPROVAL, AssistantPresence.UPGRADE -> colors.tertiary
-            AssistantPresence.OFFLINE -> colors.error
-            AssistantPresence.CONNECTING -> colors.outlineVariant
-        }, CircleShape))
-        Text(stringResource(presence.label), style = MaterialTheme.typography.labelMedium,
-            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -205,7 +188,7 @@ internal fun DelegationCard(
             )
             if (result.isNotBlank()) Text(result, style = MaterialTheme.typography.bodyMedium,
                 maxLines = 3, overflow = TextOverflow.Ellipsis, onTextLayout = { overflow = it.hasVisualOverflow })
-            MessageAttachmentsView(record?.images.orEmpty(), alignEnd = false, onSaveImage = onSaveImage)
+            ChatAttachments(record?.images.orEmpty(), onSaveImage = onSaveImage)
             if (status == DelegationStatus.APPROVAL) {
                 Text(stringResource(R.string.assistant_delegate_request, name), style = MaterialTheme.typography.bodyMedium)
                 TextButton(onClick = { onOpen(receipt.assistantId) }) {

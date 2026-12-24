@@ -1,0 +1,32 @@
+<resources>
+    <string name="expression_drawing">正在画图…</string>
+    <string name="expression_speaking">正在录制语音…</string>
+    <string name="expression_missing">这条消息显示不完整，请重新打开对话。</string>
+    <string name="expression_image_failed">没有收到图片。服务可能已计费，请先核对。</string>
+    <string name="expression_voice_failed">没有收到语音，已留文字。服务可能已计费，请先核对。</string>
+    <string name="expression_no_voice">语音未发出，已留文字。</string>
+    <string name="expression_no_image">图片未发出。</string>
+    <string name="expression_confirm">确认发送</string>
+    <string name="expression_confirm_group">确认发到群里</string>
+    <string name="expression_once">允许这一次</string>
+    <string name="expression_decline">不发送</string>
+    <string name="expression_cost">按下确认后才会请求以下服务，可能产生费用。</string>
+    <string name="expression_draw">1 张图片 · %1$s</string>
+    <string name="expression_speech">1 条语音 · %1$s</string>
+    <string name="expression_limit">一次最多请 %1$d 位其他设备的成员出镜。请取消后减少出镜人数。</string>
+    <string name="expression_self">发言人本人</string>
+    <string name="expression_people">出镜：%1$s</string>
+    <string name="expression_mentions">同时请这些人回答：%1$s</string>
+    <string name="expression_images_used">会把本人的外貌描述和 %1$d 张参考图交给绘图服务。</string>
+    <string name="expression_main_only">确认后才从每位出镜好友的设备读取已设的外貌和主图，经发言人的设备交给绘图服务。群里只发成品。</string>
+    <string name="expression_description">会把本人已设的外貌描述交给绘图服务。</string>
+    <string name="expression_text_only">这个模型不支持参考图。确认后只用外貌描述绘制，长相可能不同。</string>
+    <string name="expression_text_use">仅用文字绘制</string>
+    <string name="expression_anlas">使用主图将额外消耗 %1$d Anlas。</string>
+    <string name="expression_stale">无法核对这次发送的内容，请取消后重新打开对话。</string>
+    <string name="expression_group_stale">无法核对这次发送的内容或群成员，请取消后刷新群资料。</string>
+    <string name="expression_scene">画面</string>
+    <string name="expression_words">语音内容</string>
+    <string name="expression_direction">语气：%1$s</string>
+    <string name="expression_text">文字</string>
+</resources>

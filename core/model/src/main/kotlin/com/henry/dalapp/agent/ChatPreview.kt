@@ -54,10 +54,54 @@ fun String.chatPreviewText(): String {
     return substring(start, end)
 }
 
+/** Display text excludes even the saved fallback words of an undelivered voice segment. */
+fun ReplyLayout.writtenText(body: String): String {
+    val files = parts.count { it.kind == ReplyKind.IMAGE || it.kind == ReplyKind.VOICE }
+    return checkNotNull(slices(body, files)).asSequence().filter { it.kind == ReplyKind.TEXT }
+        .joinToString(ReplyLayout.SEPARATOR) { it.text }
+}
+
+fun AgentMessage.writtenText(): String = expression?.writtenText(content) ?: content
+fun GroupEvent.writtenText(): String = expression?.writtenText(text) ?: text
+
+/** Search only the saved words and public filenames, not labels added to model history. */
+fun AgentMessage.searchableReplyExcerpt(query: String): String? {
+    fun String.matches() = contains(query, ignoreCase = true)
+    if (role != MessageRole.ASSISTANT || toolCalls.isNotEmpty()) return content.takeIf { it.matches() }
+    val slices = expression?.let { checkNotNull(it.slices(content, attachments.size)) }
+    if (slices == null) {
+        return content.takeIf { it.matches() } ?: attachments.firstNotNullOfOrNull { file ->
+            if (file.isSpokenMessage()) file.transcript.takeIf { it.matches() }
+            else if (file.kind == AttachmentKind.IMAGE && content.isBlank()) file.withPublicName().name.takeIf { it.matches() }
+            else null
+        }
+    }
+    return slices.firstNotNullOfOrNull { slice ->
+        val part = when (slice.kind) {
+            ReplyKind.TEXT, ReplyKind.VOICE_FAILED -> slice.text
+            ReplyKind.IMAGE -> attachments[checkNotNull(slice.fileIndex)].withPublicName().name
+            ReplyKind.VOICE -> attachments[checkNotNull(slice.fileIndex)].transcript
+            ReplyKind.IMAGE_FAILED -> null
+        }
+        part?.takeIf { it.matches() }
+    }
+}
+
 /** Metadata only: transcripts, file paths and bytes never enter the preview. */
-fun messagePreview(text: String, attachment: MessageAttachment?, fallbackName: String? = null): Pair<PreviewKind, String>? {
-    val original = text.chatPreviewText()
+fun messagePreview(text: String, attachment: MessageAttachment?, fallbackName: String? = null,
+    layout: ReplyLayout? = null,
+): Pair<PreviewKind, String>? {
+    val original = (layout?.writtenText(text) ?: text).chatPreviewText()
     if (original.isNotEmpty()) return PreviewKind.TEXT to original
+    if (layout != null) {
+        // A replica need not carry a file descriptor to identify the delivered media type.
+        val kind = when (layout.parts.firstOrNull { it.kind == ReplyKind.IMAGE || it.kind == ReplyKind.VOICE }?.kind) {
+            ReplyKind.IMAGE -> PreviewKind.IMAGE
+            ReplyKind.VOICE -> PreviewKind.VOICE
+            else -> PreviewKind.ATTACHMENT
+        }
+        return kind to ""
+    }
     val kind = when {
         attachment == null -> return fallbackName?.let { PreviewKind.ATTACHMENT to it.chatPreviewText() }
         attachment.kind == AttachmentKind.IMAGE || attachment.mimeType.startsWith("image/", ignoreCase = true) -> PreviewKind.IMAGE
@@ -98,7 +142,7 @@ fun GroupEvent.mentionText(roster: List<GroupMember>): String =
 
 /** Shared by viewport read-through and the public inbox. A mention alone is a valid sent message. */
 val GroupEvent.isChatMessage: Boolean get() = profile == null && !progress &&
-    (text.isNotBlank() || attachments.isNotEmpty() || attachmentNames.isNotEmpty() || mentions.isNotEmpty())
+    (text.isNotBlank() || attachments.isNotEmpty() || attachmentNames.isNotEmpty() || mentions.isNotEmpty() || expression != null)
 
 /** Only public messages count. Resolve names at send time, never against a later roster. */
 fun GroupThread.chatPreview(): ChatPreview? {
@@ -118,7 +162,7 @@ fun GroupThread.chatPreview(): ChatPreview? {
         }
     }
     val event = latest ?: return null
-    val (kind, text) = messagePreview(event.text, event.attachments.firstOrNull(), event.attachmentNames.firstOrNull())
+    val (kind, text) = messagePreview(event.text, event.attachments.firstOrNull(), event.attachmentNames.firstOrNull(), event.expression)
         ?: (PreviewKind.TEXT to event.mentionText(lastRoster).chatPreviewText())
     return ChatPreview(event.id, event.createdAt, text, kind, incoming, event.sender?.labelIn(lastRoster)?.chatPreviewText(), lastIncoming)
 }

@@ -25,13 +25,11 @@
     <string name="speech_settings_language_ko">韩语</string>
     <string name="speech_settings_voice">音色 ID</string>
     <string name="speech_settings_openai_voice_hint">选择预设或输入自定义 ID。留空使用 alloy。</string>
-    <string name="speech_settings_fish_voice_hint">选择音色，或粘贴 Fish Audio 音色 ID。</string>
     <string name="speech_settings_voice_selected">已选择：%1$s</string>
-    <string name="speech_settings_lookup">选择音色</string>
-    <string name="speech_settings_voice_search">搜索音色</string>
-    <string name="speech_settings_voice_search_button">搜索</string>
-    <string name="speech_settings_voice_search_help">留空可查看推荐音色。</string>
-    <string name="speech_settings_voice_empty">没有找到音色。试试其他关键词，或直接输入音色 ID。</string>
+    <string name="speech_settings_lookup">Fish 音色库</string>
+    <string name="speech_settings_voice_search">搜名称或风格，如温柔、御姐</string>
+    <string name="speech_settings_voice_search_button">在线搜索</string>
+    <string name="speech_settings_voice_empty">没找到匹配的音色，试试其他关键词或放宽筛选。</string>
     <string name="speech_settings_voice_searching">正在查找音色…</string>
     <string name="speech_settings_auto_speak">自动朗读</string>
     <string name="speech_settings_auto_speak_help">好友完成回复后自动朗读。</string>
@@ -45,7 +43,7 @@
     <string name="speech_settings_preview_loading">正在准备试听…</string>
     <string name="speech_settings_preview_sample">你好，这是语音试听。你可以在设置里选择喜欢的声音。</string>
     <string name="speech_settings_reset">清除语音服务配置</string>
-    <string name="speech_settings_reset_body">将删除本机保存的语音服务密钥、音色和朗读缓存，关闭自动朗读，并切回系统识别和朗读。聊天记录和模型预设会保留。</string>
+    <string name="speech_settings_reset_body">将删除本机保存的语音服务密钥、收藏的音色和朗读缓存，关闭自动朗读，并切回系统识别和朗读。聊天记录和模型预设会保留。</string>
     <string name="speech_settings_reset_confirm">确认清除</string>
     <string name="speech_settings_save">保存语音设置</string>
     <string name="speech_settings_saving">正在保存…</string>
@@ -61,7 +59,6 @@
     <string name="speech_settings_cache_clearing">正在清理…</string>
     <string name="speech_settings_cache_cleared">语音缓存已清理</string>
     <string name="speech_settings_cache_failure">未能清理语音缓存，请重试。</string>
-    <string name="speech_settings_close">关闭</string>
     <string name="speech_settings_discard_title">放弃语音设置的修改？</string>
     <string name="speech_settings_discard_body">离开后，本次未保存的修改会丢失。</string>
     <string name="speech_settings_discard">放弃修改</string>

@@ -43,6 +43,32 @@ class SpeechStoreTest {
         assertEquals("alloy", config.tts.voiceId)
     }
 
+    @Test fun fishLibraryEditsDoNotChangeTheActiveServiceOrVoice() = runBlocking {
+        val file = File(temporary.root, "library")
+        var fail = false
+        fun store() = SpeechStore.forTest(file, { if (fail) error("write failed") else "test:$it" }, { it.removePrefix("test:") })
+        val original = SpeechConfig(tts = TtsConfig(TtsProvider.FISH_AUDIO, apiKey = "fake", voiceId = "original"))
+        val writer = store()
+        writer.save(original)
+        writer.saveFishFavorites(mapOf("a" to "A", "b" to "B"))
+        val reader = store()
+        val loaded = reader.load()
+        assertEquals(original.copy(fishFavorites = mapOf("a" to "A", "b" to "B")), loaded)
+        val switched = loaded.selectTtsProvider(TtsProvider.SYSTEM)
+        reader.save(switched)
+        reader.saveFishFavorites(mapOf("a" to "renamed"))
+        val updated = switched.copy(fishFavorites = mapOf("a" to "renamed"))
+        assertEquals(updated, store().load())
+        assertEquals(original.tts, updated.selectTtsProvider(TtsProvider.FISH_AUDIO).tts)
+        fail = true
+        val failure = runCatching { reader.saveFishFavorites(emptyMap()) }.exceptionOrNull()
+        assertEquals(SpeechError.STORAGE, (failure as SpeechException).error)
+        assertEquals(updated, reader.config.value)
+        assertEquals(updated, store().load())
+        reader.clear()
+        assertTrue(store().load().fishFavorites.isEmpty())
+    }
+
     @Test fun writesOnlyCiphertextAndCanReloadAndClear() = runBlocking {
         val file = File(temporary.root, "config")
         // Fake envelope for the boundary test. Android Keystore is exercised on device.

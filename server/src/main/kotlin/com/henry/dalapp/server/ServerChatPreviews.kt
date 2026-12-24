@@ -14,6 +14,7 @@ import com.henry.dalapp.env.EnvironmentKind
 import com.henry.dalapp.host.privateChatToolProduct
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ReplyLayout
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.deliveredChatPreview
@@ -28,7 +29,8 @@ private const val RECEIPT_STATUS = "json_extract(r.body,'$.toolStatus')"
 private const val PRODUCT_TOOLS = "'$IMAGE_GENERATE_TOOL_NAME','$GENERATE_SPEECH_TOOL','$PRESENT_TOOL_NAME'"
 private const val PLAIN_TEXT = "ltrim(coalesce(json_extract(m.body,'$.content'),''), $CHAT_PREVIEW_SQL_WHITESPACE)"
 
-private const val PLAIN_VISIBLE = "($PLAIN_TEXT<>'' OR coalesce(json_array_length(m.body,'$.attachments'),0)>0)"
+private const val PLAIN_LAYOUT = "json_extract(m.body,'$.expression')"
+private const val PLAIN_VISIBLE = "($PLAIN_TEXT<>'' OR coalesce(json_array_length(m.body,'$.attachments'),0)>0 OR $PLAIN_LAYOUT IS NOT NULL)"
 
 /** Only the live private journal. Returned draft streams, archived branches, groups, tasks and peer journals are not sources. */
 internal fun Connection.privateChatPreviews(): Map<String, ChatPreview> {
@@ -43,14 +45,18 @@ internal fun Connection.privateChatPreviews(): Map<String, ChatPreview> {
               AND ($PLAIN_ROLE='USER' OR ($PLAIN_ROLE='ASSISTANT' AND coalesce(json_array_length(m.body,'$.toolCalls'),0)=0))
               AND $PLAIN_VISIBLE
             GROUP BY m.owner)
-        SELECT p.owner,m.id,json_extract(m.body,'$.createdAt'),substr($PLAIN_TEXT,1,$CHAT_PREVIEW_CODE_POINTS),
-            CASE WHEN $PLAIN_TEXT='' THEN json_extract(m.body,'$.attachments[0]') END,
-            p.head,p.received,p.incoming,i.id
+        SELECT p.owner,m.id,json_extract(m.body,'$.createdAt'),
+            CASE WHEN $PLAIN_LAYOUT IS NULL THEN substr($PLAIN_TEXT,1,$CHAT_PREVIEW_CODE_POINTS)
+                 ELSE coalesce(json_extract(m.body,'$.content'),'') END,
+            CASE WHEN $PLAIN_LAYOUT IS NULL AND $PLAIN_TEXT='' THEN json_extract(m.body,'$.attachments[0]') END,
+            p.head,p.received,p.incoming,i.id,$PLAIN_LAYOUT
         FROM plain p JOIN messages m ON m.owner=p.owner AND m.journal='' AND m.seq=p.head
         LEFT JOIN messages i ON i.owner=p.owner AND i.journal='' AND i.seq=p.received
     """) { row ->
         val file = row.getString(5)?.let { HostWire.json.decodeFromString<MessageAttachment>(it) }
-        val head = messagePreview(row.getString(4), file)?.let { ChatPreview(row.getString(2), row.getLong(3), it.second, it.first, 0) }
+        val layout = row.getString(10)?.let { HostWire.json.decodeFromString<ReplyLayout>(it) }
+        val head = messagePreview(row.getString(4), file, layout = layout)
+            ?.let { ChatPreview(row.getString(2), row.getLong(3), it.second, it.first, 0) }
         row.getString(1) to ChatPreviewSelection(head, row.getLong(6), row.getLong(7), row.getString(9), row.getInt(8))
     }.toMap().toMutableMap()
     // Page only delivery batches, with the minimum columns needed to bind a successful receipt.

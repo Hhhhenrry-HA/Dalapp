@@ -128,24 +128,33 @@ class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
             ?: throw SpeechException(SpeechError.INVALID_RESPONSE)
     }
 
-    suspend fun searchFishVoices(baseUrl: String, query: String, apiKey: String = ""): List<FishVoice> {
+    suspend fun searchFishVoices(baseUrl: String, query: FishVoiceQuery, apiKey: String = "", page: Int = 1): FishVoicePage {
+        require(page > 0)
         val base = validatedUrl(baseUrl, FISH_URL)
         val prefix = base.encodedPath.trimEnd('/').removeSuffix("/tts").removeSuffix("/v1")
         val path = if (prefix.endsWith("/model")) prefix else "$prefix/model"
+        val pageSize = 50
         val builder = base.newBuilder().encodedPath(path)
-            .addQueryParameter("page_size", "24")
-            .addQueryParameter("page_number", "1")
-        query.trim().takeIf(String::isNotEmpty)?.let { builder.addQueryParameter("title", it) }
+            .addQueryParameter("page_size", pageSize.toString())
+            .addQueryParameter("page_number", page.toString())
+            .addQueryParameter("sort_by", query.sort.field)
+        query.keyword.trim().takeIf(String::isNotEmpty)?.let { builder.addQueryParameter("title", it) }
+        query.language.code?.let { builder.addQueryParameter("language", it) }
+        query.type.tag?.let { builder.addQueryParameter("tag", it) }
         val url = builder.build()
         // The official catalog is public; explicitly configured gateways may authenticate all routes.
         val directoryKey = apiKey.takeIf { !isFishOfficial(base) && it.isNotBlank() }
         val response = objectResponse(exchange(request(url, directoryKey).build(), MAX_JSON_BYTES))
         val items = response["items"] as? JsonArray ?: throw SpeechException(SpeechError.INVALID_RESPONSE)
-        return items.mapNotNull { item ->
+        val voices = items.mapNotNull { item ->
             val voice = item as? JsonObject ?: return@mapNotNull null
-            val id = voice.string("_id")?.takeIf(String::isNotBlank) ?: return@mapNotNull null
-            FishVoice(id, voice.string("title")?.takeIf(String::isNotBlank) ?: id, voice.string("description").orEmpty())
+            val id = voice.string("_id")?.trim()?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
+            val tags = (voice["tags"] as? JsonArray)?.mapNotNull { tag ->
+                (tag as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf(String::isNotEmpty)
+            }.orEmpty()
+            FishVoice(id, voice.string("title")?.trim().orEmpty(), voice.string("description").orEmpty(), tags)
         }.distinctBy(FishVoice::id)
+        return FishVoicePage(voices, items.size == pageSize)
     }
 
     private suspend fun exchange(request: Request, maxBytes: Long, audioType: String? = null): ByteArray =

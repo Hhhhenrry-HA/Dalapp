@@ -125,9 +125,10 @@
 
 ## 存储与便携备份
 
-- `LocalDatabases` 为同一仓库装配 [业务库 Room 15](../../core/data/src/main/kotlin/com/henry/dalapp/storage/DalappDatabase.kt#L22-L35)（`dalapp.db`）与 **配置库 Room 1**（`dalapp-services.db`）。`DalappRepository.openStorage` 先打开业务库完成[配置分离](DECISIONS.md#103-长期连接配置独立于业务库2026-12-20)，再校验配置、凭据和助手授权，之后界面、任务和设备同步才开始订阅。`ServiceChanges` 管理删除助手和备份恢复时的跨库回退。两库版本和 ZIP 格式分别演进。
+- `LocalDatabases` 为同一仓库装配 [业务库 Room 16](../../core/data/src/main/kotlin/com/henry/dalapp/storage/DalappDatabase.kt#L22-L35)（`dalapp.db`）与 **配置库 Room 1**（`dalapp-services.db`）。`DalappRepository.openStorage` 先打开业务库完成[配置分离](DECISIONS.md#103-长期连接配置独立于业务库2026-12-20)，再校验配置、凭据和助手授权，之后界面、任务和设备同步才开始订阅。`ServiceChanges` 管理删除助手和备份恢复时的跨库回退。两库版本和 ZIP 格式分别演进。
+- 好友设定与媒体答复的归属、临时状态和删除规则见[决策 #174](DECISIONS.md#174-好友资料与一次有序答复2026-12-24)。[手机迁移](../../core/data/src/main/kotlin/com/henry/dalapp/storage/DalappDatabase.kt#L27-L35)将参考图按好友独立保存，删除好友时级联清理。VPS 在[服务器库](../../server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt#L225-L232)升级，手机与服务器依[协议版本](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostWire.kt#L15)配套更新，不借用手机表或聊天缓存。
 - 业务库从 12 迁移到 13 仅增加 `pending_attachment_deletes`。本机清空、VPS 回执及播放副本的恢复见[回收与用量来源](DECISIONS.md#142-清空后的回收与用量来源2026-12-22)。
-- 便携备份只读写 **V5（`dalapp-backup-v5`）**，模型服务按完整 `ProviderProfile`（含模型列表）写入 `profiles.json`，不是扁平模型预设。校验格式、条目和摘要后才进入恢复；不接收旧格式或转换旧资料。
+- 便携备份写 **V6（`dalapp-backup-v6`）**，也能读 V5。V6 按好友独立校验并导入外貌参考图与音色绑定，不带媒体授权、音色收藏或语音凭据。已有好友保留本机媒体授权，新增好友恢复为每次询问；V5 缺少的表达设定不覆盖本机已有值。模型服务按完整 `ProviderProfile`（含模型列表）写入 `profiles.json`。校验格式、条目和摘要后才进入恢复。
 - ZIP 包含本机助手的设定、主对话、旧回复、委托结果、私有 Markdown 记忆及相关附件，共享用户资料、手机共享记忆主库，以及手机上的模型服务、MCP、SSH 连接配置、技能和应用设置。凭据默认排除；[加密备份规则](DECISIONS.md#123-连接身份与凭据保护2026-12-21)。无凭据备份只在符合保留条件（如同一模型服务协议与地址）时保留本机已有凭据。**不备份**工作区文件、任务计划和日志、SSH 助手授权、服务器配对或服务器助手数据、DSH 设备和会话、草稿与上次打开位置。
 - 恢复按标识合并，不能借同一个 ID 将任务日志变成助手对话；还原的 SSH 连接不带助手授权。相同内容的附件按摘要复用，不按归档文件名覆盖已有本机文件。未完成的委托作为中断结果导入，不重新下发。写入前暂存文件，失败尝试回滚文件与设置；回滚本身失败要报告，不能保证任何失败都等于数据未改动。
 

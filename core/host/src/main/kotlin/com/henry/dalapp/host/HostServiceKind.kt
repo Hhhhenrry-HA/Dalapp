@@ -12,9 +12,7 @@ enum class HostServiceKind(val wireId: String) {
 
     /** Select only the current backend without exposing saved fallback profiles. */
     fun project(source: HostService): HostService? = when (this) {
-        SPEECH -> source.speech?.takeIf {
-            it.canGenerateVoice
-        }?.let { HostService(speech = it) }
+        SPEECH -> source.speech?.takeIf { it.hasCloudConnection }?.let { HostService(speech = it) }
         IMAGE -> source.image?.activeHostBackend()?.let { HostService(image = it) }
         SEARCH -> source.search?.takeIf { it.provider != WebSearchProvider.NONE && it.apiKey.isNotBlank() }
             ?.let { HostService(search = it.copy(profiles = emptyMap())) }
@@ -27,10 +25,7 @@ enum class HostServiceKind(val wireId: String) {
 }
 
 private fun ImageGenConfig.activeHostBackend(): ImageGenConfig? {
-    if (provider == ImageGenProvider.NONE ||
-        (provider == ImageGenProvider.COMFLY && (baseUrl.isBlank() || comflyWorkflowJson.isBlank())) ||
-        (provider in setOf(ImageGenProvider.GPT_RESPONSES, ImageGenProvider.GEMINI, ImageGenProvider.NOVELAI) && apiKey.isBlank())
-    ) return null
+    if (!com.henry.dalapp.agent.canDraw(this)) return null
     val defaults = ImageGenConfig()
     return copy(
         profiles = emptyMap(),

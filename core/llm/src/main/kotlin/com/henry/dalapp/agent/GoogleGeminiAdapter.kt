@@ -118,11 +118,20 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
                 }
 
                 MessageRole.ASSISTANT -> {
-                    val parts = msg.nativePayload(PAYLOAD_KEY).obj()?.get("parts").arr()
+                    val (text, images) = replay.assistant(i)
+                    val native = msg.nativePayload(PAYLOAD_KEY).obj()?.get("parts").arr()
                         ?.takeIf { it.isNotEmpty() }
                         ?.let(GoogleGeminiProtocol::sanitizeReplayParts)
                         ?.takeIf { it.isNotEmpty() }
-                        ?: GoogleGeminiProtocol.sanitizeReplayParts(rebuiltParts(msg))
+                    val parts = buildJsonArray {
+                        val base = native ?: GoogleGeminiProtocol.sanitizeReplayParts(rebuiltParts(msg, text.rebuilt))
+                        base.forEach { add(it) }
+                        if (native != null && text.afterNative.isNotBlank()) add(textPart(text.afterNative))
+                        for ((label, image) in images) {
+                            add(textPart(label))
+                            add(inlineData(image))
+                        }
+                    }
                     val signed = GoogleGeminiProtocol.ensureFunctionCallSignatures(parts)
                     if (signed.isNotEmpty()) add(content("model", signed))
                     i++
@@ -166,8 +175,8 @@ internal object GoogleGeminiAdapter : ProviderAdapter {
     }
 
     /** 无原生 parts 的历史（来自其他协议）。input 必须是对象；参数无效的调用已由执行器以失败回执记录。 */
-    private fun rebuiltParts(msg: AgentMessage) = buildJsonArray {
-        if (msg.hasVisibleText()) add(textPart(msg.content))
+    private fun rebuiltParts(msg: AgentMessage, text: String) = buildJsonArray {
+        if (text.isNotBlank()) add(textPart(text))
         for (call in msg.toolCalls) {
             add(
                 buildJsonObject {

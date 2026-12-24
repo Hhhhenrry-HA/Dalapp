@@ -3,6 +3,10 @@ package com.henry.dalapp.storage
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.AttachmentKind
+import com.henry.dalapp.agent.ReplyKind
+import com.henry.dalapp.agent.ReplyLayout
+import com.henry.dalapp.agent.ReplyPart
 import com.henry.dalapp.agent.CompactionRecord
 import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupMember
@@ -119,6 +123,60 @@ class ReplyVersionRepositoryTest {
     }
 
     @Test
+    fun aVoiceOnlyReplyIsOneSearchableUnreadItemAndOneArchivedVersion() = runTest {
+        val question = user("What did you find?")
+        val id = saveQuestion(repo.ensureAssistant(), question)
+        val file = repo.attachmentStore.fileFor("spoken-reply.mp3").apply { writeBytes(byteArrayOf(1)) }
+        val voice = MessageAttachment(name = file.name, mimeType = "audio/mpeg", localPath = file.path,
+            transcript = "She said \"the 100%_draft\" is ready.")
+        val reply = answer("").copy(attachments = listOf(voice), expression = ReplyLayout(listOf(ReplyPart(ReplyKind.VOICE))))
+        repo.commitReply(id, reply)
+        val preview = db.main.localChatPreviews().first().getValue(id)
+        assertEquals(reply.id, preview.lastIncomingId)
+        assertEquals(1, preview.incoming)
+        assertEquals(com.henry.dalapp.agent.PreviewKind.VOICE, preview.kind)
+        assertEquals("", preview.text)
+        val match = repo.searchMessages("\"the 100%_DRAFT\"", id).single()
+        assertEquals(reply.id, match.messageId)
+        assertEquals(voice.transcript, match.content)
+        assertTrue(repo.searchMessages(file.path, id).isEmpty())
+        assertEquals(listOf(question), repo.beginRegeneration(id, question.id, reply.id))
+        val replacement = answer("A new answer")
+        repo.commitReply(id, replacement)
+        val archived = repo.observeReplyVersions(id).first().getValue(question.id).single()
+        assertEquals(listOf(reply), archived.messages)
+        assertEquals(listOf(question, replacement), repo.getMessages(id))
+        assertTrue(repo.searchMessages("100%_draft", id).isEmpty())
+    }
+
+    @Test
+    fun interruptedStructuredRegenerationRetainsDeliveredMediaButNotTheDraftOrReplacesTheOldReply() = runTest {
+        val question = user("question")
+        val id = saveQuestion(repo.ensureAssistant(), question)
+        val previous = answer("original answer")
+        repo.commitReply(id, previous)
+        checkNotNull(repo.beginRegeneration(id, question.id, previous.id))
+        val draft = answer("pending").copy(isStreaming = true,
+            expression = ReplyLayout(listOf(ReplyPart(ReplyKind.TEXT, 7), ReplyPart(ReplyKind.IMAGE))))
+        repo.checkpointReply(id, draft)
+        assertEquals(listOf(id), repo.recoverInterruptedRuns("interrupted"))
+        assertEquals(listOf(question, previous), repo.getMessages(id))
+        assertTrue(repo.observeReplyVersions(id).first().getValue(question.id).single().messages.none { it.id == draft.id })
+
+        checkNotNull(repo.beginRegeneration(id, question.id, previous.id))
+        val file = repo.attachmentStore.fileFor("interrupted.png").apply { writeText("image content") }
+        val delivered = answer("").copy(expression = ReplyLayout(listOf(ReplyPart(ReplyKind.IMAGE))), attachments = listOf(
+            MessageAttachment(name = file.name, mimeType = "image/png", localPath = file.path, kind = AttachmentKind.IMAGE),
+        ))
+        assertTrue(repo.appendMessage(id, delivered))
+        repo.finishRun(id, partial = draft)
+        assertEquals(listOf(question, previous), repo.getMessages(id))
+        val versions = repo.observeReplyVersions(id).first().getValue(question.id)
+        assertTrue(versions.all { it.interrupted && it.messages.none { part -> part.id == draft.id } })
+        assertTrue(versions.any { it.messages == listOf(delivered) })
+    }
+
+    @Test
     fun archivedAttachmentSurvivesBackupAndUnrelatedDeleteThenFollowsItsQuestion() = runTest {
         val first = user("older question")
         val id = saveQuestion(repo.ensureAssistant(), first)
@@ -127,10 +185,19 @@ class ReplyVersionRepositoryTest {
         val question = user("latest")
         saveQuestion(id, question)
         val file = repo.attachmentStore.fileFor("archived.png").apply { writeText("image content") }
-        val previous = answer("answer with file").copy(attachments = listOf(
-            MessageAttachment(name = file.name, mimeType = "image/png", localPath = file.path),
+        val layout = ReplyLayout(listOf(ReplyPart(ReplyKind.TEXT, 6), ReplyPart(ReplyKind.IMAGE), ReplyPart(ReplyKind.TEXT, 5)))
+        val previous = answer("before\n\nafter").copy(expression = layout, attachments = listOf(
+            MessageAttachment(name = file.name, mimeType = "image/png", localPath = file.path, kind = AttachmentKind.IMAGE),
         ))
         repo.commitReply(id, previous)
+        assertEquals(layout, repo.getMessages(id).last().expression)
+        val snapshot = repo.snapshotForBackup(includeSecrets = false)
+        val item = snapshot.conversations.single()
+        val invalid = item.messages.last().copy(expression = ReplyLayout(listOf(ReplyPart(ReplyKind.IMAGE))))
+        assertTrue(runCatching { repo.restoreFromBackup(snapshot.copy(
+            conversations = listOf(item.copy(messages = item.messages.dropLast(1) + invalid)),
+        )) }.exceptionOrNull() is BackupFormatException)
+        assertEquals(layout, repo.getMessages(id).last().expression)
         checkNotNull(repo.beginRegeneration(id, question.id, previous.id))
         val current = answer("no attachment")
         repo.commitReply(id, current)
@@ -149,6 +216,8 @@ class ReplyVersionRepositoryTest {
             assertTrue(restoredDb.main.attachmentCleanupDao().pending().isEmpty())
             assertEquals(listOf(first, question, current), restored.getMessages(id))
             val archive = restored.observeReplyVersions(id).first().getValue(question.id).single()
+            assertEquals(layout, archive.messages.single().expression)
+            assertEquals(previous.content, archive.messages.single().content)
             val restoredFile = File(archive.messages.single().attachments.single().localPath)
             assertEquals(restored.attachmentStore.root.canonicalFile, restoredFile.parentFile)
             assertEquals("image content", restoredFile.readText())

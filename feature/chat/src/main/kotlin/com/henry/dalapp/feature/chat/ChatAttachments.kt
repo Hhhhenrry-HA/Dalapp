@@ -176,6 +176,8 @@ internal fun ChatAttachments(
     onSaveImage: ((MessageAttachment) -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     showFileActions: Boolean = false,
+    received: Boolean = true,
+    preferredFriendPhotoTarget: String? = null,
 ) {
     if (attachments.isEmpty()) return
     val hostedLoader = LocalHostedMedia.current
@@ -194,9 +196,12 @@ internal fun ChatAttachments(
                 )
                 attachment.isVoiceMessage && player != null ->
                     VoiceBubble(attachment, player, loader, alignEnd, onLongClick)
-                hosted && attachment.kind == AttachmentKind.IMAGE ->
-                    HostedImage(attachment, loader, alignEnd, onSaveImage, onLongClick)
-                hosted || (showFileActions && attachment.kind != AttachmentKind.IMAGE) ->
+                attachment.kind == AttachmentKind.IMAGE -> {
+                    val actions = friendPhotoActions(received, preferredFriendPhotoTarget) { loader(attachment) }
+                    if (hosted) HostedImage(attachment, loader, alignEnd, onSaveImage, onLongClick, actions)
+                    else MessageAttachmentsView(listOf(attachment), alignEnd, onSaveImage, onLongClick, extraImageActions = actions)
+                }
+                hosted || showFileActions ->
                     OpenableAttachmentChip(attachment, loadFile = { loader(attachment) }, onLongClick = onLongClick,
                         showFileActions = showFileActions)
                 else ->
@@ -213,6 +218,7 @@ private fun HostedImage(
     alignEnd: Boolean,
     onSaveImage: ((MessageAttachment) -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
+    extraImageActions: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
 ) = key(loader) {
     var attempt by remember(attachment.id) { mutableStateOf(0) }
     val result by produceState<Result<File>?>(null, attachment, attempt) {
@@ -229,6 +235,7 @@ private fun HostedImage(
             onSaveImage = onSaveImage,
             onLongClick = onLongClick,
             resolveFile = { loader(attachment) },
+            extraImageActions = extraImageActions,
         )
     } else if (result == null) {
         Text(

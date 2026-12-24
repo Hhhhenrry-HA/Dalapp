@@ -68,14 +68,17 @@ class SpeechTransportTest {
             val transport = SpeechTransport()
             val fish = TtsConfig(TtsProvider.FISH_AUDIO, "$base/gateway/fish/", "test-key", "private-model", "fish-id")
             val openAi = TtsConfig(TtsProvider.OPENAI, base, "test-key", "test-model", "test-voice")
-            assertEquals(listOf(FishVoice("fish-id", "Demo voice", "Sample")), transport.searchFishVoices(fish.baseUrl, "中文 & title", fish.apiKey))
+            val filters = FishVoiceQuery(" 中文 & title ", FishVoiceType.FEMALE, FishLanguage.JAPANESE, FishSort.SCORE)
+            val result = transport.searchFishVoices(fish.baseUrl, filters, fish.apiKey, page = 2)
+            assertEquals(listOf(FishVoice("fish-id", "Demo voice", "Sample")), result.voices)
+            assertFalse(result.hasMore)
             assertEquals(audio, transport.synthesize(fish, "朗读这一句").decodeToString())
             assertEquals(audio, transport.synthesize(openAi, "Read this").decodeToString())
         }
         val directory = requests.remove()
         assertEquals("/gateway/fish/model", directory.path)
         assertEquals("Bearer test-key", directory.authorization)
-        assertEquals("page_size=24&page_number=1&title=中文 & title", directory.query)
+        assertEquals("page_size=50&page_number=2&sort_by=score&title=中文 & title&language=ja&tag=female", directory.query)
         val fish = requests.remove()
         assertEquals("/gateway/fish/v1/tts", fish.path)
         assertEquals("Bearer test-key", fish.authorization)
@@ -101,13 +104,23 @@ class SpeechTransportTest {
             val request = chain.request()
             requests += request
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
-                .body("""{"items":[{"_id":"fish-id","title":"Demo voice"}]}""".toResponseBody()).build()
+                .body("""{"items":[{"_id":"fish-id","title":"Demo voice","tags":["clear",null,1]},{"_id":"fish-id"}]}""".toResponseBody()).build()
         }.build()
         val transport = SpeechTransport(client)
-        val expected = listOf(FishVoice("fish-id", "Demo voice"))
-        assertEquals(expected, transport.searchFishVoices("", ""))
-        assertEquals(expected, transport.searchFishVoices("https://api.fish.audio./v1/tts", "Demo", "test-key"))
+        val expected = FishVoicePage(listOf(FishVoice("fish-id", "Demo voice", tags = listOf("clear"))), false)
+        assertEquals(expected, transport.searchFishVoices("", FishVoiceQuery()))
+        val latest = FishVoiceQuery("Demo", FishVoiceType.MALE, FishLanguage.ANY, FishSort.NEWEST)
+        assertEquals(expected, transport.searchFishVoices("https://api.fish.audio./v1/tts", latest, "test-key"))
         assertEquals(2, requests.size)
+        val defaults = requests.first().url
+        assertEquals("task_count", defaults.queryParameter("sort_by"))
+        assertEquals("zh", defaults.queryParameter("language"))
+        assertEquals(null, defaults.queryParameter("tag"))
+        assertEquals(null, defaults.queryParameter("title"))
+        val filtered = requests.last().url
+        assertEquals("created_at", filtered.queryParameter("sort_by"))
+        assertEquals("male", filtered.queryParameter("tag"))
+        assertEquals(null, filtered.queryParameter("language"))
         requests.forEach { request ->
             assertEquals("GET", request.method)
             assertEquals("/model", request.url.encodedPath)
@@ -133,7 +146,7 @@ class SpeechTransportTest {
             assertEquals(SpeechError.HTTP, rejected.error)
             assertEquals(503, rejected.httpStatus)
             assertFalse(rejected.toString().contains("private"))
-            val redirect = runCatching { transport.searchFishVoices(fish.baseUrl, "") }.exceptionOrNull() as SpeechException
+            val redirect = runCatching { transport.searchFishVoices(fish.baseUrl, FishVoiceQuery()) }.exceptionOrNull() as SpeechException
             assertEquals(307, redirect.httpStatus)
             assertEquals(2, count.get())
         }

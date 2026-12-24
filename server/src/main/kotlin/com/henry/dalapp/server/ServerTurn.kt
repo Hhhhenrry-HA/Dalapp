@@ -55,6 +55,7 @@ internal class ServerTurn(
         userGrant: Long?,
         schedules: ServerScheduleAccess,
         replaceProfile: suspend (ResidentProfile, ResidentProfile) -> Boolean,
+        onInterruptedReply: suspend (AgentMessage) -> Unit,
         commit: suspend (AgentMessage) -> Unit,
     ): List<AgentMessage> {
         val id = assistant.id
@@ -65,7 +66,8 @@ internal class ServerTurn(
         check(question.role == MessageRole.USER || (run.journal.isEmpty() && question.isDelegationEvent))
         return withInput(assistant, config, model, run, history, handoffs, cancelContinuations, group,
             regeneration = regeneration != null, currentAttachments = question.attachments,
-            groupFiles = groupFiles, schedules = schedules, replaceProfile = replaceProfile, userGrant = userGrant) { input, registry, images ->
+            groupFiles = groupFiles, schedules = schedules, guests = approvals as? GuestPortraits,
+            replaceProfile = replaceProfile, userGrant = userGrant) { input, registry, images ->
             val mediaAdapter = adapter.withGeneratedImages(store, id, run.id.takeIf { run.isGroup }.orEmpty())
             val compression = compaction(mediaAdapter, model)
             AgentRunner(mediaAdapter).run(model, input.systemPrompt, history, registry, assistant.mode, approvals,
@@ -77,6 +79,7 @@ internal class ServerTurn(
                 onStreamDraft = onDraft, onEvent = { event ->
                     when (event) {
                         is AgentRunEvent.AssistantCommitted -> commit(event.message)
+                        is AgentRunEvent.AssistantInterrupted -> onInterruptedReply(event.message)
                         is AgentRunEvent.ToolStarted -> onActivity(event.call, true)
                         is AgentRunEvent.ParallelCompleted -> onActivity(event.call, false)
                         is AgentRunEvent.WorkFinished -> commit(event.message)
@@ -138,6 +141,7 @@ internal class ServerTurn(
         history: List<AgentMessage>, handoffs: ServerHandoffs, cancelContinuations: suspend () -> Boolean,
         group: GroupTurn?, regeneration: Boolean = false, currentAttachments: List<MessageAttachment> = emptyList(),
         userGrant: Long? = null, groupFiles: ServerGroupAttachments? = null, schedules: ServerScheduleAccess? = null,
+        guests: GuestPortraits? = null,
         replaceProfile: suspend (ResidentProfile, ResidentProfile) -> Boolean = { _, _ -> error("No active turn") },
         use: suspend (LlmChatRequest, ToolRegistry, MutableList<MessageAttachment>) -> T,
     ): T {
@@ -151,7 +155,7 @@ internal class ServerTurn(
         val workspacePort = LocalDirectoryWorkspace(workspace.toFile(), EnvironmentStatus(
             LOCAL_WORKSPACE_ID, kind.labelZh, kind, workspace.toString(), true,
         ))
-        val profile = ResidentProfile(assistant.name, assistant.identity, assistant.soul, config.user)
+        val profile = ResidentProfile(assistant.name, assistant.identity, assistant.soul, config.user, assistant.expression)
         val interactive = run.taskId.isEmpty() && run.issuer.isEmpty() && history.lastOrNull()?.isDelegationEvent != true
         val skills = config.skills.values.mapNotNull { it.item }.filter { it.enabled }.associateByTo(linkedMapOf()) { it.id }
         val readSkill: (String) -> SkillDocument? = skills::get
@@ -195,6 +199,9 @@ internal class ServerTurn(
                 groupFile = group?.let { GroupFileSnapshot { name, mime, bytes -> store.saveGroupFile(id, run.id, name, mime, bytes) } },
                 turnAttachmentTool = store.turnAttachmentTool(id, run, currentAttachments, group?.input, groupFiles),
             )
+            if (model.supportsTools) {
+                registry.enableExpression(profile, group, services.expression(config, assistant, run, store, guests), interactive)
+            }
             val base = DalappPrompts.buildSystemPrompt(profile, memoryDirectory(memory), supportsTools = model.supportsTools,
                 home = DalappPrompts.Home.Server(sharedPending = shared?.pending == true), sharedDirectory = shared?.directory,
                 tools = registry.definitions(), delegated = run.issuer.isNotEmpty(),

@@ -24,7 +24,8 @@ object ImageGenChoices {
     const val MEDIUM_SAMPLER = "k_euler_ancestral"
     internal val novelV5Models = listOf("nai-diffusion-5-full", NOVELAI_MEDIUM, "nai-diffusion-5-curated")
     internal val novelV3Models = listOf("nai-diffusion-3", "nai-diffusion-furry-3")
-    val NOVELAI_MODELS = novelV5Models + listOf("nai-diffusion-4-5-full", "nai-diffusion-4-5-curated", "nai-diffusion-4-full") + novelV3Models
+    internal val novelV45Models = listOf("nai-diffusion-4-5-full", "nai-diffusion-4-5-curated")
+    val NOVELAI_MODELS = novelV5Models + novelV45Models + "nai-diffusion-4-full" + novelV3Models
     val NOVELAI_SAMPLERS = listOf("k_euler_ancestral", "k_euler", "k_dpmpp_2m", "k_dpmpp_2s_ancestral", "k_dpmpp_sde", "ddim")
     val NOVELAI_SCHEDULERS = listOf("native", "karras", "exponential", "polyexponential")
     val NOVELAI_SIZES = listOf("832x1216", "1216x832", "1024x1024", "768x1280", "1280x768")

@@ -130,7 +130,8 @@ class BackupCodecTest {
         assertEquals("hi", decoded.conversations.single().messages.single().content)
         assertEquals("a.png", decoded.conversations.single().messages.single().attachments.single().name)
         assertEquals(original.profiles, decoded.profiles)
-        assertEquals(AssistantBackupProfile("Travel assistant", "Concise"), decoded.conversations.single().assistant)
+        assertEquals(AssistantBackupProfile("Travel assistant", "Concise", expression = AssistantBackupExpression()),
+            decoded.conversations.single().assistant)
         assertEquals("# me", decoded.assistantMemories.getValue("c1")["people/me.md"])
         assertEquals("Shared profile", decoded.assistantHome.user)
         assertEquals(setOf("demo"), decoded.skills.keys)

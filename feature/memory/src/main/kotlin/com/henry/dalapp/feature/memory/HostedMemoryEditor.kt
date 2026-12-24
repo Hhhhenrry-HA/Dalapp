@@ -1,6 +1,10 @@
 package com.henry.dalapp.feature.memory
 
+import com.henry.dalapp.agent.PortraitRef
 import com.henry.dalapp.storage.AssistantPersona
+import com.henry.dalapp.storage.readPersona
+import com.henry.dalapp.storage.readPortrait
+import com.henry.dalapp.storage.replacePersona
 import com.henry.dalapp.host.*
 import kotlinx.coroutines.flow.flow
 import com.henry.dalapp.storage.HostFleet
@@ -25,7 +29,7 @@ internal class HostedMemoryEditor(
     val memory = _memory.asStateFlow()
     private val _memoryFailed = MutableStateFlow(false)
     val memoryFailed = _memoryFailed.asStateFlow()
-    val persona = ProfileEditor(scope, { flow { emit(assistant().persona()) } }, ::replacePersona) { draft, expected ->
+    val persona = ProfileEditor(scope, { flow { emit(fleet.readPersona(owner)) } }, ::replacePersona) { draft, expected ->
         draft.replacement(expected)
     }
     private var memoryJob: Job? = null
@@ -84,24 +88,11 @@ internal class HostedMemoryEditor(
         }
     }
 
-    private suspend fun replacePersona(expected: AssistantPersona, next: AssistantPersona): AssistantPersona? {
-        val current = assistant()
-        if (current.persona() != expected) return null
-        val reply = try {
-            request("update") {
-                copy(name = next.name, identity = next.identity, soul = next.soul, modelId = current.modelId,
-                    mode = current.mode, revision = current.revision + 1)
-            }
-        } catch (e: com.henry.dalapp.storage.HostFailure) {
-            if (e.code == "STALE") return null
-            throw e
-        }
-        return reply.assistants.single { it.id == owner.assistant }.persona()
-    }
+    suspend fun readPortrait(ref: PortraitRef) = fleet.readPortrait(owner, ref)
 
-    private suspend fun assistant(): HostAssistant = request(HOST_PRIVATE_MEMORY_READ) {
-        copy(privateMemory = HostPrivateMemoryRequest(HostPrivateMemoryOperation.PERSONA))
-    }.also { check(it.ok) }.assistants.single { it.id == owner.assistant }
+    private suspend fun replacePersona(
+        expected: AssistantPersona, next: AssistantPersona, portraits: Map<String, ByteArray>,
+    ): AssistantPersona? = fleet.replacePersona(owner, expected, next, portraits)
 
     private suspend fun privateMemory(input: HostPrivateMemoryRequest): HostPrivateMemoryReply {
         val write = input.operation in setOf(HostPrivateMemoryOperation.SAVE, HostPrivateMemoryOperation.DELETE)
@@ -115,5 +106,5 @@ internal class HostedMemoryEditor(
         return fleet.request(device.sshId, HostRequest(action, serverId = owner.server, assistantId = owner.assistant).fields())
     }
 
-    private fun HostAssistant.persona() = AssistantPersona(name, identity, soul)
+    private fun HostAssistant.persona() = AssistantPersona(name, identity, soul, expression)
 }

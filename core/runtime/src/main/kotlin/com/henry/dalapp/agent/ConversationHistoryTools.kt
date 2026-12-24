@@ -123,13 +123,17 @@ class ConversationHistoryTools(
                 val latest = current[group.id] ?: return@mapNotNull null
                 val announcements = latest.events.asSequence().filter { it.progress && it.sender?.id == source.memberId }
                     .associateBy { it.id }
+                val publishedExpressions = latest.events.asSequence()
+                    .filter { it.sender?.id == source.memberId && it.expression != null }
+                    .mapNotNull { it.triggerId }.toSet()
                 for (event in latest.events) {
                     val names = event.publicFileNames()
                     if (event.profile == null) add(Row(event.id, event.sender?.let { if (it.id == source.memberId) "self" else it.name } ?: "user",
-                        "public", event.createdAt, visibleText(event.text, event.publicVoiceTranscripts(), names),
+                        "public", event.createdAt, if (event.expression != null) event.expressionText()
+                        else visibleText(event.text, event.publicVoiceTranscripts(), names),
                         if (window.id == currentGroup) names else emptyList()))
                     for (batch in work.getValue(group.id)[event.id].orEmpty()) for (record in batch.records) {
-                        if (record.role == MessageRole.USER) continue
+                        if (record.role == MessageRole.USER || (record.hasExpression && event.id in publishedExpressions)) continue
                         val published = record.role == MessageRole.ASSISTANT && record.toolCalls.isNotEmpty() &&
                             announcements.isNotEmpty() && announcements[groupProgressId(record.id)]?.text == record.content
                         privateRow(if (published) record.copy(content = "") else record)?.let { add(it.copy(kind = "work")) }
@@ -145,15 +149,17 @@ class ConversationHistoryTools(
             message.role == MessageRole.NOTICE || message.role == MessageRole.CHECKPOINT ||
             message.toolName?.let { it in historyToolNames } == true) return null
         val calls = message.toolCalls.filterNot { it.name in historyToolNames }.map { "${it.name} ${it.argumentsJson}" }
-        if (message.content.isBlank() && message.attachments.isEmpty() && calls.isEmpty()) return null
+        if (!message.hasExpression && message.content.isBlank() && message.attachments.isEmpty() && calls.isEmpty()) return null
         val author = when (message.role) {
             MessageRole.USER -> message.delegationSource?.assistantName ?: "user"
             MessageRole.TOOL -> message.toolName ?: "tool"
             else -> "self"
         }
         val kind = if (message.role == MessageRole.TOOL || message.toolCalls.isNotEmpty()) "work" else "private"
-        return Row(message.id, author, kind, message.createdAt, visibleText(message.content,
-            message.attachments.mapNotNull { it.transcript.takeIf(String::isNotBlank) }, message.attachments.map { it.name } + calls))
+        val body = message.assistantExpressionTextOrNull() ?: visibleText(message.content,
+            message.attachments.mapNotNull { it.transcript.takeIf(String::isNotBlank) }, message.attachments.map { it.name } + calls)
+        if (body.isBlank()) return null
+        return Row(message.id, author, kind, message.createdAt, body)
     }
 
     private fun visibleText(body: String, transcripts: List<String>, names: List<String>) =

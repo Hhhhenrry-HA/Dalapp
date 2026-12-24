@@ -26,6 +26,9 @@ internal fun GroupInput.validateFor(groupId: String, member: String, refs: List<
 }
 
 internal fun validGroupRequest(req: HostRequest): Boolean {
+    if (req.guestPortraits.isNotEmpty() && (req.action != "approve" || !req.approved || req.phoneEdit != null ||
+            !validUuid(req.groupId) || !validUuid(req.runId) || !validUuid(req.approvalId) ||
+            req.guestPortraits.size > MAX_CROSS_HOST_GUESTS)) return false
     val refs = setOf("groupSend", HOST_GROUP_CONTEXT, HOST_GROUP_COMPACT,
         HOST_GROUP_REPLICA_BEGIN, HOST_GROUP_REPLICA_PAGE, HOST_GROUP_REPLICA_COMMIT)
     if (req.action == HOST_GROUP_ATTACHMENT) {
@@ -57,26 +60,29 @@ internal fun HostGroupRef.compactionDigest(): String = "compact:$generation:$thr
 internal fun GroupOutput.validFor(input: GroupInput): Boolean {
     val members = input.thread.profile.members.mapTo(hashSetOf()) { it.id }
     return (text.isNotBlank() || attachments.isNotEmpty()) && mentions.distinct().size == mentions.size &&
-        attachments.validGroupMedia() &&
+        attachments.validGroupMedia() && expression?.valid(text, attachments) != false &&
         mentions.all { it != input.memberId && it in members } &&
         (replyTo == null || input.thread.events.any { it.id == replyTo }) &&
         HostWire.json.encodeToString(this).encodeToByteArray().size <= MAX_GROUP_OUTPUT_BYTES
 }
 
 private val HostRun.canRecoverMedia: Boolean
-    get() = isGroup && !compacting && (status == ServerEngine.FAILED || status == ServerEngine.INTERRUPTED)
+    get() = isGroup && !compacting && status in setOf(ServerEngine.FAILED, ServerEngine.INTERRUPTED, ServerEngine.STOPPED)
+
+private fun HostRun.canRecover(receipt: AgentMessage): Boolean =
+    canRecoverMedia && (status != ServerEngine.STOPPED || receipt.expression != null)
 
 /** The authenticated caller must also select this exact run and its committed attachment. */
 internal fun HostRun.allowsGroupDownload(receipt: AgentMessage, attachmentId: String): Boolean {
     val file = receipt.groupMedia().singleOrNull { it.id == attachmentId } ?: return false
-    return file.isGroupMediaDescriptor() && (canRecoverMedia ||
+    return file.isGroupMediaDescriptor() && (canRecover(receipt) ||
         (isGroup && status == ServerEngine.SUCCEEDED && groupOutput?.attachments?.contains(file) == true))
 }
 
 internal fun ServerStore.withRecoverableMedia(owner: String, run: HostRun): HostRun {
     if (!run.canRecoverMedia) return run
     // One private journal per admitted run. Read only committed receipts, never staging or drafts.
-    val output = recoveredGroupOutput(history(owner, run.journal)) ?: return run
+    val output = recoveredGroupOutput(history(owner, run.journal).filter(run::canRecover)) ?: return run
     if (!output.attachments.validGroupMedia() ||
         HostWire.json.encodeToString(output).encodeToByteArray().size > MAX_GROUP_OUTPUT_BYTES) return run
     return run.copy(groupOutput = output)

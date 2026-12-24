@@ -1,17 +1,32 @@
 package com.henry.dalapp.feature.chat
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.runtime.*
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.FriendExpression
+import com.henry.dalapp.agent.GroupEvent
+import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.writtenText
+import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.media.SpeechOutput
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.speech.*
+import com.henry.dalapp.storage.HostDevice
+import com.henry.dalapp.ui.components.DalappIconButton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** One recording has exactly one receiving editor. Discard it when leaving that editor. */
@@ -21,21 +36,23 @@ class ChatSpeech internal constructor(
     val system: SpeechOutput,
     private val scope: CoroutineScope,
     private val messages: UiMessages,
+    private val string: (Int) -> String,
     private val rate: () -> Float,
+    private val resolveAuthor: suspend (String) -> FriendExpression?,
     private val isCurrent: (ChatDraft) -> Boolean,
 ) {
+    private class Editor(val draft: ChatVoiceEditor, val route: ChatReadingRoute)
     private var target: ChatVoiceEditor? = null
     private var recognition: Job? = null
-    private var editor: Pair<ChatVoiceEditor, ChatVoiceOutput>? = null
+    private var editor: Editor? = null
     private val systemInput = SystemVoiceCapture()
     internal val captureRuntime get() = systemInput.runtime
     var ready by mutableStateOf(false)
         private set
     val busy get() = systemInput.pending || recognition != null || engine.recording.value.phase != RecordingPhase.IDLE
+    private val reader = ChatReadQueue(scope, ::play, ::stopOutput)
     internal val audio = ChatAudioCoordinator({ busy }, ::readingActive, ::stopReading, ::cancelRecording)
-    val speakingId = combine(system.speakingId, engine.playback) { id, audio ->
-        id ?: audio.sourceId?.takeIf { audio.phase.holdsPlayback }
-    }.distinctUntilChanged()
+    val speakingId = reader.speakingId
 
     init {
         scope.launch {
@@ -48,12 +65,14 @@ class ChatSpeech internal constructor(
 
     internal fun enter(draft: ChatVoiceEditor, output: ChatVoiceOutput, ownerKey: String) {
         systemInput.select(ownerKey)
-        editor = draft to output
+        if (editor != null) stopReading()
+        editor = Editor(draft, ChatReadingRoute(output, ownerKey))
     }
     internal fun leave(draft: ChatVoiceEditor, output: ChatVoiceOutput) {
         val current = editor ?: return
-        if (current.first === draft && current.second === output) {
+        if (current.draft === draft && current.route.output === output) {
             editor = null
+            stopReading()
             if (target === draft) cancelRecording()
         }
     }
@@ -64,7 +83,8 @@ class ChatSpeech internal constructor(
     }
 
     fun stop() = audio.stopPlayback()
-    internal fun stopReading() {
+    internal fun stopReading() = reader.stop()
+    private fun stopOutput() {
         engine.stopPlayback()
         system.stop()
     }
@@ -72,7 +92,7 @@ class ChatSpeech internal constructor(
 
     private fun canStartInput(draft: ChatVoiceEditor): Boolean {
         val current = editor ?: return false
-        return ready && current.first === draft && canEdit(draft) && audio.beforeInput(current.second)
+        return ready && current.draft === draft && canEdit(draft) && audio.beforeInput(current.route.output)
     }
     internal fun start(draft: ChatVoiceEditor): Boolean {
         if (!canStartInput(draft)) {
@@ -122,40 +142,172 @@ class ChatSpeech internal constructor(
         job.invokeOnCompletion { if (recognition === job) recognition = null }
         job.start()
     }
-    fun autoRead(id: String, message: AgentMessage, text: String = message.content) {
-        val (draft, output) = editor ?: return
-        val local = draft.owner as? ChatDraft ?: return
-        if (local.owner == id && isCurrent(local)) autoReadVisible(output, message, text)
+    internal fun autoRead(conversation: String, text: ChatWrittenReply?, output: ChatVoiceOutput? = null,
+                          profile: (() -> FriendExpression?)? = null) {
+        val route = editor?.route?.takeIf { it.conversation == conversation && (output == null || it.output === output) } ?: return
+        if (text == null || !canRead(route) || !store.config.value.autoSpeak || route.output.hasPlayback()) return
+        reader.submit(ChatReadRequest(route, text, profile), automatic = true)
     }
-    internal fun autoReadVisible(output: ChatVoiceOutput, message: AgentMessage, text: String) {
-        if (store.config.value.autoSpeak) {
-            read(message, text, automatic = true, output = output)
-        }
+
+    internal fun toggleVisible(output: ChatVoiceOutput, conversation: String, text: ChatWrittenReply?,
+                               profile: (() -> FriendExpression?)? = null) {
+        val route = editor?.route?.takeIf { it.output === output && it.conversation == conversation } ?: return
+        if (text != null && canRead(route)) reader.submit(ChatReadRequest(route, text, profile), automatic = false)
     }
-    fun toggle(message: AgentMessage, text: String = message.content) = read(message, text, automatic = false)
 
-    internal fun toggleVisible(output: ChatVoiceOutput, message: AgentMessage, text: String) =
-        read(message, text, automatic = false, output = output)
+    private fun canRead(route: ChatReadingRoute): Boolean {
+        val current = editor ?: return false
+        if (!ready || busy || current.route !== route || !audio.isVisible(route.output)) return false
+        val local = current.draft.owner as? ChatDraft
+        return local == null || local.owner == null || isCurrent(local)
+    }
 
-    private fun read(message: AgentMessage, text: String, automatic: Boolean, output: ChatVoiceOutput? = null) {
-        if (!ready || busy || text.isBlank() || (output != null && !audio.isVisible(output))) return
-        val provider = store.config.value.tts.provider
-        if (provider == TtsProvider.DISABLED) {
-            if (!automatic) messages.toast("请先在语音设置中开启朗读。")
+    private suspend fun play(request: ChatReadRequest, automatic: Boolean) {
+        val (route, line, profile) = request
+        if (!canRead(route) || !audio.beforeRead(automatic, route.output)) return
+        val initial = store.config.value
+        if (automatic && (!initial.autoSpeak || initial.tts.provider == TtsProvider.DISABLED)) return
+        if (!automatic && initial.tts.provider == TtsProvider.DISABLED) {
+            messages.toast(string(R.string.chat_read_disabled))
             return
         }
-        if (!audio.beforeRead(automatic, output)) return
-        val playback = engine.playback.value
-        val playing = system.speakingId.value == message.id ||
-            (playback.sourceId == message.id && playback.phase.holdsPlayback)
-        stopReading()
-        if (playing) return
-        when (provider) {
-            TtsProvider.SYSTEM -> if (!system.speak(message.id, text, rate())) messages.toast("系统朗读不可用，请检查文字转语音设置。")
-            TtsProvider.DISABLED -> Unit
-            else -> if (!engine.speak(text, message.id)) messages.toast("无法朗读这条消息，请检查语音服务。")
+        val author = try {
+            if (line.owner == null) FriendExpression() else profile?.invoke() ?: resolveAuthor(line.owner)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        currentCoroutineContext().ensureActive()
+        val config = store.config.value
+        if (!canRead(route) || (automatic && !config.autoSpeak)) return
+        val voice = chatReadVoice(author, config.tts)
+        if (voice is ChatReadVoice.Unavailable) {
+            if (!automatic || voice != ChatReadVoice.Unavailable.DISABLED) messages.toast(string(voice.message))
+            return
+        }
+        val settings = (voice as ChatReadVoice.Ready).settings
+        if (settings.provider == TtsProvider.SYSTEM) {
+            if (system.speak(line.id, line.text, rate())) system.speakingId.first { it != line.id }
+            else messages.toast(string(R.string.chat_read_system_unavailable))
+        } else {
+            if (engine.speak(line.text, line.id, settings)) {
+                val end = engine.playback.first { it.sourceId != line.id || !it.phase.holdsPlayback }
+                if (end.sourceId == line.id && end.phase == PlaybackPhase.ERROR) {
+                    messages.toast(string(R.string.chat_read_service_failed))
+                }
+            } else messages.toast(string(R.string.chat_read_service_failed))
         }
     }
+}
+
+/** A synthesis candidate contains only what the author actually wrote. */
+internal data class ChatWrittenReply(val id: String, val text: String, val owner: String?)
+
+internal fun AgentMessage.writtenForSpeech(owner: String?, legacyDelivery: String? = null): ChatWrittenReply? {
+    if (role != MessageRole.ASSISTANT || isStreaming) return null
+    val written = legacyDelivery ?: writtenText()
+    return written.takeIf(String::isNotBlank)?.let { ChatWrittenReply(id, it, owner) }
+}
+
+internal fun GroupEvent.writtenForSpeech(): ChatWrittenReply? {
+    val owner = sender?.id ?: return null
+    if (profile != null) return null
+    return writtenText().takeIf(String::isNotBlank)?.let { ChatWrittenReply(id, it, owner) }
+}
+
+internal fun hostedSpeechProfile(devices: Collection<HostDevice>, owner: HostedId): FriendExpression? =
+    devices.singleOrNull { it.paired && it.serverId == owner.server }
+        ?.assistants?.singleOrNull { it.id == owner.assistant }?.expression
+
+internal sealed interface ChatReadVoice {
+    data class Ready(val settings: TtsConfig) : ChatReadVoice
+    enum class Unavailable(val message: Int) : ChatReadVoice {
+        DISABLED(R.string.chat_read_disabled),
+        AUTHOR(R.string.chat_read_author_unavailable),
+        CHANNEL(R.string.chat_read_voice_channel),
+        SETTINGS(R.string.chat_read_settings_unavailable),
+    }
+}
+
+internal fun chatReadVoice(author: FriendExpression?, settings: TtsConfig): ChatReadVoice = when {
+    settings.provider == TtsProvider.DISABLED -> ChatReadVoice.Unavailable.DISABLED
+    author == null -> ChatReadVoice.Unavailable.AUTHOR
+    author.voice?.let { it.provider != settings.provider } == true -> ChatReadVoice.Unavailable.CHANNEL
+    else -> author.resolveSpeech(settings)?.let { ChatReadVoice.Ready(it) } ?: ChatReadVoice.Unavailable.SETTINGS
+}
+
+internal class ChatReadingRoute(val output: ChatVoiceOutput, val conversation: String)
+internal data class ChatReadRequest(val route: ChatReadingRoute, val line: ChatWrittenReply,
+                                    val profile: (() -> FriendExpression?)? = null)
+
+/** Main-thread, in-memory FIFO. A manual action or route exit clears unread audio, never the transcript. */
+internal class ChatReadQueue(
+    private val scope: CoroutineScope,
+    private val play: suspend (ChatReadRequest, Boolean) -> Unit,
+    private val stopOutput: () -> Unit,
+) {
+    private val status = MutableStateFlow<String?>(null)
+    val speakingId = status.asStateFlow()
+    private val pending = ArrayDeque<ChatReadRequest>()
+    private var worker: Job? = null
+    private var current: ChatReadRequest? = null
+    private var autoPlaying = false
+
+    fun submit(request: ChatReadRequest, automatic: Boolean) {
+        if (automatic) {
+            val active = current ?: pending.firstOrNull()
+            if (active != null && (!autoPlaying || active.route !== request.route || active.sameLine(request))) return
+            if (pending.any { it.sameLine(request) }) return
+        } else {
+            val toggleOff = (current ?: pending.firstOrNull())?.sameLine(request) == true
+            stop()
+            if (toggleOff) return
+        }
+        pending.addLast(request)
+        if (worker != null) return
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
+            try {
+                while (worker === self && pending.isNotEmpty()) {
+                    val next = pending.removeFirst()
+                    current = next
+                    status.value = next.line.id
+                    play(next, automatic)
+                }
+            } finally {
+                if (worker === self) {
+                    worker = null
+                    current = null
+                    status.value = null
+                }
+            }
+        }
+        autoPlaying = automatic
+        worker = job
+        job.start()
+    }
+
+    private fun ChatReadRequest.sameLine(other: ChatReadRequest) = route === other.route && line.id == other.line.id
+
+    fun stop() {
+        pending.clear()
+        val previous = worker
+        worker = null
+        current = null
+        status.value = null
+        previous?.cancel()
+        stopOutput()
+    }
+}
+
+@Composable
+internal fun MessageReadAction(isSpeaking: Boolean, onSpeak: () -> Unit) {
+    DalappIconButton(
+        if (isSpeaking) Icons.Rounded.StopCircle else Icons.Rounded.VolumeUp,
+        stringResource(if (isSpeaking) R.string.chat_speech_stop else R.string.chat_read_start),
+        onSpeak,
+    )
 }
 
 internal class ChatVoiceEditor(

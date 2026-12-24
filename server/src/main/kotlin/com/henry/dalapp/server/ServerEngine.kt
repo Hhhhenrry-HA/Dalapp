@@ -4,6 +4,7 @@ import com.henry.dalapp.agent.LlmAdapter
 import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.host.HostAssistant
+import com.henry.dalapp.host.HostPortraitActions
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
@@ -26,6 +27,7 @@ internal class ServerEngine(
     private val subscriptions = java.util.concurrent.Semaphore(32)
     private val replica = ServerReplica(store, sharing::revokeMemory)
     private val turn = ServerTurn(store, adapter, mcpFactory, shell, replica)
+    private val portraitStages = ServerPortraitStages()
     private val assistants = ConcurrentHashMap<String, AssistantLane>()
 
     init {
@@ -42,9 +44,10 @@ internal class ServerEngine(
         store.uploads.sweepIfDue()
     }
 
-    private fun lane(profile: HostAssistant) = AssistantLane(profile, store, scope, sharing, turn, assistants)
+    private fun lane(profile: HostAssistant) = AssistantLane(profile, store, scope, sharing, turn, assistants, portraitStages)
 
     suspend fun runDue(now: Long) {
+        portraitStages.expire()
         try { store.uploads.sweepIfDue() }
         catch (e: java.io.IOException) { System.err.println("Upload cleanup failed (${e.javaClass.simpleName}).") }
         try { store.sweepGroupReplica(now) }
@@ -72,6 +75,8 @@ internal class ServerEngine(
             req.attachments.isNotEmpty() && req.action !in setOf("send", "groupSend", com.henry.dalapp.host.HOST_WORKSPACE_WRITE)) return error("INVALID")
         val privateMemoryAction = req.action == com.henry.dalapp.host.HOST_PRIVATE_MEMORY_READ || req.action == com.henry.dalapp.host.HOST_PRIVATE_MEMORY_WRITE
         if (privateMemoryAction != (req.privateMemory != null) || privateMemoryAction && req.memory != null) return error("INVALID")
+        if ((req.action == HostPortraitActions.SAVE) != (req.persona != null) ||
+            (req.action in setOf(HostPortraitActions.READ, HostPortraitActions.STAGE)) != (req.portrait != null)) return error("INVALID")
         if (req.action == "ping") return info()
         if (!sharing.authenticate(req)) return error("AUTH")
         val reply = when (req.action) {
@@ -83,7 +88,8 @@ internal class ServerEngine(
                 val roster = assistants.values.mapNotNull { lane ->
                     val current = lane.view ?: return@mapNotNull null
                     lane.clientView(current.copy(identity = "", soul = "", active = current.active?.withoutApproval(),
-                        preview = previews[current.id], latestTask = tasks[current.id]))
+                        preview = previews[current.id], latestTask = tasks[current.id],
+                        expression = com.henry.dalapp.agent.FriendExpression(voice = current.expression.voice)))
                 }.sortedBy { it.id }
                 // Token and payload must describe the same sanitized snapshot, including real removals.
                 val token = contentDigest(HostWire.json.encodeToString(roster))
@@ -101,6 +107,7 @@ internal class ServerEngine(
             "chat", "download", "upload", "handoff", "run", "update", "delete", "send", "approve", "stop",
             com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_WORKSPACE_WRITE,
             com.henry.dalapp.host.HOST_PRIVATE_MEMORY_READ, com.henry.dalapp.host.HOST_PRIVATE_MEMORY_WRITE,
+            HostPortraitActions.READ, HostPortraitActions.STAGE, HostPortraitActions.DISCARD, HostPortraitActions.SAVE,
             "delegationLog", "delegationRuns", "cancelContinuations", "groupSend", "groupRun", "groupDelete" -> {
                 val lane = assistants[req.assistantId] ?: run {
                     if (req.action == "groupDelete" && validUuid(req.groupId) && req.assistantId in store.retired()) {

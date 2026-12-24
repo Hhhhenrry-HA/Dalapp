@@ -14,6 +14,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import java.util.UUID
 
+private const val PENDING_WORK = "tool_work_pending"
+
 /** In-flight work is owned by its tools, never by a model request or a persisted handle. */
 interface TurnToolWork {
     val pending: Boolean
@@ -64,6 +66,9 @@ class PreparedTool private constructor(
     constructor(failure: ToolExecutionResult) : this(null, failure, false, { failure }) {
         require(failure.status == ToolOutcomeStatus.FAILED)
     }
+    internal fun guarded(current: suspend () -> Boolean) = PreparedTool(preview, failure, requiresExplicitApproval) {
+        if (current()) action() else ToolExecutionResult(ToolOutcomeStatus.FAILED, """{"ok":false,"error":"media_settings_changed"}""")
+    }
     suspend operator fun invoke(): ToolExecutionResult = action()
 }
 
@@ -78,7 +83,30 @@ class ToolRegistry(tools: List<AgentTool> = emptyList()) {
         map[tool.definition.name] = tool
     }
 
-    fun definitions(): List<ToolDefinition> = map.values.map { it.definition }
+    internal var expression: ChatExpression? = null
+
+    /** File-making tools keep their ordinary gate. They cannot bypass a stricter per-friend choice. */
+    internal fun constrainMediaTool(name: String, permission: MediaPermission, current: suspend () -> Boolean) {
+        val tool = map[name] ?: return
+        if (permission == MediaPermission.DENY) {
+            map.remove(name)
+            return
+        }
+        register(object : AgentTool by tool {
+            override fun requiresApproval(mode: ApprovalMode) = permission == MediaPermission.ASK || tool.requiresApproval(mode)
+            override suspend fun prepare(arguments: JsonObject): PreparedTool {
+                val prepared = tool.prepare(arguments)
+                if (prepared.failure != null) return prepared
+                return prepared.guarded(current)
+            }
+        })
+    }
+
+    fun definitions(): List<ToolDefinition> {
+        val final = expression?.protocol?.definition ?: return map.values.map { it.definition }
+        val definitions = map.values.map { if (it.definition.name == final.name) final else it.definition }
+        return if (final.name in map) definitions else definitions + final
+    }
 
     fun find(name: String): AgentTool? = map[name]
 
@@ -109,6 +137,8 @@ interface ApprovalRequester {
 
 sealed interface AgentRunEvent {
     data class AssistantCommitted(val message: AgentMessage) : AgentRunEvent
+    /** Paid products completed before cancellation, not a replacement for the previous answer. */
+    data class AssistantInterrupted(val message: AgentMessage) : AgentRunEvent
     data class ToolStarted(val call: ToolCall) : AgentRunEvent
     data class ParallelCompleted(val call: ToolCall) : AgentRunEvent
     data class ToolFinished(val message: AgentMessage) : AgentRunEvent
@@ -154,6 +184,9 @@ class AgentRunner(
         val feedback = ToolLoopFeedback()
         val group = toolRegistry.find(GROUP_REPLY) != null
         var hasGroupMedia = false
+        // A premature final reply is not a public message or a durable tool action. Only the
+        // immediately following request needs this correction, outside the stored history cut.
+        var finalCorrection = emptyList<AgentMessage>()
         suspend fun finishWork() {
             val success = toolRegistry.settle { event ->
                 onEvent(event)
@@ -173,7 +206,15 @@ class AgentRunner(
             }
             val draftId = UUID.randomUUID().toString()
             onStreamDraft(AgentMessage(id = draftId, role = MessageRole.ASSISTANT, isStreaming = true))
-            val prepared = if (marker == null) request else request.copy(messages = working.toList())
+            val correctingFinal = finalCorrection.isNotEmpty()
+            val prepared = when {
+                correctingFinal -> request.copy(messages = working + finalCorrection).also {
+                    requireContextFits(it)
+                    finalCorrection = emptyList()
+                }
+                marker != null -> request.copy(messages = working.toList())
+                else -> request
+            }
             var retried = false
             val result = adapter.requestWithRetry(
                 request = prepared,
@@ -189,7 +230,7 @@ class AgentRunner(
                         role = MessageRole.ASSISTANT,
                         content = draft.text,
                         thoughts = draft.thoughts,
-                        toolCalls = draft.provisionalToolCalls,
+                        toolCalls = draft.provisionalToolCalls.filterNot { it.name == toolRegistry.expression?.protocol?.definition?.name },
                         modelName = preset.model,
                         isStreaming = true,
                     ),
@@ -228,6 +269,41 @@ class AgentRunner(
                 modelName = preset.model,
                 isStreaming = false,
             )
+            val channel = toolRegistry.expression
+            val media = channel?.takeIf { output ->
+                result.toolCalls.indices.any { i ->
+                    result.toolCalls[i].name == output.protocol.definition.name && output.protocol.handles(arguments[i])
+                }
+            }
+            if (media != null) {
+                // Reject the whole step before a sibling call could run. A group with committed work
+                // products already has its own public attachment order and cannot start a second one.
+                val plan = if (result.toolCalls.size == 1 && !hasGroupMedia) media.protocol.parse(arguments.single()) else null
+                if (plan == null) throw InterruptedReply(CompletionState.INCOMPLETE, ReplyIssue.TOOL_ARGUMENTS)
+                if (toolRegistry.hasUnconfirmedWork) throw IncompleteToolWork(true)
+                if (toolRegistry.hasPendingWork) {
+                    if (correctingFinal) throw IncompleteToolWork(false)
+                    val call = result.toolCalls.single()
+                    val rejected = toolResultMessage(call, ToolOutcomeStatus.FAILED, """{"ok":false,"error":"${PENDING_WORK}"}""")
+                    finalCorrection = listOf(assistantMsg, feedback.forModel(call, rejected))
+                    return false
+                }
+                suspend fun commit(content: ReplyContent) {
+                    val message = content.message(assistantMsg)
+                    check(message.validExpression())
+                    onEvent(AgentRunEvent.AssistantCommitted(message))
+                    produced.add(message)
+                }
+                val reply = media.send(result.toolCalls.single(), plan, approvalMode, approvalRequester,
+                    draft = { onStreamDraft(it.message(assistantMsg, pending = true)) },
+                    interrupted = { partial ->
+                        val message = partial.message(assistantMsg)
+                        check(message.validExpression())
+                        onEvent(AgentRunEvent.AssistantInterrupted(message))
+                    })
+                commit(reply)
+                return true
+            }
             working.add(assistantMsg)
             produced.add(assistantMsg)
             onEvent(AgentRunEvent.AssistantCommitted(assistantMsg))
@@ -369,7 +445,7 @@ class AgentRunner(
             put("error", JsonPrimitive(message))
         }.toString())
         val tool = toolRegistry.find(call.name) ?: return failure("Unknown tool: ${call.name}")
-        if (tool.requiresSettledWork && (launchAhead || toolRegistry.hasPendingWork)) return failure("tool_work_pending")
+        if (tool.requiresSettledWork && (launchAhead || toolRegistry.hasPendingWork)) return failure(PENDING_WORK)
         val execute = try {
             if (parallel) tool.prepareParallel(parsedArgs) else tool.prepare(parsedArgs)
         } catch (e: CancellationException) {

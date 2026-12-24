@@ -96,11 +96,12 @@ class GroupChat internal constructor(
     private val draftInbox: SystemDraftInbox,
     private val local: suspend (GroupInput, PendingGroupRun, ApprovalRequester, () -> Unit, (Boolean) -> Unit) -> GroupOutput,
     private val localContext: suspend (GroupTurn, Boolean) -> com.henry.dalapp.host.HostContext,
+    private val onReplyCommitted: (String, GroupEvent) -> Unit,
 ) {
     private val store = repo.groups
     internal val readingPositions = ChatReadingPositions()
     private val confirmations = GroupReplicaConfirmations()
-    private val remote = RemoteGroup(resources, fleet, store, confirmations, repo.attachmentStore)
+    private val remote = RemoteGroup(resources, fleet, store, confirmations, repo)
     private val rosterAttempt = MutableStateFlow(0)
     private val rosterError = MutableStateFlow(false)
     val rosterFailed = rosterError.asStateFlow()
@@ -451,8 +452,7 @@ class GroupChat internal constructor(
                 if (compact) withContext(NonCancellable) {
                     try {
                         if (stopped) for (run in store.stopPending(id)) {
-                            remote.await(run, {}, false) { false }
-                            store.forget(run.runId)
+                            if (remote.settleStop(run, sharedChannel = false)) store.forget(run.runId)
                         }
                         if (store.pending().any { it.groupId == id }) change(id) { it.copy(error = UNCONFIRMED_REPLY, canReconnect = true) }
                     } catch (_: Exception) { change(id) { it.copy(error = UNCONFIRMED_REPLY, canReconnect = true) } }
@@ -646,8 +646,7 @@ class GroupChat internal constructor(
             for (run in store.stopPending(id)) launch {
                 try {
                     withTimeout(20_000) {
-                        remote.await(run, {}, sharedChannel = true) { false }
-                        store.forget(run.runId)
+                        if (remote.settleStop(run, sharedChannel = true)) store.forget(run.runId)
                     }
                 } catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
@@ -730,7 +729,8 @@ class GroupChat internal constructor(
             val servers = inputs.mapNotNull { HostedId.parse(it.memberId)?.server }.groupingBy { it }.eachCount()
             runGroupRound(inputs, { input, e ->
                 val name = roster.getValue(input.memberId).name
-                val reason = (e as? GroupIssue)?.reason ?: "未能完成回复，请检查这位成员的模型和权限。"
+                val reason = (e as? GroupIssue)?.reason ?: (e as? com.henry.dalapp.agent.ExpressionProblem)?.detail
+                    ?: "未能完成回复，请检查这位成员的模型和权限。"
                 change(id) { it.copy(error = listOfNotNull(it.error, "$name：$reason").joinToString("\n")) }
             }) { input ->
                 val member = input.memberId
@@ -805,9 +805,12 @@ class GroupChat internal constructor(
                     require((output.text.isNotBlank() || output.attachments.isNotEmpty()) && sender.id !in output.mentions)
                     val event = GroupEvent(id = run.runId, sender = sender,
                         text = output.text, mentions = output.mentions.distinct(), replyTo = output.replyTo, triggerId = input.triggerId,
-                        attachments = output.attachments)
+                        attachments = output.attachments, expression = output.expression)
                     if (hosted) remote.publish(run, event) else store.publishLocal(run, event)
-                    if (prior == null) enqueue(event) else if (event.mentions.isNotEmpty()) change(id) {
+                    if (prior == null) {
+                        onReplyCommitted(id, event)
+                        enqueue(event)
+                    } else if (event.mentions.isNotEmpty()) change(id) {
                         it.copy(error = "已取回回复。如需其他成员回答，请重新点名。")
                     }
                 }

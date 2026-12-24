@@ -3,6 +3,7 @@ package com.henry.dalapp.server
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.PortraitRef
 import com.henry.dalapp.host.HostAttachmentRef
 import com.henry.dalapp.host.HostFileChunk
 import com.henry.dalapp.host.HostFileRequest
@@ -14,6 +15,8 @@ import com.henry.dalapp.agent.GroupProgress
 import com.henry.dalapp.agent.groupProgress
 import com.henry.dalapp.agent.groupMedia
 import com.henry.dalapp.agent.isGroupFileSnapshot
+import com.henry.dalapp.agent.validExpression
+import com.henry.dalapp.host.validGroupMedia
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.delegationResultId
 import com.henry.dalapp.agent.delegationResultMessage
@@ -43,7 +46,8 @@ private const val PRE_VAULT_SCHEMA = 5
 private const val MODEL_VAULT_SCHEMA = 6
 private const val EXTENDED_VAULT_SCHEMA = 7
 private const val GENERATED_MEDIA_SCHEMA = 8
-private const val SCHEMA = 9
+private const val GROUP_REPLICA_SCHEMA = 9
+private const val SCHEMA = 10
 private const val GROUP_COMPACTION_ANCHOR = "group-compaction-anchor:"
 private fun isVaultRecord(kind: String) = kind == "sync" || kind == "mcp" || kind == "service"
 
@@ -135,7 +139,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
             if (vault.open(providerVaultAad("check", serverId), verifier) != VAULT_CHECK) throw ProviderStorageKeyUnavailable()
             if (schema < EXTENDED_VAULT_SCHEMA) migrateAdditionalSecrets()
             if (schema < GENERATED_MEDIA_SCHEMA) migrateGeneratedMedia()
-            if (schema < SCHEMA) migrateGroupReplica()
+            if (schema < GROUP_REPLICA_SCHEMA) migrateGroupReplica()
+            if (schema < SCHEMA) migratePortraits()
             transaction { installHistoryStorage() }
             // Make the pre-upgrade WAL inaccessible even if the prior process died after the migration commit.
             check(db.query("PRAGMA wal_checkpoint(TRUNCATE)") { it.getInt(1) }.single() == 0) { "Server checkpoint unavailable" }
@@ -218,6 +223,11 @@ internal class ServerStore(root: Path) : AutoCloseable {
 
     private fun migrateGroupReplica() = transaction {
         ServerGroupReplica.install(this)
+        createStatement().use { it.execute("PRAGMA user_version=$GROUP_REPLICA_SCHEMA") }
+    }
+
+    private fun migratePortraits() = transaction {
+        installPortraitStorage()
         createStatement().use { it.execute("PRAGMA user_version=$SCHEMA") }
     }
 
@@ -281,9 +291,33 @@ internal class ServerStore(root: Path) : AutoCloseable {
     }
 
     @Synchronized fun retired() = db.query("SELECT id FROM assistants WHERE profile IS NULL") { it.getString(1) }
-    @Synchronized fun create(profile: HostAssistant): Boolean = db.update(
-        "INSERT INTO assistants VALUES (?,?) ON CONFLICT(id) DO NOTHING", profile.id, HostWire.json.encodeToString(profile)) == 1
-    fun edit(profile: HostAssistant) = transaction {
+    @Synchronized fun create(profile: HostAssistant): Boolean {
+        require(profile.expression.valid() && profile.expression.portraits.isEmpty())
+        return db.update("INSERT INTO assistants VALUES (?,?) ON CONFLICT(id) DO NOTHING",
+            profile.id, HostWire.json.encodeToString(profile)) == 1
+    }
+
+    private fun Connection.assistantProfile(owner: String): HostAssistant? =
+        query("SELECT profile FROM assistants WHERE id=? AND profile IS NOT NULL", owner) {
+            HostWire.json.decodeFromString<HostAssistant>(it.getString(1))
+        }.singleOrNull()
+
+    @Synchronized fun currentProfile(owner: String): HostAssistant? = db.assistantProfile(owner)
+
+    /** No workspace, history or global-by-digest fallback: only current owner references are readable. */
+    @Synchronized fun readPortrait(owner: String, ref: PortraitRef): ByteArray {
+        if (!ref.valid() || db.assistantProfile(owner)?.expression?.portraits?.contains(ref) != true) {
+            throw IOException("Friend portrait unavailable")
+        }
+        return db.portraitBytes(owner, ref)
+    }
+
+    fun edit(profile: HostAssistant, portraits: Map<PortraitRef, ByteArray>? = null) = transaction {
+        require(profile.expression.valid())
+        val previous = checkNotNull(assistantProfile(profile.id))
+        val retained = previous.expression.portraits
+        if (portraits == null) check(profile.expression.portraits == retained)
+        else replacePortraits(profile.id, retained, profile.expression.portraits, portraits)
         change("UPDATE assistants SET profile=? WHERE id=? AND profile IS NOT NULL", HostWire.json.encodeToString(profile), profile.id)
         for (task in tasks(profile.id)) {
             if (task.nextAt != null && !task.matches(profile)) replaceTask(profile.id, task, task.pause())
@@ -297,6 +331,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
     fun retire(id: String) = transaction {
         change("""UPDATE assistants SET profile=NULL WHERE id=? AND profile IS NOT NULL
             AND NOT EXISTS(SELECT 1 FROM runs WHERE owner=? AND active=1)""", id, id)
+        update("DELETE FROM friend_portrait WHERE owner=?", id)
         update("DELETE FROM tasks WHERE owner=?", id)
         update("DELETE FROM messages WHERE owner=?", id)
         ServerGroupReplica.revokeAll(this, com.henry.dalapp.host.HostedId(serverId, id))
@@ -378,6 +413,10 @@ internal class ServerStore(root: Path) : AutoCloseable {
 
     @Synchronized fun authorizedGroup(owner: String, ref: com.henry.dalapp.host.HostGroupRef, now: Long = System.currentTimeMillis()): com.henry.dalapp.agent.GroupThread? =
         ServerGroupReplica.read(db, com.henry.dalapp.host.HostedId(serverId, owner), ref, now)
+
+    @Synchronized fun groupGuestsCurrent(owner: String, ref: com.henry.dalapp.host.HostGroupRef,
+                                        guests: List<com.henry.dalapp.agent.GroupMember>): Boolean =
+        ServerGroupReplica.canUseGuests(db, com.henry.dalapp.host.HostedId(serverId, owner), ref, guests, System.currentTimeMillis())
 
     fun authorizedGroups(owner: String): List<com.henry.dalapp.agent.GroupThread> = authorizedGroups(owner, System.currentTimeMillis())
 
@@ -835,6 +874,10 @@ internal class ServerStore(root: Path) : AutoCloseable {
     }
 
     private fun Connection.commitGeneratedMedia(owner: String, run: HostRun, message: AgentMessage) {
+        if (message.expression != null) {
+            check(message.validExpression() && !message.isStreaming && !message.isError && !message.privateToTurn &&
+                message.attachments.validGroupMedia())
+        }
         if (message.role != MessageRole.TOOL && message.role != MessageRole.ASSISTANT) return
         for (attachment in message.attachments) {
             if (attachment.localPath.isNotEmpty()) continue

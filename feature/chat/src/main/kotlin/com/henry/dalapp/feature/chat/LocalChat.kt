@@ -54,7 +54,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.mapLatest
 import com.henry.dalapp.agent.ImageGenClient
-import com.henry.dalapp.agent.ImageGenProvider
+import com.henry.dalapp.agent.chatMedia
+import com.henry.dalapp.agent.enableExpression
+import com.henry.dalapp.storage.readGroupGuestPortrait
+import com.henry.dalapp.agent.canDraw
 import com.henry.dalapp.agent.LlmChatRequest
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
@@ -201,8 +204,6 @@ class LocalChat(
     private val scope = CoroutineScope(appScope.coroutineContext + Dispatchers.Main.immediate)
 
     internal val systemDraftInbox = SystemDraftInbox()
-    val groups = GroupChat(scope, application.resources, repo, fleet, generation, host, messages, attachmentImporter, systemDraftInbox,
-        ::runGroupMember, ::inspectGroupMember)
     private val settings = settingsState.settings
     private val activeConvId = session.activeConversationId
 
@@ -323,8 +324,18 @@ class LocalChat(
 
     init { restoreEditors() }
 
-    val speech = ChatSpeech(speechStore, speechEngine, speechOutput, scope, messages,
-        rate = { settings.value.ttsSpeechRate }, isCurrent = { editors[it.owner] === it && it.owner == activeConvId.value })
+    val speech = ChatSpeech(speechStore, speechEngine, speechOutput, scope, messages, string = { application.getString(it) },
+        rate = { settings.value.ttsSpeechRate },
+        resolveAuthor = { owner ->
+            val hosted = HostedId.parse(owner)
+            if (hosted == null) repo.profileFor(owner).expression
+            else hostedSpeechProfile(fleet.devices.value.values, hosted)
+        },
+        isCurrent = { editors[it.owner] === it && it.owner == activeConvId.value })
+    val groups = GroupChat(scope, application.resources, repo, fleet, generation, host, messages, attachmentImporter, systemDraftInbox,
+        ::runGroupMember, ::inspectGroupMember, onReplyCommitted = { groupId, event ->
+            speech.autoRead(com.henry.dalapp.agent.groupConversation(groupId), event.writtenForSpeech())
+        })
 
     private val versionFlow = activeConvId.flatMapLatest { id ->
         if (id == null) flowOf(null to emptyMap<String, List<ReplyVersion>>())
@@ -593,11 +604,11 @@ class LocalChat(
         }
     }
 
-    fun toggleApprovalMode() {
+    fun setApprovalMode(next: ApprovalMode) {
         val state = currentState() ?: return
         val id = state.currentConversation?.takeIf { it.isAssistant }?.id ?: return
+        if (state.activeApprovalMode == next) return
         val release = generation.tryAcquireChatOperation(id) ?: return replyingNotice(id)
-        val next = if (state.activeApprovalMode == ApprovalMode.ASK) ApprovalMode.AUTO else ApprovalMode.ASK
         scope.launch {
             try {
                 repo.updateConversation(id) { it.copy(approvalMode = next) } ?: return@launch
@@ -997,10 +1008,10 @@ class LocalChat(
                 if (interactive && BrowserHost.supported()) {
                     addAll(BrowserTools(persona.id, runId.orEmpty(), snapshots, groupId = group?.input?.thread?.id).tools())
                 }
-                if (currentSettings.imageGen.provider != ImageGenProvider.NONE) {
+                if (canDraw(currentSettings.imageGen)) {
                     add(
                         imageGen.withImageStorage(snapshots::saveGeneratedImage).createTool(
-                            configProvider = { turn?.continuation?.execution?.imageGen ?: settings.value.imageGen },
+                            configProvider = { currentSettings.imageGen },
                             conversationImagesProvider = { conversationImages.toList() },
                         ),
                     )
@@ -1013,7 +1024,26 @@ class LocalChat(
             groupFile = group?.let { GroupFileSnapshot(snapshots::saveDocument) },
             preview = SlideLayoutPreview(application.resources, snapshots),
             turnAttachmentTool = repo.attachmentStore.turnAttachmentTool(currentAttachments, group?.input, repo.groups),
-        )
+        ).also { registry ->
+            if (preset.supportsTools) {
+                val image = currentSettings.imageGen
+                val speech = speechStore.config.value.tts
+                registry.enableExpression(persona.profile, group, chatMedia(image, speech,
+                    imageGen.withImageStorage(snapshots::saveGeneratedImage), snapshots::saveVoice,
+                    current = { usesImage, usesSpeech ->
+                        val owner = repo.getConversation(persona.id)
+                        owner != null && (!interactive || owner.approvalMode == approval) &&
+                            repo.profileFor(persona.id).expression == persona.profile.expression &&
+                            (!usesImage || repo.preferences.settings.first().imageGen == image) &&
+                            (!usesSpeech || speechStore.config.value.tts == speech)
+                    },
+                    portrait = { repo.readPortrait(persona.id, it) },
+                    guest = { member ->
+                        repo.readGroupGuestPortrait(fleet, checkNotNull(group).input.thread.id, persona.id, member)
+                    },
+                ), interactive)
+            }
+        }
     }
 
     private suspend fun inspectGroupMember(group: GroupTurn, compact: Boolean): com.henry.dalapp.host.HostContext =
@@ -1084,7 +1114,14 @@ class LocalChat(
                 beforeRequest = { group.prepare(it, compression, ::save) },
                 onEvent = { event ->
                     when (event) {
-                        is AgentRunEvent.AssistantCommitted -> save(event.message)
+                        is AgentRunEvent.AssistantCommitted -> {
+                            save(event.message)
+                            snapshots.receiptStored(event.message.attachments)
+                        }
+                        is AgentRunEvent.AssistantInterrupted -> {
+                            save(event.message)
+                            snapshots.receiptStored(event.message.attachments)
+                        }
                         is AgentRunEvent.WorkFinished -> save(event.message)
                         is AgentRunEvent.ToolFinished -> {
                             save(event.message)
@@ -1473,7 +1510,7 @@ class LocalChat(
                 val checkpoints = launch {
                     var lastSave = 0L
                     streamingMessage.collectLatest { part ->
-                        if (part == null || !part.isStreaming || part.content.isBlank()) return@collectLatest
+                        if (part == null || !part.isStreaming || part.expression != null || part.content.isBlank()) return@collectLatest
                         delay((lastSave + 350L - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
                         try {
                             withContext(NonCancellable) { repo.checkpointReply(conversationId, part) }
@@ -1520,6 +1557,11 @@ class LocalChat(
                                 is AgentRunEvent.ModelRetry -> {
                                     retry.value = ChatRetry(event, android.os.SystemClock.elapsedRealtime() + event.waitMs)
                                 }
+                                is AgentRunEvent.AssistantInterrupted -> {
+                                    check(repo.appendMessage(conversationId, event.message))
+                                    snapshots.receiptStored(event.message.attachments)
+                                    streamingMessage.value = null
+                                }
                                 is AgentRunEvent.AssistantCommitted -> {
                                     activeBatchId = event.message.id
                                     runningTools.value = null
@@ -1530,6 +1572,7 @@ class LocalChat(
                                     // Keep the same keyed row visible until Room delivers the committed reply.
                                     withContext(NonCancellable) {
                                         repo.commitReply(conversationId, event.message)
+                                        snapshots.receiptStored(event.message.attachments)
                                         streamingMessage.value = event.message
                                     }
                                     if (uiState.value.currentConversation?.id == conversationId &&
@@ -1606,7 +1649,8 @@ class LocalChat(
                             val publish = { alerts.localCompleted(conversationId, runId) }
                             turn.job?.invokeOnCompletion { scope.launch { publish() } } ?: publish()
                             if (activeConvId.value == conversationId && spoken != null) {
-                                speech.autoRead(conversationId, spoken, DeliverResponseProtocol.readableText(spoken, producedReceipts))
+                                val legacyDelivery = DeliverResponseProtocol.deliveredBodyOrNull(spoken, producedReceipts)
+                                speech.autoRead(conversationId, spoken.writtenForSpeech(turn.assistantId, legacyDelivery))
                             }
                         }
                     }
@@ -1675,6 +1719,7 @@ class LocalChat(
         val code = failure?.failureStatus
         val waitMs = failure?.retryAfterMillis
         val detail = when {
+            error is com.henry.dalapp.agent.ExpressionProblem -> error.detail
             error is com.henry.dalapp.agent.IncompleteToolWork -> error.detail
             error is CompactionFailure -> error.reason
             error is com.henry.dalapp.agent.ModelInputTooLarge -> error.message.orEmpty()
@@ -1832,10 +1877,6 @@ class LocalChat(
                 messages.toast("未能保存图片，请检查相册权限和存储空间。")
             }
         }
-    }
-
-    fun toggleSpeak(message: AgentMessage, history: List<AgentMessage>) {
-        speech.toggle(message, DeliverResponseProtocol.readableText(message, ToolReceipts(history)))
     }
 
     // ---- 搜索跳转、草稿插入 ----

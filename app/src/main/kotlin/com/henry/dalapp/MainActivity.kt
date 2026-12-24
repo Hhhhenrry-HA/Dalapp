@@ -535,6 +535,7 @@ class MainActivity : ComponentActivity() {
                                 thread = group, activity = groupActivity[group.id], candidates = availableGroupMembers,
                                 systemDraft = restoreDraft, onSystemDraftConsumed = consumed,
                                 groups = groups, speech = chat.speech, onSpeech = { navigate(Route.Speech) },
+                                portraitRepository = repo, portraitFleet = fleet,
                                 onBack = back, onDeleted = removed,
                                 preferences = { inbox.byKey[id]?.let { GroupPreferences(it, inbox) } },
                                 unreadElsewhere = elsewhere, onReadThrough = readThrough,
@@ -558,6 +559,7 @@ class MainActivity : ComponentActivity() {
                                     onPauseOrDispose { }
                                 }
                                 LocalChatEntry(chat, chatState, navigate, back, openCreate, openRecipient,
+                                    portraitRepository = repo,
                                     unreadElsewhere = elsewhere, onReadThrough = readThrough, onProfile = profile,
                                     initialMessageId = location, onInitialMessageConsumed = located,
                                     taskReceipt = row?.localReceipt { run -> leave { nav.openTaskRun(run) } })
@@ -738,10 +740,11 @@ class MainActivity : ComponentActivity() {
                     com.henry.dalapp.feature.memory.SharedMemoryScreen(vm, shell::navigateBack)
                 }
                 entry<Route.Persona> { route ->
-                    val vm: MemoryViewModel = metroViewModel()
-                    val hosted = HostedId.parse(route.key)
-                    com.henry.dalapp.feature.memory.PersonaScreen(vm, hosted?.assistant ?: route.key, shell::navigateBack,
-                        hosted = hosted, fleet = fleet)
+                    val memory: MemoryViewModel = metroViewModel()
+                    val settings: AppSettingsViewModel = metroViewModel()
+                    val imageSetup: ImageGenSetupViewModel = metroViewModel()
+                    FriendPersonaRoute(route.key, memory, settings, imageSetup, chat.speech, fleet,
+                        inbox.presentation.avatars[route.key], inbox.byKey[route.key]?.target?.device, shell::navigateBack)
                 }
                 entry<Route.PrivateMemory> { route ->
                     val vm: MemoryViewModel = metroViewModel()
@@ -920,6 +923,7 @@ private fun LocalChatEntry(
     initialMessageId: String? = null,
     onInitialMessageConsumed: () -> Unit = {},
     taskReceipt: (@Composable () -> Unit)? = null,
+    portraitRepository: com.henry.dalapp.storage.DalappRepository? = null,
 ) {
     if (!state.ready) {
         LoadingChat(false, chat::restoreEditors, onBack)
@@ -932,11 +936,12 @@ private fun LocalChatEntry(
         onBack = onBack,
         onProfile = onProfile, onReadThrough = onReadThrough, unreadElsewhere = unreadElsewhere,
         taskReceipt = taskReceipt,
+        portraitRepository = portraitRepository,
         onSend = chat::sendMessage,
         onStop = { state.runId?.let(chat::stopRun) },
         onSelectPreset = chat::selectPresetForCurrent,
         onSetReasoningLevel = chat::setReasoningLevel,
-        onToggleApprovalMode = chat::toggleApprovalMode,
+        onSetApprovalMode = chat::setApprovalMode,
         onResolveApproval = { request, approved ->
             state.currentConversation?.let { chat.resolveApproval(it.id, request, approved) }
         },
@@ -961,7 +966,6 @@ private fun LocalChatEntry(
         onOpenPresets = { navigate(Route.Presets(owner)) },
         onFinishVoice = chat::finishVoice,
         onRemoveAttachment = chat::removeComposerAttachment,
-        onToggleSpeak = { chat.toggleSpeak(it, state.messages) },
         initialMessageId = initialMessageId, onInitialMessageConsumed = onInitialMessageConsumed,
         onShowMessage = chat::showToast,
         onSaveImage = chat::saveImageToGallery,

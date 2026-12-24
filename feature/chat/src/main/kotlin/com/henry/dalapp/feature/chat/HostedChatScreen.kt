@@ -126,9 +126,11 @@ fun HostedChatScreen(
     val models = remember(device, profiles) { device.models(profiles) }
     val media: ChatMediaLoader = remember(session) { session::mediaFile }
     CompositionLocalProvider(LocalHostedMedia provides media) {
-        HostedContent(session, device, models, onBack, onOpenProviders, onSearch, onOpenRecipient, speech, onWorkspace,
-            onSkills, onSpeech, systemDraft, onSystemDraftConsumed, unreadElsewhere, onReadThrough, onProfile,
-            initialMessageId != null, taskReceipt)
+        FriendPhotoHost(target.key, listOfNotNull(device.friendPhotoTarget(target)), fleet = fleet) {
+            HostedContent(session, device, models, onBack, onOpenProviders, onSearch, onOpenRecipient, speech, onWorkspace,
+                onSkills, onSpeech, systemDraft, onSystemDraftConsumed, unreadElsewhere, onReadThrough, onProfile,
+                initialMessageId != null, taskReceipt)
+        }
     }
 }
 
@@ -552,7 +554,7 @@ private class HostedSession(
         update(assistant, assistant.persona(), modelId, assistant.mode)
     }
 
-    /** The composer shield: ask before writes and commands, or run them directly. Same switch as a phone chat. */
+    /** The chat header permission button: ask before writes and commands, or run them directly. Same switch as a phone chat. */
     fun setMode(mode: ApprovalMode) {
         val assistant = this.assistant ?: return
         if (!manageable || assistant.mode == mode) return
@@ -904,7 +906,8 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
             keyboard?.hide()
         }
     }
-    val cachedName = device.assistants.firstOrNull { it.id == session.key.assistantId }?.name
+    val cachedAssistant = device.assistants.firstOrNull { it.id == session.key.assistantId }
+    val cachedName = cachedAssistant?.name
     val presence = when {
         session.connectionIssue == R.string.hosted_chat_offline -> AssistantPresence.OFFLINE
         device.outdated -> AssistantPresence.UPGRADE
@@ -962,14 +965,14 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
         session.show(HostedDialog.TASKS)
     }) else null
     val openModel: (() -> Unit)? = if (session.manageable) ({ leaveEditing(); session.show(HostedDialog.MODEL) }) else null
-    val approvalMode = assistant?.mode ?: ApprovalMode.ASK
+    val approvalMode = assistant?.mode ?: cachedAssistant?.mode ?: ApprovalMode.ASK
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding(), contentAlignment = Alignment.TopCenter) {
         val compact = maxHeight < 440.dp
         val composerHeight = chatComposerHeight(maxHeight, approvalId != null)
         Column(Modifier.fillMaxHeight().padding(horizontal = DalappSpacing.Page).widthIn(max = DalappSpacing.ContentMaxWidth).fillMaxWidth()) {
             FloatingTopBar(
                 onCommunications = if (session.verified) ({ showLogs = true }) else null, title = assistant?.name ?: cachedName ?: stringResource(R.string.hosted_chat_title),
-                assistant = true, activity = null, onOpenActivity = null, compact = compact, onBack = { leaveEditing(); onBack() },
+                assistant = true, activity = null, compact = compact, onBack = { leaveEditing(); onBack() },
                 unreadElsewhere = unreadElsewhere,
                 presence = presence,
                 onWorkspaceClick = onWorkspace, assistantKey = HostedId(session.key.serverId, session.key.assistantId).key,
@@ -980,7 +983,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                         onModel = openModel,
                         onReasoning = if (session.manageable) session::setReasoning else null,
                         approvalMode = approvalMode,
-                        onApproval = if (session.manageable) ({ session.setMode(if (approvalMode == ApprovalMode.ASK) ApprovalMode.AUTO else ApprovalMode.ASK) }) else null,
+                        onApproval = if (session.manageable) session::setMode else null,
                         leaveEditing = leaveEditing,
                         automaticDescription = R.string.hosted_permission_confirm_text,
                         automaticWarning = R.string.hosted_schedule_grant_change,
@@ -1091,19 +1094,21 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
     val running = pages.runningTools(run, verified = active)
     val waitingId = run?.takeIf { active && it.status == APPROVAL }?.approvalCall?.wireId()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var spokenThrough by remember(session) { mutableStateOf<Long?>(null) }
-    LaunchedEffect(session, verified, pages.last, pages.hasLater, run, audio) {
-        if (!verified) { spokenThrough = null; return@LaunchedEffect }
+    val personKey = HostedId(session.key.serverId, session.key.assistantId).key
+    var spokenThrough by remember(session, pages.epoch, audio) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(session, verified, pages.epoch, pages.last, pages.hasLater, run, audio, visible) {
+        if (!verified || !visible || audio == null || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            spokenThrough = null
+            return@LaunchedEffect
+        }
         if (pages.hasLater) return@LaunchedEffect
         val previous = spokenThrough
         if (previous == null || run == null) spokenThrough = pages.last
-        if (previous != null && run == null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && audio != null) {
-            hostedAutoRead(pages, previous) { timeline.deliveredBody(it) ?: it.content }?.let { (row, text) ->
-                speech.autoReadVisible(audio, row, text)
-            }
+        if (previous != null && run == null) {
+            val line = hostedAutoRead(pages, previous, personKey, timeline::deliveredBody)
+            speech.autoRead(personKey, line, audio) { session.assistant?.expression }
         }
     }
-    val personKey = HostedId(session.key.serverId, session.key.assistantId).key
     val committedTail = remember(snap) { transcript.formalTail(snap.rows, snap.attachments) }
     val navigation = key(pages.epoch) {
         rememberMessageNavigation(session.key.assistantId, timeline, session.positions,
@@ -1166,10 +1171,12 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                                 actionsExpanded = expandedId == row.id && !row.isStreaming, isTranslating = session.translating == row.id,
                                 isSpeaking = speakingId == row.id,
                                 onToggleActions = { expandedId = if (expandedId == row.id) null else row.id },
-                                onSpeak = { if (audio != null) speech.toggleVisible(audio, row, delivered ?: row.content) },
+                                onSpeak = { if (audio != null) speech.toggleVisible(audio, personKey, row.writtenForSpeech(personKey, delivered)) {
+                                    session.assistant?.expression
+                                } },
                                 onRegenerate = { expandedId = null; regenerate = question }, onTranslate = { expandedId = null; session.translate(row.id) },
                                 onDelete = { expandedId = null; deleting = row })
-                            ChatAttachments(row.attachments)
+                            if (row.expression == null) ChatAttachments(row.attachments)
                         } else {
                             tools()
                             if (delivered != null) MarkdownText(delivered)

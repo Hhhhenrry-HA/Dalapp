@@ -4,6 +4,7 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolReceipts
+import com.henry.dalapp.agent.searchableReplyExcerpt
 import com.henry.dalapp.agent.deliveredChatText
 import com.henry.dalapp.agent.isDelegationEvent
 import com.henry.dalapp.agent.withoutDelegationQuestion
@@ -115,7 +116,7 @@ internal fun Connection.searchChatHistory(owner: String, query: String, before: 
                     if (it.handoff == null) it.message else it.message.copy(isError = true)
                 }
                 deliveredChatText(message, receipts)?.second ?: continue
-            } else message.content
+            } else message.searchableReplyExcerpt(query) ?: continue
             val match = text.indexOf(query, ignoreCase = true)
             if (match >= 0) {
                 val left = (match - 44).coerceAtLeast(0)

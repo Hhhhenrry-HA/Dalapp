@@ -245,6 +245,9 @@ data class AgentMessage(
     /** Request-only: generated group images may be represented by an omission note when the budget is full. */
     @kotlinx.serialization.Transient val optionalImages: Boolean = false,
     @kotlinx.serialization.Transient val privateToTurn: Boolean = false,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val expression: ReplyLayout? = null,
 ) {
     fun hasVisibleText(): Boolean = content.isNotBlank()
 }

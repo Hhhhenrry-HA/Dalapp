@@ -45,6 +45,18 @@ internal class RequestImages(
 
     fun userImages(index: Int) = parts[index].filter { it.included }.map(::Part)
 
+    data class Assistant(val text: ImageReplayPlan.AssistantText, val images: List<Pair<String, EncodedImage>>)
+
+    fun assistant(index: Int): Assistant {
+        val images = ArrayList<Pair<String, EncodedImage>>()
+        val omissions = ArrayList<String>()
+        for (part in parts[index]) {
+            val (text, encoded) = Part(part).optionalImage(part.name)
+            if (encoded == null) omissions.add(text) else images.add(text to encoded)
+        }
+        return Assistant(ImageReplayPlan.assistantText(projected[index], omissions), images)
+    }
+
     fun toolImages(start: Int, endExclusive: Int): List<ToolImage> = buildList {
         for (index in start until endExclusive) for (part in parts[index]) {
             val label = part.toolLabel(projected[index].toolName)

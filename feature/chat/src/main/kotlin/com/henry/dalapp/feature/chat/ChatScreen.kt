@@ -54,7 +54,6 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -103,6 +102,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.writtenText
 import com.henry.dalapp.agent.ContextBudget
 import com.henry.dalapp.agent.HistoryProjector
 import com.henry.dalapp.agent.MessageAttachment
@@ -116,8 +116,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.material.icons.rounded.StopCircle
-import androidx.compose.material.icons.rounded.VolumeUp
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
@@ -139,6 +137,8 @@ private val ChatContentMaxWidth = DalappSpacing.ContentMaxWidth
 private val ChatPageGutter = DalappSpacing.Page
 private val ChatTouchTarget = DalappSpacing.TouchTarget
 
+internal fun chatHeaderPadding(compact: Boolean) = if (compact) 0.dp else 2.dp
+
 // 委托同样开启新一轮；取到它时不能回退到更早的主人消息。
 private fun List<AgentMessage>.ownerQuestionBefore(index: Int): AgentMessage? =
     subList(0, index).lastOrNull { it.role == MessageRole.USER }?.takeIf { it.delegationSource == null }
@@ -154,7 +154,7 @@ fun ChatScreen(
     onStop: () -> Unit,
     onSelectPreset: (ModelPreset) -> Unit,
     onSetReasoningLevel: (ReasoningLevel) -> Unit,
-    onToggleApprovalMode: () -> Unit,
+    onSetApprovalMode: (ApprovalMode) -> Unit,
     onResolveApproval: (PendingApproval, Boolean) -> Unit,
     onCompactContext: () -> Unit,
     onChooseThreshold: (Int) -> Unit,
@@ -174,7 +174,6 @@ fun ChatScreen(
     onOpenPresets: () -> Unit,
     onFinishVoice: (ChatDraft, String) -> Unit,
     onRemoveAttachment: (ChatDraft, String) -> Unit,
-    onToggleSpeak: (AgentMessage) -> Unit,
     initialMessageId: String?,
     onInitialMessageConsumed: () -> Unit,
     onShowMessage: (String) -> Unit,
@@ -185,6 +184,7 @@ fun ChatScreen(
     onReadThrough: (String) -> Unit = {},
     onProfile: (() -> Unit)? = null,
     taskReceipt: (@Composable () -> Unit)? = null,
+    portraitRepository: com.henry.dalapp.storage.DalappRepository? = null,
 ) {
     val conversation = state.currentConversation
     if (conversation == null) {
@@ -313,7 +313,10 @@ fun ChatScreen(
         onReadThrough = onReadThrough,
     )
 
-    BrowserWindow(browserChat.takeIf { isAssistant }) {
+    val phoneLabel = stringResource(R.string.chat_friend_photo_phone)
+    val photoTargets = if (isAssistant && portraitRepository != null)
+        listOf(FriendPhotoTarget(conversation.id, conversation.title, phoneLabel)) else emptyList()
+    FriendPhotoHost(conversation.id, photoTargets, repository = portraitRepository) { BrowserWindow(browserChat.takeIf { isAssistant }) {
         BoxWithConstraints(
             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding(),
             contentAlignment = Alignment.TopCenter,
@@ -333,21 +336,21 @@ fun ChatScreen(
                         title = conversation.title,
                         assistant = isAssistant,
                         activity = currentActivity,
-                        onOpenActivity = currentActivity?.conversationId?.takeIf { it != conversation.id }?.let { id ->
-                            { leaveEditing(); onOpenConversation(id) }
-                        },
                         compact = compactHeight,
                         onBack = { leaveEditing(); onBack() },
                         unreadElsewhere = unreadElsewhere,
                         onWorkspaceClick = { leaveEditing(); onOpenWorkspace() },
                         assistantActions = AssistantTopBarActions(
+                            onOpenActivity = currentActivity?.conversationId?.takeIf { it != conversation.id }?.let { id ->
+                                { leaveEditing(); onOpenConversation(id) }
+                            },
                             onProfile = leaveThen(onProfile),
                             settings = ChatQuickSettings(
                                 model = state.activePreset?.let { ComposerModel(it.name, it.provider, it.supportsReasoning, state.activeReasoningLevel) },
                                 onModel = { leaveEditing(); showModelPicker = true },
                                 onReasoning = onSetReasoningLevel,
                                 approvalMode = state.activeApprovalMode,
-                                onApproval = onToggleApprovalMode,
+                                onApproval = onSetApprovalMode,
                                 leaveEditing = leaveEditing,
                             ),
                             onTasks = leaveThen(onOpenAssistantTasks),
@@ -452,7 +455,8 @@ fun ChatScreen(
                                             }
                                         }
 
-                                        MessageRole.ASSISTANT -> AssistantBlock(
+                                        MessageRole.ASSISTANT -> {
+                                            AssistantBlock(
                                             message = msg,
                                             deliveredBody = timeline.deliveredBody(msg),
                                             retry = state.retry.takeIf { msg.isStreaming },
@@ -479,7 +483,8 @@ fun ChatScreen(
                                                     expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
                                                 }
                                             },
-                                            onSpeak = { if (audio != null && speech.audio.isVisible(audio)) onToggleSpeak(msg) },
+                                            onSpeak = { if (audio != null) speech.toggleVisible(audio, conversation.id,
+                                                msg.writtenForSpeech(conversation.id.takeIf { isAssistant }, timeline.deliveredBody(msg))) },
                                             onRegenerate = {
                                                 expandedActionMessageId = null
                                                 regenerate = displayMessages.ownerQuestionBefore(index)
@@ -492,7 +497,12 @@ fun ChatScreen(
                                                 expandedActionMessageId = null
                                                 deleting = msg
                                             },
-                                        )
+                                            )
+                                            if (msg.expression == null) ChatAttachments(
+                                                msg.attachments.filter { it.kind == com.henry.dalapp.agent.AttachmentKind.IMAGE },
+                                                onSaveImage = saveImage,
+                                            )
+                                        }
 
                                         MessageRole.CHECKPOINT -> CheckpointDividerCard(message = msg)
 
@@ -531,6 +541,12 @@ fun ChatScreen(
                     state.pendingApproval?.let { approval -> key(conversation.id) {
                         ToolApprovalInlineCard(
                             approvalKey = approval, call = approval.call, preview = approval.preview,
+                            requester = when (approval.call.name) {
+                                UpdateProfileTool.TOOL_NAME -> conversation.title
+                                com.henry.dalapp.agent.SEND_EXPRESSION -> stringResource(R.string.hosted_chat_status,
+                                    stringResource(R.string.chat_delegation_phone), conversation.title)
+                                else -> null
+                            },
                             compact = compactHeight, autoShow = BrowserHost.shown(browserChat) == null,
                             onOpenDetails = leaveEditing,
                             onApprove = { leaveEditing(); onResolveApproval(approval, true) },
@@ -593,7 +609,7 @@ fun ChatScreen(
                 }
             }
         }
-    }
+    } }
 
     // 模型列表（按供应商分组、搜索和能力徽标）
     if (showModelPicker) {
@@ -758,13 +774,36 @@ internal fun MessageChangeDialogs(
     }
 }
 
+/** Keep the name and its short status together, reserving room for both at large font scales. */
+@Composable
+internal fun ChatHeading(
+    title: String,
+    status: String,
+    modifier: Modifier,
+    actionLabel: String,
+    onClick: (() -> Unit)?,
+) {
+    val action = if (onClick == null) Modifier else Modifier.clip(RoundedCornerShape(12.dp))
+        .clickable(role = Role.Button, onClickLabel = actionLabel, onClick = onClick)
+    BoxWithConstraints(modifier.heightIn(min = ChatTouchTarget).then(action), contentAlignment = Alignment.CenterStart) {
+        val statusLimit = maxWidth * 0.56f
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(title, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("·", color = MaterialTheme.colorScheme.outline, style = MaterialTheme.typography.labelMedium)
+            Text(status, Modifier.widthIn(max = statusLimit), style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
 @Composable
 internal fun FloatingTopBar(
     onCommunications: (() -> Unit)?,
     title: String,
     assistant: Boolean,
     activity: AssistantActivity?,
-    onOpenActivity: (() -> Unit)?,
     compact: Boolean,
     onBack: () -> Unit,
     unreadElsewhere: Int = 0,
@@ -774,35 +813,14 @@ internal fun FloatingTopBar(
     assistantKey: String = title,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = if (compact) 0.dp else 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = if (assistant || compact) chatHeaderPadding(compact) else 8.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ChatBackButton(onBack, unreadElsewhere, ChatTouchTarget)
         if (assistant) {
-            val colors = MaterialTheme.colorScheme
-            val profile = assistantActions.onProfile
-            val displayTitle = com.henry.dalapp.ui.components.LocalChatAvatarCatalog.current.titles[assistantKey] ?: title
-            val identity = if (profile != null) Modifier.clip(RoundedCornerShape(16.dp)).clickable(role = Role.Button,
-                onClickLabel = stringResource(R.string.chat_profile), onClick = profile) else Modifier
-            Row(Modifier.weight(1f).heightIn(min = ChatTouchTarget),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(identity.weight(1f).heightIn(min = ChatTouchTarget), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChatAvatar(assistantKey, title, Modifier.size(30.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(displayTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (onOpenActivity == null) PresenceLabel(presence)
-                            if (assistantActions.settings?.approvalMode == ApprovalMode.AUTO) FullPermissionTag(assistantActions)
-                        }
-                    }
-                }
-                if (onOpenActivity != null) IconButton(onClick = onOpenActivity, modifier = Modifier.size(40.dp)) {
-                    Icon(Icons.Rounded.ChevronRight, stringResource(R.string.local_tasks_open_result), tint = colors.onSurfaceVariant)
-                }
-            }
+            ChatHeading(title, stringResource(presence.label), Modifier.weight(1f),
+                stringResource(R.string.chat_profile), assistantActions.onProfile)
         } else Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -811,7 +829,7 @@ internal fun FloatingTopBar(
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (assistant) key(assistantKey) {
-            AssistantTopBarRight(title, ChatTouchTarget, onWorkspaceClick, onCommunications, assistantActions)
+            AssistantTopBarRight(ChatTouchTarget, onWorkspaceClick, onCommunications, assistantActions)
         } else Spacer(Modifier.size(ChatTouchTarget))
     }
 }
@@ -902,6 +920,7 @@ internal fun UserBubble(
                 message.attachments,
                 alignEnd = source == null,
                 onLongClick = if (!hasText && (canBranch || canDelete)) onToggleActions else null,
+                received = source != null,
             )
             if (hasText) Spacer(Modifier.height(6.dp))
         }
@@ -963,7 +982,9 @@ internal fun AssistantMessageBody(
             Spacer(Modifier.height(8.dp))
         }
         // 轻点展开操作栏，长按交给正文的 SelectionContainer。
-        if (effectiveText.isNotBlank()) {
+        if (message.expression != null) {
+            OrderedReply(checkNotNull(message.expression), message.content, message.attachments, streaming, onToggleActions)
+        } else if (effectiveText.isNotBlank()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1000,7 +1021,7 @@ internal fun AssistantBlock(
     onTranslate: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val effectiveText = deliveredBody ?: message.content
+    val effectiveText = deliveredBody ?: message.writtenText()
     Column(modifier = Modifier.fillMaxWidth()) {
         AssistantMessageBody(message, deliveredBody, retry, toolContent, onToggleActions)
 
@@ -1021,13 +1042,9 @@ internal fun AssistantBlock(
         }
 
         MessageActions(actionsExpanded, canDelete, onDelete) {
-            CopyMessageAction(effectiveText)
+            if (effectiveText.isNotBlank()) CopyMessageAction(effectiveText)
             if (canTranslate && effectiveText.isNotBlank()) DalappIconButton(Icons.Rounded.Translate, "翻译", onTranslate)
-            DalappIconButton(
-                if (isSpeaking) Icons.Rounded.StopCircle else Icons.Rounded.VolumeUp,
-                if (isSpeaking) "停止朗读" else "朗读",
-                onSpeak,
-            )
+            if (message.writtenForSpeech(owner = null, legacyDelivery = deliveredBody) != null) MessageReadAction(isSpeaking, onSpeak)
             if (canBranch) DalappIconButton(Icons.Rounded.Refresh, "重答", onRegenerate)
         }
     }
@@ -1135,7 +1152,14 @@ internal fun ToolApprovalInlineCard(
     onRememberSite: (() -> Unit)? = null,
     autoShow: Boolean = true,
     groupMembers: List<com.henry.dalapp.agent.GroupMember> = emptyList(),
+    speakerId: String? = null,
 ) {
+    if (call.name == com.henry.dalapp.agent.SEND_EXPRESSION) {
+        key(approvalKey) {
+            ExpressionReview(preview, groupMembers, speakerId, hostedTarget, requester, autoShow, onOpenDetails, onApprove, onDecline)
+        }
+        return
+    }
     val args = remember(call) { call.argumentsJson.toolJson() }
     val memory = memoryScope(call.name, args, preview)
     val target = remember(call.name, args, preview) { workspaceToolTarget(call.name, args, preview) }
@@ -1288,7 +1312,9 @@ internal fun ToolApprovalInlineCard(
             },
             confirmButton = {
                 Column(horizontalAlignment = Alignment.End) {
-                    Button(enabled = profile?.isEmpty() != true, onClick = { showDetails = false; onApprove() }) { Text("允许一次") }
+                    Button(enabled = profile?.isEmpty() != true, onClick = { showDetails = false; onApprove() }) {
+                        Text(if (profile != null) stringResource(R.string.tool_profile_save_changes) else "允许一次")
+                    }
                     if (onRememberSite != null && browser?.text("rememberOrigin") != null) {
                         TextButton(onClick = { showDetails = false; onRememberSite() }) {
                             Text(stringResource(R.string.browser_always_allow))

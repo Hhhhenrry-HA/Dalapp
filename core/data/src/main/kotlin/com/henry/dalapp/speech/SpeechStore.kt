@@ -45,7 +45,13 @@ class SpeechStore private constructor(
         value
     }
 
-    suspend fun save(config: SpeechConfig) = storage {
+    suspend fun saveFishFavorites(favorites: Map<String, String>) = storage {
+        persist(snapshot.value.copy(fishFavorites = favorites))
+    }
+
+    suspend fun save(config: SpeechConfig) = storage { persist(config) }
+
+    private fun persist(config: SpeechConfig) {
         val plaintext = Json.encodeToString(SpeechConfig.serializer(), config)
         val encrypted = encrypt(plaintext)
         if (encrypted.isBlank() || encrypted == plaintext) throw SpeechException(SpeechError.STORAGE)

@@ -51,6 +51,35 @@ class ConversationHistoryToolsTest {
         }
     }
 
+    @Test fun orderedReplyReadUsesPublishedAnchorAndDoesNotRepeatTheSpokenWords() = runTest {
+        val privatePath = "/locally/stored-audio.mp3"
+        val transcript = "breakfast was burned"
+        val voice = MessageAttachment(name = "thanks.mp3", mimeType = "audio/mpeg", localPath = privatePath, transcript = transcript)
+        val first = "Breakfast report"
+        val last = "See you later"
+        val reply = AgentMessage(role = MessageRole.ASSISTANT, attachments = listOf(voice),
+            content = first + ReplyLayout.SEPARATOR + last, expression = ReplyLayout(listOf(
+                ReplyPart(ReplyKind.TEXT, first.length), ReplyPart(ReplyKind.VOICE), ReplyPart(ReplyKind.TEXT, last.length),
+            )))
+        val published = GroupEvent(sender = member, triggerId = publicMessage.id, text = reply.content,
+            attachments = reply.attachments, expression = reply.expression).groupReplicaProjection()
+        val source = ConversationHistorySource(member.id, { listOf(reply) }, { granted }) {
+            listOf(GroupWork(publicMessage.id, listOf(reply)))
+        }
+        val tools = ConversationHistoryTools(source, "group:one").tools().associateBy { it.definition.name }
+        val search = tools.getValue(SEARCH_MESSAGES)
+        val read = tools.getValue(READ_MESSAGES)
+        suspend fun match() = search.execute(args("query" to transcript)).rows("matches").single()["message_id"]!!.value()
+        assertEquals(reply.id, match()) // An unpublished reply is still an addressable record in own work.
+        granted = listOf(group.copy(events = group.events + published))
+        assertEquals(published.id, match())
+        val body = read.execute(args("message_id" to published.id)).rows("messages").single()["text"]!!.value()
+        assertTrue(body.indexOf(first) in 0 until body.indexOf(transcript))
+        assertTrue(body.indexOf(transcript) in 0 until body.indexOf(last))
+        assertEquals(1, Regex(transcript).findAll(body).count())
+        assertFalse(body.contains(privatePath))
+    }
+
     @Test fun searchUsesOriginalPrivateAndGroupWorkNotInjectedMetadataOrSummary() = runTest {
         val tools = ConversationHistoryTools(source).tools().associateBy { it.definition.name }
         val search = tools.getValue("search_messages")

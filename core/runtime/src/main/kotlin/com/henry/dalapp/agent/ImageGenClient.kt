@@ -68,12 +68,11 @@ private suspend fun <T> OkHttpClient.imageResponse(request: Request, read: (Resp
     }
 
 /** Provider payloads and raw transport exceptions must never reach the UI or tool receipts. */
-class ImageServiceFailure internal constructor(message: String) : IOException(message)
+class ImageServiceFailure internal constructor(message: String, val httpStatus: Int? = null) : IOException(message)
 
 private const val IMAGE_CONFIG_ERROR = "绘图配置或响应格式异常，请检查地址、密钥和绘图参数。"
 private val IMG_JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 private val RAW_JSON_MEDIA = "application/json".toMediaType()
-private const val MAX_REFERENCES = 14
 private const val NOVELAI_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -92,14 +91,13 @@ enum class ImageGenProvider(
     val defaultBaseUrl: String,
     val defaultModel: String,
     val defaultSize: String = "1024x1024",
-    val supportsReferences: Boolean = false,
 ) {
     NONE("未启用", "", "", ""),
-    GPT_RESPONSES("GPT 绘图", "https://api.openai.com/v1", "gpt-image-2.6-flare", "1024x1024", supportsReferences = true),
-    GEMINI("Gemini 原生", "https://generativelanguage.googleapis.com", "gemini-nano-banana-3", "", supportsReferences = true),
-    NOVELAI("NovelAI", "https://image.novelai.net$NOVEL_V5_PATH", "nai-diffusion-5-full", "1216x832", supportsReferences = false),
-    COMFLY("Comfly 工作流", "", "", "1024x1024", supportsReferences = false),
-    OPENAI("OpenAI Images", "https://api.openai.com/v1", "gpt-image-1", "1024x1024", supportsReferences = false),
+    GPT_RESPONSES("GPT 绘图", "https://api.openai.com/v1", "gpt-image-2.6-flare", "1024x1024"),
+    GEMINI("Gemini 原生", "https://generativelanguage.googleapis.com", "gemini-nano-banana-3", ""),
+    NOVELAI("NovelAI", "https://image.novelai.net$NOVEL_V5_PATH", "nai-diffusion-5-full", "1216x832"),
+    COMFLY("Comfly 工作流", "", "", "1024x1024"),
+    OPENAI("OpenAI Images", "https://api.openai.com/v1", "gpt-image-1", "1024x1024"),
 }
 
 @Serializable
@@ -232,7 +230,11 @@ data class ImageGenRequest(
     val sampler: String? = null,
     val scheduler: String? = null,
     val referenceFiles: List<MessageAttachment> = emptyList(),
-)
+    val maxImages: Int? = null,
+    internal val portraitSubjects: List<PortraitSubject> = emptyList(),
+) {
+    internal fun oneOrMoreImagePrompt(): String = if (maxImages == 1) "$prompt\n\nCreate one final image." else prompt
+}
 
 data class GeneratedImageResult(
     val attachments: List<MessageAttachment>,
@@ -258,6 +260,7 @@ class ImageGenClient(
         .writeTimeout(60, TimeUnit.SECONDS)
         .build(),
     downloadClient: OkHttpClient? = null,
+    private val novelPortraitRenderer: NovelPortraitRenderer? = null,
     private val saveImage: ((String, String, ByteArray) -> MessageAttachment)? = null,
 ) {
     init { require((outputDir == null) != (saveImage == null)) }
@@ -267,7 +270,7 @@ class ImageGenClient(
 
     /** Use the same provider transports, but let the receiving run own its attachments. */
     fun withImageStorage(save: (String, String, ByteArray) -> MessageAttachment): ImageGenClient =
-        ImageGenClient(httpClient = httpClient, downloadClient = downloads, saveImage = save)
+        ImageGenClient(httpClient = httpClient, downloadClient = downloads, novelPortraitRenderer = novelPortraitRenderer, saveImage = save)
 
     /** A preview owns its files until [display] exits, even if generation never returns a result. */
     suspend fun withPreview(
@@ -278,7 +281,7 @@ class ImageGenClient(
     ) {
         val directory = File(cacheDir, "image-preview-${UUID.randomUUID()}")
         try {
-            val preview = ImageGenClient(directory, httpClient, downloads)
+            val preview = ImageGenClient(directory, httpClient, downloads, novelPortraitRenderer)
             val result = preview.generate(config, request)
             currentCoroutineContext().ensureActive()
             display(result)
@@ -303,13 +306,13 @@ class ImageGenClient(
             val defaultFormat = config.outputFormat.trim().lowercase(Locale.ROOT).takeIf {
                 it.isNotEmpty() && config.provider in setOf(ImageGenProvider.OPENAI, ImageGenProvider.GPT_RESPONSES)
             }
-            val normalized = request.copy(prompt = cleanedPrompt, outputFormat = request.outputFormat ?: defaultFormat)
-
-            if (normalized.referenceFiles.isNotEmpty() && !config.provider.supportsReferences) {
-                throw IllegalArgumentException(
-                    "当前后端（${config.provider.labelZh}）不支持参考图改图，已拒绝发送请求（不会静默丢弃参考图）。请切换到 GPT 绘图或 Gemini 原生。",
-                )
-            }
+            require(request.maxImages == null || request.maxImages > 0)
+            val portraits = request.resolvePortraits(config)
+            val normalized = request.copy(
+                prompt = portraits.prompt.trim(),
+                outputFormat = request.outputFormat ?: defaultFormat,
+                referenceFiles = portraits.references,
+            )
 
             try {
                 when (config.provider) {
@@ -317,7 +320,7 @@ class ImageGenClient(
                     ImageGenProvider.OPENAI -> generateOpenAiImages(config, normalized)
                     ImageGenProvider.GPT_RESPONSES -> generateGptResponses(config, normalized)
                     ImageGenProvider.GEMINI -> generateGemini(config, normalized)
-                    ImageGenProvider.NOVELAI -> generateNovelAi(config, normalized)
+                    ImageGenProvider.NOVELAI -> generateNovelAi(config, normalized, portraits.novelReference)
                     ImageGenProvider.COMFLY -> generateComfly(config, normalized)
                 }
             } catch (e: CancellationException) {
@@ -327,9 +330,9 @@ class ImageGenClient(
             } catch (_: javax.net.ssl.SSLException) {
                 throw ImageServiceFailure("无法验证绘图服务的安全连接，请检查地址和证书。")
             } catch (_: java.net.SocketTimeoutException) {
-                throw ImageServiceFailure("连接绘图服务超时，请稍后再试。")
+                throw ImageServiceFailure("绘图服务超时，结果未确认，未自动重试。")
             } catch (_: IOException) {
-                throw ImageServiceFailure("绘图服务连接或读取失败，请检查网络和地址。")
+                throw ImageServiceFailure("绘图服务连接或读取失败，结果未确认，未自动重试。")
             } catch (_: IllegalArgumentException) {
                 throw ImageServiceFailure(IMAGE_CONFIG_ERROR)
             } catch (_: IllegalStateException) {
@@ -337,11 +340,12 @@ class ImageGenClient(
             }
         }
 
-    // ---------- 1. OpenAI /images/generations ----------
+    // ---------- 1. OpenAI Images ----------
 
     private suspend fun generateOpenAiImages(config: ImageGenConfig, request: ImageGenRequest): GeneratedImageResult {
-        val url = config.generationUrl()
-        val model = config.model.trim().ifEmpty { ImageGenProvider.OPENAI.defaultModel }
+        val editing = request.referenceFiles.isNotEmpty()
+        val url = config.generationUrl(edit = editing)
+        val model = config.imageModel
         val size = request.size?.trim()?.takeIf { it.isNotEmpty() } ?: config.size.trim()
         val format = request.outputFormat?.lowercase(Locale.ROOT)
         val background = request.background?.lowercase(Locale.ROOT) ?: config.defaultBackgroundFor(format ?: "png")
@@ -351,7 +355,7 @@ class ImageGenClient(
             throw ImageServiceFailure("JPEG 不支持透明背景，请改用 PNG 或 WebP。")
         }
 
-        val body = buildJsonObject {
+        val fields = buildJsonObject {
             put("model", JsonPrimitive(model))
             put("prompt", JsonPrimitive(request.prompt))
             put("n", JsonPrimitive(1))
@@ -360,17 +364,28 @@ class ImageGenClient(
             (request.quality ?: config.quality).trim().takeIf { it.isNotEmpty() && it != "auto" }?.let { put("quality", JsonPrimitive(it)) }
             if (background != null && background != "auto") put("background", JsonPrimitive(background))
             if (format != null) put("output_format", JsonPrimitive(format))
-        }.toString()
+        }
+        val body = if (editing) {
+            MultipartBody.Builder().setType(MultipartBody.FORM).apply {
+                fields.forEach { (key, value) -> addFormDataPart(key, value.jsonPrimitive.content) }
+                readReferenceImages(request.referenceFiles).forEachIndexed { index, (type, bytes) ->
+                    addFormDataPart("image[]", "reference-${index + 1}.${type.ext}", bytes.toRequestBody(type.mime.toMediaType()))
+                }
+            }.build()
+        } else fields.toString().toRequestBody(IMG_JSON_MEDIA)
 
         val reqBuilder = Request.Builder()
             .url(url)
-            .post(body.toRequestBody(IMG_JSON_MEDIA))
+            .post(body)
         if (config.apiKey.isNotBlank()) {
             reqBuilder.header("Authorization", "Bearer ${config.apiKey.trim()}")
         }
 
         val raw = httpClient.imageResponse(reqBuilder.build()) { resp ->
-            if (!resp.isSuccessful) throw ImageServiceFailure("OpenAI 生图失败 HTTP ${resp.code}")
+            if (editing && resp.code == 404) {
+                throw ImageServiceFailure("OpenAI 未找到改图接口（HTTP 404），请检查模型和转发地址。", resp.code)
+            }
+            if (!resp.isSuccessful) throw ImageServiceFailure("OpenAI 生图失败 HTTP ${resp.code}", resp.code)
             resp.body.string()
         }
         val obj = AgentJson.parseToJsonElement(raw).jsonObject
@@ -406,10 +421,10 @@ class ImageGenClient(
             .build()
 
         val sources = httpClient.imageResponse(req) { resp ->
-            if (!resp.isSuccessful) throw ImageServiceFailure("GPT 绘图失败 HTTP ${resp.code}")
+            if (!resp.isSuccessful) throw ImageServiceFailure("GPT 绘图失败 HTTP ${resp.code}", resp.code)
             readResponseImages(resp.body.source())
         }
-        val attachments = sources.map { source ->
+        val attachments = sources.take(request.maxImages ?: sources.size).map { source ->
             val bytes = if (source.startsWith("http://") || source.startsWith("https://")) {
                 downloadBytes(source)
             } else {
@@ -436,26 +451,33 @@ class ImageGenClient(
             .build()
 
         val raw = httpClient.imageResponse(req) { resp ->
-            if (!resp.isSuccessful) throw ImageServiceFailure("Gemini 生图失败 HTTP ${resp.code}")
+            if (!resp.isSuccessful) throw ImageServiceFailure("Gemini 生图失败 HTTP ${resp.code}", resp.code)
             resp.body.string()
         }
-        val (images, note) = extractGeminiImages(raw, request.outputFormat?.lowercase(Locale.ROOT))
+        val (images, note) = extractGeminiImages(raw, request.outputFormat?.lowercase(Locale.ROOT), request.maxImages)
         val attachments = images.map { (bytes, detected) -> saveAttachment(bytes, detected) }
         return GeneratedImageResult(attachments = attachments, revisedPrompt = note)
     }
 
     // ---------- 4. NovelAI ----------
 
-    private suspend fun generateNovelAi(config: ImageGenConfig, request: ImageGenRequest): GeneratedImageResult {
+    private suspend fun generateNovelAi(
+        config: ImageGenConfig,
+        request: ImageGenRequest,
+        portrait: MessageAttachment?,
+    ): GeneratedImageResult {
         val url = config.generationUrl()
         val token = config.apiKey.trim()
         require(token.isNotEmpty()) { "NovelAI 缺少 Token" }
 
+        val png = portrait?.let { prepareNovelPortrait(it, config.novelStream) }
+        val portraitData = png?.let { if (config.novelStream) NOVEL_PORTRAIT_PART else Base64.getEncoder().encodeToString(it) }
         val seed = request.seed ?: randomUint32()
-        val json = buildNovelAiBody(config, request, seed).toString().toRequestBody(RAW_JSON_MEDIA)
+        val json = buildNovelAiBody(config, request, seed, portraitData).toString().toRequestBody(RAW_JSON_MEDIA)
         val body = if (config.novelStream) MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("request", "blob", json)
+            .apply { if (png != null) addFormDataPart(NOVEL_PORTRAIT_PART, "blob", png.toRequestBody("image/png".toMediaType())) }
             .build() else json
 
         val req = Request.Builder()
@@ -467,9 +489,10 @@ class ImageGenClient(
 
         val bytes = httpClient.imageResponse(req) { resp ->
             if (resp.code == 404) {
-                throw ImageServiceFailure("NovelAI 未找到绘图接口（HTTP 404），请检查反代是否转发了 ${config.novelPath}。")
+                throw ImageServiceFailure("NovelAI 未找到绘图接口（HTTP 404），请检查反代是否转发了 ${config.novelPath}。", resp.code)
             }
-            if (!resp.isSuccessful) throw ImageServiceFailure("NovelAI 生图失败 HTTP ${resp.code}")
+            if (resp.code == 402) throw ImageServiceFailure("NovelAI 点数不足（HTTP 402），未自动重试。", resp.code)
+            if (!resp.isSuccessful) throw ImageServiceFailure("NovelAI 生图失败 HTTP ${resp.code}", resp.code)
             if (config.novelStream) MsgPackDecoder.extractNovelAiFinalPng(resp.body.byteStream())
             else readNovelImage(resp.body.source())
         }
@@ -502,7 +525,7 @@ class ImageGenClient(
             .build()
 
         val promptId = httpClient.imageResponse(submitReq) { resp ->
-            if (!resp.isSuccessful) throw ImageServiceFailure("Comfly 提交任务失败 HTTP ${resp.code}")
+            if (!resp.isSuccessful) throw ImageServiceFailure("Comfly 提交任务失败 HTTP ${resp.code}", resp.code)
             val raw = resp.body.string()
             AgentJson.parseToJsonElement(raw).jsonObject["prompt_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                 ?: throw ImageServiceFailure("Comfly 未返回 prompt_id")
@@ -531,7 +554,7 @@ class ImageGenClient(
                 ?.get(saveNodeId)?.jsonObject
                 ?.get("images")?.jsonArray
             if (!imagesArr.isNullOrEmpty()) {
-                val attachments = imagesArr.map { elem ->
+                val attachments = imagesArr.take(request.maxImages ?: imagesArr.size).map { elem ->
                     val imgObj = elem.jsonObject
                     val filename = imgObj["filename"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                         ?: throw ImageServiceFailure("Comfly 输出缺少 filename")
@@ -565,23 +588,48 @@ class ImageGenClient(
 
     // ---------- Helpers ----------
 
-    private fun encodeReferences(files: List<MessageAttachment>): List<EncodedReferenceImage> {
-        if (files.size > MAX_REFERENCES) throw ImageServiceFailure("一次最多使用 $MAX_REFERENCES 张参考图。")
+    private fun encodeReferences(files: List<MessageAttachment>): List<EncodedReferenceImage> =
+        readReferenceImages(files).map { (type, bytes) -> EncodedReferenceImage(type.mime, Base64.getEncoder().encodeToString(bytes)) }
+
+    private fun readReferenceImages(files: List<MessageAttachment>): List<Pair<ImageFileFormat, ByteArray>> {
         var remaining = MessageAttachment.MAX_BYTES
         return files.map { attachment ->
-            val bytes = attachment.contentSource?.invoke() ?: readReferenceFile(File(attachment.localPath))
+            val bytes = readReferenceFile(attachment, remaining)
             remaining -= bytes.size
-            if (remaining < 0) throw ImageServiceFailure("参考图合计不能超过 ${MessageAttachment.MAX_BYTES / 1024 / 1024} MB。")
-            EncodedReferenceImage(detectStaticImageType(bytes).mime, Base64.getEncoder().encodeToString(bytes))
+            detectStaticImageType(bytes) to bytes
         }
     }
 
-    private fun readReferenceFile(file: File): ByteArray {
-        if (!file.isFile) throw IllegalStateException("参考图不存在：${file.name}")
-        if (file.length() > MessageAttachment.MAX_BYTES) {
-            throw IllegalArgumentException("参考图 ${file.name} 超过 ${MessageAttachment.MAX_BYTES / 1024 / 1024} MB 上限")
+    private fun readReferenceFile(attachment: MessageAttachment, limit: Long): ByteArray {
+        fun checkSize(size: Long) {
+            if (size > limit) throw ImageServiceFailure("参考图超过大小上限，请缩小图片或减少张数。")
         }
-        return file.readBytes()
+        checkSize(attachment.sizeBytes)
+        val bytes = attachment.contentSource?.invoke() ?: File(attachment.localPath).let { file ->
+            if (!file.isFile) throw ImageServiceFailure("参考图已不可读取，请重新选择图片。")
+            checkSize(file.length())
+            file.readBytes()
+        }
+        checkSize(bytes.size.toLong())
+        return bytes
+    }
+
+    private suspend fun prepareNovelPortrait(attachment: MessageAttachment, v5: Boolean): ByteArray {
+        val renderer = novelPortraitRenderer ?: throw ImageServiceFailure("当前设备不能转换 NovelAI 角色主图。")
+        val png = try {
+            val source = readReferenceFile(attachment, NOVEL_PORTRAIT_MAX_BYTES.toLong())
+            detectStaticImageType(source)
+            renderer.render(source) { width, height -> novelPortraitLayout(width, height, v5) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            throw ImageServiceFailure(NOVEL_PORTRAIT_READ_ERROR)
+        }
+        currentCoroutineContext().ensureActive()
+        if (ImageFileFormat.detect(png) != ImageFileFormat.PNG || png.size > NOVEL_PORTRAIT_MAX_BYTES) {
+            throw ImageServiceFailure(NOVEL_PORTRAIT_READ_ERROR)
+        }
+        return png
     }
 
     private suspend fun downloadBytes(url: String): ByteArray {
@@ -618,15 +666,17 @@ class ImageGenClient(
         override val definition: ToolDefinition
             get() {
                 val cfg = configProvider()
-                val refHint = if (cfg.provider.supportsReferences) {
-                    "Supports reference-image editing: pass use_recent_images (e.g. 1) or reference_names to edit images already shared or generated in this conversation."
+                val referenceLimit = cfg.referenceLimit
+                val refHint = if (referenceLimit > 0) {
+                    "To edit images already shared or generated in this conversation, pass use_recent_images or reference_names."
                 } else {
-                    "Text-to-image only for the current backend (${cfg.provider.labelZh}); do not pass reference images."
+                    "The configured model generates from text."
                 }
                 return ToolDefinition(
                     name = IMAGE_GENERATE_TOOL_NAME,
-                    description = "Generate or edit images using the configured backend (${cfg.provider.labelZh}). $refHint " +
-                        "Never retry automatically after a network or billing-ambiguous error.",
+                    description = "Generate an image using ${cfg.provider.labelZh}. $refHint " +
+                        "Returns attachments, fileName (first image), fileNames, count, mimeType (first image), and revisedPrompt when provided. " +
+                        "A network error can leave billing unconfirmed; a repeat request requires the user's decision.",
                     parametersSchema = buildJsonObject {
                         put("type", JsonPrimitive("object"))
                         put(
@@ -648,15 +698,17 @@ class ImageGenClient(
                                 put("seed", buildJsonObject { put("type", JsonPrimitive("integer")); put("description", JsonPrimitive("Optional uint32 seed (NovelAI / Comfly)")) })
                                 put("sampler", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Optional sampler name (NovelAI / Comfly)")) })
                                 put("scheduler", buildJsonObject { put("type", JsonPrimitive("string")); put("description", JsonPrimitive("Optional scheduler name (NovelAI / Comfly)")) })
-                                put("use_recent_images", buildJsonObject { put("type", JsonPrimitive("integer")); put("description", JsonPrimitive("Use the latest N images from this conversation as reference images (1-14)")) })
-                                put(
-                                    "reference_names",
-                                    buildJsonObject {
-                                        put("type", JsonPrimitive("array"))
+                                if (referenceLimit > 0) {
+                                    put("use_recent_images", buildJsonObject {
+                                        put("type", JsonPrimitive("integer")); put("minimum", JsonPrimitive(1)); put("maximum", JsonPrimitive(referenceLimit))
+                                        put("description", JsonPrimitive("Use up to this many of the latest conversation images. Omit when naming specific files."))
+                                    })
+                                    put("reference_names", buildJsonObject {
+                                        put("type", JsonPrimitive("array")); put("maxItems", JsonPrimitive(referenceLimit))
                                         put("items", buildJsonObject { put("type", JsonPrimitive("string")) })
-                                        put("description", JsonPrimitive("Specific attachment filenames from this conversation to use as reference images in order"))
-                                    },
-                                )
+                                        put("description", JsonPrimitive("Conversation attachment filenames, in the order they should be used."))
+                                    })
+                                }
                             },
                         )
                         put("required", buildJsonArray { add(JsonPrimitive("prompt")) })
@@ -667,7 +719,8 @@ class ImageGenClient(
 
         override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
             val prompt = arguments["prompt"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val refFiles = resolveReferenceFiles(arguments, conversationImagesProvider())
+            val config = configProvider()
+            val refFiles = resolveReferenceFiles(arguments, conversationImagesProvider(), config.referenceLimit)
             val req = ImageGenRequest(
                 prompt = prompt,
                 negative = arguments["negative"]?.jsonPrimitive?.contentOrNull.orEmpty(),
@@ -687,7 +740,7 @@ class ImageGenClient(
                 scheduler = arguments["scheduler"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
                 referenceFiles = refFiles,
             )
-            val result = generate(configProvider(), req)
+            val result = generate(config, req)
             val names = result.attachments.map { it.name }
             return ToolExecutionResult(
                 status = ToolOutcomeStatus.SUCCEEDED,
@@ -709,7 +762,7 @@ class ImageGenClient(
         }
     }
 
-    private fun resolveReferenceFiles(arguments: JsonObject, available: List<MessageAttachment>): List<MessageAttachment> {
+    private fun resolveReferenceFiles(arguments: JsonObject, available: List<MessageAttachment>, referenceLimit: Int): List<MessageAttachment> {
         val byNames = arguments["reference_names"]?.let { elem ->
             (elem as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }.orEmpty()
         }.orEmpty()
@@ -722,8 +775,10 @@ class ImageGenClient(
         }
         val recentCount = arguments["use_recent_images"]?.jsonPrimitive?.intOrNull ?: 0
         if (recentCount > 0) {
+            require(referenceLimit > 0) { IMAGE_EDIT_UNSUPPORTED }
+            require(recentCount <= referenceLimit) { referenceLimitMessage(referenceLimit) }
             require(available.isNotEmpty()) { "当前对话里还没有可引用的图片" }
-            return available.takeLast(recentCount.coerceAtMost(MAX_REFERENCES))
+            return available.takeLast(recentCount)
         }
         return emptyList()
     }
@@ -743,7 +798,7 @@ class ImageGenClient(
             refs: List<EncodedReferenceImage>,
         ): JsonObject {
             val mainModel = config.mainModel.trim().ifEmpty { "gpt-6-luna" }
-            val imageModel = config.model.trim().ifEmpty { ImageGenProvider.GPT_RESPONSES.defaultModel }
+            val imageModel = config.imageModel
             val format = request.outputFormat?.lowercase(Locale.ROOT) ?: "png"
             require(format in VALID_GPT_FORMATS) { "GPT 绘图仅支持 png / jpeg / webp / gif 格式" }
             val isGif = format == "gif"
@@ -773,7 +828,7 @@ class ImageGenClient(
                                 put(
                                     "content",
                                     buildJsonArray {
-                                        add(buildJsonObject { put("type", JsonPrimitive("input_text")); put("text", JsonPrimitive(request.prompt)) })
+                                        add(buildJsonObject { put("type", JsonPrimitive("input_text")); put("text", JsonPrimitive(request.oneOrMoreImagePrompt())) })
                                         refs.forEach { ref ->
                                             add(
                                                 buildJsonObject {
@@ -807,6 +862,7 @@ class ImageGenClient(
                     },
                 )
                 put("tool_choice", JsonPrimitive("required"))
+                request.maxImages?.let { put("max_tool_calls", JsonPrimitive(it)) }
                 put("stream", JsonPrimitive(true))
             }
         }
@@ -884,7 +940,7 @@ class ImageGenClient(
                                                 },
                                             )
                                         }
-                                        add(buildJsonObject { put("text", JsonPrimitive(request.prompt)) })
+                                        add(buildJsonObject { put("text", JsonPrimitive(request.oneOrMoreImagePrompt())) })
                                     },
                                 )
                             },
@@ -923,7 +979,7 @@ class ImageGenClient(
             }
         }
 
-        internal fun extractGeminiImages(raw: String, expectedFormat: String?): Pair<List<Pair<ByteArray, ImageFileFormat>>, String> {
+        internal fun extractGeminiImages(raw: String, expectedFormat: String?, maxImages: Int? = null): Pair<List<Pair<ByteArray, ImageFileFormat>>, String> {
             val obj = runCatching { AgentJson.parseToJsonElement(raw).jsonObject }
                 .getOrElse { throw ImageServiceFailure("Gemini 响应无法解析") }
             if (obj["error"] != null && obj["error"] !is kotlinx.serialization.json.JsonNull) {
@@ -947,6 +1003,7 @@ class ImageGenClient(
                 val part = partElem.jsonObject
                 if (part["thought"]?.jsonPrimitive?.booleanOrNull == true) continue
                 part["text"]?.jsonPrimitive?.contentOrNull?.let { note.append(it) }
+                if (maxImages != null && images.size >= maxImages) continue
                 val inline = part["inlineData"]?.jsonObject ?: part["inline_data"]?.jsonObject ?: continue
                 val data = inline["data"]?.jsonPrimitive?.contentOrNull ?: continue
                 val bytes = decodeStrictBase64(data)
@@ -961,6 +1018,7 @@ class ImageGenClient(
             config: ImageGenConfig,
             request: ImageGenRequest,
             seed: Long,
+            portraitData: String? = null,
         ): JsonObject {
             val model = config.novelModel
             val v5 = config.novelStream
@@ -981,6 +1039,7 @@ class ImageGenClient(
                 put(
                     "parameters",
                     buildJsonObject params@{
+                        if (portraitData != null) novelPortraitParameters(portraitData).forEach { (key, value) -> put(key, value) }
                         put("width", JsonPrimitive(width))
                         put("height", JsonPrimitive(height))
                         put("scale", JsonPrimitive(scale))

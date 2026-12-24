@@ -4,6 +4,14 @@ import android.content.Context
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.FriendExpression
+import com.henry.dalapp.agent.MediaPermission
+import com.henry.dalapp.agent.PortraitRef
+import com.henry.dalapp.agent.ReplyKind
+import com.henry.dalapp.agent.ReplyLayout
+import com.henry.dalapp.agent.ReplyPart
+import com.henry.dalapp.agent.VoiceBinding
+import com.henry.dalapp.speech.TtsProvider
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupMember
@@ -145,7 +153,7 @@ class AssistantStorageTest {
             raw.execSQL("INSERT INTO task_runs VALUES ('run', 'task', 'Task', 0, 'SUCCEEDED', NULL, '', 1, NULL, 'REMINDER')")
             raw.version = 14
         }
-        val callback = object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(DATABASE_VERSION) {
+        val callback = object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(15) {
             override fun onConfigure(db: androidx.sqlite.db.SupportSQLiteDatabase) = db.setForeignKeyConstraintsEnabled(true)
             override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) = error("Expected a historical database")
             override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -172,6 +180,38 @@ class AssistantStorageTest {
                 migrated.execSQL("DELETE FROM conversations WHERE id='phone'")
                 migrated.query("SELECT owner FROM draft_receipts").use { cursor -> assertFalse(cursor.moveToFirst()) }
                 migrated.query("SELECT owner FROM pending_chat_resets").use { cursor -> assertTrue(cursor.moveToFirst()) }
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test fun versionFifteenUpgradePreservesHistoryAndOpensNewFriendStorage() = runTest {
+        val root = context.cacheDir.resolve(UUID.randomUUID().toString())
+        val name = fileDatabaseName()
+        val owner = "old-friend"
+        val bytes = portraitBytes()
+        val ref = PortraitRef.from(bytes)
+        try {
+            context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { raw ->
+                requireNotNull(javaClass.getResourceAsStream("/dalapp-room-15.sql")).bufferedReader().useLines { lines ->
+                    lines.filterNot { it.isBlank() || it.startsWith("--") }.forEach { raw.execSQL(it) }
+                }
+            }
+            withFileRepository(root) { repo ->
+                repo.openStorage()
+                assertEquals(ResidentProfile("Old friend", "Old identity", "Old soul", "Old user"), repo.profileFor(owner))
+                val oldReply = repo.getMessages(owner).single()
+                assertEquals("Old reply", oldReply.content)
+                assertNull(oldReply.expression)
+                val current = repo.observePersona(owner).first()
+                assertTrue(repo.replacePersona(owner, current, current.copy(expression = FriendExpression(portraits = listOf(ref))),
+                    mapOf(ref.id to bytes)))
+            }
+            withFileRepository(root) { repo ->
+                assertEquals(listOf(ref), repo.profileFor(owner).expression.portraits)
+                assertArrayEquals(bytes, repo.readPortrait(owner, ref))
+                assertEquals("old-message", repo.getMessages(owner).single().id)
             }
         } finally {
             context.deleteDatabase(name)
@@ -263,6 +303,132 @@ class AssistantStorageTest {
         assertFalse(repo.replacePersona(owner, replacement, original))
         assertEquals("New global text", repo.observeMyProfile().first())
     }
+
+    @Test fun portraitsBelongToTheSavedAssistantAndAreReplacedOnlyByTheWinningEdit() = runTest {
+        val repo = newRepository()
+        val first = repo.createAssistant("Same name")
+        val second = repo.createAssistant("Same name")
+        val bytes = portraitBytes()
+        val ref = PortraitRef.from(bytes)
+        val start = repo.observePersona(first).first()
+        val saved = start.copy(expression = FriendExpression(appearance = "short hair", portraits = listOf(ref)))
+        assertTrue(repo.replacePersona(first, start, saved, mapOf(ref.id to bytes)))
+        assertArrayEquals(bytes, repo.readPortrait(first, ref))
+        assertTrue(runCatching { repo.readPortrait(second, ref) }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { repo.readPortrait(first, ref.copy(sizeBytes = ref.sizeBytes + 1)) }.isFailure)
+        assertTrue(repo.replacePersona(second, start, saved, mapOf(ref.id to bytes)))
+
+        val replacementBytes = bytes + byteArrayOf(1)
+        val replacementRef = PortraitRef.from(replacementBytes)
+        val replacement = saved.copy(expression = saved.expression.copy(portraits = listOf(ref, replacementRef)))
+        assertTrue(runCatching { repo.replacePersona(first, saved, replacement) }.isFailure)
+        assertTrue(runCatching { repo.replacePersona(first, saved, replacement, mapOf(replacementRef.id to bytes)) }.isFailure)
+        assertTrue(runCatching {
+            repo.replacePersona(first, saved, replacement.copy(name = ""), mapOf(replacementRef.id to replacementBytes))
+        }.isFailure)
+        assertNull(databases.single().main.assistantDao().portrait(first, replacementRef.id))
+        assertEquals(saved, repo.observePersona(first).first())
+        assertArrayEquals(bytes, repo.readPortrait(first, ref))
+
+        val one = async { repo.replacePersona(first, saved, replacement, mapOf(replacementRef.id to replacementBytes)) }
+        val two = async { repo.replacePersona(first, saved, saved.copy(identity = "concurrent change")) }
+        val accepted = awaitAll(one, two)
+        assertEquals(1, accepted.count { it })
+        assertEquals(if (accepted.first()) replacement else saved.copy(identity = "concurrent change"), repo.observePersona(first).first())
+        val now = repo.observePersona(first).first()
+        val kept = now.copy(expression = now.expression.copy(portraits = listOf(replacementRef)))
+        assertTrue(repo.replacePersona(first, now, kept, if (accepted.first()) emptyMap() else mapOf(replacementRef.id to replacementBytes)))
+        repo.clearPrivateHistory(first, null)
+        assertEquals(kept.expression, repo.profileFor(first).expression)
+        assertArrayEquals(replacementBytes, repo.readPortrait(first, replacementRef))
+        assertNull(databases.single().main.assistantDao().portrait(first, ref.id))
+        assertArrayEquals(bytes, repo.readPortrait(second, ref))
+        repo.deleteConversation(first)
+        assertTrue(runCatching { repo.readPortrait(first, replacementRef) }.isFailure)
+        assertNull(databases.single().main.assistantDao().portrait(first, replacementRef.id))
+        assertArrayEquals(bytes, repo.readPortrait(second, ref))
+    }
+
+    @Test fun proposalsAndSharedProfileEditsCannotEraseOrChangeSavedPrivateExpression() = runTest {
+        val repo = newRepository()
+        val owner = repo.createAssistant("Friend")
+        val other = repo.createAssistant("Friend")
+        val bytes = portraitBytes()
+        val ref = PortraitRef.from(bytes)
+        val persona = repo.observePersona(owner).first()
+        val expression = FriendExpression(gender = "unspecified", appearance = "short hair",
+            voice = VoiceBinding(TtsProvider.FISH_AUDIO, "saved-voice"), portraits = listOf(ref),
+            images = MediaPermission.DENY, speech = MediaPermission.ALLOW)
+        assertTrue(repo.replacePersona(owner, persona, persona.copy(expression = expression), mapOf(ref.id to bytes)))
+        assertTrue(repo.replaceMyProfile("", "My new description"))
+        repo.updateConversation(owner) { it.copy(title = "Renamed", reasoningLevel = ReasoningLevel.HIGH) }
+        assertEquals(expression, repo.observeProfile(owner).first().expression)
+        assertEquals(FriendExpression(), repo.profileFor(other).expression)
+        val current = repo.profileFor(owner)
+        val updated = current.copy(expression = expression.copy(gender = "custom", appearance = "long hair"))
+        for (invalid in listOf(updated.expression.copy(voice = null), updated.expression.copy(portraits = emptyList()),
+                updated.expression.copy(images = MediaPermission.ALLOW), updated.expression.copy(speech = MediaPermission.ASK))) {
+            assertFalse(repo.replaceProfile(owner, current, updated.copy(expression = invalid)))
+        }
+        assertTrue(repo.replaceProfile(owner, current, updated))
+        assertEquals(updated, repo.profileFor(owner))
+        assertArrayEquals(bytes, repo.readPortrait(owner, ref))
+    }
+
+    @Test fun portableFriendBackupValidatesBeforeReplacingAndNeverRestoresPermissions() = runTest {
+        val repo = newRepository()
+        val owner = "old-friend"
+        fun legacyBackup() = requireNotNull(javaClass.getResourceAsStream("/dalapp-backup-v5.zip"))
+        legacyBackup().use { input -> repo.backupManager.import(input) {} }
+        val original = repo.observePersona(owner).first()
+        assertEquals(MediaPermission.ASK, original.expression.images)
+        assertEquals(MediaPermission.ASK, original.expression.speech)
+        val bytes = portraitBytes()
+        val ref = PortraitRef.from(bytes)
+        val expression = FriendExpression(gender = "custom", appearance = "green eyes", portraits = listOf(ref),
+            voice = VoiceBinding(TtsProvider.OPENAI, "nova"), images = MediaPermission.ALLOW, speech = MediaPermission.DENY)
+        assertTrue(repo.replacePersona(owner, original, original.copy(expression = expression), mapOf(ref.id to bytes)))
+        legacyBackup().use { input -> repo.backupManager.import(input) {} }
+        assertEquals(expression, repo.profileFor(owner).expression)
+        assertArrayEquals(bytes, repo.readPortrait(owner, ref))
+        assertEquals("Old reply", repo.getMessages(owner).single().content)
+
+        val snapshot = repo.snapshotForBackup(false)
+        val altered = bytes.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+        for (invalid in listOf(
+            snapshot.copy(assistantPortraits = emptyMap()),
+            snapshot.copy(assistantPortraits = mapOf("another-friend" to mapOf(ref.id to bytes))),
+            snapshot.copy(assistantPortraits = mapOf(owner to mapOf(ref.id to altered))),
+            snapshot.copy(assistantPortraits = mapOf(owner to mapOf(ref.id to ByteArray(PortraitRef.MAX_BYTES + 1)))),
+        )) {
+            assertTrue(runCatching { repo.restoreFromBackup(invalid) }.exceptionOrNull() is BackupFormatException)
+            assertEquals(expression, repo.profileFor(owner).expression)
+            assertArrayEquals(bytes, repo.readPortrait(owner, ref))
+        }
+        val output = ByteArrayOutputStream()
+        assertEquals(1, repo.backupManager.export(output, includeSecrets = false).portraits)
+        val dest = newRepository()
+        val imported = dest.backupManager.import(output.toByteArray().inputStream()) {}
+        assertEquals(1, imported.portraits)
+        val noGrants = expression.copy(images = MediaPermission.ASK, speech = MediaPermission.ASK)
+        assertEquals(noGrants, dest.profileFor(owner).expression)
+        assertArrayEquals(bytes, dest.readPortrait(owner, ref))
+
+        val current = dest.observePersona(owner).first()
+        val newBytes = bytes + byteArrayOf(2)
+        val newRef = PortraitRef.from(newBytes)
+        val local = current.expression.copy(portraits = listOf(newRef), images = MediaPermission.DENY, speech = MediaPermission.ALLOW)
+        assertTrue(dest.replacePersona(owner, current, current.copy(expression = local), mapOf(newRef.id to newBytes)))
+        dest.backupManager.import(output.toByteArray().inputStream()) {}
+        assertEquals(local.copy(portraits = listOf(ref)), dest.profileFor(owner).expression)
+        assertArrayEquals(bytes, dest.readPortrait(owner, ref))
+        assertTrue(runCatching { dest.readPortrait(owner, newRef) }.isFailure)
+        assertNull(databases.last().main.assistantDao().portrait(owner, newRef.id))
+    }
+
+    private fun portraitBytes(): ByteArray = java.util.Base64.getDecoder().decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+NMioAAAAASUVORK5CYII=",
+    )
 
     @Test fun sharedProfileConflictsAndScopedMemoryAreIsolatedAndDeletingDoesNotRecreateNotes() = runTest {
         val repo = newRepository()
@@ -1102,6 +1268,37 @@ class AssistantStorageTest {
         }
     }
 
+    @Test fun stoppedHostedRunCanOnlyPublishConfirmedMediaFromItsOriginalRun() = runTest {
+        withFileRepository(context.cacheDir.resolve(UUID.randomUUID().toString())) { repo ->
+            repo.openStorage()
+            val member = GroupMember(HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString()).key, "A", "VPS")
+            val group = repo.groups.create(GroupProfile("G", listOf(member)))
+            val trigger = GroupEvent(text = "Draw", mentions = listOf(member.id))
+            repo.groups.append(group, trigger)
+            val picture = MessageAttachment(name = "image.png", mimeType = "image/png", localPath = "", kind = AttachmentKind.IMAGE, sizeBytes = 3)
+            val reply = GroupEvent(sender = member, replyTo = trigger.id, triggerId = trigger.id, attachments = listOf(picture))
+            val pending = PendingGroupRun(group, member.id, reply.id, trigger.id)
+            repo.groups.track(pending)
+            val stopped = repo.groups.stopPending(group).single()
+            assertTrue(stopped.stopping)
+            for (forged in listOf(reply.copy(text = "Private draft"), reply.copy(mentions = listOf(member.id)), reply.copy(replyTo = null))) {
+                assertTrue(runCatching { repo.groups.publishHosted(stopped, forged) { error("Rejected before downloading") } }.isFailure)
+            }
+            assertEquals(trigger, repo.groups.get(group)!!.events.last())
+            assertEquals(listOf(stopped), repo.groups.pending())
+            val data = byteArrayOf(1, 2, 3)
+            val base64 = java.util.Base64.getEncoder()
+            repo.groups.publishHosted(stopped, reply) { request ->
+                assertEquals(stopped.runId, request.groupRunId)
+                assertEquals(picture.id, request.attachmentId)
+                com.henry.dalapp.host.HostFileChunk(0, 3, base64.encodeToString(data),
+                    base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(data)))
+            }
+            assertEquals(reply, repo.groups.get(group)!!.events.last().let { it.copy(attachments = it.attachments.map { file -> file.copy(localPath = "") }) })
+            assertTrue(repo.groups.pending().isEmpty())
+        }
+    }
+
     @Test fun localGroupMediaIsRecoverableAfterProcessDeathAndStopsWithoutAnRpc() = runTest {
         val root = context.cacheDir.resolve(UUID.randomUUID().toString())
         val member = GroupMember("phone", "A", "Phone")
@@ -1149,13 +1346,25 @@ class AssistantStorageTest {
             val next = trigger.copy(id = UUID.randomUUID().toString())
             repo.groups.append(run.groupId, next)
             val interrupted = run.copy(runId = UUID.randomUUID().toString(), triggerId = next.id)
-            repo.groups.record(run.groupId, member.id, next.id, AgentMessage(role = MessageRole.TOOL,
-                toolName = com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME, toolStatus = ToolOutcomeStatus.SUCCEEDED,
-                attachments = media.attachments), interrupted)
+            val nextTurn = com.henry.dalapp.agent.GroupTurn(
+                com.henry.dalapp.agent.GroupInput(repo.groups.get(run.groupId)!!, member.id, next.id),
+            )
+            repo.groups.record(run.groupId, member.id, next.id, nextTurn.question, interrupted)
+            val layout = ReplyLayout(listOf(ReplyPart(ReplyKind.IMAGE)))
+            val image = media.attachments.first()
+            val native = AgentMessage(role = MessageRole.ASSISTANT, expression = layout, attachments = listOf(image))
+            repo.groups.record(run.groupId, member.id, next.id, native, interrupted)
             assertEquals(interrupted, repo.groups.pending().single())
             assertTrue(repo.groups.stopPending(run.groupId).isEmpty())
+            assertEquals(interrupted, repo.groups.pending().single())
+            assertEquals(native, repo.groups.work(run.groupId, member.id).last().records.last())
+            val pendingMedia = checkNotNull(nextTurn.recoverMedia(repo.groups.work(run.groupId, member.id)))
+            assertEquals(listOf(image), pendingMedia.attachments)
+            assertEquals(next, repo.groups.get(run.groupId)!!.events.last())
+            repo.groups.forget(interrupted.runId)
             assertTrue(repo.groups.pending().isEmpty())
-            assertTrue(runCatching { repo.groups.publishLocal(interrupted, event.copy(id = interrupted.runId, triggerId = next.id)) }.isFailure)
+            val refused = event.copy(id = interrupted.runId, triggerId = next.id, attachments = pendingMedia.attachments)
+            assertTrue(runCatching { repo.groups.publishLocal(interrupted, refused) }.isFailure)
             assertEquals(next, repo.groups.get(run.groupId)!!.events.last())
         }
     }

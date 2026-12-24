@@ -3,6 +3,7 @@ package com.henry.dalapp.feature.memory
 import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.henry.dalapp.agent.PortraitRef
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.AssistantPersona
 import com.henry.dalapp.storage.DalappRepository
@@ -27,6 +28,7 @@ internal fun ProfileDraft<AssistantPersona>.replacement(expected: AssistantPerso
     name = if (value.name != base.name) value.name.trim() else expected.name,
     identity = if (value.identity != base.identity) value.identity else expected.identity,
     soul = if (value.soul != base.soul) value.soul else expected.soul,
+    expression = if (value.expression != base.expression) value.expression else expected.expression,
 )
 
 /**
@@ -36,7 +38,7 @@ internal fun ProfileDraft<AssistantPersona>.replacement(expected: AssistantPerso
 internal class ProfileEditor<T : Any>(
     private val scope: CoroutineScope,
     private val observe: () -> Flow<T>,
-    private val replace: suspend (expected: T, replacement: T) -> T?,
+    private val replace: suspend (expected: T, replacement: T, portraits: Map<String, ByteArray>) -> T?,
     private val replacement: (ProfileDraft<T>, T) -> T,
 ) {
     private val state = MutableStateFlow(ProfileEditorState<T>())
@@ -53,10 +55,15 @@ internal class ProfileEditor<T : Any>(
         }
     }
 
-    suspend fun commit(base: T, value: T): Boolean {
+    suspend fun refresh(): T? = try {
+        observe().first().also { state.value = ProfileEditorState(saved = it) }
+    } catch (e: CancellationException) { throw e }
+    catch (_: Exception) { null }
+
+    suspend fun commit(base: T, value: T, portraits: Map<String, ByteArray> = emptyMap()): Boolean {
         if (value == base) return true
         val next = replacement(ProfileDraft(base, value), base)
-        val committed = try { replace(base, next) ?: observe().first().takeIf { it == next } }
+        val committed = try { replace(base, next, portraits) ?: observe().first().takeIf { it == next } }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { null }
             ?: return false
@@ -75,7 +82,7 @@ class MemoryViewModel(
     internal val messages: UiMessages,
     private val application: Application,
 ) : ViewModel() {
-    internal val myProfile = ProfileEditor(viewModelScope, repo::observeMyProfile, { expected, next ->
+    internal val myProfile = ProfileEditor(viewModelScope, repo::observeMyProfile, { expected, next, _ ->
         next.takeIf { repo.replaceMyProfile(expected, next) }
     }) { draft, _ -> draft.value }
 
@@ -132,9 +139,11 @@ internal class LocalMemoryEditor(
     private val onSaved: (Boolean) -> Unit,
     private val onDeleted: (Boolean, Boolean) -> Unit,
 ) {
-    val persona = ProfileEditor(scope, { repo.observePersona(ownerId) }, { expected, next ->
-        next.takeIf { repo.replacePersona(ownerId, expected, next) }
+    val persona = ProfileEditor(scope, { repo.observePersona(ownerId) }, { expected, next, portraits ->
+        next.takeIf { repo.replacePersona(ownerId, expected, next, portraits) }
     }) { draft, expected -> draft.replacement(expected) }
+    suspend fun readPortrait(ref: PortraitRef) = repo.readPortrait(ownerId, ref)
+
     private var memoryObserver: Job? = null
     private val _memory = MutableStateFlow<MemoryBrowserPage?>(null)
     val memory = _memory.asStateFlow()

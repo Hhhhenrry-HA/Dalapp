@@ -30,9 +30,11 @@ import java.util.Date
 import java.util.Locale
 
 
-private const val BACKUP_SCOPE = "备份本机好友的对话、现存附件和私有记忆，以及手机上的共享记忆、用户资料、模型服务、技能、MCP、SSH 设备和应用设置。"
-private const val BACKUP_EXCLUSIONS = "不含任务日志、工作区、SSH 好友授权、服务器配对与未同步回手机的记忆、语音服务配置或音频缓存。"
+private const val BACKUP_SCOPE = "备份本机好友的设定（含音色绑定和已保存的外貌参考图）、对话、现存附件和私有记忆，以及手机上的共享记忆、用户资料、模型服务、技能、MCP、SSH 设备和应用设置。"
+private const val BACKUP_EXCLUSIONS = "不含任务日志、工作区、好友的媒体权限、SSH 好友授权、服务器好友设定和配对信息、未同步回手机的记忆、语音服务配置及其凭据、音色收藏或音频缓存。"
 private const val RESTORE_SCOPE = "同一好友的对话和同一模型服务的完整模型列表会被替换。同一条记忆、技能、MCP 和 SSH 设备资料会被覆盖；其他条目保留。应用设置和用户资料会更新。恢复的共享记忆也会同步给当前已授权的服务器。已恢复的 SSH 设备须重新授权给好友。"
+private const val RESTORE_VALIDATION = "仅支持可恢复的 Dalapp 备份。文件校验不通过或条目归属冲突时不会写入。"
+private const val RESTORE_FRIEND_SCOPE = "备份中的性别、外貌、参考图和音色绑定会替换同一好友的对应设定；不含这些设定的旧备份不会清除它们。已有好友保留本机图片和语音权限，新恢复的好友使用时会先询问。"
 
 @Composable
 fun BackupScreen(
@@ -113,7 +115,7 @@ fun BackupScreen(
             item {
                 SectionCard(
                     title = "从备份恢复",
-                    subtitle = "只支持当前格式的 Dalapp 备份。文件校验不通过或条目归属冲突时拒绝恢复。",
+                    subtitle = RESTORE_VALIDATION,
                 ) {
                     FilledTonalButton(
                         onClick = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream")) },
@@ -133,6 +135,7 @@ fun BackupScreen(
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
                     Text(RESTORE_SCOPE)
+                    Text(RESTORE_FRIEND_SCOPE)
                     SecretField("备份密码（未加密请留空）", restorePassword) { restorePassword = it }
                 }
             },

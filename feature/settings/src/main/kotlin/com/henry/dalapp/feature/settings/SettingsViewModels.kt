@@ -12,6 +12,7 @@ import com.henry.dalapp.session.SettingsState
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.storage.BackupFormatException
+import com.henry.dalapp.storage.BackupSummary
 import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.RestoreIncompleteException
 import com.henry.dalapp.storage.UsageOverview
@@ -86,6 +87,8 @@ class DiagnosticsViewModel(
     }
 }
 
+private fun BackupSummary.itemCounts() = "$conversations 位好友、$profiles 个模型服务、$attachments 份聊天附件、$portraits 张外貌参考图"
+
 /** 备份与恢复。 */
 @Inject
 @ViewModelKey
@@ -113,7 +116,7 @@ class BackupViewModel(
                     val out = contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入所选位置")
                     out.use { repo.backupManager.export(it, includeSecrets, password) }
                 }
-                messages.toast("备份完成：${summary.conversations} 位好友、${summary.profiles} 个模型服务、${summary.attachments} 份附件")
+                messages.toast("备份完成：${summary.itemCounts()}")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: BackupFormatException) {
@@ -140,7 +143,7 @@ class BackupViewModel(
                     // The codec closes the input before the repository begins the restore.
                     repo.backupManager.import(input, password, fleet::checkNewSkillId)
                 }
-                messages.toast("已恢复 ${summary.conversations} 位好友、${summary.profiles} 个模型服务")
+                messages.toast("已恢复：${summary.itemCounts()}")
             } catch (e: CancellationException) {
                 throw e
             } catch (_: RestoreIncompleteException) {

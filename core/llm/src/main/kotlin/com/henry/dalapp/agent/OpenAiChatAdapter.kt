@@ -159,7 +159,20 @@ internal object OpenAiChatAdapter : ProviderAdapter {
                     }
                 }
 
-                MessageRole.ASSISTANT -> out += assistantMessage(msg, family, thinkingWithTools, fullNative = index > lastUserIndex)
+                MessageRole.ASSISTANT -> {
+                    val (text, images) = replay.assistant(index)
+                    out += assistantMessage(msg, text.rebuilt, family, thinkingWithTools, fullNative = index > lastUserIndex)
+                    if (images.isNotEmpty()) out += buildJsonObject {
+                        put("role", JsonPrimitive("user"))
+                        put("content", buildJsonArray {
+                            add(textPart(ImageReplayPlan.ASSISTANT_IMAGES_HEADER))
+                            for ((label, image) in images) {
+                                add(textPart(label))
+                                add(imagePart(image))
+                            }
+                        })
+                    }
+                }
 
                 MessageRole.TOOL -> {
                     out += buildJsonObject {
@@ -178,7 +191,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
         return out
     }
 
-    private fun assistantMessage(msg: AgentMessage, family: ModelFamily, thinkingWithTools: Boolean, fullNative: Boolean): JsonObject {
+    private fun assistantMessage(msg: AgentMessage, text: String, family: ModelFamily, thinkingWithTools: Boolean, fullNative: Boolean): JsonObject {
         val preserved = msg.nativePayload(PAYLOAD_KEY).obj()
         val preservedCalls = preserved?.get("tool_calls").arr()?.mapNotNull { it.obj() }.orEmpty()
         // 签名绑定供应商返回的原始调用字节，必须原样回放，不能被重建的 tool_calls 覆盖。
@@ -190,7 +203,7 @@ internal object OpenAiChatAdapter : ProviderAdapter {
         } else {
             buildJsonObject {
                 put("role", JsonPrimitive("assistant"))
-                put("content", JsonPrimitive(msg.content))
+                put("content", JsonPrimitive(text))
                 if (thinkingWithTools) {
                     preserved?.get("reasoning_content").str()?.let { put("reasoning_content", JsonPrimitive(it)) }
                 }

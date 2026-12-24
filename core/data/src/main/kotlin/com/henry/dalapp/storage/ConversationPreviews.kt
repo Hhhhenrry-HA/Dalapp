@@ -10,6 +10,7 @@ import com.henry.dalapp.agent.ChatPreviewSelection
 import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ReplyLayout
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.GENERATE_SPEECH_TOOL
 import com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME
@@ -27,7 +28,7 @@ import java.io.ByteArrayOutputStream
 
 // No JSON1 dependency: the Android SQLite bundled with older supported devices may not have it.
 internal const val PREVIEW_TEXT = "ltrim(m.content, $CHAT_PREVIEW_SQL_WHITESPACE)"
-private const val LOCAL_VISIBLE = "($PREVIEW_TEXT<>'' OR m.attachmentsJson<>'[]')"
+private const val LOCAL_VISIBLE = "($PREVIEW_TEXT<>'' OR m.attachmentsJson<>'[]' OR m.expressionJson IS NOT NULL)"
 
 internal const val LOCAL_PLAIN_HEADS = """
     WITH plain AS (SELECT m.conversationId AS owner, MAX(m.position) AS headPosition,
@@ -38,8 +39,9 @@ internal const val LOCAL_PLAIN_HEADS = """
           AND (m.role='USER' OR (m.role='ASSISTANT' AND m.toolCallsJson='[]'))
           AND $LOCAL_VISIBLE
         GROUP BY m.conversationId)
-    SELECT p.owner, m.id, m.createdAt, substr($PREVIEW_TEXT,1,$CHAT_PREVIEW_CODE_POINTS) AS text,
-        CASE WHEN $PREVIEW_TEXT='' THEN length(CAST(m.attachmentsJson AS BLOB)) ELSE 0 END AS attachmentsBytes,
+    SELECT p.owner, m.id, m.createdAt, CASE WHEN m.expressionJson IS NULL THEN substr($PREVIEW_TEXT,1,$CHAT_PREVIEW_CODE_POINTS) ELSE '' END AS text,
+         m.expressionJson, CASE WHEN m.expressionJson IS NULL THEN 0 ELSE length(CAST(m.content AS BLOB)) END AS contentBytes,
+        CASE WHEN m.expressionJson IS NULL AND $PREVIEW_TEXT='' THEN length(CAST(m.attachmentsJson AS BLOB)) ELSE 0 END AS attachmentsBytes,
         p.headPosition, p.incomingPosition, p.incoming, i.id AS incomingId
     FROM plain p JOIN messages m ON m.conversationId=p.owner AND m.position=p.headPosition
     LEFT JOIN messages i ON i.conversationId=p.owner AND i.position=p.incomingPosition
@@ -76,7 +78,8 @@ internal const val LOCAL_DELIVERY_RECEIPTS = """
 """
 
 data class LocalPlainPreview(val owner: String, val id: String, val createdAt: Long, val text: String,
-    val attachmentsBytes: Int, val headPosition: Long, val incomingPosition: Long, val incoming: Int, val incomingId: String?)
+    val attachmentsBytes: Int, val headPosition: Long, val incomingPosition: Long, val incoming: Int, val incomingId: String?,
+    val expressionJson: String?, val contentBytes: Int)
 
 data class LocalDeliveryPreview(val owner: String, val position: Long, val id: String, val callsBytes: Int,
     val firstChunk: ByteArray)
@@ -101,7 +104,10 @@ private suspend fun ConversationDao.readPrivatePreviews(): Map<String, ChatPrevi
             val json = readPreviewJson(row.attachmentsBytes) { start, len -> previewAttachmentChunk(row.id, start, len) }
             AgentJson.decodeFromString<List<MessageAttachment>>(json).firstOrNull()
         } else null
-        val body = messagePreview(row.text, file)
+        val layout = row.expressionJson?.let { AgentJson.decodeFromString<ReplyLayout>(it) }
+        val text = if (row.contentBytes == 0) row.text else
+            readPreviewJson(row.contentBytes) { start, len -> previewContentChunk(row.id, start, len) }
+        val body = messagePreview(text, file, layout = layout)
         val head = body?.let { ChatPreview(row.id, row.createdAt, it.second, it.first, 0) }
         row.owner to ChatPreviewSelection(head, row.headPosition, row.incomingPosition, row.incomingId, row.incoming)
     }.toMutableMap()

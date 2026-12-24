@@ -4,6 +4,7 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.ChatPreview
 import com.henry.dalapp.agent.DelegationSource
+import com.henry.dalapp.agent.FriendExpression
 import com.henry.dalapp.agent.GroupOutput
 import com.henry.dalapp.agent.ProviderProfile
 import kotlinx.serialization.Serializable
@@ -11,7 +12,7 @@ import kotlinx.serialization.json.Json
 
 /** Sequential request/reply frames per SSH exec. Only ping is public. */
 object HostWire {
-    const val VERSION = 20
+    const val VERSION = 21
     const val MAX_CHAT_CHARS = 512 * 1024
     // Reserve room in the SSH frame for admission metadata and credentials.
     const val MAX_GROUP_INPUT_BYTES = 3 * 1024 * 1024
@@ -84,6 +85,15 @@ data class HostRequest(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val history: HostHistoryRequest? = null,
     val reasoningLevel: com.henry.dalapp.agent.ReasoningLevel? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val persona: HostPersonaUpdate? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val portrait: HostPortraitChunk? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val guestPortraits: List<HostGuestPortrait> = emptyList(),
 ) {
     override fun toString() = "HostRequest(action=$action)"
 }
@@ -138,6 +148,9 @@ data class HostReply(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val toolActivity: HostToolActivity? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val portrait: HostPortraitChunk? = null,
 )
 
 /** Live chat snapshot only. Never infer it from missing receipts or persist it with a run. */
@@ -162,6 +175,9 @@ data class HostAssistant(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val latestTask: HostTaskReceipt? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val expression: FriendExpression = FriendExpression(),
 )
 
 /** Terminal scheduled-run reference; startedAt is not a completion timestamp. */

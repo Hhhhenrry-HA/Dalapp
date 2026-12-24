@@ -25,6 +25,44 @@ internal class ServerServices {
         .readTimeout(360, TimeUnit.SECONDS).writeTimeout(60, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false).build()
 
+    private fun imageClient(store: ServerStore, owner: String, run: HostRun) =
+        ImageGenClient(httpClient = images, downloadClient = publicHttp, novelPortraitRenderer = jvmNovelPortraitRenderer,
+            saveImage = { name, mime, bytes -> store.saveGeneratedMedia(owner, run.id, name, mime, bytes) })
+
+    fun expression(config: ServerConfig, assistant: com.henry.dalapp.host.HostAssistant, run: HostRun, store: ServerStore,
+                   guests: GuestPortraits? = null): ExpressionServices {
+        val owner = assistant.id
+        val imageKey = HostServiceKind.IMAGE.wireId
+        val speechKey = HostServiceKind.SPEECH.wireId
+        fun member(key: String) = com.henry.dalapp.host.HostedId.parse(key)?.takeIf { it.server == config.serverId }
+        return chatMedia(config.services[imageKey]?.item?.image, config.services[speechKey]?.item?.speech,
+            imageClient(store, owner, run),
+            saveVoice = { name, mime, bytes, text -> store.saveGeneratedMedia(owner, run.id, name, mime, bytes, text) },
+            current = { draws, speaks ->
+                val latest = store.config()
+                val profile = store.currentProfile(owner)
+                latest.serverId == config.serverId && profile != null && profile.expression == assistant.expression && profile.mode == assistant.mode &&
+                    (!draws || latest.services[imageKey] == config.services[imageKey] &&
+                        (guests as? ServerRunApprovals)?.guestConsentCurrent() != false) &&
+                    (!speaks || latest.services[speechKey] == config.services[speechKey])
+            },
+            portrait = { store.readPortrait(owner, it) },
+            guest = { person ->
+                val id = member(person.id)?.assistant
+                if (id == null) {
+                    (guests ?: throw ExpressionProblem(ExpressionProblem.PORTRAIT)).readGuest(person)
+                } else {
+                    val profile = checkNotNull(store.currentProfile(id))
+                    check(person.name == profile.name && id != owner)
+                    profile.expression.asGuest(person.name) { store.readPortrait(id, it) }.also {
+                        val latest = store.currentProfile(id)
+                        check(latest != null && latest.revision == profile.revision && latest.expression == profile.expression)
+                    }
+                }
+            },
+        )
+    }
+
     fun tools(config: ServerConfig, owner: String, run: HostRun, store: ServerStore,
               references: List<MessageAttachment>): List<AgentTool> = buildList {
         fun grant(kind: HostServiceKind) = config.services[kind.wireId]?.item
@@ -40,8 +78,7 @@ internal class ServerServices {
             })
         }
         grant(HostServiceKind.IMAGE)?.image?.let { image ->
-            val client = ImageGenClient(httpClient = images, downloadClient = publicHttp,
-                saveImage = { name, mime, bytes -> store.saveGeneratedMedia(owner, run.id, name, mime, bytes) })
+            val client = imageClient(store, owner, run)
             add(client.createTool({ image }) {
                 references.map { it.withMediaSource(store, owner, run.id.takeIf { run.isGroup }.orEmpty()) }
             })

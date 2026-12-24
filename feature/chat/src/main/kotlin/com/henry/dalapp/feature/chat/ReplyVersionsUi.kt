@@ -136,10 +136,14 @@ internal fun ArchivedReply(
                     for (step in activity?.steps.orEmpty()) {
                         ChatAttachments(step.receipt?.attachments.orEmpty(), alignEnd = false)
                     }
-                    if (message.content.isNotBlank()) MarkdownText(message.content)
-                    if (!delivered.isNullOrBlank()) MarkdownText(delivered)
+                    val layout = message.expression
+                    if (layout != null) OrderedReply(layout, message.content, message.attachments)
+                    else {
+                        if (message.content.isNotBlank()) MarkdownText(message.content)
+                        if (!delivered.isNullOrBlank()) MarkdownText(delivered)
+                        ChatAttachments(message.attachments, alignEnd = false)
+                    }
                     message.translation?.takeIf { it.isNotBlank() }?.let { MarkdownText(it) }
-                    ChatAttachments(message.attachments, alignEnd = false)
                 } else {
                     val activity = timeline.activity(message, generating = false)
                     val projected = remember(activity) { DelegationActivity(activity) }

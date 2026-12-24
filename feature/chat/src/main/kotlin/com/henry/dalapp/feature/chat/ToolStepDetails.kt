@@ -33,7 +33,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.style.TextOverflow
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.env.ToolNames
-import com.henry.dalapp.ui.components.MessageAttachmentsView
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -139,7 +138,7 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
                 }
                 step.receipt?.let {
                     if (!raw && step.name in setOf(ToolNames.READ_IMAGE, ToolNames.READ_OFFICE) && it.attachments.isNotEmpty()) {
-                        item { MessageAttachmentsView(it.attachments, alignEnd = false) }
+                        item { ChatAttachments(it.attachments) }
                     }
                     item { DetailSection(stringResource(R.string.tool_result), it.content, raw, web, step.name, result = true) }
                 }

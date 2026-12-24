@@ -153,6 +153,7 @@ class ProviderVaultTest {
     }
 
     private fun java.sql.Statement.dropSchema8Tables() {
+        execute("DROP TABLE friend_portrait")
         execute("DROP TABLE generated_media_block")
         execute("DROP TABLE generated_media")
     }

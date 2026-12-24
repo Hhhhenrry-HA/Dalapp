@@ -4,4 +4,6 @@
     <string name="persona_name">名字</string>
     <string name="persona_identity">身份</string>
     <string name="persona_soul">性格</string>
+    <string name="persona_gender">性别</string>
+    <string name="persona_appearance">外貌</string>
 </resources>

@@ -107,18 +107,19 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
                     )
 
                     MessageRole.ASSISTANT -> {
+                        val (assistantText, images) = replay.assistant(index)
                         val output = msg.nativePayload(PAYLOAD_KEY).arr()
                         if (!output.isNullOrEmpty()) {
                             output.forEach { add(it) }
-                        } else {
-                            if (msg.hasVisibleText()) {
-                                add(
-                                    buildJsonObject {
-                                        put("role", JsonPrimitive("assistant"))
-                                        put("content", JsonPrimitive(msg.content))
-                                    },
-                                )
-                            }
+                        }
+                        val text = if (output.isNullOrEmpty()) assistantText.rebuilt else assistantText.afterNative
+                        if (text.isNotBlank()) {
+                            add(buildJsonObject {
+                                put("role", JsonPrimitive("assistant"))
+                                put("content", JsonPrimitive(text))
+                            })
+                        }
+                        if (output.isNullOrEmpty()) {
                             for (call in msg.toolCalls) {
                                 add(
                                     buildJsonObject {
@@ -131,6 +132,16 @@ internal object OpenAiResponsesAdapter : ProviderAdapter {
                                 )
                             }
                         }
+                        if (images.isNotEmpty()) add(buildJsonObject {
+                            put("role", JsonPrimitive("user"))
+                            put("content", buildJsonArray {
+                                add(inputText(ImageReplayPlan.ASSISTANT_IMAGES_HEADER))
+                                for ((label, image) in images) {
+                                    add(inputText(label))
+                                    add(inputImage(image))
+                                }
+                            })
+                        })
                     }
 
                     MessageRole.TOOL -> {

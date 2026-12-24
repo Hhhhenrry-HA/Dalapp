@@ -1,5 +1,8 @@
 package com.henry.dalapp.agent
 
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
 object DalappPrompts {
     private const val WORLD = """
 你是 Dalapp 中的一位独立助手。用户可以在手机和装有 Dalapp 后端的服务器上分别创建助手；服务器上的助手在手机离线时也能执行已安排的任务。
@@ -60,12 +63,21 @@ object DalappPrompts {
         append(WORLD.trim())
         append('\n').append(if (home is Home.Server) "你住在用户的一台服务器上。" else "你住在用户的手机上。")
         if (tools.any { it.name == UpdateProfileTool.TOOL_NAME }) {
-            append("\n用户希望以后也这样称呼你或与你交流时，通过 ").append(UpdateProfileTool.TOOL_NAME).append(" 提议修改设置。")
+            append("\n用户希望长期修改你的人设时，通过 ").append(UpdateProfileTool.TOOL_NAME).append(" 提议。")
         }
         if (delegated || tools.any { it.name == DELEGATE_TASK_TOOL }) append('\n').append(PRIVATE_HANDOFFS.trim())
 
         append("\n\n[IDENTITY · 你的身份]\n名称：").append(profile.name)
         if (profile.identity.isNotBlank()) append('\n').append(profile.identity)
+        val selfDescription = buildJsonObject {
+            val expression = profile.expression
+            if (expression.gender.isNotBlank()) put(UpdateProfileTool.GENDER, expression.gender)
+            if (expression.appearance.isNotBlank()) put(UpdateProfileTool.APPEARANCE, expression.appearance)
+        }
+        if (selfDescription.isNotEmpty()) {
+            append("\n\n[你的性别与固定外貌]\n以下是你本人的设定；省略的字段表示未设定。\n")
+            append(selfDescription)
+        }
         if (profile.soul.isNotBlank()) append("\n\n[SOUL · 你的性格与交流风格]\n").append(profile.soul)
         if (profile.user.isNotBlank()) append("\n\n[USER · 用户档案]\n").append(profile.user)
 
@@ -111,7 +123,8 @@ object DalappPrompts {
             append("\n\n[可用技能目录]\n")
             append(skillCatalog.trim())
         }
-        if (isFirstRun && profile == ResidentProfile() && directory.isEmpty) {
+        // This introduction is about choosing a name and style, independently of media settings or appearance.
+        if (isFirstRun && profile.copy(expression = FriendExpression()) == ResidentProfile() && directory.isEmpty) {
             append("\n\n")
             append(FIRST_RUN_PERSONA_GUIDANCE.trim())
         }

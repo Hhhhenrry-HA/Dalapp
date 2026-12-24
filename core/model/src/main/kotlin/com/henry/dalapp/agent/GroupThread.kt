@@ -32,6 +32,9 @@ data class GroupEvent(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val progress: Boolean = false,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val expression: ReplyLayout? = null,
 )
 
 const val MAX_GROUP_OUTPUT_BYTES = 512 * 1024
@@ -58,8 +61,7 @@ fun GroupEvent.publicVoiceTranscripts(): List<String> = when {
     sender == null || profile != null -> emptyList()
     attachments.isEmpty() -> voiceTranscripts
     else -> attachments.mapNotNull { file ->
-        file.transcript.takeIf { it.isNotBlank() && file.kind == AttachmentKind.BINARY &&
-            (file.mimeType == "audio/mpeg" || file.mimeType == "audio/wav") }
+        file.transcript.takeIf { file.isSpokenMessage() }
     }.distinct()
 }
 
@@ -94,6 +96,9 @@ data class GroupOutput(
     val mentions: List<String>,
     val replyTo: String? = null,
     val attachments: List<MessageAttachment> = emptyList(),
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val expression: ReplyLayout? = null,
 )
 
 fun GroupProfile.isValid() = title.isNotBlank() && members.isNotEmpty() &&
@@ -114,6 +119,7 @@ class GroupHistory {
         val trigger = event.triggerId
         if (event.progress && (sender == null || event.mentions.isNotEmpty() || event.replyTo != null ||
                 event.attachments.isNotEmpty() || event.attachmentNames.isNotEmpty())) return false
+        if (!event.validExpression()) return false
         val recipients = event.remoteAttachmentRecipients
         if (recipients.isNotEmpty() && (profile != null || sender != null ||
                 event.attachments.isEmpty() && event.attachmentNames.isEmpty() ||

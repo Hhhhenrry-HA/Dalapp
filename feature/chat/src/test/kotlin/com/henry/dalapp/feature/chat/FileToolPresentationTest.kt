@@ -71,9 +71,17 @@ class FileToolPresentationTest {
     }
 
     @Test fun profileReviewPairsThePreparedFieldsIncludingClearsAndRejectsPartialComparisons() {
-        val prepared = args("""{"identity":"","name":"B","before":{"name":"A","identity":"helper"}}""")
+        val prepared = args("""{
+            "identity":"", "name":"B", "gender":"女", "appearance":"银发\n灰眼",
+            "before":{"name":"A", "identity":"helper", "gender":"", "appearance":"黑发"}
+        }""")
         val changes = profileChangePreview(prepared)
-        assertEquals(setOf("A" to "B", "helper" to ""), changes.map { it.before to it.after }.toSet())
+        assertEquals(setOf("A" to "B", "helper" to "", "" to "女", "黑发" to "银发\n灰眼"),
+            changes.map { it.before to it.after }.toSet())
+        val labels = changes.associateBy { it.label }
+        assertEquals("女", labels[com.henry.dalapp.designsystem.R.string.persona_gender]?.after)
+        assertEquals("银发\n灰眼", labels[com.henry.dalapp.designsystem.R.string.persona_appearance]?.after)
+        assertTrue(profileChangePreview(args("""{"appearance":"new","voice":"secret","before":{"appearance":"old","voice":"old"}}""")).isEmpty())
         assertTrue(profileChangePreview(args("""{"name":"B","before":{"identity":"helper"}}""")).isEmpty())
         assertTrue(profileChangePreview(args("""{"user":""}""")).isEmpty())
     }

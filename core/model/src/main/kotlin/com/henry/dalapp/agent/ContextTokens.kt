@@ -80,7 +80,7 @@ object ContextTokens {
         fun add(cost: Cost, entry: AgentMessage, afterUser: Boolean, images: List<ImageReplayPlan.Part>, call: ToolCall? = null) {
             when (entry.role) {
                 MessageRole.USER -> addUser(cost, entry, images)
-                MessageRole.ASSISTANT -> addAssistant(cost, entry, afterUser)
+                MessageRole.ASSISTANT -> addAssistant(cost, entry, afterUser, images)
                 MessageRole.TOOL -> addReceipt(cost, entry, images, call)
                 MessageRole.NOTICE, MessageRole.CHECKPOINT -> Unit
             }
@@ -111,26 +111,45 @@ object ContextTokens {
             }
         }
 
-        private fun addAssistant(cost: Cost, entry: AgentMessage, afterUser: Boolean) {
+        private fun addAssistant(cost: Cost, entry: AgentMessage, afterUser: Boolean, images: List<ImageReplayPlan.Part>) {
             val payload = entry.providerPayloadJson?.let(::parseObject).orEmpty()
+            val text = ImageReplayPlan.assistantText(entry, images.mapNotNull { it.omission?.text(it.name) })
+            val included = images.filter { it.included }
+            cost.images += included.size
             when (provider) {
-                ProviderType.OPENAI_COMPATIBLE -> cost.add(chatReply(entry, payload["openaiCompatibleMessage"] as? JsonObject, afterUser))
+                ProviderType.OPENAI_COMPATIBLE -> {
+                    cost.add(chatReply(entry, text.rebuilt, payload["openaiCompatibleMessage"] as? JsonObject, afterUser))
+                    addAssistantImageCarrier(cost, included, "text")
+                }
                 ProviderType.OPENAI_RESPONSES -> {
                     val output = payload["openAIResponseOutput"] as? JsonArray
-                    if (!output.isNullOrEmpty()) output.forEach(cost::add) else {
-                        if (entry.hasVisibleText()) cost.add(message("assistant", entry.content))
+                    output?.forEach(cost::add)
+                    val body = if (output.isNullOrEmpty()) text.rebuilt else text.afterNative
+                    if (body.isNotBlank()) cost.add(message("assistant", body))
+                    if (output.isNullOrEmpty()) {
                         for (call in entry.toolCalls) cost.add(obj(
                             "type" to str("function_call"), "call_id" to str(call.wireId()), "name" to str(call.name),
                             "arguments" to str(call.argumentsJson), "status" to str("completed"),
                         ))
                     }
+                    addAssistantImageCarrier(cost, included, "input_text")
                 }
-                ProviderType.ANTHROPIC -> addAnthropic(cost, entry, payload["anthropicContent"] as? JsonArray)
-                ProviderType.GOOGLE, ProviderType.GOOGLE_VERTEX -> addGemini(cost, entry, payload["googleContent"] as? JsonObject)
+                ProviderType.ANTHROPIC -> addAnthropic(cost, entry, text, included, payload["anthropicContent"] as? JsonArray)
+                ProviderType.GOOGLE, ProviderType.GOOGLE_VERTEX -> addGemini(cost, entry, text, included, payload["googleContent"] as? JsonObject)
             }
         }
 
-        private fun addAnthropic(cost: Cost, entry: AgentMessage, native: JsonArray?) {
+        private fun addAssistantImageCarrier(cost: Cost, images: List<ImageReplayPlan.Part>, textType: String) {
+            if (images.isEmpty()) return
+            val content = (listOf(ImageReplayPlan.ASSISTANT_IMAGES_HEADER) + images.map { it.name }).map {
+                obj("type" to str(textType), "text" to str(it))
+            }
+            cost.add(obj("role" to str("user"), "content" to JsonArray(content)))
+        }
+
+        private fun addAnthropic(cost: Cost, entry: AgentMessage, text: ImageReplayPlan.AssistantText,
+            images: List<ImageReplayPlan.Part>, native: JsonArray?,
+        ) {
             val blocks = if (!native.isNullOrEmpty()) {
                 val ids = entry.toolCalls.mapTo(HashSet()) { it.wireId() }
                 native.filterIsInstance<JsonObject>().filter { block ->
@@ -140,35 +159,43 @@ object ContextTokens {
                         else -> true
                     }
                 }.map { JsonObject(it - "cache_control") }
+                    .let { kept -> if (text.afterNative.isBlank()) kept else kept + anthropicText(text.afterNative) }
             } else buildList {
-                if (entry.hasVisibleText()) add(obj("type" to str("text"), "text" to str(entry.content)))
+                if (text.rebuilt.isNotBlank()) add(anthropicText(text.rebuilt))
                 for (call in entry.toolCalls) add(obj(
                     "type" to str("tool_use"), "id" to str(call.wireId()), "name" to str(call.name),
                     "input" to (parseObject(call.argumentsJson) ?: emptyObject),
                 ))
             }
-            if (blocks.isNotEmpty()) cost.add(obj("role" to str("assistant"), "content" to JsonArray(blocks)))
+            val content = blocks + images.map { anthropicText(it.name) }
+            if (content.isNotEmpty()) cost.add(obj("role" to str("assistant"), "content" to JsonArray(content)))
         }
 
-        private fun addGemini(cost: Cost, entry: AgentMessage, native: JsonObject?) {
+        private fun anthropicText(text: String) = obj("type" to str("text"), "text" to str(text))
+
+        private fun addGemini(cost: Cost, entry: AgentMessage, text: ImageReplayPlan.AssistantText,
+            images: List<ImageReplayPlan.Part>, native: JsonObject?,
+        ) {
             // The accumulator merges streamed parts before storing them.
-            val parts = (native?.get("parts") as? JsonArray).orEmpty().filterIsInstance<JsonObject>().mapNotNull { part ->
+            val kept = (native?.get("parts") as? JsonArray).orEmpty().filterIsInstance<JsonObject>().mapNotNull { part ->
                 when {
                     part["text"].string() == "" && part.keys.all { it == "text" || it == "thought" } -> null
                     part.keys.any { it in geminiDataKeys } -> part
                     !part["thoughtSignature"].string().isNullOrBlank() -> obj("text" to str(""), "thoughtSignature" to part.getValue("thoughtSignature"))
                     else -> null
                 }
-            }.ifEmpty {
-                buildList {
-                    if (entry.hasVisibleText()) add(obj("text" to str(entry.content)))
-                    for (call in entry.toolCalls) {
-                        val function = obj("name" to str(call.name), "args" to (parseObject(call.argumentsJson) ?: emptyObject)).toMutableMap()
-                        call.providerId?.trim()?.takeIf(String::isNotEmpty)?.let { function["id"] = str(it) }
-                        add(obj("functionCall" to JsonObject(function)))
-                    }
+            }
+            val replay = if (kept.isNotEmpty()) {
+                if (text.afterNative.isBlank()) kept else kept + obj("text" to str(text.afterNative))
+            } else buildList {
+                if (text.rebuilt.isNotBlank()) add(obj("text" to str(text.rebuilt)))
+                for (call in entry.toolCalls) {
+                    val function = obj("name" to str(call.name), "args" to (parseObject(call.argumentsJson) ?: emptyObject)).toMutableMap()
+                    call.providerId?.trim()?.takeIf(String::isNotEmpty)?.let { function["id"] = str(it) }
+                    add(obj("functionCall" to JsonObject(function)))
                 }
             }
+            val parts = replay + images.map { obj("text" to str(it.name)) }
             val firstCall = parts.indexOfFirst { "functionCall" in it }
             val signed = if (firstCall >= 0 && parts.none { !it["thoughtSignature"].string().isNullOrBlank() }) {
                 parts.mapIndexed { i, part -> if (i == firstCall) JsonObject(part + ("thoughtSignature" to str(GEMINI_SIGNATURE))) else part }
@@ -176,13 +203,13 @@ object ContextTokens {
             if (signed.isNotEmpty()) cost.add(obj("role" to str("model"), "parts" to JsonArray(signed)))
         }
 
-        private fun chatReply(entry: AgentMessage, preserved: JsonObject?, afterUser: Boolean): JsonObject {
+        private fun chatReply(entry: AgentMessage, text: String, preserved: JsonObject?, afterUser: Boolean): JsonObject {
             val native = (preserved?.get("tool_calls") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
             val signed = native.any { hasSignature(it, requireValue = true) }
             val fullReplay = (afterUser || claudeChat) && native.any {
                 !(it["function"] as? JsonObject)?.get("name").string().isNullOrBlank()
             }
-            val fields = if (fullReplay) preserved.orEmpty().toMutableMap() else message("assistant", entry.content).toMutableMap()
+            val fields = if (fullReplay) preserved.orEmpty().toMutableMap() else message("assistant", text).toMutableMap()
             if (!fullReplay || !signed) {
                 val calls = if (signed) native else entry.toolCalls.map { call ->
                     obj("id" to str(call.wireId()), "type" to str("function"), "function" to obj(

@@ -9,6 +9,8 @@ data class SpeechConfig(
     val autoSpeak: Boolean = false,
     val asrProfiles: Map<AsrProvider, AsrConfig> = emptyMap(),
     val ttsProfiles: Map<TtsProvider, TtsConfig> = emptyMap(),
+    // Local library only. TtsConfig is also the service shared with a host.
+    val fishFavorites: Map<String, String> = emptyMap(),
 ) {
     fun selectAsrProvider(target: AsrProvider): SpeechConfig {
         if (asr.provider == target) return this
@@ -94,15 +96,15 @@ data class TtsConfig(
     val model: String = "",
     val voiceId: String = "",
 ) {
-    val isConfigured: Boolean get() = when (provider) {
-        TtsProvider.SYSTEM -> true
-        TtsProvider.DISABLED -> false
-        TtsProvider.FISH_AUDIO -> apiKey.isNotBlank() && voiceId.isNotBlank()
-        TtsProvider.OPENAI -> apiKey.isNotBlank()
-    }
-
-    val canGenerateVoice: Boolean get() = isConfigured &&
+    /** A cloud service can be saved and shared before the user assigns any default voice. */
+    val hasCloudConnection: Boolean get() = apiKey.isNotBlank() &&
         (provider == TtsProvider.FISH_AUDIO || provider == TtsProvider.OPENAI)
+
+    /** Whether the selected default can speak without a per-friend override. */
+    val isConfigured: Boolean get() = provider == TtsProvider.SYSTEM || canGenerateVoice
+
+    val canGenerateVoice: Boolean get() = hasCloudConnection &&
+        (provider != TtsProvider.FISH_AUDIO || voiceId.isNotBlank())
 
     val voiceFormats: Set<String> get() = if (canGenerateVoice) generatedVoiceFormats else emptySet()
     val canChangeVoice: Boolean get() = canGenerateVoice
@@ -122,8 +124,6 @@ data class TtsConfig(
 
     override fun toString() = "TtsConfig(provider=$provider)"
 }
-
-data class FishVoice(val id: String, val title: String, val description: String = "")
 
 enum class SpeechError {
     NOT_CONFIGURED, INVALID_ENDPOINT, INVALID_CREDENTIALS, INVALID_ARGUMENTS, PERMISSION_DENIED,

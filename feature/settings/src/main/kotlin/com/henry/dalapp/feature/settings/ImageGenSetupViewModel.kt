@@ -79,6 +79,19 @@ class ImageGenSetupViewModel(
         }
     }
 
+    /** Returns normalized candidate pixels while the shared preview owns the temporary files. */
+    suspend fun drawPortrait(config: ImageGenConfig, request: ImageGenRequest): List<ByteArray> {
+        var candidates = emptyList<ByteArray>()
+        imageGen.withPreview(config, request, cacheDir) { result ->
+            candidates = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                result.attachments.map { attachment ->
+                    java.io.File(attachment.localPath).inputStream().use { com.henry.dalapp.media.preparePortrait(it) }
+                }
+            }
+        }
+        return candidates
+    }
+
     fun cancelDraw() {
         drawJob?.cancel()
         _testDraw.value = TestDraw.Idle

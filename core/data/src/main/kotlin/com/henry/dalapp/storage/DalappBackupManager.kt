@@ -2,6 +2,10 @@ package com.henry.dalapp.storage
 
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.FriendExpression
+import com.henry.dalapp.agent.PortraitRef
+import com.henry.dalapp.agent.VoiceBinding
+import com.henry.dalapp.agent.validExpression
 import com.henry.dalapp.agent.isDelegationEvent
 import com.henry.dalapp.agent.isDelegationResume
 import com.henry.dalapp.agent.delegationResultId
@@ -28,7 +32,9 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-const val DALAPP_BACKUP_FORMAT = "dalapp-backup-v5"
+const val DALAPP_BACKUP_FORMAT = "dalapp-backup-v6"
+private const val BACKUP_WITHOUT_FRIEND_EXPRESSION = "dalapp-backup-v5"
+private val SUPPORTED_FORMATS = setOf(DALAPP_BACKUP_FORMAT, BACKUP_WITHOUT_FRIEND_EXPRESSION)
 
 private const val MAX_ENTRY_BYTES = 64L * 1024 * 1024
 private const val MAX_TOTAL_BYTES = 512L * 1024 * 1024
@@ -49,7 +55,24 @@ data class AssistantBackupProfile(
     val identity: String,
     val soul: String,
     val delegations: List<Delegation> = emptyList(),
+    // Only a V5 import omits this. It must not erase expression fields added after that format.
+    val expression: AssistantBackupExpression? = null,
 )
+
+@Serializable
+data class AssistantBackupExpression(
+    val gender: String = "",
+    val appearance: String = "",
+    val voice: VoiceBinding? = null,
+    val portraits: List<PortraitRef> = emptyList(),
+) {
+    internal constructor(expression: FriendExpression) : this(
+        expression.gender, expression.appearance, expression.voice, expression.portraits,
+    )
+
+    internal fun restore() = FriendExpression(gender = gender, appearance = appearance, voice = voice, portraits = portraits)
+        .withoutPermissions()
+}
 
 @Serializable
 data class ConversationBackupItem(
@@ -85,6 +108,7 @@ data class DalappBackupPayload(
     val assistantHome: AssistantBackupHome = AssistantBackupHome(""),
     val sharedMemories: Map<String, String> = emptyMap(),
     val groups: List<GroupBackupItem> = emptyList(),
+    val assistantPortraits: Map<String, Map<String, ByteArray>> = emptyMap(),
 )
 
 data class BackupSummary(
@@ -97,6 +121,7 @@ data class BackupSummary(
     val attachments: Int,
     val includeSecrets: Boolean,
     val groups: Int = 0,
+    val portraits: Int = 0,
 )
 
 private fun DalappBackupPayload.summary() = BackupSummary(
@@ -108,6 +133,7 @@ private fun DalappBackupPayload.summary() = BackupSummary(
     sshEnvironments = sshEnvironments.size,
     attachments = attachments.size,
     groups = groups.size,
+    portraits = assistantPortraits.values.sumOf { it.size },
     includeSecrets = includeSecrets,
 )
 
@@ -127,9 +153,12 @@ private fun ConversationBackupItem.backupAttachmentNames(): Sequence<String> =
     (backupMessages().flatMap { it.attachments.asSequence() } + assistant.delegations.asSequence().flatMap { it.images.asSequence() })
         .map { it.localPath }.filter(String::isNotEmpty)
 
-/** The codec accepts only the current archive format and verifies every entry before restore. */
+/** Exports the current format; admits the last pre-expression format only at the import boundary. */
 object DalappBackupCodec {
     private val json = Json(AgentJson) { ignoreUnknownKeys = false }
+    private val backupFormatPrefix = SUPPORTED_FORMATS.joinToString("|", "(?:", ")") { Regex.escape(it) }.let {
+        Regex("""^\{\s*"format"\s*:\s*"$it"\s*,""")
+    }
 
     /** Classifies the writer's bounded archive prefix; only [read] validates a restorable backup. */
     fun matchesArchivePrefix(prefix: ByteArray): Boolean = try {
@@ -148,8 +177,7 @@ object DalappBackupCodec {
                         if (count == -1) break
                         length += count
                     }
-                    Regex("""^\{\s*"format"\s*:\s*"${Regex.escape(DALAPP_BACKUP_FORMAT)}"\s*,""")
-                        .containsMatchIn(head.decodeToString(endIndex = length))
+                    backupFormatPrefix.containsMatchIn(head.decodeToString(endIndex = length))
                 }
                 else -> false
             }
@@ -181,7 +209,11 @@ object DalappBackupCodec {
         val settings = (if (payload.includeSecrets) payload.settings else payload.settings.withoutSecrets()).forBackup()
 
         val entries = LinkedHashMap<String, ByteArray>()
-        entries[ENTRY_CONVERSATIONS] = json.encodeToString(payload.conversations).encodeToByteArray()
+        val conversations = payload.conversations.map { item ->
+            if (item.assistant.expression != null) item
+            else item.copy(assistant = item.assistant.copy(expression = AssistantBackupExpression()))
+        }
+        entries[ENTRY_CONVERSATIONS] = json.encodeToString(conversations).encodeToByteArray()
         if (payload.groups.isNotEmpty()) entries[ENTRY_GROUPS] = json.encodeToString(payload.groups).encodeToByteArray()
         entries[ENTRY_PROFILES] = json.encodeToString(profiles).encodeToByteArray()
         entries[ENTRY_MCP] = json.encodeToString(mcps).encodeToByteArray()
@@ -202,6 +234,10 @@ object DalappBackupCodec {
         }
         for ((name, bytes) in payload.attachments) {
             entries[DIR_ATTACHMENTS + requireSafeFileName(name)] = bytes
+        }
+        for ((owner, pictures) in payload.assistantPortraits) {
+            val folder = DIR_ASSISTANT_PORTRAITS + requireSafeFileName(owner) + "/"
+            for ((id, bytes) in pictures) entries[folder + requireSafeFileName(id)] = bytes
         }
 
         val manifest = BackupManifest(
@@ -241,9 +277,10 @@ object DalappBackupCodec {
             ?: throw BackupFormatException("不是 Dalapp 备份文件（缺少清单）")
         val manifest = runCatching { json.decodeFromString<BackupManifest>(String(manifestBytes, Charsets.UTF_8)) }
             .getOrElse { throw BackupFormatException("备份清单无法解析") }
-        if (manifest.format != DALAPP_BACKUP_FORMAT) {
+        if (manifest.format !in SUPPORTED_FORMATS) {
             throw BackupFormatException("不支持的备份格式：${manifest.format}")
         }
+        val legacy = manifest.format == BACKUP_WITHOUT_FRIEND_EXPRESSION
         if (files.keys != manifest.checksums.keys) {
             throw BackupFormatException("备份内容与清单不一致，文件可能已损坏")
         }
@@ -257,6 +294,7 @@ object DalappBackupCodec {
             ?: throw BackupFormatException("备份缺少 $name")
 
         val assistantMemories = LinkedHashMap<String, MutableMap<String, String>>()
+        val assistantPortraits = LinkedHashMap<String, MutableMap<String, ByteArray>>()
         val sharedMemories = LinkedHashMap<String, String>()
         val skills = LinkedHashMap<String, String>()
         val attachments = LinkedHashMap<String, ByteArray>()
@@ -268,6 +306,14 @@ object DalappBackupCodec {
                     val owner = requireSafeFileName(relative.substringBefore('/'))
                     val path = requireSafeRelPath(relative.substringAfter('/', missingDelimiterValue = ""))
                     assistantMemories.getOrPut(owner) { LinkedHashMap() }[path] = String(bytes, Charsets.UTF_8)
+                }
+                !legacy && name.startsWith(DIR_ASSISTANT_PORTRAITS) -> {
+                    val relative = name.removePrefix(DIR_ASSISTANT_PORTRAITS)
+                    val owner = requireSafeFileName(relative.substringBefore('/'))
+                    val id = requireSafeFileName(relative.substringAfter('/', missingDelimiterValue = ""))
+                    val images = assistantPortraits.getOrPut(owner) { LinkedHashMap() }
+                    if (images.size >= FriendExpression.MAX_PORTRAITS) throw BackupFormatException("备份中的好友参考图过多")
+                    images[id] = bytes
                 }
                 name.startsWith(DIR_SHARED_MEMORIES) -> {
                     val path = requireSafeRelPath(name.removePrefix(DIR_SHARED_MEMORIES))
@@ -302,7 +348,18 @@ object DalappBackupCodec {
                 sharedMemories = sharedMemories,
                 groups = files[ENTRY_GROUPS]?.let { json.decodeFromString(String(it, Charsets.UTF_8)) } ?: emptyList(),
                 assistantHome = json.decodeFromString(text(ENTRY_ASSISTANT_HOME)),
-            ).also(::validate)
+                assistantPortraits = assistantPortraits,
+            ).also { payload ->
+                if (payload.conversations.any { (it.assistant.expression == null) != legacy }) {
+                    throw BackupFormatException("备份中的好友资料与格式版本不符")
+                }
+                if (legacy && (payload.conversations.any { item -> item.backupMessages().any { it.expression != null } } ||
+                        payload.groups.any { group -> group.events.any { it.expression != null } ||
+                            group.work.values.any { rows -> rows.any { it.message.expression != null } } })) {
+                    throw BackupFormatException("备份中的答复布局与格式版本不符")
+                }
+                validate(payload)
+            }
         } catch (_: kotlinx.serialization.SerializationException) {
             throw BackupFormatException("备份数据无法解析")
         }
@@ -359,6 +416,19 @@ object DalappBackupCodec {
             if (!validPhoneAssistantId(conversation.id) || !owners.add(conversation.id)) {
                 throw BackupFormatException("备份中的好友编号无效")
             }
+            val expression = conversation.assistant.expression?.restore()
+            val portraits = payload.assistantPortraits[conversation.id].orEmpty()
+            val refs = expression?.portraits.orEmpty()
+            if (expression?.valid() == false || refs.map { it.id }.toSet() != portraits.keys || refs.any { ref ->
+                    val bytes = portraits.getValue(ref.id)
+                    bytes.size > PortraitRef.MAX_BYTES || !ref.matches(bytes)
+                }) {
+                throw BackupFormatException("备份中的好友参考图与资料不匹配")
+            }
+            if (conversation.backupMessages().any { !it.validExpression() ||
+                    (it.expression != null && it.attachments.any { file -> file.localPath.isEmpty() }) }) {
+                throw BackupFormatException("备份中的好友答复布局无效")
+            }
             conversation.sidebarPosition?.let { position ->
                 if (position < 0 || !sidebarPositions.add(position)) {
                     throw BackupFormatException("备份中的好友顺序无效")
@@ -372,6 +442,9 @@ object DalappBackupCodec {
         }
         if (sidebarPositions.isNotEmpty() && sidebarPositions.size != owners.size) {
             throw BackupFormatException("备份中的好友顺序不完整")
+        }
+        if (!owners.containsAll(payload.assistantPortraits.keys) || payload.assistantPortraits.values.any { it.isEmpty() }) {
+            throw BackupFormatException("备份中的参考图没有对应好友")
         }
         if (!owners.containsAll(payload.assistantMemories.keys)) throw BackupFormatException("备份中的私有记忆没有对应好友")
         for ((path, body) in payload.sharedMemories) {
@@ -469,7 +542,11 @@ object DalappBackupCodec {
                 if (header && (protection != null || files.isNotEmpty())) throw BackupFormatException("加密备份的文件头无效。")
                 if (!header && protection == null && password.isNotEmpty()) throw BackupFormatException("这份备份没有加密，请留空密码。")
                 val overhead = if (protection != null) BackupProtection.OVERHEAD else 0
-                val limit = if (header) 16L else MAX_ENTRY_BYTES + overhead
+                val limit = when {
+                    header -> 16L
+                    name.startsWith(DIR_ASSISTANT_PORTRAITS) -> PortraitRef.MAX_BYTES.toLong() + overhead
+                    else -> MAX_ENTRY_BYTES + overhead
+                }
                 val out = ByteArrayOutputStream()
                 var size = 0L
                 while (true) {
@@ -519,6 +596,7 @@ object DalappBackupCodec {
     private const val ENTRY_ASSISTANT_HOME = "assistant_home.json"
     private val REQUIRED_ENTRIES = setOf(ENTRY_CONVERSATIONS, ENTRY_PROFILES, ENTRY_MCP, ENTRY_SSH, ENTRY_SETTINGS, ENTRY_ASSISTANT_HOME)
     private const val DIR_ASSISTANT_MEMORIES = "assistant_memories/"
+    private const val DIR_ASSISTANT_PORTRAITS = "assistant_portraits/"
     private const val DIR_SHARED_MEMORIES = "shared_memories/"
     private const val DIR_SKILLS = "skills/"
     private const val DIR_ATTACHMENTS = "attachments/"

@@ -24,6 +24,7 @@
     <string name="group_search_empty">没有匹配的群消息。</string>
     <string name="group_close">关闭</string>
     <string name="group_owner">你</string>
+    <string name="group_quote">引用 %1$s：%2$s</string>
     <string name="group_sender_at_device">%1$s · %2$s</string>
     <string name="group_host_attachment_notice">点名的 VPS 成员可以接收这条消息的附件，发送前会请你确认。</string>
     <string name="group_host_attachment_confirm">将附件发送到服务器？</string>

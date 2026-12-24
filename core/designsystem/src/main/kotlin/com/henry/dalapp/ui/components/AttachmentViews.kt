@@ -69,6 +69,7 @@ fun AttachmentImage(
     onLongClick: (() -> Unit)? = null,
     showMenuOnLongClick: Boolean = true,
     resolveFile: (suspend () -> File)? = null,
+    extraImageActions: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     var bitmap by remember(attachment.localPath) { mutableStateOf<ImageBitmap?>(null) }
@@ -98,7 +99,7 @@ fun AttachmentImage(
             },
         )
     } else null
-    val hasSecondaryMenu = showMenuOnLongClick && (onSaveImage != null || delivery != null)
+    val hasSecondaryMenu = showMenuOnLongClick && (onSaveImage != null || delivery != null || extraImageActions != null)
     val effectiveLongClick: (() -> Unit)? = when {
         hasSecondaryMenu -> { { menuOpen = true } }
         else -> onLongClick
@@ -118,12 +119,14 @@ fun AttachmentImage(
                     .combinedClickable(
                         role = Role.Image,
                         onClickLabel = stringResource(R.string.delivery_fullscreen_image),
+                        onLongClickLabel = if (hasSecondaryMenu) stringResource(R.string.delivery_more_actions) else null,
                         onClick = { viewing = true },
                         onLongClick = effectiveLongClick,
                     ),
             )
             if (hasSecondaryMenu) {
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    extraImageActions?.invoke { menuOpen = false }
                     if (onSaveImage != null) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.delivery_save_gallery)) },
@@ -187,6 +190,7 @@ fun AttachmentImage(
             onDismiss = { viewing = false },
             onSave = onSaveImage?.let { save -> { save(attachment) } },
             resolveFile = resolveFile,
+            extraImageActions = extraImageActions,
         )
     }
 }
@@ -316,6 +320,7 @@ fun MessageAttachmentsView(
     onSaveImage: ((MessageAttachment) -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     resolveFile: (suspend (MessageAttachment) -> File)? = null,
+    extraImageActions: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
 ) {
     if (attachments.isEmpty()) return
     Column(
@@ -347,6 +352,7 @@ fun MessageAttachmentsView(
                         onSaveImage = onSaveImage,
                         onLongClick = onLongClick,
                         resolveFile = resolveFile?.let { resolver -> { resolver(att) } },
+                        extraImageActions = extraImageActions,
                     )
                     if (isGif) {
                         Surface(

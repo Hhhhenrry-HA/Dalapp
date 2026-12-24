@@ -16,6 +16,7 @@ import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.groupMedia
 import com.henry.dalapp.agent.groupProgress
+import com.henry.dalapp.agent.validExpression
 import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.host.HostFileChunk
 import com.henry.dalapp.host.HostFileRequest
@@ -102,7 +103,8 @@ internal fun GroupBackupItem.valid(): Boolean {
         if (rows.isEmpty()) return false
         val ids = hashSetOf<Pair<String, String>>()
         for (row in rows) {
-            if (row.message.id.isBlank() || row.message.isStreaming || !ids.add(row.after to row.message.id)) return false
+            if (row.message.id.isBlank() || row.message.isStreaming || !row.message.validExpression() ||
+                !ids.add(row.after to row.message.id)) return false
             anchors.getOrPut(row.after) { hashSetOf() }.add(member)
         }
     }
@@ -161,7 +163,7 @@ class GroupStore internal constructor(
 
     // Publication removes the pending row atomically. A pending run cannot own a published file.
     internal suspend fun discardInterruptedDownloadsLocked() {
-        val pending = readPending().mapTo(hashSetOf()) { it.runId }
+        val pending = readPending().filter { HostedId.parse(it.memberId) != null }.mapTo(hashSetOf()) { it.runId }
         if (pending.isEmpty()) return
         val files = try {
             attachments.root.listFiles()
@@ -187,7 +189,9 @@ class GroupStore internal constructor(
     /** Only publish after every attachment is complete. A lost connection keeps the run recoverable. */
     suspend fun publishHosted(run: PendingGroupRun, event: GroupEvent, fetch: suspend (HostFileRequest) -> HostFileChunk) =
         withContext(Dispatchers.IO) {
-            require(!run.stopping && event.id == run.runId && event.sender?.id == run.memberId && event.triggerId == run.triggerId)
+            require(event.id == run.runId && event.sender?.id == run.memberId && event.triggerId == run.triggerId)
+            require(!run.stopping || !run.compacting && event.text.isEmpty() && event.mentions.isEmpty() &&
+                event.replyTo == run.triggerId && event.expression == null && event.attachments.isNotEmpty())
             require(HostedId.parse(run.memberId) != null && validGroupId(run.runId) && event.attachments.validGroupMedia())
             if (event.attachments.isNotEmpty()) writes.withLock { check(run in readPending()) }
             val staged = mutableListOf<File>()
@@ -329,7 +333,7 @@ class GroupStore internal constructor(
         val anchor = history.indexOfFirst { it.id == after }
         require(anchor >= 0 && message.id.isNotBlank())
         require(history.subList(0, anchor + 1).asReversed().firstNotNullOfOrNull { it.profile }?.members?.any { it.id == memberId } == true)
-        require(!message.isStreaming)
+        require(!message.isStreaming && message.validExpression())
         val journal = workJournal(id, memberId)
         val committed = GroupWorkRecord(after, message.copy(attachments = normalize(message.attachments)))
         readWork(journal).firstOrNull { it.after == after && it.message.id == message.id }?.let { prior ->
@@ -397,21 +401,17 @@ class GroupStore internal constructor(
 
     suspend fun pending(): List<PendingGroupRun> = writes.withLock { readPending() }
 
-    /** Record the entire stop intent before retryable or unconfirmed network I/O. */
+    /** Record remote stop intent before network I/O; a completed local receipt still awaits review. */
     suspend fun stopPending(groupId: String): List<PendingGroupRun> = writes.withLock {
-        val pending = readPending().filter { it.groupId == groupId }
-        if (pending.any { !it.stopping }) db.withTransaction {
+        val remote = readPending().filter { it.groupId == groupId && HostedId.parse(it.memberId) != null }
+        if (remote.any { !it.stopping }) db.withTransaction {
             val rows = dao.getMessages(PENDING).associateBy { it.id }
-            for (run in pending) if (!run.stopping) {
-                if (HostedId.parse(run.memberId) == null) {
-                    dao.deleteMessages(PENDING, listOf(PENDING + run.runId))
-                    continue
-                }
+            for (run in remote) if (!run.stopping) {
                 val stored = rows.getValue(PENDING + run.runId)
                 dao.upsertMessage(stored.copy(content = AgentJson.encodeToString(run.copy(stopping = true))))
             }
         }
-        pending.filter { HostedId.parse(it.memberId) != null }.map { it.copy(stopping = true) }
+        remote.map { it.copy(stopping = true) }
     }
 
     suspend fun track(run: PendingGroupRun): Unit = writes.withLock { trackLocked(run) }
@@ -534,7 +534,9 @@ class GroupStore internal constructor(
         check(ownsJournal(journal)) { "Group work journal conflicts with an existing conversation" }
         return dao.getMessages(journal).map { row ->
             val record = AgentJson.decodeFromString<GroupWorkRecord>(row.content)
-            record.copy(message = record.message.copy(attachments = AgentJson.decodeFromString(row.attachmentsJson)))
+            val message = record.message.copy(attachments = AgentJson.decodeFromString(row.attachmentsJson))
+            check(message.validExpression()) { "Invalid stored group reply layout" }
+            record.copy(message = message)
         }
     }
 

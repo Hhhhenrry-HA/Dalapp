@@ -9,6 +9,7 @@ internal val ImageGenConfig.novelModel get() = model.trim().ifEmpty { ImageGenPr
 internal val ImageGenConfig.novelStream get() = novelModel in ImageGenChoices.novelV5Models
 internal val ImageGenConfig.novelPath get() = if (novelStream) NOVEL_V5_PATH else NOVEL_IMAGE_PATH
 private const val GENERATIONS = "/images/generations"
+private const val EDITS = "/images/edits"
 private const val RESPONSES = "/responses"
 private val googleVersion = Regex("""/v\d+(?:alpha\d*|beta\d*)?$""", RegexOption.IGNORE_CASE)
 
@@ -23,7 +24,7 @@ internal fun ImageGenConfig.imageApiBase(): HttpUrl {
             path.endsWith(NOVEL_IMAGE_PATH, ignoreCase = true) -> path.dropLast(NOVEL_IMAGE_PATH.length)
             else -> path
         }
-        ImageGenProvider.OPENAI -> path.removeSuffix(GENERATIONS)
+        ImageGenProvider.OPENAI -> path.removeSuffix(GENERATIONS).removeSuffix(EDITS)
         ImageGenProvider.GPT_RESPONSES -> path.removeSuffix(RESPONSES)
         ImageGenProvider.GEMINI -> if (googleVersion.containsMatchIn(path)) path else "$path/v1beta"
         ImageGenProvider.COMFLY -> path
@@ -35,16 +36,19 @@ internal fun ImageGenConfig.imageApiBase(): HttpUrl {
 internal fun HttpUrl.imageRoute(path: String): HttpUrl =
     newBuilder().encodedPath(encodedPath.trimEnd('/') + path).build()
 
-internal fun ImageGenConfig.generationUrl(): HttpUrl {
+internal fun ImageGenConfig.generationUrl(edit: Boolean = false): HttpUrl {
     val base = imageApiBase()
     return when (provider) {
         ImageGenProvider.NOVELAI -> base.imageRoute(novelPath)
-        ImageGenProvider.OPENAI -> base.imageRoute(GENERATIONS)
+        ImageGenProvider.OPENAI -> base.imageRoute(if (edit) EDITS else GENERATIONS)
         ImageGenProvider.GPT_RESPONSES -> base.imageRoute(RESPONSES)
         ImageGenProvider.GEMINI -> base.imageRoute("/models").newBuilder()
-            .addPathSegment(model.trim().ifEmpty { provider.defaultModel } + ":generateContent").build()
+            .addPathSegment("$imageModel:generateContent").build()
         else -> error("No single generation endpoint for $provider")
     }
 }
+
+/** Only the destination host is suitable for a consent screen; the query may contain credentials. */
+val ImageGenConfig.imageServiceHost: String get() = imageApiBase().host
 
 fun ImageGenConfig.imageModelListBase(): String = imageApiBase().toString()

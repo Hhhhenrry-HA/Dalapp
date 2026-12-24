@@ -1066,6 +1066,26 @@ class HostFleet(
         }
     }
 
+    /** A multi-frame profile operation must never look up a fresh route between chunks. */
+    internal suspend fun <T> withHostedPersonaRoute(
+        owner: HostedId, edit: Boolean = false, block: suspend (suspend (HostRequest) -> HostReply) -> T,
+    ): T {
+        loaded.await()
+        val route = saved.value.values.single { it.paired && it.serverId == owner.server }
+        suspend fun transfer(): T {
+            checkPairing(route)
+            return block { request ->
+                exchange(route, request.copy(serverId = owner.server, token = route.token, assistantId = owner.assistant),
+                    assistantRequestLane(request.action))
+            }
+        }
+        return if (edit) serial(route.sshId) { transfer() } else withContext(Dispatchers.IO) {
+            val result = transfer()
+            repo.useHostConnection(currentConfig(route)) { checkPairing(route) }
+            result
+        }
+    }
+
     suspend fun request(id: String, request: HostRequest): HostReply {
         val lane = assistantRequestLane(request.action)
         suspend fun send(): HostReply {

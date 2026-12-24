@@ -72,6 +72,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.groupConversation
 import com.henry.dalapp.agent.GroupMember
@@ -84,7 +85,9 @@ import com.henry.dalapp.feature.chat.browser.BrowserWindow
 import com.henry.dalapp.agent.withPublicName
 import com.henry.dalapp.host.HostUpload
 import com.henry.dalapp.host.HostedId
+import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.GroupDraft
+import com.henry.dalapp.storage.HostFleet
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.rounded.AlternateEmail
@@ -105,6 +108,10 @@ import com.henry.dalapp.agent.labelIn
 import com.henry.dalapp.agent.rostersAtEvent
 import com.henry.dalapp.agent.nameIn
 import com.henry.dalapp.agent.mentionText
+import com.henry.dalapp.agent.messagePreview
+import com.henry.dalapp.agent.PreviewKind
+import com.henry.dalapp.agent.publicFileNames
+import com.henry.dalapp.agent.writtenText
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -125,6 +132,8 @@ fun GroupChatScreen(
     preferences: @Composable () -> Unit = {},
     initialMessageId: String? = null,
     onInitialMessageConsumed: () -> Unit = {},
+    portraitRepository: DalappRepository,
+    portraitFleet: HostFleet,
 ) {
     val profile = thread.profile
     val events = thread.events
@@ -167,7 +176,10 @@ fun GroupChatScreen(
     var query by rememberSaveable { mutableStateOf("") }
     val browserChat = BrowserChat.Group(thread.id)
     val appContext = androidx.compose.ui.platform.LocalContext.current
-    val media = rememberComposerMedia(draft, groupConversation(thread.id), speech,
+    val voiceOutput = LocalVoiceMessages.current?.output
+    val speakingId by speech.speakingId.collectAsStateWithLifecycle()
+    val conversationKey = groupConversation(thread.id)
+    val media = rememberComposerMedia(draft, conversationKey, speech,
         canEdit = { draft.canImport && pendingAttachmentConsent == null }, leaveEditing = leaveEditing,
         onSpeech = { spoken -> groups.updateDraft(draft) { current ->
             current.copy(text = listOf(current.text, spoken).filter(String::isNotBlank).joinToString("\n"))
@@ -196,21 +208,11 @@ fun GroupChatScreen(
         }
     }
     val chatContent: @Composable ColumnScope.(Dp) -> Unit = { availableHeight ->
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(vertical = chatHeaderPadding(availableHeight < 440.dp)),
+            horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
             ChatBackButton({ leaveEditing(); onBack() }, unreadElsewhere)
-            Row(
-                Modifier.weight(1f).heightIn(min = DalappSpacing.TouchTarget).clickable { leaveEditing(); panel = "details" }
-                    .padding(horizontal = 6.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ChatAvatar(groupConversation(thread.id), profile.title, Modifier.size(30.dp))
-                Column(Modifier.weight(1f)) {
-                    val title = com.henry.dalapp.ui.components.LocalChatAvatarCatalog.current.titles[groupConversation(thread.id)] ?: profile.title
-                    Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(stringResource(R.string.group_member_count, profile.members.size), style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
+            ChatHeading(profile.title, stringResource(R.string.group_member_count, profile.members.size),
+                Modifier.weight(1f), stringResource(R.string.group_details)) { leaveEditing(); panel = "details" }
             GroupTopMenu(onSearch = { leaveEditing(); search = !search; if (!search) query = "" },
                 onDetails = { leaveEditing(); panel = "details" })
         }
@@ -227,7 +229,11 @@ fun GroupChatScreen(
             }
         } else {
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                GroupTranscript(events, list, Modifier.fillMaxSize().nestedScroll(scroll), memberIds, draft.canEdit) { member ->
+                GroupTranscript(events, list, Modifier.fillMaxSize().nestedScroll(scroll), memberIds, draft.canEdit,
+                    speakingId = speakingId,
+                    onSpeak = { text -> voiceOutput?.let { speech.toggleVisible(it, conversationKey, text) } },
+                    onQuote = { scroll.open(it) },
+                ) { member ->
                     groups.updateDraft(draft) { it.mention(member) }
                     editorFocus.requestFocus()
                 }
@@ -283,7 +289,17 @@ fun GroupChatScreen(
             )
         }
     }
-    BrowserWindow(browserChat, browserLabel) {
+    val photoDevices by portraitFleet.devices.collectAsStateWithLifecycle()
+    val phoneLabel = stringResource(R.string.chat_friend_photo_phone)
+    val photoTargets = remember(memberIds, currentMembers, availableIds, photoDevices, phoneLabel) {
+        memberIds.mapNotNull { id ->
+            val hosted = HostedId.parse(id)
+            if (hosted == null) currentMembers[id]?.takeIf { it.id in availableIds }?.let {
+                FriendPhotoTarget(it.id, it.name, phoneLabel)
+            } else photoDevices.values.singleOrNull { it.paired && it.serverId == hosted.server }?.friendPhotoTarget(hosted)
+        }
+    }
+    FriendPhotoHost(thread.id, photoTargets, portraitRepository, portraitFleet, groupId = thread.id) { BrowserWindow(browserChat, browserLabel) {
         when (panel) {
             "details" -> GroupDetailsScreen(profile, candidates, editable, managing, activity?.syncError, onBack = { panel = null },
                 onUpdate = { groups.update(thread.id, it) }, onClear = { groups.clear(thread.id) },
@@ -307,7 +323,7 @@ fun GroupChatScreen(
                 }
             }
         }
-    }
+    } }
     pendingAttachmentConsent?.let { (confirmedDraft, targets) ->
         val unchanged = draft.value == confirmedDraft && authorizedRemotes == targets && draft.canEdit && !draft.importing &&
             !managing && context.compacting == null
@@ -364,10 +380,14 @@ private fun GroupTranscript(
     modifier: Modifier,
     memberIds: List<String>,
     canMention: Boolean,
+    speakingId: String?,
+    onSpeak: (ChatWrittenReply) -> Unit,
+    onQuote: (String) -> Unit,
     onMention: (String) -> Unit,
 ) {
     val owner = stringResource(R.string.group_owner)
     val rosters = remember(events) { events.rostersAtEvent() }
+    val quotes = remember(events) { distantGroupQuotes(events) }
     val hasMessages = remember(events) { events.any { it.profile == null } }
     LazyColumn(state = list, modifier = modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -403,6 +423,16 @@ private fun GroupTranscript(
                             if (canTarget) Icon(Icons.Rounded.AlternateEmail, null, Modifier.size(16.dp))
                         }
                         if (event.text.isNotBlank()) CopyMessageAction(event.text)
+                        event.writtenForSpeech()?.let { line ->
+                            MessageReadAction(speakingId == line.id) { onSpeak(line) }
+                        }
+                    }
+                    quotes[event.id]?.let { target ->
+                        val quotedAuthor = target.sender?.labelIn(rosters.getValue(target.id)) ?: owner
+                        Text(stringResource(R.string.group_quote, quotedAuthor, groupQuoteExcerpt(target)),
+                            Modifier.clickable { onQuote(target.id) }.padding(vertical = 2.dp),
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     val body: @Composable () -> Unit = {
                         val mentions = remember(event, roster) { event.mentionText(roster) }
@@ -410,10 +440,15 @@ private fun GroupTranscript(
                             mentions, color = MaterialTheme.colorScheme.primary,
                             style = MaterialTheme.typography.labelLarge,
                         )
-                        if (event.text.isNotBlank()) {
-                            if (isOwner) SelectionContainer { Text(event.text) } else MarkdownText(event.text)
+                        val layout = event.expression
+                        if (layout != null) OrderedReply(layout, event.text, event.attachments, author = sender?.id)
+                        else {
+                            if (event.text.isNotBlank()) {
+                                if (isOwner) SelectionContainer { Text(event.text) } else MarkdownText(event.text)
+                            }
+                            ChatAttachments(event.attachments, alignEnd = isOwner, showFileActions = true,
+                                received = !isOwner, preferredFriendPhotoTarget = sender?.id)
                         }
-                        ChatAttachments(event.attachments, alignEnd = isOwner, showFileActions = true)
                     }
                     if (isOwner) {
                         Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer) {
@@ -428,7 +463,31 @@ private fun GroupTranscript(
     }
 }
 
-internal fun GroupEvent.groupExcerptText(): String? = text.takeIf(String::isNotBlank)
+/** Default replies to the preceding public message need no second line. */
+internal fun distantGroupQuotes(events: List<GroupEvent>): Map<String, GroupEvent> = buildMap {
+    val seen = mutableMapOf<String, GroupEvent>()
+    var previous: String? = null
+    for (event in events) {
+        if (!event.isChatMessage) continue
+        event.replyTo?.takeIf { it != previous }?.let { id -> seen[id]?.let { put(event.id, it) } }
+        seen[event.id] = event
+        previous = event.id
+    }
+}
+
+@Composable
+private fun groupQuoteExcerpt(event: GroupEvent): String {
+    val (kind, text) = messagePreview(event.text, event.attachments.firstOrNull(),
+        event.attachmentNames.firstOrNull(), event.expression) ?: return stringResource(R.string.group_mention)
+    return when (kind) {
+        PreviewKind.TEXT -> text
+        PreviewKind.IMAGE -> stringResource(R.string.group_add_images)
+        PreviewKind.VOICE -> stringResource(R.string.chat_media_voice)
+        else -> text.ifBlank { stringResource(R.string.group_add_files) }
+    }
+}
+
+internal fun GroupEvent.groupExcerptText(): String? = writtenText().takeIf(String::isNotBlank)
     ?: publicVoiceTranscripts().firstOrNull()
 
 /** Returns the matching text itself when the match is not in the written body. */
@@ -438,7 +497,7 @@ fun GroupEvent.groupSearchExcerpt(keyword: String, roster: List<GroupMember> = e
     if (text.matches()) return text
     publicVoiceTranscripts().firstOrNull { it.matches() }?.let { return it }
     if (mentions.isNotEmpty()) mentionText(roster).takeIf { it.matches() }?.let { return it }
-    attachments.firstOrNull { it.name.matches() }?.let { return it.name }
+    publicFileNames().firstOrNull { it.matches() }?.let { return it }
     return if (sender?.name?.matches() == true) groupExcerptText().orEmpty() else null
 }
 
@@ -530,7 +589,7 @@ private fun GroupRunStatus(
                         when (approval) {
                             is GroupApproval.Tool -> ToolApprovalInlineCard(
                                 approvalKey = approval, call = approval.call, preview = approval.preview,
-                                requester = requester, groupMembers = roster, compact = true, autoShow = false, onOpenDetails = onOpenDetails,
+                                requester = requester, groupMembers = roster, speakerId = member.id, compact = true, autoShow = false, onOpenDetails = onOpenDetails,
                                 onApprove = { decide(GroupDecision.ALLOW) }, onDecline = { decide(GroupDecision.DENY) },
                                 onRememberSite = if (HostedId.parse(member.id) == null) {
                                     { decide(GroupDecision.REMEMBER_SITE) }

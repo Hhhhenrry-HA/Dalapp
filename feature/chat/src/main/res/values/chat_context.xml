@@ -18,11 +18,9 @@
     <string name="chat_profile">好友资料</string>
     <string name="chat_settings_done">完成</string>
     <string name="chat_menu_model_value">模型 · %1$s</string>
-    <string name="chat_menu_approval_value">权限模式 · %1$s</string>
     <string name="composer_model_and_reasoning">%1$s，%2$s</string>
     <string name="composer_reasoning_level">思考强度 · %1$s</string>
     <string name="composer_reasoning_range">%1$s – %2$s</string>
-    <string name="composer_permission">权限模式</string>
     <string name="composer_permission_confirm_title">本对话开启%1$s？</string>
     <string name="composer_permission_confirm_text">模型可直接修改文件、写入数据和执行命令。保存技能仍需确认。</string>
     <string name="composer_permission_confirm">开启</string>

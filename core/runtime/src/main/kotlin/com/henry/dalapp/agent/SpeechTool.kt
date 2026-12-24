@@ -48,8 +48,7 @@ class SpeechTool(
     }
     override val definition = ToolDefinition(
         name = GENERATE_SPEECH_TOOL,
-        description = "Send a playable voice message when spoken delivery suits the conversation or the user wants an audio file. " +
-            "It includes a transcript, so a text reply can add context rather than repeat it. " +
+        description = "Produce an audio file for a recording or voice-over task. " +
             "Success returns ok, fileName and mimeType. On failure, error describes what happened; do not retry an uncertain charge.",
         parametersSchema = buildJsonObject {
             put("type", "object")
@@ -71,12 +70,8 @@ class SpeechTool(
         val text = string("text") ?: return failure(invalid)
         val format = string("format") ?: "mp3"
         return try {
-            val bytes = generateVoice(config, text, string("voice"), arguments["speed"]?.jsonPrimitive?.doubleOrNull,
+            val attachment = synthesize(text, string("voice"), arguments["speed"]?.jsonPrimitive?.doubleOrNull,
                 string("instructions"), format)
-            val mime = if (format == "wav") "audio/wav" else "audio/mpeg"
-            val attachment = withContext(Dispatchers.IO) {
-                save("voice-${UUID.randomUUID()}.$format", mime, bytes, text)
-            }
             ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, buildJsonObject {
                 put("ok", true)
                 put("fileName", attachment.name)
@@ -90,6 +85,13 @@ class SpeechTool(
         } catch (_: Exception) {
             failure("Could not save the audio. The charge is uncertain.")
         }
+    }
+
+    internal suspend fun synthesize(text: String, voice: String?, speed: Double?, instructions: String?, format: String): MessageAttachment {
+        check(current() == config)
+        val bytes = generateVoice(config, text, voice, speed, instructions, format)
+        val mime = if (format == "wav") "audio/wav" else "audio/mpeg"
+        return withContext(Dispatchers.IO) { save("voice-${UUID.randomUUID()}.$format", mime, bytes, text) }
     }
 
     private fun failure(reason: String) = ToolExecutionResult(ToolOutcomeStatus.FAILED, buildJsonObject {

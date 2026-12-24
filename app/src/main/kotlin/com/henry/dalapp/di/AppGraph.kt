@@ -73,7 +73,8 @@ interface AppGraph : ViewModelGraph {
     @Provides @SingleIn(AppScope::class) fun webTools(): WebToolsClient = WebToolsClient()
 
     @Provides @SingleIn(AppScope::class)
-    fun imageGen(repo: DalappRepository): ImageGenClient = ImageGenClient(repo.attachmentStore.root)
+    fun imageGen(repo: DalappRepository): ImageGenClient =
+        ImageGenClient(repo.attachmentStore.root, novelPortraitRenderer = com.henry.dalapp.media.androidNovelPortraitRenderer)
 
     @Provides @SingleIn(AppScope::class)
     fun attachmentImporter(resolver: ContentResolver, repo: DalappRepository): AttachmentImporter =

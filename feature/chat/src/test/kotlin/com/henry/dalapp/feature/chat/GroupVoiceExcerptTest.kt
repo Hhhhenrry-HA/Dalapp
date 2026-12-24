@@ -4,6 +4,11 @@ import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupMember
 import com.henry.dalapp.agent.GroupProfile
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.PreviewKind
+import com.henry.dalapp.agent.ReplyKind
+import com.henry.dalapp.agent.ReplyLayout
+import com.henry.dalapp.agent.ReplyPart
+import com.henry.dalapp.agent.messagePreview
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -18,6 +23,19 @@ class GroupVoiceExcerptTest {
         assertEquals(first.transcript, event.groupExcerptText())
         assertEquals("The plan", event.copy(text = "The plan").groupExcerptText())
         assertNull(event.copy(sender = null).groupExcerptText())
+    }
+
+    @Test fun onlyDistantPublicRepliesGetAnAnchorAndVoiceReplicasKeepTheirKind() {
+        val voice = GroupEvent(sender = speaker, attachmentNames = listOf(first.name), voiceTranscripts = listOf(first.transcript),
+            expression = ReplyLayout(listOf(ReplyPart(ReplyKind.VOICE))))
+        val progress = GroupEvent(sender = speaker, text = "Working", progress = true)
+        val adjacent = GroupEvent(sender = speaker, text = "Immediately after", replyTo = voice.id)
+        val distant = GroupEvent(sender = speaker, text = "Later", replyTo = voice.id)
+        val dangling = GroupEvent(text = "Missing", replyTo = "not in history")
+        assertEquals(mapOf(distant.id to voice), distantGroupQuotes(listOf(voice, progress, adjacent, distant, dangling)))
+        val preview = messagePreview(voice.text, null, voice.attachmentNames.first(), voice.expression)
+        assertEquals(PreviewKind.VOICE to "", preview)
+        assertEquals(first.transcript, voice.groupSearchExcerpt("FRIDAY"))
     }
 
     @Test fun searchReturnsTheMatchingTranscriptEvenWhenThereIsWrittenText() {

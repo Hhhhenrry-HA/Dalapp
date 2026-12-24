@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_friend_photo_avatar">设为聊天头像</string>
+    <string name="chat_friend_photo_portrait">设为外貌参考图</string>
+    <string name="chat_friend_photo_avatar_saved">已更换聊天头像</string>
+    <string name="chat_friend_photo_portrait_saved">已保存外貌参考图</string>
+    <string name="chat_friend_photo_recipient">目标好友</string>
+    <string name="chat_friend_photo_pick_target">选择群里的好友</string>
+    <string name="chat_friend_photo_missing_target">这位好友已无法选择。</string>
+    <string name="chat_friend_photo_phone">本机手机</string>
+    <string name="chat_friend_photo_vps">VPS · %1$s</string>
+    <string name="chat_friend_photo_disambiguation">%1$s · %2$s</string>
+    <string name="chat_friend_photo_preview">要保存的图片</string>
+    <string name="chat_friend_photo_avatar_scope">只在这部手机上显示新头像，不会发送图片。</string>
+    <string name="chat_friend_photo_local_scope">图片将另存到好友设定，不受聊天记录影响。</string>
+    <string name="chat_friend_photo_remote_scope">确认后会把图片发送到上面显示的 VPS，并另存到这位好友的设定中。</string>
+    <string name="chat_friend_photo_remote_existing_scope">这张图片已经保存在这位好友的 VPS 上，不会再次发送。</string>
+    <string name="chat_friend_photo_count">外貌参考图 · %1$d / %2$d</string>
+    <string name="chat_friend_photo_choose_replacement">参考图已满。请选一张要被新图替换的照片。</string>
+    <string name="chat_friend_photo_primary">将这张图设为主图</string>
+    <string name="chat_friend_photo_current_primary">当前主图</string>
+    <string name="chat_friend_photo_slot">参考图 %1$d</string>
+    <string name="chat_friend_photo_already_present">这张图片已经在参考图里，不会重复添加。</string>
+    <string name="chat_friend_photo_loading_image">正在准备图片…</string>
+    <string name="chat_friend_photo_loading_profile">正在读取好友设定…</string>
+    <string name="chat_friend_photo_saving">正在保存…</string>
+    <string name="chat_friend_photo_image_error">未能读取这张图片。请重试，或返回聊天查看原图。</string>
+    <string name="chat_friend_photo_profile_error">暂时无法核对这位好友的设定。请确认好友和设备仍可用后重试。</string>
+    <string name="chat_friend_photo_avatar_error">未能更换聊天头像。请确认好友仍可用后重试。</string>
+    <string name="chat_friend_photo_local_error">未能保存参考图。请重新核对好友设定再保存。</string>
+    <string name="chat_friend_photo_remote_unknown">未能确认 VPS 是否已保存。请先重新核对，不要直接重传。</string>
+    <string name="chat_friend_photo_conflict">好友设定已变更。请重新核对，再选择要保留的参考图。</string>
+    <string name="chat_friend_photo_retry">重试</string>
+    <string name="chat_friend_photo_review">重新核对</string>
+    <string name="chat_friend_photo_save">确认保存</string>
+    <string name="chat_friend_photo_send">发送并保存</string>
+    <string name="chat_friend_photo_done">完成</string>
+    <string name="chat_friend_photo_cancel">取消</string>
+</resources>

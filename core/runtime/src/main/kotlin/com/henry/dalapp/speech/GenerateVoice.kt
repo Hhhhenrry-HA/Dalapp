@@ -12,6 +12,11 @@ suspend fun generateVoice(
     instructions: String?,
     format: String,
 ): ByteArray {
+    validateVoice(config, text, voice, speed, instructions, format)
+    return voiceTransport.synthesize(config, text.trim(), voice?.trim(), speed, instructions?.trim(), format)
+}
+
+internal fun validateVoice(config: TtsConfig, text: String, voice: String?, speed: Double?, instructions: String?, format: String) {
     if (!config.canGenerateVoice) throw SpeechException(SpeechError.NOT_CONFIGURED)
     val spokenText = text.trim()
     val overrideVoice = voice?.trim()
@@ -30,5 +35,4 @@ suspend fun generateVoice(
         // The transport wraps this direction in a single Fish control block.
         throw SpeechException(SpeechError.INVALID_ARGUMENTS)
     }
-    return voiceTransport.synthesize(config, spokenText, overrideVoice, speed, style, format)
 }

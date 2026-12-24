@@ -101,19 +101,29 @@ fun PersonaScreen(
     onBack: () -> Unit,
     hosted: HostedId? = null,
     fleet: HostFleet? = null,
+    expressionTools: FriendPersonaTools? = null,
 ) {
     require(ownerId.isNotBlank())
     require(hosted == null || ownerId == hosted.assistant || ownerId == hosted.key)
     key(vm, ownerId, hosted, fleet) {
         val scope = rememberCoroutineScope()
-        val editor = remember {
-            hosted?.let { HostedMemoryEditor(it, requireNotNull(fleet), scope, vm).persona } ?: vm.localEditor(ownerId, scope).persona
-        }
+        val remote = remember { hosted?.let { HostedMemoryEditor(it, requireNotNull(fleet), scope, vm) } }
+        val local = remember { if (hosted == null) vm.localEditor(ownerId, scope) else null }
+        val editor = remote?.persona ?: checkNotNull(local).persona
         LaunchedEffect(editor) { editor.load() }
         val state by editor.profile.collectAsStateWithLifecycle()
         val saved = state.saved
         var field by rememberSaveable { mutableStateOf<PersonaField?>(null) }
+        var expression by remember { mutableStateOf<ExpressionSection?>(null) }
         var renaming by rememberSaveable { mutableStateOf(false) }
+        val openedExpression = expression
+        if (openedExpression != null && saved != null) {
+            key(openedExpression) {
+                val portraits = remember { PortraitDraft { ref -> if (remote != null) remote.readPortrait(ref) else checkNotNull(local).readPortrait(ref) } }
+                FriendExpressionPage(openedExpression, saved, editor, hosted != null, expressionTools, portraits) { expression = null }
+            }
+            return@key
+        }
         val opened = field
         if (opened != null && saved != null) {
             key(opened) {
@@ -139,10 +149,29 @@ fun PersonaScreen(
                 ProfileRows {
                     ProfileRow(stringResource(DesignR.string.persona_name), summary(saved?.name, state.readFailed),
                         enabled = saved != null) { renaming = true }
+                    ProfileRow(stringResource(ExpressionSection.GENDER.title), summary(saved?.expression?.gender, state.readFailed),
+                        enabled = saved != null) { expression = ExpressionSection.GENDER }
+                    val voice = saved?.expression?.let { voiceSummary(it.voice, expressionTools?.fishFavorites.orEmpty()) }
+                    ProfileRow(stringResource(ExpressionSection.VOICE.title), summary(voice, state.readFailed),
+                        enabled = saved != null) { expression = ExpressionSection.VOICE }
+                    val appearance = saved?.expression?.let {
+                        it.appearance.takeIf(String::isNotBlank) ?: it.portraits.takeIf { refs -> refs.isNotEmpty() }?.let { refs ->
+                            stringResource(R.string.friend_portrait_count, refs.size)
+                        }
+                    }.orEmpty().takeIf { saved != null }
+                    ProfileRow(stringResource(ExpressionSection.APPEARANCE.title), summary(appearance, state.readFailed),
+                        enabled = saved != null) { expression = ExpressionSection.APPEARANCE }
                     ProfileRow(stringResource(DesignR.string.persona_identity), summary(saved?.identity, state.readFailed),
                         enabled = saved != null) { field = PersonaField.IDENTITY }
                     ProfileRow(stringResource(DesignR.string.persona_soul), summary(saved?.soul, state.readFailed),
                         enabled = saved != null) { field = PersonaField.SOUL }
+                }
+                ProfileRows {
+                    val permissions = saved?.expression?.let {
+                        stringResource(R.string.friend_media_summary, permissionLabel(it.images), permissionLabel(it.speech))
+                    }
+                    ProfileRow(stringResource(ExpressionSection.MEDIA.title), summary(permissions, state.readFailed),
+                        enabled = saved != null) { expression = ExpressionSection.MEDIA }
                 }
                 if (state.readFailed) TextButton(onClick = editor::load) { Text(stringResource(R.string.memory_retry)) }
             }

@@ -11,6 +11,7 @@ import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.isDelegationEvent
+import com.henry.dalapp.agent.validExpression
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -67,11 +68,17 @@ internal data class ReplyVersionMessageRow(
     val position: Int,
     val payload: String,
 ) {
-    fun decode(): AgentMessage = AgentJson.decodeFromString(payload)
+    fun decode(): AgentMessage = decodeVersionMessage(payload)
 }
 
-internal fun AgentMessage.versionRow(versionId: String, position: Int) =
-    ReplyVersionMessageRow(id, versionId, position, AgentJson.encodeToString(copy(isStreaming = false)))
+private fun decodeVersionMessage(payload: String): AgentMessage = AgentJson.decodeFromString<AgentMessage>(payload).also {
+    check(it.validExpression()) { "Invalid stored reply layout" }
+}
+
+internal fun AgentMessage.versionRow(versionId: String, position: Int): ReplyVersionMessageRow {
+    require(validExpression()) { "Invalid reply layout" }
+    return ReplyVersionMessageRow(id, versionId, position, AgentJson.encodeToString(copy(isStreaming = false)))
+}
 
 internal data class ReplyVersionEntry(
     val versionId: String,
@@ -79,7 +86,7 @@ internal data class ReplyVersionEntry(
     val state: String,
     val payload: String?,
 ) {
-    fun decode(): AgentMessage? = payload?.let { AgentJson.decodeFromString<AgentMessage>(it) }
+    fun decode(): AgentMessage? = payload?.let(::decodeVersionMessage)
 }
 
 private const val VERSION_ENTRIES = """
@@ -131,5 +138,5 @@ internal fun List<ReplyVersionEntry>.historyByQuestion(): Map<String, List<Reply
 internal fun List<ReplyVersionEntry>.asDraft(): RegenerationDraft? {
     val rows = filter { it.state == ReplyVersionRow.DRAFT }
     val first = rows.firstOrNull() ?: return null
-    return RegenerationDraft(first.questionId, rows.mapNotNull { row -> row.payload?.let { AgentJson.decodeFromString<AgentMessage>(it) } })
+    return RegenerationDraft(first.questionId, rows.mapNotNull { it.decode() })
 }

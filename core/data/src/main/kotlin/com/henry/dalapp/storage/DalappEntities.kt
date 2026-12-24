@@ -1,5 +1,6 @@
 package com.henry.dalapp.storage
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Fts4
@@ -17,6 +18,8 @@ import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.RequestLogEntry
+import com.henry.dalapp.agent.ReplyLayout
+import com.henry.dalapp.agent.validExpression
 import com.henry.dalapp.agent.ThoughtBlock
 import com.henry.dalapp.agent.TokenUsage
 import com.henry.dalapp.agent.ToolCall
@@ -75,6 +78,7 @@ data class MessageEntity(
     val compactionJson: String? = null,
     val delegationSourceJson: String? = null,
     val conversationNoticeJson: String? = null,
+    @ColumnInfo(defaultValue = "NULL") val expressionJson: String? = null,
 )
 
 @Entity(tableName = "provider_profiles")
@@ -212,30 +216,35 @@ fun MessageEntity.toDomain(): AgentMessage = AgentMessage(
     compaction = compactionJson?.let { AgentJson.decodeFromString<com.henry.dalapp.agent.CompactionRecord>(it) },
     conversationNotice = conversationNoticeJson?.let { AgentJson.decodeFromString<com.henry.dalapp.agent.ConversationNotice>(it) },
     delegationSource = delegationSourceJson?.let { AgentJson.decodeFromString<com.henry.dalapp.agent.DelegationSource>(it) },
-)
+    expression = expressionJson?.let { AgentJson.decodeFromString<ReplyLayout>(it) },
+).also { check(it.validExpression()) { "Invalid stored reply layout" } }
 
-fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity = MessageEntity(
-    id = id,
-    conversationId = conversationId,
-    position = position,
-    role = role.name,
-    content = content,
-    attachmentsJson = AgentJson.encodeToString(attachments),
-    thoughtsJson = AgentJson.encodeToString(thoughts),
-    toolCallsJson = AgentJson.encodeToString(toolCalls),
-    toolCallId = toolCallId,
-    toolName = toolName,
-    toolStatus = toolStatus?.name,
-    providerPayloadJson = providerPayloadJson,
-    usageJson = usage?.let { AgentJson.encodeToString(it) },
-    modelName = modelName,
-    createdAt = createdAt,
-    isError = isError,
-    translation = translation,
-    compactionJson = compaction?.let { AgentJson.encodeToString(it) },
-    delegationSourceJson = delegationSource?.let { AgentJson.encodeToString(it) },
-    conversationNoticeJson = conversationNotice?.let { AgentJson.encodeToString(it) },
-)
+fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity {
+    require(validExpression()) { "Invalid reply layout" }
+    return MessageEntity(
+        id = id,
+        conversationId = conversationId,
+        position = position,
+        role = role.name,
+        content = content,
+        attachmentsJson = AgentJson.encodeToString(attachments),
+        thoughtsJson = AgentJson.encodeToString(thoughts),
+        toolCallsJson = AgentJson.encodeToString(toolCalls),
+        toolCallId = toolCallId,
+        toolName = toolName,
+        toolStatus = toolStatus?.name,
+        providerPayloadJson = providerPayloadJson,
+        usageJson = usage?.let { AgentJson.encodeToString(it) },
+        modelName = modelName,
+        createdAt = createdAt,
+        isError = isError,
+        translation = translation,
+        compactionJson = compaction?.let { AgentJson.encodeToString(it) },
+        delegationSourceJson = delegationSource?.let { AgentJson.encodeToString(it) },
+        conversationNoticeJson = conversationNotice?.let { AgentJson.encodeToString(it) },
+        expressionJson = expression?.let { AgentJson.encodeToString(it) },
+    )
+}
 
 fun ProviderProfileEntity.toDomain(models: List<ProviderModel>): ProviderProfile = ProviderProfile(
     id = id,

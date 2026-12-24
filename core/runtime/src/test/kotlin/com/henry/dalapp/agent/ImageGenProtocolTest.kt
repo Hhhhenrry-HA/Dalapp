@@ -280,13 +280,17 @@ class ImageGenProtocolTest {
     fun backendsWithoutReferenceSupportRefuseReferenceImagesInsteadOfDropping() = runTest {
         val client = ImageGenClient(tmp.newFolder("out"))
         val ref = tmp.newFile("ref.png").apply { writeBytes(validPng) }
-        for (provider in listOf(ImageGenProvider.NOVELAI, ImageGenProvider.COMFLY, ImageGenProvider.OPENAI)) {
+        for (config in listOf(
+            ImageGenConfig(provider = ImageGenProvider.NOVELAI),
+            ImageGenConfig(provider = ImageGenProvider.COMFLY),
+            ImageGenConfig(provider = ImageGenProvider.OPENAI, model = "dall-e-3"),
+        )) {
             try {
                 client.generate(
-                    ImageGenConfig(provider = provider, apiKey = "k", baseUrl = "https://example.com"),
+                    config.copy(apiKey = "k", baseUrl = "https://example.invalid"),
                     ImageGenRequest(prompt = "edit", referenceFiles = listOf(MessageAttachment(name = ref.name, mimeType = "image/png", localPath = ref.path, kind = AttachmentKind.IMAGE))),
                 )
-                fail("$provider must reject reference images")
+                fail("${config.provider}/${config.model} must reject reference images")
             } catch (_: IllegalArgumentException) {
                 // expected
             }

@@ -13,6 +13,9 @@ import com.henry.dalapp.storage.HostDevice
 import com.henry.dalapp.storage.HostFailure
 import com.henry.dalapp.storage.HostFleet
 import com.henry.dalapp.storage.PendingGroupRun
+import com.henry.dalapp.storage.DalappRepository
+import com.henry.dalapp.storage.approveGroupGuests
+import com.henry.dalapp.storage.readGroupGuestPortrait
 import com.henry.dalapp.storage.uploadAttachments
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -25,8 +28,9 @@ internal class GroupIssue(val reason: String) : Exception(reason)
 internal class RemoteGroup(
     private val resources: android.content.res.Resources,
     private val fleet: HostFleet, private val store: GroupStore, private val confirmations: GroupReplicaConfirmations,
-    private val attachments: com.henry.dalapp.storage.AttachmentStore,
+    private val repository: DalappRepository,
 ) {
+    private val attachments = repository.attachmentStore
     private fun device(key: HostedId) = fleet.devices.value.values.singleOrNull { it.paired && it.serverId == key.server }
         ?: throw GroupIssue("找不到原设备，请检查配对。")
 
@@ -205,19 +209,52 @@ internal class RemoteGroup(
         return checkNotNull(reply.run).also { check(it.id == run.runId && it.groupId == run.groupId) }
     }
 
+    /** Cancelling a running round must not open an approval or erase its recoverable media. */
+    suspend fun settleStop(run: PendingGroupRun, sharedChannel: Boolean): Boolean {
+        check(run.stopping)
+        return await(run, {}, sharedChannel, settleStop = true) { error("Stop settlement cannot request approval") } == null
+    }
+
+    private data class GuestReview(val creation: String, val speaker: com.henry.dalapp.agent.GroupMember,
+                                   val people: List<com.henry.dalapp.agent.GroupMember>) {
+        fun external(key: HostedId): List<com.henry.dalapp.agent.GroupMember> {
+            val ids = crossHostGuests(key, people.map { it.id }).toSet()
+            return people.filter { it.id in ids }
+        }
+    }
+
+    private suspend fun reviewGuests(run: PendingGroupRun, key: HostedId, preview: kotlinx.serialization.json.JsonObject?) =
+        withContext(Dispatchers.IO) {
+            if (preview == null || run !in store.pending()) return@withContext null
+            val thread = store.get(run.groupId) ?: return@withContext null
+            val people = preparedGroupSubjects(preview, key, thread.profile.members) ?: return@withContext null
+            val speaker = thread.profile.members.singleOrNull { it.id == key.key } ?: return@withContext null
+            if (people.isNotEmpty() && thread.events.none { it.id == run.triggerId && it.sender == null && key.key in it.mentions }) {
+                return@withContext null
+            }
+            GuestReview(thread.events.first().id, speaker, people)
+        }
+
     suspend fun await(run: PendingGroupRun, publishProgress: suspend (com.henry.dalapp.agent.GroupProgress) -> Unit,
-                      sharedChannel: Boolean, ask: suspend (GroupApproval) -> Boolean): GroupOutput? {
+                      sharedChannel: Boolean, settleStop: Boolean = false, ask: suspend (GroupApproval) -> Boolean): GroupOutput? {
+        suspend fun stoppedMedia(state: HostRun): GroupOutput? {
+            val media = state.groupOutput.takeUnless { run.compacting || state.status == "SUCCEEDED" && it?.expression == null }
+                ?.takeIf { it.attachments.isNotEmpty() && it.attachments.validGroupMedia() } ?: return null
+            return if (settleStop) media else confirmGroupMedia(media, run.triggerId, ask)
+        }
         val key = checkNotNull(HostedId.parse(run.memberId))
         val ssh = device(key).sshId
         val base = HostRequest("groupRun", key.server, assistantId = key.assistant, groupId = run.groupId, runId = run.runId)
         if (run.stopping) {
             // An unregistered run only returns a terminal stop receipt after the VPS has fenced the send.
-            if (stop(run, ssh, base).status in setOf("STOPPED", "SUCCEEDED", "FAILED", "INTERRUPTED")) return null
+            val state = stop(run, ssh, base)
+            if (state.status in setOf("STOPPED", "SUCCEEDED", "FAILED", "INTERRUPTED")) return stoppedMedia(state)
         }
         // Group readers on one VPS share a serial SSH channel; give peers a turn even during a quiet generation.
         val wait = if (sharedChannel) 1_000 else HostWire.MAX_WAIT_MILLIS
         var token = ""
         var after = 0L
+        var guestProblem: String? = null
         while (true) {
             currentCoroutineContext().ensureActive()
             val reply = try {
@@ -251,7 +288,7 @@ internal class RemoteGroup(
                         store.forget(run.runId)
                         return null
                     }
-                    return if (run.stopping) null else checkNotNull(state.groupOutput)
+                    return if (run.stopping) stoppedMedia(state) else checkNotNull(state.groupOutput)
                 }
                 "RUNNING" -> {
                     check(token.isNotBlank())
@@ -285,19 +322,48 @@ internal class RemoteGroup(
                 "APPROVAL" -> {
                     if (run.stopping) { check(token.isNotBlank()); continue }
                     val call = checkNotNull(state.approvalCall)
-                    val yes = ask(GroupApproval.Tool(call, state.preview.toolJson()))
-                    fleet.approve(ssh, base.copy(action = "approve", approvalId = state.approvalId, approved = yes), state)
+                    val preview = state.preview.toolJson()
+                    val expression = call.name == com.henry.dalapp.agent.SEND_EXPRESSION
+                    val reviewed = if (expression) reviewGuests(run, key, preview) else null
+                    val yes = ask(GroupApproval.Tool(call, preview))
+                    val decision = base.copy(action = "approve", approvalId = state.approvalId, approved = yes)
+                    if (!expression || !yes) fleet.approve(ssh, decision, state)
+                    else {
+                        try {
+                            val sent = fleet.approveGroupGuests(key, decision, state) load@{
+                                if (reviewed == null) return@load null
+                                val external = reviewed.external(key)
+                                if (external.size > MAX_CROSS_HOST_GUESTS) {
+                                    guestProblem = com.henry.dalapp.agent.ExpressionProblem.LIMIT
+                                    return@load null
+                                }
+                                if (reviewGuests(run, key, preview) != reviewed) return@load null
+                                val input = try {
+                                    external.map { guest ->
+                                        currentCoroutineContext().ensureActive()
+                                        val portrait = repository.readGroupGuestPortrait(fleet, run.groupId, run.memberId, guest)
+                                        HostGuestPortrait.from(guest, portrait)
+                                    }
+                                } catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { return@load null }
+                                input.takeIf { reviewGuests(run, key, preview) == reviewed }
+                            }
+                            if (!sent && guestProblem == null) guestProblem = com.henry.dalapp.agent.ExpressionProblem.PORTRAIT
+                        } catch (e: HostFailure) {
+                            if (e.code != "STALE") throw e
+                        }
+                    }
                     token = ""
                 }
                 "FAILED", "STOPPED", "INTERRUPTED" -> {
+                    if (run.stopping) return stoppedMedia(state)
                     val media = state.groupOutput
-                    if (!run.stopping && state.status != "STOPPED" && media != null && media.attachments.isNotEmpty() &&
-                        media.attachments.validGroupMedia()) {
+                    if (media != null && media.attachments.isNotEmpty() && media.attachments.validGroupMedia()) {
                         return confirmGroupMedia(media, run.triggerId, ask)
                     }
                     store.forget(run.runId)
-                    if (run.stopping) return null
-                    throw GroupIssue("服务器上的任务未完成，请核对已执行的操作。")
+                    val detail = state.detail.takeIf { state.status == "FAILED" && it.isNotBlank() }
+                    throw GroupIssue(guestProblem ?: detail ?: "服务器上的任务未完成，请核对已执行的操作。")
                 }
                 else -> throw GroupIssue("无法确认服务器上的任务状态。")
             }

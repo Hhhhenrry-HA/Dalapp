@@ -13,6 +13,7 @@
     <string name="assistant_delete_busy">这位好友还有操作未完成。请先等待操作完成或停止正在运行的任务。</string>
     <string name="assistant_dialog_cancel">取消</string>
     <string name="assistant_delete_confirm">删除</string>
-    <string name="assistant_menu_full">更多操作，已开启%1$s</string>
+    <string name="assistant_menu_files">工作文件</string>
+    <string name="assistant_permission_on">开启%1$s</string>
     <string name="assistant_permission_off">关闭%1$s</string>
 </resources>

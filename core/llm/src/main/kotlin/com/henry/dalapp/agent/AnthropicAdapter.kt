@@ -151,7 +151,14 @@ internal object AnthropicAdapter : ProviderAdapter {
                 }
 
                 MessageRole.ASSISTANT -> {
-                    val content = assistantBlocks(msg)
+                    val (text, images) = replay.assistant(i)
+                    val content = buildJsonArray {
+                        assistantBlocks(msg, text).forEach { add(it) }
+                        for ((label, image) in images) {
+                            add(textBlock(label))
+                            add(imageBlock(image))
+                        }
+                    }
                     if (content.isNotEmpty()) out += message("assistant", content)
                     i++
                 }
@@ -191,7 +198,7 @@ internal object AnthropicAdapter : ProviderAdapter {
      * 原生块原样回放（含 thinking 签名与 redacted_thinking）；tool_use 只保留仍在本条投影调用中的项，
      * 空文本块会被 API 拒绝因而去掉，回放块上的缓存标记清除，本次请求的断点另行选择。
      */
-    private fun assistantBlocks(msg: AgentMessage): JsonArray {
+    private fun assistantBlocks(msg: AgentMessage, text: ImageReplayPlan.AssistantText): JsonArray {
         val raw = msg.nativePayload(PAYLOAD_KEY).arr()
         if (!raw.isNullOrEmpty()) {
             val callIds = msg.toolCalls.map { it.wireId() }.toSet()
@@ -204,11 +211,12 @@ internal object AnthropicAdapter : ProviderAdapter {
                             else -> true
                         }
                     }
-                    .map { JsonObject(it - "cache_control") },
+                    .map { JsonObject(it - "cache_control") }
+                    .let { blocks -> if (text.afterNative.isBlank()) blocks else blocks + textBlock(text.afterNative) },
             )
         }
         return buildJsonArray {
-            if (msg.hasVisibleText()) add(textBlock(msg.content))
+            if (text.rebuilt.isNotBlank()) add(textBlock(text.rebuilt))
             for (call in msg.toolCalls) {
                 add(
                     buildJsonObject {

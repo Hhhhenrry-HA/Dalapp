@@ -280,7 +280,7 @@ object DeliverResponseProtocol {
 
     /** 面向用户的可读文本：优先取已成功交付的正文，否则回退到消息正文。 */
     fun readableText(message: AgentMessage, receipts: ToolReceipts): String =
-        deliveredBodyOrNull(message, receipts) ?: message.content
+        deliveredBodyOrNull(message, receipts) ?: message.writtenText()
 
     private fun receiptMatches(receipt: AgentMessage, call: ToolCall): Boolean {
         if (receipt.role != MessageRole.TOOL) return false

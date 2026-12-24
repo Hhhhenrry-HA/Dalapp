@@ -21,9 +21,20 @@ import kotlinx.coroutines.flow.map
 
 private const val ATTACHMENT_CLEANUP_VERSION = 13
 private const val CONVERSATION_NOTICE_VERSION = 14
-internal const val DATABASE_VERSION = 15
+private const val INBOX_STORAGE_VERSION = 15
+internal const val DATABASE_VERSION = 16
 
-internal val ADD_INBOX_STORAGE: Migration = object : Migration(CONVERSATION_NOTICE_VERSION, DATABASE_VERSION) {
+internal val ADD_FRIEND_EXPRESSION: Migration = object : Migration(INBOX_STORAGE_VERSION, DATABASE_VERSION) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE local_assistants ADD COLUMN expressionJson TEXT DEFAULT NULL")
+        db.execSQL("ALTER TABLE messages ADD COLUMN expressionJson TEXT DEFAULT NULL")
+        db.execSQL("""CREATE TABLE `assistant_portraits` (`owner` TEXT NOT NULL, `id` TEXT NOT NULL,
+            `bytes` BLOB NOT NULL, PRIMARY KEY(`owner`, `id`),
+            FOREIGN KEY(`owner`) REFERENCES `local_assistants`(`conversationId`) ON UPDATE NO ACTION ON DELETE CASCADE)""")
+    }
+}
+
+internal val ADD_INBOX_STORAGE: Migration = object : Migration(CONVERSATION_NOTICE_VERSION, INBOX_STORAGE_VERSION) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE task_runs ADD COLUMN kind TEXT")
         db.execSQL("ALTER TABLE task_runs ADD COLUMN claimedAssistantId TEXT")
@@ -69,14 +80,16 @@ interface ConversationDao {
     @Query("SELECT c.id" + HIDDEN_JOURNALS)
     suspend fun journalIds(prefix: String): List<String>
 
-    // The serialized tool name only widens the candidate set; search text is never matched against JSON.
+    // Serialized metadata only widens the candidate set; search text is never matched against JSON.
     @Query(
         """
         SELECT m.id AS messageId, m.conversationId, c.title AS conversationTitle,
                m.position, m.role, CASE WHEN m.role='ASSISTANT' AND m.toolCallsJson<>'[]' THEN '' ELSE m.content END AS content,
                m.createdAt, CASE WHEN m.role='ASSISTANT' AND m.toolCallsJson<>'[]'
                    THEN length(CAST(m.toolCallsJson AS BLOB)) ELSE 0 END AS callsBytes,
-               m.delegationSourceJson IS NOT NULL AS delegated
+               m.delegationSourceJson IS NOT NULL AS delegated, m.expressionJson,
+               CASE WHEN m.role='ASSISTANT' AND m.toolCallsJson='[]' AND m.attachmentsJson<>'[]'
+                   THEN length(CAST(m.attachmentsJson AS BLOB)) ELSE 0 END AS attachmentsBytes
         FROM messages m
         JOIN conversations c ON c.id = m.conversationId
         JOIN local_assistants owner ON owner.conversationId = c.id
@@ -86,7 +99,8 @@ interface ConversationDao {
                (m.createdAt = :beforeTime AND m.id < :beforeId))
           AND (
               ((m.role='USER' OR m.toolCallsJson='[]') AND m.content LIKE '%' || :query || '%' ESCAPE '\')
-              OR (m.role = 'ASSISTANT' AND instr(m.toolCallsJson, :deliveryTool) > 0)
+              OR (m.role='ASSISTANT' AND m.toolCallsJson='[]' AND (m.expressionJson IS NOT NULL OR m.attachmentsJson<>'[]'))
+               OR (m.role = 'ASSISTANT' AND instr(m.toolCallsJson, :deliveryTool) > 0)
           )
         ORDER BY m.createdAt DESC, m.id DESC
         LIMIT :pageSize
@@ -366,7 +380,7 @@ interface MemoryDao {
         DraftRow::class, DraftReceipts::class, ReadingMark::class, InflightRow::class, PendingAttachmentDelete::class, PendingChatReset::class,
         ReplyVersionRow::class, ReplyVersionMessageRow::class,
         TaskRow::class, TaskRunRow::class,
-        AssistantRow::class, AssistantHomeRow::class, DelegationRow::class,
+        AssistantRow::class, AssistantPortraitRow::class, AssistantHomeRow::class, DelegationRow::class,
     ],
     version = DATABASE_VERSION,
     exportSchema = false,
@@ -385,7 +399,7 @@ abstract class DalappDatabase : RoomDatabase() {
     companion object {
         internal fun build(context: Context, services: ServiceDatabase): DalappDatabase = Room.databaseBuilder(
             context.applicationContext, DalappDatabase::class.java, "dalapp.db",
-        ).addMigrations(SplitServices(services), ADD_ATTACHMENT_CLEANUP, ADD_CONVERSATION_NOTICE, ADD_INBOX_STORAGE)
+        ).addMigrations(SplitServices(services), ADD_ATTACHMENT_CLEANUP, ADD_CONVERSATION_NOTICE, ADD_INBOX_STORAGE, ADD_FRIEND_EXPRESSION)
             // Only the incompatible pre-assistant-grants schema may reset, after its services are safe.
             .openHelperFactory(legacyServiceTransfer(services))
             .fallbackToDestructiveMigrationFrom(true, LEGACY_RESET_VERSION)

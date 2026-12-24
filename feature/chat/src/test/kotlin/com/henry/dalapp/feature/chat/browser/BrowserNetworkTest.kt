@@ -1,6 +1,12 @@
 package com.henry.dalapp.feature.chat.browser
 
+import androidx.test.core.app.ApplicationProvider
 import okhttp3.Dns
+import okhttp3.OkHttp
+import org.junit.Before
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -121,6 +127,14 @@ class BrowserNetworkTest {
         }
         assertEquals("HTTP 403", BrowserNetworkException(BrowserNetworkProblem.HTTP, 403).message)
     }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class BrowserProxyDnsTest {
+    @Before fun initializeHttp() {
+        OkHttp.initialize(ApplicationProvider.getApplicationContext())
+    }
 
     @Test fun independentDnsChecksBothFamiliesBeforeReturningAnyAddress() {
         val lookups = mutableListOf<Pair<String, Int>>()
@@ -152,16 +166,16 @@ class BrowserNetworkTest {
     }
 
     private fun dohRecord(type: Int, address: String) = """{"Status":0,"Answer":[{"type":$type,"data":"$address"}]}"""
-
-    private fun routes(vararg choices: Proxy) = object : ProxySelector() {
-        override fun select(uri: URI) = choices.toMutableList()
-        override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit
-    }
-
-    private fun ip(value: String): InetAddress = InetAddress.getByName(value)
-
-    private fun policy(allowPrivate: Boolean, vararg addresses: String, local: Set<InetAddress> = emptySet()) =
-        BrowserAddressPolicy(allowPrivate, object : Dns {
-            override fun lookup(hostname: String) = addresses.map(::ip)
-        }, { local })
 }
+
+private fun routes(vararg choices: Proxy) = object : ProxySelector() {
+    override fun select(uri: URI) = choices.toMutableList()
+    override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit
+}
+
+private fun ip(value: String): InetAddress = InetAddress.getByName(value)
+
+private fun policy(allowPrivate: Boolean, vararg addresses: String, local: Set<InetAddress> = emptySet()) =
+    BrowserAddressPolicy(allowPrivate, object : Dns {
+        override fun lookup(hostname: String) = addresses.map(::ip)
+    }, { local })

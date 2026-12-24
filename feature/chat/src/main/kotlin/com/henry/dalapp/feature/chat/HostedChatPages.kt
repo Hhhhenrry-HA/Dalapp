@@ -1,6 +1,7 @@
 package com.henry.dalapp.feature.chat
 
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.TaskPlanTool
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
@@ -23,6 +24,7 @@ internal data class HostedChatHead(
     val draft: HostedMessage?,
     val changeToken: String,
     val toolActivity: HostToolActivity? = null,
+    val plan: TaskPlanUiState? = null,
 )
 
 /** The cursor covers committed rows only. A draft can share its id with the next committed reply. */
@@ -57,6 +59,20 @@ internal data class HostedChatPages(
         return ActiveToolCalls(activity.batchId, activity.runningCallIds)
     }
 
+    fun retainsFailedRegeneration(request: HostRequest, result: HostRun): Boolean {
+        val address = request.history ?: return false
+        return request.action == com.henry.dalapp.host.HostHistoryActions.REGENERATE && request.runId == result.id &&
+            result.status in setOf("FAILED", "INTERRUPTED", "STOPPED") && !result.compacting &&
+            !hasLater && head != null && head.assistant.active == null && address.epoch == epoch &&
+            address.expectedTail.isNotEmpty() && address.expectedTail == tail && tail == history.lastOrNull()?.row?.id
+    }
+
+    fun visibleTaskPlan(run: HostRun?, verified: Boolean): TaskPlanUiState? {
+        if (!verified || hasLater || run == null || !run.isPrivatePlanRun()) return null
+        val snapshot = head ?: return null
+        return snapshot.plan?.takeIf { it.runId == run.id && it.runId == snapshot.assistant.active?.id }
+    }
+
     fun tailRequest(base: HostRequest, latest: Boolean, subscribe: Boolean): HostRequest = when {
         latest -> base
         subscribe -> base.copy(after = last, history = historyCursor(),
@@ -83,9 +99,12 @@ internal data class HostedChatPages(
         }
         val page = reply.messages.map { HostedMessage.from(it) }
         val replaces = latest || history.isEmpty()
-        val nextHead = if (reply.hasLater) head else HostedChatHead(
+        val nextHead = if (reply.hasLater) head?.copy(plan = null) else HostedChatHead(
             owner, reply.draft?.let { HostedMessage.from(it) }, reply.changeToken.also { check(it.isNotEmpty()) },
-            reply.toolActivity,
+            toolActivity = reply.toolActivity,
+            plan = owner.active?.takeIf { it.isPrivatePlanRun() }?.let { run ->
+                reply.planReceipt?.let(TaskPlanTool::fromReceipt)?.let { TaskPlanUiState(run.id, it) }
+            },
         )
         return copy(
             history = if (replaces) page else if (page.isEmpty()) history else history + page,
@@ -110,6 +129,9 @@ internal data class HostedChatPages(
             versionQuestions = versionQuestions + reply.history?.versionQuestions.orEmpty())
     }
 }
+
+private fun HostRun.isPrivatePlanRun() = !compacting && taskId.isEmpty() && groupId.isEmpty() && issuer.isEmpty() &&
+    (status == "RUNNING" || status == "APPROVAL")
 
 private fun HostReply.checkRange() {
     if (messages.isEmpty()) check(firstSequence == 0L && lastSequence == 0L && !hasLater)

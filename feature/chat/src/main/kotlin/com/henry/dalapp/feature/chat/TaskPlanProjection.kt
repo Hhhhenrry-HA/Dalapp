@@ -1,23 +1,21 @@
 package com.henry.dalapp.feature.chat
 
-import com.henry.dalapp.agent.*
+import com.henry.dalapp.agent.AgentRunEvent
+import com.henry.dalapp.agent.TaskPlan
+import com.henry.dalapp.agent.TaskPlanTool
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.serialization.json.JsonObject
 
-class TaskPlanProjection(private val conversationId: String) {
+internal class TaskPlanProjection(private val runId: String) {
     private val active = MutableStateFlow<TaskPlanUiState?>(null)
     val state = active.asStateFlow()
     private var finished = false
 
-    fun onToolFinished(event: AgentRunEvent.ToolFinished) {
-        val message = event.message
-        if (finished || message.role != MessageRole.TOOL || message.toolName != TASK_PLAN_TOOL_NAME ||
-            message.toolStatus != ToolOutcomeStatus.SUCCEEDED || message.toolCallId.isNullOrBlank()) return
-        val receipt = try { AgentJson.parseToJsonElement(message.content) as? JsonObject }
-            catch (_: IllegalArgumentException) { null } ?: return
-        val steps = TaskPlanTool.steps(receipt) ?: return
-        active.value = TaskPlanUiState(conversationId, steps)
+    fun onToolFinished(event: AgentRunEvent.ToolFinished): TaskPlan? {
+        if (finished) return null
+        val plan = TaskPlanTool.fromReceipt(event.message) ?: return null
+        active.value = TaskPlanUiState(runId, plan)
+        return plan
     }
 
     fun finish() {
@@ -26,8 +24,4 @@ class TaskPlanProjection(private val conversationId: String) {
     }
 }
 
-data class TaskPlanUiState(val conversationId: String, val steps: List<PlanStep>) {
-    val done = steps.count { it.status == "completed" }
-    val current = steps.firstOrNull { it.status == "in_progress" }
-    val next = steps.firstOrNull { it.status == "pending" }
-}
+data class TaskPlanUiState(val runId: String, val plan: TaskPlan)

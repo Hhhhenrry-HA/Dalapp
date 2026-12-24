@@ -73,6 +73,88 @@ class NetworkSelectionTest {
         }
     }
 
+    @Test fun coldSetupExtendsOnlyTheCurrentGatewaysFirstRequests() {
+        val address = InetSocketAddress("127.0.0.1", 9020)
+        val other = InetSocketAddress("127.0.0.1", 9021)
+        val client = NetworkRoute.httpBuilder().callTimeout(5, java.util.concurrent.TimeUnit.SECONDS).build()
+        var startup = 16_000
+        try {
+            NetworkRoute.install(address) { startup }
+            val first = NetworkRoute.withStartupBudget(client, address)
+            assertEquals(client.callTimeoutMillis + startup, first.callTimeoutMillis)
+            assertEquals(client.readTimeoutMillis + startup, first.readTimeoutMillis)
+            assertSame(client, NetworkRoute.withStartupBudget(client, other))
+            startup = 0
+            assertSame(client, NetworkRoute.withStartupBudget(client, address))
+            assertEquals(5_000, client.callTimeoutMillis)
+            assertEquals(address, NetworkRoute.overrideFor("edge.example"))
+        } finally {
+            NetworkRoute.install(null)
+        }
+    }
+
+    @Test fun directBudgetDoesNotAccumulateTheColdNodeAllowance() {
+        val gateway = InetSocketAddress("127.0.0.1", 9020)
+        val other = InetSocketAddress("127.0.0.1", 9021)
+        val client = NetworkRoute.httpBuilder().callTimeout(20, java.util.concurrent.TimeUnit.SECONDS).build()
+        var cold = 0
+        try {
+            NetworkRoute.install(gateway, directSetupMillis = { host -> if (host == "service.cn") 17_000 else null }) {
+                cold++
+                24_000
+            }
+            val direct = NetworkRoute.withStartupBudget(client, gateway, "service.cn")
+            assertEquals(0, cold)
+            assertEquals(37_000, direct.callTimeoutMillis)
+            assertEquals(18_000, direct.readTimeoutMillis)
+            assertEquals(client.connectTimeoutMillis, direct.connectTimeoutMillis)
+            assertEquals(18_000, NetworkRoute.gatewayHandshakeTimeout(gateway, "service.cn", 15_000))
+            assertEquals(0, cold)
+            assertEquals(20_000, client.callTimeoutMillis)
+            assertEquals(10_000, client.readTimeoutMillis)
+            assertEquals(39_000, NetworkRoute.gatewayHandshakeTimeout(gateway, "service.example", 15_000))
+            NetworkRoute.install(other)
+            assertSame(client, NetworkRoute.withStartupBudget(client, gateway, "service.cn"))
+            assertEquals(15_000, NetworkRoute.gatewayHandshakeTimeout(gateway, "service.cn", 15_000))
+        } finally {
+            NetworkRoute.install(null)
+        }
+    }
+
+    @Test fun browserOriginIsScopedToOneHandshakeAndNeverSentToTheNode() {
+        val gateway = InetSocketAddress("127.0.0.1", 9020)
+        val peer = InetSocketAddress("127.0.0.1", 9021)
+        val target = java.net.InetAddress.getByName("93.184.216.34")
+        val host = "private-origin.example.cn"
+        try {
+            NetworkRoute.install(gateway, directDns = { null })
+            for (status in listOf(200, 502)) {
+                val sent = java.io.ByteArrayOutputStream()
+                val socket = object : java.net.Socket() {
+                    override fun getLocalSocketAddress() = peer
+                    override fun getRemoteSocketAddress() = gateway
+                    override fun getOutputStream() = sent
+                    override fun getInputStream(): java.io.InputStream {
+                        assertEquals(host, NetworkRoute.pinnedOrigin(gateway, peer))
+                        assertNull(NetworkRoute.pinnedOrigin(gateway, gateway))
+                        return "HTTP/1.1 $status status\r\n\r\n".byteInputStream()
+                    }
+                }
+                socket.use {
+                    fun open() = NetworkRoute.connectPinned(socket, target, 443, 5000, gateway, host) { _, _ -> }
+                    if (status == 200) open() else assertThrows(IOException::class.java) { open() }
+                    assertEquals("CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n", sent.toString("US-ASCII"))
+                    assertNull(NetworkRoute.pinnedOrigin(gateway, peer))
+                }
+            }
+            NetworkRoute.install(peer)
+            assertThrows(IOException::class.java) { NetworkRoute.directDnsFor(gateway, host) }
+            assertThrows(IOException::class.java) { NetworkRoute.pinnedOrigin(gateway, peer) }
+        } finally {
+            NetworkRoute.install(null)
+        }
+    }
+
     @Test fun distinguishesCredentialsAndSubscriptionsAndKeepsTransportFields() {
         val proxy = "https://name:secret@edge.example:443#Test"
         assertNull(subscriptionUrl(proxy))

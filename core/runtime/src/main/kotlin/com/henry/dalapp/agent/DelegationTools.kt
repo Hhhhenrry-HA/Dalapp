@@ -71,7 +71,7 @@ private fun schema(vararg fields: Pair<String, String>, delegation: Boolean = fa
         fields.forEach { (name, hint) -> put(name, buildJsonObject { put("type", "string"); put("description", hint) }) }
         if (delegation) put(RESUME_ON_COMPLETION, buildJsonObject {
             put("type", "boolean")
-            put("description", "Default false: the result is available on your next turn. Set true when you need the outcome to finish the user's request. Dalapp resumes you once after all marked handoffs from this turn finish, including failures.")
+            put("description", "Default false: the result is available on your next turn. Set true when you need it to finish the request and keep an unfinished plan active. Dalapp can resume you once after all marked handoffs finish, including failures. A waiting or blocked plan hands control back to the user and cancels this turn's follow-up.")
         })
     })
 }
@@ -130,8 +130,8 @@ fun <T> delegationTools(
     val delegate = object : AgentTool {
         override val definition = ToolDefinition(DELEGATE_TASK_TOOL,
             "Assign one independent part of the request to another assistant so you can continue while they work. Their separate task session receives your name, title and task; include necessary context, constraints and the deliverable. " +
-                "They work with their own memory, tools and approvals, and cannot see your conversation. A queued receipt gives id, targetId, targetName, title and $RESUME_ON_COMPLETION, not a result. " +
-                "Send independent handoffs together. Finish this turn without polling. A failed handoff queues nothing; duplicate_handoff means this dispatch was already attempted.",
+                "They work with their own memory, tools and approvals, and cannot see your conversation. A queued receipt gives ok, id, targetId, targetName, title, status and $RESUME_ON_COMPLETION, not a result. " +
+                "Send independent handoffs together and finish this turn without polling. A failure returns ok=false and error; duplicate_handoff means this dispatch was already attempted.",
             schema("targetId" to "Assistant id from $LIST_ASSISTANTS_TOOL.", "title" to "Short activity label on one line, up to $MAX_TITLE characters.",
                 "task" to "Self-contained instruction, up to $MAX_TASK characters. Share only what the task requires.", delegation = true), readOnly = false)
 

@@ -41,13 +41,18 @@ internal data class Pairing(
     val extensions: Map<String, ServiceGrant> = emptyMap(),
     val memory: ServiceGrant? = null,
     val services: Map<HostServiceKind, ServiceGrant> = emptyMap(),
+    val compaction: ServiceGrant? = null,
 ) {
-    internal fun desired(profiles: Map<String, ProviderProfile>, userText: String, values: Map<String, String>) =
-        copy(grants = grants.syncProviders(profiles),
+    internal fun desired(profiles: Map<String, ProviderProfile>, userText: String, values: Map<String, String>,
+        policy: HostCompaction): Pairing {
+        val next = grants.syncProviders(profiles)
+        val digest = policy.forDevice(profiles.values, next).digest()
+        return copy(grants = next, compaction = compaction?.change(digest) ?: ServiceGrant(1, digest),
             extensions = extensions.mapValues { (key, grant) -> if (grant.shared) grant.change(values[key]?.let(::contentDigest)) else grant },
             user = user?.let { if (it.shared) it.change(contentDigest(userText)) else it })
+    }
 
-    val pendingConfig: Boolean get() = grants.values.any { it.pending } || user?.pending == true ||
+    val pendingConfig: Boolean get() = compaction?.pending == true || grants.values.any { it.pending } || user?.pending == true ||
         extensions.values.any { it.pending } || services.values.any { it.pending }
 
     override fun toString() = "Pairing($sshId)"
@@ -84,7 +89,11 @@ data class HostDevice(
     val serviceFailures: Map<HostServiceKind, HostServiceSyncFailure> = emptyMap(),
     val connectionChecked: Boolean = online,
     val rosterConfirmed: Boolean = online,
+    val compaction: ServiceGrant? = null,
 ) {
+    fun compactionPolicy(settings: AppSettings, profiles: List<ProviderProfile>) =
+        settings.compactionPolicy.forDevice(profiles, grants)
+
     /** A checked connection alone does not confirm the assistant list for this pairing. */
     val hasCurrentRoster get() = paired && online && connectionChecked && rosterConfirmed && !outdated
     fun confirmsAssistant(id: String) = hasCurrentRoster && assistants.any { it.id == id }
@@ -276,8 +285,10 @@ class HostFleet(
             val extensionChanges = combine(catalog.skills, repo.observeMcpServers(), ::Pair).distinctUntilChanged()
             var priorBindings: Map<String, String>? = null
             var unreadable = emptySet<HostServiceKind>()
-            combine(repo.observeProviderProfiles(), repo.observeMyProfile(), sshBindings, extensionChanges, serviceSources) {
-                    providers, user, bindings, _, services ->
+            val syncSources = combine(serviceSources, repo.preferences.settings.map { it.compactionPolicy }.distinctUntilChanged(), ::Pair)
+            combine(repo.observeProviderProfiles(), repo.observeMyProfile(), sshBindings, extensionChanges, syncSources) {
+                    providers, user, bindings, _, inputs ->
+                val (services, policy) = inputs
                 // The grants are the last acknowledged desired values. Compare against those, not
                 // the last emission: conflation must never lose a pending revocation.
                 val profiles = providers.associateBy { it.id }
@@ -296,7 +307,7 @@ class HostFleet(
                         restored.any { row.services[it]?.pending == true } ||
                         priorBindings?.let { it[row.sshId] != bindings[row.sshId] } == true ||
                         values == null && row.extensions.values.any { it.shared } ||
-                        row.desired(profiles, user, values.orEmpty()) != row ||
+                        row.desired(profiles, user, values.orEmpty(), policy) != row ||
                         services.reconcile(row.services).grants != row.services
                 }.mapTo(mutableSetOf()) { it.sshId }
                 priorBindings = bindings
@@ -330,7 +341,8 @@ class HostFleet(
         previous?.assistants ?: roster, previous?.online == true, previous?.unsupported.orEmpty(),
         previous?.memorySyncFailed == true, extensions, memory, previous?.outdated == true, services,
         previous?.serviceFailures.orEmpty().filterKeys { previous?.services?.get(it) == services[it] },
-        connectionChecked = previous?.connectionChecked == true, rosterConfirmed = previous?.rosterConfirmed == true)
+        connectionChecked = previous?.connectionChecked == true, rosterConfirmed = previous?.rosterConfirmed == true,
+        compaction = compaction)
 
     private fun storePairings(rows: List<Pairing>) {
         try {
@@ -708,7 +720,7 @@ class HostFleet(
                 modelGrant = checkNotNull(target.hostModelGrant)))
             repo.delegations.reconcile(item, checkNotNull(reply.run))
         } catch (error: HostFailure) {
-            if (error.code !in setOf("BUSY", "MODEL_UNAVAILABLE", "NOT_FOUND", "INVALID", "STALE")) throw error
+            if (error.code !in setOf("BUSY", "MODEL_UNAVAILABLE", "NOT_FOUND", "INVALID", "STALE", "COMPACTION_STALE")) throw error
             repo.delegations.finish(item.id, DelegationStatus.FAILED, "${item.targetName} 正在回复、配置已变化或不可用，未接手任务。")
         }
     }
@@ -918,7 +930,8 @@ class HostFleet(
         val profiles = repo.getProviderProfiles().associateBy { it.id }
         val user = repo.observeMyProfile().first()
         val values = if (row.extensions.values.any { it.shared }) extensionValues() else emptyMap()
-        val desired = row.desired(profiles, user, values)
+        val policy = repo.preferences.settings.first().compactionPolicy
+        val desired = row.desired(profiles, user, values, policy)
         if (desired != row) { persist(desired); row = desired }
         val unsupported = mutableSetOf<String>()
         var rejection: HostFailure? = null
@@ -931,6 +944,13 @@ class HostFleet(
             null
         }
         for (sharing in listOf(false, true)) {
+            // Publish after revocations but before new providers. An unconfirmed revision cannot authorize use.
+            if (sharing) row.compaction?.takeIf { it.pending }?.let { grant ->
+                val reply = confirm(base.copy(action = HOST_COMPACTION_POLICY, revision = grant.revision,
+                    compaction = policy.forDevice(profiles.values, row.grants))) ?: return@let
+                row = row.copy(compaction = grant.confirmed(reply.revision))
+                persist(row)
+            }
             for ((key, grant) in row.grants) {
                 if (!grant.pending || grant.shared != sharing) continue
                 val profile = if (sharing) profiles.getValue(key) else null
@@ -1091,12 +1111,21 @@ class HostFleet(
         suspend fun send(): HostReply {
             val row = saved.value.getValue(id)
             require(row.paired && request.serverId == row.serverId)
-            val grant = when (request.action) {
-                "send", "groupSend", HOST_CONTEXT_ACTION, HOST_GROUP_CONTEXT, HOST_COMPACT_ACTION, HOST_GROUP_COMPACT,
-                HostHistoryActions.REGENERATE, HostHistoryActions.RESUBMIT -> row.user?.takeIf { it.shared && !it.pending }?.applied
+            val policy = when (request.action) {
+                "send", "groupSend", HostHistoryActions.REGENERATE, HostHistoryActions.RESUBMIT,
+                HOST_COMPACT_ACTION, HOST_GROUP_COMPACT -> {
+                    val profiles = repo.getProviderProfiles()
+                    val current = repo.preferences.settings.first().compactionPolicy.forDevice(profiles, row.grants)
+                    if (request.action == HOST_COMPACT_ACTION || request.action == HOST_GROUP_COMPACT) {
+                        if (!row.view().confirmsCompaction(request, current, profiles)) throw HostFailure("COMPACTION_STALE")
+                    }
+                    current
+                }
                 else -> null
             }
-            return exchange(row, request.copy(token = row.token, userGrant = grant), lane)
+            val grant = if (policy != null || request.action == HOST_CONTEXT_ACTION || request.action == HOST_GROUP_CONTEXT)
+                row.user?.takeIf { it.shared && !it.pending }?.applied else null
+            return exchange(row, request.copy(token = row.token, userGrant = grant, compaction = policy), lane)
         }
         if (lane == DalappConnectionPool.Lane.RPC) return serial(id) { send() }
         // Approval keeps its write lease, but is ordered by the assistant rather than all device traffic.

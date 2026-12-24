@@ -16,6 +16,8 @@ import com.henry.dalapp.host.HostPhoneEdit
 import com.henry.dalapp.host.PhoneProposal
 import com.henry.dalapp.host.phoneProposal
 import com.henry.dalapp.host.HostModelGrant
+import com.henry.dalapp.host.HostCompaction
+import com.henry.dalapp.host.HOST_COMPACTION_POLICY
 import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostTask
 import com.henry.dalapp.tasks.TaskRepeat
@@ -648,6 +650,124 @@ class ServerEngineTest {
         assertEquals(listOf(prepared.get()), store.history(owner).filter { it.role == MessageRole.CHECKPOINT })
     }
 
+    @Test fun `one saved policy covers existing and new assistants without switching the answering model`() = runTest {
+        val store = open()
+        val main = model.copy(contextLength = 12_000, maxOutputTokens = 1_000, supportsTools = false)
+        val writer = ProviderModel(id = "writer", modelId = "small", supportsTools = false)
+        val second = ProviderProfile(id = "secondary", name = "Archive", models = listOf(writer))
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val calls = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val adapter = fake { request ->
+            calls.add(request.preset.id)
+            response(request, if (request.preset.id == writer.id) "Archived facts" else "Done")
+        }
+        val initial = ServerEngine(store, worker, adapter)
+        val base = setup(initial)
+        assertTrue(initial.request(base.copy(action = "sync", itemId = provider.id, revision = 2,
+            provider = provider.copy(models = listOf(main)))).ok)
+        val create = base.copy(action = "create", name = "First", assistantId = uuid(), modelId = main.id,
+            modelGrant = HostModelGrant(provider.id, 2))
+        assertTrue(initial.request(create).ok)
+        val choice = HostCompaction(70, writer.id, HostModelGrant(second.id, 1))
+        val sync = base.copy(action = HOST_COMPACTION_POLICY, revision = 2, compaction = choice)
+        assertTrue(initial.request(sync).ok)
+        assertEquals("INVALID", initial.request(sync.copy(revision = 3, compaction = choice.copy(percent = 71))).error)
+        assertTrue(initial.request(base.copy(action = "sync", itemId = second.id, revision = 1, provider = second)).ok)
+        val engine = ServerEngine(store, worker, adapter)
+        assertTrue(engine.request(sync).ok)
+        assertEquals("STALE", engine.request(sync.copy(compaction = HostCompaction())).error)
+        val later = create.copy(assistantId = uuid(), name = "Second")
+        assertTrue(engine.request(later).ok)
+        for (assistant in listOf(create, later)) {
+            val context = checkNotNull(engine.request(assistant.copy(action = com.henry.dalapp.host.HOST_CONTEXT_ACTION)).context)
+            assertEquals(choice, context.compaction)
+            assertEquals(ContextBudget.trigger(provider.toPreset(main), 70), context.trigger)
+        }
+        appendLargeHistory(store, create.assistantId)
+        val send = create.copy(action = "send", runId = uuid(), text = "Next", compaction = choice)
+        assertEquals("COMPACTION_STALE", engine.request(send.copy(compaction = HostCompaction())).error)
+        assertTrue(engine.request(send).ok)
+        awaitRun(engine, send, "SUCCEEDED")
+        assertTrue(calls.size > 1)
+        assertTrue(calls.toList().dropLast(1).all { it == writer.id })
+        assertEquals(main.id, calls.last())
+        assertEquals(writer.modelId, HistoryProjector.currentCheckpoint(store.history(create.assistantId))?.modelName)
+        assertTrue(store.history(later.assistantId).isEmpty())
+        assertTrue(engine.request(base.copy(action = "sync", itemId = second.id, revision = 2)).ok)
+        appendLargeHistory(store, later.assistantId)
+        val blocked = later.copy(action = "send", runId = uuid(), text = "Do not fall back", compaction = choice)
+        val count = calls.size
+        assertTrue(engine.request(blocked).ok)
+        awaitRun(engine, blocked, "FAILED")
+        assertEquals(count, calls.size)
+        assertTrue(store.history(later.assistantId).last { it.role == MessageRole.CHECKPOINT }.isError)
+        val manual = later.copy(action = com.henry.dalapp.host.HOST_COMPACT_ACTION, runId = uuid(), compaction = choice)
+        assertEquals("COMPACTION_UNAVAILABLE", engine.request(manual).error)
+        // Even re-sharing identical content is a new authorization, not the one in the confirmation.
+        assertTrue(engine.request(base.copy(action = "sync", itemId = second.id, revision = 3, provider = second)).ok)
+        assertEquals("COMPACTION_UNAVAILABLE", engine.request(manual).error)
+        val off = choice.copy(percent = ContextBudget.OFF, grant = HostModelGrant(second.id, 3))
+        assertTrue(engine.request(sync.copy(revision = 3, compaction = off)).ok)
+        assertEquals("COMPACTION_STALE", engine.request(manual).error)
+        assertEquals("COMPACTION_STALE", engine.request(manual.copy(compaction = null)).error)
+        assertEquals(count, calls.size)
+        for (assistant in listOf(create, later)) {
+            val read = assistant.copy(action = com.henry.dalapp.host.HOST_CONTEXT_ACTION)
+            val context = checkNotNull(engine.request(read).context)
+            assertNull(context.trigger)
+            assertTrue(context.compactionAvailable)
+        }
+        val confirmed = manual.copy(compaction = off)
+        assertTrue(engine.request(confirmed).ok)
+        awaitRun(engine, confirmed, "SUCCEEDED")
+        assertTrue(calls.size > count)
+        assertTrue(calls.drop(count).all { it == writer.id })
+    }
+
+    @Test fun `an ambiguous summary id blocks only compression and never selects a namesake`() {
+        val sharing = ServerSharing(open())
+        val writer = model.copy(id = "summary")
+        val other = provider.copy(id = "archive", models = listOf(writer))
+        fun share(profile: ProviderProfile) = sharing.sync(HostRequest("sync", itemId = profile.id, revision = 1, provider = profile))
+        assertTrue(share(provider).ok)
+        assertTrue(share(other).ok)
+        val policy = HostCompaction(80, writer.id, HostModelGrant(other.id, 1))
+        assertTrue(sharing.sync(HostRequest(HOST_COMPACTION_POLICY, revision = 1, compaction = policy)).ok)
+        assertTrue(share(other.copy(id = "duplicate")).ok)
+        val grant = sharing.config.grant(model.id)
+        val rejection = sharing.admit("one", model.id, grant, policy, ServerSharing.Compression.MANUAL) { _, _ ->
+            error("Ambiguous summary model admitted")
+        }
+        assertEquals("COMPACTION_UNAVAILABLE", rejection?.error)
+        val active = Job()
+        assertNull(sharing.admit("one", model.id, grant, policy) { config, main ->
+            assertNull(config.summaryPreset(main))
+            active
+        })
+        active.cancel()
+    }
+
+    @Test fun `revocation of a separate summary grant cancels only runs which leased it`() {
+        val sharing = ServerSharing(open())
+        val extra = provider.copy(id = "other", models = listOf(model.copy(id = "small")))
+        for (profile in listOf(provider, extra)) assertTrue(sharing.sync(HostRequest("sync", itemId = profile.id,
+            revision = 1, provider = profile)).ok)
+        val policy = HostCompaction(80, "small", HostModelGrant(extra.id, 1))
+        val sync = HostRequest(HOST_COMPACTION_POLICY, revision = 1, compaction = policy)
+        assertTrue(sharing.sync(sync).ok)
+        val active = Job()
+        val unrelated = Job()
+        val grant = sharing.config.grant(model.id)
+        assertNull(sharing.admit("one", model.id, grant, policy) { _, _ -> active })
+        assertTrue(sharing.sync(sync.copy(revision = 2, compaction = HostCompaction())).ok)
+        assertNull(sharing.admit("two", model.id, grant) { _, _ -> unrelated })
+        assertFalse(active.isCancelled)
+        assertTrue(sharing.sync(HostRequest("sync", itemId = extra.id, revision = 2)).ok)
+        assertTrue(active.isCancelled)
+        assertFalse(unrelated.isCancelled)
+        unrelated.cancel()
+    }
+
     @Test fun `manual server compaction retains the recent turn and never admits the same run twice`() = runTest {
         val store = open()
         val started = CompletableDeferred<Unit>()
@@ -667,7 +787,7 @@ class ServerEngineTest {
         val request = base.copy(action = "create", assistantId = owner, name = "Assistant", modelId = model.id)
         assertTrue(engine.request(request).ok)
         val read = request.copy(action = com.henry.dalapp.host.HOST_CONTEXT_ACTION, modelGrant = HostModelGrant(provider.id, 1))
-        val command = read.copy(action = com.henry.dalapp.host.HOST_COMPACT_ACTION, runId = uuid())
+        val command = read.copy(action = com.henry.dalapp.host.HOST_COMPACT_ACTION, runId = uuid(), compaction = HostCompaction())
         assertEquals("AUTH", engine.request(read.copy(token = uuid())).error)
         assertEquals("STALE", engine.request(read.copy(modelGrant = null)).error)
         assertFalse(checkNotNull(engine.request(read).context).canCompact)
@@ -819,6 +939,38 @@ class ServerEngineTest {
         }
         finish.complete(Unit)
         awaitRun(engine, send, "SUCCEEDED")
+    }
+
+    @Test fun `private plan is available at the live head without replaying or reviving a historical plan`() = runTest {
+        val waiting = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val plan = TaskPlan("Compare available offers", listOf(PlanStep("Check prices", "in_progress")))
+        val engine = ServerEngine(open(), worker, fake { request ->
+            if (request.messages.last().role == MessageRole.TOOL) {
+                waiting.complete(Unit)
+                release.await()
+                response(request, "Done")
+            } else response(request, "", listOf(ToolCall("plan", TASK_PLAN_TOOL_NAME, AgentJson.encodeToString(plan))))
+        })
+        val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "Assistant", modelId = model.id)
+        assertTrue(engine.request(create).ok)
+        val send = create.copy(action = "send", runId = uuid(), text = "Compare offers")
+        val chat = create.copy(action = "chat")
+        assertTrue(engine.request(send).ok)
+        try {
+            withContext(Dispatchers.Default) { withTimeout(5_000) { waiting.await() } }
+            val first = engine.request(chat)
+            val head = engine.request(chat.copy(after = first.lastSequence))
+            assertTrue(head.messages.isEmpty())
+            assertEquals(send.runId, head.assistants.single().active?.id)
+            assertEquals(plan, head.planReceipt?.let(TaskPlanTool::fromReceipt))
+            assertNull(engine.request(chat.copy(before = first.lastSequence)).planReceipt)
+        } finally { release.complete(Unit) }
+        awaitRun(engine, send, "SUCCEEDED")
+        val finished = engine.request(chat)
+        assertNull(finished.planReceipt)
+        assertEquals(listOf(plan), finished.messages.mapNotNull(TaskPlanTool::fromReceipt))
     }
 
     @Test fun `unfinished command is stopped before finalization and cannot race a workspace write`() = runTest {
@@ -1335,6 +1487,50 @@ class ServerEngineTest {
         assertEquals(resultId(0), delegationResultId(AgentJson.parseToJsonElement(historicalReceipt.content).jsonObject.getValue("id").jsonPrimitive.content))
     }
 
+    @Test fun `waiting hands control to the user while a blocked peer returns its actual failure`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val issuer = uuid()
+        val recipient = uuid()
+        val releasePeer = CompletableDeferred<Unit>()
+        val question = "Which region?"
+        val obstacle = "No access to quotes"
+        fun handBack(status: String, reason: String): ToolCall {
+            val plan = TaskPlan("Check prices", listOf(PlanStep("Check", "in_progress")),
+                listOf(PlanCriterion("Current price", false)), status, reason)
+            return ToolCall("plan", TASK_PLAN_TOOL_NAME, AgentJson.encodeToString(plan))
+        }
+        val engine = ServerEngine(store, worker, fake { request ->
+            val peer = request.messages.first().delegationSource != null
+            when {
+                request.messages.last().toolName == TASK_PLAN_TOOL_NAME -> response(request, if (peer) "See details" else question)
+                peer -> {
+                    releasePeer.await()
+                    response(request, "", listOf(handBack("blocked", obstacle)))
+                }
+                request.messages.last().role == MessageRole.USER -> response(request, "", listOf(
+                    ToolCall("peer", DELEGATE_TASK_TOOL,
+                        """{"targetId":"$recipient","title":"Check","task":"Read","resumeOnCompletion":true}"""),
+                    handBack("waiting", question),
+                ))
+                else -> error("No automatic follow-up after a handoff")
+            }
+        })
+        val a = setup(engine).copy(action = "create", assistantId = issuer, name = "A", modelId = model.id, mode = ApprovalMode.AUTO)
+        assertTrue(engine.request(a).ok && engine.request(a.copy(assistantId = recipient)).ok)
+        val start = a.copy(action = "send", runId = uuid(), text = "Dispatch")
+        assertTrue(engine.request(start).ok)
+        awaitRun(engine, start, "SUCCEEDED")
+        assertEquals(0, engine.request(a.copy(action = "chat")).assistants.single().pendingContinuations)
+        val peerId = store.activeRuns().single { it.first == recipient }.second.id
+        releasePeer.complete(Unit)
+        val peer = awaitRun(engine, a.copy(assistantId = recipient, runId = peerId), "FAILED")
+        assertEquals(obstacle, peer.detail)
+        engine.runDue(System.currentTimeMillis())
+        assertTrue(store.activeRuns().isEmpty())
+        assertTrue(store.history(issuer).none { it.isDelegationEvent })
+    }
+
     @Test fun `canceling during an issuing run leaves peer work and result intact without admitting a resume`() = runTest {
         val store = open()
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
@@ -1763,20 +1959,31 @@ class ServerEngineTest {
         val store = open()
         val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
         val count = java.util.concurrent.atomic.AtomicInteger()
+        val writer = model.copy(id = "summary", modelId = "summary-only")
         val engine = ServerEngine(store, worker, fake { req ->
+            assertEquals(writer.id, req.preset.id)
             count.incrementAndGet()
             response(req, "", listOf(ToolCall("summary-result", "submit_summary", """{"content":"Short group archive"}""")))
         })
-        val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
+        val base = setup(engine)
+        val extra = provider.copy(id = "summaries", models = listOf(writer))
+        assertTrue(engine.request(base.copy(action = "sync", itemId = extra.id, provider = extra, revision = 1)).ok)
+        val policy = HostCompaction(ContextBudget.OFF, writer.id, HostModelGrant(extra.id, 1))
+        assertTrue(engine.request(base.copy(action = HOST_COMPACTION_POLICY, revision = 2, compaction = policy)).ok)
+        val assistant = base.copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
         assertTrue(engine.request(assistant).ok)
         val original = groupInput(assistant)
         val thread = original.thread.copy(events = original.thread.events.dropLast(1) +
             GroupEvent(text = "文".repeat(12_000)) + original.thread.events.last())
         val (send) = groupRequest(engine, assistant, input = original.copy(thread = thread))
         val read = send.copy(action = com.henry.dalapp.host.HOST_GROUP_CONTEXT, runId = "", itemId = "")
-        assertTrue(checkNotNull(engine.request(read).context).canCompact)
+        val snapshot = checkNotNull(engine.request(read).context)
+        assertTrue(snapshot.canCompact)
+        assertNull(snapshot.trigger)
+        assertEquals(policy, snapshot.compaction)
         assertEquals(0, count.get())
-        val command = read.copy(action = com.henry.dalapp.host.HOST_GROUP_COMPACT, runId = uuid())
+        val command = read.copy(action = com.henry.dalapp.host.HOST_GROUP_COMPACT, runId = uuid(), compaction = snapshot.compaction)
+        assertEquals("COMPACTION_STALE", engine.request(command.copy(compaction = HostCompaction())).error)
         assertEquals("STALE_GROUP_HISTORY", engine.request(command.copy(groupRef = command.groupRef?.copy(digest = "wrong"))).error)
         assertTrue(checkNotNull(engine.request(command).run).compacting)
         val done = awaitRun(engine, command, "SUCCEEDED")
@@ -2218,6 +2425,7 @@ class ServerEngineTest {
         val base = HostRequest("pair", serverId, token)
         assertTrue(engine.request(base).ok)
         assertTrue(engine.request(base.copy(action = "sync", itemId = provider.id, revision = 1, provider = provider)).ok)
+        assertTrue(engine.request(base.copy(action = HOST_COMPACTION_POLICY, revision = 1, compaction = HostCompaction())).ok)
         return base.copy(modelGrant = HostModelGrant(provider.id, 1))
     }
 

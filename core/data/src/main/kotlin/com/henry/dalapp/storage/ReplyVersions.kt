@@ -118,6 +118,8 @@ internal interface ReplyVersionDao {
 
     @Insert suspend fun insert(row: ReplyVersionRow)
     @Insert suspend fun insertMessages(rows: List<ReplyVersionMessageRow>)
+    @Query("UPDATE reply_version_messages SET payload=:payload WHERE versionId=:version AND id=:id")
+    suspend fun updateReceipt(version: String, id: String, payload: String): Int
     @Query("UPDATE reply_versions SET state = :state WHERE id = :id")
     suspend fun updateState(id: String, state: String)
     @Query("DELETE FROM reply_versions WHERE id = :id") suspend fun delete(id: String)

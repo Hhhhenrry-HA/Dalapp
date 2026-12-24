@@ -11,12 +11,12 @@ import com.henry.dalapp.host.HostRun
 internal fun HostContext?.toContextUsage(): ContextUsage =
     this?.let { value -> value.estimate?.let { ContextUsage.Ready(it, value.reported) } } ?: ContextUsage.Unavailable
 
-/** The server owns compaction policy, so this panel has no phone-wide settings row. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun HostedContextSheet(
     context: HostContext?, usage: ContextUsage, receipts: ConversationUsage, model: ChatModelControl, run: HostRun?,
-    clear: ClearHistoryAction?, manageable: Boolean, actionable: Boolean,
+    clear: ClearHistoryAction?, compactModel: String?, compactModelKey: Any?, compactionProblem: String?,
+    settingsSummary: CompactionSettingsSummary, onCompactionSettings: () -> Unit, manageable: Boolean, actionable: Boolean,
     onCompact: () -> Unit, onStop: () -> Unit, onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -24,12 +24,15 @@ internal fun HostedContextSheet(
             model = model,
             contextUsage = usage, inputLimit = context?.limit ?: 0, trigger = context?.trigger,
             cache = receipts.cache?.total,
-            canCompact = manageable && model.label != null && context?.canCompact == true,
-            compactModel = model.label,
+            canCompact = manageable && compactModel != null && context?.canCompact == true,
+            compactModel = compactModel,
+            compactModelKey = compactModelKey,
+            compactionProblem = compactionProblem,
             isCompacting = run?.compacting == true, isGenerating = run != null && !run.compacting,
             onCompact = onCompact,
             onStop = onStop.takeIf { actionable && run?.groupId.isNullOrEmpty() },
-            onCompactionSettings = null,
+            compactionSettingsSummary = settingsSummary,
+            onCompactionSettings = onCompactionSettings,
             clear = clear,
             notice = if (!actionable) stringResource(R.string.hosted_context_wait) else null,
         )

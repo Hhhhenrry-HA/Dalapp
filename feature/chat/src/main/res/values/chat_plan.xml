@@ -1,7 +1,14 @@
 <resources>
     <string name="plan_count">计划 %1$d/%2$d</string>
-    <string name="plan_next">接下来 · %1$s</string>
-    <string name="plan_all_steps">计划步骤已完成</string>
+    <string name="plan_goal">目标</string>
+    <string name="plan_goal_completed">目标已达成</string>
+    <string name="plan_goal_waiting">等待你的答复</string>
+    <string name="plan_goal_blocked">暂时无法继续</string>
+    <string name="plan_reason">原因</string>
+    <string name="plan_criteria">完成标准</string>
+    <string name="plan_criterion_met">已满足</string>
+    <string name="plan_criterion_unmet">未满足</string>
+    <string name="plan_steps">执行步骤</string>
     <string name="plan_collapse">收起任务计划</string>
     <string name="plan_expand">展开任务计划</string>
     <string name="plan_done">已完成</string>

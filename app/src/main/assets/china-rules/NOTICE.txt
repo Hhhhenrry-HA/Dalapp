@@ -1,0 +1,38 @@
+Dalapp offline mainland-China rules — third-party data notices
+
+DOMAINS (domains.txt, MIT)
+Derived from V2Fly domain-list-community, copyright (c) 2018–2019 V2Ray.
+Source: https://github.com/v2fly/domain-list-community/tree/2bf8665122405d576138a21d3c7d98858850b3ef
+Source archive SHA-256: 7f5606aaea22f7c33db5c13a48301ae04caff6083b025c30c1f335980f41f427
+License: LICENSE-domains.txt (original upstream MIT notice).
+
+Dalapp changes: Resolve the cn list's includes and affiliations (respecting
+positive and negative include attributes), discard !cn, regexp and keyword
+entries, and keep full and domain rules distinct. Omit single-label suffixes
+other than .cn, .中国 and .中國, to avoid routing an entire generic or branded
+TLD directly. Deduplicate and sort by type then ASCII hostname; emit LF lines
+`F hostname` (exact) and `D hostname` (apex and label-boundary subdomains).
+8,585 suffix entries and 69 exact entries.
+Canonical SHA-256: 4da5aadbd4b50dda93443018650a8cdfc4fa1a03063826f3dc3d51a013da4c87
+
+IP NETWORKS (cidr.txt, CC BY-SA 4.0)
+Derived from V2Fly GeoIP for V2Ray, release 202612050636.
+Source: https://github.com/v2fly/geoip/releases/tag/202612050636
+Artifact: https://github.com/v2fly/geoip/releases/download/202612050636/cn.dat
+Artifact SHA-256 (verified against GitHub release asset metadata):
+37d5b4f464305e0b3fa4efd99a1b8c7de51acd26daee483ce2e56b809a3ef96b
+Upstream release code: https://github.com/v2fly/geoip/tree/dcb3001639b418c8cacbfb9a8b9422db12839cb7
+IP Geolocation data by DB-IP, Country Lite December 2026, licensed CC BY 4.0.
+https://db-ip.com/ — https://creativecommons.org/licenses/by/4.0/
+The adapted CIDR data is distributed under CC BY-SA 4.0; see LICENSE-cidr.txt.
+https://creativecommons.org/licenses/by-sa/4.0/
+
+Dalapp changes: Decode the release GeoIPList's CN GeoIP entry and render its
+CIDR records as plain LF text, sorted by address family, numeric network
+address and prefix length. No other country or private network list is copied.
+8,010 IPv4 prefixes and 7,202 IPv6 prefixes.
+Canonical SHA-256: d4e42235fe50d2ee20ed60522776d99ad055ae4175a5ee485720214ed645bfe9
+
+The snapshots are finite classification lists, not proof of hosting location
+or authorization to connect. Dalapp normalizes CRLF checkout endings to LF
+before verifying the two canonical digests. The app does not download rules.

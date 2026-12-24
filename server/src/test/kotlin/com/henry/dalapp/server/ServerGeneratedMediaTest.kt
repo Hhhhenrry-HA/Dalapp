@@ -73,6 +73,40 @@ class ServerGeneratedMediaTest {
         assertEquals(0, count(root, "generated_media_block"))
     }
 
+    @Test fun paidWorkIsReadableForInspectionButOnlyPublishedByTheAcceptedCheck() {
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            store.create(HostAssistant(owner, "Owner", "m"))
+            store.begin(owner, question, run)
+            val bytes = byteArrayOf(12, 34)
+            val voice = store.saveGeneratedMedia(owner, run.id, "clip.mp3", "audio/mpeg", bytes, "Hello")
+            val held = voice.copy(awaitingReview = true)
+            val speech = com.henry.dalapp.agent.ToolCall("voice", com.henry.dalapp.agent.GENERATE_SPEECH_TOOL, "{}")
+            val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(speech))
+            val receipt = AgentMessage(role = MessageRole.TOOL, toolName = speech.name, toolCallId = speech.id,
+                toolStatus = com.henry.dalapp.agent.ToolOutcomeStatus.SUCCEEDED, attachments = listOf(held))
+            store.publish(owner, run, listOf(batch, receipt))
+            val request = HostFileRequest(attachmentId = voice.id)
+            val epoch = store.readHistory { historyEpoch(owner) }
+            assertArrayEquals(bytes, store.readGeneratedMedia(owner, held))
+            assertTrue(store.page(owner, null, null, store.tail(owner), "").rows.last().attachments.isEmpty())
+            assertNull(store.generatedMediaChunk(owner, request))
+            assertEquals(question.id, store.rosterRecords().first.getValue(owner).id)
+            val plan = com.henry.dalapp.agent.ToolCall("checked", com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME,
+                """{"goal":"Speak","steps":[{"title":"Record","status":"completed"}],"criteria":[{"title":"Complete","met":true}],"status":"completed"}""")
+            val check = receipt.copy(id = id(), toolName = plan.name, toolCallId = plan.id, content = plan.argumentsJson, attachments = emptyList())
+            store.publish(owner, run, listOf(batch.copy(id = id(), toolCalls = listOf(plan))))
+            assertThrows(IllegalStateException::class.java) {
+                store.publish(owner, run, listOf(check.copy(isError = true)), reviewedMedia = setOf(receipt.id))
+            }
+            assertNull(store.generatedMediaChunk(owner, request))
+            store.publish(owner, run, listOf(check), reviewedMedia = setOf(receipt.id))
+            assertNotEquals(epoch, store.readHistory { historyEpoch(owner) })
+            assertEquals(listOf(voice), store.page(owner, null, null, store.tail(owner), "").rows.single { it.id == receipt.id }.attachments)
+            assertNotNull(store.generatedMediaChunk(owner, request))
+            assertEquals(receipt.id, store.rosterRecords().first.getValue(owner).id)
+        }
+    }
+
     @Test fun privateRosterUsesOnlyPublishedProductsFromMatchingSuccessfulReceipts() {
         val root = folder.newFolder().toPath()
         ServerStore(root).use { store ->
@@ -104,6 +138,25 @@ class ServerGeneratedMediaTest {
             assertEquals(2, last.incoming)
             assertEquals(com.henry.dalapp.agent.PreviewKind.FILE, last.kind)
             assertEquals("report.pdf", last.text)
+        }
+    }
+
+    @Test fun failedGroupAfterHandbackCannotDownloadEvenAnEarlierProductById() {
+        val group = run.copy(groupId = id())
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            store.create(HostAssistant(owner, "Group member", "m"))
+            store.beginGroup(owner, question, group, id(), "snapshot")
+            val voice = store.saveGeneratedMedia(owner, group.id, "voice.mp3", "audio/mpeg", byteArrayOf(4), "Hello")
+            val product = AgentMessage(role = MessageRole.TOOL, toolName = com.henry.dalapp.agent.GENERATE_SPEECH_TOOL,
+                toolStatus = com.henry.dalapp.agent.ToolOutcomeStatus.SUCCEEDED, attachments = listOf(voice))
+            val plan = com.henry.dalapp.agent.ToolCall("p", com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME,
+                """{"goal":"Speak","steps":[{"title":"Verify","status":"pending"}],"status":"waiting","reason":"Which voice?"}""")
+            store.publish(owner, group, listOf(product, AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(plan)),
+                product.copy(id = id(), toolName = plan.name, toolCallId = plan.id, content = plan.argumentsJson, attachments = emptyList())))
+            store.finishRun(owner, group, "INTERRUPTED", "interrupted")
+            val stopped = checkNotNull(store.runState(owner, group.id))
+            assertNull(store.withRecoverableMedia(owner, stopped).groupOutput)
+            assertNull(store.generatedMediaChunk(owner, HostFileRequest(groupRunId = group.id, attachmentId = voice.id)))
         }
     }
 

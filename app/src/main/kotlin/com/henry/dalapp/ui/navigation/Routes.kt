@@ -43,6 +43,7 @@ sealed interface Route : NavKey {
     }
     @Serializable data object Diagnostics : Route
     @Serializable data object Settings : Route
+    @Serializable data object CompactionSettings : Route
     @Serializable data object Appearance : Route
     @Serializable data class Search(val ownerId: String? = null) : Route
     @Serializable data object Speech : Route

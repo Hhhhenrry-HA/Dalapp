@@ -21,6 +21,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.feature.chat.CompactionSettingsLink
+import com.henry.dalapp.feature.chat.CompactionSettingsSummary
 import com.henry.dalapp.ui.components.ChatAvatar
 import com.henry.dalapp.ui.components.dalappPageWidth
 import com.henry.dalapp.ui.navigation.Route
@@ -49,6 +51,7 @@ internal fun HomeScreen(
     onNavigate: (Route) -> Unit, onOpen: (String) -> Unit, onAdd: () -> Unit, onGroup: () -> Unit,
     onDsh: () -> Unit, onOpenJournal: (String) -> Unit, onTask: (String) -> Unit,
     onMove: (String, Boolean) -> Unit,
+    compactionSummary: CompactionSettingsSummary?,
 ) {
     val palette = MaterialTheme.colorScheme
     val selected = pages.single { it.route == page }
@@ -109,7 +112,7 @@ internal fun HomeScreen(
             when (page) {
                 Route.Messages -> MessageList(lists.messages, inbox, ready, onOpen, onNavigate, onOpenJournal, onTask)
                 Route.Contacts -> Directory(lists.contacts, inbox, onNavigate, onOpen, onGroup, ready, onMove)
-                Route.Me -> MeList(lists.me, inbox, onNavigate, onDsh)
+                Route.Me -> MeList(lists.me, inbox, compactionSummary, onNavigate, onDsh)
                 else -> error("Not a home destination")
             }
         }
@@ -167,7 +170,7 @@ private fun Directory(
 }
 
 @Composable
-private fun MeList(list: LazyListState, inbox: Inbox, onNavigate: (Route) -> Unit, onDsh: () -> Unit) {
+private fun MeList(list: LazyListState, inbox: Inbox, compactionSummary: CompactionSettingsSummary?, onNavigate: (Route) -> Unit, onDsh: () -> Unit) {
     val name = inbox.presentation.selfNickname.ifBlank { stringResource(R.string.home_me) }
     LazyColumn(Modifier.fillMaxSize(), state = list,
         verticalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 24.dp)) {
@@ -200,6 +203,8 @@ private fun MeList(list: LazyListState, inbox: Inbox, onNavigate: (Route) -> Uni
         }
         item {
             PreferenceBlock {
+                if (compactionSummary != null) CompactionSettingsLink(compactionSummary, { onNavigate(Route.CompactionSettings) },
+                    icon = Icons.Rounded.Compress)
                 LinkRow(Icons.Rounded.Settings, R.string.assistant_drawer_settings) { onNavigate(Route.Settings) }
                 LinkRow(Icons.Rounded.Info, R.string.home_about) { onNavigate(Route.About) }
             }

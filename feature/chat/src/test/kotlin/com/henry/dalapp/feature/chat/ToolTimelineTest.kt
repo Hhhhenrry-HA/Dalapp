@@ -3,6 +3,9 @@ package com.henry.dalapp.feature.chat
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ReplyKind
+import com.henry.dalapp.agent.ReplyLayout
+import com.henry.dalapp.agent.ReplyPart
 import com.henry.dalapp.agent.ThoughtBlock
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
@@ -52,6 +55,11 @@ class ToolTimelineTest {
             name = "generated.png", mimeType = "image/png", localPath = "", sizeBytes = 123)
         val published = result.copy(id = "public-result", toolName = name, toolCallId = "draw", attachments = listOf(image))
         val hidden = published.copy(id = "hidden-result", toolCallId = "hidden", privateToTurn = true)
+        val pending = published.copy(attachments = listOf(image.copy(awaitingReview = true)))
+        val reviewing = listOf(generated, pending)
+        val preview = ToolTimeline(reviewing)
+        assertTrue(preview.activity(generated, false)!!.steps.first().receipt!!.attachments.isEmpty())
+        assertNull(preview.formalTail(reviewing))
         val history = listOf(read, result, generated, published, hidden)
         val timeline = ToolTimeline(history)
         assertEquals(listOf(read), timeline.rows)
@@ -93,6 +101,7 @@ class ToolTimelineTest {
         val next = batch.copy(id = "next", toolCalls = listOf(call, call.copy(id = "later", providerId = "later")))
         val timeline = ToolTimeline(listOf(batch, result.copy(toolStatus = ToolOutcomeStatus.SKIPPED), next))
         val running = ActiveToolCalls(next.id, setOf(call.wireId()))
+        assertEquals(batch.id, timeline.liveRowId)
         val approval = timeline.activity(batch, true, running, call.wireId())!!
         assertEquals(listOf(ToolOutcomeStatus.SKIPPED, ToolOutcomeStatus.AWAITING_APPROVAL, ToolOutcomeStatus.PENDING),
             approval.steps.map { it.status })
@@ -204,6 +213,53 @@ class ToolTimelineTest {
         assertEquals(ToolOutcomeStatus.FAILED, failed.status)
         for (name in listOf(WEB_READ_MORE_TOOL, WEB_SEARCH_TOOL, ToolNames.READ)) {
             assertNull(projected(name, mixed, ToolOutcomeStatus.SUCCEEDED).partialWebFetch())
+        }
+    }
+
+    @Test fun consecutiveToolsKeepOneReadingRowFromEmptyStreamThroughReceipt() {
+        var history = listOf(batch, result)
+        for (round in 2..10) {
+            val base = ToolTimeline(history)
+            val empty = AgentMessage(id = "batch-$round", role = MessageRole.ASSISTANT, isStreaming = true)
+            val thought = empty.copy(thoughts = listOf(ThoughtBlock(text = "thinking")))
+            val request = thought.copy(toolCalls = listOf(call))
+            val waiting = base.withDraft(empty)
+            val thinking = base.withDraft(thought)
+            val calling = base.withDraft(request)
+            history = history + request.copy(isStreaming = false) + result.copy(id = "receipt-$round")
+            val received = ToolTimeline(history)
+
+            for (stage in listOf(waiting, thinking, calling, received)) assertEquals(listOf(batch), stage.rows)
+            assertEquals(thought, thinking.pendingThought(batch.id))
+            assertEquals(round - 1, thinking.activity(batch, generating = true)?.rounds)
+            assertNull(calling.pendingThought(batch.id))
+            assertEquals(round, calling.activity(batch, generating = true)?.rounds)
+            assertEquals(batch.id, received.anchor(request.id))
+            assertEquals(round, received.activity(batch, generating = true)?.rounds)
+        }
+    }
+
+    @Test fun emptyDraftKeepsItsRunBoundaryButOnlyVisibleContentOrANoticeGetsARow() {
+        val empty = AgentMessage(role = MessageRole.ASSISTANT, content = " \n", isStreaming = true)
+        val previous = ToolTimeline(listOf(batch))
+        val waiting = previous.withDraft(empty)
+        assertEquals(ToolOutcomeStatus.UNCONFIRMED,
+            waiting.activity(batch, generating = true, waitingId = call.wireId())?.steps?.single()?.status)
+        assertEquals(listOf(batch, empty), previous.withDraft(empty, isolated = true).rows)
+
+        val thinking = empty.copy(thoughts = listOf(ThoughtBlock(text = "thinking")))
+        val question = AgentMessage(role = MessageRole.USER, content = "question")
+        val start = ToolTimeline(listOf(question))
+        assertEquals(listOf(question), start.withDraft(empty).rows)
+        assertEquals(listOf(question, thinking), start.withDraft(thinking).rows)
+
+        val tools = ToolTimeline(listOf(batch, result))
+        val image = MessageAttachment(name = "image", mimeType = "image/png", localPath = "x")
+        for (reply in listOf(thinking.copy(content = "answer"), thinking.copy(attachments = listOf(image)),
+            empty.copy(expression = ReplyLayout(listOf(ReplyPart(ReplyKind.IMAGE)))))) {
+            val timeline = tools.withDraft(reply)
+            assertEquals(listOf(batch, reply), timeline.rows)
+            assertNull(timeline.pendingThought(batch.id))
         }
     }
 

@@ -1299,6 +1299,45 @@ class AssistantStorageTest {
         }
     }
 
+    @Test fun groupReviewPublishesOnlyTheVerifiedReceiptAndDoesNotRecreateItsFile() = runTest {
+        withFileRepository(context.cacheDir.resolve(UUID.randomUUID().toString())) { repo ->
+            repo.openStorage()
+            val member = GroupMember("phone", "A", "Phone")
+            val trigger = GroupEvent(text = "Draw", mentions = listOf(member.id))
+            val id = repo.groups.create(GroupProfile("G", listOf(member)))
+            repo.groups.append(id, trigger)
+            val pending = PendingGroupRun(id, member.id, UUID.randomUUID().toString(), trigger.id)
+            val turn = com.henry.dalapp.agent.GroupTurn(com.henry.dalapp.agent.GroupInput(repo.groups.get(id)!!, member.id, trigger.id))
+            repo.groups.record(id, member.id, trigger.id, turn.question, pending)
+            val file = repo.attachmentStore.fileFor("picture.png").apply { writeBytes(byteArrayOf(1, 2)) }
+            val picture = MessageAttachment(name = file.name, mimeType = "image/png", localPath = file.path, kind = AttachmentKind.IMAGE)
+            val row = AgentMessage(role = MessageRole.TOOL, toolName = com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME,
+                toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(picture.copy(awaitingReview = true)))
+            repo.groups.record(id, member.id, trigger.id, row, pending)
+            assertTrue(repo.groups.pending().isEmpty())
+            assertNull(turn.recoverMedia(repo.groups.work(id, member.id)))
+            val plan = com.henry.dalapp.agent.ToolCall("check", com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME,
+                """{"goal":"Draw","steps":[{"title":"Draw","status":"completed"}],"criteria":[{"title":"Done","met":true}],"status":"completed"}""")
+            repo.groups.record(id, member.id, trigger.id, AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(plan)), pending)
+            val receipt = AgentMessage(role = MessageRole.TOOL, toolName = plan.name, toolCallId = plan.id,
+                toolStatus = ToolOutcomeStatus.SUCCEEDED, content = plan.argumentsJson)
+            repo.groups.record(id, member.id, trigger.id, receipt, pending, setOf(row.id))
+            assertEquals(listOf(pending), repo.groups.pending())
+            assertEquals(listOf(picture), turn.recoverMedia(repo.groups.work(id, member.id))?.attachments)
+            val completed = checkNotNull(com.henry.dalapp.agent.TaskPlanTool.fromReceipt(receipt))
+            for (status in listOf("active", "completed", "blocked")) {
+                val next = completed.copy(status = status, reason = "Missing input".takeIf { status == "blocked" })
+                val update = plan.copy(id = status, argumentsJson = com.henry.dalapp.agent.AgentJson.encodeToString(
+                    com.henry.dalapp.agent.TaskPlan.serializer(), next))
+                repo.groups.record(id, member.id, trigger.id, AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(update)), pending)
+                repo.groups.record(id, member.id, trigger.id, receipt.copy(id = UUID.randomUUID().toString(),
+                    toolCallId = update.id, content = update.argumentsJson), pending)
+                assertEquals(status == "completed", pending in repo.groups.pending())
+                assertEquals(status == "completed", turn.recoverMedia(repo.groups.work(id, member.id)) != null)
+            }
+        }
+    }
+
     @Test fun localGroupMediaIsRecoverableAfterProcessDeathAndStopsWithoutAnRpc() = runTest {
         val root = context.cacheDir.resolve(UUID.randomUUID().toString())
         val member = GroupMember("phone", "A", "Phone")

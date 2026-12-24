@@ -75,8 +75,8 @@ private fun HostRun.canRecover(receipt: AgentMessage): Boolean =
 /** The authenticated caller must also select this exact run and its committed attachment. */
 internal fun HostRun.allowsGroupDownload(receipt: AgentMessage, attachmentId: String): Boolean {
     val file = receipt.groupMedia().singleOrNull { it.id == attachmentId } ?: return false
-    return file.isGroupMediaDescriptor() && (canRecover(receipt) ||
-        (isGroup && status == ServerEngine.SUCCEEDED && groupOutput?.attachments?.contains(file) == true))
+    return file.isGroupMediaDescriptor() && groupOutput?.attachments?.contains(file) == true &&
+        (canRecover(receipt) || isGroup && status == ServerEngine.SUCCEEDED)
 }
 
 internal fun ServerStore.withRecoverableMedia(owner: String, run: HostRun): HostRun {

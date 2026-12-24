@@ -18,6 +18,9 @@ class MessageNavigationTest {
         assertEquals(ReplyMarker(answer.id, answer.content.length), committed.completedReply(turnFinished = true))
         val draft = AgentMessage(role = MessageRole.ASSISTANT, content = "next", isStreaming = true)
         assertNull(committed.withDraft(draft).completedReply(turnFinished = true))
+        val waiting = committed.withDraft(draft.copy(content = ""))
+        assertEquals(listOf(answer), waiting.rows)
+        assertNull(waiting.completedReply(turnFinished = true))
     }
 
     @Test fun progressAndInterruptedTextNeverExposeAnOlderAnswerAsNew() {

@@ -45,6 +45,7 @@ import com.henry.dalapp.agent.DeliverResponseConfig
 import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.DirectLlmClient
 import com.henry.dalapp.agent.ToolReceipts
+import com.henry.dalapp.agent.latestTaskPlan
 import com.henry.dalapp.agent.ContextProjection
 import com.henry.dalapp.agent.ConversationUsage
 import com.henry.dalapp.agent.CompactionFailure
@@ -89,6 +90,8 @@ import com.henry.dalapp.session.SettingsState
 import com.henry.dalapp.session.SkillCatalog
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.AppSettings
+import com.henry.dalapp.storage.compactionPolicy
+import com.henry.dalapp.storage.summaryPreset
 import com.henry.dalapp.storage.ConversationSummary
 import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.MessageSearchHit
@@ -455,7 +458,7 @@ class LocalChat(
             pendingApproval = rt.pendingApproval,
             isGenerating = !rt.saving,
             runId = rt.run.runId,
-            taskPlan = rt.plan,
+            taskPlan = rt.plan.takeIf { rt.run.scheduled == null && rt.run.delegation == null },
             saving = rt.saving,
             isCompacting = rt.isCompacting,
         )
@@ -726,7 +729,7 @@ class LocalChat(
         val latest = repo.getConversation(owner) ?: throw SelectionChanged()
         val before = state.currentConversation ?: throw SelectionChanged()
         if (!latest.isAssistant || latest.approvalMode != state.activeApprovalMode || latest.presetId != before.presetId ||
-            latest.reasoningLevel != state.activeReasoningLevel || settings.value.compactionPresetId != state.settings.compactionPresetId) throw SelectionChanged()
+            latest.reasoningLevel != state.activeReasoningLevel || repo.preferences.settings.first().compactionPolicy != state.settings.compactionPolicy) throw SelectionChanged()
     }
 
     fun regenerateHere(questionId: String, expectedTail: String) {
@@ -895,8 +898,8 @@ class LocalChat(
         if (assistantId == null || repo.getConversation(assistantId)?.isAssistant != true) {
             return TaskResult.failure("原好友已删除，请编辑任务并重新选择好友。")
         }
-        val presets = repo.getProviderProfiles().flatMap { it.toPresets() }
-        val preset = presets.firstOrNull { it.id == spec.presetId && it.model.isNotBlank() }
+        val profiles = repo.getProviderProfiles()
+        val preset = profiles.flatMap { it.toPresets() }.firstOrNull { it.id == spec.presetId && it.model.isNotBlank() }
             ?: return TaskResult.failure("原模型不可用，请编辑任务并选择模型。")
         if (spec.kind == TaskKind.CHECK && !preset.supportsTools) {
             return TaskResult.failure("主动检查需要能使用工具的模型，请编辑任务。")
@@ -920,8 +923,7 @@ class LocalChat(
             val turn = ChatRun(id, spec.title, scheduled = taskTurn)
             register(turn)
             try {
-                val compactionId = currentSettings.compactionPresetId
-                val summaryPreset = if (compactionId == null) preset else presets.firstOrNull { it.id == compactionId }
+                val summaryPreset = currentSettings.summaryPreset(preset, profiles)
                 val compression = compactor.newRun(currentSettings.autoCompactPercent, summaryPreset, repo::recordRequestLog) { }
                 runAgent(turn, preset, preset.reasoningLevel, spec.approval, env, compression, currentSettings.deliverResponse,
                     emptyList())
@@ -967,6 +969,7 @@ class LocalChat(
         group: GroupTurn? = null,
         runId: String? = turn?.runId,
         currentAttachments: List<MessageAttachment> = emptyList(),
+        regenerating: Boolean = false,
     ): ToolRegistry {
         val interactive = turn?.scheduled == null && turn?.delegation == null && turn?.continuation == null
         return assembleAssistantTools(
@@ -984,6 +987,7 @@ class LocalChat(
                     addAll(conversationTools(repo.conversationHistory(owner),
                         UpdateProfileTool(persona.profile) { before, next -> repo.replaceProfile(owner, before, next) },
                         fleet.skillSaveTool, scheduleTools(tasks, preset, approval, env.tools::publicTarget, owner), group, interactive,
+                        regenerating = regenerating,
                         ownerTools = { listOf(setupHostTool { name ->
                             val window = group?.input?.thread?.id?.let { com.henry.dalapp.agent.groupConversation(it) } ?: owner
                             !runId.isNullOrBlank() && fleet.foreground.value && (group != null || isSelected(owner)) &&
@@ -1046,9 +1050,25 @@ class LocalChat(
         }
     }
 
-    private suspend fun inspectGroupMember(group: GroupTurn, compact: Boolean): com.henry.dalapp.host.HostContext =
-        withGroupInput(group, null, {}) { request, _, _, _, _, compression, threshold ->
-            val marker = if (compact) {
+    private fun AppSettings.groupCompaction(main: ModelPreset, profiles: List<ProviderProfile>): GroupCompaction? {
+        val summary = summaryPreset(main, profiles) ?: return null
+        val profile = profiles.singleOrNull { it.id == summary.providerProfileId } ?: return null
+        return GroupCompaction(compactionPolicy, summary.id, summary.name, summary.providerName,
+            localDigest = com.henry.dalapp.host.providerDigest(profile))
+    }
+
+    private suspend fun inspectGroupMember(group: GroupTurn, confirmed: GroupCompaction?): GroupMemberContext =
+        withGroupInput(group, null, {}) { request, _, _, _, _, compression, policy, target ->
+            val marker = if (confirmed != null) {
+                // Preparing the workspace and tools may suspend after the original reading.
+                val owner = repo.getConversation(group.input.memberId)?.takeIf { it.isAssistant }
+                    ?: throw GroupIssue(application.getString(R.string.group_compact_changed))
+                val profiles = repo.getProviderProfiles()
+                val settings = repo.preferences.settings.first()
+                val main = owner.resolvePreset(profiles.flatMap { it.toPresets() }, settings.defaultPresetId)
+                    ?.copy(reasoningLevel = owner.reasoningLevel)
+                if (confirmed != target || main != request.preset || settings.groupCompaction(request.preset, profiles) != confirmed)
+                    throw GroupIssue(application.getString(R.string.group_compact_changed))
                 if (!ContextBudget.canCompact(request.messages, request.preset)) throw GroupIssue("暂时没有可压缩的早期内容。")
                 group.prepare(request, compression) { checkpoint ->
                     val input = group.input
@@ -1056,12 +1076,13 @@ class LocalChat(
                 } ?: throw GroupIssue("已保留最近一轮，暂时没有更早的内容可压缩。")
             } else null
             val next = if (marker == null) request else request.copy(messages = request.messages + marker)
-            com.henry.dalapp.host.groupContextSnapshot(next, threshold)
+            com.henry.dalapp.host.groupContextSnapshot(next, policy, target != null).forMember(target)
         }
 
     private suspend fun <T> withGroupInput(
         group: GroupTurn, delivery: PendingGroupRun?, compacting: (Boolean) -> Unit,
-        use: suspend (LlmChatRequest, ToolRegistry, ApprovalMode, WorkspaceImageSnapshot, MutableList<MessageAttachment>, CompactionRun, Int) -> T,
+        use: suspend (LlmChatRequest, ToolRegistry, ApprovalMode, WorkspaceImageSnapshot, MutableList<MessageAttachment>,
+            CompactionRun, com.henry.dalapp.host.HostCompaction, GroupCompaction?) -> T,
     ): T {
         val input = group.input
         val owner = input.memberId
@@ -1085,11 +1106,13 @@ class LocalChat(
             val registry = toolsFor(preset, env, images, current, persona, snapshots = snapshots, approval = target.approvalMode,
                 group = group, runId = delivery?.runId, currentAttachments = group.ownerAttachments)
             val prompt = group.prompt(promptFor(history, preset, env, current, persona, registry.definitions(), group = group), preset.supportsTools)
-            val compression = compactor.newRun(current.autoCompactPercent, summaryPreset(current, preset, profiles),
-                repo::recordRequestLog, compacting)
+            val summary = current.summaryPreset(preset, profiles)
+            val compression = compactor.newRun(current.autoCompactPercent, summary, repo::recordRequestLog, compacting)
+            val policy = current.compactionPolicy
+            val confirmation = if (delivery == null) current.groupCompaction(preset, profiles) else null
             currentCoroutineContext().ensureActive()
             val request = LlmChatRequest(preset, prompt, history, registry.definitions(), "group-work:$id:$owner")
-            return use(request, registry, target.approvalMode, snapshots, images, compression, current.autoCompactPercent)
+            return use(request, registry, target.approvalMode, snapshots, images, compression, policy, confirmation)
         } finally {
             try {
                 if (delivery != null) withContext(NonCancellable + Dispatchers.Main.immediate) { BrowserHost.finish(delivery.runId) }
@@ -1103,15 +1126,15 @@ class LocalChat(
         onOversizedProgress: () -> Unit, compacting: (Boolean) -> Unit,
     ): GroupOutput {
         val group = GroupTurn(input)
-        suspend fun save(message: AgentMessage): Unit = withContext(NonCancellable) {
-            val progress = repo.groups.record(input.thread.id, input.memberId, input.thread.events.last().id, message, delivery)
+        suspend fun save(message: AgentMessage, reviewedMedia: Set<String> = emptySet()): Unit = withContext(NonCancellable) {
+            val progress = repo.groups.record(input.thread.id, input.memberId, input.thread.events.last().id, message, delivery, reviewedMedia)
             if (progress != null && progress.text == null) onOversizedProgress()
         }
-        return withGroupInput(group, delivery, compacting) { request, registry, mode, snapshots, images, compression, _ ->
+        return withGroupInput(group, delivery, compacting) { request, registry, mode, snapshots, images, compression, _, _ ->
             save(request.messages.last())
             val produced = runner.run(request.preset, request.systemPrompt, request.messages, registry, mode, approvals,
                 conversationId = request.conversationId,
-                beforeRequest = { group.prepare(it, compression, ::save) },
+                beforeRequest = { request -> group.prepare(request, compression) { save(it) } },
                 onEvent = { event ->
                     when (event) {
                         is AgentRunEvent.AssistantCommitted -> {
@@ -1124,7 +1147,7 @@ class LocalChat(
                         }
                         is AgentRunEvent.WorkFinished -> save(event.message)
                         is AgentRunEvent.ToolFinished -> {
-                            save(event.message)
+                            save(event.message, event.reviewedMedia)
                             snapshots.receiptStored(event.message.attachments)
                             images.addAll(event.message.attachments.filter { it.kind == AttachmentKind.IMAGE })
                         }
@@ -1148,16 +1171,21 @@ class LocalChat(
             workspaceRevisions = env.contextRevisions())
     }
 
-    private fun compressionRun(state: ChatUiState, main: ModelPreset, turn: ChatRun) =
-        compressionRun(turn, state.settings, main.copy(reasoningLevel = state.activeReasoningLevel), state.providerProfiles)
-
-    private fun summaryPreset(current: AppSettings, main: ModelPreset, profiles: List<ProviderProfile>): ModelPreset? {
-        val selected = current.compactionPresetId ?: return main
-        return profiles.firstNotNullOfOrNull { profile -> profile.models.firstOrNull { it.id == selected }?.let(profile::toPreset) }
+    private suspend fun compressionRun(state: ChatUiState, main: ModelPreset, turn: ChatRun): CompactionRun {
+        val current = repo.preferences.settings.first()
+        if (current.compactionPolicy != state.settings.compactionPolicy) throw SelectionChanged()
+        val preset = main.copy(reasoningLevel = state.activeReasoningLevel)
+        val profiles = repo.getProviderProfiles()
+        val owner = repo.getConversation(turn.id) ?: throw SelectionChanged()
+        val latest = owner.resolvePreset(profiles.flatMap { it.toPresets() }, current.defaultPresetId)
+            ?.copy(reasoningLevel = owner.reasoningLevel)
+        if (latest != preset || current.summaryPreset(preset, profiles) != current.summaryPreset(preset, state.providerProfiles))
+            throw SelectionChanged()
+        return compressionRun(turn, current, preset, profiles)
     }
 
     private fun compressionRun(turn: ChatRun, current: AppSettings, main: ModelPreset, profiles: List<ProviderProfile>): CompactionRun {
-        val preset = summaryPreset(current, main, profiles)
+        val preset = current.summaryPreset(main, profiles)
         turn.summaryPreset = preset
         return compactor.newRun(current.autoCompactPercent, preset, repo::recordRequestLog) { active ->
             turn.compacting.value = active
@@ -1371,7 +1399,7 @@ class LocalChat(
                             }
                             val env = environments.forStoredTurn(owner, null)
                             try {
-                                val summary = summaryPreset(current, preset.copy(reasoningLevel = assistant.reasoningLevel), profiles)
+                                val summary = current.summaryPreset(preset.copy(reasoningLevel = assistant.reasoningLevel), profiles)
                                 val actual = delegationExecution(preset, summary, assistant.reasoningLevel, assistant.approvalMode, env, current)
                                 val storedMcp = repo.observeMcpServers().first().filter { it.enabled }.sortedBy { it.id }
                                 if (actual != pending.execution || storedMcp != actual.mcp) {
@@ -1470,7 +1498,7 @@ class LocalChat(
                 }
                 val currentAttachments = baseHistory.lastOrNull()?.takeIf { it.role == MessageRole.USER }?.attachments.orEmpty()
                 val toolRegistry = toolsFor(preset, env, conversationImages, runSettings, persona, turn, snapshots, approvalMode,
-                    currentAttachments = currentAttachments)
+                    currentAttachments = currentAttachments, regenerating = regenerationHistory != null)
                 scheduled?.report?.let(toolRegistry::register)
                 val systemPrompt = promptFor(baseHistory, preset, env, runSettings, persona, toolRegistry.definitions(), turn)
                 val history = if (prelude.isNotEmpty()) {
@@ -1509,12 +1537,18 @@ class LocalChat(
 
                 val checkpoints = launch {
                     var lastSave = 0L
+                    var savedDraft: String? = null
                     streamingMessage.collectLatest { part ->
-                        if (part == null || !part.isStreaming || part.expression != null || part.content.isBlank()) return@collectLatest
-                        delay((lastSave + 350L - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                        if (part == null || !part.isStreaming || part.expression != null) return@collectLatest
+                        val withdrawn = part.content.isBlank()
+                        if (withdrawn && savedDraft != part.id) return@collectLatest
+                        if (!withdrawn) delay((lastSave + 350L - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
                         try {
-                            withContext(NonCancellable) { repo.checkpointReply(conversationId, part) }
-                            lastSave = android.os.SystemClock.elapsedRealtime()
+                            withContext(NonCancellable) {
+                                repo.checkpointReply(conversationId, part)
+                                savedDraft = part.id.takeUnless { withdrawn }
+                                lastSave = android.os.SystemClock.elapsedRealtime()
+                            }
                         } catch (e: CancellationException) { throw e }
                         catch (e: Exception) { editor(turn.id).error = "无法暂存回复，请检查可用空间。" }
                     }
@@ -1531,6 +1565,7 @@ class LocalChat(
                         conversationId = conversationId,
                         reasoningLevel = reasoningLevel,
                         contextRevisions = if (scheduled == null && turn.delegation == null) env.contextRevisions() else null,
+                        awaitingDelegations = { turn.awaitHandoffs.isNotEmpty() },
                         beforeRequest = { request ->
                             if (scheduled != null && scheduled.shouldYield(request.messages, toolRegistry.hasPendingWork)) {
                                 if (request.messages.any { it.role == MessageRole.TOOL && !it.canResumeTask() }) {
@@ -1600,7 +1635,7 @@ class LocalChat(
                                     // start independent work on behalf of a caller cancelled during that write.
                                     val operation = currentCoroutineContext().job
                                     withContext(NonCancellable) {
-                                        check(repo.appendMessage(conversationId, event.message, turn.handoff?.item))
+                                        check(repo.appendMessage(conversationId, event.message, turn.handoff?.item, event.reviewedMedia))
                                         snapshots.receiptStored(event.message.attachments)
                                         turn.handoff?.let { handoff ->
                                             // The issuer may have changed its name since this turn's prompt was built.
@@ -1615,7 +1650,11 @@ class LocalChat(
                                             turn.handoff = null
                                         }
                                     }
-                                    plan.onToolFinished(event)
+                                    val acceptedPlan = plan.onToolFinished(event)
+                                    if (acceptedPlan?.handedBack == true && turn.awaitHandoffs.isNotEmpty()) {
+                                        turn.awaitHandoffs.clear()
+                                        publishContinuations()
+                                    }
                                     conversationImages.addAll(event.message.attachments.filter { it.kind == AttachmentKind.IMAGE })
                                 }
 
@@ -1625,6 +1664,9 @@ class LocalChat(
                             }
                         },
                     )
+                    val outcome = produced.latestTaskPlan()
+                    val awaitingPeers = outcome?.needsReview == true
+                    if (awaitingPeers && turn.awaitHandoffs.isEmpty()) throw com.henry.dalapp.agent.UnfinishedGoal()
                     val producedReceipts = ToolReceipts(produced)
                     val spoken = produced.lastOrNull { it.role == MessageRole.ASSISTANT }
                     repo.completeRun(conversationId)
@@ -1640,11 +1682,12 @@ class LocalChat(
                             val uncertain = produced.any { it.toolStatus == com.henry.dalapp.agent.ToolOutcomeStatus.UNCONFIRMED }
                             when {
                                 uncertain -> endHandoff(item, DelegationStatus.INTERRUPTED, "有操作未收到回执，请核对结果。")
+                                outcome?.handedBack == true -> endHandoff(item, DelegationStatus.FAILED, checkNotNull(outcome.reason))
                                 answer.isBlank() && images.isEmpty() -> endHandoff(item, DelegationStatus.FAILED, "未收到文字结论，请查看 ${item.targetName} 的通讯记录。")
                                 else -> endHandoff(item, DelegationStatus.SUCCEEDED, answer, images)
                             }
                         }
-                        if (turn.delegation == null) {
+                        if (turn.delegation == null && !awaitingPeers) {
                             // The completion card must use admission after the run/owner slots are released.
                             val publish = { alerts.localCompleted(conversationId, runId) }
                             turn.job?.invokeOnCompletion { scope.launch { publish() } } ?: publish()
@@ -1680,7 +1723,7 @@ class LocalChat(
                 throw e
             } catch (e: Exception) {
                 val unfinished = e as? com.henry.dalapp.agent.IncompleteToolWork
-                if (unfinished != null) streamingMessage.value = null
+                if (unfinished != null || e is com.henry.dalapp.agent.UnfinishedGoal) streamingMessage.value = null
                 val uncertain = unfinished?.unconfirmed == true
                 turn.delegation?.let {
                     if (uncertain) endHandoff(it, DelegationStatus.INTERRUPTED, "有操作未收到回执，请核对结果。")
@@ -1721,6 +1764,7 @@ class LocalChat(
         val detail = when {
             error is com.henry.dalapp.agent.ExpressionProblem -> error.detail
             error is com.henry.dalapp.agent.IncompleteToolWork -> error.detail
+            error is com.henry.dalapp.agent.UnfinishedGoal -> error.detail
             error is CompactionFailure -> error.reason
             error is com.henry.dalapp.agent.ModelInputTooLarge -> error.message.orEmpty()
             error is DalappRepository.HistoryChanged -> "压缩期间对话有变化，已停止回复。请核对后重试。"
@@ -1775,20 +1819,20 @@ class LocalChat(
     fun setCompactPercent(percent: Int) {
         scope.launch {
             try { repo.preferences.update { it.copy(autoCompactPercent = ContextBudget.validThreshold(percent)) } }
-            catch (e: java.io.IOException) { messages.error("未能保存自动压缩设置。") }
+            catch (e: java.io.IOException) { messages.toast(application.getString(R.string.context_auto_save_failed)) }
         }
     }
 
     fun setCompactionPreset(id: String?) {
         scope.launch {
             try { repo.preferences.update { it.copy(compactionPresetId = id) } }
-            catch (e: java.io.IOException) { messages.error("未能保存压缩模型设置。") }
+            catch (e: java.io.IOException) { messages.toast(application.getString(R.string.context_model_save_failed)) }
         }
     }
 
-    fun compactCurrentConversation() {
-        val state = currentState() ?: return
+    fun compactCurrentConversation(state: ChatUiState) {
         val convId = state.currentConversation?.id ?: return
+        if (convId != activeConvId.value) return
         val preset = state.activePreset ?: return messages.error("请先在「设置 → 模型服务」中添加模型。")
         if (state.currentConversation?.isAssistant != true || busy(convId)) return
         val release = generation.tryAcquireChatOperation(convId) ?: return messages.toast("另一项操作还在进行，请稍后再压缩。")

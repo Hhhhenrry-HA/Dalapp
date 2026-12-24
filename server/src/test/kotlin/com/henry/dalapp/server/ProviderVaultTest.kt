@@ -39,6 +39,23 @@ class ProviderVaultTest {
         assertFilesDoNotContainSecret(root)
     }
 
+    @Test fun `an offline restart preserves a model selection without a grant and never treats it as follow chat`() {
+        val root = folder.newFolder().toPath()
+        val selection = com.henry.dalapp.host.HostCompaction(80, secret)
+        ServerStore(root).use { store ->
+            val sharing = ServerSharing(store)
+            val save = com.henry.dalapp.host.HostRequest(com.henry.dalapp.host.HOST_COMPACTION_POLICY,
+                revision = 5, compaction = selection)
+            assertTrue(sharing.sync(save).ok)
+            assertFilesDoNotContainSecret(root)
+        }
+        ServerStore(root).use { store ->
+            val restored = store.config()
+            assertEquals(Revision(5, selection), restored.policy)
+            assertNull(restored.summaryPreset(com.henry.dalapp.agent.ModelPreset(name = "main", model = "answer")))
+        }
+    }
+
     @Test fun `missing or wrong key cannot overwrite credentials in a running or restarted daemon`() {
         val root = folder.newFolder().toPath()
         val path = root.resolve(ProviderVault.KEY_FILE)

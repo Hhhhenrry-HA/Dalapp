@@ -1,5 +1,8 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.storage.compactionPolicy
+import com.henry.dalapp.storage.summaryPreset
+
 import com.henry.dalapp.designsystem.R as DesignR
 
 import com.henry.dalapp.ui.chat.ChatNotice
@@ -84,9 +87,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.Role
 import androidx.compose.runtime.key
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -156,9 +157,8 @@ fun ChatScreen(
     onSetReasoningLevel: (ReasoningLevel) -> Unit,
     onSetApprovalMode: (ApprovalMode) -> Unit,
     onResolveApproval: (PendingApproval, Boolean) -> Unit,
-    onCompactContext: () -> Unit,
-    onChooseThreshold: (Int) -> Unit,
-    onChooseCompactionPreset: (String?) -> Unit,
+    onCompactContext: (ChatUiState) -> Unit,
+    onOpenCompactionSettings: () -> Unit,
     onRegenerateHere: (String, String) -> Unit,
     speech: ChatSpeech,
     onOpenSpeech: () -> Unit,
@@ -210,20 +210,8 @@ fun ChatScreen(
     val contextUsage = state.contextUsage.withDraft(draftCost, emptyHistory = state.ready && !state.isGenerating &&
         state.messages.isEmpty() && draft.text.isBlank() && draft.attachments.isEmpty())
     val contextLimit = activePreset?.let(ContextBudget::inputLimit) ?: 0
-    val autoPercent = state.settings.autoCompactPercent
-    val contextTrigger = if (autoPercent == ContextBudget.OFF) null else activePreset?.let { ContextBudget.trigger(it, autoPercent) }
-    val compactionProfiles = remember(state.providerProfiles) {
-        state.providerProfiles.mapNotNull { profile ->
-            val configured = profile.models.filter { it.modelId.isNotBlank() }
-            if (configured.isEmpty()) null else profile.copy(models = configured)
-        }
-    }
-    val compactionPresetId = state.settings.compactionPresetId
-    val separatePreset = remember(compactionProfiles, compactionPresetId) {
-        compactionProfiles.firstNotNullOfOrNull { profile ->
-            profile.models.firstOrNull { it.id == compactionPresetId }?.let(profile::toPreset)
-        }
-    }
+    val policy = state.settings.compactionPolicy
+    val contextTrigger = activePreset?.let(policy::trigger)
     val canDelete = isAssistant && !state.isGenerating && !state.saving && !state.isCompacting
     val canSubmit = canDelete && !scheduledElsewhere && state.activePreset != null
     val referenceProduct: ((String) -> Unit)? = if (canSubmit && draft.owner == conversation.id && !draft.saving) draft::insert else null
@@ -287,7 +275,11 @@ fun ChatScreen(
     }
 
     val draftCommitted = rememberDraftCommitted(state.messages, state.streamingMessage?.id)
-    val timeline = rememberTranscript(state.messages, state.streamingMessage.takeUnless { draftCommitted })
+    val replyDraft = state.streamingMessage.takeUnless { draftCommitted }
+    val retry = state.retry?.takeIf {
+        replyDraft?.isStreaming == true && replyDraft.toolCalls.isEmpty() && replyDraft.thoughts.isEmpty()
+    }
+    val timeline = rememberTranscript(state.messages, replyDraft, isolateDraft = retry != null)
     val displayMessages = timeline.rows
     val delegationSnapshot = remember(conversation.id, state.delegations, state.activities) {
         DelegationSnapshot(conversation.id, state.delegations, state.activities)
@@ -407,9 +399,8 @@ fun ChatScreen(
                                       label = "jumpHighlight",
                                   )
                                   Box(Modifier.background(highlightColor, RoundedCornerShape(16.dp))) {
-                                    val activity = remember(timeline.activityKey(msg.id), msg.id, state.isGenerating, state.runningTools, state.pendingApproval) {
-                                        timeline.activity(msg, state.isGenerating, state.runningTools, state.pendingApproval?.call?.wireId())
-                                    }
+                                    val activity = timeline.rememberActivity(msg, state.isGenerating, state.runningTools,
+                                        state.pendingApproval?.call?.wireId())
                                     val prelude = timeline.prelude(msg)
                                     ConversationIdentity(
                                         own = msg.role == MessageRole.USER && msg.delegationSource == null,
@@ -458,10 +449,13 @@ fun ChatScreen(
                                             AssistantBlock(
                                             message = msg,
                                             deliveredBody = timeline.deliveredBody(msg),
-                                            retry = state.retry.takeIf { msg.isStreaming },
+                                            retry = retry.takeIf { msg.id == replyDraft?.id },
                                             toolContent = {
                                                 val projected = remember(activity) { DelegationActivity(activity) }
-                                                projected.otherTools?.let { ToolActivityBar(it, saveImage, state.workspaceStatus?.rootPath, referenceProduct) }
+                                                projected.otherTools?.let {
+                                                    ToolActivityBar(it, saveImage, state.workspaceStatus?.rootPath, referenceProduct,
+                                                        pendingThought = timeline.pendingThought(msg.id))
+                                                }
                                                 if (projected.cards.isNotEmpty() && projected.otherTools != null) Spacer(Modifier.height(8.dp))
                                                 DelegationCards(projected.cards, delegationSnapshot,
                                                     onOpenRecipient = { id -> leaveEditing(); onOpenConversation(id) }, onSaveImage = saveImage)
@@ -619,10 +613,9 @@ fun ChatScreen(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         )
-        val busy = state.isCompacting || state.isGenerating
         ModalBottomSheet(sheetState = contextSheet, onDismissRequest = closePanel) {
             BackHandler(enabled = contextPage != ContextPage.MAIN) {
-                contextPage = if (contextPage == ContextPage.SUMMARY_MODEL) ContextPage.SETTINGS else ContextPage.MAIN
+                contextPage = ContextPage.MAIN
             }
             when (contextPage) {
                 ContextPage.CHAT_MODEL -> ModelPickerSheet(
@@ -635,33 +628,6 @@ fun ChatScreen(
                     onManagePresets = { closePanel(); onOpenPresets() },
                     onBack = { contextPage = ContextPage.MAIN },
                 )
-                ContextPage.SUMMARY_MODEL -> ModelPickerSheet(
-                    profiles = compactionProfiles,
-                    activePreset = separatePreset,
-                    onSelectPreset = {
-                        onChooseCompactionPreset(it.id)
-                        contextPage = ContextPage.SETTINGS
-                    },
-                    onManagePresets = { closePanel(); onOpenPresets() },
-                    onFollowChat = {
-                        onChooseCompactionPreset(null)
-                        contextPage = ContextPage.SETTINGS
-                    },
-                    followsChatModel = compactionPresetId == null,
-                    onBack = { contextPage = ContextPage.SETTINGS },
-                )
-                ContextPage.SETTINGS -> CompactionSettingsPage(
-                    autoPercent = autoPercent,
-                    onChooseThreshold = onChooseThreshold,
-                    summaryModel = when {
-                        compactionPresetId == null -> stringResource(R.string.context_follow_chat)
-                        separatePreset == null -> stringResource(R.string.context_model_missing)
-                        else -> modelLabel(separatePreset.name, separatePreset.providerName)
-                    },
-                    onChooseModel = { contextPage = ContextPage.SUMMARY_MODEL },
-                    enabled = !busy,
-                    onBack = { contextPage = ContextPage.MAIN },
-                )
                 ContextPage.MAIN -> {
                     val hasEarlierTurns = remember(state.messages) {
                         val history = HistoryProjector.activeSlice(state.messages)
@@ -669,7 +635,7 @@ fun ChatScreen(
                     }
                     val tail = state.messages.lastOrNull()?.id.orEmpty()
                     val chatModel = state.activePreset
-                    val summary = if (compactionPresetId == null) chatModel else separatePreset
+                    val summary = activePreset?.let { state.settings.summaryPreset(it, state.providerProfiles) }
                     ContextSheetContent(
                         model = ChatModelControl(
                             label = chatModel?.let { modelLabel(it.name, it.providerName) },
@@ -682,12 +648,16 @@ fun ChatScreen(
                         trigger = contextTrigger,
                         cache = state.committedUsage.cache?.total,
                         canCompact = canSubmit && hasEarlierTurns,
-                        compactModel = summary?.let { modelLabel(it.name, it.providerName) },
+                        compactModel = summary?.takeIf { it.model.isNotBlank() }?.let { modelLabel(it.name, it.providerName) },
+                        compactModelKey = Triple(conversation.id, policy, summary),
+                        compactionProblem = if (policy.modelId != null && summary == null)
+                            stringResource(R.string.context_model_missing) else null,
                         isCompacting = state.isCompacting,
                         isGenerating = state.isGenerating,
-                        onCompact = onCompactContext,
+                        onCompact = { onCompactContext(state) },
                         onStop = onStop,
-                        onCompactionSettings = { contextPage = ContextPage.SETTINGS },
+                        compactionSettingsSummary = compactionSettingsSummary(state.settings, state.providerProfiles),
+                        onCompactionSettings = { closePanel(); onOpenCompactionSettings() },
                         clear = if (!isAssistant) null else ClearHistoryAction(conversation.id, conversation.title, tail,
                             enabled = !state.saving && !draft.saving && !scheduledElsewhere) {
                             closePanel()
@@ -782,30 +752,6 @@ internal fun MessageChangeDialogs(
     }
 }
 
-/** Keep the name and its short status together, reserving room for both at large font scales. */
-@Composable
-internal fun ChatHeading(
-    title: String,
-    status: String,
-    modifier: Modifier,
-    actionLabel: String,
-    onClick: (() -> Unit)?,
-) {
-    val action = if (onClick == null) Modifier else Modifier.clip(RoundedCornerShape(12.dp))
-        .clickable(role = Role.Button, onClickLabel = actionLabel, onClick = onClick)
-    BoxWithConstraints(modifier.heightIn(min = ChatTouchTarget).then(action), contentAlignment = Alignment.CenterStart) {
-        val statusLimit = maxWidth * 0.56f
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(title, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("·", color = MaterialTheme.colorScheme.outline, style = MaterialTheme.typography.labelMedium)
-            Text(status, Modifier.widthIn(max = statusLimit), style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
-}
-
 @Composable
 internal fun FloatingTopBar(
     onCommunications: (() -> Unit)?,
@@ -826,19 +772,19 @@ internal fun FloatingTopBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ChatBackButton(onBack, unreadElsewhere, ChatTouchTarget)
-        if (assistant) {
-            ChatHeading(title, stringResource(presence.label), Modifier.weight(1f),
-                stringResource(R.string.chat_profile), assistantActions.onProfile)
-        } else Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (activity != null) AssistantWorkStatus(activity, maxLines = if (compact) 1 else 2)
-            else Text(stringResource(R.string.task_journal_caption), style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
         if (assistant) key(assistantKey) {
+            AssistantChatHeading(title, presence, Modifier.weight(1f), assistantActions.onProfile)
             AssistantTopBarRight(ChatTouchTarget, onWorkspaceClick, onCommunications, assistantActions)
-        } else Spacer(Modifier.size(ChatTouchTarget))
+        } else {
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (activity != null) AssistantWorkStatus(activity, maxLines = if (compact) 1 else 2)
+                else Text(stringResource(R.string.task_journal_caption), style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Spacer(Modifier.size(ChatTouchTarget))
+        }
     }
 }
 
@@ -1002,12 +948,8 @@ internal fun AssistantMessageBody(
             ) {
                 MarkdownText(markdown = effectiveText)
             }
-        } else if (streaming && message.thoughts.isEmpty() && message.toolCalls.isEmpty()) {
-            if (retry == null) GeneratingIndicator()
         }
-        if (streaming && retry != null && message.toolCalls.isEmpty() && message.thoughts.isEmpty()) {
-            RetryIndicator(retry, hasText = message.content.isNotBlank())
-        }
+        if (retry != null) RetryIndicator(retry, hasText = message.content.isNotBlank())
     }
 }
 
@@ -1352,11 +1294,10 @@ private fun ProfileChangeReview(change: ProfileChange) {
     }
 }
 
-/** Pages of the chat panel sheet. Model pickers return to the page that opened them. */
-private enum class ContextPage { MAIN, CHAT_MODEL, SETTINGS, SUMMARY_MODEL }
+private enum class ContextPage { MAIN, CHAT_MODEL }
 
 @Composable
-private fun ModelPickerSheet(
+internal fun ModelPickerSheet(
     profiles: List<ProviderProfile>,
     activePreset: ModelPreset?,
     onSelectPreset: (ModelPreset) -> Unit,

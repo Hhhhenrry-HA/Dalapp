@@ -95,7 +95,7 @@ class GroupChat internal constructor(
     private val importer: AttachmentImporter,
     private val draftInbox: SystemDraftInbox,
     private val local: suspend (GroupInput, PendingGroupRun, ApprovalRequester, () -> Unit, (Boolean) -> Unit) -> GroupOutput,
-    private val localContext: suspend (GroupTurn, Boolean) -> com.henry.dalapp.host.HostContext,
+    private val localContext: suspend (GroupTurn, GroupCompaction?) -> GroupMemberContext,
     private val onReplyCommitted: (String, GroupEvent) -> Unit,
 ) {
     private val store = repo.groups
@@ -394,13 +394,14 @@ class GroupChat internal constructor(
 
     internal suspend fun loadMemberContext(thread: GroupThread, member: GroupMember, allowRemote: Boolean): GroupMemberContext? {
         if (!allowRemote && HostedId.parse(member.id) != null) return null
-        return inspect(thread, member, compact = false)
+        return inspect(thread, member, null)
     }
 
-    internal suspend fun compactMemberContext(thread: GroupThread, member: GroupMember): GroupMemberContext? =
-        scope.async { inspect(thread, member, compact = true) }.await()
+    internal suspend fun compactMemberContext(thread: GroupThread, member: GroupMember, target: GroupCompaction): GroupMemberContext? =
+        scope.async { inspect(thread, member, target) }.await()
 
-    private suspend fun inspect(thread: GroupThread, member: GroupMember, compact: Boolean): GroupMemberContext? {
+    private suspend fun inspect(thread: GroupThread, member: GroupMember, target: GroupCompaction?): GroupMemberContext? {
+        val compact = target != null
         val id = thread.id
         val owner = "group:$id"
         if (id in editing || id in lanes || id in sending || (compact && composers[id]?.importing == true) ||
@@ -418,10 +419,10 @@ class GroupChat internal constructor(
             if (store.get(id)?.events?.lastOrNull()?.id != thread.events.last().id) throw GroupIssue("群记录已变化，请刷新。")
             suspend fun read() = withContext(Dispatchers.Default) {
                 val key = HostedId.parse(member.id)
-                if (key == null) localContext(GroupTurn.idle(thread, member.id, remote = false), compact)
-                else remote.context(thread, key, compact)
+                if (key == null) localContext(GroupTurn.idle(thread, member.id, remote = false), target)
+                else remote.context(thread, key, target)
             }
-            val value = if (!compact) read() else {
+            return if (!compact) read() else {
                 var task: Job? = null
                 host.run(GenerationProgress(owner, GenerationPhase.COMPACTING), requestStop = {
                     stopped = true
@@ -434,8 +435,6 @@ class GroupChat internal constructor(
                     }
                 }
             }
-            return GroupMemberContext(value.estimate, value.limit, value.trigger, value.lastInput, value.reported,
-                value.canCompact, value.summary, cache = value.cache, compactions = value.compactions)
         } catch (e: GenerationStopped) {
             currentCoroutineContext().ensureActive()
             return null
@@ -729,8 +728,13 @@ class GroupChat internal constructor(
             val servers = inputs.mapNotNull { HostedId.parse(it.memberId)?.server }.groupingBy { it }.eachCount()
             runGroupRound(inputs, { input, e ->
                 val name = roster.getValue(input.memberId).name
-                val reason = (e as? GroupIssue)?.reason ?: (e as? com.henry.dalapp.agent.ExpressionProblem)?.detail
-                    ?: "未能完成回复，请检查这位成员的模型和权限。"
+                val reason = when (e) {
+                    is GroupIssue -> e.reason
+                    is com.henry.dalapp.agent.ExpressionProblem -> e.detail
+                    is com.henry.dalapp.agent.UnfinishedGoal -> e.detail
+                    is com.henry.dalapp.agent.IncompleteToolWork -> e.detail
+                    else -> "未能完成回复，请检查这位成员的模型和权限。"
+                }
                 change(id) { it.copy(error = listOfNotNull(it.error, "$name：$reason").joinToString("\n")) }
             }) { input ->
                 val member = input.memberId

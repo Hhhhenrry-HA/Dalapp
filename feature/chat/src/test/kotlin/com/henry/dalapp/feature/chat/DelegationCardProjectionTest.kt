@@ -109,7 +109,7 @@ class DelegationCardProjectionTest {
         fun report(run: ChatRun, steps: String) {
             run.plan.onToolFinished(AgentRunEvent.ToolFinished(AgentMessage(role = MessageRole.TOOL,
                 toolName = TASK_PLAN_TOOL_NAME, toolCallId = "plan", toolStatus = ToolOutcomeStatus.SUCCEEDED,
-                content = """{"steps":[$steps]}""")))
+                content = """{"goal":"${run.delegation!!.title}","steps":[$steps]}""")))
         }
         assertNull(cards().progress(researchCard))
         report(work, """{"title":"one","status":"completed"},{"title":"two","status":"in_progress"}""")

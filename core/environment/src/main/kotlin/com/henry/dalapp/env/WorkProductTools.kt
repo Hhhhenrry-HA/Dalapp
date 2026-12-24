@@ -45,7 +45,7 @@ internal class WorkProductTools(
     }
 
     private inner class ProductTool(override val definition: ToolDefinition) : AgentTool {
-        override val requiresSettledWork get() = definition.name == ToolNames.PRESENT
+        override val deliversResult get() = definition.name == ToolNames.PRESENT
         override fun workspaceFor(arguments: JsonObject) = target
         override suspend fun execute(arguments: JsonObject) = prepare(arguments).invoke()
 

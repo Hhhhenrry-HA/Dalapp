@@ -59,6 +59,42 @@ class ScheduledTurnTest {
         assertTrue(evaluate(cleared.baseline, "matched", "build-12").shouldNotify(TaskNotice.ALL))
     }
 
+    @Test fun aCheckedGoalCannotLoseItsReviewOrHandoffAtTheWindowBoundary() {
+        for (status in listOf("active", "waiting", "blocked")) {
+            val task = turn(kind = TaskKind.ASSISTANT)
+            val reason = if (status == "active") null else "Missing region"
+            val receipt = planReceipt(status, reason)
+            val call = com.henry.dalapp.agent.ToolCall(checkNotNull(receipt.toolCallId), checkNotNull(receipt.toolName), receipt.content)
+            val batch = listOf(AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call)), receipt)
+            assertFalse(task.shouldYield(task.history + batch))
+            if (reason != null) {
+                task.complete(batch, "A closing reply")
+                assertEquals(RunStatus.FAILED, task.result?.status)
+                assertEquals(reason, task.result?.detail)
+                task.complete(batch + AgentMessage(role = MessageRole.TOOL, toolStatus = ToolOutcomeStatus.UNCONFIRMED), "")
+                assertEquals(RunStatus.INTERRUPTED, task.result?.status)
+            }
+        }
+    }
+
+    @Test fun aCheckedAssistantTaskNeedsAResultAndHandoffOverridesAnEarlierSuccess() = runBlocking {
+        val task = turn(kind = TaskKind.ASSISTANT)
+        fun batch(receipt: AgentMessage): List<AgentMessage> {
+            val call = com.henry.dalapp.agent.ToolCall(checkNotNull(receipt.toolCallId), checkNotNull(receipt.toolName), receipt.content)
+            return listOf(AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call)), receipt)
+        }
+        val completed = batch(planReceipt("completed"))
+        assertTrue(task.shouldYield(task.history + completed))
+        task.complete(completed, "Done")
+        assertEquals(RunStatus.FAILED, task.result?.status)
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, task.signal("completed"))
+        task.complete(completed, "Done")
+        assertEquals(RunStatus.SUCCEEDED, task.result?.status)
+        task.complete(completed + batch(planReceipt("blocked", "No access")), "Done")
+        assertEquals(RunStatus.FAILED, task.result?.status)
+        assertEquals("No access", task.result?.detail)
+    }
+
     @Test fun repairedFailureCanCompleteButAnUnknownSideEffectCannot() = runBlocking {
         val task = turn(kind = TaskKind.ASSISTANT)
         val failed = AgentMessage(role = MessageRole.TOOL, toolStatus = ToolOutcomeStatus.FAILED)

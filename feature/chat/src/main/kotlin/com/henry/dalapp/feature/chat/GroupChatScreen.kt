@@ -211,8 +211,7 @@ fun GroupChatScreen(
         Row(Modifier.fillMaxWidth().padding(vertical = chatHeaderPadding(availableHeight < 440.dp)),
             horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
             ChatBackButton({ leaveEditing(); onBack() }, unreadElsewhere)
-            ChatHeading(profile.title, stringResource(R.string.group_member_count, profile.members.size),
-                Modifier.weight(1f), stringResource(R.string.group_details)) { leaveEditing(); panel = "details" }
+            GroupChatHeading(profile.title, profile.members.size, Modifier.weight(1f)) { leaveEditing(); panel = "details" }
             GroupTopMenu(onSearch = { leaveEditing(); search = !search; if (!search) query = "" },
                 onDetails = { leaveEditing(); panel = "details" })
         }
@@ -313,7 +312,7 @@ fun GroupChatScreen(
                 GroupContextScreen(thread, stats, context, editable,
                     onBack = { panel = null },
                     onRefresh = { member -> scope.launch { context.refresh(groups, thread, member, allowRemote = true) } },
-                    onCompact = { member -> scope.launch { context.compact(groups, thread, member) } })
+                    onCompact = { member, target -> scope.launch { context.compact(groups, thread, member, target) } })
             }
             else -> BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding(),
                 contentAlignment = Alignment.TopCenter) {

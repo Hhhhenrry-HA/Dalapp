@@ -31,7 +31,7 @@ internal suspend fun translatePrivateMessage(
         if (assistant.modelId != req.modelId) return@supervisorScope error("STALE")
         val source = store.readHistory { translationSource(owner, messageId) } ?: return@supervisorScope error("NOT_FOUND")
         if (source.text.isBlank() || source.text.length > MAX_TRANSLATION_CHARS) return@supervisorScope error("INVALID")
-        val failure = sharing.admit(lease, assistant.modelId, grant) { _, model ->
+        val failure = sharing.admit(lease, assistant.modelId, grant, compression = ServerSharing.Compression.NONE) { _, model ->
             async(start = CoroutineStart.LAZY) {
                 val answer = withTimeoutOrNull(90_000) { turn.translate(owner, source.text, model) }
                 if (answer.isNullOrBlank() || answer.length > MAX_TRANSLATION_CHARS) return@async error("TRANSLATION_FAILED")

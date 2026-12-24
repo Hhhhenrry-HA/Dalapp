@@ -97,6 +97,60 @@ class ReplyVersionRepositoryTest {
     }
 
     @Test
+    fun reviewReleasesTheOriginalMediaOnlyInsideTheCurrentJournal() = runTest {
+        val question = user("audio")
+        val owner = saveQuestion(repo.ensureAssistant(), question)
+        val speech = ToolCall("voice", com.henry.dalapp.agent.GENERATE_SPEECH_TOOL, "{}")
+        val checkPlan = ToolCall("check", com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME,
+            """{"goal":"Record","steps":[{"title":"Record","status":"completed"}],"criteria":[{"title":"Complete","met":true}],"status":"completed"}""")
+        val original = answer("original")
+        for (regenerating in listOf(false, true)) {
+            if (regenerating) checkNotNull(repo.beginRegeneration(owner, question.id, original.id))
+            val file = repo.attachmentStore.fileFor("$regenerating.mp3").apply { writeBytes(byteArrayOf(1)) }
+            val voice = MessageAttachment(name = file.name, mimeType = "audio/mpeg", localPath = file.path, transcript = "Hello")
+            val held = AgentMessage(role = MessageRole.TOOL, toolCallId = speech.id, toolName = speech.name,
+                toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(voice.copy(awaitingReview = true)))
+            repo.commitReply(owner, answer("").copy(toolCalls = listOf(speech)))
+            repo.appendMessage(owner, held)
+            repo.commitReply(owner, answer("").copy(toolCalls = listOf(checkPlan)))
+            val checked = AgentMessage(role = MessageRole.TOOL, toolCallId = checkPlan.id, toolName = checkPlan.name,
+                toolStatus = ToolOutcomeStatus.SUCCEEDED, content = checkPlan.argumentsJson)
+            val ids = setOf(held.id)
+            assertTrue(runCatching { repo.appendMessage(owner, checked.copy(isError = true), reviewedMedia = ids) }.isFailure)
+            val head = if (regenerating) original.id else question.id
+            assertEquals(head, repo.observeChatPreviews().first().getValue(owner).id)
+            repo.appendMessage(owner, checked, reviewedMedia = ids)
+            val messages = if (regenerating) checkNotNull(repo.observeRegenerationDraft(owner).first()).messages else repo.getMessages(owner)
+            assertEquals(listOf(voice), messages.single { it.id == held.id }.attachments)
+            assertEquals(if (regenerating) original.id else held.id, repo.observeChatPreviews().first().getValue(owner).id)
+            if (regenerating) repo.finishRun(owner) else repo.commitReply(owner, original)
+        }
+        assertEquals(original, repo.getMessages(owner).last())
+    }
+
+    @Test
+    fun aToolReceiptAloneCannotPromoteAReplacement() = runTest {
+        val question = user("question")
+        val original = answer("original")
+        val id = saveQuestion(repo.ensureAssistant(), question)
+        repo.commitReply(id, original)
+        checkNotNull(repo.beginRegeneration(id, question.id, original.id))
+        val call = ToolCall("p", com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME,
+            """{"goal":"Review","steps":[{"title":"Read","status":"in_progress"}],"criteria":[{"title":"Read all","met":false}]}""")
+        val batch = answer("").copy(toolCalls = listOf(call))
+        val receipt = AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name,
+            toolStatus = ToolOutcomeStatus.SUCCEEDED, content = call.argumentsJson)
+        repo.commitReply(id, batch)
+        repo.appendMessage(id, receipt)
+        assertTrue(runCatching { repo.completeRun(id) }.exceptionOrNull() is IllegalStateException)
+        repo.finishRun(id)
+        assertEquals(listOf(question, original), repo.getMessages(id))
+        val interrupted = repo.observeReplyVersions(id).first().getValue(question.id).single()
+        assertTrue(interrupted.interrupted)
+        assertEquals(listOf(batch, receipt), interrupted.messages)
+    }
+
+    @Test
     fun interruptedCandidateRetainsReceiptsAndRecoversThePartialAtMostOnce() = runTest {
         val question = user("question")
         val current = answer("complete")

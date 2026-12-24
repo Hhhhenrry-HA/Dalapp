@@ -53,7 +53,9 @@ internal fun parseNodes(sourceId: String, input: String): NodeImportResult {
     return NodeImportResult(nodes, entries.size - nodes.size)
 }
 
-private fun importNode(sourceId: String, config: JsonObject): NetworkNode {
+internal fun defaultNodeName(server: String, port: Int) = "$server:$port".take(256)
+
+internal fun importNode(sourceId: String, config: JsonObject): NetworkNode {
     val type = requireNotNull(config["type"]?.jsonPrimitive?.content)
     require(type in protocols)
     fun present(field: String) = !config[field]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
@@ -67,7 +69,7 @@ private fun importNode(sourceId: String, config: JsonObject): NetworkNode {
     require(server.isNotBlank() && server.none { it.isWhitespace() || it in "/@?#" })
     val port = requireNotNull(config["port"]?.jsonPrimitive?.intOrNull)
     require(port in 1..65535)
-    val name = config["name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: "$server:$port"
+    val name = config["name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: defaultNodeName(server, port)
     require(config.toString().length <= MAX_LINE)
     val outbound = JsonObject((config - "name").toSortedMap())
     val digest = MessageDigest.getInstance("SHA-256").digest(outbound.toString().toByteArray())
@@ -151,7 +153,7 @@ private fun parseShare(text: String): JsonObject {
                 if (type == "vless") put("tls", params["security"] in setOf("tls", "reality"))
                 if (params["security"] == "reality") {
                     putJsonObject("reality-opts") {
-                        put("public-key", requireNotNull(params["pbk"]))
+                        put("public-key", requireNotNull(params["pbk"]?.takeIf { it.isNotBlank() }))
                         put("short-id", params["sid"].orEmpty())
                     }
                     if (params["fp"] == null) put("client-fingerprint", "chrome")

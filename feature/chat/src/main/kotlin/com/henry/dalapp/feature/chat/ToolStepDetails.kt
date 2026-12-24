@@ -96,12 +96,16 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
     val partial = rememberPartialWebFetch(step)
     val place = rememberToolPlace(step)
     val action = toolAction(step.name, place.memory)
+    val recordedPlan = remember(step.receipt) { step.receipt?.let(com.henry.dalapp.agent.TaskPlanTool::fromReceipt) }
     var raw by remember(step.call?.id, step.receipt?.id) { mutableStateOf(false) }
     val sheet = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
         Column(Modifier.padding(horizontal = 20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (partial == null) {
+                if (!raw && recordedPlan != null) {
+                    Text(action, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    PlanStatusIcon(recordedPlan.status)
+                } else if (partial == null) {
                     Text(stringResource(R.string.tool_action_status, action, step.status.label()),
                         Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 } else {
@@ -123,7 +127,7 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
                 }
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (raw || (!isFileTool(step.name) && !isProductTool(step.name) && !com.henry.dalapp.agent.isMcpTool(step.name))) {
+                        if (raw || (recordedPlan == null && !isFileTool(step.name) && !isProductTool(step.name) && !com.henry.dalapp.agent.isMcpTool(step.name))) {
                             SelectionContainer(Modifier.weight(1f)) {
                                 Text(step.name, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                             }
@@ -133,14 +137,18 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
                         }
                     }
                 }
-                step.call?.let {
-                    item { DetailSection(stringResource(R.string.tool_arguments), it.argumentsJson, raw, web, step.name, result = false) }
-                }
-                step.receipt?.let {
-                    if (!raw && step.name in setOf(ToolNames.READ_IMAGE, ToolNames.READ_OFFICE) && it.attachments.isNotEmpty()) {
-                        item { ChatAttachments(it.attachments) }
+                if (recordedPlan != null && !raw) {
+                    item { SelectionContainer { TaskPlanDetails(recordedPlan, Modifier.fillMaxWidth()) } }
+                } else {
+                    step.call?.let {
+                        item { DetailSection(stringResource(R.string.tool_arguments), it.argumentsJson, raw, web, step.name, result = false) }
                     }
-                    item { DetailSection(stringResource(R.string.tool_result), it.content, raw, web, step.name, result = true) }
+                    step.receipt?.let {
+                        if (!raw && step.name in setOf(ToolNames.READ_IMAGE, ToolNames.READ_OFFICE) && it.attachments.isNotEmpty()) {
+                            item { ChatAttachments(it.attachments) }
+                        }
+                        item { DetailSection(stringResource(R.string.tool_result), it.content, raw, web, step.name, result = true) }
+                    }
                 }
             }
         }

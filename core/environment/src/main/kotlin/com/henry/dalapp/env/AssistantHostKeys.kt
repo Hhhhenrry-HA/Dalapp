@@ -3,6 +3,11 @@ package com.henry.dalapp.env
 import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.ProxyHTTP
+import com.jcraft.jsch.SocketFactory
+import com.henry.dalapp.network.NetworkRoute
+import java.net.InetSocketAddress
+import java.net.Socket
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import java.security.MessageDigest
@@ -28,10 +33,35 @@ internal class AssistantHostKeys(jsch: JSch, private val expected: String?) : Ho
     }
 }
 
-internal fun com.jcraft.jsch.Session.useNetworkRoute(host: String): java.net.InetSocketAddress? =
-    com.henry.dalapp.network.NetworkRoute.overrideFor(host)?.also { address ->
-        setProxy(com.jcraft.jsch.ProxyHTTP(address.hostString, address.port))
+internal fun com.jcraft.jsch.Session.useNetworkRoute(host: String): InetSocketAddress? =
+    NetworkRoute.overrideFor(host)?.also { address -> setProxy(SshGatewayProxy(address)) }
+
+/** The original host remains in the JSch session and host-key check. Only CONNECT uses authority syntax. */
+internal class SshGatewayProxy(private val gateway: InetSocketAddress) : ProxyHTTP(gateway.hostString, gateway.port) {
+    override fun connect(socketFactory: SocketFactory?, host: String, port: Int, timeout: Int) {
+        if (NetworkRoute.overrideFor(host) != gateway || host.any { it.isISOControl() || it.isWhitespace() }) {
+            throw java.io.IOException("Invalid or changed SSH route")
+        }
+        val literal = host.removeSurrounding("[", "]")
+        val authorityHost = if (':' in literal) "[$literal]" else host
+        val factory = socketFactory ?: object : SocketFactory {
+            override fun createSocket(host: String, port: Int): Socket = Socket(java.net.Proxy.NO_PROXY).also { socket ->
+                try { socket.connect(gateway, timeout) } catch (failure: Exception) { socket.close(); throw failure }
+            }
+            override fun getInputStream(socket: Socket) = socket.getInputStream()
+            override fun getOutputStream(socket: Socket) = socket.getOutputStream()
+        }
+        try {
+            super.connect(factory, authorityHost, port, NetworkRoute.gatewayHandshakeTimeout(gateway, host, timeout))
+            // JSch uses this socket immediately for key exchange; do not retain the CONNECT margin.
+            if (timeout > 0) getSocket().soTimeout = timeout
+            if (NetworkRoute.overrideFor(host) != gateway) throw java.io.IOException("SSH route changed")
+        } catch (failure: Exception) {
+            close()
+            throw failure
+        }
     }
+}
 
 /** Explicit enrollment only. Never reuse a login session or supply a password or private key. */
 internal suspend fun probeHostKey(host: String, port: Int): String = runInterruptible(Dispatchers.IO) {

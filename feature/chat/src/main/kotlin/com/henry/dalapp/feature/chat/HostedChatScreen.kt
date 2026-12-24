@@ -36,9 +36,12 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.storage.HostedModel
+import com.henry.dalapp.storage.summaryModel
 import com.henry.dalapp.host.HostHistoryRequest
 import com.henry.dalapp.host.HostHistoryActions
+import com.henry.dalapp.host.HostCompaction
 import com.henry.dalapp.host.HostContext
+import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.host.HOST_CONTEXT_ACTION
 import com.henry.dalapp.host.HOST_COMPACT_ACTION
 import com.henry.dalapp.host.effectiveReasoning
@@ -79,6 +82,8 @@ fun HostedChatScreen(
     target: HostedId,
     onBack: () -> Unit,
     onOpenProviders: () -> Unit,
+    compactionSettings: AppSettings,
+    onOpenCompactionSettings: () -> Unit,
     onSearch: () -> Unit,
     onWorkspace: () -> Unit, onSkills: () -> Unit, onSpeech: () -> Unit,
     onDeleted: () -> Unit,
@@ -124,12 +129,16 @@ fun HostedChatScreen(
     }
     LaunchedEffect(session, lifecycle) { lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { session.observe() } }
     val models = remember(device, profiles) { device.models(profiles) }
+    val expectedCompaction = remember(device, profiles, compactionSettings.compactionPresetId, compactionSettings.autoCompactPercent) {
+        device.compactionPolicy(compactionSettings, profiles)
+    }
+    val settingsSummary = compactionSettingsSummary(compactionSettings, profiles)
     val media: ChatMediaLoader = remember(session) { session::mediaFile }
     CompositionLocalProvider(LocalHostedMedia provides media) {
         FriendPhotoHost(target.key, listOfNotNull(device.friendPhotoTarget(target)), fleet = fleet) {
             HostedContent(session, device, models, onBack, onOpenProviders, onSearch, onOpenRecipient, speech, onWorkspace,
                 onSkills, onSpeech, systemDraft, onSystemDraftConsumed, unreadElsewhere, onReadThrough, onProfile,
-                initialMessageId != null, taskReceipt)
+                initialMessageId != null, taskReceipt, expectedCompaction, settingsSummary, onOpenCompactionSettings)
         }
     }
 }
@@ -173,9 +182,13 @@ private class HostedSession(
     private val onRetired: (HostedSession) -> Unit,
 ) {
     private var readJob: Job? = null
-    private var compactionId: String? = null
-    var compactionResult by mutableStateOf<HostRun?>(null)
-        private set
+    private var trackedRun: HostedPending? = null
+    private var finishedOperation by mutableStateOf<Pair<HostedPending, HostRun>?>(null)
+    val operationResult: HostRun? get() {
+        val (operation, result) = finishedOperation ?: return null
+        if (operation.command == HostedCommand.COMPACT) return result
+        return result.takeIf { verified && pages.retainsFailedRegeneration(operation.req, result) }
+    }
     private var readGeneration = 0L
     private var needsLatest = true
     private val wake = Channel<Unit>(Channel.CONFLATED)
@@ -381,13 +394,18 @@ private class HostedSession(
                 connectionIssue = null
                 verified = true
                 if (waiting != null && pending === waiting) reconcile(waiting, outcome, confirmed)
-                val compacted = compactionId
-                if (compacted != null && confirmed.active?.id != compacted) {
-                    val terminal = lookup(compacted)
+                if (confirmed.active != null && finishedOperation?.first?.command == HostedCommand.REGENERATE) {
+                    finishedOperation = null
+                }
+                val tracked = trackedRun
+                if (tracked != null && confirmed.active?.id != tracked.req.runId) {
+                    val terminal = lookup(tracked.req.runId)
                     if (!currentRead(generation)) return
                     if (terminal.run?.status in finishedStatuses || terminal.missing) {
-                        compactionId = null
-                        compactionResult = terminal.run
+                        trackedRun = null
+                        finishedOperation = terminal.run?.takeIf {
+                            tracked.command == HostedCommand.COMPACT || next.retainsFailedRegeneration(tracked.req, it)
+                        }?.let { tracked to it }
                     }
                 }
                 if (rosterNeeded && confirmed.active == null) refreshRoster(generation)
@@ -639,11 +657,12 @@ private class HostedSession(
         rpc(HOST_CONTEXT_ACTION).copy(modelId = model.id, modelGrant = model.grant, revision = revision).exchange().context,
     )
 
-    fun compact(model: HostedModel) {
+    fun compact(model: HostedModel, compaction: HostCompaction) {
         val a = assistant ?: return
         val epoch = pages.epoch.takeIf(String::isNotEmpty) ?: return
         submit(HostedCommand.COMPACT, rpc(HOST_COMPACT_ACTION).copy(runId = UUID.randomUUID().toString(),
-            modelId = model.id, modelGrant = model.grant, revision = a.revision, history = HostHistoryRequest(epoch = epoch))) {
+            modelId = model.id, modelGrant = model.grant, revision = a.revision, history = HostHistoryRequest(epoch = epoch),
+            compaction = compaction)) {
             it == a && it.active == null && it.modelId == model.id && currentModel(it.modelId) == model
         }
     }
@@ -695,7 +714,7 @@ private class HostedSession(
             cancelRead()
         }
         actionIssue = null
-        compactionResult = null
+        finishedOperation = null
         var item = HostedPending(command, req)
         scope.launch {
             if (command == HostedCommand.SEND) {
@@ -764,7 +783,8 @@ private class HostedSession(
                 }
             } catch (e: CancellationException) { pending = item; throw e }
             catch (e: HostFailure) {
-                val known = actionFailure(e.code)
+                val known = if (command == HostedCommand.COMPACT && e.code == "COMPACTION_STALE")
+                    R.string.context_confirm_changed else actionFailure(e.code)
                 if (known == null) pending = item
                 else {
                     if (command == HostedCommand.SEND) outbox.resolve(req.runId, false)
@@ -823,11 +843,11 @@ private class HostedSession(
                 searchTarget = null
                 positions.forget(key.assistantId)
                 positions.openLatest = key.assistantId
-                compactionId = null
-                compactionResult = null
+                trackedRun = null
+                finishedOperation = null
                 retryUpload = null
             }
-            HostedCommand.COMPACT -> compactionId = item.req.runId
+            HostedCommand.COMPACT, HostedCommand.REGENERATE -> trackedRun = item
             HostedCommand.RESUBMIT -> { afterResubmit?.invoke(); afterResubmit = null }
             HostedCommand.SEND -> outbox.resolve(item.req.runId, true)
             HostedCommand.UPDATE -> { closeAfterUpdate(); rosterNeeded = true }
@@ -872,6 +892,8 @@ private fun actionFailure(code: String) = when (code) {
     "BUSY" -> DesignR.string.status_busy
     "DELEGATION_PENDING" -> R.string.context_clear_handoff
     "NO_COMPACTION" -> R.string.host_no_compaction
+    "COMPACTION_UNAVAILABLE" -> R.string.context_model_unavailable
+    "COMPACTION_STALE" -> R.string.context_policy_pending
     "INVALID" -> R.string.hosted_chat_invalid
     "MODEL_UNAVAILABLE" -> R.string.hosted_chat_model_missing
     "STALE", "NOT_FOUND" -> R.string.hosted_chat_changed
@@ -885,6 +907,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
     systemDraft: SystemDraft?, onSystemDraftConsumed: (String) -> Unit,
     unreadElsewhere: Int, onReadThrough: (String) -> Unit, onProfile: (() -> Unit)?,
     locating: Boolean, taskReceipt: (@Composable (((com.henry.dalapp.host.HostTaskReceipt) -> Unit)?) -> Unit)?,
+    expectedCompaction: HostCompaction, settingsSummary: CompactionSettingsSummary, onOpenCompactionSettings: () -> Unit,
 ) {
     val pages = session.pages
     val assistant = session.assistant
@@ -916,12 +939,14 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
         else -> AssistantPresence.hosted(run)
     }
     val revision = assistant?.revision
-    var sample by remember(session, model, revision, pages.epoch, pages.tail, run?.id, run?.status, session.verified) {
+    var sample by remember(session, model, revision, pages.epoch, pages.tail, run?.id, run?.status, session.verified,
+        device.compaction, expectedCompaction, models) {
         mutableStateOf<HostContext?>(null)
     }
     var receipts by remember(session, pages.epoch, pages.tail) { mutableStateOf(ConversationUsage()) }
     var contextOpen by remember(session) { mutableStateOf(false) }
-    LaunchedEffect(session, model, revision, pages.epoch, pages.tail, run?.id, run?.status, session.verified) {
+    LaunchedEffect(session, model, revision, pages.epoch, pages.tail, run?.id, run?.status, session.verified,
+        device.compaction, expectedCompaction, models) {
         if (model != null && revision != null && session.verified) {
             try {
                 val value = session.context(model, revision)
@@ -965,9 +990,31 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
             onChoose = openModel?.let { open -> { contextOpen = false; open() } },
             onReasoning = if (session.manageable) session::setReasoning else null,
         )
-        HostedContextSheet(sample, usage, receipts, control, run?.takeIf { session.verified }, clear,
+        val context = sample
+        val policy = context?.compaction
+        val compactModel = expectedCompaction.summaryModel(model, models)
+        val compactionProblem = when {
+            !session.actionable || context == null -> null
+            expectedCompaction.modelId != null && expectedCompaction.grant == null -> stringResource(R.string.context_model_unavailable)
+            policy != expectedCompaction || !context.compactionAvailable && device.compaction?.pending != false ->
+                stringResource(R.string.context_policy_pending)
+            compactModel == null || !context.compactionAvailable -> stringResource(R.string.context_model_unavailable)
+            else -> null
+        }
+        val admittedModel = compactModel.takeIf { policy == expectedCompaction && context?.compactionAvailable == true }
+        HostedContextSheet(context, usage, receipts, control, run?.takeIf { session.verified }, clear,
+            compactModel = admittedModel?.let { modelLabel(it.name, it.service) },
+            compactModelKey = policy to admittedModel,
+            compactionProblem = compactionProblem,
+            settingsSummary = settingsSummary,
+            onCompactionSettings = { leaveEditing(); contextOpen = false; onOpenCompactionSettings() },
             manageable = session.manageable, actionable = session.actionable,
-            onCompact = { if (session.manageable && model != null) { session.compact(model); contextOpen = false } },
+            onCompact = {
+                if (session.manageable && model != null && context?.canCompact == true && policy != null && admittedModel != null) {
+                    session.compact(model, policy)
+                    contextOpen = false
+                }
+            },
             onStop = { if (session.actionable && run != null) { session.stop(run); contextOpen = false } },
             onDismiss = { contextOpen = false })
     }
@@ -1027,8 +1074,12 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                 if (device.needsUpgrade && session.dialog == null && run == null) {
                     HostedModelActions(session.fleet, device, !session.working, showServices = false, onUpdated = session::refresh)
                 } else if (issue != null && !device.outdated) ChatNotice(stringResource(issue), true)
-                if (issue == null) session.compactionResult?.let { result ->
-                    if (result.detail.isNotBlank()) ChatNotice(result.detail, result.status == "FAILED" || result.status == "INTERRUPTED")
+                if (issue == null) session.operationResult?.let { result ->
+                    if (!result.compacting) {
+                        ChatNotice(stringResource(R.string.hosted_chat_retry_retained, result.detail), result.status != "STOPPED")
+                    } else if (result.detail.isNotBlank()) {
+                        ChatNotice(result.detail, result.status == "FAILED" || result.status == "INTERRUPTED")
+                    }
                 }
                 HostedPendingNotice(session)
                 if (run?.status == APPROVAL && run.groupId.isEmpty() && run.approvalId.isNotBlank() && session.dialog == null) {
@@ -1048,6 +1099,9 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                 if (!device.needsUpgrade && assistant != null && model == null && run == null && session.verified) {
                     if (issue != R.string.hosted_chat_model_missing) ChatNotice(stringResource(R.string.hosted_chat_model_missing), false)
                     openModel?.let { open -> TextButton(onClick = open) { Text(stringResource(R.string.composer_choose_model)) } }
+                }
+                if (approvalId == null && session.pending?.stopping != true) {
+                    pages.visibleTaskPlan(run, session.verified)?.let { TaskPlanBar(it) }
                 }
                 ChatAudioBar(speech)
                 if (session.attachments.isNotEmpty()) Text(stringResource(R.string.host_upload_destination, device.name, assistant?.name.orEmpty()), style = MaterialTheme.typography.labelSmall)
@@ -1074,10 +1128,8 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
     onReadThrough: (String) -> Unit, taskReceipt: (@Composable () -> Unit)?,
 ) {
     val toolPreview = draft?.row?.takeUnless { it.isStreaming }
-    val transcript = rememberTranscript(snap.rows, draft?.row?.takeIf { it.isStreaming })
-    val timeline = remember(transcript, toolPreview) {
-        if (toolPreview == null) transcript else transcript.withDraft(toolPreview, isolated = true)
-    }
+    val timeline = rememberTranscript(snap.rows, draft?.row,
+        isolateDraft = toolPreview != null || draft?.hasAttachments == true)
     val rows = timeline.rows
     val canChange = session.manageable && session.pages.epoch.isNotEmpty()
     val question = remember(session.pages.replaceableQuestion, rows) { rows.singleOrNull { it.id == session.pages.replaceableQuestion } }
@@ -1114,7 +1166,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
             speech.autoRead(personKey, line, audio) { session.assistant?.expression }
         }
     }
-    val committedTail = remember(snap) { transcript.formalTail(snap.rows, snap.attachments) }
+    val committedTail = remember(snap) { timeline.formalTail(snap.rows, snap.attachments) }
     val navigation = key(pages.epoch) {
         rememberMessageNavigation(session.key.assistantId, timeline, session.positions,
             turnFinished = verified && run == null, searchMessageId = session.searchTarget, onSearchLanded = { session.searchTarget = null },
@@ -1153,16 +1205,14 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                         if (row.id in pages.versionQuestions) LazyHostedVersionsButton(row.id, session::exchangeHistory, onOpenRecipient)
                     }
                     MessageRole.ASSISTANT, MessageRole.TOOL -> {
-                        val activity = remember(timeline.activityKey(row.id), row.id, active, running, waitingId) {
-                            timeline.activity(row, active, running, waitingId)
-                        }
+                        val activity = timeline.rememberActivity(row, active, running, waitingId)
                         val delivered = timeline.deliveredBody(row)
 
                         val tools: @Composable () -> Unit = {
                             if (activity != null) {
                                 val delegation = remember(activity) { DelegationActivity(activity) }
                                 for (card in delegation.cards) key(card.id) { HostedHandoff(session, card, verified, onOpenRecipient) }
-                                delegation.otherTools?.let { ToolHistory(it) }
+                                delegation.otherTools?.let { ToolHistory(it, timeline.pendingThought(row.id)) }
                                 HostedFileDeliveries(activity.steps, session.manageable, onReference = if (session.editable) {
                                     { reference -> session.updateDraft(listOf(session.draft, reference).filter(String::isNotBlank).joinToString("\n")) }
                                 } else null, fetch = session::download)

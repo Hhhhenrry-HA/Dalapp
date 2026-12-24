@@ -76,7 +76,7 @@ fun privateChatToolProduct(receipt: AgentMessage, owner: EnvironmentKind): Pair<
 }
 
 /** A group reply names complete attachments, never paths on either host. */
-fun MessageAttachment.isGroupMediaDescriptor(): Boolean = hostedAttachmentExtension() != null && when {
+fun MessageAttachment.isGroupMediaDescriptor(): Boolean = !awaitingReview && hostedAttachmentExtension() != null && when {
     isGroupFileSnapshot() -> true
     hostedMediaExtension() == null || name.isBlank() || name.length > 255 || name.any { it.isISOControl() || it == '/' || it == '\\' } -> false
     kind == AttachmentKind.IMAGE -> transcript.isEmpty()

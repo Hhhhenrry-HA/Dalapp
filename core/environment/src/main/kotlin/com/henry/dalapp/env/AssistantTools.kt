@@ -31,6 +31,7 @@ fun conversationTools(
     group: GroupTurn?,
     interactive: Boolean,
     ownerTools: () -> List<AgentTool> = { emptyList() },
+    regenerating: Boolean = false,
     privateTools: () -> List<AgentTool>,
 ): List<AgentTool> = buildList {
     if (interactive && group?.addressedByOwner != false) {
@@ -41,7 +42,8 @@ fun conversationTools(
     }
     addAll(ConversationHistoryTools(history, group?.input?.thread?.id?.let(::groupConversation),
         group?.addressedByOwner == true).tools())
-    if (group == null) addAll(privateTools()) else add(group.tool())
+    // Only a main-history receipt can own an independent follow-up, never a replacement candidate.
+    if (group != null) add(group.tool()) else if (!regenerating) addAll(privateTools())
 }
 
 /**

@@ -2,6 +2,7 @@ package com.henry.dalapp.agent
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -129,6 +130,25 @@ class ContextBudgetTest {
         assertEquals(question, outgoing.last().last())
         assertTrue(outgoing.last().first().content.contains("archived work"))
         assertTrue(model.requests.any { it.messages.single().content.contains("文") })
+    }
+
+    @Test fun archivedGoalKeepsItsCriteriaButNotFailedUpdatesOrTransientHints() = runTest {
+        val run = ContextCompactor(Model { "archived work" }).newRun(80, auxiliary, {}, {})
+        val goal = TaskPlan("Verify the quote", listOf(PlanStep("Read the quote", "completed")),
+            listOf(PlanCriterion("Price includes tax", false)))
+        val valid = AgentJson.encodeToString(goal)
+        val calls = listOf(ToolCall("plan", TASK_PLAN_TOOL_NAME, valid),
+            ToolCall("rejected", TASK_PLAN_TOOL_NAME, "{}"), ToolCall("large", "lookup", "{}"))
+        val history = listOf(user("Check my quote"), answer("").copy(toolCalls = calls),
+            AgentMessage(role = MessageRole.TOOL, toolName = TASK_PLAN_TOOL_NAME, toolCallId = "plan",
+                toolStatus = ToolOutcomeStatus.SUCCEEDED, content = valid.dropLast(1) + ""","reminder":"transient"}"""),
+            AgentMessage(role = MessageRole.TOOL, toolName = TASK_PLAN_TOOL_NAME, toolCallId = "rejected",
+                toolStatus = ToolOutcomeStatus.FAILED, content = "{}"),
+            AgentMessage(role = MessageRole.TOOL, toolName = "lookup", toolCallId = "large",
+                toolStatus = ToolOutcomeStatus.SUCCEEDED, content = "文".repeat(10_000)))
+        val marker = checkNotNull(run.prepare(request(history)))
+        val saved = checkNotNull(marker.compaction?.plan)
+        assertEquals(AgentJson.parseToJsonElement(valid), AgentJson.parseToJsonElement(saved))
     }
 
     @Test fun autoCompactionDoesNotArchiveAnUnseenImageEvidenceBatch() = runTest {

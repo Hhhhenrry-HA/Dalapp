@@ -10,6 +10,11 @@
     <string name="net_offline">手机当前没有网络连接。</string>
     <string name="net_test_error">本次测试未通过，请检查网络、节点配置或稍后再试。</string>
     <string name="net_test_timeout">本次连接测试超时。</string>
-    <string name="net_source">Mihomo %1$s · 源代码</string>
+    <string name="net_reality_fingerprint">连接未通过。新版 REALITY 服务端可能需要 Chrome 指纹，请向节点提供方确认。</string>
+    <string name="net_test_changed">网络设置已变化，请重新测试当前节点。</string>
+    <string name="net_mode_save_error">新的连接方式已生效，但未能保存。重启后若无法连接，请点「测试连接」。</string>
+    <string name="net_source">Mihomo %1$s 源代码</string>
+    <string name="net_core_version" translatable="false">Mihomo %1$s</string>
     <string name="net_license">GPL-3.0 许可</string>
+    <string name="net_rules_license">分流数据来源与许可</string>
 </resources>

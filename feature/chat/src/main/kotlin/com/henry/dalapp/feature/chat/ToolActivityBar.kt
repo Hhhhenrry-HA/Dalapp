@@ -47,11 +47,26 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.DeliveryPrelude
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.ui.chat.ThoughtCard
 import com.henry.dalapp.ui.components.DalappSpacing
+
+// Only the live row depends on running calls and approval changes. Historical groups keep their steps.
+@Composable
+internal fun ToolTimeline.rememberActivity(
+    row: AgentMessage,
+    generating: Boolean,
+    running: ActiveToolCalls?,
+    waitingId: String?,
+): ToolActivity? {
+    val live = generating && row.id == liveRowId
+    return remember(activityKey(row.id), row.id, live, running.takeIf { live }, waitingId.takeIf { live }) {
+        activity(row, live, running, waitingId)
+    }
+}
 
 @Composable
 internal fun ToolActivityBar(
@@ -59,8 +74,9 @@ internal fun ToolActivityBar(
     onSaveImage: (MessageAttachment) -> Unit,
     workspaceRoot: String?,
     onReference: ((String) -> Unit)? = null,
+    pendingThought: AgentMessage? = null,
 ) {
-    ToolHistory(activity)
+    ToolHistory(activity, pendingThought)
     if (workspaceRoot != null) WorkspaceFileDeliveries(activity.steps, workspaceRoot, onReference)
     for (step in activity.steps) {
         val files = step.receipt?.attachments.orEmpty()
@@ -68,41 +84,48 @@ internal fun ToolActivityBar(
     }
 }
 
+// Running calls, receipts and streaming arguments don't affect the collapsed header.
 @Composable
-internal fun ToolHistory(activity: ToolActivity) {
+private fun ToolHistoryHeader(rounds: Int, expanded: Boolean, onToggle: () -> Unit) {
+    val tint = MaterialTheme.colorScheme.onSurfaceVariant
+    val angle by animateFloatAsState(if (expanded) 180f else 0f, label = "toolDisclosure")
+    Row(
+        Modifier.fillMaxWidth().clickable(
+            role = Role.Button,
+            onClickLabel = stringResource(if (expanded) R.string.tool_collapse else R.string.tool_expand),
+            onClick = onToggle,
+        ).heightIn(min = DalappSpacing.TouchTarget).padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Rounded.History, null, Modifier.size(18.dp), tint = tint)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            if (rounds > 0) stringResource(R.string.tool_rounds, rounds) else stringResource(R.string.tool_receipt),
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.labelLarge,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.width(6.dp))
+        Icon(Icons.Rounded.ExpandMore, null, Modifier.size(20.dp).rotate(angle), tint = tint)
+    }
+}
+
+@Composable
+internal fun ToolHistory(activity: ToolActivity, pendingThought: AgentMessage? = null) {
     val steps = activity.steps
     val anchor = steps.first().batch.id
     var expanded by rememberSaveable(anchor) { mutableStateOf(false) }
     var selected by remember(anchor) { mutableStateOf<ToolStep?>(null) }
     val colors = MaterialTheme.colorScheme
-    val angle by animateFloatAsState(if (expanded) 180f else 0f, label = "toolDisclosure")
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         color = colors.surfaceContainerLow,
     ) {
         Column {
-            Row(
-                Modifier.fillMaxWidth().clickable(
-                    role = Role.Button,
-                    onClickLabel = stringResource(if (expanded) R.string.tool_collapse else R.string.tool_expand),
-                ) {
-                    expanded = !expanded
-                }.heightIn(min = DalappSpacing.TouchTarget).padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Rounded.History, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (activity.rounds > 0) stringResource(R.string.tool_rounds, activity.rounds)
-                    else stringResource(R.string.tool_receipt),
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.onSurfaceVariant,
-                )
-                Spacer(Modifier.width(6.dp))
-                Icon(Icons.Rounded.ExpandMore, null, Modifier.size(20.dp).rotate(angle), tint = colors.onSurfaceVariant)
-            }
+            ToolHistoryHeader(activity.rounds, expanded) { expanded = !expanded }
             AnimatedVisibility(expanded) {
                 Column {
                     HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = colors.outlineVariant)
@@ -113,10 +136,11 @@ internal fun ToolHistory(activity: ToolActivity) {
                     for ((index, step) in steps.withIndex()) {
                         if (step.batch.isToolOnly && step.batch.thoughts.isNotEmpty() &&
                             step.batch.id != steps.getOrNull(index - 1)?.batch?.id) {
-                            ThoughtCard(step.batch.thoughts.joinToString("\n\n") { it.text }, step.batch.isStreaming, step.batch.id)
+                            ToolThought(step.batch)
                         }
                         StepRow(step, index > 0, index < steps.lastIndex) { selected = step }
                     }
+                    if (pendingThought != null) ToolThought(pendingThought)
                 }
             }
         }
@@ -125,6 +149,11 @@ internal fun ToolHistory(activity: ToolActivity) {
         val step = steps.find { it.batch.id == original.batch.id && it.call?.id == original.call?.id }
         if (step != null) ToolStepDetails(step, onDismiss = { selected = null })
     }
+}
+
+@Composable
+private fun ToolThought(batch: AgentMessage) {
+    ThoughtCard(batch.thoughts.joinToString("\n\n") { it.text }, batch.isStreaming, batch.id)
 }
 
 @Composable

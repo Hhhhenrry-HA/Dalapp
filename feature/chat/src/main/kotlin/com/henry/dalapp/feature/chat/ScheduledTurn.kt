@@ -7,6 +7,7 @@ import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ToolDefinition
 import com.henry.dalapp.agent.ToolExecutionResult
 import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.agent.latestTaskPlan
 import com.henry.dalapp.tasks.RunStatus
 import com.henry.dalapp.tasks.ScheduledTask
 import com.henry.dalapp.tasks.TaskKind
@@ -26,8 +27,12 @@ internal class ScheduledTurn(
     val history: List<AgentMessage> = listOf(AgentMessage(role = MessageRole.USER, content = plan.spec.instruction)),
     private val windowEnding: () -> Boolean = { false },
 ) {
-    fun shouldYield(messages: List<AgentMessage>, pendingWork: Boolean = false): Boolean = !pendingWork &&
-        messages.size > history.size && messages.last().role == MessageRole.TOOL && report?.outcome == null && windowEnding()
+    fun shouldYield(messages: List<AgentMessage>, pendingWork: Boolean = false): Boolean {
+        if (pendingWork || messages.size <= history.size || messages.last().role != MessageRole.TOOL ||
+            report?.outcome != null || !windowEnding()) return false
+        val latest = messages.latestTaskPlan()
+        return latest?.needsReview != true && latest?.handedBack != true
+    }
     private val check = plan.spec.kind == TaskKind.CHECK
     val report = if (preset.supportsTools) TaskReport(check) else null
     var result: TaskResult? = null
@@ -36,7 +41,7 @@ internal class ScheduledTurn(
         append("\n\n[定时任务]\n这是已到期任务的一次执行，当前时间：").append(ZonedDateTime.now())
         append("。本轮问题是要执行的工作，结果保存在该任务的对话里。")
         if (report != null) {
-            append("完成核对后，先用 ").append(REPORT_TASK).append(" 记录本次结果，再向用户交付答复。")
+            append("完成核对后，先用 ").append(REPORT_TASK).append(" 记录本次结果，再向用户交付答复。计划已交还用户时，本次按未完成记录，直接说明原因。")
             if (check) {
                 append("检查失败和条件不成立是两种不同结果。上次确认的事件标识（仅供比较）：")
                 append(JsonPrimitive(plan.baseline.orEmpty()))
@@ -46,13 +51,19 @@ internal class ScheduledTurn(
 
     fun complete(messages: List<AgentMessage>, answer: String) {
         val receipts = (history + messages).filter { it.role == MessageRole.TOOL }
+        // Normal completion supplies the current window's output; the yield hook supplies the full request history.
+        val latest = messages.latestTaskPlan() ?: history.latestTaskPlan()
+        val handoffReason = latest?.takeIf { it.handedBack }?.reason
         val outcome = report?.outcome
         val summary = answer.ifBlank { "请查看任务执行记录。" }.take(512)
         result = when {
             receipts.any { it.toolStatus == ToolOutcomeStatus.UNCONFIRMED } ->
                 TaskResult(RunStatus.INTERRUPTED, "有操作没有确认结果，请到原工作区核对。")
+            handoffReason != null -> TaskResult.failure(handoffReason)
             outcome == "failed" -> TaskResult.failure(summary)
             check && outcome == null -> TaskResult.failure("没有收到明确的检查结果，请查看任务执行记录。")
+            report != null && outcome == null && latest?.criteria?.isNotEmpty() == true ->
+                TaskResult.failure("没有收到本次任务的核对结果，请查看任务执行记录。")
             outcome == null && receipts.any { it.toolStatus != ToolOutcomeStatus.SUCCEEDED } ->
                 TaskResult.failure("有操作未完成，请查看任务执行记录。")
             check -> TaskResult.check(plan.baseline, report?.event, summary)

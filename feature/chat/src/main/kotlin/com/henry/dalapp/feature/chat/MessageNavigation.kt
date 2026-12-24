@@ -107,15 +107,21 @@ internal fun rememberDraftCommitted(history: List<AgentMessage>, id: String?): B
     remember(history, id) { id != null && history.any { it.id == id } }
 
 @Composable
-internal fun rememberTranscript(history: List<AgentMessage>, draft: AgentMessage?): ToolTimeline {
+internal fun rememberTranscript(
+    history: List<AgentMessage>,
+    draft: AgentMessage?,
+    isolateDraft: Boolean = false,
+): ToolTimeline {
     val committed = remember(history) { ToolTimeline(history) }
-    return remember(committed, draft) { if (draft == null) committed else committed.withDraft(draft) }
+    return remember(committed, draft, isolateDraft) {
+        if (draft == null) committed else committed.withDraft(draft, isolated = isolateDraft)
+    }
 }
 
 // A committed assistant row can still be a progress update before a tool or an approval.
 // Inspect only the tail: never look past a new question or a stop/error notice to an older answer.
 internal fun ToolTimeline.completedReply(turnFinished: Boolean): ReplyMarker? {
-    if (!turnFinished) return null
+    if (!turnFinished || hasStreamingDraft) return null
     val last = rows.lastOrNull() ?: return null
     if (last.role != MessageRole.ASSISTANT || last.isStreaming || last.isError) return null
     val body = deliveredBody(last) ?: last.content.takeIf { last.toolCalls.isEmpty() } ?: return null

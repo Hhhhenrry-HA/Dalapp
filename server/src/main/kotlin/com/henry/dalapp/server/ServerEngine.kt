@@ -82,7 +82,7 @@ internal class ServerEngine(
         val reply = when (req.action) {
             "pair" -> info()
             "memoryPull", "memoryPush", "memoryAck" -> replica.request(req)
-            "sync", "user", "skill", "mcp", "service" -> sharing.sync(req)
+            "sync", "user", "skill", "mcp", "service", com.henry.dalapp.host.HOST_COMPACTION_POLICY -> sharing.sync(req)
             "list" -> {
                 val (previews, tasks) = store.rosterRecords()
                 val roster = assistants.values.mapNotNull { lane ->

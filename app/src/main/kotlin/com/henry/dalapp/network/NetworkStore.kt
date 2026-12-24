@@ -10,8 +10,14 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import java.io.File
 
+internal val networkJson = Json { ignoreUnknownKeys = true }
+
 @Serializable
-internal data class NetworkNode(val id: String, val name: String, val sourceId: String, val config: JsonObject)
+internal data class NetworkNode(
+    val id: String, val name: String, val sourceId: String, val config: JsonObject,
+    // Only a successful compatibility check sets this value. It is not part of the imported outbound.
+    val realityPq: Boolean? = null,
+)
 
 @Serializable
 internal data class NetworkSource(val id: String, val name: String, val url: String?) {
@@ -21,6 +27,7 @@ internal data class NetworkSource(val id: String, val name: String, val url: Str
 @Serializable
 internal data class NetworkState(
     val enabled: Boolean = false,
+    val domesticDirect: Boolean = false,
     val selectedId: String? = null,
     val nodes: List<NetworkNode> = emptyList(),
     val sources: List<NetworkSource> = emptyList(),
@@ -29,8 +36,21 @@ internal data class NetworkState(
 ) {
     val selected get() = nodes.firstOrNull { it.id == selectedId }
 
+    fun requiresRouteSwitch(previous: NetworkState) = enabled != previous.enabled || enabled &&
+        (selectedId != previous.selectedId || domesticDirect != previous.domesticDirect)
+
+    fun learnRealityPq(expected: NetworkNode, mode: Boolean): NetworkState? {
+        val live = selected ?: return null
+        if (!enabled || live.id != expected.id || live.realityPq != expected.realityPq || !canLearnRealityPq(live)) return null
+        if (live.realityPq == mode) return this
+        return copy(nodes = nodes.map { if (it.id == live.id) it.copy(realityPq = mode) else it })
+    }
+
     fun replace(sourceId: String, replacement: List<NetworkNode>): NetworkState {
-        val updated = nodes.filterNot { it.sourceId == sourceId } + replacement.distinctBy { it.id }
+        val previous = nodes.filter { it.sourceId == sourceId }.associateBy { it.id }
+        val updated = nodes.filterNot { it.sourceId == sourceId } + replacement.distinctBy { it.id }.map { node ->
+            previous[node.id]?.realityPq?.let { node.copy(realityPq = it) } ?: node
+        }
         return copy(nodes = updated, selectedId = selectedId?.takeIf { id -> updated.any { it.id == id } })
     }
 }
@@ -44,11 +64,11 @@ internal class NetworkStore(context: Context) {
             if (file.baseFile.exists()) throw e
             return NetworkState()
         }
-        return Json.decodeFromString(SecretCipher.decrypt(bytes.decodeToString()))
+        return networkJson.decodeFromString<NetworkState>(SecretCipher.decrypt(bytes.decodeToString()))
     }
 
     fun save(state: NetworkState) {
-        val bytes = SecretCipher.encrypt(Json.encodeToString(state)).encodeToByteArray()
+        val bytes = SecretCipher.encrypt(networkJson.encodeToString(state)).encodeToByteArray()
         val stream = file.startWrite()
         try {
             stream.write(bytes)

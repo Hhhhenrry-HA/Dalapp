@@ -1,6 +1,9 @@
 package com.henry.dalapp.feature.chat.browser
 
 import androidx.test.core.app.ApplicationProvider
+import com.henry.dalapp.network.CancellableDns
+import com.henry.dalapp.network.DnsLookupScope
+import com.henry.dalapp.network.NetworkRoute
 import okhttp3.Dns
 import okhttp3.OkHttp
 import org.junit.Before
@@ -154,6 +157,98 @@ class BrowserProxyDnsTest {
         assertEquals(listOf(ip("93.184.216.34")), checked.lookup("93.184.216.34"))
         for (host in listOf("127.0.0.1", "::ffff:127.0.0.1", "100.100.100.200", "local.internal", "metadata.google.internal")) {
             assertThrows(host, BrowserDnsPolicyException::class.java) { checked.lookup(host) }
+        }
+    }
+
+    @Test fun splitDnsIsExclusiveAndDoesNotBypassTheBrowserAddressPolicy() {
+        val local = mutableListOf<String>()
+        val remote = mutableListOf<String>()
+        val domestic = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                local += hostname
+                return when (hostname) {
+                    "ok.example.cn" -> listOf(ip("223.5.5.5"))
+                    "bad.example.cn" -> listOf(ip("223.5.5.5"), ip("192.168.1.7"))
+                    else -> throw UnknownHostException()
+                }
+            }
+        }
+        val dns = browserDohDns(direct = { host -> domestic.takeIf { host.endsWith(".cn") } }) { host, type ->
+            remote += host
+            if (type == 1) dohRecord(type, "93.184.216.34") else """{"Status":0}"""
+        }
+        val checked = BrowserAddressPolicy(false, dns) { emptySet() }
+        assertEquals(listOf(ip("223.5.5.5")), checked.lookup("ok.example.cn"))
+        assertThrows(BrowserDnsPolicyException::class.java) { checked.lookup("bad.example.cn") }
+        assertThrows(UnknownHostException::class.java) { checked.lookup("error.example.cn") }
+        assertThrows(BrowserDnsPolicyException::class.java) { checked.lookup("metadata.example.cn") }
+        assertEquals(listOf(ip("93.184.216.34")), checked.lookup("example.org"))
+        assertEquals(listOf("ok.example.cn", "bad.example.cn", "error.example.cn"), local)
+        assertEquals(listOf("example.org", "example.org"), remote)
+    }
+
+    @Test fun onlyApprovedNativePagesCanUseGatewayLanPreflight() {
+        val gateway = InetSocketAddress("127.0.0.1", 18531)
+        val lookups = mutableListOf<String>()
+        val resolver = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                lookups += hostname
+                return listOf(ip("192.168.1.7"))
+            }
+        }
+        try {
+            NetworkRoute.install(gateway, directDns = { resolver.takeIf { _ -> it == "nas.local" } })
+            val approved = BrowserNetwork(BrowserAccess(BrowserMode.INTERACTIVE, privateNetwork = true))
+            val unapproved = BrowserNetwork(BrowserAccess(BrowserMode.INTERACTIVE))
+            val anonymous = BrowserNetwork(BrowserAccess(BrowserMode.PUBLIC, privateNetwork = true))
+            try {
+                approved.checkRemote("https://nas.local/")
+                for (blocked in listOf(unapproved, anonymous)) {
+                    assertEquals(BrowserNetworkProblem.POLICY, assertThrows(BrowserNetworkException::class.java) {
+                        blocked.checkRemote("https://nas.local/")
+                    }.problem)
+                }
+                // No LAN split route: do not send a .local name to the proxy resolver.
+                assertEquals(BrowserNetworkProblem.POLICY, assertThrows(BrowserNetworkException::class.java) {
+                    approved.checkRemote("https://unclassified.local/")
+                }.problem)
+                assertEquals(listOf("nas.local"), lookups)
+            } finally {
+                listOf(approved, unapproved, anonymous).forEach(BrowserNetwork::close)
+            }
+        } finally {
+            NetworkRoute.install(null)
+        }
+    }
+
+    @Test fun closingPageClosesItsScopeInTheSharedResolverButLeavesAnotherPageOpen() {
+        val gateway = InetSocketAddress("127.0.0.1", 18532)
+        val scopes = mutableListOf<DnsLookupScope>()
+        val resolver = object : CancellableDns {
+            override fun lookup(hostname: String, scope: DnsLookupScope?): List<InetAddress> {
+                scopes += checkNotNull(scope)
+                return listOf(ip("223.5.5.5"))
+            }
+        }
+        try {
+            NetworkRoute.install(gateway, directDns = { resolver })
+            val access = BrowserAccess(BrowserMode.INTERACTIVE)
+            val first = BrowserNetwork(access)
+            val second = BrowserNetwork(access)
+            try {
+                first.checkRemote("https://example.cn/")
+                second.checkRemote("https://example.cn/")
+                first.close()
+                assertThrows(UnknownHostException::class.java) { scopes[0].ensureOpen() }
+                scopes[1].ensureOpen()
+                second.checkRemote("https://example.cn/")
+                assertEquals(scopes[1], scopes[2])
+            } finally {
+                first.close()
+                second.close()
+            }
+        } finally {
+            NetworkRoute.install(null)
         }
     }
 

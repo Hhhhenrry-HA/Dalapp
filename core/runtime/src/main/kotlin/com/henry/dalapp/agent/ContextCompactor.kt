@@ -5,7 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.encodeToString
 
 class CompactionFailure(val reason: String, val marker: AgentMessage? = null) : Exception(reason)
 
@@ -114,7 +114,7 @@ class CompactionRun internal constructor(
             onProgress(true)
             try {
                 val selected = summaryPreset?.takeIf { it.model.isNotBlank() }
-                    ?: throw CompactionFailure("压缩模型已不可用。请点输入框下方的用量环，再点「更改模型」。")
+                    ?: throw CompactionFailure("压缩模型不可用。请在「我 → 压缩设置」检查模型；服务器好友还需共享该模型服务。")
                 val writer = SummaryWriter(adapter, selected, request.conversationId) { log ->
                     log.usage?.let { usage = usage.plusUsage(it) }
                     onLog(log)
@@ -189,13 +189,8 @@ class CompactionRun internal constructor(
 
     /** The plan belongs to the current run. Replay the last valid receipt only if it was archived. */
     private fun latestPlan(raw: List<AgentMessage>, end: Int): String? {
-        val question = raw.indexOfLast { it.startsModelTurn }
-        if (question < 0) return null
-        val receipts = ToolReceipts(raw.subList(question, raw.size))
-        val i = raw.indexOfLast { it.toolName == TASK_PLAN_TOOL_NAME && it.toolStatus == ToolOutcomeStatus.SUCCEEDED && receipts.isAttached(it) }
-        if (i !in (question + 1) until end) return null
-        val receipt = raw[i].content
-        val payload = runCatching { AgentJson.parseToJsonElement(receipt) as? JsonObject }.getOrNull() ?: return null
-        return receipt.takeIf { TaskPlanTool.steps(payload) != null }
+        if (raw.none { it.startsModelTurn }) return null
+        val (index, plan) = raw.latestTaskPlanReceipt() ?: return null
+        return if (index < end) AgentJson.encodeToString(plan) else null
     }
 }

@@ -38,7 +38,8 @@
     <string name="group_member_summary">%1$s · 本群压缩摘要</string>
     <string name="group_context_compacting">正在压缩这位成员的上下文…</string>
     <string name="group_context_compacting_by">%1$s 正在压缩上下文…</string>
-    <string name="group_compact_confirm">只压缩「%1$s」在本群的上下文，不删除群消息，也不影响其他成员或私聊。压缩会调用模型，可能产生费用。</string>
+    <string name="group_compact_confirm">将「%1$s」在本群的早期上下文发送给 %2$s 生成摘要，可能产生费用。不会删除群消息，也不影响其他成员或私聊。</string>
+    <string name="group_compact_changed">压缩设置或模型已更改，请刷新后重新确认。</string>
     <string name="group_compact_failed">未能完成压缩或确认结果。请先刷新核对，不要重复发起。</string>
     <string name="group_context_selected_pending">%1$s · 查看上下文</string>
     <string name="group_context_selected_measured">%1$s · 上下文 %2$d%%</string>

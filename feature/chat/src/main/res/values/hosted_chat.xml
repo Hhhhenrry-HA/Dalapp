@@ -22,6 +22,7 @@
     <string name="hosted_chat_status">%1$s · %2$s</string>
     <string name="hosted_chat_empty">发条消息，开始和好友聊天。</string>
     <string name="hosted_chat_working">正在提交…</string>
+    <string name="hosted_chat_retry_retained">重答未完成，原回答已保留。%1$s</string>
     <string name="hosted_chat_stopping">已请求停止，等待服务器确认结束。</string>
     <string name="hosted_chat_unknown">结果还未确认。手机只核对状态，不会重复提交。</string>
     <string name="hosted_chat_keep_checking">继续核对</string>

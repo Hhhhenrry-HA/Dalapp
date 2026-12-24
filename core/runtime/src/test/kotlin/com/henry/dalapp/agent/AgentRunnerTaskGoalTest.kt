@@ -1,0 +1,397 @@
+package com.henry.dalapp.agent
+
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AgentRunnerTaskGoalTest {
+    @Test fun laterToolFrameWithdrawsTheSameDraftBeforeStop() = runTest {
+        val text = "First proposed answer"
+        val verified = plan("done", met = true, status = "completed")
+        val tool = ToolCall("read", "inspect", "{}")
+        for (script in listOf(
+            listOf(plan("start").copy(text = text, stopAfterTextThenCalls = true)),
+            listOf(verified, Reply(text, listOf(tool), stopAfterTextThenCalls = true)),
+        )) {
+            val harness = RunScript(script)
+            assertTrue(runCatching { harness.run() }.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+            val preview = harness.drafts.single { it.content == text }
+            val atStop = harness.drafts.last()
+            assertEquals(preview.id, atStop.id)
+            assertTrue(atStop.isStreaming && atStop.content.isEmpty() && atStop.thoughts.isEmpty() && atStop.toolCalls.isEmpty())
+            assertTrue(deliveredBy(harness).isEmpty())
+        }
+    }
+
+    @Test fun activeGoalContinuesAfterPrematureAnswersUntilItIsCompleted() = runTest {
+        val final = "The quote is 45 yuan and still available."
+        val pending = plan("start", met = false, stepStatus = "completed")
+        val premature = (1..5).map { Reply("Premature delivery $it") }
+        val verified = plan("verified", met = true, stepStatus = "completed", stepTitle = "Verify the final quote")
+        val completed = plan("complete", met = true, status = "completed", stepStatus = "completed", stepTitle = "Verify the final quote")
+        val harness = RunScript(listOf(pending) + premature.take(4) + listOf(verified, premature.last(), completed, Reply(final)))
+
+        val result = harness.run()
+
+        assertEquals(List(3) { ToolOutcomeStatus.SUCCEEDED }, harness.outcomes())
+        assertDeliveredOnly(final, harness, result)
+    }
+
+    @Test fun sixthPrematureAnswerStopsAtTheContinuationLimitWithoutDelivering() = runTest {
+        val harness = RunScript(listOf(plan("start")) + (1..6).map { Reply("Premature delivery $it") })
+
+        val failure = runCatching { harness.run() }.exceptionOrNull()
+
+        assertTrue(failure is UnfinishedGoal)
+        assertEquals(listOf(ToolOutcomeStatus.SUCCEEDED), harness.outcomes())
+        assertEquals(emptyList<String>(), deliveredBy(harness))
+        assertTrue(harness.drafts.all { it.content.isEmpty() })
+        assertEquals(harness.expectedRequests, harness.requests)
+    }
+
+    @Test fun ordinaryPlanDoesNotRequireAllStepsToBeFinishedBeforeReturning() = runTest {
+        val final = "Here are the available quotes."
+        for (criteria in listOf<List<Pair<String, Boolean>>?>(null, emptyList())) {
+            val harness = RunScript(listOf(plan("ordinary", criteria = criteria), Reply(final)))
+
+            val result = harness.run()
+
+            assertEquals(listOf(ToolOutcomeStatus.SUCCEEDED), harness.outcomes())
+            assertDeliveredOnly(final, harness, result)
+        }
+    }
+
+    @Test fun waitingAndBlockedGoalsReturnWithUnmetCriteriaWhenAReasonIsRecorded() = runTest {
+        for ((status, reason) in listOf(
+            "waiting" to "Which city should I use to assess latency?",
+            "blocked" to "The seller removed the offer before I could verify it.",
+        )) {
+            val harness = RunScript(listOf(
+                plan("start", met = false),
+                plan("missing-reason", met = false, status = status),
+                Reply("Attempt without a reason"),
+                plan("handoff", met = false, status = status, reason = reason),
+                Reply(reason),
+            ))
+
+            val result = harness.run()
+
+            assertEquals(listOf(ToolOutcomeStatus.SUCCEEDED, ToolOutcomeStatus.FAILED, ToolOutcomeStatus.SUCCEEDED),
+                harness.outcomes())
+            assertDeliveredOnly(reason, harness, result)
+        }
+    }
+
+    @Test fun aHandoffCannotBeUndoneByAnotherToolCallWithoutUserInput() = runTest {
+        val waiting = plan("wait", status = "waiting", reason = "Which region should I check?")
+        val resume = plan("resume")
+        val sameBatch = RunScript(listOf(Reply(calls = waiting.calls + resume.calls), Reply("Which region?")))
+        val result = sameBatch.run()
+        assertEquals(listOf(ToolOutcomeStatus.SUCCEEDED, ToolOutcomeStatus.FAILED), sameBatch.outcomes())
+        assertDeliveredOnly("Which region?", sameBatch, result)
+
+        val nextBatch = RunScript(listOf(waiting, resume))
+        assertTrue(runCatching { nextBatch.run() }.exceptionOrNull() is UnfinishedGoal)
+        assertEquals(listOf(ToolOutcomeStatus.SUCCEEDED), nextBatch.outcomes())
+    }
+
+    @Test fun planCannotBeCompletedByChangingItsGoalOrLoweringItsCriteria() = runTest {
+        val original = listOf("Verify the current price" to false, "Confirm availability" to false)
+        val verified = original.map { (title, _) -> title to true }
+        val final = "The current price and stock were verified."
+        val harness = RunScript(listOf(
+            plan("start", criteria = original),
+            plan("change-goal", goal = "Collect at least one listing", criteria = verified, status = "completed"),
+            plan("omit-criteria", criteria = null, status = "completed"),
+            plan("clear-criteria", criteria = emptyList(), status = "completed"),
+            plan("reorder-criteria", criteria = verified.reversed(), status = "completed"),
+            plan("drop-criterion", criteria = verified.take(1), status = "completed"),
+            plan("replace-criterion", criteria = verified.take(1) + ("Find a seller" to true), status = "completed"),
+            plan("unmet-criterion", criteria = verified.take(1) + original.last(), status = "completed"),
+            Reply("Found a listing; done."),
+            plan("verified", criteria = verified, status = "completed", stepStatus = "completed"),
+            Reply(final),
+        ))
+
+        val result = harness.run()
+
+        assertEquals(
+            listOf(ToolOutcomeStatus.SUCCEEDED) + List(7) { ToolOutcomeStatus.FAILED } + ToolOutcomeStatus.SUCCEEDED,
+            harness.outcomes(),
+        )
+        assertDeliveredOnly(final, harness, result)
+    }
+
+    @Test fun aReviewCannotApproveWorkAndOnlyTheVerifiedDeliveryIsPublished() = runTest {
+        val delivery = DeliverResponseProtocol.DELIVER_RESPONSE_TOOL
+        fun deliver(id: String) = ToolCall(id, delivery, """{"body":"$id"}""")
+        val write = object : AgentTool {
+            override val definition = ToolDefinition("write", "write", buildJsonObject {}, readOnly = false)
+            override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject): ToolExecutionResult =
+                error("Declined work must not run")
+        }
+        val final = plan("confirmed", met = true, status = "completed", stepStatus = "completed")
+        val harness = RunScript(listOf(
+            plan("start"),
+            Reply(calls = listOf(deliver("early"))),
+            Reply("Premature answer", listOf(ToolCall("write", "write", "{}"), deliver("mixed"))),
+            Reply(calls = final.calls + deliver("verified")),
+        ), createDeliverResponseTools(DeliverResponseConfig(enabled = true)) + write)
+
+        val result = harness.run()
+        assertEquals(listOf("write"), harness.approvals)
+        assertEquals(ToolOutcomeStatus.SKIPPED, result.single { it.toolCallId == "write" }.toolStatus)
+        assertEquals(ToolOutcomeStatus.FAILED, result.single { it.toolCallId == "mixed" }.toolStatus)
+        val receipts = ToolReceipts(result)
+        assertTrue(deliveredBy(harness).isEmpty())
+        assertEquals(listOf("verified"), result.mapNotNull { DeliverResponseProtocol.deliveredBodyOrNull(it, receipts) })
+        assertTrue(result.none { message -> message.toolCalls.any { it.id == "early" } })
+        assertTrue(harness.drafts.none { draft -> draft.toolCalls.any { it.name == delivery } })
+        assertEquals(harness.expectedRequests, harness.requests)
+    }
+
+    @Test fun mixedProgressAndFilesAreNotPublishedBeforeVerification() = runTest {
+        val published = mutableListOf<String>()
+        val product = object : AgentTool {
+            override val definition = ToolDefinition(PRESENT_TOOL_NAME, "file", buildJsonObject {})
+            override val deliversResult = true
+            override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject): ToolExecutionResult {
+                published += arguments.getValue("path").jsonPrimitive.content
+                return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+            }
+        }
+        val read = object : AgentTool {
+            override val definition = ToolDefinition("inspect", "inspect", buildJsonObject {})
+            override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject) =
+                ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+        }
+        fun file(id: String) = ToolCall(id, PRESENT_TOOL_NAME, """{"path":"$id"}""")
+        val harness = RunScript(listOf(
+            Reply("First proposal", plan("start").calls),
+            Reply("Mixed proposal", listOf(ToolCall("read", "inspect", "{}"))),
+            Reply(calls = listOf(file("early"))),
+            Reply(calls = plan("complete", met = true, status = "completed").calls + file("verified")),
+            Reply("Delivered"),
+        ), listOf(read, product))
+        val result = harness.run()
+        assertEquals(listOf("verified"), published)
+        assertEquals(ToolOutcomeStatus.FAILED, result.single { it.toolCallId == "early" }.toolStatus)
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, result.single { it.toolCallId == "read" }.toolStatus)
+        assertTrue(result.none { it.groupProgress() != null })
+        assertTrue(harness.drafts.none { it.content in setOf("First proposal", "Mixed proposal") })
+        assertDeliveredOnly("Delivered", harness, result)
+    }
+
+    @Test fun generatedProductsAreHeldUntilTheSameRunVerifiesThemWithoutRegenerating() = runTest {
+        for (name in listOf(IMAGE_GENERATE_TOOL_NAME, GENERATE_SPEECH_TOOL)) {
+            val file = if (name == IMAGE_GENERATE_TOOL_NAME)
+                MessageAttachment(name = "a.png", mimeType = "image/png", localPath = "pic", kind = AttachmentKind.IMAGE)
+            else MessageAttachment(name = "a.mp3", mimeType = "audio/mpeg", localPath = "voice", transcript = "Test")
+            var generations = 0
+            val generator = object : AgentTool {
+                override val definition = ToolDefinition(name, name, buildJsonObject {}, readOnly = false)
+                override fun requiresApproval(mode: ApprovalMode) = false
+                override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject): ToolExecutionResult {
+                    generations++
+                    return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}", attachments = listOf(file))
+                }
+            }
+            val generate = Reply(calls = listOf(ToolCall("generate", name, "{}")))
+            val done = plan("done", met = true, status = "completed")
+            val blocked = RunScript(listOf(plan("begin"), generate, plan("block", status = "blocked", reason = "Missing input"),
+                Reply("Need input")), listOf(generator))
+            val earlier = blocked.run()
+            val original = earlier.single { it.toolName == name }
+            assertTrue(original.attachments.single().awaitingReview)
+            assertTrue(original.forMediaDisplay().attachments.isEmpty())
+            assertTrue(original.groupMedia().isEmpty())
+            assertTrue(blocked.events.filterIsInstance<AgentRunEvent.ToolFinished>().all { it.reviewedMedia.isEmpty() })
+
+            val verified = RunScript(listOf(plan("begin"), generate, plan("bad", status = "completed"), done, Reply("Done")), listOf(generator))
+            val result = verified.run(earlier + AgentMessage(role = MessageRole.USER, content = "New request"))
+            val receipts = verified.events.filterIsInstance<AgentRunEvent.ToolFinished>()
+            val staged = receipts.single { it.message.toolName == name }.message
+            assertTrue(staged.forMediaDisplay().attachments.isEmpty())
+            val released = receipts.single { it.reviewedMedia.isNotEmpty() }
+            assertEquals("done", released.message.toolCallId)
+            assertEquals(setOf(staged.id), released.reviewedMedia)
+            assertEquals(listOf(file), result.single { it.id == staged.id }.groupMedia())
+            assertEquals(2, generations)
+        }
+    }
+
+    @Test fun aWriteCannotBePreverifiedEvenWhenItComesLast() = runTest {
+        val change = object : AgentTool {
+            override val definition = ToolDefinition("change", "change", buildJsonObject {}, readOnly = false)
+            override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject) = error("Not approved")
+        }
+        val done = plan("preverified", met = true, status = "completed")
+        val harness = RunScript(listOf(plan("start"), Reply(calls = done.calls + ToolCall("write", "change", "{}")),
+            Reply("Not ready"), plan("blocked", status = "blocked", reason = "Permission needed"), Reply("Permission needed")), listOf(change))
+        val result = harness.run()
+        assertEquals(ToolOutcomeStatus.FAILED, result.single { it.toolCallId == "preverified" }.toolStatus)
+        assertEquals(listOf("write"), harness.approvals)
+        assertDeliveredOnly("Permission needed", harness, result)
+    }
+
+    @Test fun omittingCriteriaOnTheFirstPlanFixesAnOrdinaryPlan() = runTest {
+        val harness = RunScript(listOf(plan("ordinary", criteria = null), plan("late"), Reply("Done")))
+        val result = harness.run()
+        assertEquals(listOf(ToolOutcomeStatus.SUCCEEDED, ToolOutcomeStatus.FAILED), harness.outcomes())
+        assertTrue(checkNotNull(result.latestTaskPlan()).criteria.isEmpty())
+        assertDeliveredOnly("Done", harness, result)
+    }
+
+    @Test fun onlyAnAdmittedContinuationCanYieldAnActiveGoalWithoutPublishingAnAnswer() = runTest {
+        val harness = RunScript(listOf(plan("start"), Reply("Provisional")))
+        val result = harness.run(awaitingDelegations = { true })
+        assertTrue(checkNotNull(result.latestTaskPlan()).needsReview)
+        assertTrue(deliveredBy(harness).isEmpty())
+        assertEquals(harness.expectedRequests, harness.requests)
+    }
+
+    @Test fun unconfirmedSettlementTakesPrecedenceWhenTheReviewLimitIsReached() = runTest {
+        val work = object : TurnToolWork {
+            override var pending = true
+            override var unconfirmed = false
+            override fun recorded(receipt: AgentMessage) = Unit
+            override suspend fun settle(): List<AgentMessage> {
+                pending = false
+                unconfirmed = true
+                return listOf(AgentMessage(role = MessageRole.TOOL, toolStatus = ToolOutcomeStatus.UNCONFIRMED))
+            }
+        }
+        val command = object : AgentTool {
+            override val definition = ToolDefinition("command", "command", buildJsonObject {})
+            override val turnWork = work
+            override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject) = error("Never replay")
+        }
+        val harness = RunScript(listOf(plan("start")) + List(6) { Reply("Premature") }, listOf(command))
+        val failure = runCatching { harness.run() }.exceptionOrNull()
+        assertTrue(failure is IncompleteToolWork && failure.unconfirmed)
+        assertEquals(1, harness.events.filterIsInstance<AgentRunEvent.WorkFinished>().size)
+        assertTrue(deliveredBy(harness).isEmpty())
+    }
+
+    @Test fun theFirstPlanRequiresAGoal() = runTest {
+        val final = "Here is the quoted price."
+        val harness = RunScript(listOf(
+            plan("no-goal", goal = null, met = false),
+            plan("with-goal", criteria = null),
+            Reply(final),
+        ))
+
+        val result = harness.run()
+
+        assertEquals(listOf(ToolOutcomeStatus.FAILED, ToolOutcomeStatus.SUCCEEDED), harness.outcomes())
+        assertDeliveredOnly(final, harness, result)
+    }
+
+    @Test fun anOldActivePlanReceiptDoesNotRequireContinuationInANewRun() = runTest {
+        val oldCall = plan("old-plan", goal = "Find last month's listings", status = "active").calls.single()
+        val oldHistory = listOf(
+            AgentMessage(role = MessageRole.USER, content = "Find last month's listings."),
+            AgentMessage(role = MessageRole.ASSISTANT, content = "", toolCalls = listOf(oldCall)),
+            AgentMessage(role = MessageRole.TOOL, content = oldCall.argumentsJson, toolName = oldCall.name,
+                toolCallId = oldCall.id, toolStatus = ToolOutcomeStatus.SUCCEEDED),
+        )
+        val final = "19 × 3 = 57."
+        val harness = RunScript(listOf(Reply(final)))
+
+        val result = harness.run(oldHistory + AgentMessage(role = MessageRole.USER, content = "What is 19 × 3?"))
+
+        assertEquals(emptyList<ToolOutcomeStatus>(), harness.outcomes())
+        assertDeliveredOnly(final, harness, result)
+    }
+
+    private fun deliveredBy(harness: RunScript): List<String> =
+        harness.events.filterIsInstance<AgentRunEvent.AssistantCommitted>()
+            .map { it.message.content }.filter { it.isNotBlank() }
+
+    private fun assertDeliveredOnly(expected: String, harness: RunScript, returned: List<AgentMessage>) {
+        assertEquals(listOf(expected), deliveredBy(harness))
+        assertEquals(listOf(expected), returned.filter { it.role == MessageRole.ASSISTANT && it.content.isNotBlank() }
+            .map { it.content })
+        assertEquals(harness.expectedRequests, harness.requests)
+    }
+
+    private fun plan(
+        id: String,
+        goal: String? = "Compare purchasable VPS offers",
+        met: Boolean = false,
+        criteria: List<Pair<String, Boolean>>? = listOf("Verify the current price" to met),
+        status: String? = null,
+        reason: String? = null,
+        stepStatus: String = "in_progress",
+        stepTitle: String = "Compare listings",
+    ): Reply = Reply(calls = listOf(ToolCall(id, TASK_PLAN_TOOL_NAME, buildJsonObject {
+        goal?.let { put("goal", it) }
+        status?.let { put("status", it) }
+        reason?.let { put("reason", it) }
+        criteria?.let { list ->
+            putJsonArray("criteria") {
+                list.forEach { (title, met) -> addJsonObject { put("title", title); put("met", met) } }
+            }
+        }
+        putJsonArray("steps") {
+            addJsonObject { put("title", stepTitle); put("status", stepStatus) }
+        }
+    }.toString())))
+
+    private data class Reply(
+        val text: String = "", val calls: List<ToolCall> = emptyList(),
+        val stopAfterTextThenCalls: Boolean = false,
+    )
+
+    private class RunScript(private val replies: List<Reply>, private val tools: List<AgentTool> = emptyList()) {
+        val drafts = mutableListOf<AgentMessage>()
+        val approvals = mutableListOf<String>()
+        val events = mutableListOf<AgentRunEvent>()
+        var requests = 0
+            private set
+        val expectedRequests get() = replies.size
+
+        suspend fun run(
+            history: List<AgentMessage> = listOf(AgentMessage(role = MessageRole.USER, content = "Compare VPS offers.")),
+            awaitingDelegations: suspend () -> Boolean = { false },
+        ): List<AgentMessage> {
+            val adapter = object : LlmAdapter {
+                override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+                    val reply = replies.getOrNull(requests++) ?: throw AssertionError("Unexpected request after handoff")
+                    if (reply.stopAfterTextThenCalls) onDraft(StreamDraft(text = reply.text))
+                    onDraft(StreamDraft(text = reply.text, provisionalToolCalls = reply.calls))
+                    if (reply.stopAfterTextThenCalls) throw kotlinx.coroutines.CancellationException()
+                    return LlmChatResult(reply.text, toolCalls = reply.calls,
+                        requestLog = RequestLogEntry(provider = request.preset.provider, model = request.preset.model, url = "mock"))
+                }
+
+                override suspend fun fetchModels(preset: ModelPreset): List<String> = emptyList()
+            }
+            return AgentRunner(adapter).run(
+                preset = ModelPreset(name = "Test", model = "mock"),
+                systemPrompt = "",
+                initialHistory = history,
+                toolRegistry = ToolRegistry(listOf(TaskPlanTool) + tools),
+                approvalMode = ApprovalMode.ASK,
+                approvalRequester = object : ApprovalRequester {
+                    override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean {
+                        approvals += call.id
+                        return false
+                    }
+                },
+                awaitingDelegations = awaitingDelegations,
+                onStreamDraft = { drafts += it },
+                onEvent = { events += it },
+            )
+        }
+
+        fun outcomes(): List<ToolOutcomeStatus?> = events.filterIsInstance<AgentRunEvent.ToolFinished>()
+            .map { it.message }.filter { it.toolName == TASK_PLAN_TOOL_NAME }.map { it.toolStatus }
+    }
+}

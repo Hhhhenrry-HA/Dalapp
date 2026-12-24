@@ -15,6 +15,7 @@ import com.henry.dalapp.agent.GroupProgress
 import com.henry.dalapp.agent.groupProgress
 import com.henry.dalapp.agent.groupMedia
 import com.henry.dalapp.agent.isGroupFileSnapshot
+import com.henry.dalapp.agent.releaseMedia
 import com.henry.dalapp.agent.validExpression
 import com.henry.dalapp.host.validGroupMedia
 import com.henry.dalapp.agent.MessageRole
@@ -27,6 +28,9 @@ import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.SkillDocument
 import com.henry.dalapp.host.HostAssistant
+import com.henry.dalapp.host.HOST_COMPACTION_POLICY
+import com.henry.dalapp.host.HostCompaction
+import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostService
 import com.henry.dalapp.host.HostTask
@@ -49,7 +53,8 @@ private const val GENERATED_MEDIA_SCHEMA = 8
 private const val GROUP_REPLICA_SCHEMA = 9
 private const val SCHEMA = 10
 private const val GROUP_COMPACTION_ANCHOR = "group-compaction-anchor:"
-private fun isVaultRecord(kind: String) = kind == "sync" || kind == "mcp" || kind == "service"
+internal const val GLOBAL_POLICY = "global"
+private fun isVaultRecord(kind: String) = kind == "sync" || kind == "mcp" || kind == "service" || kind == HOST_COMPACTION_POLICY
 
 private const val VAULT_CHECK = "provider vault ready"
 private const val APPLICATION_ID = 0x44414c50 // DALP
@@ -64,8 +69,19 @@ internal data class ServerConfig(
     val skills: Map<String, Revision<SkillDocument>>,
     val mcps: Map<String, Revision<McpServerConfig>>,
     val services: Map<String, Revision<HostService>>,
+    val policy: Revision<HostCompaction>,
 ) {
     override fun toString() = "ServerConfig($serverId)"
+
+    val compaction get() = policy.item ?: HostCompaction()
+
+    /** An upgrade may start a scheduled turn before the first phone sync. Never buy an implicit summary. */
+    fun summaryPreset(main: ModelPreset): ModelPreset? {
+        val choice = policy.item ?: return null
+        val id = choice.modelId ?: return main
+        if (choice.grant == null || grant(id) != choice.grant) return null
+        return preset(id)
+    }
 
     fun preset(id: String) = providers.values.mapNotNull { row ->
         row.item?.let { profile -> profile.models.singleOrNull { it.id == id }?.let(profile::toPreset) }
@@ -244,7 +260,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
     @Synchronized fun config(): ServerConfig = db.query("SELECT * FROM device WHERE singleton=1") { row ->
         val token = row.getString("token").let { if (it.isEmpty()) "" else vault.open(providerVaultAad("pair", serverId), it) }
         ServerConfig(row.getString("id"), token, row.getString("user"), row.getLong("user_revision"),
-            revisions("sync"), revisions("skill"), revisions("mcp"), revisions("service"))
+            revisions("sync"), revisions("skill"), revisions("mcp"), revisions("service"),
+            revisions<HostCompaction>(HOST_COMPACTION_POLICY)[GLOBAL_POLICY] ?: Revision(0, null))
     }.single().also { check(validUuid(it.serverId) && (it.token.isEmpty() || validUuid(it.token))) }
 
     private inline fun <reified T : Any> revisions(kind: String) = db.query(
@@ -459,7 +476,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
         checkNotNull(uploads.withCompleted(owner, run, refs) { staged ->
             for ((file, ref) in staged.zip(refs)) {
                 change("INSERT INTO generated_media(owner,id,run_id,receipt,descriptor,size,digest) VALUES(?,?,?,?,?,?,?)",
-                    owner, ref.id, run, message.id, HostWire.json.encodeToString(ref.attachment()), ref.size, ref.sha256)
+                    owner, ref.id, run, message.id, ref.attachment().mediaDescriptor, ref.size, ref.sha256)
                 val digest = MessageDigest.getInstance("SHA-256")
                 Files.newInputStream(Path.of(file.localPath), NOFOLLOW_LINKS).use { input ->
                     var offset = 0L
@@ -549,7 +566,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
 
     /** Keep an approval's preview and capability ID in memory only. A restart invalidates both. */
     fun publish(owner: String, run: HostRun, messages: List<AgentMessage> = emptyList(), finished: Boolean = false,
-        handoffId: String? = null) = transaction {
+        handoffId: String? = null, reviewedMedia: Set<String> = emptySet()) = transaction {
         check(handoffId == null || messages.size == 1 && run.journal.isEmpty())
         val state = run.withoutApproval()
         change("UPDATE runs SET state=?, active=? WHERE owner=? AND id=? AND active=1",
@@ -560,6 +577,20 @@ internal class ServerStore(root: Path) : AutoCloseable {
         for (row in messages) {
             append(owner, row, journal, handoffId)
             commitGeneratedMedia(owner, run, row)
+        }
+        if (reviewedMedia.isNotEmpty()) {
+            val verification = messages.single()
+            for (receipt in reviewedMedia) {
+                val row = query("""SELECT body FROM messages WHERE owner=? AND journal=? AND id=? AND EXISTS (
+                    SELECT 1 FROM generated_media WHERE owner=? AND run_id=? AND receipt=?)""",
+                    owner, journal, receipt, owner, run.id, receipt) {
+                    HostWire.json.decodeFromString<AgentMessage>(it.getString(1))
+                }.single()
+                val released = row.releaseMedia(verification)
+                change("UPDATE messages SET body=? WHERE owner=? AND journal=? AND id=?",
+                    HostWire.json.encodeToString(released), owner, journal, receipt)
+            }
+            if (journal.isEmpty()) bumpHistory(owner)
         }
         if (finished) {
             if (regeneration != null) finishRegeneration(owner, run.id, regeneration, run.status == SUCCEEDED)
@@ -788,7 +819,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
             if (media.isGroupFileSnapshot()) check(groupKey(owner, runId)?.groupId != null)
             change("""INSERT INTO generated_media(owner,id,run_id,descriptor,size,digest)
                 SELECT owner,?,id,?,?,? FROM runs WHERE owner=? AND id=? AND active=1""",
-                media.id, HostWire.json.encodeToString(media), media.sizeBytes, digest, owner, runId)
+                media.id, media.mediaDescriptor, media.sizeBytes, digest, owner, runId)
             val chunkBytes = HostFileChunk.BYTES
             for (start in bytes.indices step chunkBytes) {
                 change("INSERT INTO generated_media_block VALUES (?,?,?,?)", owner, media.id, start.toLong(),
@@ -808,8 +839,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
         DriverManager.getConnection(url).use { read ->
             read.query("""SELECT b.start,b.data,m.digest FROM generated_media m JOIN generated_media_block b
                 ON b.owner=m.owner AND b.media_id=m.id WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL
-                                 AND m.descriptor=? AND $VISIBLE_TURN_MEDIA ORDER BY b.start""",
-                 owner, attachment.id, HostWire.json.encodeToString(attachment), groupRunId) { row ->
+                AND m.descriptor=? AND $VISIBLE_TURN_MEDIA ORDER BY b.start""",
+                owner, attachment.id, attachment.mediaDescriptor, groupRunId) { row ->
                 val data = row.getBytes(2)
                 if (row.getLong(1) != written.toLong() || data.isEmpty() || data.size > bytes.size - written) {
                     throw IOException("Media unavailable")
@@ -828,20 +859,21 @@ internal class ServerStore(root: Path) : AutoCloseable {
         if (!validUuid(owner) || !validUuid(id) || request.receiptId.isNotEmpty() || request.index != -1 ||
             request.taskRunId.isNotEmpty() || request.offset < 0 || request.offset % HostFileChunk.BYTES != 0L) return null
         if (request.groupRunId.isNotEmpty() && !validUuid(request.groupRunId)) return null
-        // A private download cannot select a group file by UUID, or vice versa. Only group
-        // downloads need to consult the run and its receipt; group inputs are never downloadable.
+        // Both paths require a released receipt. Group requests must also select the owning run
+        // and a published or recoverable output; group inputs are never downloadable.
         return db.query("""SELECT m.size,b.data,m.digest,r.state,t.body FROM generated_media m
             JOIN generated_media_block b ON b.owner=m.owner AND b.media_id=m.id
             LEFT JOIN group_work g ON g.owner=m.owner AND g.id=m.run_id
             LEFT JOIN runs r ON r.owner=g.owner AND r.id=g.id
-            LEFT JOIN messages t ON t.owner=g.owner AND t.id=m.receipt
+            JOIN messages t ON t.owner=m.owner AND t.id=m.receipt
             WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL AND b.start=?
+            AND NOT EXISTS (SELECT 1 FROM json_each(t.body,'$.attachments') a WHERE json_extract(a.value,'$.awaitingReview')=1)
             AND coalesce(g.id,'')=? AND (g.id IS NULL OR (r.active=0 AND m.receipt<>r.question))""",
             owner, id, request.offset, request.groupRunId) {
             if (request.groupRunId.isNotEmpty()) {
                 val run = HostWire.json.decodeFromString<HostRun>(it.getString(4))
                 val receipt = HostWire.json.decodeFromString<AgentMessage>(it.getString(5))
-                if (!run.allowsGroupDownload(receipt, id)) return@query null
+                if (!withRecoverableMedia(owner, run).allowsGroupDownload(receipt, id)) return@query null
             }
             HostFileChunk(request.offset, it.getLong(1), Base64.getEncoder().encodeToString(it.getBytes(2)),
                 if (request.offset == 0L) it.getString(3) else null)
@@ -863,7 +895,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
             val bytes = db.query("""SELECT substr(b.data,?,?) FROM generated_media m JOIN generated_media_block b
                 ON b.owner=m.owner AND b.media_id=m.id WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL
                 AND m.descriptor=? AND b.start=? AND $VISIBLE_TURN_MEDIA""",
-                skip + 1, count, owner, file.id, HostWire.json.encodeToString(file), block, groupRunId) {
+                skip + 1, count, owner, file.id, file.mediaDescriptor, block, groupRunId) {
                 it.getBytes(1)
             }.singleOrNull() ?: return null
             if (bytes.size != count) return null
@@ -886,7 +918,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
                 check(message.groupMedia().singleOrNull() == attachment)
             }
             change("""UPDATE generated_media SET receipt=? WHERE owner=? AND id=? AND run_id=? AND receipt IS NULL
-                AND descriptor=?""", message.id, owner, attachment.id, run.id, HostWire.json.encodeToString(attachment))
+                AND descriptor=?""", message.id, owner, attachment.id, run.id, attachment.mediaDescriptor)
         }
     }
 
@@ -912,8 +944,13 @@ internal data class DelegationRunPage(val rows: List<HostRun>, val earlier: Bool
 private fun decodePeerState(json: String): HostRun = HostWire.json.decodeFromJsonElement(HostRun.serializer(),
     JsonObject(HostWire.json.parseToJsonElement(json).jsonObject - "returnedAt"))
 
-internal fun AgentMessage.forDisplay() = copy(providerPayloadJson = null,
-    attachments = attachments.map { it.copy(localPath = "") })
+// Review belongs to the receipt; the staged bytes have one stable descriptor throughout the run.
+internal val MessageAttachment.mediaDescriptor: String
+    get() = HostWire.json.encodeToString(if (awaitingReview) copy(awaitingReview = false) else this)
+
+internal fun AgentMessage.forDisplay() = forMediaDisplay().let { visible ->
+    visible.copy(providerPayloadJson = null, attachments = visible.attachments.map { it.copy(localPath = "") })
+}
 
 internal fun AgentMessage.displayDraft(): AgentMessage? = forDisplay().takeIf {
     HostWire.json.encodeToString(it).encodeToByteArray().size <= PAGE_BYTES

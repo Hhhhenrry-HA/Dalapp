@@ -9,7 +9,7 @@
     <string name="assistant_offline">未连上</string>
     <string name="assistant_upgrade">需升级</string>
     <string name="assistant_connecting">连接中</string>
-    <string name="assistant_scheduled_busy">正在执行定时任务，点顶部状态查看。</string>
+    <string name="assistant_scheduled_busy">正在执行定时任务，可从右上角菜单查看。</string>
     <string name="assistant_scheduled_starting">正在执行定时任务，结束后可以继续聊天。</string>
     <string name="assistant_work_from">%1$s委托</string>
     <string name="assistant_work_default">当前请求</string>

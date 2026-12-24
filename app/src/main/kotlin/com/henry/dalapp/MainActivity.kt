@@ -202,6 +202,7 @@ class MainActivity : ComponentActivity() {
         fun leave(action: () -> Unit) = guard({}, action)
         val chat = chatViewModel.chat
         val fleet = chat.fleet
+        val compactionProfiles by fleet.profiles.collectAsStateWithLifecycle()
         val devices by fleet.devices.collectAsStateWithLifecycle()
         val storageIssue by fleet.storageFailed.collectAsStateWithLifecycle()
         val nav = shell.navigator
@@ -468,7 +469,11 @@ class MainActivity : ComponentActivity() {
         val inbox = rememberInbox(repo, chat, targets, devices.values, groupThreads, groupActivity,
             chatState.activities, shellState, completeRoster, shell.readReports)
         val home: @Composable (Route) -> Unit = { page ->
+            val summary = if (page == Route.Me) com.henry.dalapp.feature.chat.compactionSettingsSummary(
+                shellState.settings, compactionProfiles,
+            ) else null
             HomeScreen(page, mainLists, inbox, chatState.ready, restored == false, chat::restoreEditors,
+                compactionSummary = summary,
                 onNavigate = shell::navigate, onOpen = openConversation, onAdd = openCreate,
                 onGroup = { createGroup = true }, onDsh = chooseDevice.open,
                 onOpenJournal = { shell.navigate(Route.TaskJournal(it)) },
@@ -545,6 +550,8 @@ class MainActivity : ComponentActivity() {
                                 fleet = fleet, sshId = device.sshId, target = target,
                                 systemDraft = restoreDraft, onSystemDraftConsumed = consumed,
                                 onBack = back, onOpenProviders = { navigate(Route.Presets()) }, onDeleted = removed,
+                                compactionSettings = shellState.settings,
+                                onOpenCompactionSettings = { navigate(Route.CompactionSettings) },
                                 onOpenRecipient = openRecipient, speech = chat.speech,
                                 onWorkspace = { navigate(Route.HostedWorkspace(device.sshId, target.server, target.assistant)) },
                                 onSearch = { navigate(Route.Search(id)) },
@@ -878,6 +885,18 @@ class MainActivity : ComponentActivity() {
 
                 entry<Route.Network> { NetworkScreen(onBack = shell::navigateBack) }
                 entry<Route.Settings> { SettingsHubScreen(shellState, shell::navigate, shell::navigateBack) }
+                entry<Route.CompactionSettings> {
+                    com.henry.dalapp.feature.chat.CompactionSettingsScreen(
+                        settings = shellState.settings,
+                        profiles = compactionProfiles,
+                        devices = devices.values,
+                        onManageDevices = { navigate(Route.Environments) },
+                        onChooseThreshold = chat::setCompactPercent,
+                        onChooseModel = chat::setCompactionPreset,
+                        onManageModels = { navigate(Route.Presets()) },
+                        onBack = shell::navigateBack,
+                    )
+                }
                 entry<Route.About> {
                     val checker = shell.updateChecker
                     val installState by checker.installState.collectAsStateWithLifecycle()
@@ -947,8 +966,7 @@ private fun LocalChatEntry(
             state.currentConversation?.let { chat.resolveApproval(it.id, request, approved) }
         },
         onCompactContext = chat::compactCurrentConversation,
-        onChooseThreshold = chat::setCompactPercent,
-        onChooseCompactionPreset = chat::setCompactionPreset,
+        onOpenCompactionSettings = { navigate(Route.CompactionSettings) },
         onRegenerateHere = chat::regenerateHere,
         speech = chat.speech,
         onOpenSpeech = { navigate(Route.Speech) },

@@ -47,6 +47,7 @@ internal class ServerTurn(
         run: com.henry.dalapp.host.HostRun,
         handoffs: ServerHandoffs,
         cancelContinuations: suspend () -> Boolean,
+        awaitingDelegations: suspend () -> Boolean,
         approvals: ApprovalRequester,
         onActivity: suspend (ToolCall, Boolean) -> Unit,
         onDraft: (AgentMessage) -> Unit,
@@ -56,7 +57,7 @@ internal class ServerTurn(
         schedules: ServerScheduleAccess,
         replaceProfile: suspend (ResidentProfile, ResidentProfile) -> Boolean,
         onInterruptedReply: suspend (AgentMessage) -> Unit,
-        commit: suspend (AgentMessage) -> Unit,
+        commit: suspend (AgentMessage, Set<String>) -> Unit,
     ): List<AgentMessage> {
         val id = assistant.id
         val regeneration = store.regenerationHistory(id, run.id)
@@ -69,22 +70,23 @@ internal class ServerTurn(
             groupFiles = groupFiles, schedules = schedules, guests = approvals as? GuestPortraits,
             replaceProfile = replaceProfile, userGrant = userGrant) { input, registry, images ->
             val mediaAdapter = adapter.withGeneratedImages(store, id, run.id.takeIf { run.isGroup }.orEmpty())
-            val compression = compaction(mediaAdapter, model)
+            val compression = compaction(mediaAdapter, config, model)
             AgentRunner(mediaAdapter).run(model, input.systemPrompt, history, registry, assistant.mode, approvals,
-                conversationId = input.conversationId,
+                conversationId = input.conversationId, awaitingDelegations = awaitingDelegations,
                 contextRevisions = if (run.journal.isEmpty() && group == null) emptyMap() else null,
                 beforeRequest = { request ->
-                    if (group == null) compression.prepareRequest(request, commit) else group.prepare(request, compression, commit)
+                    val save: suspend (AgentMessage) -> Unit = { commit(it, emptySet()) }
+                    if (group == null) compression.prepareRequest(request, save) else group.prepare(request, compression, save)
                 },
                 onStreamDraft = onDraft, onEvent = { event ->
                     when (event) {
-                        is AgentRunEvent.AssistantCommitted -> commit(event.message)
+                        is AgentRunEvent.AssistantCommitted -> commit(event.message, emptySet())
                         is AgentRunEvent.AssistantInterrupted -> onInterruptedReply(event.message)
                         is AgentRunEvent.ToolStarted -> onActivity(event.call, true)
                         is AgentRunEvent.ParallelCompleted -> onActivity(event.call, false)
-                        is AgentRunEvent.WorkFinished -> commit(event.message)
+                        is AgentRunEvent.WorkFinished -> commit(event.message, emptySet())
                         is AgentRunEvent.ToolFinished -> {
-                            commit(event.message)
+                            commit(event.message, event.reviewedMedia)
                             event.message.attachments.filterTo(images) { it.kind == AttachmentKind.IMAGE }
                         }
                         else -> Unit // Request logs contain provider details and are not chat records.
@@ -107,9 +109,11 @@ internal class ServerTurn(
                 }
             }
         } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        val available = config.summaryPreset(model) != null
         return com.henry.dalapp.host.HostContext(estimate?.tokens, ContextBudget.inputLimit(model),
-            ContextBudget.trigger(model, ContextBudget.DEFAULT_THRESHOLD), estimate != null && ContextBudget.canCompact(history, model),
-            receipts.lastInput, estimate?.source == InputSource.REPORTED, receipts.cache)
+            config.compaction.trigger(model), available && estimate != null && ContextBudget.canCompact(history, model),
+            receipts.lastInput, estimate?.source == InputSource.REPORTED, receipts.cache,
+            compaction = config.compaction, compactionAvailable = available)
     }
 
     suspend fun groupContext(
@@ -120,7 +124,7 @@ internal class ServerTurn(
         val run = com.henry.dalapp.host.HostRun("estimate", ServerEngine.RUNNING, groupId = groupId)
         val history = group.history(store.groupWork(assistant.id, groupId, ""))
         withInput(assistant, config, model, run, history, handoffs, { false }, group, userGrant = userGrant) { input, _, _ ->
-            com.henry.dalapp.host.groupContextSnapshot(input, ContextBudget.DEFAULT_THRESHOLD)
+            com.henry.dalapp.host.groupContextSnapshot(input, config.compaction, config.summaryPreset(model) != null)
         }
     }
 
@@ -128,13 +132,12 @@ internal class ServerTurn(
         assistant: HostAssistant, config: ServerConfig, model: ModelPreset, run: com.henry.dalapp.host.HostRun,
         history: List<AgentMessage>, handoffs: ServerHandoffs, group: GroupTurn?, userGrant: Long?,
     ): AgentMessage? = withInput(assistant, config, model, run, history, handoffs, { false }, group, userGrant = userGrant) { input, _, _ ->
-        val compression = compaction(adapter.withGeneratedImages(store, assistant.id), model)
+        val compression = compaction(adapter.withGeneratedImages(store, assistant.id), config, model)
         if (group == null) compression.prepare(input, manual = true) else group.prepare(input, compression) { }
     }
 
-    private fun compaction(adapter: LlmAdapter, model: ModelPreset) =
-        // The same sharing lease covers summary requests. Never use an unshared provider.
-        ContextCompactor(adapter).newRun(ContextBudget.DEFAULT_THRESHOLD, model, {}, {})
+    private fun compaction(adapter: LlmAdapter, config: ServerConfig, model: ModelPreset) =
+        ContextCompactor(adapter).newRun(config.compaction.percent, config.summaryPreset(model), {}, {})
 
     private suspend fun <T> withInput(
         assistant: HostAssistant, config: ServerConfig, model: ModelPreset, run: com.henry.dalapp.host.HostRun,
@@ -187,9 +190,9 @@ internal class ServerTurn(
                             if (saved.enabled) skills[saved.id] = saved
                             saved
                         },
-                        serverScheduleTools(assistant, model, schedules), group, interactive,
+                        serverScheduleTools(assistant, model, schedules), group, interactive, regenerating = regeneration,
                     ) {
-                        if (run.journal.isEmpty() && !regeneration) handoffs.tools() + cancelContinuationsTool(cancelContinuations)
+                        if (run.journal.isEmpty()) handoffs.tools() + cancelContinuationsTool(cancelContinuations)
                         else emptyList()
                     })
                 } },

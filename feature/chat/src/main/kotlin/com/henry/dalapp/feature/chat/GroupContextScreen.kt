@@ -46,9 +46,9 @@ internal fun GroupContextScreen(
     editable: Boolean,
     onBack: () -> Unit,
     onRefresh: (GroupMember) -> Unit,
-    onCompact: (GroupMember) -> Unit,
+    onCompact: (GroupMember, GroupCompaction) -> Unit,
 ) {
-    var confirmId by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmation by remember(thread.id) { mutableStateOf<Pair<String, GroupCompaction>?>(null) }
     var summaryId by rememberSaveable { mutableStateOf<String?>(null) }
     val roster = thread.profile.members
     val anchor = thread.events.lastOrNull()?.id
@@ -98,12 +98,15 @@ internal fun GroupContextScreen(
                         TextButton(enabled = editable && !reading && context.compacting == null, onClick = { onRefresh(member) }) {
                             Text(stringResource(R.string.group_context_refresh))
                         }
-                        val canCompact = data?.canCompact == true && !stale && !reading && editable && context.compacting == null
-                        TextButton(enabled = canCompact, onClick = { confirmId = member.id }) {
+                        val target = data?.target
+                        val canCompact = data?.canCompact == true && target != null && !stale && !reading && editable && context.compacting == null
+                        TextButton(enabled = canCompact, onClick = { if (target != null) confirmation = member.id to target }) {
                             Text(stringResource(R.string.context_compact))
                         }
                         when {
                             !editable -> GroupContextStatus(stringResource(R.string.group_edit_busy))
+                            data?.policyPending == true -> GroupContextStatus(stringResource(R.string.context_policy_pending))
+                            data != null && target == null -> GroupContextStatus(stringResource(R.string.context_model_unavailable))
                             data != null && !data.canCompact -> GroupContextStatus(stringResource(R.string.context_compact_unavailable))
                         }
                     }
@@ -111,14 +114,17 @@ internal fun GroupContextScreen(
             }
         }
     }
-    roster.singleOrNull { it.id == confirmId }?.let { member ->
-        val entry = context.entries[member.id]
-        GroupConfirm(stringResource(R.string.context_compact), stringResource(R.string.group_compact_confirm, member.labelIn(roster)),
-            editable && context.compacting == null && context.reading[member.id] != true &&
-                entry?.value?.canCompact == true && entry.anchor == anchor && !entry.failed,
-            onClose = { confirmId = null }, destructive = false) {
-            confirmId = null
-            onCompact(member)
+    confirmation?.let { (id, target) ->
+        val member = roster.singleOrNull { it.id == id } ?: return@let
+        val entry = context.entries[id]
+        val reading = entry?.value
+        GroupConfirm(stringResource(R.string.context_compact),
+            stringResource(R.string.group_compact_confirm, member.labelIn(roster), modelLabel(target.name, target.service)),
+            editable && context.compacting == null && context.reading[id] != true &&
+                entry != null && entry.anchor == anchor && !entry.failed && reading?.canCompact == true && reading.target == target,
+            onClose = { confirmation = null }, destructive = false) {
+            confirmation = null
+            onCompact(member, target)
         }
     }
     roster.singleOrNull { it.id == summaryId }?.let { member ->

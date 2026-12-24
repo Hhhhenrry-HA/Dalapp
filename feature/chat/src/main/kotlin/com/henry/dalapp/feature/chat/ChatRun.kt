@@ -22,7 +22,7 @@ import kotlinx.serialization.json.JsonObject
 /** Only newly generated outputs are user-facing deliverables. Never forward reference or workspace images. */
 internal fun generatedHandoffImages(produced: List<AgentMessage>): List<MessageAttachment> = produced
     .filter { it.role == MessageRole.TOOL && it.toolName == IMAGE_GENERATE_TOOL_NAME && it.toolStatus == ToolOutcomeStatus.SUCCEEDED }
-    .flatMap { it.attachments }.filter { it.kind == AttachmentKind.IMAGE }.distinctBy { it.id }
+    .flatMap { it.attachments }.filter { it.kind == AttachmentKind.IMAGE && !it.awaitingReview }.distinctBy { it.id }
 
 /** Only counts from the recipient's live plan may be shown on the issuer's card. */
 data class DelegationProgress(val delegationId: String, val done: Int, val total: Int)
@@ -98,7 +98,7 @@ internal class ChatRun(
 
     val compacting = MutableStateFlow(false)
     val preparing = MutableStateFlow(true)
-    val plan = TaskPlanProjection(id)
+    val plan = TaskPlanProjection(runId)
     private val topic = title.trim().lineSequence().firstOrNull().orEmpty().take(64)
     val activity = combine(approval, compacting, preparing, plan.state) { request, compressing, starting, progress ->
         val phase = when {
@@ -107,11 +107,12 @@ internal class ChatRun(
             starting -> GenerationPhase.PREPARING
             else -> GenerationPhase.GENERATING
         }
-        val counts = if (delegation != null && progress != null && progress.steps.isNotEmpty()) {
-            DelegationProgress(delegation.id, progress.done, progress.steps.size)
+        val steps = progress?.plan?.steps.orEmpty()
+        val counts = if (delegation != null && steps.isNotEmpty()) {
+            DelegationProgress(delegation.id, steps.count { it.status == "completed" }, steps.size)
         } else null
         AssistantActivity(
-            runId = runId, topic = progress?.current?.title ?: topic, phase = phase, fromName = fromName,
+            runId = runId, topic = steps.firstOrNull { it.status == "in_progress" }?.title ?: topic, phase = phase, fromName = fromName,
             scheduled = scheduled != null, conversationId = id, issuerId = delegation?.ownerId, delegationProgress = counts,
         )
     }

@@ -37,7 +37,7 @@ internal fun Connection.historyEpoch(owner: String) = query("SELECT epoch FROM c
     it.getString(1)
 }.singleOrNull() ?: HISTORY_INITIAL
 
-private fun Connection.bumpHistory(owner: String) = change("""INSERT INTO chat_history_epoch VALUES (?,?)
+internal fun Connection.bumpHistory(owner: String) = change("""INSERT INTO chat_history_epoch VALUES (?,?)
     ON CONFLICT(owner) DO UPDATE SET epoch=excluded.epoch""", owner, UUID.randomUUID().toString())
 
 internal fun Connection.historyOperation(owner: String, id: String) = query(
@@ -225,7 +225,7 @@ internal fun Connection.deletePrivateMessage(owner: String, targetId: String): B
 internal fun Connection.ownsHistoryMedia(owner: String, question: AgentMessage): Boolean = question.attachments.all { source ->
     source.localPath.isEmpty() && query("""SELECT 1 FROM generated_media
         WHERE owner=? AND id=? AND receipt=? AND descriptor=?""", owner, source.id, question.id,
-        HostWire.json.encodeToString(source)) { true }.isNotEmpty()
+        source.mediaDescriptor) { true }.isNotEmpty()
 }
 
 /** New user messages exclusively own their uploaded bytes; do not retain references to older receipts. */
@@ -237,7 +237,7 @@ internal fun Connection.copyHistoryMedia(owner: String, run: String, originalId:
         change("""INSERT INTO generated_media(owner,id,run_id,receipt,descriptor,size,digest)
             SELECT owner,?,?,?,?,size,digest FROM generated_media
             WHERE owner=? AND id=? AND receipt=? AND descriptor=?""", target.id, run, question.id,
-            HostWire.json.encodeToString(target), owner, source.id, original.id, HostWire.json.encodeToString(source))
+            target.mediaDescriptor, owner, source.id, original.id, source.mediaDescriptor)
         check(update("""INSERT INTO generated_media_block(owner,media_id,start,data)
             SELECT owner,?,start,data FROM generated_media_block WHERE owner=? AND media_id=?""", target.id, owner, source.id) > 0)
     }

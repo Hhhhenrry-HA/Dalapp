@@ -8,7 +8,23 @@ import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.ConversationCache
 import com.henry.dalapp.agent.GroupMember
 import com.henry.dalapp.agent.GroupThread
+import com.henry.dalapp.host.HostCompaction
+import com.henry.dalapp.host.HostContext
+import com.henry.dalapp.host.HostModelGrant
 import kotlinx.coroutines.CancellationException
+
+/** The confirmation belongs to one reading, including the concrete model when following chat. */
+internal data class GroupCompaction(
+    val policy: HostCompaction, val id: String, val name: String, val service: String,
+    val localDigest: String? = null, val grant: HostModelGrant? = null,
+)
+
+internal fun HostContext.forMember(target: GroupCompaction?, expected: HostCompaction = compaction): GroupMemberContext {
+    val pending = compaction != expected
+    val confirmed = target?.takeIf { !pending && compactionAvailable && compaction == it.policy }
+    return GroupMemberContext(estimate, limit, trigger, lastInput, reported, canCompact && confirmed != null,
+        summary, cache = cache, compactions = compactions, policyPending = pending, target = confirmed)
+}
 
 internal data class GroupMemberContext(
     val tokens: Int?,
@@ -21,6 +37,8 @@ internal data class GroupMemberContext(
     val lastUpdatedAt: Long? = null,
     val cache: ConversationCache? = null,
     val compactions: Int = 0,
+    val policyPending: Boolean = false,
+    val target: GroupCompaction? = null,
 ) {
     val fraction: Double? get() = limit?.takeIf { it > 0 }?.let { max -> tokens?.toDouble()?.div(max) }
 }
@@ -72,11 +90,11 @@ internal class GroupContextUi {
         }
     }
 
-    suspend fun compact(groups: GroupChat, thread: GroupThread, member: GroupMember) {
-        if (compacting != null || reading[member.id] == true) return
+    suspend fun compact(groups: GroupChat, thread: GroupThread, member: GroupMember, target: GroupCompaction) {
+        if (compacting != null || reading[member.id] == true || entries[member.id]?.value?.target != target) return
         compacting = member.id
         try {
-            fetch(thread, member, Failure.COMPACT) { groups.compactMemberContext(thread, member) }
+            fetch(thread, member, Failure.COMPACT) { groups.compactMemberContext(thread, member, target) }
         } finally {
             compacting = null
         }

@@ -8,10 +8,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.NetworkCheck
@@ -59,16 +61,19 @@ internal fun NetworkHomeEntry(onClick: () -> Unit) {
 @Composable
 internal fun NetworkScreen(onBack: () -> Unit) {
     val state by NetworkManager.state.collectAsStateWithLifecycle()
+    val rulesUnavailable by NetworkManager.rulesUnavailable.collectAsStateWithLifecycle()
+    val split = state.enabled && state.domesticDirect && !rulesUnavailable
     val scope = rememberCoroutineScope()
     val operationFailed = stringResource(R.string.network_action_failed)
     var busy by remember { mutableStateOf(false) }
     var adding by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<NetworkEditTarget?>(null) }
     var deleting by remember { mutableStateOf<NetworkSource?>(null) }
     var actionError by remember { mutableStateOf<String?>(null) }
     val stateError = state.error?.takeIf(String::isNotBlank)
     var stateErrorDismissed by remember(stateError) { mutableStateOf(false) }
     var latency by remember(state.enabled, state.selectedId) { mutableStateOf<Long?>(null) }
-    var filter by remember(state.nodes) { mutableStateOf("") }
+    var filter by remember(state.sources) { mutableStateOf("") }
     val visibleNodes = remember(state.nodes, filter) {
         state.nodes.filter { it.name.contains(filter.trim(), ignoreCase = true) }
     }
@@ -126,7 +131,7 @@ internal fun NetworkScreen(onBack: () -> Unit) {
                 )
             }
             LazyColumn(
-                modifier = Modifier.fillMaxSize().selectableGroup(),
+                modifier = Modifier.fillMaxWidth().weight(1f).selectableGroup(),
                 contentPadding = PaddingValues(DalappSpacing.Page),
                 verticalArrangement = Arrangement.spacedBy(DalappSpacing.Small),
             ) {
@@ -148,6 +153,7 @@ internal fun NetworkScreen(onBack: () -> Unit) {
                                     stringResource(when {
                                         selected == null && !state.enabled -> R.string.network_select_to_enable
                                         selected == null -> R.string.network_choose_node
+                                        split -> R.string.network_node_split
                                         state.enabled -> R.string.network_node_manual
                                         else -> R.string.network_follow_system
                                     }),
@@ -164,8 +170,34 @@ internal fun NetworkScreen(onBack: () -> Unit) {
                         }
                     }
                 }
+                if (state.enabled) item("domestic_direct") {
+                    val canToggle = !busy && !rulesUnavailable && selected != null
+                    PreferenceBlock {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 64.dp)
+                                .toggleable(value = split, enabled = canToggle, role = Role.Switch) { value ->
+                                    perform { NetworkManager.setDomesticDirect(value) }
+                                }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(stringResource(R.string.network_domestic_direct), style = MaterialTheme.typography.bodyLarge)
+                                Text(stringResource(R.string.network_domestic_detail), style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(checked = split, onCheckedChange = null, enabled = canToggle)
+                        }
+                    }
+                }
                 item("route_notice") {
-                    Text(stringResource(R.string.network_route_notice), style = MaterialTheme.typography.bodySmall,
+                    if (state.enabled && rulesUnavailable && selected != null) {
+                        Text(stringResource(R.string.network_rules_unavailable), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error)
+                    }
+                    val dns = stringResource(if (split) R.string.network_dns_split else R.string.network_dns_proxy)
+                    Text(stringResource(R.string.network_route_notice) + dns, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 item("actions") {
@@ -207,6 +239,10 @@ internal fun NetworkScreen(onBack: () -> Unit) {
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                             ) {
+                                TextButton(enabled = !busy, onClick = {
+                                    val single = if (source.subscription) null else state.nodes.singleOrNull { it.sourceId == source.id }
+                                    editing = NetworkEditTarget(source, single)
+                                }) { Text(stringResource(R.string.network_edit)) }
                                 if (source.subscription) TextButton(
                                     enabled = !busy, onClick = { perform { NetworkManager.refresh(source.id) } },
                                 ) { Text(stringResource(R.string.network_refresh)) }
@@ -228,36 +264,55 @@ internal fun NetworkScreen(onBack: () -> Unit) {
                 }
                 items(visibleNodes, key = { "node:${it.id}" }) { node ->
                     val checked = selected?.id == node.id
+                    val source = sourcesById[node.sourceId]
                     PreferenceBlock {
-                        Row(
-                            modifier = Modifier.fillMaxWidth()
-                                .selectable(checked, enabled = !busy, role = Role.RadioButton) {
-                                    if (!checked) perform { NetworkManager.select(node.id) }
-                                }
-                                .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            RadioButton(selected = checked, onClick = null, enabled = !busy)
-                            Column {
-                                Text(node.name, style = MaterialTheme.typography.bodyLarge)
-                                if (node.name in duplicateNames) {
-                                    sourcesById[node.sourceId]?.let { source ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                modifier = Modifier.weight(1f)
+                                    .selectable(checked, enabled = !busy, role = Role.RadioButton) {
+                                        if (!checked) perform { NetworkManager.select(node.id) }
+                                    }
+                                    .heightIn(min = 56.dp).padding(start = 16.dp, top = 8.dp, bottom = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioButton(selected = checked, onClick = null, enabled = !busy)
+                                Column {
+                                    Text(node.name, style = MaterialTheme.typography.bodyLarge)
+                                    if (node.name in duplicateNames && source != null) {
                                         Text(source.name, style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
                             }
+                            if (source != null) IconButton(
+                                enabled = !busy, onClick = { editing = NetworkEditTarget(source, node) },
+                                modifier = Modifier.padding(end = 4.dp),
+                            ) {
+                                Icon(Icons.Rounded.Edit, stringResource(R.string.network_edit_named, node.name), Modifier.size(19.dp))
+                            }
                         }
                     }
                 }
-                item("core_license") { CoreLicense() }
             }
+            CoreLicense()
         }
     }
 
     if (adding) {
         NetworkAddDialog(onDismiss = { adding = false }, onAdd = NetworkManager::add)
+    }
+    editing?.let { target ->
+        NetworkEditDialog(
+            target = target,
+            active = state.enabled && selected != null && target.node?.id == selected.id,
+            dismiss = { editing = null },
+            saved = {
+                actionError = null
+                if (filter.isNotEmpty() && target.node != null) filter = ""
+                editing = null
+            },
+        )
     }
     deleting?.let { source ->
         AlertDialog(

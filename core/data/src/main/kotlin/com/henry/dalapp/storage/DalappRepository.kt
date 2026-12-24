@@ -18,6 +18,7 @@ import com.henry.dalapp.agent.delegationContinuationMessage
 import com.henry.dalapp.agent.delegationResultId
 import com.henry.dalapp.agent.delegationResultMessage
 import com.henry.dalapp.agent.isDelegationEvent
+import com.henry.dalapp.agent.releaseMedia
 import com.henry.dalapp.agent.validExpression
 import com.henry.dalapp.agent.withoutDelegationQuestion
 import com.henry.dalapp.env.CommandSession
@@ -855,6 +856,12 @@ class DalappRepository internal constructor(
         val oldSuffix = history.filter { it.position > question.position }
         versions.insertMessages(oldSuffix.mapIndexed { index, row -> row.toDomain().versionRow(superseded.id, index) })
         val updatedSuffix = versions.messages(draft.id).map { it.decode() } + listOfNotNull(reply)
+        if (reply == null) {
+            // A yielded plan or handoff is not a replacement. Only the terminal written delivery counts.
+            val batch = updatedSuffix.lastOrNull { it.role == MessageRole.ASSISTANT }
+            check(batch != null && com.henry.dalapp.agent.DeliverResponseProtocol
+                .deliveredBodyOrNull(batch, ToolReceipts(updatedSuffix)) != null)
+        }
         convDao.deleteFromPosition(conversationId, question.position + 1)
         convDao.insertMessages(updatedSuffix.mapIndexed { index, message -> message.toEntity(conversationId, question.position + 1 + index) })
         convDao.touchConversation(conversationId, System.currentTimeMillis())
@@ -1003,25 +1010,45 @@ class DalappRepository internal constructor(
         else services.withServiceChanges({ revokeAssistant(id) }, ::removeHistory)
     }
 
-    suspend fun appendMessage(conversationId: String, message: AgentMessage, handoff: Delegation? = null): Boolean = writeMutex.withLock {
+    suspend fun appendMessage(conversationId: String, message: AgentMessage, handoff: Delegation? = null,
+                              reviewedMedia: Set<String> = emptySet()): Boolean = writeMutex.withLock {
         require(message.delegationSource == null)
         // Guard: if conversation was deleted while a run was finishing, do NOT resurrect or orphan-insert
         if (convDao.findById(conversationId) == null) return@withLock false
         db.withTransaction {
             val draft = versions.draft(conversationId)
             if (draft != null) {
+                check(handoff == null)
                 check(message.role == MessageRole.TOOL ||
                     (message.expression != null && message.validExpression() && message.attachments.isNotEmpty()))
                 appendVersionMessage(draft.id, message)
             } else {
                 convDao.appendToHistory(conversationId, message.toEntity(conversationId, 0))
             }
+            if (reviewedMedia.isNotEmpty()) {
+                if (draft == null) {
+                    for (ids in reviewedMedia.chunked(500)) {
+                        val rows = convDao.liveToolMessages(conversationId, ids)
+                        check(rows.size == ids.size)
+                        for (row in rows) {
+                            val released = row.toDomain().releaseMedia(message)
+                            convDao.upsertMessage(row.copy(attachmentsJson = AgentJson.encodeToString(released.attachments)))
+                        }
+                    }
+                } else {
+                    val rows = versions.messages(draft.id).filter { it.id in reviewedMedia }
+                    check(rows.size == reviewedMedia.size)
+                    for (row in rows) {
+                        val released = row.decode().releaseMedia(message)
+                        check(versions.updateReceipt(draft.id, row.id, AgentJson.encodeToString(released)) == 1)
+                    }
+                }
+            }
             // The same draft ID may already have a streamed preamble. Never recover that text
             // over a paid result if the process dies between this transaction and finishRun.
             if (message.expression != null) local.checkpoint(conversationId, null, "")
             if (handoff != null) {
-                val turn = if (draft == null) convDao.latestTurn(conversationId).map { it.toDomain() }
-                    else versions.messages(draft.id).map { it.decode() }
+                val turn = convDao.latestTurn(conversationId).map { it.toDomain() }
                 check(handoff.ownerId == conversationId && DelegationReceipt.paired(turn).any {
                     it.messageId == message.id && it.matches(handoff)
                 })

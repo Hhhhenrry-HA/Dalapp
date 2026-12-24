@@ -17,6 +17,8 @@ import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.approveGroupGuests
 import com.henry.dalapp.storage.readGroupGuestPortrait
 import com.henry.dalapp.storage.uploadAttachments
+import com.henry.dalapp.storage.summaryModel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -129,21 +131,27 @@ internal class RemoteGroup(
         ref
     }
 
-    suspend fun context(thread: GroupThread, key: HostedId, compact: Boolean): HostContext {
+    suspend fun context(thread: GroupThread, key: HostedId, confirmed: GroupCompaction?): GroupMemberContext {
         val host = availableForNewOperation(key)
         val member = host.assistants.singleOrNull { it.id == key.assistant } ?: throw GroupIssue("这位成员已不在原设备上。")
-        val model = host.models(fleet.profiles.value).singleOrNull { it.id == member.modelId }
+        val profiles = repository.getProviderProfiles()
+        val models = host.models(profiles)
+        val model = models.singleOrNull { it.id == member.modelId }
             ?: throw GroupIssue("请先在设备管理中共享这位成员使用的模型。")
+        val policy = host.compactionPolicy(repository.preferences.settings.first(), profiles)
+        val target = policy.summaryModel(model, models)?.let { GroupCompaction(policy, it.id, it.name, it.service, grant = it.grant) }
+        if (confirmed != null && confirmed != target) throw GroupIssue(resources.getString(R.string.group_compact_changed))
         val ref = sync(thread, key)
         val request = HostRequest(HOST_GROUP_CONTEXT, key.server, assistantId = key.assistant, groupId = thread.id,
             groupRef = ref, modelId = model.id, modelGrant = model.grant, revision = member.revision)
-        if (compact) {
+        if (confirmed != null) {
             val pending = PendingGroupRun(thread.id, key.key, UUID.randomUUID().toString(), thread.events.last().id, compacting = true)
-            admit(host.sshId, pending, request.copy(action = HOST_GROUP_COMPACT, runId = pending.runId))
+            admit(host.sshId, pending, request.copy(action = HOST_GROUP_COMPACT, runId = pending.runId, compaction = confirmed.policy))
             await(pending, {}, sharedChannel = false) { false }
         }
         return try {
-            checkNotNull(fleet.request(host.sshId, request).context)
+            val context = checkNotNull(fleet.request(host.sshId, request).context)
+            context.forMember(target, policy)
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { throw e.groupConnectionIssue() }
     }
@@ -189,9 +197,12 @@ internal class RemoteGroup(
             fleet.request(ssh, req)
         } catch (e: CancellationException) { throw e }
         catch (e: HostFailure) {
-            if (e.code in setOf("BUSY", "STALE", "STALE_GROUP_HISTORY", "MODEL_UNAVAILABLE", "NOT_FOUND", "INVALID", "FILE_UNAVAILABLE", "NO_COMPACTION")) {
+            if (e.code in setOf("BUSY", "STALE", "STALE_GROUP_HISTORY", "MODEL_UNAVAILABLE", "NOT_FOUND", "INVALID", "FILE_UNAVAILABLE",
+                    "NO_COMPACTION", "COMPACTION_STALE", "COMPACTION_UNAVAILABLE")) {
                 store.forget(pending.runId)
                 throw GroupIssue(when (e.code) {
+                    "COMPACTION_STALE" -> resources.getString(if (pending.compacting) R.string.group_compact_changed else R.string.context_policy_pending)
+                    "COMPACTION_UNAVAILABLE" -> resources.getString(R.string.context_model_unavailable)
                     "NO_COMPACTION" -> "暂时没有可压缩的早期内容。"
                     "BUSY" -> resources.getString(DesignR.string.status_busy)
                     "STALE_GROUP_HISTORY" -> "群记录与服务器已有工作不一致，未开始新任务。"

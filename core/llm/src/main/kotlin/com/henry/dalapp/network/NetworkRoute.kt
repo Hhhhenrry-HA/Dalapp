@@ -11,6 +11,7 @@ import java.net.Socket
 import java.net.SocketAddress
 import java.net.URI
 import java.util.WeakHashMap
+import java.util.concurrent.TimeUnit
 
 /** Only the Android application installs an override. Server JVMs keep their own selector. */
 object NetworkRoute : ProxySelector() {
@@ -28,7 +29,29 @@ object NetworkRoute : ProxySelector() {
             }
             true
         }
-    @Volatile private var endpoint: InetSocketAddress? = null
+    private class Gateway(
+        val address: InetSocketAddress,
+        val directDns: ((String) -> okhttp3.Dns?)?,
+        val directSetupMillis: ((String) -> Int?)?,
+        val startupMillis: () -> Int,
+    ) {
+        val origins = java.util.concurrent.ConcurrentHashMap<SocketAddress, String>()
+    }
+
+    /** Invoked after browser domain policy checks, on its DNS worker. Never borrow a new route. */
+    fun directDnsFor(address: InetSocketAddress, host: String): okhttp3.Dns? {
+        val active = installed?.takeIf { it.address == address } ?: throw java.net.UnknownHostException()
+        return active.directDns?.invoke(host)
+    }
+
+    /** Called after the gateway verifies the other socket belongs to this process. */
+    fun pinnedOrigin(address: InetSocketAddress, peer: SocketAddress): String? {
+        val active = installed?.takeIf { it.address == address } ?: throw IOException()
+        return active.origins[peer]
+    }
+
+    @Volatile private var installed: Gateway? = null
+    private val endpoint get() = installed?.address
     val webReady = kotlinx.coroutines.flow.MutableStateFlow(true)
     val enabled get() = endpoint != null
 
@@ -44,10 +67,52 @@ object NetworkRoute : ProxySelector() {
 
     fun overrideFor(host: String): InetSocketAddress? = endpoint?.takeUnless { loopback(host) }
 
-    fun install(address: InetSocketAddress?) {
+    private fun gatewayAt(address: InetSocketAddress?) = installed?.takeIf { it.address == address }
+
+    private fun addTimeout(base: Int, extra: Int): Int =
+        (base.toLong() + extra).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
+    private fun setupReadTimeout(base: Int, direct: Int?, cold: Int): Int = when {
+        base <= 0 -> base
+        direct != null -> maxOf(base, addTimeout(direct, 1_000)) // Allow time to hand back the CONNECT response.
+        else -> addTimeout(base, cold)
+    }
+
+    /** For the SSH HTTP CONNECT response only; the caller restores its normal SSH timeout. IO thread only. */
+    fun gatewayHandshakeTimeout(address: InetSocketAddress, host: String, timeout: Int): Int {
+        val owner = gatewayAt(address) ?: return timeout
+        val direct = owner.directSetupMillis?.invoke(host)
+        return setupReadTimeout(timeout, direct, if (direct == null) owner.startupMillis() else 0)
+    }
+
+    /** A request may have to wait for gateway setup before ordinary I/O begins. Recheck per
+     * call so the extra allowance is never stored on the shared client. A host requires IO. */
+    fun withStartupBudget(client: OkHttpClient, address: InetSocketAddress?, host: String? = null): OkHttpClient {
+        val owner = gatewayAt(address) ?: return client
+        val direct = host?.let { owner.directSetupMillis?.invoke(it) }
+        val cold = if (direct == null) owner.startupMillis() else 0
+        val call = client.callTimeoutMillis.let { if (it > 0) addTimeout(it, direct ?: cold) else it }
+        val read = setupReadTimeout(client.readTimeoutMillis, direct, cold)
+        if (call == client.callTimeoutMillis && read == client.readTimeoutMillis) return client
+        return client.newBuilder().callTimeout(call.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(read.toLong(), TimeUnit.MILLISECONDS).build()
+    }
+
+    /** For short-lived HTTP requests routed by this selector. Classify the origin on the caller's IO thread. */
+    fun newCall(client: OkHttpClient, request: okhttp3.Request): okhttp3.Call {
+        val host = request.url.host
+        return withStartupBudget(client, overrideFor(host), host).newCall(request)
+    }
+
+    fun install(
+        address: InetSocketAddress?,
+        directDns: ((String) -> okhttp3.Dns?)? = null,
+        directSetupMillis: ((String) -> Int?)? = null,
+        startupMillis: () -> Int = { 0 },
+    ) {
         val retired = synchronized(sessions) {
             if (endpoint == address) return
-            endpoint = address
+            installed = address?.let { Gateway(it, directDns, directSetupMillis, startupMillis) }
             sessions.values.toList().also { sessions.clear() }
         }
         for (close in retired) kotlinx.coroutines.Dispatchers.IO.dispatch(kotlin.coroutines.EmptyCoroutineContext, Runnable(close))
@@ -72,15 +137,25 @@ object NetworkRoute : ProxySelector() {
      * Keep the caller's real Socket so TLS still uses its original hostname and file descriptor. */
     fun connectPinned(
         socket: Socket, host: InetAddress, port: Int, timeoutMillis: Int,
-        expectedGateway: InetSocketAddress, connectGateway: (InetSocketAddress, Int) -> Unit,
+        expectedGateway: InetSocketAddress, origin: String?, connectGateway: (InetSocketAddress, Int) -> Unit,
     ) {
         val originalTimeout = socket.soTimeout
+        var registered: SocketAddress? = null
+        val owner = installed
         try {
-            if (endpoint != expectedGateway || host.isLoopbackAddress || port !in 1..65535) throw IOException()
+            if (owner == null || owner.address != expectedGateway || host.isLoopbackAddress || port !in 1..65535) throw IOException()
             val timeout = if (timeoutMillis > 0) timeoutMillis else 15_000
             connectGateway(expectedGateway, timeout)
-            if (socket.remoteSocketAddress != expectedGateway || endpoint != expectedGateway) throw IOException()
-            socket.soTimeout = timeout
+            if (socket.remoteSocketAddress != expectedGateway || installed !== owner) throw IOException()
+            if (owner.directDns != null && origin != null) {
+                val peer = socket.localSocketAddress ?: throw IOException()
+                if (owner.origins.putIfAbsent(peer, origin) != null) throw IOException()
+                registered = peer
+            }
+            val direct = owner.directSetupMillis?.invoke(origin ?: host.hostAddress.orEmpty()) != null
+            // The browser already resolved the name and pins the IP; its normal CONNECT timeout
+            // covers the direct dial. Only the node path can wait for a cold REALITY probe.
+            socket.soTimeout = setupReadTimeout(timeout, null, if (direct) 0 else owner.startupMillis())
             val ip = host.hostAddress ?: throw IOException()
             val target = if (':' in ip) "[$ip]:$port" else "$ip:$port"
             val request = "CONNECT $target HTTP/1.1\r\nHost: $target\r\n\r\n"
@@ -99,6 +174,8 @@ object NetworkRoute : ProxySelector() {
         } catch (error: Exception) {
             socket.close()
             throw error
+        } finally {
+            registered?.let { owner?.origins?.remove(it) }
         }
     }
 

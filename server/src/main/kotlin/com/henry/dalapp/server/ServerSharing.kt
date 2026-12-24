@@ -12,6 +12,8 @@ import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostService
 import com.henry.dalapp.host.HostServiceKind
 import com.henry.dalapp.host.HostWire
+import com.henry.dalapp.host.HOST_COMPACTION_POLICY
+import com.henry.dalapp.host.HostCompaction
 import com.henry.dalapp.server.ServerEngine.Companion.error
 import kotlinx.coroutines.Job
 import java.security.MessageDigest
@@ -24,7 +26,7 @@ internal class ServerSharing(private val store: ServerStore) {
     @Volatile var config = store.config()
         private set
 
-    private data class Lease(val model: ModelPreset, val job: Job)
+    private data class Lease(val model: ModelPreset, val job: Job, val summaryId: String?)
     private val leases = mutableMapOf<String, Lease>()
 
     fun authenticate(req: HostRequest): Boolean {
@@ -38,12 +40,22 @@ internal class ServerSharing(private val store: ServerStore) {
         return MessageDigest.isEqual(config.token.encodeToByteArray(), req.token.encodeToByteArray())
     }
 
+    enum class Compression { NONE, AUTO, MANUAL }
+
     @Synchronized fun admit(owner: String, modelId: String, grant: com.henry.dalapp.host.HostModelGrant?,
+        expectedPolicy: HostCompaction? = null, compression: Compression = Compression.AUTO,
         launch: (ServerConfig, ModelPreset) -> Job): HostReply? {
         if (leases.size >= 32 || owner in leases) return error("BUSY")
         val model = config.preset(modelId) ?: return error("MODEL_UNAVAILABLE")
         if (grant == null || config.grant(modelId) != grant) return error("STALE")
-        leases[owner] = Lease(model, launch(config, model))
+        if (compression == Compression.MANUAL && expectedPolicy == null) return error("COMPACTION_STALE")
+        if (expectedPolicy != null && expectedPolicy != config.policy.item) return error("COMPACTION_STALE")
+        val summary = when (compression) {
+            Compression.NONE -> null
+            Compression.AUTO -> if (config.compaction.percent == com.henry.dalapp.agent.ContextBudget.OFF) null else config.summaryPreset(model)
+            Compression.MANUAL -> config.summaryPreset(model) ?: return error("COMPACTION_UNAVAILABLE")
+        }
+        leases[owner] = Lease(model, launch(config, model), summary?.id)
         return null
     }
 
@@ -77,6 +89,16 @@ internal class ServerSharing(private val store: ServerStore) {
 
     private fun sync(req: HostRequest, origin: String?): HostReply {
         if (req.revision <= 0) return error("INVALID")
+        if (req.action == HOST_COMPACTION_POLICY) {
+            if (req.assistantId.isNotEmpty() || req.itemId.isNotEmpty()) return error("INVALID")
+            val policy = req.compaction?.takeIf { it.valid() } ?: return error("INVALID")
+            val old = config.policy
+            if (req.revision <= old.revision) return repeated(req, old.revision, policy == old.item)
+            store.share(HOST_COMPACTION_POLICY, GLOBAL_POLICY, req.revision, HostWire.json.encodeToString(policy), emptySet())
+            // Existing turns keep their admitted snapshot; a provider revocation still cancels its leases.
+            config = config.copy(policy = Revision(req.revision, policy))
+            return synced(req.revision)
+        }
         if (req.action == "user") {
             if (req.text.length > MAX_PROFILE) return error("INVALID")
             val previous = config.userRevision
@@ -143,8 +165,9 @@ internal class ServerSharing(private val store: ServerStore) {
             is HostService -> true
             else -> false
         }
-        for ((model, job) in leases.filterKeys { it != origin }.values) {
-            if (model.id in changedModels || (model.supportsTools && toolRevoked)) job.cancel()
+        for ((model, job, summaryId) in leases.filterKeys { it != origin }.values) {
+            if (model.id in changedModels || summaryId != null && summaryId in changedModels ||
+                model.supportsTools && toolRevoked) job.cancel()
         }
         return synced(req.revision)
     }

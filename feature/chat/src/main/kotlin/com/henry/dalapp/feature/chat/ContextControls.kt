@@ -5,9 +5,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -19,7 +21,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Compress
@@ -34,6 +35,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderState
 import androidx.compose.material3.Surface
@@ -55,6 +57,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -72,8 +75,17 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.CacheHits
 import com.henry.dalapp.agent.ContextBudget
+import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.ReasoningLevel
+import com.henry.dalapp.storage.AppSettings
+import com.henry.dalapp.storage.CompactionSync
+import com.henry.dalapp.storage.HostDevice
+import com.henry.dalapp.storage.compactionSync
+import com.henry.dalapp.storage.selectedCompactionPreset
 import com.henry.dalapp.ui.components.DalappSpacing
+import com.henry.dalapp.ui.components.SubPageScaffold
+import com.henry.dalapp.ui.components.dalappPageWidth
 import java.text.NumberFormat
 import kotlinx.coroutines.flow.drop
 import kotlin.math.roundToInt
@@ -167,16 +179,19 @@ internal fun ContextSheetContent(
     cache: CacheHits?,
     canCompact: Boolean,
     compactModel: String?,
+    compactModelKey: Any?,
+    compactionProblem: String?,
     isCompacting: Boolean,
     isGenerating: Boolean,
     onCompact: () -> Unit,
     onStop: (() -> Unit)?,
-    onCompactionSettings: (() -> Unit)?,
+    compactionSettingsSummary: CompactionSettingsSummary,
+    onCompactionSettings: () -> Unit,
     clear: ClearHistoryAction? = null,
     notice: String? = null,
 ) {
-    var confirm by rememberSaveable { mutableStateOf(false) }
     val busy = isCompacting || isGenerating
+    var confirm by remember(compactModel, compactModelKey, canCompact, busy) { mutableStateOf(false) }
     Column(
         modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
@@ -202,9 +217,11 @@ internal fun ContextSheetContent(
                 }
             }
             if (notice != null) Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (!busy && compactionProblem != null) Text(compactionProblem, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Column {
-            if (onCompactionSettings != null) SheetLinkRow(stringResource(R.string.context_settings_title), onCompactionSettings, !busy)
+            CompactionSettingsLink(compactionSettingsSummary, onCompactionSettings, enabled = !busy)
             if (clear != null) ClearHistoryButton(clear, !busy)
         }
     }
@@ -366,43 +383,146 @@ private fun SheetLinkRow(title: String, onClick: () -> Unit, enabled: Boolean, v
     }
 }
 
-/** Phone-wide compaction policy. It applies to every local chat, so it lives one level below the chat panel. */
+private fun List<ProviderProfile>.compactionChoices(): List<ProviderProfile> {
+    val counts = asSequence().flatMap { it.models.asSequence() }.groupingBy { it.id }.eachCount()
+    return mapNotNull { profile ->
+        val models = profile.models.filter { it.modelId.isNotBlank() && counts[it.id] == 1 }
+        if (models.isEmpty()) null else profile.copy(models = models)
+    }
+}
+
 @Composable
-internal fun CompactionSettingsPage(
-    autoPercent: Int,
+private fun compactionModelLabel(id: String?, preset: ModelPreset?): String = when {
+    id == null -> stringResource(R.string.context_follow_chat)
+    preset == null -> stringResource(R.string.context_model_missing)
+    else -> modelLabel(preset.name, preset.providerName)
+}
+
+data class CompactionSettingsSummary(val model: String, val threshold: String)
+
+@Composable
+private fun compactionThresholdLabel(threshold: Int): String = when (threshold) {
+    ContextBudget.DEFAULT_THRESHOLD -> stringResource(R.string.context_auto_default)
+    ContextBudget.OFF -> stringResource(R.string.context_auto_off)
+    else -> stringResource(R.string.context_percent, threshold)
+}
+
+@Composable
+fun compactionSettingsSummary(settings: AppSettings, profiles: List<ProviderProfile>): CompactionSettingsSummary {
+    val id = settings.compactionPresetId
+    val preset = remember(profiles, id) { settings.selectedCompactionPreset(profiles) }
+    return CompactionSettingsSummary(compactionModelLabel(id, preset), compactionThresholdLabel(settings.autoCompactPercent))
+}
+
+@Composable
+fun CompactionSettingsLink(
+    summary: CompactionSettingsSummary, onClick: () -> Unit, enabled: Boolean = true, icon: ImageVector? = null,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val stacked = maxWidth < 320.dp || androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.25f
+        val inset = if (icon == null) 0.dp else 16.dp
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget).clip(MaterialTheme.shapes.small)
+                .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+                .padding(horizontal = inset, vertical = DalappSpacing.Small),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Small),
+        ) {
+            if (icon != null) Icon(icon, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
+            val title = stringResource(R.string.context_settings_title)
+            if (stacked) {
+                Column(Modifier.weight(1f)) {
+                    Text(title, style = MaterialTheme.typography.bodyLarge)
+                    CompactionSettingsValue(summary)
+                }
+            } else {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                CompactionSettingsValue(summary, Modifier.weight(1f), Arrangement.End)
+            }
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, modifier = Modifier.size(20.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun CompactionSettingsValue(
+    summary: CompactionSettingsSummary, modifier: Modifier = Modifier, arrangement: Arrangement.Horizontal = Arrangement.Start,
+) {
+    val style = MaterialTheme.typography.bodyMedium
+    val color = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(modifier, horizontalArrangement = arrangement, verticalAlignment = Alignment.CenterVertically) {
+        Text(summary.model, Modifier.weight(1f, fill = false), style = style, color = color,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(stringResource(R.string.context_settings_summary_threshold, summary.threshold), style = style, color = color)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CompactionSettingsScreen(
+    settings: AppSettings,
+    profiles: List<ProviderProfile>,
+    devices: Collection<HostDevice>,
+    onManageDevices: () -> Unit,
     onChooseThreshold: (Int) -> Unit,
-    summaryModel: String,
-    onChooseModel: () -> Unit,
-    enabled: Boolean,
+    onChooseModel: (String?) -> Unit,
+    onManageModels: () -> Unit,
     onBack: () -> Unit,
 ) {
-    Column(
-        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.task_journal_back)) }
-            Column {
-                Text(stringResource(R.string.context_settings_title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text(stringResource(R.string.context_settings_scope), style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(R.string.context_auto_title), style = MaterialTheme.typography.bodyLarge)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                (ContextBudget.thresholds + ContextBudget.OFF).forEach { threshold ->
-                    val label = when (threshold) {
-                        ContextBudget.DEFAULT_THRESHOLD -> stringResource(R.string.context_auto_default)
-                        ContextBudget.OFF -> stringResource(R.string.context_auto_off)
-                        else -> stringResource(R.string.context_percent, threshold)
+    var choosingModel by rememberSaveable { mutableStateOf(false) }
+    val selected = settings.compactionPresetId
+    val preset = remember(profiles, selected) { settings.selectedCompactionPreset(profiles) }
+    SubPageScaffold(stringResource(R.string.context_settings_title), onBack) { padding ->
+        Column(
+            modifier = Modifier.dalappPageWidth().fillMaxSize().padding(padding)
+                .verticalScroll(rememberScrollState()).padding(DalappSpacing.Page),
+            verticalArrangement = Arrangement.spacedBy(DalappSpacing.Section),
+        ) {
+            Text(stringResource(R.string.context_settings_scope), style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            SheetLinkRow(stringResource(R.string.context_model_title), { choosingModel = true }, true,
+                compactionModelLabel(selected, preset))
+            Column(verticalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
+                Text(stringResource(R.string.context_auto_title), style = MaterialTheme.typography.bodyLarge)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
+                    (ContextBudget.thresholds + ContextBudget.OFF).forEach { threshold ->
+                        FilterChip(selected = settings.autoCompactPercent == threshold, onClick = { onChooseThreshold(threshold) },
+                            label = { Text(compactionThresholdLabel(threshold)) })
                     }
-                    FilterChip(selected = autoPercent == threshold, onClick = { onChooseThreshold(threshold) },
-                        enabled = enabled, label = { Text(label) })
                 }
             }
+            val issues = remember(devices, profiles, selected, settings.autoCompactPercent) {
+                devices.filter { it.paired }.mapNotNull { device ->
+                    val issue = when (device.compactionSync(settings, profiles)) {
+                        CompactionSync.READY -> return@mapNotNull null
+                        CompactionSync.PENDING -> R.string.context_device_waiting
+                        CompactionSync.UNAVAILABLE -> R.string.context_device_missing
+                        CompactionSync.UPGRADE -> R.string.context_device_upgrade
+                    }
+                    device.name to issue
+                }
+            }
+            if (issues.isNotEmpty()) Column(verticalArrangement = Arrangement.spacedBy(DalappSpacing.Small)) {
+                issues.forEach { (name, issue) ->
+                    Text(stringResource(issue, name), style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                TextButton(onClick = onManageDevices) { Text(stringResource(R.string.context_manage_devices)) }
+            }
         }
-        SheetLinkRow(stringResource(R.string.context_model_title), onChooseModel, enabled, summaryModel)
+    }
+    if (choosingModel) {
+        val choices = remember(profiles) { profiles.compactionChoices() }
+        ModalBottomSheet(onDismissRequest = { choosingModel = false }) {
+            ModelPickerSheet(choices, preset,
+                onSelectPreset = { onChooseModel(it.id); choosingModel = false },
+                onManagePresets = { choosingModel = false; onManageModels() },
+                onFollowChat = { onChooseModel(null); choosingModel = false },
+                followsChatModel = selected == null,
+                onBack = { choosingModel = false },
+            )
+        }
     }
 }
 

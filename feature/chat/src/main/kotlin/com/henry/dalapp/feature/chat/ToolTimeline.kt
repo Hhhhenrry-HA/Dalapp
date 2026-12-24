@@ -74,6 +74,11 @@ private class CommittedTimeline(history: List<AgentMessage>) {
     val rowsHash by lazy { rows.hashCode() }
 }
 
+private val AgentMessage.isAssistantWithoutBody: Boolean get() = role == MessageRole.ASSISTANT && content.isBlank() &&
+    translation.isNullOrBlank() && attachments.isEmpty() && expression == null && !isError
+
+internal val AgentMessage.isToolOnly: Boolean get() = toolCalls.isNotEmpty() && isAssistantWithoutBody
+
 private val AgentMessage.groupsWithTools: Boolean get() =
     isToolOnly && toolCalls.none { it.name == DELEGATE_TASK_TOOL }
 
@@ -98,17 +103,41 @@ internal class ToolTimeline private constructor(
     private val draft: AgentMessage?,
     isolateDraft: Boolean = false,
 ) {
-    constructor(history: List<AgentMessage>) : this(CommittedTimeline(history), null)
+    constructor(history: List<AgentMessage>) : this(CommittedTimeline(history.map { it.forMediaDisplay() }), null)
 
     fun withDraft(message: AgentMessage, isolated: Boolean = false) = ToolTimeline(base, message, isolated)
 
-    private val draftAnchor = base.trailingGroup?.takeIf { !isolateDraft && draft?.groupsWithTools == true } ?: draft?.id
+    // Each model step starts with an empty stream. Even a zero-height list item would add spacing.
+    // An isolated draft owns a visible notice or a separate regeneration preview.
+    private val draftAnchor = when {
+        draft == null -> null
+        isolateDraft -> draft.id
+        draft.groupsWithTools -> base.trailingGroup ?: draft.id
+        draft.isStreaming && draft.toolCalls.isEmpty() && draft.isAssistantWithoutBody ->
+            if (draft.thoughts.isEmpty()) null else base.trailingGroup ?: draft.id
+        else -> draft.id
+    }
     val rows: List<AgentMessage> = if (draft != null && draftAnchor == draft.id) DraftRows(base, draft) else base.rows
+    val hasStreamingDraft get() = draft?.isStreaming == true
 
     fun anchor(id: String): String = if (id == draft?.id) draftAnchor ?: id else base.anchors[id] ?: id
 
-    // Adding/removing a draft also changes which batch is live. Between deltas only its anchor changes.
-    fun activityKey(id: String): Any = if (draft == null || id == draftAnchor) this else base
+    // Until a call or reply arrives, show the next thought only inside the expanded group.
+    // It is not a tool step and its text deltas must not rebuild the group's receipts.
+    fun pendingThought(id: String): AgentMessage? = draft?.takeIf {
+        draftAnchor == id && it.id != id && it.toolCalls.isEmpty()
+    }
+
+    private fun draftBatch(id: String) = draft?.takeIf { draftAnchor == id && it.toolCalls.isNotEmpty() }
+
+    // A new stream ends the previous batch's live state, even before it has a row of its own.
+    private val latestBatchId = when {
+        draft == null -> base.receipts.latestBatchId
+        draft.toolCalls.isEmpty() -> null
+        else -> draft.id
+    }
+    val liveRowId = latestBatchId?.let(::anchor)
+    fun activityKey(id: String): Any = if (draftBatch(id) != null) this else base
 
     fun prelude(row: AgentMessage): DeliveryPrelude? = base.preludes[row.id]
 
@@ -122,10 +151,9 @@ internal class ToolTimeline private constructor(
             return ToolActivity(listOf(ToolStep(row, null, row, row.outcome())), rounds = 0)
         }
         val group = base.batches[row.id]
-        val extra = draft?.takeIf { it.toolCalls.isNotEmpty() && row.id == draftAnchor }
+        val extra = draftBatch(row.id)
         if (group == null && extra == null) return null
         // One model turn can request multiple tools, and IDs may repeat in later turns.
-        val latestBatchId = if (draft == null) base.receipts.latestBatchId else draft.id
         var roundsWithVisibleSteps = 0
         val steps = buildList<ToolStep> {
             fun appendBatch(batch: AgentMessage) {
@@ -157,9 +185,6 @@ internal class ToolTimeline private constructor(
         return ToolActivity(rounds = roundsWithVisibleSteps, steps = steps)
     }
 }
-
-internal val AgentMessage.isToolOnly: Boolean get() = role == MessageRole.ASSISTANT && toolCalls.isNotEmpty() &&
-    content.isBlank() && translation.isNullOrBlank() && attachments.isEmpty() && !isError
 
 private fun AgentMessage.outcome() = when (toolStatus) {
     // Stored history cannot establish that an action is still running or waiting for consent.

@@ -20,7 +20,7 @@ internal class ReleaseWatch {
         val request = Request.Builder().url("https://api.github.com/repos/$project/releases/latest")
             .header("Accept", "application/vnd.github+json").build()
         try {
-            client.newCall(request).execute().use { response ->
+            com.henry.dalapp.network.NetworkRoute.newCall(client, request).execute().use { response ->
                 if (!response.isSuccessful) return@use TaskResult.failure(when (response.code) {
                     404 -> "未找到公开仓库或正式版本。"
                     403, 429 -> "暂时无法查询版本，请稍后重试。"

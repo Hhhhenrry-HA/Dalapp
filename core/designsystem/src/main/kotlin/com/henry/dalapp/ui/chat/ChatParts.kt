@@ -108,9 +108,9 @@ fun ThoughtCard(text: String, streaming: Boolean, key: Any) {
     }
 }
 
-/** 回复还没有任何内容时的占位。 */
+/** 仅用于重试、提交、媒体生成等有具体说明的进度。 */
 @Composable
-fun GeneratingIndicator(label: String = stringResource(R.string.status_replying_placeholder)) {
+fun GeneratingIndicator(label: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
         Spacer(Modifier.width(8.dp))

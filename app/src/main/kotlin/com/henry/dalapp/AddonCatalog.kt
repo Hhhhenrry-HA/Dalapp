@@ -84,7 +84,8 @@ internal object AddonSource {
 
     private class MissingCatalog : IOException()
     private suspend fun get(url: HttpUrl, limit: Long) = withContext(Dispatchers.IO) {
-        client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+        val request = Request.Builder().url(url).build()
+        com.henry.dalapp.network.NetworkRoute.newCall(client, request).execute().use { response ->
             if (response.code == 404) throw MissingCatalog()
             if (!response.isSuccessful) throw IOException()
             val source = response.body.source()

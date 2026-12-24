@@ -10,6 +10,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.network.DnsLookupScope
 import com.henry.dalapp.network.NetworkRoute
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -76,14 +77,19 @@ internal class BrowserNetwork(private val access: BrowserAccess, context: Contex
             .callTimeout(5, TimeUnit.SECONDS)
             .build()
     }
-    private val proxyDns = lazy { browserProxyDns(dohHttp.value) }
-    private val proxyPublicAddresses = lazy { BrowserAddressPolicy(false, proxyDns.value, ::deviceAddresses) }
-    private val proxyNativeAddresses = lazy { BrowserAddressPolicy(access.privateNetwork, proxyDns.value, ::deviceAddresses) }
+    private val dnsScope = DnsLookupScope()
+    private fun proxyDns(allowLocal: Boolean = false) = browserProxyDns(checkNotNull(gateway), dnsScope, allowLocal) {
+        NetworkRoute.withStartupBudget(dohHttp.value, gateway)
+    }
+    private val proxyPublicAddresses = lazy { BrowserAddressPolicy(false, proxyDns(), ::deviceAddresses) }
+    private val proxyNativeAddresses = lazy {
+        // Private-network access is never a remembered grant; native pages receive it only after approval.
+        val allowLocal = access.mode.native && access.privateNetwork
+        BrowserAddressPolicy(allowLocal, proxyDns(allowLocal), ::deviceAddresses)
+    }
     private val pinnedHttp = lazy {
-        val pinned = checkNotNull(gateway)
         trackedClient(OkHttpClient.Builder())
             .proxy(Proxy.NO_PROXY)
-            .socketFactory(BrowserTunnelSockets(pinned))
             .dns(proxyPublicAddresses.value)
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .build()
@@ -115,6 +121,7 @@ internal class BrowserNetwork(private val access: BrowserAccess, context: Contex
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        dnsScope.close()
         initial.set(null)
         browserNetworkCleanup {
             active.forEach { it.cancel() }
@@ -160,8 +167,10 @@ internal class BrowserNetwork(private val access: BrowserAccess, context: Contex
         ensureOpen()
         if (gateway != null) {
             // OkHttp may skip Dns for literal IPs. Check those before any CONNECT is possible.
-            if (isBrowserIpLiteral(request.url.host)) proxyPublicAddresses.value.lookup(request.url.host)
-            return pinnedHttp.value.newCall(request)
+            val origin = request.url.host.takeUnless(::isBrowserIpLiteral)
+            if (origin == null) proxyPublicAddresses.value.lookup(request.url.host)
+            val client = pinnedHttp.value.newBuilder().socketFactory(BrowserTunnelSockets(gateway, origin)).build()
+            return NetworkRoute.withStartupBudget(client, gateway, request.url.host).newCall(request)
         }
         val proxy = browserSystemProxy(request.url)
         val direct = proxy.type() == Proxy.Type.DIRECT
@@ -283,9 +292,10 @@ internal class BrowserNetwork(private val access: BrowserAccess, context: Contex
 
     suspend fun download(url: String): Triple<String, String, ByteArray> = fetchFollowingRedirects(url, read = ::readDownload)
 
+    // A routed call can include DNS and gateway startup. All hops still share one browser deadline.
     private suspend fun <T : Any> fetchFollowingRedirects(
         url: String, userAgent: String? = null, read: (Response) -> T,
-    ): T = withTimeoutOrNull(DOWNLOAD_TIMEOUT_MS) {
+    ): T = withTimeoutOrNull(if (gateway == null) DOWNLOAD_TIMEOUT_MS else BROWSER_DEADLINE) {
         var target = networkErrors { browserHttpUrl(url) }
         for (hop in 0..MAX_REDIRECTS) {
             val call = withContext(Dispatchers.IO) {

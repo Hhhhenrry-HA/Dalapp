@@ -75,6 +75,52 @@ class HostedChatPagesTest {
         assertNull(stopped.runningTools(run, verified = true))
     }
 
+    @Test fun failedRegenerationBelongsOnlyToTheRetainedVersionAndExactRun() {
+        val pages = latest(page(1, 3).copy(history = HostHistoryReply("epoch", tail = "m3")))
+        val retry = request.copy(action = com.henry.dalapp.host.HostHistoryActions.REGENERATE, runId = "r1",
+            history = com.henry.dalapp.host.HostHistoryRequest(epoch = "epoch", expectedTail = "m3"))
+        val failed = HostRun("r1", "FAILED")
+        assertTrue(pages.retainsFailedRegeneration(retry, failed))
+        assertFalse(pages.retainsFailedRegeneration(retry, failed.copy(status = "SUCCEEDED")))
+        assertFalse(pages.retainsFailedRegeneration(retry, failed.copy(id = "r2")))
+        assertFalse(pages.retainsFailedRegeneration(retry.copy(action = "send"), failed))
+        val nextRun = assistant.copy(active = HostRun("r2", "RUNNING"))
+        assertFalse(pages.copy(head = pages.head?.copy(assistant = nextRun)).retainsFailedRegeneration(retry, failed))
+        assertFalse(pages.copy(epoch = "replacement").retainsFailedRegeneration(retry, failed))
+        assertFalse(pages.copy(tail = "m4").retainsFailedRegeneration(retry, failed))
+    }
+
+    @Test fun currentPlanOnlyUsesTheVerifiedPrivateRunSnapshot() {
+        val run = HostRun("run", "RUNNING")
+        val owner = assistant.copy(active = run)
+        val receipt = planReceipt()
+        val reply = page(3, 3).copy(assistants = listOf(owner), planReceipt = receipt)
+        val active = latest(reply)
+        val display = active.visibleTaskPlan(run, verified = true)
+        assertEquals(run.id, display?.runId)
+        assertEquals("整理可交付的调研报告", display?.plan?.goal)
+        assertNull(active.visibleTaskPlan(run, verified = false))
+        assertNull(active.visibleTaskPlan(run.copy(id = "new-run"), verified = true))
+        assertNull(active.visibleTaskPlan(run.copy(status = "STOPPED"), verified = true))
+        for (excluded in listOf(run.copy(taskId = "task"), run.copy(groupId = "group"),
+                run.copy(issuer = "peer"), run.copy(compacting = true))) {
+            assertNull(latest(reply.copy(assistants = listOf(assistant.copy(active = excluded))))
+                .visibleTaskPlan(excluded, verified = true))
+        }
+
+        val oldPage = page(1, 2).copy(planReceipt = planReceipt(status = "waiting", reason = "旧计划"))
+        assertEquals(display, active.prepend(oldPage).visibleTaskPlan(run, verified = true))
+        assertNull(active.acceptLocated(reply, assistant.id, "m3").visibleTaskPlan(run, verified = true))
+        val delta = page(4, 4, later = true).copy(assistants = listOf(owner), planReceipt = receipt)
+        val catchingUp = active.acceptTail(delta, assistant.id, latest = false)
+        assertNull(catchingUp.visibleTaskPlan(run, verified = true))
+        assertNull(catchingUp.head?.plan)
+        val committed = page(5, 5).copy(assistants = listOf(owner), messages = listOf(receipt))
+        val caughtUp = catchingUp.acceptTail(committed, assistant.id, latest = false)
+        assertNull(caughtUp.visibleTaskPlan(run, verified = true)) // A historical row is not a live snapshot.
+        assertNull(active.acceptTail(page(4, 4), assistant.id, latest = false).visibleTaskPlan(run, verified = true))
+    }
+
     @Test fun regenerationPreviewShowsOnlyVerifiedLiveToolsOutsideCommittedHistory() {
         val call = ToolCall("local", "read_file", "{}", providerId = "wire-call")
         val oldBatch = message(3).copy(toolCalls = listOf(call))

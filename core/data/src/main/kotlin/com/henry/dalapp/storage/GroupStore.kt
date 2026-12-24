@@ -16,6 +16,7 @@ import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.groupMedia
 import com.henry.dalapp.agent.groupProgress
+import com.henry.dalapp.agent.releaseMedia
 import com.henry.dalapp.agent.validExpression
 import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.host.HostFileChunk
@@ -328,7 +329,7 @@ class GroupStore internal constructor(
         }
 
     suspend fun record(id: String, memberId: String, after: String, message: AgentMessage,
-                       localRun: PendingGroupRun? = null): com.henry.dalapp.agent.GroupProgress? = writes.withLock {
+                       localRun: PendingGroupRun? = null, reviewedMedia: Set<String> = emptySet()): com.henry.dalapp.agent.GroupProgress? = writes.withLock {
         val history = requireEvents(publicJournal(id))
         val anchor = history.indexOfFirst { it.id == after }
         require(anchor >= 0 && message.id.isNotBlank())
@@ -336,13 +337,24 @@ class GroupStore internal constructor(
         require(!message.isStreaming && message.validExpression())
         val journal = workJournal(id, memberId)
         val committed = GroupWorkRecord(after, message.copy(attachments = normalize(message.attachments)))
-        readWork(journal).firstOrNull { it.after == after && it.message.id == message.id }?.let { prior ->
+        val previous = readWork(journal)
+        previous.firstOrNull { it.after == after && it.message.id == message.id }?.let { prior ->
             require(prior == committed) { "Group work record ID already used" }
             return@withLock null
         }
         val progress = if (localRun != null) message.groupProgress() else null
         db.withTransaction {
             if (dao.findById(journal) == null) dao.upsert(ConversationEntity(id = journal, title = ""))
+            if (reviewedMedia.isNotEmpty()) {
+                val rows = dao.getMessages(journal)
+                check(rows.size == previous.size)
+                val matched = previous.withIndex().filter { (_, record) -> record.after == after && record.message.id in reviewedMedia }
+                check(matched.size == reviewedMedia.size)
+                for ((index, record) in matched) {
+                    val files = record.message.releaseMedia(message).attachments
+                    dao.upsertMessage(rows[index].copy(attachmentsJson = AgentJson.encodeToString(files)))
+                }
+            }
             dao.appendToHistory(journal, committed.row(journal, 0))
             if (localRun != null) {
                 require(localRun.groupId == id && localRun.memberId == memberId && HostedId.parse(memberId) == null)
@@ -350,7 +362,18 @@ class GroupStore internal constructor(
                     val sender = history.asReversed().firstNotNullOf { it.profile }.members.single { it.id == memberId }
                     appendLocked(id, progress.event(sender, localRun.triggerId), history = history)
                 }
-                if (message.groupMedia().isNotEmpty()) trackLocked(localRun)
+                val plan = com.henry.dalapp.agent.TaskPlanTool.fromReceipt(message)
+                when {
+                    reviewedMedia.isNotEmpty() || message.groupMedia().isNotEmpty() -> trackLocked(localRun)
+                    plan?.needsReview == true || plan?.handedBack == true -> {
+                        if (localRun in readPending()) dao.deleteMessages(PENDING, listOf(PENDING + localRun.runId))
+                    }
+                    // A reopened plan can verify earlier products without creating another file.
+                    plan?.verified == true && previous.any { it.after == after && it.message.groupMedia().isNotEmpty() } -> {
+                        val turn = GroupTurn(GroupInput(GroupThread(id, history), memberId, localRun.triggerId))
+                        if (turn.recoverMedia(workLocked(id, memberId)) != null) trackLocked(localRun)
+                    }
+                }
             }
         }
         progress

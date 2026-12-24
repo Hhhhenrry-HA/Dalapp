@@ -21,14 +21,15 @@ class AssistantToolsTest {
         val history = ConversationHistorySource(member.id, { emptyList() }, { listOf(thread) }) { emptyList() }
         val profile = UpdateProfileTool(ResidentProfile()) { _, _ -> error("Registration only") }
         val skill = SkillSaveTool({ null }) { _, _ -> error("Registration only") }
-        fun names(group: GroupTurn?, interactive: Boolean = true) = conversationTools(history, profile, skill,
-            listOf(TaskPlanTool), group, interactive, ownerTools = { listOf(createReadSkillTool { null }) }) {
-            check(group == null)
+        fun names(group: GroupTurn?, interactive: Boolean = true, regenerating: Boolean = false) = conversationTools(history, profile, skill,
+            listOf(TaskPlanTool), group, interactive, ownerTools = { listOf(createReadSkillTool { null }) }, regenerating = regenerating) {
+            check(group == null && !regenerating)
             listOf(cancelContinuationsTool { false })
         }.map { it.definition.name }.toSet()
         val private = names(null)
         val owner = names(direct)
         assertTrue(CANCEL_CONTINUATIONS_TOOL in private && GROUP_REPLY !in private)
+        assertEquals(private - CANCEL_CONTINUATIONS_TOOL, names(null, regenerating = true))
         assertEquals(private - CANCEL_CONTINUATIONS_TOOL + GROUP_REPLY, owner)
         val restricted = setOf(UpdateProfileTool.TOOL_NAME, SKILL_SAVE_TOOL_NAME, TASK_PLAN_TOOL_NAME, SKILL_READ_TOOL_NAME)
         assertTrue(owner.containsAll(restricted))

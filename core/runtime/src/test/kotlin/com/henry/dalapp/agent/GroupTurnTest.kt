@@ -109,6 +109,21 @@ class GroupTurnTest {
         assertFalse("owner" in row)
     }
 
+    @Test fun handingBackAGroupTurnPublishesOnlyTheExplanationEvenWithEarlierProducts() {
+        val image = MessageAttachment(name = "new.png", mimeType = "image/png", localPath = "/local/image", kind = AttachmentKind.IMAGE)
+        val draw = AgentMessage(role = MessageRole.TOOL, toolName = IMAGE_GENERATE_TOOL_NAME,
+            toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(image))
+        for (status in listOf("waiting", "blocked")) {
+            val plan = ToolCall("p", TASK_PLAN_TOOL_NAME,
+                """{"goal":"Draw","steps":[{"title":"Verify","status":"pending"}],"status":"$status","reason":"Ask user"}""")
+            val rows = listOf(draw, AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(plan)),
+                AgentMessage(role = MessageRole.TOOL, toolName = plan.name, toolCallId = plan.id, content = plan.argumentsJson,
+                    toolStatus = ToolOutcomeStatus.SUCCEEDED), AgentMessage(role = MessageRole.ASSISTANT, content = "Which version?"))
+            assertEquals(GroupOutput("Which version?", emptyList(), trigger.id), GroupTurn(input).result(rows))
+            assertEquals(null, recoveredGroupOutput(rows))
+        }
+    }
+
     @Test fun onlySuccessfulGeneratedMediaArePublicAndPrivateCopiesAreNotReplayedTwice() = runTest {
         val image = MessageAttachment(name = "new.png", mimeType = "image/png", localPath = "/local/image", kind = AttachmentKind.IMAGE)
         val voice = MessageAttachment(name = "voice.mp3", mimeType = "audio/mpeg", localPath = "/local/audio", transcript = "Hi")

@@ -210,6 +210,10 @@ data class MessageAttachment(
     val transcript: String = "",
     /** Request-only byte access for attachments stored outside the local filesystem. */
     @kotlinx.serialization.Transient val contentSource: (() -> ByteArray)? = null,
+    /** A generated work product is available for inspection, not for delivery or recovery as a reply. */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val awaitingReview: Boolean = false,
 ) {
     companion object {
         /** 单个附件上限：导入时拒绝，发送给模型时同样按此判定。 */
@@ -250,6 +254,9 @@ data class AgentMessage(
     val expression: ReplyLayout? = null,
 ) {
     fun hasVisibleText(): Boolean = content.isNotBlank()
+
+    fun forMediaDisplay(): AgentMessage = if (attachments.none { it.awaitingReview }) this
+        else copy(attachments = attachments.filterNot { it.awaitingReview })
 }
 
 /** Counts model-visible history records, including communication events. Stable across branches and backup ID remapping. */

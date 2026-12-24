@@ -117,15 +117,13 @@ fun PersonaScreen(
         var expression by remember { mutableStateOf<ExpressionSection?>(null) }
         var renaming by rememberSaveable { mutableStateOf(false) }
         val openedExpression = expression
+        val opened = field
         if (openedExpression != null && saved != null) {
             key(openedExpression) {
                 val portraits = remember { PortraitDraft { ref -> if (remote != null) remote.readPortrait(ref) else checkNotNull(local).readPortrait(ref) } }
                 FriendExpressionPage(openedExpression, saved, editor, hosted != null, expressionTools, portraits) { expression = null }
             }
-            return@key
-        }
-        val opened = field
-        if (opened != null && saved != null) {
+        } else if (opened != null && saved != null) {
             key(opened) {
                 val identity = opened == PersonaField.IDENTITY
                 DocumentPage(
@@ -176,7 +174,7 @@ fun PersonaScreen(
                 if (state.readFailed) TextButton(onClick = editor::load) { Text(stringResource(R.string.memory_retry)) }
             }
         }
-        if (renaming && saved != null) { RenameDialog(saved, onClose = { renaming = false }) { editor.commit(saved, it) } }
+        if (openedExpression == null && renaming && saved != null) { RenameDialog(saved, onClose = { renaming = false }) { editor.commit(saved, it) } }
     }
 }
 

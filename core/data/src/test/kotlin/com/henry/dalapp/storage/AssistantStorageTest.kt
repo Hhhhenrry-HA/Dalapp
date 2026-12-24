@@ -857,7 +857,7 @@ class AssistantStorageTest {
         assertEquals(setOf(a, b), rows.keys)
         assertTrue(rows.getValue(a).isAssistant && rows.getValue(b).isAssistant)
         assertTrue(dest.getMessages(taskLogId).isEmpty())
-        assertEquals(src.profileFor(b), dest.profileFor(b))
+        assertEquals(src.profileFor(b).copy(expression = src.profileFor(b).expression.withoutPermissions()), dest.profileFor(b))
         assertEquals("private A", dest.memoryFor(a).readMemory("same.md"))
         assertEquals("private B", dest.memoryFor(b).readMemory("same.md"))
         assertEquals("shared", dest.sharedMemory.readMemory("same.md"))

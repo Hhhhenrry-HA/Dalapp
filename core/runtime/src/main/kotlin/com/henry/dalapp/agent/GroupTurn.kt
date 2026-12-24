@@ -197,12 +197,13 @@ class GroupTurn private constructor(
     fun result(produced: List<AgentMessage>): GroupOutput {
         // Never publish workspace previews, reference images or attachments from private tools.
         val media = recoveredGroupOutput(produced)?.attachments.orEmpty()
-        val final = produced.last()
-        if (final.hasExpression) {
+        val final = produced.lastOrNull()
+        if (final?.hasExpression == true) {
             check(final.validExpression() && media == final.attachments)
             return checkNotNull(outgoing).copy(text = final.content, attachments = media, expression = final.expression)
         }
         outgoing?.let { return it.copy(attachments = media) }
+        checkNotNull(final)
         if (final.role == MessageRole.TOOL && media.isNotEmpty()) return GroupOutput("", emptyList(), trigger.id, media)
         check(final.role == MessageRole.ASSISTANT && final.toolCalls.isEmpty() && (final.content.isNotBlank() || media.isNotEmpty()))
         return GroupOutput(final.content, emptyList(), trigger.id, media)

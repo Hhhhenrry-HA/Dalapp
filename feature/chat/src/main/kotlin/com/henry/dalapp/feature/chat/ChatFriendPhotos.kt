@@ -272,7 +272,7 @@ private fun FriendPhotoDialog(
                                     ReplacePhotoRow(target, index, ref, replacement == ref.id, !saving, store) { replacement = ref.id }
                                 }
                             }
-                            Row(Modifier.fillMaxWidth().toggleable(checked = keepsFirst || primary,
+                            Row(Modifier.fillMaxWidth().toggleable(value = keepsFirst || primary,
                                 enabled = !saving && !keepsFirst, role = Role.Checkbox, onValueChange = { primary = it })
                                 .heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {

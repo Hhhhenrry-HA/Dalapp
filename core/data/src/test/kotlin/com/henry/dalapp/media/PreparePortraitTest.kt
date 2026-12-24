@@ -45,8 +45,10 @@ class PreparePortraitTest {
             assertEquals(height.toDouble() / width, size.outWidth.toDouble() / size.outHeight, 0.02)
             val exif = ExifInterface(bytes.inputStream())
             assertNull(exif.getAttribute(ExifInterface.TAG_ARTIST))
-            assertEquals(ExifInterface.ORIENTATION_NORMAL,
-                exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL))
+            // Re-encoded JPEGs may omit Orientation (UNDEFINED) or report NORMAL; both mean
+            // the already-rotated pixels must not receive a second rotation.
+            assertTrue(exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) in
+                setOf(ExifInterface.ORIENTATION_UNDEFINED, ExifInterface.ORIENTATION_NORMAL))
         } finally { source.delete() }
     }
 

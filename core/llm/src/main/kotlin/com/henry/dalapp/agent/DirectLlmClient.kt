@@ -36,7 +36,7 @@ class DirectLlmClient(
 ) : LlmAdapter {
 
     companion object {
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+        fun defaultHttpClient(): OkHttpClient = com.henry.dalapp.network.NetworkRoute.httpBuilder()
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(180, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)

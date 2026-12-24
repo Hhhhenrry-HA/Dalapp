@@ -1,4 +1,7 @@
 import java.util.Properties
+import java.net.URI
+import java.security.MessageDigest
+import java.util.zip.GZIPInputStream
 
 plugins {
     alias(libs.plugins.android.application)
@@ -26,8 +29,46 @@ val serverAssets = tasks.register<PackageServerAssets>("packageServerAssets") {
     archive.set(project(":server").tasks.named<Zip>("distZip").flatMap { it.archiveFile })
 }
 
+// Separate, unmodified CLI. Do not link it to Dalapp or load it as a JNI library.
+abstract class PackageProxy : DefaultTask() {
+    @get:Input abstract val version: Property<String>
+    @get:OutputDirectory abstract val binaries: DirectoryProperty
+    @get:OutputDirectory abstract val notices: DirectoryProperty
+
+    @TaskAction fun prepare() {
+        val tag = version.get()
+        fun fetch(url: String) = URI(url).toURL().openConnection().apply {
+            connectTimeout = 30_000
+            readTimeout = 120_000
+        }.getInputStream().use { it.readBytes() }
+        val assets = mapOf(
+            "arm64-v8a" to ("arm64-v8" to "1e2f2490f732cb1bc9e359f9212a3e5ed614a3589e313053b03f07147513806a"),
+            "armeabi-v7a" to ("armv7" to "e77ff7081a182b37b450375733682aa7160cfde2bf36562b2d4cd9b94662976f"),
+            "x86_64" to ("amd64" to "405d6c8e52944c250328277618292827b5fbe81b4340f59623c847c30d9f45ab"),
+            "x86" to ("386" to "6b55c5c3c2f12ec2d020c64548d3e313a39aceacc4e2471b33041fe7cb9e2f10"),
+        )
+        assets.forEach { (abi, asset) ->
+            val (arch, expected) = asset
+            val bytes = fetch("https://github.com/MetaCubeX/mihomo/releases/download/$tag/mihomo-android-$arch-$tag.gz")
+            check(MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) } == expected)
+            val file = binaries.file("$abi/libmihomo.so").get().asFile
+            file.parentFile.mkdirs()
+            GZIPInputStream(bytes.inputStream()).use { input -> file.outputStream().use { input.copyTo(it) } }
+        }
+        val license = notices.file("mihomo/LICENSE.txt").get().asFile
+        license.parentFile.mkdirs()
+        license.writeBytes(fetch("https://raw.githubusercontent.com/MetaCubeX/mihomo/$tag/LICENSE"))
+        license.resolveSibling("SOURCE.txt").writeText("Mihomo $tag · MetaCubeX · GPL-3.0\nhttps://github.com/MetaCubeX/mihomo/tree/$tag\n")
+    }
+}
+
+val proxyVersion = "v1.19.27"
+val packageProxy = tasks.register<PackageProxy>("packageProxy") { version.set(proxyVersion) }
+
 androidComponents {
     onVariants { variant ->
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(packageProxy, PackageProxy::binaries)
+        variant.sources.assets?.addGeneratedSourceDirectory(packageProxy, PackageProxy::notices)
         variant.sources.assets?.addGeneratedSourceDirectory(serverAssets, PackageServerAssets::output)
     }
 }
@@ -40,7 +81,12 @@ android {
         }
     }
 
+    packaging.jniLibs {
+        useLegacyPackaging = true
+        keepDebugSymbols += "**/libmihomo.so"
+    }
     defaultConfig {
+        buildConfigField("String", "MIHOMO_VERSION", "\"$proxyVersion\"")
         val catalog = providers.gradleProperty("dalappCatalog").getOrElse("https://raw.githubusercontent.com/Hhhhenrry-HA/dsh-plugins/main/catalog.json")
         require(catalog.isEmpty() || catalog.matches(Regex("https://[a-zA-Z0-9.:-]+/[a-zA-Z0-9._/-]*catalog[.]json")))
         buildConfigField("String", "DALAPP_CATALOG", "\"$catalog\"")
@@ -141,6 +187,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
+    implementation("org.yaml:snakeyaml:2.7")
+    implementation("androidx.webkit:webkit:1.14.0")
     implementation(libs.metrox.viewmodel.compose)
     implementation(libs.androidx.navigation3.runtime)
     implementation(libs.androidx.navigation3.ui)

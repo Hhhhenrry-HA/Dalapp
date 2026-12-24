@@ -49,7 +49,7 @@ fun speechApiHttpRisk(address: String): ApiHttpRisk? {
     return if (url.host in speechHttpLoopbackHosts) ApiHttpRisk.LOOPBACK else ApiHttpRisk.NETWORK
 }
 
-class SpeechTransport(client: OkHttpClient = OkHttpClient()) {
+class SpeechTransport(client: OkHttpClient = com.henry.dalapp.network.NetworkRoute.httpBuilder().build()) {
     private class Attempt(val sent: AtomicBoolean = AtomicBoolean())
 
     private val http = client.newBuilder()

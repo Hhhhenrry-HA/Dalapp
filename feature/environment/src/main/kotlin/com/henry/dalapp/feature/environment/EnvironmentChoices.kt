@@ -15,9 +15,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Web
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -85,7 +85,7 @@ internal fun EnvironmentChoices(
         item("dsh_web") {
             DeviceSectionTitle(stringResource(R.string.devices_dsh))
             TextButton(onClick = dsh.open) {
-                Icon(Icons.Rounded.Computer, null, Modifier.padding(end = 8.dp).size(20.dp))
+                Icon(Icons.Rounded.Web, null, Modifier.padding(end = 8.dp).size(20.dp))
                 Text(dsh.action)
             }
         }

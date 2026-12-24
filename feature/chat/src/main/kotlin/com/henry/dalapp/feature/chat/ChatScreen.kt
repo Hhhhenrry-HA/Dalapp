@@ -240,12 +240,12 @@ fun ChatScreen(
     }
     fun leaveThen(action: (() -> Unit)?): (() -> Unit)? = action?.let { { leaveEditing(); it() } }
     var expandedActionMessageId by remember(draft) { mutableStateOf<String?>(null) }
-    var showModelPicker by remember(draft) { mutableStateOf(false) }
     var showContextSheet by remember(draft) { mutableStateOf(false) }
-    var showCompactionModelPicker by remember(draft) { mutableStateOf(false) }
+    var contextPage by remember(draft) { mutableStateOf(ContextPage.MAIN) }
+    val openChatModels = { leaveEditing(); contextPage = ContextPage.CHAT_MODEL; showContextSheet = true }
     var editingMessage by remember(draft) { mutableStateOf<AgentMessage?>(null) }
 
-    BackHandler(enabled = expandedActionMessageId != null && !showModelPicker && !showContextSheet && editingMessage == null) {
+    BackHandler(enabled = expandedActionMessageId != null && !showContextSheet && editingMessage == null) {
         expandedActionMessageId = null
     }
 
@@ -308,7 +308,7 @@ fun ChatScreen(
         committedTail = committedTail,
         historyReady = state.ready,
         transcriptVisible = state.ready && BrowserHost.shown(browserChat) == null && !showLogs &&
-            !showModelPicker && !showContextSheet && editingMessage == null && deleting == null && regenerate == null,
+            !showContextSheet && editingMessage == null && deleting == null && regenerate == null,
         hasFooter = taskReceipt != null,
         onReadThrough = onReadThrough,
     )
@@ -346,9 +346,8 @@ fun ChatScreen(
                             },
                             onProfile = leaveThen(onProfile),
                             settings = ChatQuickSettings(
-                                model = state.activePreset?.let { ComposerModel(it.name, it.provider, it.supportsReasoning, state.activeReasoningLevel) },
-                                onModel = { leaveEditing(); showModelPicker = true },
-                                onReasoning = onSetReasoningLevel,
+                                model = state.activePreset?.name,
+                                onModel = { leaveEditing(); showContextSheet = true },
                                 approvalMode = state.activeApprovalMode,
                                 onApproval = onSetApprovalMode,
                                 leaveEditing = leaveEditing,
@@ -579,7 +578,7 @@ fun ChatScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp))
                 }
                 if (isAssistant && activePreset == null && displayMessages.isNotEmpty()) {
-                    TextButton(onClick = { leaveEditing(); showModelPicker = true }) {
+                    TextButton(onClick = openChatModels) {
                         Text(stringResource(R.string.composer_choose_model))
                     }
                 }
@@ -611,82 +610,91 @@ fun ChatScreen(
         }
     } }
 
-    // 模型列表（按供应商分组、搜索和能力徽标）
-    if (showModelPicker) {
-        ModalBottomSheet(onDismissRequest = { showModelPicker = false }) {
-            ModelPickerSheet(
-                profiles = state.providerProfiles,
-                activePreset = state.activePreset,
-                onSelectPreset = {
-                    onSelectPreset(it)
-                    showModelPicker = false
-                },
-                onManagePresets = {
-                    showModelPicker = false
-                    onOpenPresets()
-                },
-            )
-        }
-    }
-
     if (showContextSheet) {
-        val openModelManagement = {
-            showCompactionModelPicker = false
+        val closePanel = {
+            contextPage = ContextPage.MAIN
             showContextSheet = false
-            onOpenPresets()
         }
         val contextSheet = rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         )
-        ModalBottomSheet(sheetState = contextSheet, onDismissRequest = {
-            showCompactionModelPicker = false
-            showContextSheet = false
-        }) {
-            if (showCompactionModelPicker) {
-                ModelPickerSheet(
+        val busy = state.isCompacting || state.isGenerating
+        ModalBottomSheet(sheetState = contextSheet, onDismissRequest = closePanel) {
+            BackHandler(enabled = contextPage != ContextPage.MAIN) {
+                contextPage = if (contextPage == ContextPage.SUMMARY_MODEL) ContextPage.SETTINGS else ContextPage.MAIN
+            }
+            when (contextPage) {
+                ContextPage.CHAT_MODEL -> ModelPickerSheet(
+                    profiles = state.providerProfiles,
+                    activePreset = state.activePreset,
+                    onSelectPreset = {
+                        onSelectPreset(it)
+                        contextPage = ContextPage.MAIN
+                    },
+                    onManagePresets = { closePanel(); onOpenPresets() },
+                    onBack = { contextPage = ContextPage.MAIN },
+                )
+                ContextPage.SUMMARY_MODEL -> ModelPickerSheet(
                     profiles = compactionProfiles,
                     activePreset = separatePreset,
                     onSelectPreset = {
                         onChooseCompactionPreset(it.id)
-                        showCompactionModelPicker = false
+                        contextPage = ContextPage.SETTINGS
                     },
-                    onManagePresets = openModelManagement,
+                    onManagePresets = { closePanel(); onOpenPresets() },
                     onFollowChat = {
                         onChooseCompactionPreset(null)
-                        showCompactionModelPicker = false
+                        contextPage = ContextPage.SETTINGS
                     },
                     followsChatModel = compactionPresetId == null,
-                    onBack = { showCompactionModelPicker = false },
+                    onBack = { contextPage = ContextPage.SETTINGS },
                 )
-            } else {
-                val hasEarlierTurns = remember(state.messages) {
-                    val history = HistoryProjector.activeSlice(state.messages)
-                    history.indexOfLast { it.role == MessageRole.USER } > history.indexOfFirst(HistoryProjector::isRecord)
-                }
-                val tail = state.messages.lastOrNull()?.id.orEmpty()
-                ContextUsageSheet(
-                    clear = if (!isAssistant) null else ClearHistoryAction(conversation.id, conversation.title, tail,
-                        enabled = !state.saving && !draft.saving && !scheduledElsewhere) {
-                        showContextSheet = false
-                        onClearHistory(conversation.id, tail)
-                    },
-                    contextUsage = contextUsage,
-                    receipts = state.committedUsage,
-                    inputLimit = contextLimit,
-                    trigger = contextTrigger,
-                    activePreset = activePreset,
-                    separatePreset = separatePreset,
-                    followsChatModel = compactionPresetId == null,
-                    canCompact = canSubmit && hasEarlierTurns,
+                ContextPage.SETTINGS -> CompactionSettingsPage(
                     autoPercent = autoPercent,
                     onChooseThreshold = onChooseThreshold,
-                    isCompacting = state.isCompacting,
-                    isGenerating = state.isGenerating,
-                    onChooseModel = { showCompactionModelPicker = true },
-                    onCompact = onCompactContext,
-                    onStop = onStop,
+                    summaryModel = when {
+                        compactionPresetId == null -> stringResource(R.string.context_follow_chat)
+                        separatePreset == null -> stringResource(R.string.context_model_missing)
+                        else -> modelLabel(separatePreset.name, separatePreset.providerName)
+                    },
+                    onChooseModel = { contextPage = ContextPage.SUMMARY_MODEL },
+                    enabled = !busy,
+                    onBack = { contextPage = ContextPage.MAIN },
                 )
+                ContextPage.MAIN -> {
+                    val hasEarlierTurns = remember(state.messages) {
+                        val history = HistoryProjector.activeSlice(state.messages)
+                        history.indexOfLast { it.role == MessageRole.USER } > history.indexOfFirst(HistoryProjector::isRecord)
+                    }
+                    val tail = state.messages.lastOrNull()?.id.orEmpty()
+                    val chatModel = state.activePreset
+                    val summary = if (compactionPresetId == null) chatModel else separatePreset
+                    ContextSheetContent(
+                        model = ChatModelControl(
+                            label = chatModel?.let { modelLabel(it.name, it.providerName) },
+                            reasoning = state.activeReasoningLevel.takeIf { chatModel?.supportsReasoning == true },
+                            onChoose = { contextPage = ContextPage.CHAT_MODEL },
+                            onReasoning = onSetReasoningLevel,
+                        ),
+                        contextUsage = contextUsage,
+                        inputLimit = contextLimit,
+                        trigger = contextTrigger,
+                        cache = state.committedUsage.cache?.total,
+                        canCompact = canSubmit && hasEarlierTurns,
+                        compactModel = summary?.let { modelLabel(it.name, it.providerName) },
+                        isCompacting = state.isCompacting,
+                        isGenerating = state.isGenerating,
+                        onCompact = onCompactContext,
+                        onStop = onStop,
+                        onCompactionSettings = { contextPage = ContextPage.SETTINGS },
+                        clear = if (!isAssistant) null else ClearHistoryAction(conversation.id, conversation.title, tail,
+                            enabled = !state.saving && !draft.saving && !scheduledElsewhere) {
+                            closePanel()
+                            onClearHistory(conversation.id, tail)
+                        },
+                    )
+                }
             }
         }
     }
@@ -1344,6 +1352,9 @@ private fun ProfileChangeReview(change: ProfileChange) {
     }
 }
 
+/** Pages of the chat panel sheet. Model pickers return to the page that opened them. */
+private enum class ContextPage { MAIN, CHAT_MODEL, SETTINGS, SUMMARY_MODEL }
+
 @Composable
 private fun ModelPickerSheet(
     profiles: List<ProviderProfile>,
@@ -1396,7 +1407,7 @@ private fun ModelPickerSheet(
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (onBack != null) {
                 IconButton(onClick = { finishSearch(); onBack() }) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.context_title))
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.task_journal_back))
                 }
             }
             Text(

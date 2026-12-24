@@ -90,7 +90,7 @@ internal fun nextUpdateDelay(lastCheck: Long?, now: Long): Long {
 class UpdateChecker(
     app: Application,
     private val scope: CoroutineScope,
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = com.henry.dalapp.network.NetworkRoute.httpBuilder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .build(),

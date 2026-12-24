@@ -123,6 +123,12 @@
 - 需要模型的任务绑定一个本机助手并使用其私有资料及获准的目标。运行结果进入任务中心的独立日志详情；存储复用消息表，但不出现在助手列表、主对话、搜索、草稿或便携备份中。打开日志不改助手选择；审批、停止和接续绑定对应日志与运行。删除助手暂停其模型计划，保留提醒、版本关注与已有结果；重新指定助手按新归属运行，审批恢复为询问。
 - `AndroidTasks` 先登记系统请求再提交计划版本；`ScheduledTaskWorker` 带回到期或接续标识。纯提醒与 `ReleaseWatch` 不占用模型。结果通知定位任务运行记录，待审批的模型任务可返回任务日志处理。界面路径见[功能入口与返回](MOBILE_UX.md#功能入口与返回)。
 
+## 手机网络
+
+- [决策 #176](DECISIONS.md#176-手机独立代理与固定节点2026-12-24)。手机 `NetworkManager` 在创建依赖图前恢复本机配置。`NetworkStore` 用现有 Android Keystore `SecretCipher` 加密开关、节点、选中 ID 与订阅地址，原子写入不备份目录；按来源删除，测试结果不持久化。撤除功能时移除应用入口、路由装配、打包任务并清理 `network.enc` 和内核缓存，不删除共享密钥。
+- `NetworkRoute` 在系统选择返回时复核出口，切换时清空空闲池并通知旧 SSH 会话断开。WebView 覆盖前关闭联网页，等当前代回调后再允许创建。独立代理模式下内置浏览器经固定节点向 Cloudflare `1.1.1.1` 做 HTTPS DNS 预检，不发本地名称、不回退系统解析。匿名传输复核双栈地址，只向网关 CONNECT 已核准 IP；原生浏览器预检不代表能控制 Chromium 或远端节点的最终解析。启用代理时安装包走应用内私有下载，关闭时仍交给系统。服务器不安装覆盖。
+- [打包任务](../../app/build.gradle.kts)按 ABI 核对官方压缩包 SHA-256，在原生库目录放置独立可执行文件，许可随包。`ProxyGateway` 核对本进程打开的 TCP 客户端与入站连接两端，无法证明归属就拒绝；`ProxyCore` 每次启动生成独立随机凭据，使用上游 [HTTP 用户配置](https://github.com/MetaCubeX/mihomo/blob/v1.19.27/listener/inbound/auth.go) 和 [连接认证](https://github.com/MetaCubeX/mihomo/blob/v1.19.27/listener/http/proxy.go)。先验证调用端及请求行，后启动内核。监督进程等内核退出，父应用管道关闭触发回收。双向静默 15 分钟关闭流，最后一条有效流结束 60 秒后释放；代理 SSH 不额外保活，有实际流量的长连接仍可持续。无 VPN 服务、局域网监听、控制 API、自动订阅更新或健康轮询。
+
 ## 存储与便携备份
 
 - `LocalDatabases` 为同一仓库装配 [业务库 Room 16](../../core/data/src/main/kotlin/com/henry/dalapp/storage/DalappDatabase.kt#L22-L35)（`dalapp.db`）与 **配置库 Room 1**（`dalapp-services.db`）。`DalappRepository.openStorage` 先打开业务库完成[配置分离](DECISIONS.md#103-长期连接配置独立于业务库2026-12-20)，再校验配置、凭据和助手授权，之后界面、任务和设备同步才开始订阅。`ServiceChanges` 管理删除助手和备份恢复时的跨库回退。两库版本和 ZIP 格式分别演进。

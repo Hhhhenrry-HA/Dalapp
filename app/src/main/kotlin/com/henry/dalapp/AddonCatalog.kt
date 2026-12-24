@@ -71,7 +71,7 @@ internal data class AddonCatalog(val format: Int, val plugins: List<Addon>) {
 
 // Catalog requests never share the browser's DSH authentication or accept redirects.
 internal object AddonSource {
-    private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+    private val client = com.henry.dalapp.network.NetworkRoute.httpBuilder().followRedirects(false).followSslRedirects(false)
         .callTimeout(18, TimeUnit.SECONDS).build()
     fun default(root: String): String = fixtureCatalog(root) ?: BuildConfig.DALAPP_CATALOG
 

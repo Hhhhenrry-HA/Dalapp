@@ -254,7 +254,7 @@ const val IMAGE_GENERATE_TOOL_NAME = "image_generate"
 
 class ImageGenClient(
     private val outputDir: File? = null,
-    httpClient: OkHttpClient = OkHttpClient.Builder()
+    httpClient: OkHttpClient = com.henry.dalapp.network.NetworkRoute.httpBuilder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(360, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)

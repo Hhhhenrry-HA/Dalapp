@@ -42,15 +42,16 @@ internal fun DevicePage(
         switch()
     }
     if (!ready) return
-    var state by remember { mutableStateOf<DeviceDocumentState>(DeviceDocumentState.Loading) }
+    val networkEpoch = dshNetworkEpoch.intValue
+    var state by remember(networkEpoch) { mutableStateOf<DeviceDocumentState>(DeviceDocumentState.Loading) }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var menu by remember { mutableStateOf(false) }
     var showRecovery by remember { mutableStateOf(false) }
     var confirmReopen by remember { mutableStateOf(false) }
     var generation by remember { mutableIntStateOf(0) }
-    var browser by remember { mutableStateOf<DeviceWebView?>(null) }
+    var browser by remember(networkEpoch) { mutableStateOf<DeviceWebView?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current
-    var release by remember { mutableStateOf<String?>(null) }
+    var release by remember(networkEpoch) { mutableStateOf<String?>(null) }
     var readyPage by remember { mutableIntStateOf(0) }
     var hadPage by remember { mutableStateOf(false) }
     // Capture before takeUrl consumes a single-use login link; it must never gain retry eligibility.
@@ -223,7 +224,7 @@ internal fun DevicePage(
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 val failure = state as? DeviceDocumentState.Failed
-                if (state != DeviceDocumentState.RendererGone) key(generation) {
+                if (state != DeviceDocumentState.RendererGone) key(generation, networkEpoch) {
                     val attempt = generation
                     WebDocument(launch, visible && failure == null,
                         allowReconnect = plainLaunch && !hadPage, retries = automaticRetries,
@@ -339,10 +340,43 @@ private fun ConnectionProblem(device: WebDevice, state: DeviceDocumentState, can
     }
 }
 
+private val dshNetworkViews = mutableSetOf<DeviceWebView>()
+private val dshNetworkEpoch = mutableIntStateOf(0)
+
+/** Main-thread barrier: stop and destroy before the proxy is changed. The epoch recreates the Compose host. */
+fun retireDshNetworkPages() {
+    check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+    var failure: RuntimeException? = null
+    dshNetworkViews.toList().forEach { view ->
+        try { view.releaseDocument() } catch (error: RuntimeException) {
+            if (failure == null) failure = error else failure?.addSuppressed(error)
+        }
+    }
+    dshNetworkEpoch.intValue++
+    failure?.let { throw it }
+}
+
 private class DeviceWebView(context: android.content.Context) : WebView(context) {
     var rendererGone = false
     var released = false
+        private set
     val usable get() = !rendererGone && !released
+
+    fun releaseDocument() {
+        if (released) return
+        released = true
+        dshNetworkViews.remove(this)
+        try {
+            if (!rendererGone) {
+                settings.blockNetworkLoads = true
+                stopLoading()
+            }
+        } finally {
+            // stopLoading does not end an existing WebSocket. Detach before synchronous destruction.
+            (parent as? android.view.ViewGroup)?.removeView(this)
+            destroy()
+        }
+    }
 }
 
 private data class DeviceDownload(
@@ -356,6 +390,12 @@ private fun WebDocument(
     launch: WebLaunch, visible: Boolean, allowReconnect: Boolean, retries: Int, committed: () -> Unit,
     attach: (DeviceWebView?) -> Unit, status: (DeviceDocumentState) -> Unit, ready: (String?) -> Unit,
 ) {
+    val routeReady by com.henry.dalapp.network.NetworkManager.webReady.collectAsState()
+    if (!routeReady) {
+        val network by com.henry.dalapp.network.NetworkManager.state.collectAsState()
+        network.error?.let { Text(it) }
+        return
+    }
     val chooser = rememberDocumentChooser()
     val scope = rememberCoroutineScope()
     val style = rememberWebStyle()
@@ -421,6 +461,7 @@ private fun WebDocument(
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    if (!documentView.usable) return true
                     if (request.isForMainFrame) reconnect.disable()
                     val url = request.url.toString().toHttpUrlOrNull()
                     val blocked = url == null || url.scheme != root.scheme || url.host != root.host || url.port != root.port ||
@@ -480,8 +521,14 @@ private fun WebDocument(
                     return true
                 }
             }
-            attach(this)
-            loadUrl(initialUrl)
+            dshNetworkViews.add(this)
+            try {
+                attach(this)
+                loadUrl(initialUrl)
+            } catch (error: Throwable) {
+                releaseDocument()
+                throw error
+            }
         }
     }, update = { view ->
         if (view.usable) {
@@ -491,12 +538,7 @@ private fun WebDocument(
     }, onRelease = { view ->
         document = null
         attach(null)
-        if (view.usable) {
-            view.stopLoading()
-            view.webViewClient = WebViewClient()
-        }
-        view.released = true
-        view.destroy()
+        view.releaseDocument()
     })
 }
 

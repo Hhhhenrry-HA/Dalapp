@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="network_title">网络</string>
+    <string name="network_follow_system">跟随系统</string>
+    <string name="network_choose_node">请选择节点</string>
+    <string name="network_use_node">独立代理</string>
+    <string name="network_select_to_enable">请先选择节点，再开启。</string>
+    <string name="network_node_manual">仅使用你选中的节点</string>
+    <string name="network_route_notice">切换网络会关闭当前联网页面并断开旧设备连接。开启后，内置浏览器通过所选节点向 Cloudflare 查询公网域名。</string>
+    <string name="network_nodes">节点</string>
+    <string name="network_empty_nodes">暂无节点，添加节点或订阅后即可选择。</string>
+    <string name="network_sources">来源</string>
+    <string name="network_source_subscription">订阅</string>
+    <string name="network_source_import">手动添加</string>
+    <string name="network_add">添加节点或订阅</string>
+    <string name="network_name">名称（选填）</string>
+    <string name="network_search">搜索节点</string>
+    <string name="network_no_match">没有匹配的节点</string>
+    <string name="network_selected">已选：%1$s</string>
+    <string name="network_input">粘贴节点或订阅内容（已隐藏）</string>
+    <string name="network_skipped_nodes">已跳过 %1$d 个不支持或无效的节点。</string>
+    <string name="network_input_hint">HTTPS 地址默认按订阅处理。如需添加 HTTP(S) 代理，请显式填写端口，不要附带路径。</string>
+    <string name="network_paste">粘贴</string>
+    <string name="network_import">从文件导入</string>
+    <string name="network_add_confirm">添加</string>
+    <string name="network_refresh">更新订阅</string>
+    <string name="network_delete">删除</string>
+    <string name="network_delete_title">删除「%1$s」？</string>
+    <string name="network_delete_message">此来源中的节点也会被删除。</string>
+    <string name="network_test">测试连接</string>
+    <string name="network_test_endpoint">测试会访问 %1$s</string>
+    <string name="network_test_result">连接成功 · %1$d 毫秒</string>
+    <string name="network_action_failed">操作失败，请重试。</string>
+    <string name="network_file_failed">文件为空或无法读取，请选择另一个文件。</string>
+    <string name="network_input_too_large">内容过大，请减少节点数量后重试。</string>
+    <string name="network_clipboard_empty">剪贴板中没有可粘贴的文本。</string>
+    <string name="network_picker_missing">无法打开文件选择器，请粘贴内容。</string>
+    <string name="network_close">关闭</string>
+    <string name="network_cancel">取消</string>
+</resources>

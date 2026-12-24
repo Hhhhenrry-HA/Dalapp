@@ -19,9 +19,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -34,25 +32,14 @@ import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.MessageAttachment
-import com.henry.dalapp.agent.ProviderType
-import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.ui.components.ComposerAttachmentStrip
 import com.henry.dalapp.ui.components.DalappSpacing
-import kotlinx.coroutines.flow.drop
-import kotlin.math.roundToInt
 
 internal data class ComposerContext(
     val usage: ContextUsage,
     val limit: Int,
     val trigger: Int?,
     val onOpen: () -> Unit,
-)
-
-internal data class ComposerModel(
-    val name: String,
-    val provider: ProviderType?,
-    val supportsReasoning: Boolean,
-    val reasoning: ReasoningLevel,
 )
 
 internal fun canSendComposer(
@@ -318,39 +305,5 @@ internal fun ComposerMoreMenu(
             choice(R.string.composer_skills, Icons.Rounded.AutoAwesome, onOpenSkills, true)
             choice(R.string.composer_voice_settings, Icons.Rounded.Tune, onOpenSpeech, true)
         }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun ComposerReasoningSlider(level: ReasoningLevel, onSetLevel: (ReasoningLevel) -> Unit) {
-    val levels = ReasoningLevel.entries
-    val sliderState = remember(level) {
-        SliderState(
-            value = level.ordinal.toFloat(),
-            steps = levels.size - 2,
-            trackRange = 0f..levels.lastIndex.toFloat(),
-        )
-    }
-    val preview = levels[sliderState.value.roundToInt().coerceIn(0, levels.lastIndex)]
-    val haptic = LocalHapticFeedback.current
-    LaunchedEffect(sliderState) {
-        snapshotFlow { sliderState.value.roundToInt() }.drop(1).collect {
-            haptic.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
-        }
-    }
-    Column(Modifier.width(272.dp).padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Text(stringResource(R.string.composer_reasoning_level, preview.labelZh), style = MaterialTheme.typography.titleSmall)
-        Slider(
-            state = sliderState,
-            onValueChange = { sliderState.value = it },
-            onValueChangeFinished = {
-                val selected = levels[sliderState.value.roundToInt().coerceIn(0, levels.lastIndex)]
-                sliderState.value = selected.ordinal.toFloat()
-                if (selected != level) onSetLevel(selected)
-            },
-        )
-        Text(stringResource(R.string.composer_reasoning_range, levels.first().labelZh, levels.last().labelZh),
-            style = MaterialTheme.typography.labelSmall)
     }
 }

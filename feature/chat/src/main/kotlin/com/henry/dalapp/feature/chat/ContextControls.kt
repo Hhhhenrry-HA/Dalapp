@@ -2,22 +2,24 @@ package com.henry.dalapp.feature.chat
 
 import com.henry.dalapp.designsystem.R as DesignR
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Compress
@@ -27,42 +29,53 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.CacheHits
-import com.henry.dalapp.agent.ConversationCache
-import com.henry.dalapp.agent.ConversationUsage
 import com.henry.dalapp.agent.ContextBudget
-import com.henry.dalapp.agent.ModelPreset
+import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.ui.components.DalappSpacing
 import java.text.NumberFormat
+import kotlinx.coroutines.flow.drop
 import kotlin.math.roundToInt
 
 private fun contextFraction(used: Int, limit: Int): Float =
@@ -132,106 +145,252 @@ internal class ClearHistoryAction(
     val confirm: () -> Unit,
 )
 
+/** The chat model this conversation answers with. [reasoning] is null when the model has no reasoning control. */
+internal class ChatModelControl(
+    val label: String?,
+    val reasoning: ReasoningLevel?,
+    val onChoose: (() -> Unit)?,
+    val onReasoning: ((ReasoningLevel) -> Unit)?,
+)
+
 @Composable
-internal fun ContextUsageSheet(
+internal fun modelLabel(name: String, provider: String): String =
+    if (provider.isBlank()) name else stringResource(R.string.context_model_with_provider, name, provider)
+
+/** One private chat: the model that answers, how full its context is, and the history actions. */
+@Composable
+internal fun ContextSheetContent(
+    model: ChatModelControl,
     contextUsage: ContextUsage,
     inputLimit: Int,
     trigger: Int?,
-    activePreset: ModelPreset?,
-    separatePreset: ModelPreset?,
-    followsChatModel: Boolean,
-    receipts: ConversationUsage,
+    cache: CacheHits?,
     canCompact: Boolean,
-    autoPercent: Int,
-    onChooseThreshold: (Int) -> Unit,
+    compactModel: String?,
     isCompacting: Boolean,
     isGenerating: Boolean,
-    onChooseModel: () -> Unit,
     onCompact: () -> Unit,
-    onStop: () -> Unit,
+    onStop: (() -> Unit)?,
+    onCompactionSettings: (() -> Unit)?,
     clear: ClearHistoryAction? = null,
+    notice: String? = null,
 ) {
-    val model = if (followsChatModel) activePreset else separatePreset
-    val modelLabel = model?.let {
-        if (it.providerName.isBlank()) it.name else stringResource(R.string.context_model_with_provider, it.name, it.providerName)
+    var confirm by rememberSaveable { mutableStateOf(false) }
+    val busy = isCompacting || isGenerating
+    Column(
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        ModelSection(model, enabled = !busy)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ContextReadout(
+                usage = contextUsage, limit = inputLimit, trigger = trigger, cache = cache,
+                status = when {
+                    isCompacting -> stringResource(DesignR.string.status_compacting)
+                    isGenerating -> stringResource(DesignR.string.status_replying_placeholder)
+                    else -> null
+                },
+            ) {
+                if (busy) {
+                    if (onStop != null) TextButton(onClick = onStop) {
+                        Text(stringResource(if (isCompacting) R.string.context_stop_compacting else DesignR.string.status_stop_replying))
+                    }
+                } else {
+                    TextButton(onClick = { confirm = true }, enabled = canCompact && compactModel != null) {
+                        Text(stringResource(R.string.context_compact))
+                    }
+                }
+            }
+            if (notice != null) Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Column {
+            if (onCompactionSettings != null) SheetLinkRow(stringResource(R.string.context_settings_title), onCompactionSettings, !busy)
+            if (clear != null) ClearHistoryButton(clear, !busy)
+        }
     }
-    ContextSheetContent(contextUsage, inputLimit, trigger, activePreset != null, modelLabel, receipts, canCompact,
-        autoPercent, onChooseThreshold, isCompacting, isGenerating, onChooseModel,
-        when {
-            modelLabel == null -> stringResource(if (followsChatModel) R.string.context_no_chat_model else R.string.context_model_missing)
-            followsChatModel -> stringResource(R.string.context_follow_chat)
-            else -> modelLabel
-        }, onCompact, onStop, clear)
+    if (confirm && compactModel != null) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text(stringResource(R.string.context_confirm_title)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.context_confirm_model, compactModel))
+                    Text(stringResource(R.string.context_confirm_history))
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.context_cancel)) } },
+            confirmButton = {
+                Button(enabled = canCompact && !busy, onClick = { confirm = false; onCompact() }) {
+                    Text(stringResource(R.string.context_confirm_action))
+                }
+            },
+        )
+    }
 }
 
 @Composable
-internal fun ContextSheetContent(
-    contextUsage: ContextUsage, inputLimit: Int, trigger: Int?, hasModel: Boolean, modelLabel: String?,
-    receipts: ConversationUsage, canCompact: Boolean, autoPercent: Int, onChooseThreshold: ((Int) -> Unit)?,
-    isCompacting: Boolean, isGenerating: Boolean, onChooseModel: (() -> Unit)?, modelSetting: String,
-    onCompact: () -> Unit, onStop: (() -> Unit)?, clear: ClearHistoryAction? = null, readOnlyPolicy: String? = null,
+private fun ModelSection(model: ChatModelControl, enabled: Boolean) {
+    Column {
+        val choose = model.onChoose
+        val switchLabel = stringResource(R.string.composer_switch_model)
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget).clip(MaterialTheme.shapes.small)
+                .then(if (choose != null) Modifier.clickable(enabled = enabled, onClickLabel = switchLabel, role = Role.Button, onClick = choose) else Modifier),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(model.label ?: stringResource(R.string.composer_choose_model), style = MaterialTheme.typography.titleMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            if (choose != null) Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        model.reasoning?.let { level ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(stringResource(R.string.context_reasoning), style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                ReasoningSlider(level, model.onReasoning, enabled, Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReasoningSlider(level: ReasoningLevel, onSetLevel: ((ReasoningLevel) -> Unit)?, enabled: Boolean, modifier: Modifier) {
+    val levels = ReasoningLevel.entries
+    val sliderState = remember(level) {
+        SliderState(value = level.ordinal.toFloat(), steps = levels.size - 2, trackRange = 0f..levels.lastIndex.toFloat())
+    }
+    val preview = levels[sliderState.value.roundToInt().coerceIn(0, levels.lastIndex)]
+    val haptic = LocalHapticFeedback.current
+    LaunchedEffect(sliderState) {
+        snapshotFlow { sliderState.value.roundToInt() }.drop(1).collect {
+            haptic.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
+        }
+    }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Slider(
+            state = sliderState,
+            onValueChange = { sliderState.value = it },
+            onValueChangeFinished = {
+                val selected = levels[sliderState.value.roundToInt().coerceIn(0, levels.lastIndex)]
+                sliderState.value = selected.ordinal.toFloat()
+                if (selected != level) onSetLevel?.invoke(selected)
+            },
+            enabled = enabled && onSetLevel != null,
+            modifier = Modifier.weight(1f).semantics { stateDescription = preview.labelZh },
+        )
+        Text(preview.labelZh, style = MaterialTheme.typography.labelLarge, modifier = Modifier.widthIn(min = 32.dp))
+    }
+}
+
+/** Header with percent and an optional action, the bar with the auto-compaction mark, then amount and cache hit rate. */
+@Composable
+internal fun ContextReadout(
+    usage: ContextUsage,
+    limit: Int,
+    trigger: Int?,
+    cache: CacheHits?,
+    status: String? = null,
+    action: (@Composable () -> Unit)? = null,
 ) {
-    var confirm by rememberSaveable { mutableStateOf(false) }
+    val ready = usage as? ContextUsage.Ready
+    val known = ready != null && limit > 0
+    val tokens = ready?.estimate ?: 0
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f)) {
+                Text(stringResource(R.string.context_title), style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.alignByBaseline())
+                if (known) Text(stringResource(R.string.context_percent, (contextFraction(tokens, limit) * 100).roundToInt()),
+                    style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 10.dp).alignByBaseline())
+            }
+            action?.invoke()
+        }
+        if (known) ContextBar(tokens, limit, trigger)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            val left = status ?: if (known) stringResource(R.string.context_amount, tokenAmount(tokens), tokenAmount(limit))
+                else contextUsageLabel(usage, limit, processing = false)
+            Text(left, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f).then(if (status != null) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier))
+            cache?.let {
+                Text(stringResource(R.string.context_cache_hit, (it.fraction * 100).roundToInt()),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContextBar(used: Int, limit: Int, trigger: Int?) {
+    val fill = contextColor(used, limit, trigger)
+    val track = contextTrackColor()
+    val marker = MaterialTheme.colorScheme.onSurfaceVariant
+    val fraction = contextFraction(used, limit)
+    val mark = trigger?.takeIf { it in 1 until limit }?.let { it.toFloat() / limit }
+    Canvas(Modifier.fillMaxWidth().height(16.dp).clearAndSetSemantics {}) {
+        val bar = 8.dp.toPx()
+        val top = (size.height - bar) / 2
+        val radius = CornerRadius(bar / 2)
+        drawRoundRect(track, Offset(0f, top), Size(size.width, bar), radius)
+        if (fraction > 0f) drawRoundRect(fill, Offset(0f, top), Size(maxOf(bar, size.width * fraction), bar), radius)
+        if (mark != null) {
+            val x = size.width * mark
+            drawLine(marker, Offset(x, 0f), Offset(x, size.height), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+        }
+    }
+}
+
+/** Token counts read in 万 from ten thousand up, with at most one decimal. */
+@Composable
+private fun tokenAmount(value: Int): String {
+    val locale = LocalConfiguration.current.locales[0]
+    val tenThousands = remember(value, locale) {
+        NumberFormat.getNumberInstance(locale).apply { maximumFractionDigits = 1 }.format(value / 10_000.0)
+    }
+    return if (value < 10_000) number(value) else stringResource(R.string.context_tokens_wan, tenThousands)
+}
+
+@Composable
+private fun SheetLinkRow(title: String, onClick: () -> Unit, enabled: Boolean, value: String? = null) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget).clip(MaterialTheme.shapes.small)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        if (value != null) Text(value, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** Phone-wide compaction policy. It applies to every local chat, so it lives one level below the chat panel. */
+@Composable
+internal fun CompactionSettingsPage(
+    autoPercent: Int,
+    onChooseThreshold: (Int) -> Unit,
+    summaryModel: String,
+    onChooseModel: () -> Unit,
+    enabled: Boolean,
+    onBack: () -> Unit,
+) {
     Column(
         modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-            itemVerticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.context_title), style = MaterialTheme.typography.titleLarge)
-            if (isCompacting || isGenerating) {
-                if (onStop != null) FilledTonalButton(onClick = onStop) {
-                    Text(stringResource(if (isCompacting) R.string.context_stop_compacting else DesignR.string.status_stop_replying))
-                }
-            } else {
-                FilledTonalButton(onClick = { confirm = true }, enabled = canCompact && modelLabel != null) {
-                    Icon(Icons.Rounded.Compress, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.context_compact_now))
-                }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.task_journal_back)) }
+            Column {
+                Text(stringResource(R.string.context_settings_title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(stringResource(R.string.context_settings_scope), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        if (hasModel && inputLimit > 0 && contextUsage is ContextUsage.Ready) {
-            val tokens = contextUsage.estimate
-            val used = contextFraction(tokens, inputLimit)
-            val label = if (contextUsage.reported || tokens == 0) R.string.context_measured_usage else R.string.context_usage
-            Text(stringResource(label, number(tokens), number(inputLimit), (used * 100).roundToInt()),
-                style = MaterialTheme.typography.bodyMedium)
-            LinearProgressIndicator(progress = { used }, modifier = Modifier.fillMaxWidth().height(6.dp),
-                color = contextColor(tokens, inputLimit, trigger), trackColor = contextTrackColor(), gapSize = 0.dp,
-                drawStopIndicator = {})
-            ContextHint(stringResource(R.string.context_remaining, number((inputLimit - tokens).coerceAtLeast(0))))
-        } else {
-            ContextHint(contextUsageLabel(contextUsage, inputLimit, processing = false))
-        }
-        receipts.lastInput?.let { ContextHint(stringResource(R.string.context_last_input, number(it))) }
-        receipts.cache?.let { CacheUsageRows(it) }
-        if (isCompacting || isGenerating) {
-            val label = stringResource(if (isCompacting) DesignR.string.status_compacting else DesignR.string.status_replying_placeholder)
-            Text(label, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
-        } else if (!canCompact && modelLabel != null) {
-            ContextHint(stringResource(R.string.context_compact_unavailable))
-        }
-        if (readOnlyPolicy != null) ContextHint(readOnlyPolicy)
-        if (onChooseModel != null) Surface(
-            onClick = onChooseModel,
-            enabled = !isCompacting && !isGenerating,
-            modifier = Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget),
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ) {
-            Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.context_model_title), style = MaterialTheme.typography.titleSmall)
-                    ContextHint(modelSetting)
-                }
-                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, stringResource(R.string.context_choose_model))
-            }
-        }
-        if (onChooseThreshold != null) Column {
-            Text(stringResource(R.string.context_auto_title), style = MaterialTheme.typography.titleSmall)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.context_auto_title), style = MaterialTheme.typography.bodyLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 (ContextBudget.thresholds + ContextBudget.OFF).forEach { threshold ->
                     val label = when (threshold) {
                         ContextBudget.DEFAULT_THRESHOLD -> stringResource(R.string.context_auto_default)
@@ -239,29 +398,11 @@ internal fun ContextSheetContent(
                         else -> stringResource(R.string.context_percent, threshold)
                     }
                     FilterChip(selected = autoPercent == threshold, onClick = { onChooseThreshold(threshold) },
-                        enabled = !isCompacting && !isGenerating, label = { Text(label) })
+                        enabled = enabled, label = { Text(label) })
                 }
             }
         }
-        if (clear != null) ClearHistoryButton(clear, !isCompacting && !isGenerating)
-    }
-    if (confirm && modelLabel != null) {
-        AlertDialog(
-            onDismissRequest = { confirm = false },
-            title = { Text(stringResource(R.string.context_confirm_title)) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(stringResource(R.string.context_confirm_model, modelLabel))
-                    Text(stringResource(R.string.context_confirm_history))
-                }
-            },
-            dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.context_cancel)) } },
-            confirmButton = {
-                Button(enabled = canCompact && !isCompacting && !isGenerating, onClick = { confirm = false; onCompact() }) {
-                    Text(stringResource(R.string.context_confirm_action))
-                }
-            },
-        )
+        SheetLinkRow(stringResource(R.string.context_model_title), onChooseModel, enabled, summaryModel)
     }
 }
 
@@ -284,36 +425,6 @@ private fun ClearHistoryButton(action: ClearHistoryAction, idle: Boolean) {
             }
         },
     )
-}
-
-@Composable
-private fun CacheUsageRows(cache: ConversationCache) {
-    val locale = LocalConfiguration.current.locales[0]
-    val counts = remember(locale) { NumberFormat.getNumberInstance(locale).apply { maximumFractionDigits = 1 } }
-    val percent = remember(locale) { NumberFormat.getPercentInstance(locale).apply { maximumFractionDigits = 1 } }
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        cache.last?.let { CacheUsageRow(stringResource(R.string.context_cache_last), it, counts, percent) }
-        CacheUsageRow(stringResource(R.string.context_cache_total), cache.total, counts, percent)
-    }
-}
-
-@Composable
-private fun CacheUsageRow(label: String, sample: CacheHits, counts: NumberFormat, percent: NumberFormat) {
-    val amounts = stringResource(R.string.context_cache_counts, counts.compactTokens(sample.hits), counts.compactTokens(sample.input))
-    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
-        FlowRow(Modifier.weight(1f).padding(end = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(amounts, style = MaterialTheme.typography.bodyMedium)
-        }
-        Text(percent.format(sample.fraction), style = MaterialTheme.typography.labelLarge)
-    }
-}
-
-private fun NumberFormat.compactTokens(tokens: Long): String = when {
-    tokens < 1_000 -> format(tokens)
-    tokens < 1_000_000 -> format(tokens / 1_000.0) + "k"
-    tokens < 1_000_000_000 -> format(tokens / 1_000_000.0) + "M"
-    else -> format(tokens / 1_000_000_000.0) + "B"
 }
 
 @Composable

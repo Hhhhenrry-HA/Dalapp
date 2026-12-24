@@ -940,21 +940,6 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
     val emptyHistory = session.verified && pages.epoch.isNotEmpty() && pages.tail.isEmpty() && run == null
     val hasDraft = session.draft.isNotBlank() || session.attachments.isNotEmpty()
     val usage = sample.toContextUsage().withDraft(draftCost, emptyHistory && !hasDraft)
-    if (contextOpen) {
-        val clear = assistant?.let {
-            val epoch = pages.epoch
-            val tail = pages.tail
-            ClearHistoryAction(it.id, it.name, tail, epoch, enabled = session.manageable && epoch.isNotEmpty()) {
-                contextOpen = false
-                session.clearHistory(epoch, tail)
-            }
-        }
-        HostedContextSheet(sample, usage, receipts, model, run?.takeIf { session.verified }, clear,
-            manageable = session.manageable, actionable = session.actionable,
-            onCompact = { if (session.manageable && model != null) { session.compact(model); contextOpen = false } },
-            onStop = { if (session.actionable && run != null) { session.stop(run); contextOpen = false } },
-            onDismiss = { contextOpen = false })
-    }
     var showLogs by remember(session) { mutableStateOf(false) }
     if (showLogs) key(session) { CommunicationsDialog(session.assistant?.name.orEmpty(), session::received, session::communication) { showLogs = false } }
     val leaveEditing: () -> Unit = { focus.clearFocus(force = true); keyboard?.hide() }
@@ -965,6 +950,27 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
         session.show(HostedDialog.TASKS)
     }) else null
     val openModel: (() -> Unit)? = if (session.manageable) ({ leaveEditing(); session.show(HostedDialog.MODEL) }) else null
+    if (contextOpen) {
+        val clear = assistant?.let {
+            val epoch = pages.epoch
+            val tail = pages.tail
+            ClearHistoryAction(it.id, it.name, tail, epoch, enabled = session.manageable && epoch.isNotEmpty()) {
+                contextOpen = false
+                session.clearHistory(epoch, tail)
+            }
+        }
+        val control = ChatModelControl(
+            label = model?.let { modelLabel(it.name, it.service) },
+            reasoning = reasoning.takeIf { model?.supportsReasoning == true },
+            onChoose = openModel?.let { open -> { contextOpen = false; open() } },
+            onReasoning = if (session.manageable) session::setReasoning else null,
+        )
+        HostedContextSheet(sample, usage, receipts, control, run?.takeIf { session.verified }, clear,
+            manageable = session.manageable, actionable = session.actionable,
+            onCompact = { if (session.manageable && model != null) { session.compact(model); contextOpen = false } },
+            onStop = { if (session.actionable && run != null) { session.stop(run); contextOpen = false } },
+            onDismiss = { contextOpen = false })
+    }
     val approvalMode = assistant?.mode ?: cachedAssistant?.mode ?: ApprovalMode.ASK
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding(), contentAlignment = Alignment.TopCenter) {
         val compact = maxHeight < 440.dp
@@ -979,9 +985,8 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                 assistantActions = AssistantTopBarActions(
                     onProfile = onProfile?.let { action -> { leaveEditing(); action() } },
                     settings = ChatQuickSettings(
-                        model = model?.let { ComposerModel(it.name, null, it.supportsReasoning, reasoning) },
-                        onModel = openModel,
-                        onReasoning = if (session.manageable) session::setReasoning else null,
+                        model = model?.name,
+                        onModel = { leaveEditing(); contextOpen = true },
                         approvalMode = approvalMode,
                         onApproval = if (session.manageable) session::setMode else null,
                         leaveEditing = leaveEditing,

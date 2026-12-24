@@ -194,7 +194,8 @@ private fun MeList(list: LazyListState, inbox: Inbox, onNavigate: (Route) -> Uni
         item {
             PreferenceBlock {
                 LinkRow(Icons.Rounded.Devices, R.string.assistant_drawer_devices) { onNavigate(Route.Environments) }
-                LinkRow(Icons.Rounded.Language, R.string.home_dsh, onDsh)
+                LinkRow(Icons.Rounded.Web, R.string.home_dsh, onClick = onDsh)
+                NetworkHomeEntry { onNavigate(Route.Network) }
             }
         }
         item {
@@ -220,12 +221,18 @@ internal fun PreferenceBlock(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-internal fun LinkRow(icon: ImageVector, label: Int, onClick: () -> Unit) {
+internal fun LinkRow(icon: ImageVector, label: Int, summary: String? = null, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
         .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(icon, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
-        Text(stringResource(label), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        Text(stringResource(label), if (summary == null) Modifier.weight(1f) else Modifier,
+            style = MaterialTheme.typography.bodyLarge)
+        if (summary != null) {
+            Text(summary, Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         NextIcon()
     }
 }

@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -21,6 +20,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -90,7 +90,6 @@ internal fun GroupContextScreen(
                             data == null -> GroupContextStatus(stringResource(if (remote) R.string.group_context_remote_pending else R.string.group_context_pending))
                         }
                         if (data != null) {
-                            if (stale) GroupContextStatus(stringResource(R.string.group_context_stale))
                             GroupMemberUsage(data, stale)
                             if (!data.summary.isNullOrBlank()) TextButton(onClick = { summaryId = member.id }) {
                                 Text(stringResource(R.string.group_context_summary))
@@ -101,7 +100,7 @@ internal fun GroupContextScreen(
                         }
                         val canCompact = data?.canCompact == true && !stale && !reading && editable && context.compacting == null
                         TextButton(enabled = canCompact, onClick = { confirmId = member.id }) {
-                            Text(stringResource(R.string.context_compact_now))
+                            Text(stringResource(R.string.context_compact))
                         }
                         when {
                             !editable -> GroupContextStatus(stringResource(R.string.group_edit_busy))
@@ -114,7 +113,7 @@ internal fun GroupContextScreen(
     }
     roster.singleOrNull { it.id == confirmId }?.let { member ->
         val entry = context.entries[member.id]
-        GroupConfirm(stringResource(R.string.context_compact_now), stringResource(R.string.group_compact_confirm, member.labelIn(roster)),
+        GroupConfirm(stringResource(R.string.context_compact), stringResource(R.string.group_compact_confirm, member.labelIn(roster)),
             editable && context.compacting == null && context.reading[member.id] != true &&
                 entry?.value?.canCompact == true && entry.anchor == anchor && !entry.failed,
             onClose = { confirmId = null }, destructive = false) {
@@ -133,35 +132,25 @@ internal fun GroupContextScreen(
 
 @Composable
 private fun GroupMemberUsage(data: GroupMemberContext, stale: Boolean) {
-    val number = groupNumberFormat()
-    val fraction = data.fraction
     val tokens = data.tokens
     val limit = data.limit
-    if (fraction != null && tokens != null && limit != null) {
-        val label = when {
-            stale -> R.string.group_context_snapshot_usage
-            data.reported -> R.string.context_measured_usage
-            else -> R.string.context_usage
-        }
-        Text(stringResource(label, number.format(tokens), number.format(limit), (fraction * 100.0).toInt()))
-        LinearProgressIndicator(progress = { fraction.toFloat().coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+    if (tokens != null && limit != null && limit > 0) {
+        ContextReadout(ContextUsage.Ready(tokens, data.reported), limit, data.threshold, data.cache?.total)
+    } else if (tokens == null && limit == null) {
+        GroupContextStatus(stringResource(R.string.context_usage_unavailable))
     } else {
+        val number = groupNumberFormat()
         if (tokens != null) GroupContextStatus(stringResource(R.string.group_context_tokens_only, number.format(tokens)))
         if (limit != null) GroupContextStatus(stringResource(R.string.group_context_limit_only, number.format(limit)))
-        if (tokens == null && limit == null) GroupContextStatus(stringResource(R.string.context_usage_unavailable))
     }
-    data.threshold?.let { GroupContextStatus(stringResource(R.string.group_context_threshold, number.format(it))) }
-    data.lastInput?.let { GroupContextStatus(stringResource(R.string.context_last_input, number.format(it))) }
-    data.cache?.let { cache ->
-        cache.last?.let { GroupContextStatus(stringResource(R.string.group_context_cache_last, number.format(it.hits), number.format(it.input))) }
-        GroupContextStatus(stringResource(R.string.group_context_cache_total, number.format(cache.total.hits), number.format(cache.total.input)))
-    }
-    GroupContextStatus(stringResource(R.string.group_context_compactions, data.compactions))
-    data.lastUpdatedAt?.let { time ->
+    val updated = data.lastUpdatedAt?.let { time ->
         val locale = LocalConfiguration.current.locales[0]
-        val date = remember(locale, time) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT, locale).format(Date(time)) }
-        GroupContextStatus(stringResource(R.string.group_context_updated, date))
+        remember(locale, time) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT, locale).format(Date(time)) }
     }
+    val compactions = pluralStringResource(R.plurals.group_context_compactions, data.compactions, data.compactions)
+    val footer = listOfNotNull(updated?.let { stringResource(if (stale) R.string.group_context_read_stale else R.string.group_context_read_at, it) },
+        compactions.takeIf { data.compactions > 0 }).joinToString(" · ")
+    if (footer.isNotEmpty()) GroupContextStatus(footer)
 }
 
 @Composable

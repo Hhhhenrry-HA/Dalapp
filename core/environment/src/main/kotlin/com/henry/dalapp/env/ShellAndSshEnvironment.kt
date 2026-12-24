@@ -302,12 +302,16 @@ class SshRemoteWorkspace(
     }, ::resolveRemoteRoot)
     override val files = FileSpace(sftp, fileMutex)
 
+    private var sessionRoute: java.net.InetSocketAddress? = null
     private fun ensureSession(): Session {
         sessionLock.lockInterruptibly()
         try {
             check(!dalappClosed)
             val existing = session
-            if (existing != null && existing.isConnected) return existing
+            if (existing != null && existing.isConnected) {
+                if (sessionRoute == com.henry.dalapp.network.NetworkRoute.overrideFor(config.host.trim())) return existing
+                existing.disconnect()
+            }
 
             if (!config.hostVerified) throw SshHostUnverified()
             val jsch = JSch()
@@ -320,6 +324,7 @@ class SshRemoteWorkspace(
             val keys = AssistantHostKeys(jsch, checkNotNull(config.assistantHostKey))
             jsch.setHostKeyRepository(keys)
             val newSession = jsch.getSession(config.username.trim(), config.host.trim(), config.port)
+            sessionRoute = newSession.useNetworkRoute(config.host.trim())
             if (config.authType == SshAuthType.PASSWORD && config.password.isNotEmpty()) {
                 newSession.setPassword(config.password)
             }
@@ -328,8 +333,11 @@ class SshRemoteWorkspace(
                 put("PreferredAuthentications", "publickey,keyboard-interactive,password")
             }
             newSession.setConfig(props)
-            newSession.serverAliveInterval = 25_000
-            newSession.serverAliveCountMax = 3
+            // Do not keep an otherwise idle local proxy alive with SSH keepalives.
+            if (sessionRoute == null) {
+                newSession.serverAliveInterval = 25_000
+                newSession.serverAliveCountMax = 3
+            }
             try {
                 newSession.connect(connectTimeoutMs)
             } catch (error: Exception) {
@@ -340,7 +348,9 @@ class SshRemoteWorkspace(
                 throw java.io.IOException("SSH 连接失败，请检查网络和登录凭据。")
             }
             val accepted = synchronized(sessionState) {
-                if (dalappClosed) false else { session = newSession; true }
+                if (dalappClosed || !com.henry.dalapp.network.NetworkRoute.trackSession(
+                        newSession, config.host.trim(), sessionRoute, Session::disconnect,
+                    )) false else { session = newSession; true }
             }
             if (!accepted) {
                 newSession.disconnect()

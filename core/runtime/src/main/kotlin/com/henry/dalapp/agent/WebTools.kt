@@ -117,7 +117,7 @@ data class WebSearchHit(
 )
 
 class WebToolsClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = com.henry.dalapp.network.NetworkRoute.httpBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .callTimeout(45, TimeUnit.SECONDS)

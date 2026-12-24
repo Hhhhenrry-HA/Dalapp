@@ -49,7 +49,9 @@ internal object BrowserHost {
     fun create(owner: String, runId: String, chat: BrowserChat, width: Int, height: Int, access: BrowserAccess): RenderedPage {
         mainThread()
         require(owner.isNotBlank() && runId.isNotBlank() && width > 0 && height > 0)
-        check(supported()) { BrowserCopy.unavailable }
+        check(supported() && (access.mode == BrowserMode.OFFLINE || com.henry.dalapp.network.NetworkRoute.webReady.value)) {
+            BrowserCopy.unavailable
+        }
         check(!access.mode.native || BrowserProfiles.deletingSite == null) { BrowserCopy.clearing }
         check((access.restrictedOrigin != null) == (access.mode == BrowserMode.INTERACTIVE && BrowserProfiles.identity.enabled)) {
             BrowserCopy.changedAccess
@@ -109,9 +111,17 @@ internal object BrowserHost {
         releaseBrowserResource("control") { page.resume(Exit.Closed) }
         releaseBrowserResource("picker") { container?.uploads?.cancel(page) }
         releaseBrowserResource("network") { page.rendered.close() }
-        if (!page.rendererGone) releaseBrowserResource("stop") { view.stopLoading() }
+        if (!page.rendererGone) {
+            releaseBrowserResource("block network") { view.settings.blockNetworkLoads = true }
+            releaseBrowserResource("stop") { view.stopLoading() }
+        }
         releaseBrowserResource("detach") { container?.discard(page) }
         releaseBrowserResource("destroy") { view.destroy() }
+    }
+
+    fun retireNetworkPages() {
+        mainThread()
+        tabs.closeAll { !it.local }
     }
 
     fun closeRunPages(owner: String, runId: String) {
@@ -285,6 +295,9 @@ internal object BrowserHost {
 }
 
 fun initializeAssistantBrowser(context: Context) = BrowserHost.initialize(context)
+
+/** Call on Main before changing the active proxy. Offline charts do not own network connections. */
+fun retireNetworkPages() = BrowserHost.retireNetworkPages()
 
 internal sealed interface Exit {
     data class Returned(val crossSiteNavigationBlocked: Boolean) : Exit

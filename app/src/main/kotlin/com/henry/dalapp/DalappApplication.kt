@@ -11,6 +11,7 @@ class DalappApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.henry.dalapp.network.NetworkManager.initialize(this)
         graph = createGraphFactory<AppGraph.Factory>().create(this)
         // Clear stale foreground-operation notices even on a notification-only cold start.
         graph.generationHost

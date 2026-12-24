@@ -23,7 +23,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.ui.text.style.TextOverflow
 import com.henry.dalapp.agent.ApprovalMode
-import com.henry.dalapp.agent.ReasoningLevel
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -57,9 +56,10 @@ internal class AssistantTopBarActions(
 )
 
 internal class ChatQuickSettings(
-    val model: ComposerModel?,
+    /** Current chat model name; null before one is chosen. */
+    val model: String?,
+    /** Opens the chat panel that owns model, reasoning and context. */
     val onModel: (() -> Unit)?,
-    val onReasoning: ((ReasoningLevel) -> Unit)? = null,
     val approvalMode: ApprovalMode,
     val onApproval: ((ApprovalMode) -> Unit)?,
     val leaveEditing: () -> Unit,
@@ -137,15 +137,6 @@ internal fun AssistantTopBarRight(
     val settings = actions.settings
     val reason = actions.unavailable?.let { stringResource(it) }
     if (settings != null) PermissionButton(settings, target, reason)
-    var reasoning by remember(settings?.model?.name) { mutableStateOf(false) }
-    val model = settings?.model
-    val changeReasoning = settings?.onReasoning
-    if (reasoning && model?.supportsReasoning == true && changeReasoning != null) {
-        AlertDialog(onDismissRequest = { reasoning = false },
-            text = { ComposerReasoningSlider(model.reasoning, changeReasoning) },
-            confirmButton = { TextButton(onClick = { reasoning = false }) { Text(stringResource(R.string.chat_settings_done)) } },
-        )
-    }
     Box {
         var open by remember { mutableStateOf(false) }
         IconButton(onClick = { settings?.leaveEditing?.invoke(); open = true }, modifier = Modifier.size(target)) {
@@ -154,11 +145,9 @@ internal fun AssistantTopBarRight(
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             val dismiss = { open = false }
             if (settings != null) {
+                val model = settings.model
                 MenuEntry(if (model == null) stringResource(R.string.composer_choose_model) else
-                    stringResource(R.string.chat_menu_model_value, model.name), settings.onModel, dismiss, reason)
-                if (model?.supportsReasoning == true) MenuEntry(
-                    stringResource(R.string.composer_reasoning_level, model.reasoning.labelZh),
-                    if (settings.onReasoning != null) ({ reasoning = true }) else null, dismiss, reason)
+                    stringResource(R.string.chat_menu_model_value, model), settings.onModel, dismiss, reason)
                 HorizontalDivider()
             }
             actions.onProfile?.let { MenuEntry(stringResource(R.string.chat_profile), it, dismiss) }

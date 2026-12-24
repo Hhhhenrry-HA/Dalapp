@@ -27,15 +27,13 @@
     <string name="group_context_pending">尚未读取，点击刷新查看。</string>
     <string name="group_context_remote_pending">点击刷新，从服务器读取。</string>
     <string name="group_context_unavailable">未能读取上下文，请检查成员或设备状态后重试。</string>
-    <string name="group_context_stale">以下为上次读取的数据，可能已过期。</string>
-    <string name="group_context_updated">读取时间：%1$s</string>
-    <string name="group_context_snapshot_usage">上次读取时的输入：%1$s / %2$s（%3$d%%）</string>
     <string name="group_context_tokens_only">输入：%1$s Token</string>
     <string name="group_context_limit_only">输入上限：%1$s Token</string>
-    <string name="group_context_threshold">自动压缩阈值：%1$s Token</string>
-    <string name="group_context_compactions">已压缩 %1$d 次</string>
-    <string name="group_context_cache_last">上次缓存命中：%1$s / %2$s Token</string>
-    <string name="group_context_cache_total">累计缓存命中：%1$s / %2$s Token</string>
+    <string name="group_context_read_at">读取于 %1$s</string>
+    <string name="group_context_read_stale">读取于 %1$s，可能已过期</string>
+    <plurals name="group_context_compactions">
+        <item quantity="other">已压缩 %1$d 次</item>
+    </plurals>
     <string name="group_context_summary">查看压缩摘要</string>
     <string name="group_member_summary">%1$s · 本群压缩摘要</string>
     <string name="group_context_compacting">正在压缩这位成员的上下文…</string>

@@ -37,6 +37,7 @@ sealed interface Route : NavKey {
     }
     @Serializable data class HostedWorkspace(val sshId: String, val serverId: String, val assistantId: String) : Route
     @Serializable data object Environments : Route
+    @Serializable data object Network : Route
     @Serializable data class Terminal(val assistantId: String?, val sshId: String?) : Route {
         init { require((assistantId == null) != (sshId == null)) }
     }

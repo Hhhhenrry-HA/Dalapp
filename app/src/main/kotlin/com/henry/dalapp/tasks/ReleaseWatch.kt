@@ -12,7 +12,7 @@ import okhttp3.Request
 
 /** The public release feed needs neither an assistant request nor the user's GitHub credentials. */
 internal class ReleaseWatch {
-    private val client = OkHttpClient.Builder().followRedirects(false).callTimeout(30, TimeUnit.SECONDS).build()
+    private val client = com.henry.dalapp.network.NetworkRoute.httpBuilder().followRedirects(false).callTimeout(30, TimeUnit.SECONDS).build()
 
     suspend fun check(task: ScheduledTask): TaskResult = runInterruptible(Dispatchers.IO) {
         val project = task.spec.instruction

@@ -10,6 +10,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.network.NetworkRoute
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -28,6 +29,7 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.Proxy
+import java.net.InetAddress
 import java.net.ProxySelector
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
@@ -61,13 +63,38 @@ internal class BrowserNetwork(private val access: BrowserAccess, context: Contex
     private fun failedResource(failure: BrowserNetworkException): WebResourceResponse =
         WebResourceResponse("text/plain", "UTF-8", failure.problem.localStatus, "Local browser failure",
             mapOf(LOCAL_FAILURE_HEADER to "$failureToken:${failure.problem.name}"), ByteArrayInputStream(ByteArray(0)))
-    private val http: Lazy<OkHttpClient> = lazy {
-        OkHttpClient.Builder()
+    private val gateway = NetworkRoute.overrideFor(browserDohEndpoint.host)
+    private val http = lazy { trackedClient(NetworkRoute.httpBuilder()).build() }
+    private val dohHttp = lazy {
+        val pinned = checkNotNull(gateway)
+        trackedClient(NetworkRoute.httpBuilder().proxy(Proxy(Proxy.Type.HTTP, pinned)))
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = if (hostname == pinned.hostString) {
+                    listOf(pinned.address ?: throw UnknownHostException())
+                } else throw UnknownHostException()
+            })
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+    private val proxyDns = lazy { browserProxyDns(dohHttp.value) }
+    private val proxyPublicAddresses = lazy { BrowserAddressPolicy(false, proxyDns.value, ::deviceAddresses) }
+    private val proxyNativeAddresses = lazy { BrowserAddressPolicy(access.privateNetwork, proxyDns.value, ::deviceAddresses) }
+    private val pinnedHttp = lazy {
+        val pinned = checkNotNull(gateway)
+        trackedClient(OkHttpClient.Builder())
+            .proxy(Proxy.NO_PROXY)
+            .socketFactory(BrowserTunnelSockets(pinned))
+            .dns(proxyPublicAddresses.value)
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+            .build()
+    }
+
+    private fun trackedClient(builder: OkHttpClient.Builder): OkHttpClient.Builder = builder
             .eventListener(object : okhttp3.EventListener() {
                 override fun callStart(call: Call) {
                     active.add(call)
                     // A call that races a close cannot open a socket (regardless of the cleanup sweep).
-                    if (closed.get()) call.cancel()
+                    if (!isCurrent()) call.cancel()
                 }
                 override fun callEnd(call: Call) = release(call)
                 override fun callFailed(call: Call, ioe: IOException) = release(call)
@@ -77,12 +104,14 @@ internal class BrowserNetwork(private val access: BrowserAccess, context: Contex
                     if (closed.get()) browserNetworkCleanup(::evictConnections)
                 }
             })
+            .addNetworkInterceptor { chain ->
+                ensureOpen()
+                chain.proceed(chain.request())
+            }
             .cookieJar(CookieJar.NO_COOKIES)
             .followRedirects(false)
             .followSslRedirects(false)
             .callTimeout(CALL_SECONDS, TimeUnit.SECONDS)
-            .build()
-    }
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -95,10 +124,15 @@ internal class BrowserNetwork(private val access: BrowserAccess, context: Contex
 
     private fun evictConnections() {
         if (http.isInitialized()) http.value.connectionPool.evictAll()
+        if (pinnedHttp.isInitialized()) pinnedHttp.value.connectionPool.evictAll()
+        if (dohHttp.isInitialized()) dohHttp.value.connectionPool.evictAll()
     }
 
+    private fun isCurrent(): Boolean = !closed.get() && (local ||
+        NetworkRoute.webReady.value && gateway == NetworkRoute.overrideFor(browserDohEndpoint.host))
+
     private fun ensureOpen() {
-        if (closed.get()) throw BrowserNetworkException(BrowserNetworkProblem.CLOSED)
+        if (!isCurrent()) throw BrowserNetworkException(BrowserNetworkProblem.CLOSED)
     }
 
     private var currentVpn: Pair<Network, VpnRoute>? = null
@@ -124,6 +158,11 @@ internal class BrowserNetwork(private val access: BrowserAccess, context: Contex
 
     private fun newCall(request: Request): Call {
         ensureOpen()
+        if (gateway != null) {
+            // OkHttp may skip Dns for literal IPs. Check those before any CONNECT is possible.
+            if (isBrowserIpLiteral(request.url.host)) proxyPublicAddresses.value.lookup(request.url.host)
+            return pinnedHttp.value.newCall(request)
+        }
         val proxy = browserSystemProxy(request.url)
         val direct = proxy.type() == Proxy.Type.DIRECT
         val vpn = if (direct) activeVpn()?.let(::routeFor) else null
@@ -150,8 +189,14 @@ internal class BrowserNetwork(private val access: BrowserAccess, context: Contex
         ensureOpen()
         checkUrl(url)
         val target = browserHttpUrl(url)
-        val proxied = browserSystemProxy(target, httpOnly = false).type() != Proxy.Type.DIRECT
-        checkDestination(target, addresses, allowSynthetic = proxied || activeVpn() != null, proxyResolves = proxied)
+        if (gateway != null) {
+            proxyNativeAddresses.value.lookup(target.host)
+        } else {
+            val proxied = browserSystemProxy(target, httpOnly = false).type() != Proxy.Type.DIRECT
+            checkDestination(target, addresses, allowSynthetic = proxied || activeVpn() != null, proxyResolves = proxied)
+        }
+        ensureOpen()
+        Unit
     }
 
     /** Fetch the anonymous main document exactly once; Chromium is only navigated to its final URL. */
@@ -406,14 +451,14 @@ internal fun browserRedirectDestination(from: HttpUrl, location: String): HttpUr
     return if (target.fragment == null && from.fragment != null) target.newBuilder().fragment(from.fragment).build() else target
 }
 
-internal fun browserSystemProxy(url: HttpUrl, selector: ProxySelector? = ProxySelector.getDefault(), httpOnly: Boolean = true): Proxy {
+internal fun browserSystemProxy(url: HttpUrl, selector: ProxySelector? = com.henry.dalapp.network.NetworkRoute, httpOnly: Boolean = true): Proxy {
     val proxy = try { selector?.select(url.toUri())?.firstOrNull() ?: Proxy.NO_PROXY }
     catch (_: IllegalArgumentException) { throw BrowserNetworkException(BrowserNetworkProblem.UNSUPPORTED_PROXY) }
     if (httpOnly && proxy.type() == Proxy.Type.SOCKS) throw BrowserNetworkException(BrowserNetworkProblem.UNSUPPORTED_PROXY)
     return proxy
 }
 
-private fun publicDomain(url: HttpUrl): Boolean {
+internal fun publicDomain(url: HttpUrl): Boolean {
     val host = url.host.trimEnd('.')
     return !isBrowserIpLiteral(host) && host.substringAfterLast('.') !in NONPUBLIC_SUFFIXES &&
         url.topPrivateDomain() != null

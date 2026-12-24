@@ -2,4 +2,5 @@
 <paths>
     <cache-path name="file_delivery" path="file-delivery/" />
     <cache-path name="camera" path="camera/" />
+    <files-path name="update_apks" path="update-apks/" />
 </paths>

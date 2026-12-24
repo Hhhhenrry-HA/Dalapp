@@ -876,6 +876,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                entry<Route.Network> { NetworkScreen(onBack = shell::navigateBack) }
                 entry<Route.Settings> { SettingsHubScreen(shellState, shell::navigate, shell::navigateBack) }
                 entry<Route.About> {
                     val checker = shell.updateChecker

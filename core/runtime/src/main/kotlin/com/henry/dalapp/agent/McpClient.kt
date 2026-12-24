@@ -97,7 +97,7 @@ fun mcpReceipt(server: String, remoteName: String, result: JsonObject): ToolExec
 
 /** Streamable HTTP, including text/event-stream responses to POST. No legacy GET endpoint discovery. */
 class McpHttpClient(
-    httpClient: OkHttpClient = OkHttpClient.Builder()
+    httpClient: OkHttpClient = com.henry.dalapp.network.NetworkRoute.httpBuilder()
         .connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS).callTimeout(65, TimeUnit.SECONDS).build(),
 ) {

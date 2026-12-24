@@ -122,6 +122,37 @@ class BrowserNetworkTest {
         assertEquals("HTTP 403", BrowserNetworkException(BrowserNetworkProblem.HTTP, 403).message)
     }
 
+    @Test fun independentDnsChecksBothFamiliesBeforeReturningAnyAddress() {
+        val lookups = mutableListOf<Pair<String, Int>>()
+        val resolver = browserDohDns { host, type ->
+            lookups += host to type
+            if (type == 1) dohRecord(type, "93.184.216.34") else dohRecord(type, "fd00:ec2::254")
+        }
+        val checked = BrowserAddressPolicy(false, resolver) { emptySet() }
+        val failure = assertThrows(BrowserDnsPolicyException::class.java) { checked.lookup("example.org") }
+        assertEquals(BrowserNetworkProblem.POLICY, failure.problem)
+        assertEquals(listOf("example.org" to 1, "example.org" to 28), lookups)
+    }
+
+    @Test fun independentDnsNeverQueriesForLiteralsOrInternalNames() {
+        val resolver = browserDohDns { _, _ -> error("Unexpected resolver query") }
+        val checked = BrowserAddressPolicy(false, resolver) { emptySet() }
+        assertEquals(listOf(ip("93.184.216.34")), checked.lookup("93.184.216.34"))
+        for (host in listOf("127.0.0.1", "::ffff:127.0.0.1", "100.100.100.200", "local.internal", "metadata.google.internal")) {
+            assertThrows(host, BrowserDnsPolicyException::class.java) { checked.lookup(host) }
+        }
+    }
+
+    @Test fun independentDnsRejectsMalformedOrFailedResolverReplies() {
+        val aReply = dohRecord(1, "93.184.216.34")
+        for (badReply in listOf("""{"Status":2}""", dohRecord(28, "metadata.example.org"))) {
+            val resolver = browserDohDns { _, type -> if (type == 1) aReply else badReply }
+            assertThrows(UnknownHostException::class.java) { resolver.lookup("example.org") }
+        }
+    }
+
+    private fun dohRecord(type: Int, address: String) = """{"Status":0,"Answer":[{"type":$type,"data":"$address"}]}"""
+
     private fun routes(vararg choices: Proxy) = object : ProxySelector() {
         override fun select(uri: URI) = choices.toMutableList()
         override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit

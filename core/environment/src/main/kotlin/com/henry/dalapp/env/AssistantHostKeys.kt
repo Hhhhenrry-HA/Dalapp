@@ -28,12 +28,18 @@ internal class AssistantHostKeys(jsch: JSch, private val expected: String?) : Ho
     }
 }
 
+internal fun com.jcraft.jsch.Session.useNetworkRoute(host: String): java.net.InetSocketAddress? =
+    com.henry.dalapp.network.NetworkRoute.overrideFor(host)?.also { address ->
+        setProxy(com.jcraft.jsch.ProxyHTTP(address.hostString, address.port))
+    }
+
 /** Explicit enrollment only. Never reuse a login session or supply a password or private key. */
 internal suspend fun probeHostKey(host: String, port: Int): String = runInterruptible(Dispatchers.IO) {
     val jsch = JSch()
     val keys = AssistantHostKeys(jsch, null)
     jsch.setHostKeyRepository(keys)
     val session = jsch.getSession("dalapp", host, port)
+    session.useNetworkRoute(host)
     session.setConfig("StrictHostKeyChecking", "yes")
     try {
         session.connect(15_000)

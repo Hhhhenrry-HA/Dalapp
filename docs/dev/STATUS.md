@@ -4,6 +4,8 @@
 
 ## 当前交接
 
+- **v0.0.29 首轮云端修正**：`70c30f5` 的[正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51613827334)通过 WebView 检查；Gradle 继续执行后，仅报告新增 SSH 网关测试缺少 `java.io.OutputStream` 导入，卡在测试源码编译。已补齐导入，不改生产逻辑、断言或工作流，重新推送并走正式全量测试。未本机构建或运行测试。
+
 - **v0.0.29 正式发布准备**：主人已授权发布当前全部完成改动，[本版说明](../releases/v0.0.29.md)。已核对本地与远端 `main` 同为 `3281c5a`，最新标签 `v0.0.28` 的正式流程已成功。下列本版未发布项随此次提交交付；临时目录、备份、截图和日志不提交。由正式流程执行 WebView 检查、全量测试和签名构建，按[发布约定](../../AGENTS.md#发布)跟到测试通过且签名构建开始后交接。不本机构建或运行测试，不调用真实媒体服务，不连接或部署 VPS；设备与跨端待验项保留。下列静态检查均为发布前记录，云端结果以本次运行记录为准。本次发布静态检查：113 份变更文件可严格按 UTF-8 解码，7 份改动 XML 可解析，`git diff --check HEAD` 通过。
 
 - **待核实：VPS 发来的图片只显示文件名，点开后能看图。** [工作区交付](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/WorkspaceFileDeliveries.kt#L94-L142)在聊天里只画文件名，带「成品 ·」的是明确交付的文件，[点开取得原件后才判断是否可预览](../../core/designsystem/src/main/kotlin/com/henry/dalapp/ui/components/FileDeliveryDialog.kt#L92-L115)。[群成品](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/GroupTurn.kt#L231-L246)按普通文件快照处理。另一种情况是[图片附件缩略图解码失败](../../core/designsystem/src/main/kotlin/com/henry/dalapp/ui/components/AttachmentViews.kt#L161-L177)，文件名旁显示破图图标。待按当条消息的标识或回执区分；能打开图片不能证明调用了绘图工具。仅静态排查，未改交付、下载或授权行为。

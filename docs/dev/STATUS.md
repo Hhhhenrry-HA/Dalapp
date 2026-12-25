@@ -4,6 +4,8 @@
 
 ## 当前交接
 
+- **v0.0.30 首轮云端修正**：`65a1d17` 的[正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51743483179)通过 WebView 检查，但新增共享测试目录使用了 AGP 旧版 source-set 访问器，在 Gradle 配置阶段类型转换失败，未进入源码编译或测试。手机存储与聊天模块改用当前 `com.android.build.api.dsl.LibraryExtension` 的 Kotlin 目录集合，保留全部共享测试；不改断言或工作流，重推后继续正式验证。
+
 - **v0.0.30 正式发布准备**：主人已授权发布当前全部已完成改动，[本版说明](../releases/v0.0.30.md)。已核对远端与本地 `main` 同为 `6959557`，最新标签 `v0.0.29`，[上版正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51614941923)已成功。本次交付下列私聊、跨宿主一致性、绘图和顶栏修复，不提交临时目录、日志、截图或凭据。按[正式发布约定](../../AGENTS.md#发布)由云端执行 WebView 检查、全量测试与签名构建，跟到测试通过且签名构建开始后交接；不本机构建或运行测试，不调用真实媒体服务、不连接或部署 VPS。下列未发布和静态检查记录是此次提交前状态，实际云端结果以本次运行记录为准。
 
 - **未发布：手机和 VPS 私聊已区分重答、编辑与继续。** 交互见[屏幕和手势](MOBILE_UX.md#屏幕和手势)，历史和回执归属见[决策 #192](DECISIONS.md#192-私聊重答与继续2026-12-25)。两端需配套升级[私聊协议](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostWire.kt#L15)。手机 [Room 16 → 17](../../core/data/src/main/kotlin/com/henry/dalapp/storage/DalappDatabase.kt#L25-L34)保存中断位置、待核对标记和候选对应的主线尾标识；VPS 按问题、历史修订、尾标识和编辑正文摘要或候选编号核对同次请求，不接受缺少尾标识的编辑。

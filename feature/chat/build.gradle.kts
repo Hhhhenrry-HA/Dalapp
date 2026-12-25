@@ -18,12 +18,18 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    sourceSets.getByName("test").kotlin.srcDir(rootProject.file("core/runtime/src/parityTest/kotlin"))
     testOptions {
         unitTests.isIncludeAndroidResources = true
     }
     buildFeatures {
         compose = true
+    }
+}
+
+// Use the current AGP source API; the legacy AndroidSourceSet accessor has incompatible element types.
+extensions.configure<com.android.build.api.dsl.LibraryExtension> {
+    sourceSets.named("test") {
+        kotlin.directories.add(rootProject.file("core/runtime/src/parityTest/kotlin").path)
     }
 }
 

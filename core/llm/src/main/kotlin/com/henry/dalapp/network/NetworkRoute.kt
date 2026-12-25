@@ -185,11 +185,15 @@ object NetworkRoute : ProxySelector() {
         return OkHttpClient.Builder().connectionPool(pool).proxySelector(this)
             .addNetworkInterceptor { chain ->
                 // An HTTP/2 stream can borrow a still-active connection from before a switch.
-                val required = overrideFor(chain.request().url.host)
+                val request = chain.request()
+                val required = overrideFor(request.url.host)
                 if (required != null && chain.connection()?.route()?.proxy?.address() != required) {
                     throw IOException("Network route changed")
                 }
-                chain.proceed(chain.request())
+                // The gateway routes only the first plaintext request. Retire this socket even
+                // if the origin omits Connection: close. CONNECT and upgrades own their tunnels.
+                val singleRequest = required != null && !request.url.isHttps && request.header("Upgrade") == null
+                chain.proceed(if (singleRequest) request.newBuilder().header("Connection", "close").build() else request)
             }
     }
 }

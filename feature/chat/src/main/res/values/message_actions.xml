@@ -6,6 +6,7 @@
     <string name="message_edit">编辑</string>
     <string name="message_repeat">重答</string>
     <string name="message_resume">继续</string>
+    <string name="message_retry_step">重试</string>
     <string name="message_repeat_risk">本轮工具可能再次执行，已完成的操作不会撤销。</string>
     <string name="message_translate">翻译</string>
     <string name="message_translating">正在翻译…</string>

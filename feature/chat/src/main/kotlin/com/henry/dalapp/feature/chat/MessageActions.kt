@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ReplyRecovery
 import com.henry.dalapp.agent.hasRepeatRisk
 import com.henry.dalapp.ui.components.DalappIconButton
 
@@ -69,7 +70,8 @@ internal class MessageActions(val owner: Any) {
     var questionId by mutableStateOf<String?>(null)
     var expectedTail by mutableStateOf("")
     var canChange by mutableStateOf(false)
-    var canResume by mutableStateOf(false)
+    var recovery by mutableStateOf<ReplyRecovery?>(null)
+    val canResume get() = recovery != null
     var hasToolActivity by mutableStateOf(false)
     lateinit var onRepeat: (String, String, String?, Boolean, () -> Unit) -> Unit
     lateinit var onDelete: (String) -> Unit
@@ -136,6 +138,9 @@ internal class MessageActions(val owner: Any) {
     }
 }
 
+internal val ReplyRecovery.actionLabel: Int
+    get() = if (receipts == 0) R.string.message_retry_step else R.string.message_resume
+
 internal fun List<AgentMessage>.hasRepeatRisk(questionId: String?): Boolean =
     questionId != null && asSequence().dropWhile { it.id != questionId }.drop(1).any { it.hasRepeatRisk() }
 
@@ -145,7 +150,7 @@ internal fun rememberMessageActions(
     messages: List<AgentMessage>,
     questionId: String?,
     canChange: Boolean,
-    canResume: Boolean,
+    recovery: ReplyRecovery?,
     expectedTail: String,
     onRepeat: (String, String, String?, Boolean, () -> Unit) -> Unit,
     onDelete: (String) -> Unit,
@@ -160,7 +165,7 @@ internal fun rememberMessageActions(
         actions.questionId = questionId
         actions.expectedTail = expectedTail
         actions.canChange = canChange
-        actions.canResume = canResume
+        actions.recovery = recovery
         actions.onRepeat = onRepeat
         actions.onDelete = onDelete
         actions.hasToolActivity = tools
@@ -259,8 +264,8 @@ internal fun MessageActionBar(
                 DalappIconButton(Icons.Rounded.Edit, stringResource(R.string.message_edit), { actions.edit(message) })
             }
             DalappIconButton(Icons.Rounded.Refresh, stringResource(R.string.message_repeat), { actions.repeat() })
-            if (actions.canResume) TextButton(onClick = { actions.repeat(resume = true) }) {
-                Text(stringResource(R.string.message_resume))
+            actions.recovery?.let { recovery ->
+                TextButton(onClick = { actions.repeat(resume = true) }) { Text(stringResource(recovery.actionLabel)) }
             }
         }
         if (canTranslate && text.isNotBlank()) {

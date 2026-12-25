@@ -56,6 +56,20 @@ internal data class HostedChatPages(
         return candidateNotice ?: lastRow
     }
 
+    // The server validates recovery against its full history; a phone page may omit most of the tool batch.
+    val continuationFeedbackId: String? get() {
+        if (continuableQuestion == null || continuableQuestion != replaceableQuestion ||
+            (continuationVersion != null) != (candidateNotice != null)) return null
+        return latestFeedback?.takeIf { it.recovery != null }?.id
+    }
+
+    // The tracked run's detail is a fallback only. Keep it suppressed even after dismissing the canonical row.
+    fun terminalIssueFallback(result: HostRun?): String? {
+        if (result == null || result.status !in setOf("FAILED", "INTERRUPTED")) return null
+        if (!result.compacting && candidateNotice?.isChatIssue() == true && latestFeedback?.id == candidateNotice.id) return null
+        return result.detail.takeIf(String::isNotBlank)
+    }
+
     // Keep the existing streaming text policy. A regeneration tool preview requires a live tail snapshot.
     fun visibleDraft(verified: Boolean): HostedMessage? {
         if (hasLater) return null

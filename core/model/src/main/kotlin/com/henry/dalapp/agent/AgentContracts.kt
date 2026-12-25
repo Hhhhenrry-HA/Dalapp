@@ -226,7 +226,7 @@ data class MessageAttachment(
     }
 }
 
-/** Describes a cut in the existing transcript. No copy of the prompt, permissions or tool data. */
+/** The failed request follows these receipts. hasPrefix only locates an uncommitted draft for removal. */
 @Serializable
 data class ReplyRecovery(val receipts: Int, val hasPrefix: Boolean = false)
 

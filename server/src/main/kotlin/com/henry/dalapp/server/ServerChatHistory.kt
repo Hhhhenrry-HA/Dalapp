@@ -30,7 +30,6 @@ internal data class HistoryRow(val sequence: Long, val message: AgentMessage, va
 internal data class HistoryCandidate(val question: AgentMessage, val tail: String, val hasToolActivity: Boolean,
     val continuation: ReplyContinuation?, val continuationVersion: String?, val candidateNotice: AgentMessage?)
 
-private fun continuationJournal(run: String) = "reply-continuation:$run"
 
 /** Additive schema, installed atomically before accepting requests. Old messages need no rewrite. */
 internal fun Connection.installHistoryStorage() = createStatement().use { sql ->
@@ -141,16 +140,14 @@ private fun Connection.versionRows(owner: String, version: String) = query(
     "SELECT body FROM messages WHERE owner=? AND journal=? ORDER BY seq", owner, versionJournal(version),
 ) { HostWire.json.decodeFromString<AgentMessage>(it.getString(1)) }
 
-/** Remove only the proven terminal marker and optional text prefix. Until the run settles, keep a
- * consumed prefix outside main history so a restart before the next reply cannot lose visible text. */
+/** Remove only the proven terminal marker and optional discarded model draft. */
 internal fun Connection.consumeContinuation(owner: String, run: String, operation: HistoryOperation, continuation: ReplyContinuation) {
     check(historyEpoch(owner) == operation.epoch && historyTail(owner) == operation.tail && continuation.question.id == operation.target)
     val version = operation.variant.takeIf { it.isNotEmpty() }
     val source = version?.let(::versionJournal).orEmpty()
     val tail = if (version == null) operation.tail else checkNotNull(versionRows(owner, version).lastOrNull()?.id)
-    continuation.prefix?.let { prefix ->
-        check(prefix.role == MessageRole.ASSISTANT && prefix.attachments.isEmpty() && prefix.toolCalls.isEmpty())
-        change("UPDATE messages SET journal=? WHERE owner=? AND id=? AND journal=?", continuationJournal(run), owner, prefix.id, source)
+    continuation.discardedDraft?.let { draft ->
+        change("DELETE FROM messages WHERE owner=? AND id=? AND journal=?", owner, draft.id, source)
     }
     change("DELETE FROM messages WHERE owner=? AND id=? AND journal=?", owner, tail, source)
     if (version == null) bumpHistory(owner) else {
@@ -158,20 +155,6 @@ internal fun Connection.consumeContinuation(owner: String, run: String, operatio
             run, owner, operation.target, version)
         update("UPDATE messages SET journal=? WHERE owner=? AND journal=?", versionJournal(run), owner, source)
     }
-}
-
-internal fun Connection.discardContinuationPrefix(owner: String, run: String, replacedBy: String) {
-    update("DELETE FROM messages WHERE owner=? AND journal=? AND id=?", owner, continuationJournal(run), replacedBy)
-}
-
-internal fun Connection.takeContinuationPrefix(owner: String, run: String, destination: String): AgentMessage? {
-    val journal = continuationJournal(run)
-    val prefix = query("""SELECT body FROM messages WHERE owner=? AND journal=? AND seq >
-        (SELECT coalesce(max(seq),0) FROM messages WHERE owner=? AND journal=?)""", owner, journal, owner, destination) {
-        HostWire.json.decodeFromString<AgentMessage>(it.getString(1))
-    }.singleOrNull()
-    update("DELETE FROM messages WHERE owner=? AND journal=?", owner, journal)
-    return prefix
 }
 
 private const val SEARCH_LIMIT = 40

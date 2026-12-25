@@ -631,39 +631,71 @@ class ReplyVersionRepositoryTest {
     }
 
     @Test
-    fun continuationClaimsTheFailureOnceAndRecoversDisplacedProseWithoutReplay() = runTest {
-        val question = user("question")
+    fun continuationClaimsThreeSettledReceiptsWithoutAnyProse() = runTest {
+        val question = user("Weather")
         val owner = saveQuestion(repo.ensureAssistant(), question)
-        val call = ToolCall("search", "test_tool", "{}")
-        val batch = answer("").copy(toolCalls = listOf(call))
-        val receipt = AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name,
-            toolStatus = ToolOutcomeStatus.SUCCEEDED, content = "result")
-        repo.commitReply(owner, batch)
-        repo.appendMessage(owner, receipt)
-        val prefix = answer("partial prose")
+        val work = settledWeatherWork()
+        repo.commitReply(owner, work.first())
+        work.drop(1).forEach { repo.appendMessage(owner, it) }
         val marker = AgentMessage(role = MessageRole.NOTICE, isError = true,
-            recovery = ReplyRecovery(receipts = 1, hasPrefix = true))
-        assertTrue(repo.finishRun(owner, prefix.copy(isStreaming = true), marker))
-        val before = listOf(question, batch, receipt, prefix, marker)
-        assertEquals(before, repo.getMessages(owner))
-        assertEquals(before, repo.snapshotForBackup(false).conversations.single().messages)
-        assertNull(repo.beginReplyContinuation(owner, question.id, prefix.id))
+            recovery = ReplyRecovery(receipts = 3))
+        assertTrue(repo.finishRun(owner, notice = marker))
+        val prior = listOf(question) + work
+        assertEquals(prior + marker, repo.getMessages(owner))
+        assertNull(repo.beginReplyContinuation(owner, question.id, work.last().id))
         assertNull(repo.beginReplyContinuation(owner, "other question", marker.id))
         val resumed = checkNotNull(repo.beginReplyContinuation(owner, question.id, marker.id))
-        assertEquals(before.take(3), resumed.history)
-        assertEquals(prefix, resumed.prefix)
-        assertEquals(resumed.history, repo.getMessages(owner))
+        assertEquals(prior, resumed.history)
+        assertNull(resumed.discardedDraft)
+        assertEquals(prior, repo.getMessages(owner))
         assertNull(repo.beginReplyContinuation(owner, question.id, marker.id))
+        val final = answer("The weather is clear")
+        repo.commitReply(owner, final)
+        repo.completeRun(owner)
+        assertEquals(prior + final, repo.getMessages(owner))
+    }
 
+    @Test
+    fun restartingAfterClaimDoesNotRestoreDiscardedDraftOrUnconfirmedProgress() = runTest {
+        val question = user("question")
+        val owner = saveQuestion(repo.ensureAssistant(), question)
+        val draft = answer("old draft")
+        val marker = AgentMessage(role = MessageRole.NOTICE, isError = true,
+            recovery = ReplyRecovery(receipts = 0, hasPrefix = true))
+        assertTrue(repo.finishRun(owner, draft.copy(isStreaming = true), marker))
+        val resumed = checkNotNull(repo.beginReplyContinuation(owner, question.id, marker.id))
+        assertEquals(listOf(question), resumed.history)
+        assertEquals(draft, resumed.discardedDraft)
+        assertEquals(ReplyRecovery(receipts = 0), resumed.recovery)
+        assertEquals(listOf(question), repo.getMessages(owner))
+        assertEquals(listOf(question), repo.snapshotForBackup(false).conversations.single().messages)
         assertEquals(listOf(owner), repo.recoverInterruptedRuns("interrupted"))
         assertTrue(repo.recoverInterruptedRuns("interrupted").isEmpty())
         val recovered = repo.getMessages(owner)
-        assertEquals(resumed.history, recovered.take(3))
-        assertEquals(prefix.id, recovered[3].id)
-        assertEquals(prefix.content, recovered[3].content)
+        assertEquals(listOf(question, recovered.last()), recovered)
         assertNull(recovered.last().recovery)
         assertTrue(recovered.last().requiresReview)
         assertNull(repo.beginReplyContinuation(owner, question.id, recovered.last().id))
+    }
+
+    @Test
+    fun aStopMarkerCannotBeClaimedEvenOverSettledWork() = runTest {
+        val question = user("Weather")
+        val owner = saveQuestion(repo.ensureAssistant(), question)
+        val work = settledWeatherWork()
+        repo.commitReply(owner, work.first())
+        work.drop(1).forEach { repo.appendMessage(owner, it) }
+        val stop = AgentMessage(role = MessageRole.NOTICE, recovery = ReplyRecovery(receipts = 3))
+        assertTrue(repo.finishRun(owner, notice = stop))
+        assertNull(repo.beginReplyContinuation(owner, question.id, stop.id))
+    }
+
+    private fun settledWeatherWork(): List<AgentMessage> {
+        val calls = (1..3).map { ToolCall("weather-$it", "test_tool", "{}") }
+        return listOf(answer("").copy(toolCalls = calls)) + calls.map { call ->
+            AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name,
+                toolStatus = ToolOutcomeStatus.SUCCEEDED, content = "result ${call.id}")
+        }
     }
 
     @Test
@@ -692,16 +724,12 @@ class ReplyVersionRepositoryTest {
         val edit = question.copy(content = "edited question")
         checkNotNull(repo.beginRegeneration(owner, question.id, original.id, edit.content))
         val snapshot = checkNotNull(repo.observeRegenerationDraft(owner).first()).messages.single()
-        val tool = ToolCall("search", "test_tool", "{}")
-        val batch = answer("").copy(toolCalls = listOf(tool))
-        val receipt = AgentMessage(role = MessageRole.TOOL, toolCallId = tool.id, toolName = tool.name,
-            toolStatus = ToolOutcomeStatus.SUCCEEDED, content = "receipt")
-        repo.commitReply(owner, batch)
-        repo.appendMessage(owner, receipt)
-        val prefix = answer("unfinished")
+        val work = settledWeatherWork()
+        repo.commitReply(owner, work.first())
+        work.drop(1).forEach { repo.appendMessage(owner, it) }
         val marker = AgentMessage(role = MessageRole.NOTICE, isError = true,
-            recovery = ReplyRecovery(receipts = 1, hasPrefix = true))
-        assertTrue(repo.finishRun(owner, prefix.copy(isStreaming = true), marker))
+            recovery = ReplyRecovery(receipts = 3))
+        assertTrue(repo.finishRun(owner, notice = marker))
         val active = listOf(question, original)
         assertEquals(active, repo.getMessages(owner))
         val versions = repo.observeReplyVersions(owner).first()
@@ -712,17 +740,17 @@ class ReplyVersionRepositoryTest {
         assertNull(repo.beginReplyContinuation(owner, question.id, original.id, candidate.versionId))
         assertNull(repo.beginReplyContinuation(owner, question.id, original.id, candidate.versionId, "stale marker"))
         val resumed = checkNotNull(repo.beginReplyContinuation(owner, question.id, original.id, candidate.versionId, marker.id))
-        assertEquals(listOf(edit, batch, receipt), resumed.history)
-        assertEquals(prefix, resumed.prefix)
+        assertEquals(listOf(edit) + work, resumed.history)
+        assertNull(resumed.discardedDraft)
         assertEquals(active, repo.getMessages(owner))
-        assertEquals(listOf(snapshot, batch, receipt), repo.observeRegenerationDraft(owner).first()?.messages)
+        assertEquals(listOf(snapshot) + work, repo.observeRegenerationDraft(owner).first()?.messages)
         assertNull(repo.beginReplyContinuation(owner, question.id, original.id, candidate.versionId, marker.id))
 
         val final = answer("edited answer")
         repo.commitReply(owner, final)
         repo.completeRun(owner)
         val committed = repo.getMessages(owner)
-        assertEquals(listOf(edit, batch, receipt, final), committed)
+        assertEquals(listOf(edit) + work + final, committed)
         val stored = repo.observeReplyVersions(owner).first()
         assertEquals(original, stored.getValue(question.id).single().messages.last())
         assertNull(latestRegenerationContinuation(committed, stored))

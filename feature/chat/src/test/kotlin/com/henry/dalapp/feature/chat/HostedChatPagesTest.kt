@@ -4,6 +4,7 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ReplyRecovery
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.host.HostAssistant
@@ -112,6 +113,38 @@ class HostedChatPagesTest {
         val replaced = preview.acceptTail(page(1, 3).copy(history = HostHistoryReply("new", tail = "m3")), assistant.id, latest = true)
         assertNull(replaced.draftQuestion)
         assertEquals("m3", replaced.latestFeedback?.id)
+    }
+
+    @Test fun hostedRecoveryUsesServerMetadataEvenWhenThePhoneHasOnlyTheFailureRow() {
+        val failure = message(4).copy(role = MessageRole.NOTICE, isError = true, recovery = ReplyRecovery(3, false))
+        val metadata = HostHistoryReply("epoch", replaceableQuestion = "m1", tail = failure.id, continuableQuestion = "m1")
+        val pages = latest(page(4, 4).copy(messages = listOf(failure), history = metadata))
+        val dismissals = ChatIssueDismissals(startedAt = 0)
+        assertEquals(failure.id, pages.continuationFeedbackId)
+        assertFalse(pages.freshIssue)
+        assertEquals(R.string.message_resume, dismissals.select("chat", pages.latestFeedback, null,
+            pages.continuationFeedbackId, pages.freshIssue)?.recoveryLabel)
+        assertNull(pages.copy(hasLater = true).continuationFeedbackId)
+        assertNull(pages.copy(continuableQuestion = "stale-question").continuationFeedbackId)
+        assertNull(pages.copy(tail = "stale-tail").continuationFeedbackId)
+    }
+
+    @Test fun candidateHistorySupersedesItsTerminalDetailBeforeAndAfterDismissal() {
+        val failure = AgentMessage(id = "failure", role = MessageRole.NOTICE, isError = true, recovery = ReplyRecovery(3, false))
+        val metadata = HostHistoryReply("epoch", replaceableQuestion = "m1", tail = "m3", continuableQuestion = "m1",
+            continuationVersion = "run", candidateNotice = failure)
+        val pages = latest(page(3, 3).copy(history = metadata))
+        val terminal = HostRun("run", "FAILED", detail = "operation failed")
+        val dismissals = ChatIssueDismissals(startedAt = 0)
+        fun visible() = dismissals.select("chat", pages.latestFeedback, pages.terminalIssueFallback(terminal),
+            pages.continuationFeedbackId, pages.freshIssue)
+        assertEquals(failure, visible()?.issue)
+        assertEquals(R.string.message_resume, visible()?.recoveryLabel)
+        dismissals.dismiss("chat", failure)
+        assertNull(visible())
+        assertEquals(failure.id, pages.continuationFeedbackId)
+        assertEquals(terminal.detail, pages.copy(candidateNotice = null).terminalIssueFallback(terminal))
+        assertEquals(terminal.detail, pages.terminalIssueFallback(terminal.copy(compacting = true)))
     }
 
     @Test fun onlyNewFailuresAreFreshAcrossMultiplePagesAndSearch() {

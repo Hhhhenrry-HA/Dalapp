@@ -58,9 +58,8 @@ internal class ProviderProtocolException(
 
 /** Only fixed diagnostic text crosses into the chat UI, never provider bodies or URLs. */
 enum class ReplyIssue(val label: String) {
-    DISCONNECTED("接收模型回复时连接中断"),
-    TIMEOUT("等待模型回复超时"),
-    UNCONFIRMED("请求发出后未收到响应，无法确认服务端状态"),
+    DISCONNECTED("与模型服务的连接中断"),
+    TIMEOUT("模型请求超时"),
     CONNECTION("无法连接模型服务"),
     TLS("与模型服务的安全连接失败"),
     PROTOCOL("模型服务返回错误或响应格式异常"),
@@ -211,9 +210,8 @@ internal object ProviderContent {
 
 /** 共享的 HTTP + SSE 执行：负责状态码、取消、请求日志，以及把协议失败转换为带日志的异常。 */
 internal class ProviderTransport(httpClient: OkHttpClient) {
-    // A lost response does not prove that the provider did not accept this POST.
-    // Keep connections between adjacent tool steps, but retire idle sockets before typical
-    // gateway keep-alive timeouts. An unacknowledged POST on a stale socket cannot be replayed.
+    // A model step owns all retry decisions and logs. OkHttp must not replay a POST on its own.
+    // Keep reusable sockets only briefly between adjacent steps.
     private val httpClient = httpClient.newBuilder()
         .retryOnConnectionFailure(false)
         .connectionPool(okhttp3.ConnectionPool(2, 2, java.util.concurrent.TimeUnit.SECONDS))
@@ -229,14 +227,10 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
         val startMs = System.currentTimeMillis()
         // A 503 with Retry-After: 0 permits an OkHttp follow-up even with connection retries off.
         val body = requireNotNull(httpRequest.body)
-        var writingBody = false
         val singlePost = object : okhttp3.RequestBody() {
             override fun contentType() = body.contentType()
             override fun contentLength() = body.contentLength()
-            override fun writeTo(sink: okio.BufferedSink) {
-                writingBody = true
-                body.writeTo(sink)
-            }
+            override fun writeTo(sink: okio.BufferedSink) = body.writeTo(sink)
             override fun isOneShot() = true
         }
         val call = httpClient.newCall(httpRequest.newBuilder().post(singlePost).build())
@@ -305,17 +299,18 @@ internal class ProviderTransport(httpClient: OkHttpClient) {
                 retryable = transientStatus(e.failureStatus) || e.issue == ReplyIssue.TOOL_ARGUMENTS)
         } catch (e: IOException) {
             currentCoroutineContext().ensureActive()
-            val receiving = status?.let { it in 200..299 } == true
+            // OkHttp wraps EOF before the HTTP status line in an IOException. A missing
+            // response can still be billable, but says nothing about a tool's receipt.
             val issue = when {
                 e is javax.net.ssl.SSLException -> ReplyIssue.TLS
-                !writingBody && status == null -> ReplyIssue.CONNECTION
-                !receiving -> ReplyIssue.UNCONFIRMED
                 e is java.net.SocketTimeoutException -> ReplyIssue.TIMEOUT
-                else -> ReplyIssue.DISCONNECTED
+                status?.let { it in 200..299 } == true -> ReplyIssue.DISCONNECTED
+                e is java.net.ProtocolException -> ReplyIssue.PROTOCOL
+                e is java.io.EOFException || e.cause is java.io.EOFException -> ReplyIssue.DISCONNECTED
+                else -> ReplyIssue.CONNECTION
             }
             val retry = issue == ReplyIssue.TIMEOUT || issue == ReplyIssue.DISCONNECTED ||
-                (issue == ReplyIssue.CONNECTION && (e is java.net.SocketException ||
-                    e is java.net.UnknownHostException || e is java.net.SocketTimeoutException))
+                (issue == ReplyIssue.CONNECTION && (e is java.net.SocketException || e is java.net.UnknownHostException))
             throw ProviderRequestException(issue.label,
                 log(null, issue.label),
                 retryAfterMillis = retryAfter, failureStatus = null, retryable = retry, issue = issue,

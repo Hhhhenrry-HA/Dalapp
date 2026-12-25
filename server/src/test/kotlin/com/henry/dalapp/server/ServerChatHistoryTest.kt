@@ -33,6 +33,13 @@ class ServerChatHistoryTest {
     private fun owner(store: ServerStore) = HostAssistant(id(), "Assistant", "Model").also { assertTrue(store.create(it)) }
     private fun question(text: String) = AgentMessage(role = MessageRole.USER, content = text)
     private fun response(text: String) = AgentMessage(role = MessageRole.ASSISTANT, content = text)
+    private fun settledWeatherWork(): List<AgentMessage> {
+        val calls = (1..3).map { com.henry.dalapp.agent.ToolCall("weather-$it", "weather", "{}") }
+        return listOf(response("").copy(toolCalls = calls)) + calls.map { call ->
+            AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name,
+                toolStatus = com.henry.dalapp.agent.ToolOutcomeStatus.SUCCEEDED, content = "result ${call.id}")
+        }
+    }
     private fun exchange(requests: ServerHistoryRequests, owner: HostAssistant, req: HostRequest) =
         requests.request(owner, req, "change-token", launch = { _, _, _ -> error("Unexpected model admission") }, changed = {})
 
@@ -234,9 +241,10 @@ class ServerChatHistoryTest {
             val question = question("Still unanswered")
             val first = HostRun(id(), RUNNING)
             store.begin(owner.id, question, first)
-            store.finishRun(owner.id, first, STOPPED, "")
+            store.finishRun(owner.id, first, STOPPED, "", recovery = ReplyRecovery(receipts = 0))
             val start = requests.metadata()
             assertEquals(listOf(question), store.history(owner.id))
+            assertNull(start.continuableQuestion)
             assertEquals(question.id, start.replaceableQuestion)
             val retry = HostRun(id(), RUNNING)
             store.begin(owner.id, question, retry, history = HistoryOperation(HostHistoryActions.REGENERATE,
@@ -248,30 +256,27 @@ class ServerChatHistoryTest {
         }
     }
 
-    @Test fun `continue replaces the consumed prefix even when the model keeps its id`() {
+    @Test fun `continuation consumes three settled tool receipts without requiring prose`() {
         ServerStore(folder.newFolder().toPath()).use { store ->
             val owner = owner(store)
             val requests = ServerHistoryRequests(owner.id, store)
             val question = question("Continue")
             val first = HostRun(id(), RUNNING)
-            val prefix = response("Half")
-            val call = com.henry.dalapp.agent.ToolCall("lookup", "weather", "{}")
-            val batch = response("").copy(toolCalls = listOf(call))
-            val receipt = AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name,
-                toolStatus = com.henry.dalapp.agent.ToolOutcomeStatus.SUCCEEDED, content = "Sunny")
-            val prior = listOf(question, batch, receipt)
-            val recovery = ReplyRecovery(receipts = 1, hasPrefix = true)
+            val work = settledWeatherWork()
+            val prior = listOf(question) + work
+            val recovery = ReplyRecovery(receipts = 3)
             store.begin(owner.id, question, first)
-            store.publish(owner.id, first, listOf(batch, receipt))
-            store.finishRun(owner.id, first, STOPPED, "", draft = prefix, recovery = recovery)
+            store.publish(owner.id, first, work)
+            store.finishRun(owner.id, first, ServerEngine.FAILED, "503", recovery = recovery)
             val start = requests.metadata()
             assertEquals(question.id, start.continuableQuestion)
-            assertFalse(store.history(owner.id).last().isError)
+            assertTrue(store.history(owner.id).last().isError)
+            assertEquals(recovery, store.history(owner.id).last().recovery)
             val request = HostRequest(HostHistoryActions.CONTINUE, runId = id(), modelId = owner.modelId,
                 history = HostHistoryRequest(messageId = question.id, epoch = start.epoch, expectedTail = start.tail))
-            val answer = prefix.copy(content = "Half and the rest")
+            val answer = response("Fresh answer")
             assertTrue(requests.request(owner, request, "token", launch = { input, op, resume ->
-                assertEquals(prefix, resume!!.prefix)
+                assertNull(resume!!.discardedDraft)
                 assertEquals(prior, resume.history)
                 val active = HostRun(request.runId, RUNNING)
                 store.begin(owner.id, input, active, history = op, continuation = resume)
@@ -284,6 +289,40 @@ class ServerChatHistoryTest {
             assertNull(requests.metadata().continuableQuestion)
             assertTrue(exchange(requests, owner, request).ok)
             assertEquals("STALE", exchange(requests, owner, request.copy(runId = id())).error)
+        }
+    }
+
+    @Test fun `a failed continuation cannot bring a discarded thought draft back to history`() {
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            val owner = owner(store)
+            val requests = ServerHistoryRequests(owner.id, store)
+            val question = question("Continue")
+            val first = HostRun(id(), RUNNING)
+            val draft = response("").copy(thoughts = listOf(com.henry.dalapp.agent.ThoughtBlock(text = "old thought")))
+            store.begin(owner.id, question, first)
+            store.finishRun(owner.id, first, ServerEngine.FAILED, "503", draft = draft,
+                recovery = ReplyRecovery(receipts = 0, hasPrefix = true))
+            val failed = requests.metadata()
+            assertEquals(question.id, failed.continuableQuestion)
+            val request = HostRequest(HostHistoryActions.CONTINUE, runId = id(), modelId = owner.modelId,
+                history = HostHistoryRequest(messageId = question.id, epoch = failed.epoch, expectedTail = failed.tail))
+            assertTrue(requests.request(owner, request, "token", launch = { input, op, resume ->
+                val continuation = checkNotNull(resume)
+                assertEquals(draft, continuation.discardedDraft)
+                assertEquals(listOf(question), continuation.history)
+                assertEquals(ReplyRecovery(receipts = 0), continuation.recovery)
+                val active = HostRun(request.runId, RUNNING)
+                store.begin(owner.id, input, active, history = op, continuation = continuation)
+                assertEquals(listOf(question), store.history(owner.id))
+                // An error before another model request can reuse the proof, but not the old draft.
+                store.finishRun(owner.id, active, ServerEngine.FAILED, "Setup failed", recovery = continuation.recovery)
+                HostReply(true, run = active)
+            }, changed = {}).ok)
+            val rows = store.history(owner.id)
+            assertEquals(2, rows.size)
+            assertEquals(question, rows.first())
+            assertEquals(ReplyRecovery(receipts = 0), rows.last().recovery)
+            assertEquals(question.id, requests.metadata().continuableQuestion)
         }
     }
 
@@ -329,20 +368,21 @@ class ServerChatHistoryTest {
             val edited = question.copy(content = "Candidate")
             val edit = HostRun(id(), RUNNING)
             store.begin(owner.id, edited, edit, history = HistoryOperation(HostHistoryActions.RESUBMIT, question.id, start.epoch, start.tail))
-            val prefix = response("Candidate prefix")
-            store.finishRun(owner.id, edit, STOPPED, "", draft = prefix, recovery = ReplyRecovery(receipts = 0, hasPrefix = true))
-            val stopped = requests.metadata()
-            assertEquals(start.tail, stopped.tail)
-            assertEquals(start.epoch, stopped.epoch)
+            val work = settledWeatherWork()
+            store.publish(owner.id, edit, work)
+            store.finishRun(owner.id, edit, ServerEngine.FAILED, "503", recovery = ReplyRecovery(receipts = 3))
+            val failed = requests.metadata()
+            assertEquals(start.tail, failed.tail)
+            assertEquals(start.epoch, failed.epoch)
             assertEquals(listOf(question, previous), store.history(owner.id))
-            assertEquals(edit.id, stopped.continuationVersion)
+            assertEquals(edit.id, failed.continuationVersion)
             assertEquals(edited.content, store.history(owner.id, versionJournal(edit.id)).first().content)
             val request = HostRequest(HostHistoryActions.CONTINUE, runId = id(), modelId = owner.modelId,
-                history = HostHistoryRequest(messageId = question.id, epoch = stopped.epoch, expectedTail = stopped.tail, versionId = edit.id))
-            val answer = prefix.copy(content = "Candidate complete")
+                history = HostHistoryRequest(messageId = question.id, epoch = failed.epoch, expectedTail = failed.tail, versionId = edit.id))
+            val answer = response("Candidate complete")
             assertTrue(requests.request(owner, request, "token", launch = { input, op, resume ->
-                assertEquals(listOf(edited), resume!!.history)
-                assertEquals(prefix, resume.prefix)
+                assertEquals(listOf(edited) + work, resume!!.history)
+                assertNull(resume.discardedDraft)
                 val active = HostRun(request.runId, RUNNING)
                 store.begin(owner.id, input, active, history = op, continuation = resume)
                 assertEquals(listOf(question, previous), store.history(owner.id))
@@ -350,7 +390,7 @@ class ServerChatHistoryTest {
                 store.finishRun(owner.id, active, SUCCEEDED, "")
                 HostReply(true, run = active)
             }, changed = {}).ok)
-            assertEquals(listOf(edited, answer), store.history(owner.id))
+            assertEquals(listOf(edited) + work + answer, store.history(owner.id))
             assertNull(requests.metadata().continuationVersion)
             assertTrue(exchange(requests, owner, request).ok)
             assertEquals("INVALID", exchange(requests, owner, request.copy(history = request.history!!.copy(versionId = id()))).error)
@@ -364,8 +404,7 @@ class ServerChatHistoryTest {
             val question = question("Question")
             val first = HostRun(id(), RUNNING)
             store.begin(owner.id, question, first)
-            store.finishRun(owner.id, first, STOPPED, "", draft = response("Partial"),
-                recovery = ReplyRecovery(receipts = 0, hasPrefix = true))
+            store.finishRun(owner.id, first, ServerEngine.FAILED, "503", recovery = ReplyRecovery(receipts = 0))
             val start = requests.metadata()
             assertEquals(question.id, start.continuableQuestion)
             val retry = HostRun(id(), RUNNING)

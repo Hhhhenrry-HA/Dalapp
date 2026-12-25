@@ -601,13 +601,6 @@ internal class ServerStore(root: Path) : AutoCloseable {
         check(regeneration == null || handoffId == null)
         val journal = if (regeneration == null) run.journal else versionJournal(run.id)
         val continuing = historyOperation(owner, run.id)?.action == HostHistoryActions.CONTINUE
-        if (finished && continuing) {
-            val prefix = takeContinuationPrefix(owner, run.id, journal)
-            if (prefix != null && run.status != SUCCEEDED && messages.none { it.role == MessageRole.ASSISTANT }) {
-                append(owner, prefix, journal)
-            }
-        }
-        if (continuing) for (row in messages) discardContinuationPrefix(owner, run.id, row.id)
         for (row in messages) {
             append(owner, row, journal, handoffId)
             commitGeneratedMedia(owner, run, row)

@@ -4,6 +4,15 @@
 
 ## 当前交接
 
+- **v0.0.31 正式发布准备**：主人授权发布已完成的模型断线修复与私聊安全恢复，[本版说明](../releases/v0.0.31.md)。已核对本地和远端 `main` 同为 `185026e`，最新标签 `v0.0.30`，[上版正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51745125341)成功。本次仅提交运行代码、回归及对应文档；进行中的 Windows 交互评审与离线样稿、临时目录不夹带。按[正式发布约定](../../AGENTS.md#发布)推送后跟到 WebView 检查、全量测试通过且签名构建开始，不本机构建、运行测试、上机、请求真实模型或部署 VPS。下列未发布和静态检查记录为本次提交前状态，实际云端结果以本次运行记录为准。
+
+- **未发布：修复手机独立代理下明文 HTTP 的连接复用，以及模型断线误报工具结果不明。** 见[决策 #197](DECISIONS.md#197-模型断线与工具回执分开处理2026-12-25)。已补[网关连接与工具回执](../../core/runtime/src/test/kotlin/com/henry/dalapp/agent/ModelRetryTest.kt)、[传输故障分类](../../core/llm/src/test/kotlin/com/henry/dalapp/agent/ProviderFailureTest.kt)和 [VPS 恢复与核对](../../server/src/test/kotlin/com/henry/dalapp/server/ServerEngineTest.kt)回归用例。
+  - **静态检查**：工作区 24 份变更 Kotlin 文件通过 PSI 语法解析，31 份变更文本通过严格 UTF-8 检查，1 份 XML 可解析，`git diff --check HEAD` 通过。未做类型检查、编译、运行测试、上机、请求真实模型、部署或推送。
+  - **待验**：手机开启独立代理和国内直连，使用 `http://` 模型地址连续调用工具。模拟回执已落库后、下一次模型请求在响应头前断开，核对重连后不重复审批和执行；持续断开则核对[恢复入口](MOBILE_UX.md#屏幕和手势)，另验等待中停止不再发请求。
+
+- **未发布：私聊「继续」改为重试失败的模型步骤，不续写正文。** 见[决策 #195](DECISIONS.md#195-重试模型步骤而非续写正文2026-12-25)和[手机交互](MOBILE_UX.md#屏幕和手势)。手机、VPS 须配套升级至 HostWire 26。已补[模型请求](../../core/runtime/src/test/kotlin/com/henry/dalapp/agent/ModelRetryTest.kt)、[手机存储](../../core/data/src/test/kotlin/com/henry/dalapp/storage/ReplyVersionRepositoryTest.kt)、[VPS 执行](../../server/src/test/kotlin/com/henry/dalapp/server/ServerEngineTest.kt)、[错误栏](../../feature/chat/src/test/kotlin/com/henry/dalapp/feature/chat/MessageActionsTest.kt)和分页回归。21 份 Kotlin 通过 PSI 语法检查，资源 XML、UTF-8 与差异检查通过。未编译、运行测试、上机、部署或推送。
+  - **待验**：查天气，三次工具完成后模型连续 503，尚无正文也应在报错旁看到「继续」；点后检查三份回执、审批和外部调用次数，允许新工具。再验首请求失败「重试」、半截草稿不进入重试请求、关闭后操作栏可找回、结果不明先核对。
+
 - **v0.0.30 第二轮云端修正**：`1e67f32` 的[正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51744063584)已通过 WebView 检查及全部源码、测试源码编译；Gradle 全量测试仅手机存储的备份版本用例失败。该用例仍拒绝“未回答的问题编辑成功后保留原问句”的合法版本，与[决策 #192](DECISIONS.md#192-私聊重答与继续2026-12-25)及已通过的存储用例冲突。改为验证完成／中断的纯问句版本均可完整导出导入，并保留错位、重复编号、附件夹带的拒绝检查，另补多条问句拒绝。不改生产校验、工作流或测试数量，重推后仍执行全部测试。
 
 - **v0.0.30 首轮云端修正**：`65a1d17` 的[正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51743483179)通过 WebView 检查，但新增共享测试目录使用了 AGP 旧版 source-set 访问器，在 Gradle 配置阶段类型转换失败，未进入源码编译或测试。手机存储与聊天模块改用当前 `com.android.build.api.dsl.LibraryExtension` 的 Kotlin 目录集合，保留全部共享测试；不改断言或工作流，重推后继续正式验证。

@@ -970,7 +970,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
     }
     val canChange = session.manageable && pages.epoch.isNotEmpty() && !pages.hasLater
     val actions = rememberMessageActions(session, snap.rows, pages.replaceableQuestion, canChange,
-        canResume = pages.continuableQuestion != null && pages.continuableQuestion == pages.replaceableQuestion,
+        recovery = pages.latestFeedback?.recovery?.takeIf { pages.continuationFeedbackId != null },
         expectedTail = pages.tail, onRepeat = session::repeatReply, onDelete = session::removeMessage,
         hasToolActivity = pages.hasToolActivity)
     val draftCommitted = rememberDraftCommitted(snap.rows, visibleDraft?.row?.id)
@@ -1130,16 +1130,13 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                 if (device.needsUpgrade && session.dialog == null && run == null) {
                     HostedModelActions(session.fleet, device, !session.working, showServices = false, onUpdated = session::refresh)
                 } else if (!device.outdated && session.dialog == null) {
-                    val terminal = session.operationResult?.takeIf { it.status == "FAILED" || it.status == "INTERRUPTED" }
-                    val latest = pages.latestFeedback.takeIf { session.verified && !session.working && session.pending == null }
-                    val feedback = latest.takeUnless { terminal?.compacting == true }
-                    val details = issue?.let { stringResource(it) } ?: terminal?.detail?.takeIf {
-                        it.isNotBlank() && (terminal.compacting || pages.candidateNotice == null)
-                    }
+                    val terminal = session.operationResult
+                    val feedback = pages.latestFeedback.takeIf { session.verified && !session.working && session.pending == null }
+                    val details = issue?.let { stringResource(it) } ?: pages.terminalIssueFallback(terminal)
                     ChatIssue(actions, latest = feedback, error = details, onDismissError = session::dismissIssue,
-                        allowRepeat = details == null && (pages.candidateNotice == null || pages.continuationVersion != null),
+                        continuationIssueId = pages.continuationFeedbackId,
                         dismissals = session.issueDismissals,
-                        fresh = pages.freshIssue || terminal != null && pages.candidateNotice != null)
+                        fresh = pages.freshIssue || terminal?.compacting == false && pages.candidateNotice != null)
                 }
                 HostedPendingNotice(session)
                 if (run?.status == APPROVAL && run.groupId.isEmpty() && run.approvalId.isNotBlank() && session.dialog == null) {

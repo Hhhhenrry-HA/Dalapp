@@ -829,7 +829,7 @@ class LocalChat(
             } catch (_: SelectionChanged) {
                 draft.error = "压缩期间会话或设置有变化，请核对后重新发送。"
             } catch (_: StaleReply) {
-                draft.error = "这条回复已经变更，请重新选择要重答的问题。"
+                draft.error = "这条回复已经变更，请重新打开消息操作栏。"
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1502,7 +1502,6 @@ class LocalChat(
         val runId = turn.runId
         val plan = turn.plan
         val streamingMessage = turn.streaming
-        replyContinuation?.prefix?.let { streamingMessage.value = it.copy(isStreaming = true) }
         replyContinuation?.history?.latestTaskPlan()?.let(plan::resume)
         val runningTools = turn.tools
         val retry = turn.retry
@@ -1744,13 +1743,10 @@ class LocalChat(
                 withContext(NonCancellable) {
                     try {
                         val uncertain = turn.effects.unconfirmed
-                        val recovery = if (privateReply) turn.effects.replyRecovery
-                            ?: replyContinuation?.recovery?.takeUnless { enteredRunner || uncertain } else null
                         val notice = when {
                             uncertain -> AgentMessage(role = MessageRole.NOTICE, isError = true, requiresReview = true,
                                 content = com.henry.dalapp.agent.IncompleteToolWork(true).detail)
                             !privateReply -> AgentMessage(role = MessageRole.NOTICE, content = "回复已停止，已执行的操作不会撤销。")
-                            recovery != null -> AgentMessage(role = MessageRole.NOTICE, recovery = recovery)
                             else -> null
                         }
                         repo.finishRun(conversationId, streamingMessage.value, notice)
@@ -1770,11 +1766,10 @@ class LocalChat(
                 try {
                     val marker = if (scheduled != null) null else (e as? CompactionFailure)?.marker
                     val reason = if (uncertain) com.henry.dalapp.agent.IncompleteToolWork(true).detail else replyFailure(e)
-                    val review = uncertain || (e as? ProviderRequestException)?.issue == ReplyIssue.UNCONFIRMED
-                    val recovery = if (privateReply && !review) turn.effects.replyRecovery
+                    val recovery = if (privateReply && !uncertain) turn.effects.replyRecovery
                         ?: replyContinuation?.recovery?.takeUnless { enteredRunner } else null
-                    repo.finishRun(conversationId, streamingMessage.value, marker?.takeUnless { review } ?: AgentMessage(
-                        role = MessageRole.NOTICE, content = reason, isError = true, recovery = recovery, requiresReview = review,
+                    repo.finishRun(conversationId, streamingMessage.value, marker?.takeUnless { uncertain || recovery != null } ?: AgentMessage(
+                        role = MessageRole.NOTICE, content = reason, isError = true, recovery = recovery, requiresReview = uncertain,
                     ))
                     if (scheduled != null) scheduled.result = if (uncertain) TaskResult(RunStatus.INTERRUPTED, reason)
                         else TaskResult.failure(reason)
@@ -1801,6 +1796,7 @@ class LocalChat(
     private fun replyFailure(error: Exception): String {
         val failure = error as? ProviderRequestException
         val code = failure?.failureStatus
+        val issue = failure?.issue
         val waitMs = failure?.retryAfterMillis
         val detail = when {
             error is com.henry.dalapp.agent.ExpressionProblem -> error.detail
@@ -1817,11 +1813,13 @@ class LocalChat(
             code == 429 -> "模型服务请求过多，请稍后再试或检查用量限制（429）。"
             code != null && code >= 500 -> "模型服务暂时不可用（$code），请稍后再试。"
             code != null && code >= 400 -> "模型服务返回错误（$code），请核对模型、服务地址或稍后再试。"
-            failure?.issue == ReplyIssue.UNCONFIRMED -> "${ReplyIssue.UNCONFIRMED.label}。未自动重发，请先核对进度。"
-            failure?.issue != null -> "${failure.issue?.label}。请查看「用量与请求日志」了解详情。"
-            error is java.net.SocketTimeoutException -> "${ReplyIssue.TIMEOUT.label}。请稍后继续。"
-            failure?.retryable == true || error is java.net.UnknownHostException || error is java.net.ConnectException ->
-                "无法连接模型服务，请检查网络和服务地址。"
+            issue == ReplyIssue.DISCONNECTED || issue == ReplyIssue.TIMEOUT || issue == ReplyIssue.CONNECTION ->
+                "${issue.label}。请检查网络或稍后重试。"
+            issue != null -> "${issue.label}。请查看「用量与请求日志」了解详情。"
+            failure != null -> "模型请求失败，请检查模型设置或稍后重试。"
+            error is java.net.SocketTimeoutException -> "${ReplyIssue.TIMEOUT.label}。请稍后重试。"
+            error is java.net.UnknownHostException || error is java.net.ConnectException ->
+                "${ReplyIssue.CONNECTION.label}，请检查网络和服务地址。"
             error is java.io.IOException -> "读写数据时发生异常（${error.javaClass.simpleName}）。请核对已执行的操作。"
             else -> "处理回复时发生异常（${error.javaClass.simpleName}）。请核对已执行的操作。"
         }

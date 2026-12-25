@@ -1,6 +1,8 @@
 package com.henry.dalapp.agent
 
+import com.henry.dalapp.network.NetworkRoute
 import com.sun.net.httpserver.HttpServer
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketException
 import java.util.concurrent.CopyOnWriteArrayList
@@ -9,6 +11,12 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.SocketEffect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -61,6 +69,32 @@ class ModelRetryTest {
         assertEquals(GroupOutput("", emptyList(), trigger.id, listOf(picture)), turn.result(produced))
     }
 
+    @Test fun onlyAppGatewayPostsRetirePlaintextSocketsWithoutAResponseCloseHeader() = runTest {
+        MockWebServer().use { gateway ->
+            gateway.start(InetAddress.getByName("127.0.0.1"), 0)
+            val address = InetSocketAddress("127.0.0.1", gateway.port)
+            val remote = preset.copy(baseUrl = "http://model.invalid")
+            val client = DirectLlmClient()
+            suspend fun post(model: ModelPreset, llm: DirectLlmClient = client): mockwebserver3.RecordedRequest {
+                val event = """data: {"choices":[{"finish_reason":"stop","delta":{"content":"done"}}]}"""
+                gateway.enqueue(MockResponse.Builder().body("$event\n\n").build())
+                llm.streamChat(LlmChatRequest(model, "", listOf(question)))
+                return gateway.takeRequest()
+            }
+            try {
+                NetworkRoute.install(address)
+                val first = post(remote)
+                val second = post(remote)
+                assertEquals("close", first.headers["Connection"])
+                assertTrue(first.connectionIndex != second.connectionIndex)
+                val local = post(preset.copy(baseUrl = "http://127.0.0.1:${gateway.port}"))
+                assertTrue(!local.headers["Connection"].equals("close", ignoreCase = true))
+            } finally { NetworkRoute.install(null) }
+            val other = DirectLlmClient(NetworkRoute.httpBuilder().proxy(gateway.proxyAddress).build())
+            assertTrue(!post(remote, other).headers["Connection"].equals("close", ignoreCase = true))
+        }
+    }
+
     @Test fun httpAndProxyFailuresUseExactlyOnePostPerAttemptAndOneDraft() = runTest {
         val posts = CopyOnWriteArrayList<String>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -92,7 +126,7 @@ class ModelRetryTest {
         } finally { server.stop(0) }
     }
 
-    @Test fun httpStreamEndingWithoutFinishMarkerContinuesFromItsLastText() = runTest {
+    @Test fun missingStreamEndRetriesIdenticalRequestWithoutAppendingPartialText() = runTest {
         val posts = CopyOnWriteArrayList<String>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
@@ -110,23 +144,50 @@ class ModelRetryTest {
         server.start()
         try {
             val result = run(DirectLlmClient(), preset.copy(baseUrl = "http://127.0.0.1:${server.address.port}"))
-            assertEquals("part-one part-two", result.single().content)
+            assertEquals("part-two", result.single().content.trim())
             assertEquals(2, posts.size)
-            assertTrue(posts.last().contains("part-one"))
+            assertEquals(posts.first(), posts.last())
             assertEquals(ReplyIssue.INCOMPLETE, retries.single().issue)
             assertEquals(listOf(200, 200), statuses)
         } finally { server.stop(0) }
     }
 
-    @Test fun retriesResetAfterToolWithoutReplayingApprovalExecutionOrCheckpoint() = runTest {
-        var executed = 0
-        val tool = object : AgentTool {
-            override val definition = ToolDefinition("write", "write", JsonObject(emptyMap()), readOnly = false)
-            override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-                executed++
-                return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
-            }
+    private var writes = 0
+    private val writeTools = ToolRegistry(listOf(object : AgentTool {
+        override val definition = ToolDefinition("write", "write", JsonObject(emptyMap()), readOnly = false)
+        override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+            writes++
+            return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
         }
+    }))
+
+    @Test fun disconnectBeforeHeadersAfterAWriteRetriesOnlyThePostWithItsReceipt() = runTest {
+        MockWebServer().use { server ->
+            server.start()
+            val call = """{"index":0,"id":"w","type":"function","function":{"name":"write","arguments":"{}"}}"""
+            val first = """data: {"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[$call]}}]}"""
+            val last = """data: {"choices":[{"finish_reason":"stop","delta":{"content":"done"}}]}"""
+            server.enqueue(MockResponse.Builder().body("$first\n\n").build())
+            server.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build())
+            server.enqueue(MockResponse.Builder().body("$last\n\n").build())
+            val model = preset.copy(baseUrl = server.url("/").toString(), supportsTools = true)
+            val result = run(DirectLlmClient(), model, writeTools)
+            assertEquals("done", result.last().content)
+            assertEquals(1, writes)
+            assertEquals(1, approvals)
+            assertEquals(2, prepared)
+            assertEquals(1, events.count { it is AgentRunEvent.ToolFinished })
+            assertEquals(listOf(200, null, 200), statuses)
+            assertEquals(1, retries.single().attempt)
+            assertEquals(3, server.requestCount)
+            val posts = List(3) { server.takeRequest().body!!.utf8() }
+            assertEquals(posts[1], posts[2])
+            val messages = AgentJson.parseToJsonElement(posts[2]).jsonObject.getValue("messages").jsonArray
+            assertEquals("w", messages.last().jsonObject.getValue("tool_call_id").jsonPrimitive.content)
+        }
+    }
+
+    @Test fun retriesResetAfterToolWithoutReplayingApprovalExecutionOrCheckpoint() = runTest {
         val requests = mutableListOf<LlmChatRequest>()
         val result = run(adapter({ request, _ ->
             requests += request
@@ -135,8 +196,8 @@ class ModelRetryTest {
                 8 -> LlmChatResult("done", requestLog = log(200))
                 else -> throw failure(500)
             }
-        }), tools = ToolRegistry(listOf(tool)))
-        assertEquals(1, executed)
+        }), tools = writeTools)
+        assertEquals(1, writes)
         assertEquals(1, approvals)
         assertEquals(2, prepared)
         assertEquals(listOf(1, 2, 3, 1, 2, 3), retries.map { it.attempt })
@@ -187,30 +248,52 @@ class ModelRetryTest {
         assertEquals(null, listOf(question, batch, receipt, marker, question.copy(id = "new")).replyContinuation())
     }
 
-    @Test fun repeatedInterruptionsKeepOnePrefixAndOneAnswerIdentity() = runTest {
+    @Test fun threeToolsThen503WithoutProseRetriesOnlyTheFailedStepAndCanCallANewTool() = runTest {
         val effects = TurnEffects()
-        var calls = 0
-        val llm = adapter { _, _ ->
-            val text = listOf("A", "B", "C", "D")[calls++]
-            LlmChatResult(text, completionState = if (calls == 4) CompletionState.COMPLETE else CompletionState.TRUNCATED,
-                requestLog = log(200))
+        val executed = mutableListOf<String>()
+        val tools = ToolRegistry(listOf("location", "weather", "forecast", "alerts").map { name ->
+            object : AgentTool {
+                override val definition = ToolDefinition(name, "", JsonObject(emptyMap()), readOnly = false)
+                override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+                    executed += name
+                    return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+                }
+            }
+        })
+        val requests = mutableListOf<LlmChatRequest>()
+        val llm = adapter { request, _ ->
+            requests += request
+            when (requests.size) {
+                1 -> LlmChatResult("", toolCalls = listOf("location", "weather", "forecast").map { ToolCall(it, it, "{}") }, requestLog = log(200))
+                in 2..5 -> throw failure(503)
+                6 -> LlmChatResult("", toolCalls = listOf(ToolCall("new", "alerts", "{}")), requestLog = log(200))
+                else -> LlmChatResult("26°C", requestLog = log(200))
+            }
         }
-        assertTrue(runCatching { run(llm, effects = effects) }.exceptionOrNull() is InterruptedReply)
-        val partial = drafts.last().copy(isStreaming = false)
-        assertEquals("AB", partial.content)
-        val marker = AgentMessage(role = MessageRole.NOTICE, recovery = checkNotNull(effects.replyRecovery))
-        val resume = checkNotNull(listOf(question, partial, marker).replyContinuation())
-        val answer = run(llm, continuation = resume).single()
-        assertEquals(partial.id, answer.id)
-        assertEquals("ABCD", answer.content)
-        assertEquals(1, prepared)
-        assertEquals(1, events.filterIsInstance<AgentRunEvent.AssistantCommitted>().size)
+        assertTrue(runCatching { run(llm, tools = tools, effects = effects) }.exceptionOrNull() is ProviderRequestException)
+        assertEquals(ReplyRecovery(3), effects.replyRecovery)
+        val history = listOf(question) + events.filterIsInstance<AgentRunEvent.AssistantCommitted>().single().message +
+            events.filterIsInstance<AgentRunEvent.ToolFinished>().map { it.message }
+        val marker = AgentMessage(role = MessageRole.NOTICE, isError = true, recovery = effects.replyRecovery)
+        val resume = checkNotNull((history + marker).replyContinuation())
+        val answer = run(llm, tools = tools, continuation = resume)
+        assertEquals("26°C", answer.last().content)
+        assertEquals(7, requests.size)
+        requests.subList(1, 6).forEach { assertEquals(history, it.messages) }
+        assertEquals(listOf("location", "weather", "forecast", "alerts"), executed)
+        assertEquals(4, approvals)
+        assertEquals(3, prepared)
+        assertEquals(null, (history.dropLast(1) + marker).replyContinuation())
     }
 
-    @Test fun noRecoveryWithoutProgressOrAfterUncertainEffects() = runTest {
+    @Test fun firstRequestCanRetryWithoutOutputButUnknownEffectsCannot() = runTest {
         val empty = TurnEffects()
         assertTrue(runCatching { run(adapter { _, _ -> throw failure(503) }, effects = empty) }.isFailure)
-        assertEquals(null, empty.replyRecovery)
+        assertEquals(ReplyRecovery(0), empty.replyRecovery)
+        val marker = AgentMessage(role = MessageRole.NOTICE, isError = true, recovery = empty.replyRecovery)
+        val resume = checkNotNull(listOf(question, marker).replyContinuation())
+        assertEquals(listOf(question), resume.history)
+        assertEquals(null, listOf(question, marker.copy(isError = false)).replyContinuation())
         val uncertain = TurnEffects().apply { lost() }
         val llm = adapter { _, emit -> emit(StreamDraft("partial")); throw failure(503) }
         assertTrue(runCatching { run(llm, effects = uncertain) }.isFailure)
@@ -229,14 +312,6 @@ class ModelRetryTest {
     }
 
     @Test fun partialThoughtsAfterWriteRetryOnlyTheModelWithItsReceipt() = runTest {
-        var writes = 0
-        val tool = object : AgentTool {
-            override val definition = ToolDefinition("write", "write", JsonObject(emptyMap()), readOnly = false)
-            override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-                writes++
-                return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
-            }
-        }
         var calls = 0
         val result = run(adapter({ request, emit ->
             when (++calls) {
@@ -251,7 +326,7 @@ class ModelRetryTest {
                     LlmChatResult("done", requestLog = log(200))
                 }
             }
-        }), tools = ToolRegistry(listOf(tool)))
+        }), tools = writeTools)
         assertEquals("done", result.last().content)
         assertEquals(1, writes)
         assertEquals(1, approvals)
@@ -259,37 +334,46 @@ class ModelRetryTest {
         assertEquals(ReplyIssue.DISCONNECTED, retries.single().issue)
     }
 
-    @Test fun truncationJoinsOnlyVisibleTextAndDoesNotPersistRecoveryPrompt() = runTest {
-        var calls = 0
-        val result = run(adapter { req, emit ->
-            if (++calls == 1) {
-                emit(StreamDraft("first"))
-                LlmChatResult("first", completionState = CompletionState.TRUNCATED, requestLog = log(200))
-            } else {
-                assertEquals(listOf(question.content, "first"), req.messages.dropLast(1).map { it.content })
-                emit(StreamDraft(" second"))
-                LlmChatResult(" second", providerPayloadJson = "suffix-only", requestLog = log(200))
+    @Test fun manualRetryDiscardsStreamingDraftAndUsesOnlyCommittedInput() = runTest {
+        val effects = TurnEffects()
+        val requests = mutableListOf<LlmChatRequest>()
+        val llm = adapter { request, emit ->
+            requests += request
+            if (requests.size <= 4) {
+                emit(StreamDraft("partial"))
+                throw ProviderRequestException("reset", log(200), failureStatus = null,
+                    retryable = true, issue = ReplyIssue.DISCONNECTED)
             }
-        })
-        assertEquals("first second", result.single().content)
-        assertEquals(null, result.single().providerPayloadJson)
-        assertEquals("first second", drafts.last().content)
-        assertTrue(retries.single().continuing)
+            LlmChatResult("replacement", providerPayloadJson = "complete", requestLog = log(200))
+        }
+        assertTrue(runCatching { run(llm, effects = effects) }.exceptionOrNull() is ProviderRequestException)
+        val draft = drafts.last().copy(isStreaming = false)
+        val marker = AgentMessage(role = MessageRole.NOTICE, isError = true, recovery = effects.replyRecovery)
+        assertEquals(null, listOf(question, draft).replyContinuation())
+        val resume = checkNotNull(listOf(question, draft, marker).replyContinuation())
+        assertEquals(draft, resume.discardedDraft)
+        assertEquals(ReplyRecovery(0), resume.recovery)
+        val answer = run(llm, continuation = resume).single()
+        assertEquals(5, requests.size)
+        requests.forEach { assertEquals(listOf(question), it.messages) }
+        assertTrue(answer.id != draft.id)
+        assertEquals("replacement", answer.content)
+        assertEquals("complete", answer.providerPayloadJson)
         assertEquals(1, prepared)
     }
 
-    @Test fun recoveryThatCannotFitKeepsPartialDraftWithoutSendingAgain() = runTest {
-        val model = preset.copy(contextLength = 4_096, maxOutputTokens = 512)
-        val partial = "文".repeat(8_000)
+    @Test fun outputLimitIsNotADisconnectOrATextContinuation() = runTest {
+        val effects = TurnEffects()
         var sent = 0
-        val error = runCatching { run(adapter { _, _ ->
+        val error = runCatching { run(adapter { _, emit ->
             sent++
-            LlmChatResult(partial, completionState = CompletionState.TRUNCATED, requestLog = log(200))
-        }, model) }.exceptionOrNull()
-        assertTrue(error is CompactionFailure)
+            emit(StreamDraft("partial"))
+            LlmChatResult("partial", completionState = CompletionState.TRUNCATED, requestLog = log(200))
+        }, effects = effects) }.exceptionOrNull()
+        assertEquals(ReplyIssue.TRUNCATED, (error as InterruptedReply).issue)
         assertEquals(1, sent)
-        assertEquals(partial, drafts.last().content)
-        assertEquals(1, prepared)
+        assertEquals(null, effects.replyRecovery)
+        assertTrue(retries.isEmpty())
         assertTrue(events.none { it is AgentRunEvent.AssistantCommitted })
     }
 
@@ -339,9 +423,9 @@ class ModelRetryTest {
         assertTrue(retries.isEmpty())
     }
 
-    @Test fun noReplayOnAuthPermanentErrorsLongWaitOrAmbiguousDisconnect() = runTest {
+    @Test fun noReplayOnAuthPermanentErrorsLongWaitOrUnclassifiedAdapterFailure() = runTest {
         for (error in listOf(failure(400), failure(401), failure(403), failure(404), failure(501), failure(503, 30_001),
-                failure(429, 60_000), SocketException("reset after upload"))) {
+                failure(429, 60_000), SocketException())) {
             var sent = 0
             assertSame(error, runCatching { run(adapter { _, _ -> sent++; throw error }) }.exceptionOrNull())
             assertEquals(1, sent)
@@ -352,10 +436,12 @@ class ModelRetryTest {
     @Test fun stopDuringCooldownCancelsNextPost() = runTest {
         val failed = CompletableDeferred<Unit>()
         var calls = 0
-        val job = launch { run(adapter { _, _ -> calls++; failed.complete(Unit); throw failure(429, 20_000) }) }
+        val effects = TurnEffects()
+        val job = launch { run(adapter { _, _ -> calls++; failed.complete(Unit); throw failure(429, 20_000) }, effects = effects) }
         failed.await()
         assertEquals(20_000L, retries.single().waitMs)
         job.cancelAndJoin()
+        assertEquals(null, effects.replyRecovery)
         assertEquals(1, calls)
         assertEquals(listOf(429), statuses)
     }

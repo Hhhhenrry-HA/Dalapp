@@ -790,7 +790,6 @@ internal class AssistantLane(
         var groupOutput: GroupOutput? = null
         var interruptedReply: AgentMessage? = null
         var enteredModelTurn = false
-        var providerUnconfirmed = false
         try {
             mutex.withLock { currentCoroutineContext().ensureActive() } // Admission has published the job and lease.
             val produced = turn.run(profile, config, model, admitted, handoffs, { mutex.withLock { cancelContinuations() } },
@@ -924,8 +923,7 @@ internal class AssistantLane(
             detail = failure.detail
         } catch (failure: ProviderRequestException) {
             if (admitted.isOrdinaryPrivateReply && admitted.id == origin) {
-                providerUnconfirmed = failure.issue == ReplyIssue.UNCONFIRMED
-                status = if (providerUnconfirmed) INTERRUPTED else FAILED
+                status = FAILED
                 detail = when (failure.failureStatus) {
                     401, 403 -> "模型服务未授权，请检查模型设置。"
                     402 -> "模型服务余额不足，请检查模型设置。"
@@ -952,7 +950,7 @@ internal class AssistantLane(
                         // The last lease check and promotion must not straddle a revocation.
                         synchronized(sharing) {
                             // A cancelled in-flight tool without a receipt may already have changed its target.
-                            val needsReview = effects.unconfirmed || providerUnconfirmed
+                            val needsReview = effects.unconfirmed
                             val ordinary = active.isOrdinaryPrivateReply && admitted.id == origin
                             if (needsReview) {
                                 if (status != INTERRUPTED) detail = INTERRUPTED_DETAIL
@@ -968,12 +966,11 @@ internal class AssistantLane(
                                 detail = UnfinishedGoal().detail
                             }
                             val finished = active.copy(groupOutput = groupOutput.takeIf { status == SUCCEEDED })
-                            val recovery = if (!ordinary || needsReview) null else when {
-                                status == STOPPED -> effects.replyRecovery ?: replyContinuation?.recovery?.takeUnless { enteredModelTurn }
-                                job?.isActive == true && status in setOf(FAILED, INTERRUPTED) -> effects.replyRecovery
-                                else -> null
-                            }
-                            store.finishRun(id, finished, status, detail, draft, failedCheckpoint.takeIf { status == FAILED }, interruptedReply,
+                            val recovery = if (ordinary && !needsReview && job?.isActive == true &&
+                                status in setOf(FAILED, INTERRUPTED)) {
+                                effects.replyRecovery ?: replyContinuation?.recovery?.takeUnless { enteredModelTurn }
+                            } else null
+                            store.finishRun(id, finished, status, detail, draft, failedCheckpoint.takeIf { status == FAILED && recovery == null }, interruptedReply,
                                 taskBaseline = taskBaseline.takeIf { status == SUCCEEDED || status == com.henry.dalapp.tasks.RunStatus.QUIET.name },
                                 ordinary = ordinary, recovery = recovery, requiresReview = ordinary && needsReview)
                         }
@@ -1014,15 +1011,17 @@ internal fun ServerStore.finishRun(
     recovery: ReplyRecovery? = null, requiresReview: Boolean = false,
 ) {
     check(interruptedReply == null || (status == STOPPED || status == INTERRUPTED) && !run.compacting)
-    val retained = interruptedReply ?: draft?.takeIf { it.expression == null && it.content.isNotBlank() }
+    val retained = interruptedReply ?: draft?.takeIf { it.expression == null &&
+        (it.content.isNotBlank() || recovery?.hasPrefix == true && it.thoughts.isNotEmpty()) }
         ?.copy(isStreaming = false, toolCalls = emptyList())
+    val safeRecovery = recovery?.takeIf { ordinary && !requiresReview && (status == FAILED || status == INTERRUPTED) }
+        ?.let { it.copy(hasPrefix = it.hasPrefix && retained != null && interruptedReply == null) }
     val notice = when {
         status == SUCCEEDED || status == com.henry.dalapp.tasks.RunStatus.QUIET.name || run.compacting -> null
         ordinary && failedCheckpoint != null -> null // The checkpoint already carries the failure.
-        ordinary && status == STOPPED && recovery == null -> null
-        ordinary && status == STOPPED -> AgentMessage(role = MessageRole.NOTICE, recovery = recovery)
+        ordinary && status == STOPPED -> null
         else -> AgentMessage(role = MessageRole.NOTICE, content = detail, isError = status != STOPPED,
-            recovery = recovery, requiresReview = requiresReview)
+            recovery = safeRecovery, requiresReview = requiresReview)
     }
     publish(owner, run.copy(status = status, detail = detail.take(MAX_DELEGATION_DETAIL)),
         listOfNotNull(retained, failedCheckpoint, notice), finished = true, taskBaseline = taskBaseline)

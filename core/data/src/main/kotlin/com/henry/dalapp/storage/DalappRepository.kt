@@ -840,7 +840,7 @@ class DalappRepository internal constructor(
             val continuation = if (versionId == null) {
                 if (expectedVersionTail != null || latestAttempt != null) return@withTransaction null
                 val main = history.replyContinuation() ?: return@withTransaction null
-                convDao.deleteMessages(conversationId, listOfNotNull(main.prefix?.id, expectedTail))
+                convDao.deleteMessages(conversationId, listOfNotNull(main.discardedDraft?.id, expectedTail))
                 convDao.touchConversation(conversationId, System.currentTimeMillis())
                 main
             } else {
@@ -849,13 +849,12 @@ class DalappRepository internal constructor(
                 val admission = history.regenerationContinuation(index, ReplyVersion(candidate.id, rows,
                     interrupted = true, baseTailId = candidate.baseTailId)) ?: return@withTransaction null
                 if (admission.notice.id != expectedVersionTail) return@withTransaction null
-                versions.deleteMessages(candidate.id, listOfNotNull(admission.continuation.prefix?.id, admission.notice.id))
+                versions.deleteMessages(candidate.id, listOfNotNull(admission.continuation.discardedDraft?.id, admission.notice.id))
                 versions.updateState(candidate.id, ReplyVersionRow.DRAFT)
                 admission.continuation
             }
-            // Preserve displaced prose across process death without saving a runnable checkpoint.
-            val prefix = continuation.prefix
-            local.start(InflightRow(conversationId, prefix?.id, prefix?.content.orEmpty()))
+            // Starting a new model request does not checkpoint the discarded draft.
+            local.start(InflightRow(conversationId))
             continuation
         }
     }

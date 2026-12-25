@@ -1117,6 +1117,81 @@ class ServerEngineTest {
         assertEquals(listOf("wire-start", "write"), HistoryProjector.projectForModel(finished.messages).mapNotNull { it.toolCallId })
     }
 
+    @Test fun `model 503 after three tools exposes a safe recovery with no preceding prose`() = runTest {
+        val store = open()
+        val calls = (1..3).map { ToolCall("weather-$it", ToolNames.LS, """{"path":"","limit":$it}""") }
+        val modelInputs = java.util.concurrent.CopyOnWriteArrayList<LlmChatRequest>()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(store, worker, fake { request ->
+            modelInputs += request
+            when (modelInputs.size) {
+                1 -> response(request, "", calls)
+                2 -> {
+                    val log = RequestLogEntry(provider = request.preset.provider, model = request.preset.model,
+                        url = "mock", statusCode = 503)
+                    throw com.henry.dalapp.agent.ProviderRequestException("503", log, retryAfterMillis = 31_000)
+                }
+                3 -> response(request, "Weather answer")
+                else -> error("Unexpected extra model request")
+            }
+        })
+        val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "A", modelId = model.id,
+            mode = ApprovalMode.AUTO)
+        assertTrue(engine.request(create).ok)
+        val send = create.copy(action = "send", text = "Weather", runId = uuid())
+        assertTrue(engine.request(send).ok)
+        awaitRun(engine, send, "FAILED")
+        val chat = create.copy(action = "chat")
+        val failed = engine.request(chat)
+        val history = checkNotNull(failed.history)
+        val question = failed.messages.single { it.role == MessageRole.USER }
+        assertEquals(question.id, history.continuableQuestion)
+        val marker = failed.messages.last()
+        assertTrue(marker.isError)
+        assertEquals(com.henry.dalapp.agent.ReplyRecovery(receipts = 3), marker.recovery)
+        assertTrue(failed.messages.none { it.role == MessageRole.ASSISTANT && it.content.isNotBlank() })
+        val receipts = failed.messages.filter { it.role == MessageRole.TOOL }
+        assertEquals(calls.map { it.id }.toSet(), receipts.map { it.toolCallId }.toSet())
+        assertEquals(3, receipts.size)
+        assertTrue(receipts.all { it.toolStatus == ToolOutcomeStatus.SUCCEEDED })
+
+        val resume = create.copy(action = HostHistoryActions.CONTINUE, runId = uuid(),
+            history = HostHistoryRequest(messageId = question.id, epoch = history.epoch, expectedTail = history.tail))
+        assertTrue(engine.request(resume).ok)
+        awaitRun(engine, resume, "SUCCEEDED")
+        assertEquals(3, modelInputs.size)
+        val resumedInput = modelInputs.last().messages
+        assertEquals(modelInputs[1].messages, resumedInput)
+        assertEquals(receipts, resumedInput.filter { it.role == MessageRole.TOOL })
+        val completed = engine.request(chat)
+        assertEquals(listOf(question), completed.messages.filter { it.role == MessageRole.USER })
+        assertEquals(receipts, completed.messages.filter { it.role == MessageRole.TOOL })
+        assertNull(completed.history?.continuableQuestion)
+        assertEquals("Weather answer", completed.messages.last().content)
+    }
+
+    @Test fun `exhausted model disconnects without response headers are not unknown tool effects`() = runTest {
+        val store = open()
+        var calls = 0
+        val engine = ServerEngine(store, this, fake { request ->
+            calls++
+            val log = RequestLogEntry(provider = request.preset.provider, model = request.preset.model, url = "mock")
+            throw ProviderRequestException("reset", log, retryable = true, issue = ReplyIssue.DISCONNECTED)
+        })
+        val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "A", modelId = model.id)
+        assertTrue(engine.request(create).ok)
+        val send = create.copy(action = "send", text = "Hello", runId = uuid())
+        assertTrue(engine.request(send).ok)
+        awaitRun(engine, send, ServerEngine.FAILED)
+        assertEquals(4, calls)
+        val chat = engine.request(create.copy(action = "chat"))
+        val marker = chat.messages.last()
+        assertTrue(marker.isError)
+        assertFalse(marker.requiresReview)
+        assertEquals(ReplyRecovery(receipts = 0), marker.recovery)
+        assertEquals(chat.messages.single { it.role == MessageRole.USER }.id, chat.history?.continuableQuestion)
+    }
+
     @Test fun `an unknown external write cannot replace an answer or buy another request`() = runTest {
         val store = open()
         var calls = 0
@@ -1156,7 +1231,10 @@ class ServerEngineTest {
         assertTrue(engine.request(retry).ok)
         runCurrent()
         awaitRun(engine, retry, "INTERRUPTED")
-        assertEquals(before.messages, engine.request(chat).messages)
+        val interrupted = engine.request(chat)
+        assertEquals(before.messages, interrupted.messages)
+        assertTrue(interrupted.history?.candidateNotice?.requiresReview == true)
+        assertNull(interrupted.history?.continuableQuestion)
         assertEquals(1, requests)
         assertEquals(1, calls)
     }

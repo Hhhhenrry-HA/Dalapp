@@ -37,8 +37,8 @@ internal class ChatIssueDismissals(
 ) {
     private val dismissed = mutableStateMapOf<Any, String>()
 
-    fun visible(owner: Any, latest: AgentMessage, fresh: Boolean? = null): Boolean =
-        (latest.requiresReview || (fresh ?: (latest.createdAt >= startedAt))) && dismissed[owner] != latest.id
+    fun visible(owner: Any, latest: AgentMessage, fresh: Boolean? = null, recoverable: Boolean = false): Boolean =
+        (latest.requiresReview || recoverable || (fresh ?: (latest.createdAt >= startedAt))) && dismissed[owner] != latest.id
 
     fun dismiss(owner: Any, latest: AgentMessage) { dismissed[owner] = latest.id }
 }
@@ -49,33 +49,48 @@ internal fun AgentMessage.isChatIssue(): Boolean = when (role) {
     else -> false
 }
 
+internal data class VisibleChatIssue(val issue: AgentMessage? = null, val error: String? = null, val recoveryLabel: Int? = null)
+
+internal fun ChatIssueDismissals.select(
+    owner: Any,
+    latest: AgentMessage?,
+    error: String?,
+    continuationIssueId: String?,
+    fresh: Boolean?,
+): VisibleChatIssue? {
+    val recoverable = latest != null && latest.id == continuationIssueId && latest.role == MessageRole.NOTICE &&
+        !latest.requiresReview
+    val issue = latest?.takeIf { it.isChatIssue() && visible(owner, it, fresh, recoverable) }
+    return when {
+        issue?.requiresReview == true -> VisibleChatIssue(issue = issue)
+        error != null -> VisibleChatIssue(error = error)
+        issue == null -> null
+        else -> VisibleChatIssue(issue = issue, recoveryLabel = issue.recovery?.actionLabel?.takeIf { recoverable })
+    }
+}
+
 @Composable
 internal fun ChatIssue(
     actions: MessageActions,
     latest: AgentMessage?,
     error: String? = null,
     onDismissError: () -> Unit = {},
-    allowRepeat: Boolean = error == null,
+    continuationIssueId: String? = null,
     dismissals: ChatIssueDismissals,
     fresh: Boolean? = null,
 ) {
-    val issue = latest?.takeIf { it.isChatIssue() && dismissals.visible(actions.owner, it, fresh) }
-    if (issue == null && error == null) return
+    val visible = dismissals.select(actions.owner, latest, error, continuationIssueId, fresh) ?: return
+    val issue = visible.issue
     val review = issue?.requiresReview == true
     val checkpoint = issue?.role == MessageRole.CHECKPOINT
-    val detail = when {
-        review -> issue?.content.orEmpty()
-        error != null -> error
-        checkpoint -> issue?.compaction?.error.orEmpty()
-        else -> issue?.content.orEmpty()
-    }
+    val detail = visible.error ?: if (checkpoint) issue?.compaction?.error.orEmpty() else issue?.content.orEmpty()
     val headline = stringResource(when {
         review -> R.string.message_issue_review
-        error != null -> R.string.message_issue
+        visible.error != null -> R.string.message_issue
         checkpoint -> R.string.context_row_failed
         else -> R.string.message_issue_reply
     })
-    var expanded by remember(actions, issue?.id, error) { mutableStateOf(false) }
+    var expanded by remember(actions, issue?.id, visible.error) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             val toggle = { expanded = !expanded }
@@ -83,14 +98,12 @@ internal fun ChatIssue(
                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error)
             DalappIconButton(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                 stringResource(R.string.message_issue_details), toggle)
-            if (allowRepeat && !review && !checkpoint && actions.canRepeat && !actions.modal) {
-                TextButton(onClick = { actions.repeat(resume = actions.canResume) }) {
-                    Text(stringResource(if (actions.canResume) R.string.message_resume else R.string.message_repeat))
-                }
+            val recoveryLabel = visible.recoveryLabel
+            if (recoveryLabel != null && actions.canResume && actions.canRepeat && !actions.modal) {
+                TextButton(onClick = { actions.repeat(resume = true) }) { Text(stringResource(recoveryLabel)) }
             }
             DalappIconButton(Icons.Rounded.Close, stringResource(R.string.tool_close), {
-                if (review || error == null) issue?.let { dismissals.dismiss(actions.owner, it) }
-                else onDismissError()
+                if (issue != null) dismissals.dismiss(actions.owner, issue) else onDismissError()
             })
         }
         if (expanded) SelectionContainer { Text(detail, style = MaterialTheme.typography.bodySmall) }

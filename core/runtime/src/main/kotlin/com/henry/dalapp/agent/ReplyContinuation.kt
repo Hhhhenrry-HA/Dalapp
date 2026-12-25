@@ -22,7 +22,8 @@ fun Iterable<AgentMessage>.containsInterruptedAttempt(): Boolean = any {
 /** A continuation is derived under the owner's history lock, never from a client-supplied transcript. */
 class ReplyContinuation internal constructor(
     val history: List<AgentMessage>,
-    val prefix: AgentMessage?,
+    /** Removed atomically with the failure notice, never sent to the model. */
+    val discardedDraft: AgentMessage?,
     val recovery: ReplyRecovery,
 ) {
     val question: AgentMessage get() = history.last { it.role == MessageRole.USER }
@@ -31,35 +32,38 @@ class ReplyContinuation internal constructor(
 /** Validate the whole current batch chain, not just the last receipt (providers may recycle call ids).
  * A deleted receipt, new question, delegation or unknown outcome must invalidate the cut. */
 fun List<AgentMessage>.replyContinuation(): ReplyContinuation? {
-    val marker = lastOrNull()?.takeIf { it.role == MessageRole.NOTICE && !it.requiresReview && !it.isDelegationEvent }
+    val marker = lastOrNull()?.takeIf { it.role == MessageRole.NOTICE && it.isError && !it.requiresReview && !it.isDelegationEvent }
     val recovery = marker?.recovery ?: return null
-    val start = indexOfLast { it.role == MessageRole.USER }
-    if (start < 0 || this[start].delegationSource != null || this[start].isGroupInput || this[start].isDelegationEvent) return null
-    val prefix = if (recovery.hasPrefix) {
-        getOrNull(lastIndex - 1)?.takeIf { it.role == MessageRole.ASSISTANT && !it.isStreaming &&
-            !it.isError && it.content.isNotBlank() && it.toolCalls.isEmpty() && it.attachments.isEmpty() && it.expression == null }
-            ?: return null
-    } else null
-    val end = if (prefix == null) lastIndex else lastIndex - 1
-    if (start >= end) return null
-    val suffix = subList(start + 1, end)
+    val previous = getOrNull(lastIndex - 1)
+    val draft = previous?.takeIf {
+        it.role == MessageRole.ASSISTANT && !it.isStreaming && !it.isError && !it.requiresReview &&
+            it.toolCalls.isEmpty() && it.attachments.isEmpty() && it.expression == null &&
+            (it.content.isBlank() && it.thoughts.isNotEmpty() || recovery.hasPrefix && it.content.isNotBlank())
+    }
+    if (recovery.hasPrefix && draft == null) return null
+    val history = subList(0, if (draft == null) lastIndex else lastIndex - 1)
+    if (history.settledReceiptCount() != recovery.receipts) return null
+    return ReplyContinuation(history.toList(), draft, recovery.copy(hasPrefix = false))
+}
+
+/** The same boundary must be valid at failure and at admission, including before the first tool. */
+private fun List<AgentMessage>.settledReceiptCount(): Int? {
+    val start = indexOfLast { it.startsModelTurn }
+    if (start < 0 || this[start].role != MessageRole.USER || this[start].delegationSource != null ||
+        this[start].isGroupInput || this[start].isDelegationEvent) return null
+    val suffix = subList(start + 1, size)
     val paired = ToolReceipts(suffix)
     var receipts = 0
-    var progress = prefix != null
     for (row in suffix) {
         if (row.isStreaming || row.isDelegationEvent || row.requiresReview || row.delegationSource != null) return null
         when (row.role) {
             MessageRole.ASSISTANT -> {
-                if (row.toolCalls.isEmpty()) {
-                    if (row !== suffix.last() || row.content.isNotBlank() || row.thoughts.isEmpty() || row.attachments.isNotEmpty()) return null
-                    continue
-                }
+                if (row.toolCalls.isEmpty()) return null
                 if (paired[row.id].size != row.toolCalls.size) return null
                 for (call in row.toolCalls) {
                     val result = paired[row.id][call.id] ?: return null
                     if (result.toolName != call.name || !result.settledForReply()) return null
                 }
-                if (!DeliverResponseProtocol.isPreludeCall(row)) progress = true
             }
             MessageRole.TOOL -> {
                 if (!paired.isAttached(row)) return null
@@ -69,8 +73,7 @@ fun List<AgentMessage>.replyContinuation(): ReplyContinuation? {
             MessageRole.NOTICE, MessageRole.USER -> return null
         }
     }
-    if (!progress || receipts != recovery.receipts) return null
-    return ReplyContinuation(take(end), prefix, recovery)
+    return receipts
 }
 
 private fun AgentMessage.settledForReply(): Boolean {
@@ -82,11 +85,5 @@ private fun AgentMessage.settledForReply(): Boolean {
 }
 
 /** Capture only at the model I/O boundary. Working contains no correction prompt or draft. */
-internal fun List<AgentMessage>.interruptedModelStep(hasPrefix: Boolean): ReplyRecovery? {
-    val start = indexOfLast { it.startsModelTurn }
-    if (start < 0 || this[start].role != MessageRole.USER || this[start].delegationSource != null) return null
-    val suffix = subList(start + 1, size)
-    if (!hasPrefix && suffix.none { it.role == MessageRole.ASSISTANT && !DeliverResponseProtocol.isPreludeCall(it) }) return null
-    if (suffix.any { it.isDelegationEvent || it.role == MessageRole.TOOL && !it.settledForReply() }) return null
-    return ReplyRecovery(suffix.count { it.role == MessageRole.TOOL }, hasPrefix)
-}
+internal fun List<AgentMessage>.interruptedModelStep(hasDraft: Boolean): ReplyRecovery? =
+    settledReceiptCount()?.let { ReplyRecovery(it, hasPrefix = hasDraft) }

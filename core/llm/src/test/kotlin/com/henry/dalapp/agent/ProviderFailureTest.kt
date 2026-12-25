@@ -41,6 +41,33 @@ class ProviderFailureTest {
         assertNull(status("""{"code":"content_filter"}"""))
     }
 
+    @Test fun missingResponseAfterUploadOnlyRetriesRecognizedTransportFailures() = runBlocking {
+        val model = ModelPreset(name = "local", model = "test", baseUrl = "https://test.invalid/")
+        suspend fun failure(error: java.io.IOException): ProviderRequestException {
+            val http = OkHttpClient.Builder().addInterceptor { chain ->
+                val body = checkNotNull(chain.request().body)
+                assertTrue(body.isOneShot())
+                body.writeTo(okio.Buffer())
+                throw error
+            }.build()
+            val failure = runCatching { DirectLlmClient(http).streamChat(LlmChatRequest(model, "", emptyList())) }
+                .exceptionOrNull() as ProviderRequestException
+            assertNull(failure.requestLog.statusCode)
+            assertNull(failure.cause)
+            return failure
+        }
+        assertTrue(failure(java.net.SocketException()).retryable)
+        val disconnected = failure(java.io.IOException(java.io.EOFException()))
+        assertEquals(ReplyIssue.DISCONNECTED, disconnected.issue)
+        assertTrue(disconnected.retryable)
+        val timeout = failure(java.net.SocketTimeoutException())
+        assertEquals(ReplyIssue.TIMEOUT, timeout.issue)
+        assertTrue(timeout.retryable)
+        assertFalse(failure(javax.net.ssl.SSLHandshakeException("handshake")).retryable)
+        assertFalse(failure(java.net.ProtocolException()).retryable)
+        assertFalse(failure(java.io.IOException()).retryable)
+    }
+
     @Test fun connectionFailuresBeforeUploadAreEligibleAndLogged() = runBlocking {
         val offline = OkHttpClient.Builder().dns { throw UnknownHostException("private host details") }.build()
         val preset = ModelPreset(name = "local", model = "test", baseUrl = "https://test.invalid/")

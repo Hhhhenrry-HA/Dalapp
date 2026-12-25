@@ -215,10 +215,13 @@ fun ChatScreen(
     val candidate = remember(state.messages, attempt) {
         com.henry.dalapp.storage.latestRegenerationContinuation(state.messages, state.versions)
     }
+    val recoveryNotice = if (attempt != null) candidate?.notice else remember(state.messages) {
+        state.messages.lastOrNull()?.takeIf { state.messages.replyContinuation() != null }
+    }
     val actions = rememberMessageActions(
         owner = conversation.id, messages = state.messages, questionId = latestReplaceable,
         canChange = canSubmit && !draft.saving && draft.imports == 0,
-        canResume = if (attempt != null) candidate != null else remember(state.messages) { state.messages.replyContinuation() != null },
+        recovery = recoveryNotice?.recovery,
         expectedTail = state.messages.lastOrNull()?.id.orEmpty(),
         onRepeat = { id, tail, edit, resume, accepted ->
             val pendingReply = candidate.takeIf { resume }
@@ -504,7 +507,7 @@ fun ChatScreen(
                 ChatIssue(
                     actions, latest = (if (attempt != null) attempt.messages.lastOrNull() else state.messages.lastOrNull())
                         .takeIf { isAssistant && !state.isGenerating && !state.isCompacting },
-                    allowRepeat = error == null && (attempt == null || candidate != null),
+                    continuationIssueId = recoveryNotice?.id,
                     error = error, onDismissError = {
                         if (draft.error != null) draft.error = null else onDismissError()
                     }, dismissals = communications.issueDismissals,

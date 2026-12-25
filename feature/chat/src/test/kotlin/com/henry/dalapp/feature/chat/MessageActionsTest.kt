@@ -3,6 +3,7 @@ package com.henry.dalapp.feature.chat
 import androidx.compose.ui.text.input.TextFieldValue
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ReplyRecovery
 import com.henry.dalapp.agent.ToolCall
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,7 +18,7 @@ class MessageActionsTest {
         questionId = question.id
         expectedTail = "tail"
         canChange = true
-        canResume = true
+        recovery = ReplyRecovery(3)
         leaveFocus = {}
     }
 
@@ -55,6 +56,34 @@ class MessageActionsTest {
         actions.repeat()
         actions.repeat(confirmed = true)
         assertEquals(listOf(true, false), calls)
+    }
+
+    @Test fun theFailureBarOffersRecoveryOnlyForTheVerifiedModelFailure() {
+        val dismissals = ChatIssueDismissals(startedAt = 100)
+        val failure = AgentMessage(id = "failed", role = MessageRole.NOTICE, isError = true, createdAt = 101,
+            recovery = ReplyRecovery(receipts = 3, hasPrefix = false))
+        fun select(issue: AgentMessage = failure, error: String? = null, recoveryId: String? = failure.id) =
+            dismissals.select(actions.owner, issue, error, recoveryId, fresh = true)
+
+        assertEquals(R.string.message_resume, select()?.recoveryLabel)
+        assertEquals(R.string.message_retry_step, select(failure.copy(recovery = ReplyRecovery(0, false)))?.recoveryLabel)
+        assertNull(select(recoveryId = "elsewhere")?.recoveryLabel)
+        assertNull(select(recoveryId = null)?.recoveryLabel)
+        assertNull(select(failure.copy(isError = false))) // A deliberate stop is quiet.
+        val connection = checkNotNull(select(error = "offline"))
+        assertEquals("offline", connection.error)
+        assertNull(connection.recoveryLabel)
+        val review = failure.copy(requiresReview = true, recovery = null)
+        val visible = checkNotNull(select(review, error = "offline"))
+        assertEquals(review, visible.issue)
+        assertNull(visible.error)
+        assertNull(visible.recoveryLabel)
+
+        actions.toggle(question.id)
+        dismissals.dismiss(actions.owner, failure)
+        assertNull(select())
+        assertEquals(question.id, actions.expandedId)
+        assertTrue(actions.canResume)
     }
 
     @Test fun dismissedFailuresDoNotFollowTheReaderToAnotherConversationOrHideANewFailure() {

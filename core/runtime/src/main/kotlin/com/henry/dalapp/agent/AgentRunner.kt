@@ -183,7 +183,7 @@ sealed interface AgentRunEvent {
     data class RequestLogged(val log: RequestLogEntry) : AgentRunEvent
     data class ModelRetry(
         val status: Int?, val attempt: Int, val limit: Int, val waitMs: Long,
-        val issue: ReplyIssue? = null, val continuing: Boolean = false,
+        val issue: ReplyIssue? = null,
     ) : AgentRunEvent
 }
 
@@ -272,14 +272,13 @@ class AgentRunner(
                 require(marker.role == MessageRole.CHECKPOINT)
                 working.add(marker)
             }
-            val continuation = resuming
+            var retried = resuming != null
             resuming = null
-            val prefix = continuation?.prefix
-            val draftId = prefix?.id ?: UUID.randomUUID().toString()
+            val draftId = UUID.randomUUID().toString()
             val emptyDraft = AgentMessage(id = draftId, role = MessageRole.ASSISTANT, isStreaming = true)
-            var preview = prefix?.copy(isStreaming = true) ?: emptyDraft
+            var preview = emptyDraft
             onStreamDraft(preview)
-            var previewed = prefix != null
+            var previewed = false
             fun withdrawDraft(calls: List<ToolCall>): Boolean {
                 if (!taskPlan.needsReview && calls.none { it.name == TASK_PLAN_TOOL_NAME } &&
                     (!(taskPlan.verified || handoff != null) || calls.isEmpty())) return false
@@ -297,10 +296,8 @@ class AgentRunner(
                 marker != null -> request.copy(messages = working.toList())
                 else -> request
             }
-            var retried = prefix != null
             suspend fun requestStep() = adapter.requestWithRetry(
                 request = prepared,
-                initialPrefix = prefix?.content.orEmpty(),
                 allowMediaOnly = {
                     handoff == null && (hasGroupMedia ||
                         toolRegistry.returnsHandoffImages && generatedHandoffImages(produced).isNotEmpty())
@@ -327,11 +324,16 @@ class AgentRunner(
             val result = try {
                 requestStep()
             } catch (failure: Exception) {
-                val resumable = failure is CancellationException || failure is InterruptedReply ||
-                    failure is ProviderRequestException && failure.retryable && failure.issue != ReplyIssue.UNCONFIRMED
+                // Manual admission may follow a fixed service configuration. Only automatic retries
+                // depend on the transport's transient-error policy; neither may replay an unknown effect.
+                val resumable = when (failure) {
+                    is InterruptedReply -> failure.issue != ReplyIssue.TRUNCATED
+                    is ProviderRequestException -> failure.issue != ReplyIssue.REFUSED
+                    else -> false
+                }
                 if (resumable && !group && !toolRegistry.hasPendingWork && !effects.unconfirmed && !correctingFinal) {
-                    val hasPrefix = previewed && preview.content.isNotBlank()
-                    effects.modelInterrupted(working.interruptedModelStep(hasPrefix))
+                    val hasDraft = previewed && (preview.content.isNotBlank() || preview.thoughts.isNotEmpty())
+                    effects.modelInterrupted(working.interruptedModelStep(hasDraft))
                 }
                 throw failure
             }

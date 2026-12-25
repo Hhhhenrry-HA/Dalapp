@@ -126,9 +126,22 @@ class GroupChatPresentationTest {
         assertEquals(later.id, scroll.target?.id)
     }
 
+    @Test fun enteringAtLatestCorrectsTheLastLineAfterMeasurement() {
+        val events = listOf(previous, second)
+        for (anchor in listOf(null, TranscriptAnchor(previous.id, 42, true), TranscriptAnchor("gone", 42, false))) {
+            val scroll = GroupScrollState()
+            scroll.enter(events, anchor)
+            val target = checkNotNull(scroll.target)
+            assertEquals(second.id, target.id)
+            assertEquals(24, target.alignmentDelta(12, 600, 600, 12, true, true))
+            scroll.settled(target, second.id, atEnd = true)
+            assertEquals(24, checkNotNull(scroll.target).alignmentDelta(-12, 600, 576, 12, true, true))
+        }
+    }
+
     @Test fun restoringAnEarlierMessageKeepsItsOffsetUntilAnExplicitJump() {
         val scroll = GroupScrollState()
-        scroll.restore(TranscriptAnchor(previous.id, offset = 88, following = false))
+        scroll.enter(listOf(previous, first, second), TranscriptAnchor(previous.id, offset = 88, following = false))
         val restored = checkNotNull(scroll.target)
         assertEquals(previous.id, restored.id)
         assertEquals(88, restored.alignmentDelta(0, 600, 480, 12, true, true))

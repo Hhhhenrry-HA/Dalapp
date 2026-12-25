@@ -415,15 +415,16 @@ fun ChatScreen(
                                         }
 
                                         MessageRole.ASSISTANT -> {
+                                            val projected = remember(activity) { DelegationActivity(activity) }
                                             AssistantBlock(
                                                 message = msg,
                                                 deliveredBody = timeline.deliveredBody(msg),
                                                 retry = retry.takeIf { msg.id == replyDraft?.id },
-                                                toolContent = {
-                                                    val projected = remember(activity) { DelegationActivity(activity) }
+                                                hasToolHistory = projected.otherTools != null,
+                                                toolContent = { historyActions ->
                                                     projected.otherTools?.let {
                                                         ToolActivityBar(it, saveImage, state.workspaceStatus?.rootPath, referenceProduct,
-                                                            pendingThought = timeline.pendingThought(msg.id))
+                                                            pendingThought = timeline.pendingThought(msg.id), historyActions = historyActions)
                                                     }
                                                     if (projected.cards.isNotEmpty() && projected.otherTools != null) Spacer(Modifier.height(8.dp))
                                                     DelegationCards(projected.cards, delegationSnapshot,
@@ -808,7 +809,8 @@ internal fun AssistantBlock(
     message: AgentMessage,
     deliveredBody: String?,
     retry: ChatRetry?,
-    toolContent: @Composable () -> Unit,
+    hasToolHistory: Boolean,
+    toolContent: @Composable ((@Composable () -> Unit)?) -> Unit,
     actions: MessageActions,
     canBranch: Boolean,
     canDelete: Boolean,
@@ -819,16 +821,22 @@ internal fun AssistantBlock(
     onTranslate: () -> Unit,
 ) {
     val effectiveText = deliveredBody ?: message.writtenText()
-    Column(modifier = Modifier.fillMaxWidth()) {
-        AssistantMessageBody(message, deliveredBody, retry, toolContent, {
-            if (!message.isStreaming) actions.toggle(message.id)
-        })
-        TranslationState(message, isTranslating)
-        MessageActionBar(actions, message, effectiveText, canBranch, canDelete, canTranslate, onTranslate) {
+    val insideHistory = hasToolHistory && message.isToolOnly && deliveredBody == null
+    val actionBar: @Composable () -> Unit = {
+        MessageActionBar(actions, message, effectiveText, canBranch, canDelete, canTranslate, onTranslate, insideHistory) {
             if (message.writtenForSpeech(owner = null, legacyDelivery = deliveredBody) != null) {
                 MessageReadAction(isSpeaking, onSpeak)
             }
         }
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        AssistantMessageBody(message, deliveredBody, retry, toolContent = {
+            toolContent(if (insideHistory) actionBar else null)
+        }, onToggleActions = {
+            if (!message.isStreaming) actions.toggle(message.id)
+        })
+        TranslationState(message, isTranslating)
+        if (!insideHistory) actionBar()
     }
 }
 

@@ -75,8 +75,9 @@ internal fun ToolActivityBar(
     workspaceRoot: String?,
     onReference: ((String) -> Unit)? = null,
     pendingThought: AgentMessage? = null,
+    historyActions: (@Composable () -> Unit)? = null,
 ) {
-    ToolHistory(activity, pendingThought)
+    ToolHistory(activity, pendingThought, historyActions)
     if (workspaceRoot != null) WorkspaceFileDeliveries(activity.steps, workspaceRoot, onReference)
     for (step in activity.steps) {
         val files = step.receipt?.attachments.orEmpty()
@@ -113,7 +114,11 @@ private fun ToolHistoryHeader(rounds: Int, expanded: Boolean, onToggle: () -> Un
 }
 
 @Composable
-internal fun ToolHistory(activity: ToolActivity, pendingThought: AgentMessage? = null) {
+internal fun ToolHistory(
+    activity: ToolActivity,
+    pendingThought: AgentMessage? = null,
+    historyActions: (@Composable () -> Unit)? = null,
+) {
     val steps = activity.steps
     val anchor = steps.first().batch.id
     var expanded by rememberSaveable(anchor) { mutableStateOf(false) }
@@ -141,6 +146,7 @@ internal fun ToolHistory(activity: ToolActivity, pendingThought: AgentMessage? =
                         StepRow(step, index > 0, index < steps.lastIndex) { selected = step }
                     }
                     if (pendingThought != null) ToolThought(pendingThought)
+                    historyActions?.invoke()
                 }
             }
         }

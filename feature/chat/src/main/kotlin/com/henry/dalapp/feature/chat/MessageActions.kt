@@ -250,13 +250,16 @@ internal fun MessageActionBar(
     canDelete: Boolean,
     canTranslate: Boolean,
     onTranslate: () -> Unit,
+    insideHistory: Boolean = false,
     extra: @Composable () -> Unit = {},
 ) {
     if (actions.editing != null || message.isStreaming) return
-    if (text.isBlank() && (canDelete || canBranch && actions.canRepeat)) {
-        DalappIconButton(Icons.Rounded.MoreHoriz, stringResource(R.string.chat_message_actions), { actions.toggle(message.id) })
+    if (!insideHistory) {
+        if (text.isBlank() && (canDelete || canBranch && actions.canRepeat)) {
+            DalappIconButton(Icons.Rounded.MoreHoriz, stringResource(R.string.chat_message_actions), { actions.toggle(message.id) })
+        }
+        if (actions.expandedId != message.id) return
     }
-    if (actions.expandedId != message.id) return
     FlowRow {
         if (text.isNotBlank()) CopyMessageAction(text, actions::close)
         if (canBranch && actions.canRepeat) {

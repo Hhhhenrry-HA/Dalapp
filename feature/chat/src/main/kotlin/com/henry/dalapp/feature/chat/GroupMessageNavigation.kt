@@ -37,8 +37,12 @@ internal class GroupScrollState : NestedScrollConnection {
         target = GroupTarget(id, if (search) GroupPosition.SEARCH else GroupPosition.OPEN)
     }
 
-    fun restore(anchor: TranscriptAnchor) {
-        if (!anchor.following) target = GroupTarget(anchor.id, GroupPosition.OPEN, anchor.offset)
+    fun enter(events: List<GroupEvent>, anchor: TranscriptAnchor?) {
+        if (anchor != null && !anchor.following && events.any { it.id == anchor.id }) {
+            target = GroupTarget(anchor.id, GroupPosition.OPEN, anchor.offset)
+        } else {
+            latest(events.last().id)
+        }
     }
 
     fun latest(id: String) { target = GroupTarget(id, GroupPosition.END) }

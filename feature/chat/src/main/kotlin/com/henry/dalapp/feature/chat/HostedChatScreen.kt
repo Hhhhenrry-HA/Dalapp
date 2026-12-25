@@ -1253,11 +1253,11 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                         val activity = timeline.rememberActivity(row, active, running, waitingId)
                         val delivered = timeline.deliveredBody(row)
 
-                        val tools: @Composable () -> Unit = {
+                        val delegation = remember(activity) { DelegationActivity(activity) }
+                        val tools: @Composable ((@Composable () -> Unit)?) -> Unit = { historyActions ->
                             if (activity != null) {
-                                val delegation = remember(activity) { DelegationActivity(activity) }
                                 for (card in delegation.cards) key(card.id) { HostedHandoff(session, card, verified, onOpenRecipient) }
-                                delegation.otherTools?.let { ToolHistory(it, timeline.pendingThought(row.id)) }
+                                delegation.otherTools?.let { ToolHistory(it, timeline.pendingThought(row.id), historyActions) }
                                 HostedFileDeliveries(activity.steps, session.manageable, onReference = if (session.editable) {
                                     { reference -> session.updateDraft(listOf(session.draft, reference).filter(String::isNotBlank).joinToString("\n")) }
                                 } else null, fetch = session::download)
@@ -1266,7 +1266,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                         }
                         if (row.role == MessageRole.ASSISTANT && row.id != toolPreview?.id) {
                             val belongs = actions.questionId != null && snap.rows.indexOf(row) > questionIndex
-                            AssistantBlock(row, delivered, null, tools, actions, canBranch = belongs,
+                            AssistantBlock(row, delivered, null, delegation.otherTools != null, tools, actions, canBranch = belongs,
                                 canDelete = canChange && !row.isStreaming, canTranslate = canChange && session.translating == null,
                                 isTranslating = session.translating == row.id, isSpeaking = speakingId == row.id,
                                 onSpeak = { if (audio != null) speech.toggleVisible(audio, personKey, row.writtenForSpeech(personKey, delivered)) {
@@ -1274,7 +1274,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                                 } }, onTranslate = { session.translate(row.id) })
                             if (row.expression == null) ChatAttachments(row.attachments)
                         } else {
-                            tools()
+                            tools(null)
                             if (delivered != null) MarkdownText(delivered)
                         }
                         if (row.id in snap.attachments || (draft?.hasAttachments == true && row.id == draft.row.id) || activity?.steps?.any { step ->

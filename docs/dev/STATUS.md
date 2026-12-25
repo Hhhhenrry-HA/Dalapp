@@ -1,10 +1,13 @@
 # 当前状态
 
-最后更新于 2026-12-25
+最后更新于 2026-12-26
 
 ## 当前交接
 
-- **v0.0.31 正式发布准备**：主人授权发布已完成的模型断线修复与私聊安全恢复，[本版说明](../releases/v0.0.31.md)。已核对本地和远端 `main` 同为 `185026e`，最新标签 `v0.0.30`，[上版正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51745125341)成功。本次仅提交运行代码、回归及对应文档；进行中的 Windows 交互评审与离线样稿、临时目录不夹带。按[正式发布约定](../../AGENTS.md#发布)推送后跟到 WebView 检查、全量测试通过且签名构建开始，不本机构建、运行测试、上机、请求真实模型或部署 VPS。下列未发布和静态检查记录为本次提交前状态，实际云端结果以本次运行记录为准。
+- **v0.0.32 正式发布**：主人授权发布[三项聊天界面修正](../releases/v0.0.32.md)，见[决策 #200](DECISIONS.md#200-工具卡操作与进群定位2026-12-25)。提交前本地与远端 `main` 同为 `fb72c28`，[v0.0.31 已上架](https://github.com/Hhhhenrry-HA/Dalapp/releases/tag/v0.0.31)。本次不夹带 Windows 评审与临时文件；按[正式发布约定](../../AGENTS.md#发布)跟到云端检查完成、签名 APK 开始构建。
+  - 已补[进群定位回归](../../feature/chat/src/test/kotlin/com/henry/dalapp/feature/chat/GroupChatPresentationTest.kt)并做 Kotlin 语法和差异检查。未在本机构建、运行测试或上机。待真机验证：手机和 VPS 连续使用工具后成功答复，工具卡收起无多余操作；首次和再次进群核对末行、长消息、主动上翻和搜索；检查自设头像及无照片时的占位和复制位置。
+
+以下为 v0.0.31 发布前的历史交接：[正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51798403841)。
 
 - **未发布：修复手机独立代理下明文 HTTP 的连接复用，以及模型断线误报工具结果不明。** 见[决策 #197](DECISIONS.md#197-模型断线与工具回执分开处理2026-12-25)。已补[网关连接与工具回执](../../core/runtime/src/test/kotlin/com/henry/dalapp/agent/ModelRetryTest.kt)、[传输故障分类](../../core/llm/src/test/kotlin/com/henry/dalapp/agent/ProviderFailureTest.kt)和 [VPS 恢复与核对](../../server/src/test/kotlin/com/henry/dalapp/server/ServerEngineTest.kt)回归用例。
   - **静态检查**：工作区 24 份变更 Kotlin 文件通过 PSI 语法解析，31 份变更文本通过严格 UTF-8 检查，1 份 XML 可解析，`git diff --check HEAD` 通过。未做类型检查、编译、运行测试、上机、请求真实模型、部署或推送。

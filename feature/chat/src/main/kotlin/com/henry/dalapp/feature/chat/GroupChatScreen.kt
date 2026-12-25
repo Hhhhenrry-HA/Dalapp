@@ -152,7 +152,7 @@ fun GroupChatScreen(
     }
     val value = draft.value
     val scroll = remember(thread.id, events.first().id) {
-        GroupScrollState().apply { groups.readingPositions.anchor(thread.id)?.let(::restore) }
+        GroupScrollState().apply { enter(events, groups.readingPositions.anchor(thread.id)) }
     }
     val recipients = if (value.everyone) memberIds else value.mentions.filter { it in memberIds }
     val currentMembers = remember(candidates) { candidates.associate { it.member.id to it.member } }
@@ -236,7 +236,8 @@ fun GroupChatScreen(
                     groups.updateDraft(draft) { it.mention(member) }
                     editorFocus.requestFocus()
                 }
-                if (unread.isNotEmpty() || list.canScrollForward) FilledTonalButton(
+                val aligningLatest = scroll.target?.let { it.alignBottom && it.id == events.last().id } == true
+                if (unread.isNotEmpty() || list.canScrollForward && !aligningLatest) FilledTonalButton(
                     onClick = {
                         val firstUnread = unread.firstOrNull()
                         if (firstUnread != null) scroll.open(events[firstUnread].id)
@@ -407,23 +408,30 @@ private fun GroupTranscript(
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = if (isOwner) Alignment.End else Alignment.Start) {
                     val sender = event.sender
                     val roster = rosters.getValue(event.id)
-                    val attribution = sender?.approvalLabel(roster) ?: owner
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        val canTarget = sender != null && sender.id in memberIds
-                        val name = if (sender != null && canTarget) Modifier.clickable(
-                            enabled = canMention, onClickLabel = stringResource(R.string.group_mention),
-                        ) { onMention(sender.id) } else Modifier
-                        Row(name.weight(1f, fill = false).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            ChatAvatar(sender?.id ?: "self", sender?.name ?: owner, Modifier.size(28.dp))
-                            Text(attribution, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                color = if (canTarget && canMention) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-                            if (canTarget) Icon(Icons.Rounded.AlternateEmail, null, Modifier.size(16.dp))
-                        }
-                        if (event.text.isNotBlank()) CopyMessageAction(event.text)
-                        event.writtenForSpeech()?.let { line ->
-                            MessageReadAction(speakingId == line.id) { onSpeak(line) }
+                        if (sender == null) {
+                            if (event.text.isNotBlank()) CopyMessageAction(event.text)
+                            val self = stringResource(R.string.chat_self_name)
+                            Box(Modifier.padding(vertical = 8.dp).semantics { contentDescription = self }) {
+                                ChatAvatar("self", self, Modifier.size(32.dp))
+                            }
+                        } else {
+                            val canTarget = sender.id in memberIds
+                            val name = if (canTarget) Modifier.clickable(
+                                enabled = canMention, onClickLabel = stringResource(R.string.group_mention),
+                            ) { onMention(sender.id) } else Modifier
+                            Row(name.weight(1f, fill = false).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                ChatAvatar(sender.id, sender.name, Modifier.size(28.dp))
+                                Text(sender.approvalLabel(roster), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    color = if (canTarget && canMention) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                                if (canTarget) Icon(Icons.Rounded.AlternateEmail, null, Modifier.size(16.dp))
+                            }
+                            if (event.text.isNotBlank()) CopyMessageAction(event.text)
+                            event.writtenForSpeech()?.let { line ->
+                                MessageReadAction(speakingId == line.id) { onSpeak(line) }
+                            }
                         }
                     }
                     quotes[event.id]?.let { target ->

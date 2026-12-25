@@ -98,9 +98,14 @@ class BackupCodecTest {
                 mapOf(question.id to listOf(ReplyVersion("revision", rows, interrupted))))))
 
         DalappBackupCodec.validate(withVersion(listOf(snapshot, answer)))
-        DalappBackupCodec.validate(withVersion(listOf(snapshot), interrupted = true))
+        // Editing an unanswered question archives its earlier wording, even after successful replacement.
+        for (interrupted in listOf(false, true)) {
+            val wordingOnly = withVersion(listOf(snapshot), interrupted)
+            val restored = DalappBackupCodec.read(ByteArrayInputStream(encode(wordingOnly)))
+            assertEquals(wordingOnly.conversations.single().replyVersions, restored.conversations.single().replyVersions)
+        }
         for (rows in listOf(listOf(answer, snapshot), listOf(snapshot.copy(id = question.id), answer),
-            listOf(snapshot.copy(attachments = question.attachments), answer), listOf(snapshot))) {
+            listOf(snapshot.copy(attachments = question.attachments), answer), listOf(snapshot, snapshot.copy(id = "extra"), answer))) {
             assertTrue(runCatching { DalappBackupCodec.validate(withVersion(rows)) }.exceptionOrNull() is BackupFormatException)
         }
     }

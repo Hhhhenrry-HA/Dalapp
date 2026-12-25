@@ -6,6 +6,7 @@ import com.henry.dalapp.agent.PreviewKind
 import com.henry.dalapp.agent.ReplyKind
 import com.henry.dalapp.agent.ReplyLayout
 import com.henry.dalapp.agent.ReplyPart
+import com.henry.dalapp.agent.ReplyRecovery
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostAttachmentRef
 import com.henry.dalapp.host.HostReply
@@ -33,7 +34,7 @@ class ServerChatHistoryTest {
     private fun question(text: String) = AgentMessage(role = MessageRole.USER, content = text)
     private fun response(text: String) = AgentMessage(role = MessageRole.ASSISTANT, content = text)
     private fun exchange(requests: ServerHistoryRequests, owner: HostAssistant, req: HostRequest) =
-        requests.request(owner, req, "change-token", launch = { _, _ -> error("Unexpected model admission") }, changed = {})
+        requests.request(owner, req, "change-token", launch = { _, _, _ -> error("Unexpected model admission") }, changed = {})
 
     @Test fun `search and locate address only the assistant main journal, including literals and Unicode`() {
         ServerStore(folder.newFolder().toPath()).use { store ->
@@ -95,6 +96,35 @@ class ServerChatHistoryTest {
         }
     }
 
+    @Test fun onlyASettledReplacementCanDisplaceTheOriginalAnswer() {
+        for (case in com.henry.dalapp.parity.Replacement.entries) ServerStore(folder.newFolder().toPath()).use { store ->
+            val owner = owner(store).id
+            val input = question("Question")
+            val original = response("Original")
+            val first = HostRun(id(), RUNNING)
+            store.begin(owner, input, first)
+            store.publish(owner, first.copy(status = SUCCEEDED), listOf(original), finished = true)
+            val retry = HostRun(id(), RUNNING)
+            val epoch = store.readHistory { historyEpoch(owner) }
+            store.begin(owner, input, retry, history = HistoryOperation(HostHistoryActions.REGENERATE, input.id, epoch, original.id))
+            val draft = case.draft()
+            store.publish(owner, retry, draft)
+            assertEquals(original, store.history(owner).last())
+            if (!case.stopped) {
+                val result = runCatching { store.finishRun(owner, retry, SUCCEEDED, "") }
+                if (case.promotes) result.getOrThrow()
+                else assertTrue(result.exceptionOrNull() is com.henry.dalapp.agent.IncompleteToolWork)
+            }
+            if (!case.promotes) store.finishRun(owner, retry, if (case.stopped) STOPPED else ServerEngine.INTERRUPTED, "")
+            val expected = if (case.promotes) draft else listOf(original)
+            assertEquals(listOf(input) + expected, store.history(owner))
+            val version = store.readHistory { historyVersions(owner, input.id, Long.MAX_VALUE) }.single()
+            assertEquals(!case.promotes, version.interrupted)
+            val archived = store.history(owner, versionJournal(version.id)).filterNot { it.role == MessageRole.NOTICE }
+            assertEquals(if (case.promotes) listOf(original) else draft, archived)
+        }
+    }
+
     @Test fun `regeneration preserves old answer and media until success and keeps failed tries read-only`() {
         ServerStore(folder.newFolder().toPath()).use { store ->
             val owner = owner(store)
@@ -114,6 +144,7 @@ class ServerChatHistoryTest {
             val failed = HostRun(id(), RUNNING)
             store.begin(owner.id, question, failed, history = operation)
             assertEquals(listOf(question.id), store.regenerationHistory(owner.id, failed.id)!!.map { it.id })
+            assertEquals(question.content, requests.metadata(activeRun = failed.id).draftQuestion)
             val partial = response("Incomplete")
             store.publish(owner.id, failed.copy(status = STOPPED), listOf(partial), finished = true)
             assertEquals(epoch, requests.metadata().epoch)
@@ -196,7 +227,183 @@ class ServerChatHistoryTest {
         }
     }
 
-    @Test fun `edit resubmits with independently owned original attachments and retries only once`() {
+    @Test fun `stopped bare question can be redone with no empty old version`() {
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            val owner = owner(store)
+            val requests = ServerHistoryRequests(owner.id, store)
+            val question = question("Still unanswered")
+            val first = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, first)
+            store.finishRun(owner.id, first, STOPPED, "")
+            val start = requests.metadata()
+            assertEquals(listOf(question), store.history(owner.id))
+            assertEquals(question.id, start.replaceableQuestion)
+            val retry = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, retry, history = HistoryOperation(HostHistoryActions.REGENERATE,
+                question.id, start.epoch, start.tail))
+            val answer = response("Done")
+            store.publish(owner.id, retry.copy(status = SUCCEEDED), listOf(answer), finished = true)
+            assertEquals(listOf(question, answer), store.history(owner.id))
+            assertTrue(requests.metadata().versionQuestions.isEmpty())
+        }
+    }
+
+    @Test fun `continue replaces the consumed prefix even when the model keeps its id`() {
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            val owner = owner(store)
+            val requests = ServerHistoryRequests(owner.id, store)
+            val question = question("Continue")
+            val first = HostRun(id(), RUNNING)
+            val prefix = response("Half")
+            val call = com.henry.dalapp.agent.ToolCall("lookup", "weather", "{}")
+            val batch = response("").copy(toolCalls = listOf(call))
+            val receipt = AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name,
+                toolStatus = com.henry.dalapp.agent.ToolOutcomeStatus.SUCCEEDED, content = "Sunny")
+            val prior = listOf(question, batch, receipt)
+            val recovery = ReplyRecovery(receipts = 1, hasPrefix = true)
+            store.begin(owner.id, question, first)
+            store.publish(owner.id, first, listOf(batch, receipt))
+            store.finishRun(owner.id, first, STOPPED, "", draft = prefix, recovery = recovery)
+            val start = requests.metadata()
+            assertEquals(question.id, start.continuableQuestion)
+            assertFalse(store.history(owner.id).last().isError)
+            val request = HostRequest(HostHistoryActions.CONTINUE, runId = id(), modelId = owner.modelId,
+                history = HostHistoryRequest(messageId = question.id, epoch = start.epoch, expectedTail = start.tail))
+            val answer = prefix.copy(content = "Half and the rest")
+            assertTrue(requests.request(owner, request, "token", launch = { input, op, resume ->
+                assertEquals(prefix, resume!!.prefix)
+                assertEquals(prior, resume.history)
+                val active = HostRun(request.runId, RUNNING)
+                store.begin(owner.id, input, active, history = op, continuation = resume)
+                assertEquals(prior, store.history(owner.id))
+                store.publish(owner.id, active, listOf(answer))
+                store.finishRun(owner.id, active, SUCCEEDED, "")
+                HostReply(true, run = active)
+            }, changed = {}).ok)
+            assertEquals(prior + answer, store.history(owner.id))
+            assertNull(requests.metadata().continuableQuestion)
+            assertTrue(exchange(requests, owner, request).ok)
+            assertEquals("STALE", exchange(requests, owner, request.copy(runId = id())).error)
+        }
+    }
+
+    @Test fun `replacement rewinds a mid-turn summary without reusing the prior answer`() {
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            val owner = owner(store)
+            val prior = question("Prior")
+            val first = HostRun(id(), RUNNING)
+            store.begin(owner.id, prior, first)
+            store.publish(owner.id, first.copy(status = SUCCEEDED), listOf(response("Prior answer")), finished = true)
+            val input = question("Original")
+            val second = HostRun(id(), RUNNING)
+            store.begin(owner.id, input, second)
+            val before = com.henry.dalapp.agent.PrefixSummary("Prior context", 2)
+            val checkpoint = AgentMessage(role = MessageRole.CHECKPOINT, content = "Includes original",
+                compaction = com.henry.dalapp.agent.CompactionRecord(100, 30, 2, turnStart = before))
+            val previous = response("Current answer")
+            store.publish(owner.id, second.copy(status = SUCCEEDED), listOf(checkpoint, previous), finished = true)
+            val original = store.history(owner.id)
+            val edit = HostRun(id(), RUNNING)
+            val edited = input.copy(content = "Edited")
+            store.begin(owner.id, edited, edit, history = HistoryOperation(HostHistoryActions.RESUBMIT, input.id,
+                ServerHistoryRequests(owner.id, store).metadata().epoch, previous.id))
+            val candidate = checkNotNull(store.regenerationHistory(owner.id, edit.id))
+            assertEquals(listOf(before.content, edited.content), com.henry.dalapp.agent.HistoryProjector.activeSlice(candidate).map { it.content })
+            assertEquals(original, store.history(owner.id))
+            val answer = response("New answer")
+            store.publish(owner.id, edit.copy(status = SUCCEEDED), listOf(answer), finished = true)
+            assertEquals(candidate + answer, store.history(owner.id))
+        }
+    }
+
+    @Test fun `continue interrupted edit uses candidate question without replacing the old main line until success`() {
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            val owner = owner(store)
+            val requests = ServerHistoryRequests(owner.id, store)
+            val question = question("Original")
+            val previous = response("Original answer")
+            val initial = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, initial)
+            store.publish(owner.id, initial.copy(status = SUCCEEDED), listOf(previous), finished = true)
+            val start = requests.metadata()
+            val edited = question.copy(content = "Candidate")
+            val edit = HostRun(id(), RUNNING)
+            store.begin(owner.id, edited, edit, history = HistoryOperation(HostHistoryActions.RESUBMIT, question.id, start.epoch, start.tail))
+            val prefix = response("Candidate prefix")
+            store.finishRun(owner.id, edit, STOPPED, "", draft = prefix, recovery = ReplyRecovery(receipts = 0, hasPrefix = true))
+            val stopped = requests.metadata()
+            assertEquals(start.tail, stopped.tail)
+            assertEquals(start.epoch, stopped.epoch)
+            assertEquals(listOf(question, previous), store.history(owner.id))
+            assertEquals(edit.id, stopped.continuationVersion)
+            assertEquals(edited.content, store.history(owner.id, versionJournal(edit.id)).first().content)
+            val request = HostRequest(HostHistoryActions.CONTINUE, runId = id(), modelId = owner.modelId,
+                history = HostHistoryRequest(messageId = question.id, epoch = stopped.epoch, expectedTail = stopped.tail, versionId = edit.id))
+            val answer = prefix.copy(content = "Candidate complete")
+            assertTrue(requests.request(owner, request, "token", launch = { input, op, resume ->
+                assertEquals(listOf(edited), resume!!.history)
+                assertEquals(prefix, resume.prefix)
+                val active = HostRun(request.runId, RUNNING)
+                store.begin(owner.id, input, active, history = op, continuation = resume)
+                assertEquals(listOf(question, previous), store.history(owner.id))
+                store.publish(owner.id, active, listOf(answer))
+                store.finishRun(owner.id, active, SUCCEEDED, "")
+                HostReply(true, run = active)
+            }, changed = {}).ok)
+            assertEquals(listOf(edited, answer), store.history(owner.id))
+            assertNull(requests.metadata().continuationVersion)
+            assertTrue(exchange(requests, owner, request).ok)
+            assertEquals("INVALID", exchange(requests, owner, request.copy(history = request.history!!.copy(versionId = id()))).error)
+        }
+    }
+
+    @Test fun `unconfirmed candidate blocks old main recovery and exposes the review marker`() {
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            val owner = owner(store)
+            val requests = ServerHistoryRequests(owner.id, store)
+            val question = question("Question")
+            val first = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, first)
+            store.finishRun(owner.id, first, STOPPED, "", draft = response("Partial"),
+                recovery = ReplyRecovery(receipts = 0, hasPrefix = true))
+            val start = requests.metadata()
+            assertEquals(question.id, start.continuableQuestion)
+            val retry = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, retry, history = HistoryOperation(HostHistoryActions.REGENERATE,
+                question.id, start.epoch, start.tail))
+            store.finishRun(owner.id, retry, ServerEngine.INTERRUPTED, "", requiresReview = true)
+            val finished = requests.metadata()
+            assertEquals(start.tail, finished.tail)
+            assertEquals(start.epoch, finished.epoch)
+            assertNull(finished.continuableQuestion)
+            assertTrue(finished.candidateNotice!!.requiresReview)
+            assertTrue(finished.hasToolActivity)
+        }
+    }
+
+    @Test fun `compaction failure is stored once and does not create an empty previous reply`() {
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            val owner = owner(store)
+            val requests = ServerHistoryRequests(owner.id, store)
+            val question = question("Question")
+            val initial = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, initial)
+            val checkpoint = AgentMessage(role = MessageRole.CHECKPOINT,
+                compaction = com.henry.dalapp.agent.CompactionRecord(3, 3, 0, error = "Failure"))
+            store.finishRun(owner.id, initial, ServerEngine.FAILED, "Failure", failedCheckpoint = checkpoint)
+            assertEquals(listOf(question, checkpoint), store.history(owner.id))
+            val start = requests.metadata()
+            val retry = HostRun(id(), RUNNING)
+            store.begin(owner.id, question, retry, history = HistoryOperation(HostHistoryActions.REGENERATE,
+                question.id, start.epoch, start.tail))
+            val answer = response("Answer")
+            store.publish(owner.id, retry.copy(status = SUCCEEDED), listOf(answer), finished = true)
+            assertEquals(listOf(question, answer), store.history(owner.id))
+            assertTrue(requests.metadata().versionQuestions.isEmpty())
+        }
+    }
+
+    @Test fun `successful edit replaces question in place and preserves its attachment identity`() {
         ServerStore(folder.newFolder().toPath()).use { store ->
             val owner = owner(store)
             val requests = ServerHistoryRequests(owner.id, store)
@@ -209,23 +416,34 @@ class ServerChatHistoryTest {
                 HostUpload(ref, data = encoder.encodeToString(bytes)))!!.complete)
             val original = question("Original").copy(attachments = listOf(ref.attachment()))
             store.begin(owner.id, original, originalRun, incoming = listOf(ref))
-            store.publish(owner.id, originalRun.copy(status = SUCCEEDED), listOf(response("Answer")), finished = true)
+            val originalAnswer = response("Answer")
+            store.publish(owner.id, originalRun.copy(status = SUCCEEDED), listOf(originalAnswer), finished = true)
+            val start = requests.metadata()
             val edit = HostRequest(HostHistoryActions.RESUBMIT, runId = id(), text = "Edited", modelId = owner.modelId,
-                history = HostHistoryRequest(messageId = original.id, epoch = requests.metadata().epoch))
-            assertTrue(requests.request(owner, edit, "token", launch = { input, operation ->
+                history = HostHistoryRequest(messageId = original.id, epoch = start.epoch, expectedTail = start.tail))
+            val missingTail = edit.copy(history = checkNotNull(edit.history).copy(expectedTail = ""))
+            assertEquals("INVALID", exchange(requests, owner, missingTail).error)
+            assertTrue(requests.request(owner, edit, "token", launch = { input, operation, continuation ->
+                assertNull(continuation)
                 val running = HostRun(edit.runId, RUNNING)
                 store.begin(owner.id, input, running, history = operation)
-                store.publish(owner.id, running.copy(status = SUCCEEDED), finished = true)
+                assertEquals(listOf(original, originalAnswer), store.history(owner.id))
+                assertEquals(listOf(original.copy(content = "Edited")), store.regenerationHistory(owner.id, running.id))
+                store.publish(owner.id, running.copy(status = SUCCEEDED), listOf(response("Edited answer")), finished = true)
                 HostReply(true, run = running)
             }, changed = {}).ok)
             assertTrue(exchange(requests, owner, edit).ok)
+            assertEquals("INVALID", exchange(requests, owner, missingTail).error)
             assertEquals("INVALID", exchange(requests, owner, edit.copy(text = "Changed retry")).error)
-            val replacement = store.history(owner.id).last()
-            assertEquals("Edited", replacement.content)
-            assertNotEquals(original.id, replacement.id)
-            val copied = replacement.attachments.single()
-            assertNotEquals(ref.id, copied.id)
-            assertArrayEquals(bytes, store.readGeneratedMedia(owner.id, copied))
+            val replacement = store.history(owner.id).single { it.role == MessageRole.USER }
+            assertEquals(original.copy(content = "Edited"), replacement)
+            assertArrayEquals(bytes, store.readGeneratedMedia(owner.id, ref.attachment()))
+            val version = store.readHistory { historyVersions(owner.id, original.id, Long.MAX_VALUE) }.single()
+            val archived = store.history(owner.id, versionJournal(version.id))
+            assertEquals(MessageRole.USER, archived.first().role)
+            assertEquals(original.content, archived.first().content)
+            assertTrue(archived.first().attachments.isEmpty())
+            assertEquals(originalAnswer, archived.last())
             val delete = HostRequest(HostHistoryActions.DELETE, runId = id(),
                 history = HostHistoryRequest(messageId = original.id, epoch = requests.metadata().epoch))
             val receipt = delete.copy(action = HostHistoryActions.DELETE_RECEIPT)
@@ -233,9 +451,9 @@ class ServerChatHistoryTest {
             assertTrue(exchange(requests, owner, delete).ok)
             assertTrue(exchange(requests, owner, receipt).ok)
             assertEquals("NOT_FOUND", exchange(requests, owner, receipt.copy(runId = id())).error)
-            assertEquals("INVALID", exchange(requests, owner, receipt.copy(history = delete.history!!.copy(messageId = replacement.id))).error)
+            assertEquals("INVALID", exchange(requests, owner, receipt.copy(history = delete.history!!.copy(messageId = originalAnswer.id))).error)
             assertNull(store.generatedMediaChunk(owner.id, HostFileRequest(attachmentId = ref.id)))
-            assertArrayEquals(bytes, store.readGeneratedMedia(owner.id, copied))
+            assertTrue(store.history(owner.id, versionJournal(version.id)).isEmpty())
         }
     }
 }

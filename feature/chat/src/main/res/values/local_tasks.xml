@@ -113,6 +113,8 @@
     <string name="local_tasks_approval">审批模式</string>
     <string name="local_tasks_approval_ask">需要时询问</string>
     <string name="local_tasks_approval_auto">自动执行</string>
+    <string name="local_tasks_approval_changed">计划权限不能高于好友当前权限。请编辑任务，选择“需要时询问”。</string>
+    <string name="local_tasks_reconfirm">请核对执行设置，再恢复计划或单独执行一次。</string>
     <string name="local_tasks_notice">通知</string>
     <string name="local_tasks_notice_all">结果与异常</string>
     <string name="local_tasks_notice_errors">仅异常</string>

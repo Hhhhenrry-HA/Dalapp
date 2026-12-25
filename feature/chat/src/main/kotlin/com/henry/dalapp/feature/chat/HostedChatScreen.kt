@@ -46,6 +46,8 @@ import com.henry.dalapp.host.HOST_CONTEXT_ACTION
 import com.henry.dalapp.host.HOST_COMPACT_ACTION
 import com.henry.dalapp.host.effectiveReasoning
 import com.henry.dalapp.host.HostAssistant
+import com.henry.dalapp.host.HostHandoffRef
+import com.henry.dalapp.host.isHandoffImage
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostedId
@@ -163,6 +165,7 @@ private data class HostedTranscript(val rows: List<AgentMessage>, val attachment
 
 private enum class HostedDialog { MODEL, TASKS, DELETE, RELEASE }
 private enum class HostedCommand(val wire: String) {
+    CONTINUE(HostHistoryActions.CONTINUE),
     COMPACT(HOST_COMPACT_ACTION), RESUBMIT(HostHistoryActions.RESUBMIT), REGENERATE(HostHistoryActions.REGENERATE), REMOVE(HostHistoryActions.DELETE),
     CLEAR(HostHistoryActions.CLEAR), CANCEL("cancelContinuations"), SEND("send"), APPROVE("approve"), STOP("stop"), UPDATE("update"), DELETE("delete");
 
@@ -171,7 +174,10 @@ private enum class HostedCommand(val wire: String) {
 
 private data class HostedPersona(val name: String, val identity: String, val soul: String)
 private fun HostAssistant.persona() = HostedPersona(name, identity, soul)
-private data class HostedPending(val command: HostedCommand, val req: HostRequest, val stopping: Boolean = false, val releasable: Boolean = false)
+private data class HostedPending(
+    val command: HostedCommand, val req: HostRequest, val stopping: Boolean = false, val releasable: Boolean = false,
+    val onAccepted: (() -> Unit)? = null,
+)
 
 /** Chat writes are user actions. The subscription reads state; device refresh delegates authorized sync to HostFleet. */
 internal fun isStaleApprovalSnapshot(expected: Pair<String, String>?, active: HostRun?): Boolean =
@@ -182,7 +188,7 @@ private class HostedSession(
     private val onRetired: (HostedSession) -> Unit,
 ) {
     private var readJob: Job? = null
-    private var trackedRun: HostedPending? = null
+    private var trackedRun by mutableStateOf<HostedPending?>(null)
     private var finishedOperation by mutableStateOf<Pair<HostedPending, HostRun>?>(null)
     val operationResult: HostRun? get() {
         val (operation, result) = finishedOperation ?: return null
@@ -195,6 +201,19 @@ private class HostedSession(
     private var rosterNeeded = true
     private var dialogBeforeRelease: HostedDialog? = null
     val positions = ChatReadingPositions()
+    val issueDismissals = ChatIssueDismissals()
+    private var hiddenConnectionIssue by mutableStateOf<Int?>(null)
+    private val visibleConnectionIssue get() = connectionIssue?.takeUnless { it == hiddenConnectionIssue }
+    val visibleIssue get() = visibleConnectionIssue ?: actionIssue ?: R.string.hosted_chat_earlier_failed.takeIf { earlierFailed }
+
+    fun dismissIssue() {
+        when {
+            visibleConnectionIssue != null -> hiddenConnectionIssue = connectionIssue
+            actionIssue != null -> actionIssue = null
+            earlierFailed -> earlierFailed = false
+            else -> finishedOperation = null
+        }
+    }
     var pages by mutableStateOf(HostedChatPages())
         private set
     val assistant get() = pages.head?.assistant
@@ -301,7 +320,14 @@ private class HostedSession(
 
     private fun rpc(action: String) = HostRequest(action, serverId = key.serverId, assistantId = key.assistantId)
     private suspend fun HostRequest.exchange() = fleet.request(key.sshId, this)
-    suspend fun handoff(id: String) = checkNotNull(rpc("handoff").copy(runId = id).exchange().run?.takeIf { it.id == id })
+    suspend fun handoff(ref: HostHandoffRef) = rpc("handoff").copy(runId = ref.runId, handoff = ref).exchange().also {
+        check(!deleted && it.run?.id == ref.runId && it.handoffImages.all { image -> image.isHandoffImage() })
+    }
+
+    suspend fun handoffImage(ref: HostHandoffRef, image: MessageAttachment): java.io.File {
+        check(!deleted)
+        return fleet.mediaFile(key.sshId, key.serverId, key.assistantId, image, ref).also { check(!deleted) }
+    }
     val tasks = HostedTaskState(scope) { it.copy(serverId = key.serverId, assistantId = key.assistantId).exchange() }
 
     suspend fun mediaFile(attachment: com.henry.dalapp.agent.MessageAttachment): java.io.File {
@@ -392,9 +418,10 @@ private class HostedSession(
                 pages = next
                 needsLatest = false
                 connectionIssue = null
+                hiddenConnectionIssue = null
                 verified = true
                 if (waiting != null && pending === waiting) reconcile(waiting, outcome, confirmed)
-                if (confirmed.active != null && finishedOperation?.first?.command == HostedCommand.REGENERATE) {
+                if (confirmed.active != null && finishedOperation?.first?.command != HostedCommand.COMPACT) {
                     finishedOperation = null
                 }
                 val tracked = trackedRun
@@ -456,7 +483,7 @@ private class HostedSession(
         val resolved = when (item.command) {
             HostedCommand.CANCEL -> assistant.pendingContinuations == 0
             HostedCommand.REMOVE, HostedCommand.CLEAR -> outcome?.removed == true
-            HostedCommand.COMPACT, HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.SEND -> exactRun != null || current != null
+            HostedCommand.COMPACT, HostedCommand.CONTINUE, HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.SEND -> exactRun != null || current != null
             HostedCommand.APPROVE -> current == null || (current.status != APPROVAL || current.approvalId != item.req.approvalId)
             HostedCommand.STOP -> current == null || exactRun?.let { it.status in finishedStatuses } == true
             HostedCommand.UPDATE -> matches(assistant, item.req)
@@ -466,7 +493,7 @@ private class HostedSession(
         else {
             val checked = when (item.command) {
                 HostedCommand.REMOVE, HostedCommand.CLEAR -> outcome?.missing == true
-                HostedCommand.COMPACT, HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.SEND -> outcome?.missing == true
+                HostedCommand.COMPACT, HostedCommand.CONTINUE, HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.SEND -> outcome?.missing == true
                 HostedCommand.APPROVE, HostedCommand.STOP -> exactRun != null || outcome?.missing == true
                 HostedCommand.CANCEL, HostedCommand.UPDATE, HostedCommand.DELETE -> true
             }
@@ -630,20 +657,29 @@ private class HostedSession(
         }
     }
 
-    private var afterResubmit: (() -> Unit)? = null
-    fun mutate(command: HostedCommand, id: String, text: String = "", close: (() -> Unit)? = null) {
+    fun repeatReply(id: String, tail: String, editedText: String?, resume: Boolean, accepted: () -> Unit) {
+        val a = assistant ?: return
+        if (!manageable || pages.epoch.isEmpty() || pages.hasLater || pages.tail != tail || pages.replaceableQuestion != id ||
+            resume && (pages.continuableQuestion != id || editedText != null)) return
+        val command = when {
+            resume -> HostedCommand.CONTINUE
+            editedText != null -> HostedCommand.RESUBMIT
+            else -> HostedCommand.REGENERATE
+        }
+        val model = currentModel(a.modelId) ?: run { actionIssue = R.string.hosted_chat_model_missing; return }
+        val request = rpc(command.wire).copy(runId = UUID.randomUUID().toString(), text = editedText.orEmpty(),
+            history = HostHistoryRequest(messageId = id, epoch = pages.epoch, expectedTail = tail,
+                versionId = if (resume) pages.continuationVersion.orEmpty() else ""),
+            modelId = a.modelId, mode = a.mode, modelGrant = model.grant)
+        submit(command, request, onAccepted = accepted) { it == a }
+    }
+
+    fun removeMessage(id: String) {
         val a = assistant ?: return
         if (!manageable || pages.epoch.isEmpty()) return
-        val request = rpc(command.wire).copy(runId = UUID.randomUUID().toString(),
-            history = HostHistoryRequest(messageId = id, epoch = pages.epoch,
-                expectedTail = if (command == HostedCommand.REGENERATE) pages.history.last().row.id else ""))
-        if (command == HostedCommand.REMOVE) {
-            submit(command, request) { it == a }
-        } else {
-            val model = currentModel(a.modelId) ?: run { actionIssue = R.string.hosted_chat_model_missing; return }
-            afterResubmit = close
-            submit(command, request.copy(text = text, modelId = a.modelId, mode = a.mode, modelGrant = model.grant)) { it == a }
-        }
+        val request = rpc(HostedCommand.REMOVE.wire).copy(runId = UUID.randomUUID().toString(),
+            history = HostHistoryRequest(messageId = id, epoch = pages.epoch))
+        submit(HostedCommand.REMOVE, request) { it == a }
     }
 
     fun clearHistory(epoch: String, expectedTail: String) {
@@ -703,9 +739,9 @@ private class HostedSession(
         return device.models(fleet.profiles.value).singleOrNull { it.id == id }
     }
 
-    private fun submit(command: HostedCommand, req: HostRequest, applies: (HostAssistant) -> Boolean) {
+    private fun submit(command: HostedCommand, req: HostRequest, onAccepted: (() -> Unit)? = null, applies: (HostAssistant) -> Boolean) {
         if (!actionable || assistant?.let(applies) != true) return
-        if (command in setOf(HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.SEND)) positions.openLatest = key.assistantId
+        if (command == HostedCommand.SEND) positions.openLatest = key.assistantId
         val approval = command == HostedCommand.APPROVE
         val approvalRun = if (approval) checkNotNull(assistant?.active) else null
         if (approval) approvalInFlight = true else {
@@ -715,7 +751,7 @@ private class HostedSession(
         }
         actionIssue = null
         finishedOperation = null
-        var item = HostedPending(command, req)
+        var item = HostedPending(command, req, onAccepted = onAccepted)
         scope.launch {
             if (command == HostedCommand.SEND) {
                 try {
@@ -753,7 +789,7 @@ private class HostedSession(
                 }
                 val reply = if (approvalRun != null) fleet.approve(key.sshId, item.req, approvalRun) else item.req.exchange()
                 when (command) {
-                    HostedCommand.COMPACT, HostedCommand.REGENERATE, HostedCommand.RESUBMIT, HostedCommand.SEND -> {
+                    HostedCommand.COMPACT, HostedCommand.CONTINUE, HostedCommand.REGENERATE, HostedCommand.RESUBMIT, HostedCommand.SEND -> {
                         check(reply.run?.id == req.runId)
                         accept(item)
                     }
@@ -847,8 +883,13 @@ private class HostedSession(
                 finishedOperation = null
                 retryUpload = null
             }
-            HostedCommand.COMPACT, HostedCommand.REGENERATE -> trackedRun = item
-            HostedCommand.RESUBMIT -> { afterResubmit?.invoke(); afterResubmit = null }
+            HostedCommand.COMPACT -> trackedRun = item
+            HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.CONTINUE -> {
+                if (item.command == HostedCommand.CONTINUE && item.req.history?.versionId.isNullOrEmpty()) needsLatest = true
+                else trackedRun = item.copy(onAccepted = null)
+                positions.openLatest = key.assistantId
+                item.onAccepted?.invoke()
+            }
             HostedCommand.SEND -> outbox.resolve(item.req.runId, true)
             HostedCommand.UPDATE -> { closeAfterUpdate(); rosterNeeded = true }
             else -> Unit
@@ -913,9 +954,25 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
     val assistant = session.assistant
     val recording = speech.inputInProgress()
     val visibleDraft = pages.visibleDraft(verified = session.verified && session.pending?.stopping != true)
-    val snap = remember(pages.history) {
-        HostedTranscript(pages.history.map { it.row }, pages.history.filter { it.hasAttachments }.mapTo(mutableSetOf()) { it.row.id })
+    val snap = remember(pages.history, pages.draftQuestion, pages.replaceableQuestion, pages.hasLater) {
+        val questionId = pages.replaceableQuestion?.takeIf { pages.draftQuestion != null }
+        val index = pages.history.indexOfLast { it.row.id == questionId }
+        val history = when {
+            questionId == null || pages.hasLater -> pages.history
+            index < 0 -> emptyList() // The visible tail is entirely part of the answer being replaced.
+            else -> pages.history.take(index + 1)
+        }
+        val rows = history.map { (row, _) ->
+            val text = pages.draftQuestion
+            if (row.id == questionId && text != null) row.copy(content = text, translation = null) else row
+        }
+        HostedTranscript(rows, history.filter { it.hasAttachments }.mapTo(mutableSetOf()) { it.row.id })
     }
+    val canChange = session.manageable && pages.epoch.isNotEmpty() && !pages.hasLater
+    val actions = rememberMessageActions(session, snap.rows, pages.replaceableQuestion, canChange,
+        canResume = pages.continuableQuestion != null && pages.continuableQuestion == pages.replaceableQuestion,
+        expectedTail = pages.tail, onRepeat = session::repeatReply, onDelete = session::removeMessage,
+        hasToolActivity = pages.hasToolActivity)
     val draftCommitted = rememberDraftCommitted(snap.rows, visibleDraft?.row?.id)
     val draft = visibleDraft.takeUnless { draftCommitted }
     val run = assistant?.active
@@ -1051,7 +1108,6 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                     modifier = Modifier.align(Alignment.CenterHorizontally)) {
                     Text(stringResource(if (session.loadingEarlier) R.string.hosted_chat_loading_earlier else R.string.hosted_chat_earlier))
                 }
-                if (session.earlierFailed) ChatNotice(stringResource(R.string.hosted_chat_earlier_failed), true)
             }
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 if (snap.rows.isEmpty() && draft == null && taskReceipt == null) {
@@ -1063,23 +1119,27 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                     }
                 } else {
                     val conversationRun = run?.takeIf { it.taskId.isEmpty() && it.groupId.isEmpty() && it.issuer.isEmpty() }
-                    HostedMessages(session, snap, draft, conversationRun, session.verified, onOpenRecipient, speech,
+                    HostedMessages(session, snap, actions, draft, conversationRun, session.verified, onOpenRecipient, speech,
                         assistant?.name ?: cachedName.orEmpty(), onProfile,
                         !locating && !contextOpen && !showLogs && session.dialog == null, onReadThrough,
                         taskReceipt?.let { receipt -> @Composable { receipt(openReceipt) } })
                 }
             }
             ChatDock(notices = {
-                val issue = session.connectionIssue ?: session.actionIssue
+                val issue = session.visibleIssue
                 if (device.needsUpgrade && session.dialog == null && run == null) {
                     HostedModelActions(session.fleet, device, !session.working, showServices = false, onUpdated = session::refresh)
-                } else if (issue != null && !device.outdated) ChatNotice(stringResource(issue), true)
-                if (issue == null) session.operationResult?.let { result ->
-                    if (!result.compacting) {
-                        ChatNotice(stringResource(R.string.hosted_chat_retry_retained, result.detail), result.status != "STOPPED")
-                    } else if (result.detail.isNotBlank()) {
-                        ChatNotice(result.detail, result.status == "FAILED" || result.status == "INTERRUPTED")
+                } else if (!device.outdated && session.dialog == null) {
+                    val terminal = session.operationResult?.takeIf { it.status == "FAILED" || it.status == "INTERRUPTED" }
+                    val latest = pages.latestFeedback.takeIf { session.verified && !session.working && session.pending == null }
+                    val feedback = latest.takeUnless { terminal?.compacting == true }
+                    val details = issue?.let { stringResource(it) } ?: terminal?.detail?.takeIf {
+                        it.isNotBlank() && (terminal.compacting || pages.candidateNotice == null)
                     }
+                    ChatIssue(actions, latest = feedback, error = details, onDismissError = session::dismissIssue,
+                        allowRepeat = details == null && (pages.candidateNotice == null || pages.continuationVersion != null),
+                        dismissals = session.issueDismissals,
+                        fresh = pages.freshIssue || terminal != null && pages.candidateNotice != null)
                 }
                 HostedPendingNotice(session)
                 if (run?.status == APPROVAL && run.groupId.isEmpty() && run.approvalId.isNotBlank() && session.dialog == null) {
@@ -1110,7 +1170,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                     onSystemDraftConsumed, session::append)
             }) {
                 HostedComposer(session, model, run?.takeIf { it.groupId.isEmpty() }, composerHeight,
-                    speech, onSpeech, onSkills,
+                    speech, onSpeech, onSkills, changingMessage = actions.modal,
                     context = ComposerContext(usage, sample?.limit ?: 0, sample?.trigger) { contextOpen = true },
                     captureAction = systemDraft?.action, captureRequestId = systemDraft?.takeIf { it.action != "compose" }?.id,
                     onCaptureConsumed = { systemDraft?.let { onSystemDraftConsumed(it.id) } },
@@ -1122,7 +1182,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
 }
 
 @Composable
-private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscript, draft: HostedMessage?,
+private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscript, actions: MessageActions, draft: HostedMessage?,
     run: HostRun?, verified: Boolean, onOpenRecipient: (String) -> Unit, speech: ChatSpeech,
     personName: String, onProfile: (() -> Unit)?, visible: Boolean,
     onReadThrough: (String) -> Unit, taskReceipt: (@Composable () -> Unit)?,
@@ -1131,19 +1191,9 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
     val timeline = rememberTranscript(snap.rows, draft?.row,
         isolateDraft = toolPreview != null || draft?.hasAttachments == true)
     val rows = timeline.rows
-    val canChange = session.manageable && session.pages.epoch.isNotEmpty()
-    val question = remember(session.pages.replaceableQuestion, rows) { rows.singleOrNull { it.id == session.pages.replaceableQuestion } }
-    var editing by remember(session, session.pages.epoch) { mutableStateOf<AgentMessage?>(null) }
-    var deleting by remember(session, session.pages.epoch) { mutableStateOf<AgentMessage?>(null) }
-    var regenerate by remember(session, session.pages.epoch) { mutableStateOf<AgentMessage?>(null) }
-    var expandedId by remember(session) { mutableStateOf<String?>(null) }
-    androidx.activity.compose.BackHandler(enabled = expandedId != null) { expandedId = null }
-    MessageChangeDialogs(editing, regenerate, deleting, snap.rows, question?.id, canChange, session.working,
-        session.actionIssue?.let { stringResource(it) }, timeline::deliveredBody,
-        onRegenerateHere = { id, _ -> session.mutate(HostedCommand.REGENERATE, id) },
-        onResubmit = { id, text, close -> session.mutate(HostedCommand.RESUBMIT, id, text, close) },
-        onDeleteMessage = { session.mutate(HostedCommand.REMOVE, it) },
-        onClose = { editing = null; deleting = null; regenerate = null })
+    val canChange = actions.canChange
+    val questionIndex = remember(snap.rows, actions.questionId) { snap.rows.indexOfLast { it.id == actions.questionId } }
+    MessageChangeDialogs(actions, timeline::deliveredBody)
     val audio = LocalVoiceMessages.current?.output
     val speakingId by speech.speakingId.collectAsStateWithLifecycle(initialValue = null)
     val pages = session.pages
@@ -1171,7 +1221,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
         rememberMessageNavigation(session.key.assistantId, timeline, session.positions,
             turnFinished = verified && run == null, searchMessageId = session.searchTarget, onSearchLanded = { session.searchTarget = null },
             committedTail = committedTail, historyReady = pages.epoch.isNotEmpty(), actualTail = !pages.hasLater,
-            transcriptVisible = visible && verified && !session.working && editing == null && deleting == null && regenerate == null,
+            transcriptVisible = visible && verified && !session.working && !actions.modal,
             hasFooter = taskReceipt != null && !pages.hasLater, onReadThrough = onReadThrough)
     }
     // LazyColumn keeps ordinary keys stable across prepends. A receipt can disappear as a standalone
@@ -1197,11 +1247,9 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (row.role) {
                     MessageRole.USER -> {
-                        val editable = canChange && row.delegationSource == null
-                        UserBubble(row, editable, editable, canChange && session.translating == null, expandedId == row.id, session.translating == row.id,
-                            onToggleActions = { expandedId = if (expandedId == row.id) null else row.id },
-                            onEdit = { expandedId = null; editing = row }, onTranslate = { expandedId = null; session.translate(row.id) },
-                            onDelete = { expandedId = null; deleting = row })
+                        UserBubble(row, actions, canDelete = canChange && row.delegationSource == null,
+                            canTranslate = canChange && session.translating == null, isTranslating = session.translating == row.id,
+                            onTranslate = { session.translate(row.id) })
                         if (row.id in pages.versionQuestions) LazyHostedVersionsButton(row.id, session::exchangeHistory, onOpenRecipient)
                     }
                     MessageRole.ASSISTANT, MessageRole.TOOL -> {
@@ -1220,17 +1268,13 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                             }
                         }
                         if (row.role == MessageRole.ASSISTANT && row.id != toolPreview?.id) {
-                            val belongs = question != null && snap.rows.indexOf(row) > snap.rows.indexOf(question)
-                            AssistantBlock(row, delivered, null, tools, canBranch = belongs && canChange,
+                            val belongs = actions.questionId != null && snap.rows.indexOf(row) > questionIndex
+                            AssistantBlock(row, delivered, null, tools, actions, canBranch = belongs,
                                 canDelete = canChange && !row.isStreaming, canTranslate = canChange && session.translating == null,
-                                actionsExpanded = expandedId == row.id && !row.isStreaming, isTranslating = session.translating == row.id,
-                                isSpeaking = speakingId == row.id,
-                                onToggleActions = { expandedId = if (expandedId == row.id) null else row.id },
+                                isTranslating = session.translating == row.id, isSpeaking = speakingId == row.id,
                                 onSpeak = { if (audio != null) speech.toggleVisible(audio, personKey, row.writtenForSpeech(personKey, delivered)) {
                                     session.assistant?.expression
-                                } },
-                                onRegenerate = { expandedId = null; regenerate = question }, onTranslate = { expandedId = null; session.translate(row.id) },
-                                onDelete = { expandedId = null; deleting = row })
+                                } }, onTranslate = { session.translate(row.id) })
                             if (row.expression == null) ChatAttachments(row.attachments)
                         } else {
                             tools()
@@ -1242,9 +1286,7 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
                             HostedAttachmentNotice()
                         }
                     }
-                    MessageRole.NOTICE -> NoticeBanner(row,
-                        question.takeIf { canChange && row.isError && row.id == rows.lastOrNull()?.id },
-                        onRetry = { regenerate = it }, onEdit = { editing = it })
+                    MessageRole.NOTICE -> Unit // Private operation feedback belongs to the dock.
                     MessageRole.CHECKPOINT -> CheckpointDividerCard(row)
                 }
                 if (row.role == MessageRole.USER && row.id in snap.attachments) {
@@ -1262,6 +1304,8 @@ private fun BoxScope.HostedMessages(session: HostedSession, snap: HostedTranscri
 private fun HostedHandoff(session: HostedSession, receipt: DelegationReceipt, verified: Boolean, onOpen: (String) -> Unit) {
     val key = session.key
     val target = HostedId.parse("host:${key.serverId}:${receipt.assistantId}") ?: return
+    val ref = remember(key, receipt) { HostHandoffRef(receipt.id, receipt.messageId, target.assistant) }
+    val media: ChatMediaLoader = remember(session, ref) { { image -> session.handoffImage(ref, image) } }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var record by remember(key, receipt) { mutableStateOf<Delegation?>(null) }
     var failed by remember(key, receipt) { mutableStateOf(false) }
@@ -1271,10 +1315,11 @@ private fun HostedHandoff(session: HostedSession, receipt: DelegationReceipt, ve
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             try {
                 do {
-                    val run = session.handoff(receipt.id)
+                    val reply = session.handoff(ref)
+                    val run = checkNotNull(reply.run)
                     val status = DelegationStatus.valueOf(run.status)
                     record = Delegation(receipt.id, key.assistantId, target.assistant, receipt.assistant, receipt.title,
-                        status, run.detail, receiptId = receipt.messageId)
+                        status, run.detail, receiptId = receipt.messageId, images = reply.handoffImages)
                     failed = false
                     if (!status.active) break
                     delay(5_000L)
@@ -1284,7 +1329,7 @@ private fun HostedHandoff(session: HostedSession, receipt: DelegationReceipt, ve
         }
     }
     DelegationCard(receipt, record?.takeUnless { it.status.active && (!verified || failed) }, null,
-        onOpen = { onOpen(target.key) }, onSaveImage = {})
+        onOpen = { onOpen(target.key) }, media = media)
     if (failed && verified) TextButton(onClick = { refresh++ }) { Text(stringResource(R.string.hosted_chat_refresh)) }
 }
 
@@ -1320,6 +1365,7 @@ private fun HostedComposer(
     speech: ChatSpeech,
     onOpenSpeech: () -> Unit,
     onOpenSkills: () -> Unit,
+    changingMessage: Boolean,
     context: ComposerContext? = null,
     captureAction: String? = null,
     captureRequestId: String? = null,
@@ -1349,7 +1395,7 @@ private fun HostedComposer(
     ChatComposer(
         text = session.draft, textHeightBudget = textHeightBudget, onTextChange = session::updateDraft,
         attachments = session.attachments, isImportingAttachment = session.importing, saving = saving,
-        blocked = !session.manageable || speech.inputInProgress(), media = media,
+        blocked = changingMessage || !session.manageable || speech.inputInProgress(), media = media,
         onRemoveAttachment = { id -> session.attachments.firstOrNull { it.id == id }?.let(session::removeAttachment) },
         onOpenSpeech = { leaveEditing(); onOpenSpeech() }, onOpenSkills = { leaveEditing(); onOpenSkills() },
         hasModel = model != null, context = context, isGenerating = run != null, isCompacting = run?.compacting == true,

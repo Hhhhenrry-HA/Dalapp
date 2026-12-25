@@ -1,8 +1,29 @@
 # 当前状态
 
-最后更新于 2026-12-24
+最后更新于 2026-12-25
 
 ## 当前交接
+
+- **v0.0.30 正式发布准备**：主人已授权发布当前全部已完成改动，[本版说明](../releases/v0.0.30.md)。已核对远端与本地 `main` 同为 `6959557`，最新标签 `v0.0.29`，[上版正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51614941923)已成功。本次交付下列私聊、跨宿主一致性、绘图和顶栏修复，不提交临时目录、日志、截图或凭据。按[正式发布约定](../../AGENTS.md#发布)由云端执行 WebView 检查、全量测试与签名构建，跟到测试通过且签名构建开始后交接；不本机构建或运行测试，不调用真实媒体服务、不连接或部署 VPS。下列未发布和静态检查记录是此次提交前状态，实际云端结果以本次运行记录为准。
+
+- **未发布：手机和 VPS 私聊已区分重答、编辑与继续。** 交互见[屏幕和手势](MOBILE_UX.md#屏幕和手势)，历史和回执归属见[决策 #192](DECISIONS.md#192-私聊重答与继续2026-12-25)。两端需配套升级[私聊协议](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostWire.kt#L15)。手机 [Room 16 → 17](../../core/data/src/main/kotlin/com/henry/dalapp/storage/DalappDatabase.kt#L25-L34)保存中断位置、待核对标记和候选对应的主线尾标识；VPS 按问题、历史修订、尾标识和编辑正文摘要或候选编号核对同次请求，不接受缺少尾标识的编辑。
+  - **静态复核**：检查候选成功替换、停止与失败保留原答、摘要回退、回执配对、冷启动、备份和分页追赶。关闭提示不清除进度，断线重读不把半截回复当作完整答复朗读。已补[执行循环](../../core/runtime/src/test/kotlin/com/henry/dalapp/agent/ModelRetryTest.kt#L149-L208)、[手机存储](../../core/data/src/test/kotlin/com/henry/dalapp/storage/ReplyVersionRepositoryTest.kt)、[VPS 历史](../../server/src/test/kotlin/com/henry/dalapp/server/ServerChatHistoryTest.kt)、[分页](../../feature/chat/src/test/kotlin/com/henry/dalapp/feature/chat/HostedChatPagesTest.kt)与[操作栏](../../feature/chat/src/test/kotlin/com/henry/dalapp/feature/chat/MessageActionsTest.kt)回归用例，未运行。当前工作区 168 份变更 Kotlin 源码和脚本通过 PSI 语法解析，8 份 XML 可解析，182 份变更文本通过严格 UTF-8 检查。
+  - **待授权验证**：模拟查天气成功、总结连续 503 后关闭提示，从操作栏继续，核实仅查询和审批一次；再验带附件原地编辑成功与中断、停止后重进、结果不明时先核对、长聊天断线追页及窄屏操作栏。未类型检查、构建、运行测试、上机、联网验证、部署、提交或推送。
+
+- **未发布：修复 [v0.0.29](https://github.com/Hhhhenrry-HA/Dalapp/releases/tag/v0.0.29) 私聊右上角权限与更多按钮不可见。** `70c30f5` 新增状态灯长按提示时，把标题权重传给了提示框内层，标题会占满返回键后的宽度。[共用私聊标题](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatHeading.kt#L48-L64)改由顶栏直接子容器承接权重，只占按钮之外的剩余空间；沿用[决策 #172](DECISIONS.md#172-单行聊天顶栏与独立权限按钮2026-12-24)，不改权限和菜单逻辑。
+  - 已核对两个版本的差异、Material 3 依赖实现和两端入口，4 份相关 Kotlin 通过 PSI 语法检查。未构建、运行测试、上机或推送。待验：手机和 VPS 私聊均在窄屏、大字体和长姓名下检查盾牌／闪电、更多可见且能分别点开，确认标题点按和长按不抢右侧操作。
+
+- **未发布：手机与 VPS 助手一致性改造已接入，尚未跑通端到端验收。** 基线 `6959557`。按[决策 #190](DECISIONS.md#190-跨宿主运行规则的归属2026-12-25)收敛准入、执行与收尾、交付与恢复、原消息展示，助手身份、授权、私聊和工作区仍独立。A1–A4、B1–B3、C1–C5 的入口、反例和宿主差异见[逐项核对](ASSISTANT_PARITY.md#逐项核对)。手机和 VPS 须配套升级到[当前协议](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostWire.kt#L15)。
+  - **自查修正**：委托已有获准的新图时，完整的空正文可以结束，不再为补文字重试；工具调用前的进度不当作答案。普通私聊、私有预览和待核对图不适用。补了[两种工作区下的执行用例](../../core/environment/src/test/kotlin/com/henry/dalapp/env/AssistantToolsTest.kt#L69-L118)及[跨宿主语义样本](ASSISTANT_PARITY.md#回归入口与验收缺口)，未运行。
+  - **静态检查**：已复核两端装配、审批及撤权、收尾、回执与取件、展示和异常路径。工作区 126 份变更 Kotlin 源码和脚本通过 PSI 语法解析，136 份变更文本可严格按 UTF-8 解码，4 份变更 XML 可解析，`git diff --check HEAD` 通过，相关开发文档本地链接已核对。**未做类型检查、本机构建、运行测试、上机、调用真实生成服务、部署、提交、推送或发布。** 以下历史记录不代表本轮验证结果。
+  - **下次验证**：获专项授权后运行回归，用模拟服务核对实际模型请求、审批和调用次数，再在原消息验证看图、重进、断线取回、同名替换和拒绝授权。[跨设备协作](BLUEPRINT.md#跨设备协作)的绘图和看图两项仍未勾选；不能据现有代码反推当时那条反馈的具体原因。
+
+- **未发布：绘图 P0、P1 四项已实现，未增加 Gemini Bearer 鉴权。** 见[决策 #191](DECISIONS.md#191-绘图原件与服务反馈2026-12-25)。手机和 VPS 共用原图交付、安全错误分类和按渠道生成的工具定义。同步调整了试画和原消息提示、Gemini 地址提示，以及模型看到的绘图、读图与委托说明。未更改授权范围。
+  - **自查**：核对五个渠道的提交、终图与异常路径，及手机存储、VPS 暂存与回执匹配、委托重连取图。补充[混合成图和单次提交](../../core/runtime/src/test/kotlin/com/henry/dalapp/agent/GeneratedImageDeliveryTest.kt)、[安全错误](../../core/runtime/src/test/kotlin/com/henry/dalapp/agent/ImageServiceErrorsTest.kt)、[地址](../../core/runtime/src/test/kotlin/com/henry/dalapp/agent/ImageRoutesTest.kt)、[渠道参数](../../core/runtime/src/test/kotlin/com/henry/dalapp/agent/ImageToolParametersTest.kt)及两端恢复用例，尚未运行。
+  - **静态检查**：排除临时目录，当前工作区 145 份变更 Kotlin 源码和脚本通过 PSI 语法解析，155 份变更文本通过严格 UTF-8 检查，4 份 XML 可解析。已核对本节、绘图决策和移动交互文档的本地链接与锚点，`git diff --check HEAD` 通过。
+  - **待验**：获授权后用模拟服务核对混合格式批次、透明图与动图、取图失败不重发和异常脱敏，再检查试画、聊天和断线后的委托卡。未类型检查、构建、运行测试、上机、请求真实服务、部署、提交或推送。
+
+## 此前交接
 
 - **v0.0.29 首轮云端修正**：`70c30f5` 的[正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/51613827334)通过 WebView 检查；Gradle 继续执行后，仅报告新增 SSH 网关测试缺少 `java.io.OutputStream` 导入，卡在测试源码编译。已补齐导入，不改生产逻辑、断言或工作流，重新推送并走正式全量测试。未本机构建或运行测试。
 

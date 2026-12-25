@@ -574,6 +574,7 @@ class HostFleet(
             val config = currentConfig(row)
             repo.useHostConnection(config) {
                 DalappSshHost(config, row.key).uninstall()
+                // Reinstall can resume this pairing and the same journals. Only a verified roster proves deletion.
                 persist(row.copy(paired = false, roster = emptyList()))
                 live.update { it + (id to saved.value.getValue(id).view()) }
             }
@@ -714,11 +715,14 @@ class HostFleet(
         require(row.serverId == key.server && target.id == item.targetId)
         try {
             val reply = request(row.sshId, HostRequest("send", key.server, assistantId = key.assistant,
-                runId = item.id, delegationSource = item.phoneSource(issuer), delegationTitle = item.title,
+                runId = item.id, handoff = repo.delegations.dispatchReceipt(item),
+                delegationSource = item.phoneSource(issuer), delegationTitle = item.title,
                 text = com.henry.dalapp.agent.delegationText(item.title, instruction), mode = target.approvalMode,
                 modelId = requireNotNull(target.presetId),
                 modelGrant = checkNotNull(target.hostModelGrant)))
-            repo.delegations.reconcile(item, checkNotNull(reply.run))
+            val run = checkNotNull(reply.run)
+            // A terminal reply to a duplicate send has no delivery scope. Recover it through the original receipt.
+            if (DelegationStatus.valueOf(run.status).active) repo.delegations.reconcile(item, run)
         } catch (error: HostFailure) {
             if (error.code !in setOf("BUSY", "MODEL_UNAVAILABLE", "NOT_FOUND", "INVALID", "STALE", "COMPACTION_STALE")) throw error
             repo.delegations.finish(item.id, DelegationStatus.FAILED, "${item.targetName} 正在回复、配置已变化或不可用，未接手任务。")
@@ -730,9 +734,10 @@ class HostFleet(
             val target = HostedId.parse(item.targetId) ?: continue
             if (target.server != row.serverId || item.id in dispatching) continue
             val active = roster.singleOrNull { it.id == target.assistant }?.active
-            val run = active?.takeIf { it.id == item.id } ?: try {
-                exchange(row, HostRequest("run", row.serverId, row.token,
-                    assistantId = target.assistant, runId = item.id)).run ?: continue
+            if (active?.id == item.id && active.status == item.status.name) continue
+            val reply = try {
+                exchange(row, HostRequest("handoff", row.serverId, row.token, assistantId = target.assistant,
+                    runId = item.id, handoff = item.phoneReceipt()), DalappConnectionPool.Lane.DOWNLOAD)
             } catch (e: HostFailure) {
                 when (e.code) {
                     "NOT_FOUND" -> repo.delegations.finish(item.id, DelegationStatus.INTERRUPTED, "未查到原运行记录，请核实，不会自动重发。")
@@ -743,7 +748,7 @@ class HostFleet(
                 // exchange has already published the connection failure. Keep every remaining run outstanding.
                 return
             }
-            repo.delegations.reconcile(item, run)
+            repo.delegations.reconcile(item, reply.run ?: continue, reply.handoffImages)
         }
     }
 
@@ -982,6 +987,12 @@ class HostFleet(
         repo.useHostConnection(currentConfig(row)) {
             checkPairing(row)
             val roster = list.assistants.map(HostAssistant::forOfflineRoster)
+            val ids = roster.mapTo(hashSetOf()) { it.id }
+            val prior = live.value[id]
+            if (prior?.hasCurrentRoster != true || row.roster.any { it.id !in ids }) {
+                val verified = row.view(prior).copy(assistants = list.assistants, rosterConfirmed = true)
+                repo.delegations.discardRetiredImages(verified, repo.attachmentStore)
+            }
             if (roster != row.roster) { row = row.copy(roster = roster); persist(row) }
             live.update { hosts ->
                 hosts + (id to row.view(hosts[id]).copy(assistants = list.assistants, rosterConfirmed = true))
@@ -1000,21 +1011,41 @@ class HostFleet(
 
     suspend fun evictHostedMedia(owner: com.henry.dalapp.host.HostedId) = mediaCache.evict(owner)
 
+    suspend fun phoneHandoffFile(item: Delegation, image: com.henry.dalapp.agent.MessageAttachment): File = withContext(Dispatchers.IO) {
+        loaded.await()
+        val target = requireNotNull(HostedId.parse(item.targetId))
+        val row by lazy { saved.value.values.single { it.paired && it.serverId == target.server } }
+        repo.delegations.receiveImage(item, image, repo.attachmentStore) { file ->
+            val response = exchange(row, HostRequest("download", row.serverId, row.token, target.assistant,
+                download = file), DalappConnectionPool.Lane.DOWNLOAD)
+            checkNotNull(response.file)
+        }
+    }
+
     suspend fun mediaFile(id: String, serverId: String, assistantId: String,
-        attachment: com.henry.dalapp.agent.MessageAttachment,
+        attachment: com.henry.dalapp.agent.MessageAttachment, handoff: HostHandoffRef? = null,
     ): File = withContext(Dispatchers.IO) {
         loaded.await()
         val row = saved.value.getValue(id)
         check(row.serverId == serverId)
         checkPairing(row)
         val binding = row.binding()
-        val route = listOf(id, serverId, assistantId, binding.endpoint, binding.key, binding.token).joinToString("\u0000")
-        suspend fun verifyLease() = repo.useHostConnection(currentConfig(row)) { checkPairing(row) }
-        verifyLease()
-        mediaCache.file(com.henry.dalapp.host.HostedId(serverId, assistantId), route, attachment, ::verifyLease) { file ->
+        val route = listOfNotNull(id, serverId, assistantId, binding.endpoint, binding.key, binding.token, handoff?.digest).joinToString("\u0000")
+        require(handoff == null || handoff.phoneOwnerId == null && attachment.isHandoffImage())
+        suspend fun verifyPairing() = repo.useHostConnection(currentConfig(row)) { checkPairing(row) }
+        verifyPairing()
+        suspend fun verifyLease() {
+            verifyPairing()
+            if (handoff != null) {
+                val reply = exchange(row, HostRequest("handoff", serverId, row.token, assistantId, handoff.runId,
+                    handoff = handoff), DalappConnectionPool.Lane.DOWNLOAD)
+                check(reply.run?.id == handoff.runId && attachment in reply.handoffImages)
+            }
+        }
+        mediaCache.file(HostedId(serverId, assistantId), route, attachment, ::verifyLease) { file ->
             checkPairing(row)
             val response = exchange(row, HostRequest("download", serverId = serverId, assistantId = assistantId, token = row.token,
-                download = file), DalappConnectionPool.Lane.DOWNLOAD)
+                download = file.copy(handoff = handoff)), DalappConnectionPool.Lane.DOWNLOAD)
             checkNotNull(response.file)
         }
     }
@@ -1112,7 +1143,7 @@ class HostFleet(
             val row = saved.value.getValue(id)
             require(row.paired && request.serverId == row.serverId)
             val policy = when (request.action) {
-                "send", "groupSend", HostHistoryActions.REGENERATE, HostHistoryActions.RESUBMIT,
+                "send", "groupSend", HostHistoryActions.REGENERATE, HostHistoryActions.RESUBMIT, HostHistoryActions.CONTINUE,
                 HOST_COMPACT_ACTION, HOST_GROUP_COMPACT -> {
                     val profiles = repo.getProviderProfiles()
                     val current = repo.preferences.settings.first().compactionPolicy.forDevice(profiles, row.grants)

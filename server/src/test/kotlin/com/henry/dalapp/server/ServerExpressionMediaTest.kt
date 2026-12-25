@@ -91,6 +91,27 @@ class ServerExpressionMediaTest {
         }
     }
 
+    @Test fun stoppedOrderedMediaCannotBypassTheLastCommittedReviewDecision() {
+        val owner = uuid()
+        ServerStore(folder.newFolder().toPath()).use { store ->
+            assertTrue(store.create(HostAssistant(owner, "Friend", "m")))
+            val active = TaskPlan("Draw", listOf(PlanStep("Check", "pending")), listOf(PlanCriterion("Done", false)))
+            for (decision in listOf(active, active.copy(status = "waiting", reason = "Need input"))) {
+                val run = HostRun(uuid(), ServerEngine.RUNNING, groupId = uuid())
+                store.beginGroup(owner, question.copy(id = uuid()), run, uuid(), "snapshot")
+                val plan = ToolCall("p", TASK_PLAN_TOOL_NAME, AgentJson.encodeToString(TaskPlan.serializer(), decision))
+                val receipt = AgentMessage(role = MessageRole.TOOL, toolName = plan.name, toolCallId = plan.id,
+                    toolStatus = ToolOutcomeStatus.SUCCEEDED, content = plan.argumentsJson)
+                store.publish(owner, run, listOf(AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(plan)), receipt))
+                val reply = picture(store, owner, run)
+                store.finishRun(owner, run, ServerEngine.STOPPED, "", interruptedReply = reply)
+                val original = checkNotNull(store.runState(owner, run.id))
+                assertNull(store.withRecoverableMedia(owner, original).groupOutput)
+                assertNull(store.generatedMediaChunk(owner, HostFileRequest(groupRunId = run.id, attachmentId = reply.attachments.single().id)))
+            }
+        }
+    }
+
     @Test fun `successful group native output carries its layout and downloadable bytes`() {
         ServerStore(folder.newFolder().toPath()).use { store ->
             val owner = uuid()

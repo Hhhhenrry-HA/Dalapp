@@ -26,7 +26,7 @@ internal class ServerEngine(
     private val sharing = ServerSharing(store)
     private val subscriptions = java.util.concurrent.Semaphore(32)
     private val replica = ServerReplica(store, sharing::revokeMemory)
-    private val turn = ServerTurn(store, adapter, mcpFactory, shell, replica)
+    private val turn = ServerTurn(store, adapter, ServerMcp(mcpFactory) { sharing.config.mcps }, shell, replica)
     private val portraitStages = ServerPortraitStages()
     private val assistants = ConcurrentHashMap<String, AssistantLane>()
 
@@ -35,7 +35,8 @@ internal class ServerEngine(
         for (profile in store.assistants()) assistants[profile.id] = lane(profile)
         for ((owner, run) in store.activeRuns()) {
             check(owner in assistants.keys)
-            store.finishRun(owner, run, INTERRUPTED, "服务器上的 Dalapp 已重启，未能确认上次任务完成。没有回执的操作需要先核对。")
+            store.finishRun(owner, run, INTERRUPTED, "服务器上的 Dalapp 已重启，未能确认上次任务完成。没有回执的操作需要先核对。",
+                requiresReview = run.isOrdinaryPrivateReply)
         }
         for (id in store.retired()) {
             store.files.remove(id)
@@ -66,7 +67,8 @@ internal class ServerEngine(
 
     suspend fun request(req: HostRequest): HostReply {
         if (req.version != HostWire.VERSION) return error("UNSUPPORTED")
-        if (req.delegationSource != null && req.action != "send") return error("INVALID")
+        if (req.delegationSource?.imageReceiptDigest != null || req.delegationSource != null && req.action != "send") return error("INVALID")
+        if (req.handoff != null && req.action !in setOf("send", "handoff")) return error("INVALID")
         if (req.phoneEdit != null && (req.action != "approve" || !req.approved)) return error("INVALID")
         if (!validGroupRequest(req)) return error("INVALID")
         val workspaceAction = req.action == com.henry.dalapp.host.HOST_WORKSPACE_READ || req.action == com.henry.dalapp.host.HOST_WORKSPACE_WRITE
@@ -103,7 +105,7 @@ internal class ServerEngine(
             com.henry.dalapp.host.HOST_GROUP_REPLICA_BEGIN, com.henry.dalapp.host.HOST_GROUP_REPLICA_PAGE,
             com.henry.dalapp.host.HOST_GROUP_REPLICA_COMMIT, com.henry.dalapp.host.HOST_GROUP_ATTACHMENT,
             com.henry.dalapp.host.HOST_TRANSLATE_ACTION,
-            "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask",
+            "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask", com.henry.dalapp.host.RUN_TASK_NOW,
             "chat", "download", "upload", "handoff", "run", "update", "delete", "send", "approve", "stop",
             com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_WORKSPACE_WRITE,
             com.henry.dalapp.host.HOST_PRIVATE_MEMORY_READ, com.henry.dalapp.host.HOST_PRIVATE_MEMORY_WRITE,
@@ -128,6 +130,12 @@ internal class ServerEngine(
                 } else if (req.action in setOf("chat", "delegationLog", "groupRun") && req.waitMillis > 0) {
                     if (!subscriptions.tryAcquire()) return error("BUSY")
                     try { lane.request(req) } finally { subscriptions.release() }
+                } else if (req.action == "send" && req.handoff != null) {
+                    val ref = checkNotNull(req.handoff)
+                    val source = req.delegationSource ?: return error("INVALID")
+                    if (source.assistantId != ref.phoneOwnerId || req.assistantId != ref.targetId ||
+                        req.runId != ref.runId || !validUuid(ref.receiptId)) return error("INVALID")
+                    lane.request(req.copy(handoff = null, delegationSource = source.copy(imageReceiptDigest = ref.digest)))
                 } else lane.request(req)
             }
             else -> error("UNSUPPORTED")

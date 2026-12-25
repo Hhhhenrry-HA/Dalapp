@@ -10,6 +10,7 @@ import androidx.room.Query
 import androidx.room.Update
 import androidx.room.withTransaction
 import com.henry.dalapp.agent.AgentJson
+import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.storage.ConversationEntity
 import com.henry.dalapp.storage.DalappDatabase
 import com.henry.dalapp.storage.SshEnvironmentDao
@@ -189,7 +190,7 @@ class TaskStore internal constructor(
             spec.validate()
             TaskRow(
                 id = current?.id ?: newId(), revision = newId(), specJson = AgentJson.encodeToString(spec),
-                nextAt = nextFor(spec, now), manualAt = null, baseline = current?.takeIf { sameBaselineInput(it.task().spec, spec) }?.baseline,
+                nextAt = nextFor(spec, now), manualAt = null, baseline = current?.takeIf { it.task().spec.sameBaselineInput(spec) }?.baseline,
                 conversationId = current?.takeIf { it.task().spec.assistantId == spec.assistantId }?.conversationId,
             )
         }
@@ -212,12 +213,35 @@ class TaskStore internal constructor(
             current.copy(revision = newId(), manualAt = now)
         }
 
+    private suspend fun ownerMode(id: String): ApprovalMode? {
+        val owner = db.assistantDao().conversation(id)?.takeIf { it.isAssistant } ?: return null
+        return ApprovalMode.valueOf(owner.conversation.approvalMode)
+    }
+
+    /** Called in the owner's settings transaction. A parked occurrence has no right to resume under new permissions. */
+    internal suspend fun pauseForApprovalChange(id: String, mode: ApprovalMode) =
+        pauseAssistantPlans(id, "好友权限已改变，请核对已完成的操作，再确认计划。", mode)
+
+    private suspend fun pauseAssistantPlans(id: String, detail: String, mode: ApprovalMode?) {
+        val plans = dao.allTasks().filter { it.task().spec.let { spec -> spec.usesModel && spec.assistantId == id } }
+        if (plans.isEmpty()) return
+        val ids = plans.mapTo(hashSetOf()) { it.id }
+        for (run in dao.runsWithStatus(active)) if (run.taskId in ids) {
+            check(run.status == RunStatus.CONTINUING) { "Assistant task still executing" }
+            dao.update(run.ended(RunStatus.STOPPED, detail, System.currentTimeMillis(), false))
+        }
+        for (row in plans) {
+            val spec = row.task().spec
+            val restricted = if (mode == null) row.specJson else AgentJson.encodeToString(spec.copy(approval = spec.approval.forSchedule(mode)))
+            dao.update(row.copy(revision = newId(), nextAt = null, manualAt = null, specJson = restricted))
+        }
+    }
+
     private suspend fun validateExecutionTarget(spec: TaskSpec) {
         if (!spec.usesModel) return
-        val owner = spec.assistantId?.takeIf(String::isNotBlank)
-        if (owner == null || db.assistantDao().find(owner) == null) {
-            throw TaskTargetUnavailable(TaskTargetIssue.ASSISTANT_MISSING)
-        }
+        val owner = spec.assistantId?.takeIf(String::isNotBlank) ?: throw TaskTargetUnavailable(TaskTargetIssue.ASSISTANT_MISSING)
+        val mode = ownerMode(owner) ?: throw TaskTargetUnavailable(TaskTargetIssue.ASSISTANT_MISSING)
+        if (spec.approval.forSchedule(mode) != spec.approval) throw TaskTargetUnavailable(TaskTargetIssue.APPROVAL_CHANGED)
         val id = spec.workspaceId ?: return
         val ssh = sshDevices.findById(id)?.toDomain()
             ?: throw TaskTargetUnavailable(TaskTargetIssue.DEVICE_MISSING)
@@ -251,20 +275,7 @@ class TaskStore internal constructor(
 
     /** Called inside the owner's deletion transaction, already holding writeMutex. Invalidate
      * outstanding worker tickets but keep the user's plans, results and non-model reminders. */
-    internal suspend fun retireAssistant(id: String) {
-        val plans = dao.allTasks().filter { row -> row.task().spec.let { it.usesModel && it.assistantId == id } }
-        if (plans.isEmpty()) return
-        val owners = plans.mapTo(hashSetOf()) { it.id }
-        for (run in dao.runsWithStatus(active)) if (run.taskId in owners) {
-            // A running worker owns this assistant's reservation. Only parked continuations
-            // may be retired here; never delete a workspace out from under an executing tool.
-            check(run.status == RunStatus.CONTINUING) { "Assistant task still executing" }
-            dao.update(run.ended(RunStatus.STOPPED, "原好友已删除，任务已停止。", System.currentTimeMillis(), false))
-        }
-        for (row in plans) dao.update(row.copy(revision = newId(), nextAt = null, manualAt = null))
-        // The caller owns the deleting-assistant transaction. Trim its stopped records on
-        // the next finish/recover, where attachment cleanup can run after commit.
-    }
+    internal suspend fun retireAssistant(id: String) = pauseAssistantPlans(id, "原好友已删除，任务已停止。", null)
 
     suspend fun delete(original: ScheduledTask): Unit = writeMutex.withLock {
         withContext(NonCancellable) {
@@ -280,6 +291,15 @@ class TaskStore internal constructor(
         }
     }
 
+    private suspend fun approvalCurrent(task: ScheduledTask): Boolean {
+        if (!task.spec.usesModel) return true
+        val owner = task.spec.assistantId ?: return false
+        val mode = ownerMode(owner) ?: return false
+        if (task.spec.approval.forSchedule(mode) == task.spec.approval) return true
+        pauseForApprovalChange(owner, mode)
+        return false
+    }
+
     suspend fun claim(original: ScheduledTask, now: Long): TaskRun? = write {
         requireTime(now)
         val plan = dao.getTask(original.id) ?: return@write null
@@ -288,6 +308,7 @@ class TaskStore internal constructor(
         if (current.revision != original.revision || due != original.dueAt || due > now || dao.isActive(current.id, active)) {
             return@write null
         }
+        if (!approvalCurrent(current)) return@write null
         val next = current.nextAt?.let {
             if (it <= now) current.spec.timing.nextAfter(now)?.takeIf { next -> next <= LAST_SUPPORTED_MILLIS } else it
         }
@@ -304,8 +325,9 @@ class TaskStore internal constructor(
 
     suspend fun claimContinuation(task: ScheduledTask, runId: String, cursor: String): TaskRun? = write {
         val row = dao.getRun(runId) ?: return@write null
+        val plan = dao.getTask(task.id)?.task() ?: return@write null
         if (row.taskId != task.id || row.status != RunStatus.CONTINUING || row.cursor != cursor ||
-            dao.getTask(task.id)?.revision != task.revision) return@write null
+            plan.revision != task.revision || plan.spec != task.spec || !approvalCurrent(plan)) return@write null
         val claimed = row.copy(status = RunStatus.RUNNING)
         dao.update(claimed)
         claimed.run()
@@ -347,7 +369,7 @@ class TaskStore internal constructor(
                     return@withTransaction null
                 }
                 dao.update(row.ended(status, detail, now, notificationsEnabled))
-                if (baseline != null) {
+                if (baseline != null && (status == RunStatus.SUCCEEDED || status == RunStatus.QUIET)) {
                     val plan = checkNotNull(dao.getTask(row.taskId))
                     dao.update(plan.copy(baseline = baseline))
                 }
@@ -409,8 +431,5 @@ class TaskStore internal constructor(
             require(next != null && next > now && next <= LAST_SUPPORTED_MILLIS) { "Task needs a future occurrence" }
             return next
         }
-        private fun sameBaselineInput(old: TaskSpec, new: TaskSpec) = old.kind == new.kind &&
-            old.assistantId == new.assistantId && old.instruction == new.instruction &&
-            old.presetId == new.presetId && old.workspaceId == new.workspaceId
     }
 }

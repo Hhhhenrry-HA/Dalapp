@@ -10,6 +10,18 @@ enum class ReplyKind { TEXT, IMAGE, VOICE, IMAGE_FAILED, VOICE_FAILED }
 enum class MediaFailure(val explanation: String) {
     AUTHORIZATION("请检查服务密钥与权限。"), BALANCE("请检查服务余额。"), BUSY("服务繁忙，请先核对用量。"),
     STORAGE("保存失败，请检查可用空间及服务用量。"), REJECTED("服务没有接受请求，请检查设置。"),
+    INVALID_KEY("服务报告密钥无效，请核对绘图服务的密钥。"),
+    EXPIRED_KEY("服务报告密钥已过期，请更新密钥。"),
+    AUTHENTICATION("鉴权未通过，请核对绘图接口地址、密钥和服务要求的鉴权方式。"),
+    PERMISSION("访问被拒绝，请核对账号和模型权限。"),
+    BILLING("计费设置异常，请检查账户的计费状态。"),
+    QUOTA("配额已用尽，请检查用量和配额上限。"),
+    RATE_LIMIT("请求触发限流，请检查请求频率和用量。"),
+    MODEL_NOT_FOUND("服务找不到该模型，请核对模型名称。"),
+    MODEL_UNAVAILABLE("该模型暂不可用，请检查模型状态。"),
+    CHANNEL("绘图渠道不可用，请检查中转站的渠道配置。"),
+    UPSTREAM_AUTH("上游鉴权失败，请联系中转站检查上游凭据。"),
+    UPSTREAM("上游服务异常，请检查中转站的上游状态。"),
 }
 
 @Serializable

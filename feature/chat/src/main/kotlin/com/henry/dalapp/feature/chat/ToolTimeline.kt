@@ -14,8 +14,12 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
+internal val AgentMessage.interruptsReply: Boolean get() =
+    role == MessageRole.NOTICE || role == MessageRole.CHECKPOINT && compaction?.applied != true
+
 /** Only the reading view groups consecutive steps. Each receipt still belongs to its own assistant batch. */
-private class CommittedTimeline(history: List<AgentMessage>) {
+private class CommittedTimeline(history: List<AgentMessage>, privateChat: Boolean) {
+    val interrupted = history.lastOrNull()?.interruptsReply == true
     val receipts = ToolReceipts(history)
     val batches = mutableMapOf<String, MutableList<AgentMessage>>()
     val anchors = mutableMapOf<String, String>()
@@ -43,7 +47,8 @@ private class CommittedTimeline(history: List<AgentMessage>) {
             }
             val message = history[i++]
             // Keep automatic follow-up boundaries in history, not as actionable-looking chat rows.
-            if (message.role == MessageRole.NOTICE && message.isDelegationEvent) {
+            if (message.role == MessageRole.NOTICE && (privateChat || message.isDelegationEvent) ||
+                privateChat && message.role == MessageRole.CHECKPOINT && message.compaction?.applied != true) {
                 group = null
                 continue
             }
@@ -103,7 +108,10 @@ internal class ToolTimeline private constructor(
     private val draft: AgentMessage?,
     isolateDraft: Boolean = false,
 ) {
-    constructor(history: List<AgentMessage>) : this(CommittedTimeline(history.map { it.forMediaDisplay() }), null)
+    constructor(history: List<AgentMessage>, privateChat: Boolean = false) :
+        this(CommittedTimeline(history.map { it.forMediaDisplay() }, privateChat), null)
+
+    val interrupted get() = base.interrupted
 
     fun withDraft(message: AgentMessage, isolated: Boolean = false) = ToolTimeline(base, message, isolated)
 

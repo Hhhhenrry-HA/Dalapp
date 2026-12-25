@@ -49,6 +49,25 @@ class HostDiscoveryTest {
         assertTrue(idle.await())
     }
 
+    @Test fun aManualCutKeepsItsAdmittedWriterButRequiresBothOriginalServices() {
+        val chat = com.henry.dalapp.agent.ProviderModel(id = "main", modelId = "chat")
+        val writer = chat.copy(id = "writer", modelId = "small")
+        val a = com.henry.dalapp.agent.ProviderProfile(id = "a", name = "A", models = listOf(chat))
+        val b = a.copy(id = "b", models = listOf(writer))
+        val profiles = listOf(a, b)
+        val main = a.toPreset(chat)
+        val settings = AppSettings(autoCompactPercent = 80, compactionPresetId = writer.id)
+        val cut = ManualCompaction(main, checkNotNull(settings.summaryPreset(main, profiles)), false)
+        val next = settings.copy(autoCompactPercent = 0, compactionPresetId = null)
+        assertEquals(main, next.summaryPreset(main, profiles))
+        assertTrue(cut.authorized(profiles))
+        assertFalse(cut.authorized(listOf(a)))
+        assertFalse(cut.authorized(listOf(b)))
+        assertFalse(cut.authorized(listOf(a, b.copy(apiKey = "replaced"))))
+        assertFalse(cut.authorized(listOf(a, b.copy(updatedAt = b.updatedAt + 1))))
+        assertTrue(ManualCompaction(main, main, true).authorized(listOf(a)))
+    }
+
     @Test fun onePhonePreferenceProjectsOnlyTheAuthorizedRevisionForEachPairing() {
         val writer = com.henry.dalapp.agent.ProviderModel(id = "summary", modelId = "small")
         val profile = com.henry.dalapp.agent.ProviderProfile(id = "provider", name = "Service", models = listOf(writer))

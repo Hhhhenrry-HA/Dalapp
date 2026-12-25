@@ -20,7 +20,7 @@ class WorkProductToolsTest {
     private fun tools(home: WorkspacePort, attachments: TurnAttachmentTool? = null) = assembleAssistantTools(
         ModelPreset(name = "agent"), AssistantToolWorkspace.Routed(TurnWorkspaces(home, "remote", listOf(
             RemoteTarget("remote", "server") { error("Never open SSH for home files") },
-        ))), turnAttachmentTool = attachments,
+        ))), turnAttachmentTool = attachments, entry = AssistantEntry.Private,
     )
     private suspend fun ToolRegistry.call(name: String, json: String) = checkNotNull(find(name)).execute(args(json))
 
@@ -103,9 +103,13 @@ class WorkProductToolsTest {
         val root = temporary.newFolder()
         root.resolve("draft.pptx").writeBytes(samplePresentation())
         val saved = temporary.newFolder()
+        val member = GroupMember("a", "A", "phone")
+        val profile = GroupEvent(profile = GroupProfile("room", listOf(member)))
+        val question = GroupEvent(text = "Edit", mentions = listOf(member.id))
+        val group = GroupTurn(GroupInput(GroupThread("group", listOf(profile, question)), member.id, question.id))
         val registry = assembleAssistantTools(ModelPreset(name = "agent"),
             AssistantToolWorkspace.Routed(TurnWorkspaces(LocalDirectoryWorkspace(root), null, emptyList())),
-            groupFile = GroupFileSnapshot { name, mime, bytes ->
+            entry = AssistantEntry.Group(group), groupFile = GroupFileSnapshot { name, mime, bytes ->
                 val file = saved.resolve(name).apply { writeBytes(bytes) }
                 MessageAttachment(name = name, mimeType = mime, localPath = file.path, sizeBytes = file.length())
             })
@@ -140,7 +144,7 @@ class WorkProductToolsTest {
         val root = temporary.newFolder()
         val home = LocalDirectoryWorkspace(root, EnvironmentStatus(LOCAL_WORKSPACE_ID, "server",
             EnvironmentKind.SERVER_WORKSPACE, root.path, true))
-        val registry = assembleAssistantTools(ModelPreset(name = "server"), AssistantToolWorkspace.FilesOnly(home))
+        val registry = assembleAssistantTools(ModelPreset(name = "server"), AssistantToolWorkspace.FilesOnly(home), entry = AssistantEntry.Private)
         root.resolve("data.bin").writeBytes(byteArrayOf(0, 1, 2))
         val receipt = registry.call(ToolNames.PRESENT, """{"path":"data.bin"}""").receipt(ToolNames.PRESENT)
         if ("unix" !in root.toPath().fileSystem.supportedFileAttributeViews()) {
@@ -149,6 +153,8 @@ class WorkProductToolsTest {
             return@runTest
         }
         assertEquals(listOf("data.bin"), serverWorkspaceOutputs(receipt))
+        assertTrue(serverWorkspaceOutputs(receipt.copy(privateToTurn = true)).isEmpty())
+        assertTrue(serverWorkspaceOutputs(receipt.copy(isStreaming = true)).isEmpty())
         assertTrue(localWorkspaceOutputs(receipt).isEmpty())
         val missingDigest = receipt.copy(content = JsonObject(args(receipt.content) - "digest").toString())
         assertTrue(serverWorkspaceOutputs(missingDigest).isEmpty())
@@ -221,7 +227,7 @@ class WorkProductToolsTest {
         val image = MessageAttachment("img1", "slide-1-layout.png", "image/png", "local", sizeBytes = 4)
         val registry = assembleAssistantTools(
             ModelPreset(name = "vision", supportsVision = true),
-            AssistantToolWorkspace.FilesOnly(home),
+            AssistantToolWorkspace.FilesOnly(home), entry = AssistantEntry.Private,
             preview = SlidePreview { SlideSketch(image, listOf("possible_overflow:2", "possible_overflow:2")) },
         )
         val result = registry.call(ToolNames.READ_OFFICE, """{"path":"deck.pptx","page":1,"preview":true}""")

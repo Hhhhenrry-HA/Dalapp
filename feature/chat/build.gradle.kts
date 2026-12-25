@@ -18,6 +18,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    sourceSets.getByName("test").kotlin.srcDir(rootProject.file("core/runtime/src/parityTest/kotlin"))
     testOptions {
         unitTests.isIncludeAndroidResources = true
     }

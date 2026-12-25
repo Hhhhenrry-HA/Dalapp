@@ -54,8 +54,14 @@ internal class AssistantLane(
         private set
     private var job: Job? = null
     // Intent to incur another model call belongs to this daemon lifetime. Durable outcomes live in the receipts.
-    private data class ResumeGroup(val ids: List<String>, val profile: HostAssistant, val grant: HostModelGrant,
-        val origin: String, val permissions: ServerTurn.Permissions)
+    private data class ResumeGroup(val ids: List<String>, val identity: ContinuationIdentity, val grant: HostModelGrant,
+        val origin: String, val permissions: ServerTurn.Permissions, val summaryGrant: HostModelGrant?)
+
+    private fun HostAssistant.continuationIdentity(config: ServerConfig): ContinuationIdentity? {
+        val main = config.preset(modelId)?.let { applyReasoning(it) } ?: return null
+        return ContinuationIdentity.of(ResidentProfile(name, identity, soul, config.user, expression),
+            main, mode, config.summaryPreset(main))
+    }
     private val resumes = linkedMapOf<String, ResumeGroup>()
     private val activeWaiting = linkedSetOf<String>()
     @Volatile private var pendingContinuations = 0
@@ -107,7 +113,7 @@ internal class AssistantLane(
         if (job != null) return current
         val durable = checkNotNull(store.runState(id, run.id))
         if (durable.status == RUNNING || durable.status == APPROVAL) {
-            store.finishRun(id, durable, INTERRUPTED, INTERRUPTED_DETAIL)
+            store.finishRun(id, durable, INTERRUPTED, INTERRUPTED_DETAIL, requiresReview = durable.isOrdinaryPrivateReply)
         }
         return current.copy(active = null).also(::publish)
     }
@@ -129,9 +135,10 @@ internal class AssistantLane(
             val current = currentView() ?: return error("NOT_FOUND")
             when (req.action) {
                 in com.henry.dalapp.host.HostHistoryActions.all -> historyRequests.request(clientView(current), req, changes.value,
-                    launch = { question, operation ->
+                    launch = { question, operation, recovery ->
                         start(current, HostRun(req.runId, RUNNING, startedAt = System.currentTimeMillis()), "", req.modelGrant,
-                            continuation = question, history = operation, userGrant = req.userGrant, expectedPolicy = req.compaction)
+                            continuation = question, history = operation, userGrant = req.userGrant, expectedPolicy = req.compaction,
+                             replyContinuation = recovery)
                     }, changed = { changed() })
                 com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_WORKSPACE_WRITE ->
                     if (current.active != null && req.workspace?.op != com.henry.dalapp.host.WorkspaceAction.IMPORT_STATUS) error("BUSY")
@@ -149,12 +156,9 @@ internal class AssistantLane(
                         HostReply(true, file = chunk)
                     } else if (current.active != null) error("BUSY") else store.download(id, file)
                 }
-                "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask" ->
+                "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask", com.henry.dalapp.host.RUN_TASK_NOW ->
                     tasks.request(current, req, System.currentTimeMillis())
-                "handoff" -> {
-                    val item = store.handoff(id, req.runId) ?: return error("NOT_FOUND")
-                    HostReply(true, run = HostRun(item.id, item.status, item.detail))
-                }
+                "handoff" -> store.handoffReply(id, req)
                 "delegationRuns" -> delegationRuns(current, req)
                 "cancelContinuations" -> {
                     cancelContinuations()
@@ -275,7 +279,7 @@ internal class AssistantLane(
             val stream = draft.takeIf { atTail && active?.journal == journal }
             HostReply(true, assistants = listOf(clientView(current)), messages = page.rows, run = run,
                 firstSequence = page.first, lastSequence = page.last, hasEarlier = page.earlier, hasLater = page.later,
-                history = if (delegation) null else historyRequests.metadata(page.rows), changeToken = token,
+                history = if (delegation) null else historyRequests.metadata(page.rows, active?.id), changeToken = token,
                 draft = (stream ?: regenerationTools.takeIf { liveChat })?.displayDraft(),
                 planReceipt = planReceipt.takeIf { liveChat },
                 toolActivity = toolActivity?.takeIf { activity ->
@@ -377,7 +381,7 @@ internal class AssistantLane(
             ContextSnapshot(assistant, config, assistant.applyReasoning(model), contextRevision)
         }
         val (assistant, config, model, revision) = snapshot
-        // Never hold the lane over MCP discovery or disk reads. No chat, summary or tool execution here.
+        // Never hold the lane over disk reads. No chat, summary or tool execution here.
         val ref = if (req.action == com.henry.dalapp.host.HOST_GROUP_CONTEXT) req.groupRef ?: return error("INVALID") else null
         val group = ref?.let {
             val thread = store.authorizedGroup(id, it) ?: return error("STALE_GROUP_HISTORY")
@@ -469,6 +473,8 @@ internal class AssistantLane(
         var detail = INTERRUPTED_DETAIL
         var status = INTERRUPTED
         val permissions = turn.permissions(config)
+        val summaryId = checkNotNull(config.summaryPreset(preset)).id
+        val summaryGrant = checkNotNull(config.grant(summaryId))
         try {
             mutex.withLock { currentCoroutineContext().ensureActive() }
             marker = turn.compact(profile, config, preset, run, history, ServerHandoffs(profile, lanes, store, sharing), group, userGrant)
@@ -494,7 +500,7 @@ internal class AssistantLane(
                         synchronized(sharing) {
                             if (stopRequested) { status = STOPPED; detail = "已停止，未应用摘要。" }
                             else if (job?.isActive != true || sharing.config.grant(profile.modelId) != grant ||
-                                turn.permissions(sharing.config) != permissions ||
+                                sharing.config.grant(summaryId) != summaryGrant || turn.permissions(sharing.config) != permissions ||
                                 (if (ref == null) store.tail(id, "") != tail else store.authorizedGroup(id, ref) == null)) {
                                 status = INTERRUPTED
                                 detail = "压缩期间上下文或授权已变化，未应用摘要。"
@@ -611,30 +617,34 @@ internal class AssistantLane(
             if (resumes.isEmpty()) return
             val current = currentView() ?: return
             if (current.active != null) return
-            val iterator = resumes.entries.iterator()
-            while (iterator.hasNext()) {
-                val (issuingTurn, group) = iterator.next()
-                // A profile/model/command change invalidates unattended admission, not delivery of the outcome.
-                if (current != group.profile || sharing.config.grant(current.modelId) != group.grant ||
-                    turn.permissions(sharing.config) != group.permissions) {
-                    iterator.remove()
-                    continuationsChanged()
-                    continue
-                }
-                if (group.ids.any { !checkNotNull(store.handoff(id, it)).terminal }) continue
-                // Take the group before admission. Only a confirmed BUSY may put it back.
-                iterator.remove()
-                try {
-                    val original = checkNotNull(store.run(id, group.origin)).question
-                    check(original.role == MessageRole.USER && original.delegationSource == null)
-                    val reply = start(current, HostRun(UUID.randomUUID().toString(), RUNNING), "", group.grant,
-                        continuation = delegationContinuationMessage(group.ids, original), origin = group.origin,
-                        expected = group.permissions)
-                    if (reply.error == "BUSY") resumes[issuingTurn] = group
-                } finally { continuationsChanged() }
-                return
-            }
+            synchronized(sharing) { resumeReady(current, sharing.config) }
         } finally { mutex.unlock() }
+    }
+
+    private fun resumeReady(current: HostAssistant, config: ServerConfig) {
+        val iterator = resumes.entries.iterator()
+        while (iterator.hasNext()) {
+            val (issuingTurn, group) = iterator.next()
+            // A profile/model/command change invalidates unattended admission, not delivery of the outcome.
+            if (current.continuationIdentity(config) != group.identity || config.grant(current.modelId) != group.grant ||
+                config.compaction.grant != group.summaryGrant || turn.permissions(config) != group.permissions) {
+                iterator.remove()
+                continuationsChanged()
+                continue
+            }
+            if (group.ids.any { !checkNotNull(store.handoff(id, it)).terminal }) continue
+            // Take the group before admission. Only a confirmed BUSY may put it back.
+            iterator.remove()
+            try {
+                val original = checkNotNull(store.run(id, group.origin)).question
+                check(original.role == MessageRole.USER && original.delegationSource == null)
+                val reply = start(current, HostRun(UUID.randomUUID().toString(), RUNNING), "", group.grant,
+                    continuation = delegationContinuationMessage(group.ids, original), origin = group.origin,
+                    expected = group.permissions)
+                if (reply.error == "BUSY") resumes[issuingTurn] = group
+            } finally { continuationsChanged() }
+            return
+        }
     }
 
     suspend fun runDue(taskId: String, now: Long) {
@@ -645,9 +655,11 @@ internal class AssistantLane(
             if (current.active != null) return
             synchronized(sharing) {
                 val task = store.task(id, taskId) ?: return
-                if (task.paused || (task.nextAt ?: return) > now) return
+                if ((task.dueAt ?: return) > now) return
                 val run = HostRun(UUID.randomUUID().toString(), RUNNING, taskId = task.id, taskTitle = task.title, startedAt = now)
-                if (!task.matches(current) || start(current, run, task.instruction, sharing.config.grant(task.modelId), task).error == "MODEL_UNAVAILABLE") {
+                if (!task.kind.usesModel || !task.matches(current) ||
+                    task.kind == com.henry.dalapp.tasks.TaskKind.CHECK && sharing.config.preset(task.modelId)?.supportsTools != true ||
+                    start(current, run, task.instruction, sharing.config.grant(task.modelId), task).error == "MODEL_UNAVAILABLE") {
                     store.updateTask(id, task, task.pause())
                 }
             }
@@ -674,7 +686,7 @@ internal class AssistantLane(
         expected: ServerTurn.Permissions? = null, group: GroupTurn? = null, groupDigest: String? = null,
         incoming: List<com.henry.dalapp.host.HostAttachmentRef> = emptyList(), history: HistoryOperation? = null,
         groupRef: com.henry.dalapp.host.HostGroupRef? = null, userGrant: Long? = null,
-        expectedPolicy: HostCompaction? = null): HostReply {
+        expectedPolicy: HostCompaction? = null, replyContinuation: ReplyContinuation? = null): HostReply {
         if (incoming.isNotEmpty() && store.uploads.resolve(id, initial.id, incoming) == null) return error("FILE_UNAVAILABLE")
         check(continuation == null || task == null && source == null)
         check((group != null) == initial.isGroup && (groupDigest != null) == initial.isGroup)
@@ -689,10 +701,9 @@ internal class AssistantLane(
             scope.ensureActive()
             val permissions = turn.permissions(config)
             check(expected == null || expected == permissions)
-            val questionToStore = if ((continuation == null && task == null && source == null && history == null) ||
-                history?.action == com.henry.dalapp.host.HostHistoryActions.RESUBMIT)
+            val questionToStore = if (continuation == null && task == null && source == null && history == null)
                 store.withConversationNotice(id, config.serverId, question, group) else question
-            if (group == null) store.begin(id, questionToStore, run, task, sender, incoming, history)
+            if (group == null) store.begin(id, questionToStore, run, task, sender, incoming, history, replyContinuation)
             else store.beginGroup(id, questionToStore, run, group.input.thread.events.last().id, checkNotNull(groupDigest), incoming, checkNotNull(groupRef))
             // Cleanup failure never turns a committed send into a failure. The bounded sweep will retry.
             if (incoming.isNotEmpty()) runCatching { store.uploads.discard(id, run.id) }
@@ -702,7 +713,10 @@ internal class AssistantLane(
             // Enter try/finally now, even if stop/revoke arrives before the worker is dispatched.
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 execute(current, config, current.applyReasoning(model), checkNotNull(grant), run, origin, permissions, group,
-                    regenerating = history?.action == HostHistoryActions.REGENERATE, userGrant = userGrant, groupRef = groupRef)
+                    scheduled = task?.let { com.henry.dalapp.tasks.ScheduledExecution(it.spec(id), it.baseline, model) },
+                    regenerating = history?.let { it.action == HostHistoryActions.REGENERATE || it.action == HostHistoryActions.RESUBMIT ||
+                         it.action == HostHistoryActions.CONTINUE && it.variant.isNotEmpty() } == true,
+                     userGrant = userGrant, groupRef = groupRef, replyContinuation = replyContinuation)
             }.also { job = it }
         }
         return failure ?: HostReply(true, run = run)
@@ -718,14 +732,17 @@ internal class AssistantLane(
         val proposal = if (req.approved) run.phoneProposal() else null
         val edit = req.phoneEdit
         if ((proposal == null) != (edit == null)) return error("INVALID")
-        if (proposal != null && edit?.saved == true) {
-            val sync = sharing.acceptPhoneEdit(id, proposal, edit)
-            if (!sync.ok) return sync
-        }
         val next = run.withoutApproval().copy(status = RUNNING)
-        store.publish(id, next)
-        publish(current.copy(active = next))
-        pending = null
+        synchronized(sharing) {
+            if (job?.isActive != true) return error("STALE")
+            if (proposal != null && edit?.saved == true) {
+                val sync = sharing.acceptPhoneEdit(id, proposal, edit)
+                if (!sync.ok) return sync
+            }
+            store.publish(id, next)
+            publish(current.copy(active = next))
+            pending = null
+        }
         when {
             edit?.saved == false -> approval.answer.completeExceptionally(ApprovalSaveFailed())
             !req.approved -> approval.answer.complete(false)
@@ -757,7 +774,9 @@ internal class AssistantLane(
 
     private suspend fun execute(profile: HostAssistant, config: ServerConfig, model: ModelPreset, grant: HostModelGrant,
         admitted: HostRun, origin: String, permissions: ServerTurn.Permissions, group: GroupTurn?, regenerating: Boolean,
-        userGrant: Long?, groupRef: com.henry.dalapp.host.HostGroupRef?) {
+        userGrant: Long?, groupRef: com.henry.dalapp.host.HostGroupRef?, scheduled: com.henry.dalapp.tasks.ScheduledExecution?,
+        replyContinuation: ReplyContinuation?) {
+        var taskBaseline: String? = null
         val handoffs = ServerHandoffs(profile, lanes, store, sharing)
         val approvals = ServerRunApprovals(HostedId(config.serverId, id), group?.input?.thread?.profile?.members,
             group?.addressedByOwner == true, { guests ->
@@ -765,19 +784,20 @@ internal class AssistantLane(
             }, ::awaitApproval)
         var status = INTERRUPTED
         var detail = INTERRUPTED_DETAIL
-        val awaitingReceipts = mutableSetOf<String>()
+        val effects = TurnEffects()
         var yieldedToPeers = false
-        var unconfirmed = false
         var failedCheckpoint: AgentMessage? = null
         var groupOutput: GroupOutput? = null
         var interruptedReply: AgentMessage? = null
+        var enteredModelTurn = false
+        var providerUnconfirmed = false
         try {
             mutex.withLock { currentCoroutineContext().ensureActive() } // Admission has published the job and lease.
             val produced = turn.run(profile, config, model, admitted, handoffs, { mutex.withLock { cancelContinuations() } },
-                { mutex.withLock { !unconfirmed && activeWaiting.isNotEmpty() } }, approvals, { call, started ->
+                { mutex.withLock { !effects.unconfirmed && activeWaiting.isNotEmpty() } }, approvals, { call, started ->
                 mutex.withLock {
                     val key = call.wireId()
-                    if (started) awaitingReceipts.add(key) else removeRegenerationTool(key)
+                    if (!started) removeRegenerationTool(key)
                     toolActivity?.let { activity ->
                         val ids = activity.runningCallIds
                         toolActivity = activity.copy(runningCallIds = if (started) ids + key else ids - key)
@@ -790,8 +810,11 @@ internal class AssistantLane(
                     if (admitted.taskId.isEmpty()) transcriptChanged()
                 }
             }, group, groupFiles, userGrant,
+                scheduled = scheduled,
                 schedules = tasks.forTurn(mutex, admitted.id, grant) { view?.takeIf { !stopRequested && job?.isActive == true } },
                 replaceProfile = { before, next -> savePersona(admitted.id, before, next) },
+                effects = effects, followingUp = admitted.id != origin, replyContinuation = replyContinuation,
+                onModelTurn = { enteredModelTurn = true },
                 onInterruptedReply = { partial ->
                     check(interruptedReply == null && partial.expression != null && partial.validExpression() && partial.attachments.isNotEmpty())
                     interruptedReply = partial
@@ -815,9 +838,12 @@ internal class AssistantLane(
                                 continuationsChanged()
                             }
                         }
-                        if (reservation != null && !stopRequested && job?.isActive == true) {
-                            if (!reservation.dispatch().ok) unconfirmed = true
-                            else if (reservation.item.resumeOnCompletion) {
+                        if (reservation != null) synchronized(sharing) {
+                            val stopped = stopRequested || job?.isActive != true
+                            if (stopped || !reservation.dispatch().ok) {
+                                store.declineHandoff(id, reservation.item.id, stopped)
+                            }
+                            if (!stopped && reservation.item.resumeOnCompletion) {
                                 activeWaiting += reservation.item.id
                                 continuationsChanged()
                             }
@@ -835,11 +861,9 @@ internal class AssistantLane(
                             }
                             MessageRole.TOOL -> {
                                 message.toolCallId?.let { key ->
-                                    awaitingReceipts.remove(key)
                                     removeRegenerationTool(key)
                                     toolActivity = toolActivity?.let { it.copy(runningCallIds = it.runningCallIds - key) }
                                 }
-                                if (message.toolStatus == ToolOutcomeStatus.UNCONFIRMED) unconfirmed = true
                             }
                             else -> Unit
                         }
@@ -847,29 +871,33 @@ internal class AssistantLane(
                     }
                 }
             }
-            if (!unconfirmed) {
+            if (!effects.unconfirmed) {
                 if (group != null) {
                     groupOutput = group.result(produced).takeIf { it.validFor(group.input) }
                     status = if (groupOutput == null) FAILED else SUCCEEDED
                     detail = if (groupOutput == null) "好友没有返回有效的群聊发言。" else ""
                 } else {
-                    val last = produced.lastOrNull { it.role == MessageRole.ASSISTANT }
-                    val answer = last?.let { DeliverResponseProtocol.readableText(it, ToolReceipts(produced)) }.orEmpty()
-                    val delivered = answer.isNotBlank() || last?.let { it.hasExpression || it.toolCalls.isEmpty() && it.attachments.isNotEmpty() } == true
-                    val outcome = produced.latestTaskPlan()
+                    val conclusion = TurnConclusion(produced)
                     when {
-                        outcome?.needsReview == true -> {
+                        scheduled != null -> {
+                            val result = scheduled.complete(produced, conclusion.answer)
+                            status = result.status.name
+                            detail = result.detail
+                            taskBaseline = result.baseline
+                        }
+                        admitted.issuer.isNotEmpty() -> {
+                            val failure = conclusion.delegationFailure
+                            status = if (failure == null) SUCCEEDED else FAILED
+                            detail = failure ?: conclusion.answer
+                        }
+                        conclusion.waitingForPeers -> {
                             yieldedToPeers = true
                             status = SUCCEEDED
                             detail = ""
                         }
-                        outcome?.handedBack == true && admitted.journal.isNotEmpty() -> {
-                            status = FAILED
-                            detail = checkNotNull(outcome.reason)
-                        }
                         else -> {
-                            status = if (delivered) SUCCEEDED else FAILED
-                            detail = if (delivered) answer else "好友没有返回可读结果。"
+                            status = if (conclusion.hasReply) SUCCEEDED else FAILED
+                            detail = if (conclusion.hasReply) conclusion.answer else "好友没有返回可读结果。"
                         }
                     }
                 }
@@ -877,7 +905,7 @@ internal class AssistantLane(
         } catch (_: CancellationException) {
             // Distinguish a requested stop from revocation inside the commit boundary.
         } catch (failure: CompactionFailure) {
-            if (!unconfirmed && awaitingReceipts.isEmpty()) {
+            if (!effects.unconfirmed) {
                 failedCheckpoint = failure.marker
                 status = FAILED
                 detail = failure.reason
@@ -894,11 +922,25 @@ internal class AssistantLane(
             draft = null
             status = if (failure.unconfirmed) INTERRUPTED else FAILED
             detail = failure.detail
-        } catch (_: InterruptedReply) {
+        } catch (failure: ProviderRequestException) {
+            if (admitted.isOrdinaryPrivateReply && admitted.id == origin) {
+                providerUnconfirmed = failure.issue == ReplyIssue.UNCONFIRMED
+                status = if (providerUnconfirmed) INTERRUPTED else FAILED
+                detail = when (failure.failureStatus) {
+                    401, 403 -> "模型服务未授权，请检查模型设置。"
+                    402 -> "模型服务余额不足，请检查模型设置。"
+                    else -> failure.issue?.label ?: "好友未能完成请求，请核对模型服务或查看对话。"
+                }
+            } else if (!effects.unconfirmed) {
+                status = FAILED
+                detail = "好友未能完成请求，请核对模型服务或查看对话。"
+            }
+        } catch (failure: InterruptedReply) {
             // A partial stream never authorizes the provisional tool calls.
-            if (!unconfirmed && awaitingReceipts.isEmpty()) detail = "模型没有返回完整回复。请核对已有结果后再决定是否重试。"
+            if (!effects.unconfirmed) detail = if (admitted.isOrdinaryPrivateReply && admitted.id == origin) failure.issue.label
+                else "模型没有返回完整回复。请核对已有结果后再决定是否重试。"
         } catch (_: Exception) {
-            if (!unconfirmed && awaitingReceipts.isEmpty()) { status = FAILED; detail = "好友未能完成请求，请核对模型服务或查看对话。" }
+            if (!effects.unconfirmed) { status = FAILED; detail = "好友未能完成请求，请核对模型服务或查看对话。" }
         } finally {
             handoffs.release()
             withContext(NonCancellable) {
@@ -906,25 +948,38 @@ internal class AssistantLane(
                     approvals.release()
                     val latest = checkNotNull(view)
                     val active = checkNotNull(latest.active)
-                    // A cancelled in-flight tool without a receipt may already have changed its target.
-                    if (unconfirmed || awaitingReceipts.isNotEmpty() && pending == null && groupFiles?.request == null) {
-                        if (status != INTERRUPTED) detail = INTERRUPTED_DETAIL
-                        status = INTERRUPTED
-                    } else if (stopRequested) {
-                        status = STOPPED
-                        detail = "已停止；已执行的操作不会撤销。"
-                    } else if (job?.isActive != true) {
-                        status = INTERRUPTED
-                        detail = INTERRUPTED_DETAIL
-                    } else if (yieldedToPeers && activeWaiting.isEmpty()) {
-                        status = FAILED
-                        detail = UnfinishedGoal().detail
-                    }
                     try {
-                        val finished = active.copy(groupOutput = groupOutput.takeIf { status == SUCCEEDED })
-                        store.finishRun(id, finished, status, detail, draft, failedCheckpoint.takeIf { status == FAILED }, interruptedReply)
+                        // The last lease check and promotion must not straddle a revocation.
+                        synchronized(sharing) {
+                            // A cancelled in-flight tool without a receipt may already have changed its target.
+                            val needsReview = effects.unconfirmed || providerUnconfirmed
+                            val ordinary = active.isOrdinaryPrivateReply && admitted.id == origin
+                            if (needsReview) {
+                                if (status != INTERRUPTED) detail = INTERRUPTED_DETAIL
+                                status = INTERRUPTED
+                            } else if (stopRequested) {
+                                status = STOPPED
+                                detail = if (ordinary) "" else "已停止；已执行的操作不会撤销。"
+                            } else if (job?.isActive != true) {
+                                status = INTERRUPTED
+                                detail = INTERRUPTED_DETAIL
+                            } else if (yieldedToPeers && activeWaiting.isEmpty()) {
+                                status = FAILED
+                                detail = UnfinishedGoal().detail
+                            }
+                            val finished = active.copy(groupOutput = groupOutput.takeIf { status == SUCCEEDED })
+                            val recovery = if (!ordinary || needsReview) null else when {
+                                status == STOPPED -> effects.replyRecovery ?: replyContinuation?.recovery?.takeUnless { enteredModelTurn }
+                                job?.isActive == true && status in setOf(FAILED, INTERRUPTED) -> effects.replyRecovery
+                                else -> null
+                            }
+                            store.finishRun(id, finished, status, detail, draft, failedCheckpoint.takeIf { status == FAILED }, interruptedReply,
+                                taskBaseline = taskBaseline.takeIf { status == SUCCEEDED || status == com.henry.dalapp.tasks.RunStatus.QUIET.name },
+                                ordinary = ordinary, recovery = recovery, requiresReview = ordinary && needsReview)
+                        }
                         if (status == SUCCEEDED && activeWaiting.isNotEmpty()) resumes[admitted.id] =
-                            ResumeGroup(activeWaiting.toList(), profile, grant, origin, permissions)
+                            ResumeGroup(activeWaiting.toList(), checkNotNull(profile.continuationIdentity(config)),
+                                grant, origin, permissions, config.compaction.grant)
                         publish(latest.copy(active = null))
                     } catch (_: java.sql.SQLException) {
                         // Keep admission closed until currentView can confirm or interrupt this exact run.
@@ -950,14 +1005,25 @@ internal class AssistantLane(
 
 internal fun HostRun.withoutApproval() = copy(approvalId = "", approvalCall = null, preview = "")
 
+internal val HostRun.isOrdinaryPrivateReply get() = !isGroup && taskId.isEmpty() && issuer.isEmpty() && !compacting
+
 internal fun ServerStore.finishRun(
     owner: String, run: HostRun, status: String, detail: String,
     draft: AgentMessage? = null, failedCheckpoint: AgentMessage? = null, interruptedReply: AgentMessage? = null,
+    taskBaseline: String? = null, ordinary: Boolean = run.isOrdinaryPrivateReply,
+    recovery: ReplyRecovery? = null, requiresReview: Boolean = false,
 ) {
     check(interruptedReply == null || (status == STOPPED || status == INTERRUPTED) && !run.compacting)
     val retained = interruptedReply ?: draft?.takeIf { it.expression == null && it.content.isNotBlank() }
         ?.copy(isStreaming = false, toolCalls = emptyList())
-    val notice = if (status == SUCCEEDED || run.compacting) null else AgentMessage(role = MessageRole.NOTICE, content = detail, isError = status != STOPPED)
+    val notice = when {
+        status == SUCCEEDED || status == com.henry.dalapp.tasks.RunStatus.QUIET.name || run.compacting -> null
+        ordinary && failedCheckpoint != null -> null // The checkpoint already carries the failure.
+        ordinary && status == STOPPED && recovery == null -> null
+        ordinary && status == STOPPED -> AgentMessage(role = MessageRole.NOTICE, recovery = recovery)
+        else -> AgentMessage(role = MessageRole.NOTICE, content = detail, isError = status != STOPPED,
+            recovery = recovery, requiresReview = requiresReview)
+    }
     publish(owner, run.copy(status = status, detail = detail.take(MAX_DELEGATION_DETAIL)),
-        listOfNotNull(retained, failedCheckpoint, notice), finished = true)
+        listOfNotNull(retained, failedCheckpoint, notice), finished = true, taskBaseline = taskBaseline)
 }

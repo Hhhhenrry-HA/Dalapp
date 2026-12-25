@@ -32,7 +32,19 @@ data class HostFileRequest(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val groupRunId: String = "",
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val handoff: HostHandoffRef? = null,
 )
+
+/** VPS issuers read through their own lane. A phone issuer presents the receipt bound at admission. */
+@Serializable
+data class HostHandoffRef(val runId: String, val receiptId: String, val targetId: String, val phoneOwnerId: String? = null) {
+    val digest get() = contentDigest(HostWire.json.encodeToString(serializer(), this))
+    override fun toString() = "HostHandoffRef(runId=$runId)"
+}
+
+fun MessageAttachment.isHandoffImage() = kind == AttachmentKind.IMAGE && isGroupMediaDescriptor()
 
 /** Known encodings of generated images and synthesized speech. */
 fun MessageAttachment.hostedMediaExtension(): String? = when (kind) {

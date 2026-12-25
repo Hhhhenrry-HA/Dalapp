@@ -27,6 +27,17 @@ class ExpressionProblem(val detail: String) : Exception(detail) {
     }
 }
 
+/** One paid part. Preparing references or waiting for a dispatcher has not sent a request. */
+internal class MediaDispatch(private val started: () -> Unit = {}) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<MediaDispatch>
+    @Volatile var submitted = false
+        private set
+    fun submit() {
+        submitted = true
+        started()
+    }
+}
+
 /** One-shot access to guest inputs provided by the approving device. */
 interface GuestPortraits {
     suspend fun readGuest(member: GroupMember): PortraitSubject
@@ -85,7 +96,7 @@ internal class ChatExpression(
 
     suspend fun send(
         call: ToolCall, plan: ExpressionPlan, mode: ApprovalMode, approvals: ApprovalRequester,
-        draft: (ReplyContent) -> Unit, interrupted: suspend (ReplyContent) -> Unit,
+        draft: (ReplyContent) -> Unit, interrupted: suspend (ReplyContent) -> Unit, effects: TurnEffects,
     ): ReplyContent {
         val picture = plan.picture
         val voice = plan.voice
@@ -141,19 +152,26 @@ internal class ChatExpression(
             coroutineScope {
                 plan.parts.mapIndexedNotNull { index, part ->
                     if (part.type == ExpressionPart.TEXT) return@mapIndexedNotNull null
-                    async {
+                    val dispatch = MediaDispatch()
+                    async(dispatch) {
                         currentCoroutineContext().ensureActive()
                         try {
                             files[index] = if (part.type == ExpressionPart.IMAGE) services.draw(checkNotNull(request))
                                 else services.speak(checkNotNull(speech), part)
-                        } catch (e: CancellationException) { throw e }
-                          catch (e: Exception) { failures[index] = e.failureCategory() }
+                        } catch (e: CancellationException) {
+                            if (dispatch.submitted) effects.lost()
+                            throw e
+                        } catch (e: Exception) {
+                            failures[index] = e.failureCategory()
+                            if (failures[index] == null) effects.lost()
+                        }
                     }
                 }.awaitAll()
             }
             currentCoroutineContext().ensureActive()
-        } catch (e: CancellationException) {
-            // Keep already completed paid results, not unsent text or a prospective group mention.
+            if (effects.unconfirmed) throw IncompleteToolWork(true)
+        } catch (e: Exception) {
+            // Keep completed paid results, not unsent text or a prospective group mention.
             if (files.any { it != null }) withContext(NonCancellable) { interrupted(plan.compose(files, completedOnly = true)) }
             throw e
         }
@@ -171,22 +189,30 @@ internal data class ReplyContent(val text: String, val files: List<MessageAttach
         toolCalls = emptyList(), providerPayloadJson = null, expression = layout, isStreaming = pending)
 }
 
+internal fun Exception.mediaToolFailure(detail: String) = ToolExecutionResult(
+    if (failureCategory() == null) ToolOutcomeStatus.UNCONFIRMED else ToolOutcomeStatus.FAILED,
+    kotlinx.serialization.json.buildJsonObject {
+        put("ok", kotlinx.serialization.json.JsonPrimitive(false))
+        put("error", kotlinx.serialization.json.JsonPrimitive(detail))
+    }.toString(),
+)
+
 private fun Exception.failureCategory(): MediaFailure? {
     val code = when (this) {
-        is ImageServiceFailure -> httpStatus
+        is ImageServiceFailure -> return confirmedFailure
         is com.henry.dalapp.speech.SpeechException -> {
-            if (error == com.henry.dalapp.speech.SpeechError.STORAGE) return MediaFailure.STORAGE
+            when (error) {
+                com.henry.dalapp.speech.SpeechError.STORAGE -> return MediaFailure.STORAGE
+                com.henry.dalapp.speech.SpeechError.INVALID_CREDENTIALS -> return MediaFailure.AUTHORIZATION
+                com.henry.dalapp.speech.SpeechError.NOT_CONFIGURED, com.henry.dalapp.speech.SpeechError.INVALID_ENDPOINT,
+                com.henry.dalapp.speech.SpeechError.INVALID_ARGUMENTS -> return MediaFailure.REJECTED
+                else -> Unit
+            }
             httpStatus
         }
         else -> null
     }
-    return when (code) {
-        401, 403 -> MediaFailure.AUTHORIZATION
-        402 -> MediaFailure.BALANCE
-        429 -> MediaFailure.BUSY
-        400, 404, 413, 422 -> MediaFailure.REJECTED
-        else -> null // Unknown outcome. Neither provider bodies nor local paths belong in history.
-    }
+    return mediaHttpFailureCategory(code)
 }
 
 /** Build a single layout from the model order, not coroutine completion order. Drafts have no playable files. */

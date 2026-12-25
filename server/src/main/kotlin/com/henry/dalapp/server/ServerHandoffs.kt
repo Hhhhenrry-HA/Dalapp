@@ -6,7 +6,16 @@ import com.henry.dalapp.agent.AssistantAvailability
 import com.henry.dalapp.agent.AssistantConnection
 import com.henry.dalapp.agent.AssistantWork
 import com.henry.dalapp.agent.DELEGATE_TASK_TOOL
+import com.henry.dalapp.agent.DelegationDevice
 import com.henry.dalapp.agent.DelegationHandoff
+import com.henry.dalapp.agent.DelegationSource
+import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.generatedHandoffImages
+import com.henry.dalapp.host.HostHandoffRef
+import com.henry.dalapp.host.HostRequest
+import com.henry.dalapp.host.HostWire
+import com.henry.dalapp.host.isHandoffImage
+import java.sql.Connection
 import com.henry.dalapp.agent.DelegationTarget
 import com.henry.dalapp.agent.MAX_DELEGATION_DETAIL
 import com.henry.dalapp.agent.MessageRole
@@ -63,8 +72,6 @@ internal class ServerHandoffs(
             message.toolStatus == ToolOutcomeStatus.SUCCEEDED && message.fields("id") == it.item.id)
     }
 
-
-
     fun release() {
         val reserved = pending ?: return
         pending = null
@@ -91,6 +98,97 @@ internal fun AgentMessage.peerResult(owner: String, id: String, state: HostRun?)
 internal val DelegationHandoff.terminal: Boolean get() = when (status) {
     ServerEngine.SUCCEEDED, ServerEngine.FAILED, ServerEngine.STOPPED, ServerEngine.INTERRUPTED -> true
     else -> false
+}
+
+private data class HandoffAdmission(
+    val run: HostRun, val active: Boolean, val source: DelegationSource, val peerReceipt: String?,
+) {
+    fun matches(lane: String, ref: HostHandoffRef): Boolean = when (source.device) {
+        DelegationDevice.PHONE -> lane == ref.targetId && source.assistantId == ref.phoneOwnerId &&
+            source.imageReceiptDigest == ref.digest
+        DelegationDevice.SERVER -> lane == source.assistantId && ref.phoneOwnerId == null && peerReceipt == ref.receiptId
+    }
+}
+
+/** The first question is immutable. Only a peer reservation can set runs.sender, never a phone request. */
+private fun Connection.handoffAdmission(target: String, id: String): HandoffAdmission? = query(
+    """SELECT r.state,r.active,q.body,r.sender,m.body FROM runs r
+        JOIN messages q ON q.owner=r.owner AND q.id=r.question AND q.journal=r.id
+        LEFT JOIN messages m ON m.owner=r.sender AND m.handoff=r.id AND m.journal=''
+        WHERE r.owner=? AND r.id=?""", target, id,
+) { row ->
+    val run = HostWire.json.decodeFromString<HostRun>(row.getString(1))
+    val question = HostWire.json.decodeFromString<AgentMessage>(row.getString(3))
+    val source = question.delegationSource ?: return@query null
+    if (question.role != MessageRole.USER || source.delegationId != id || run.id != id || run.issuer.isBlank() ||
+        run.issuer != source.assistantName || run.taskId.isNotEmpty() || run.isGroup) return@query null
+    val sender = row.getString(4)
+    val receiptId = when (source.device) {
+        DelegationDevice.PHONE -> {
+            if (sender != null || !validUuid(source.assistantId) || source.imageReceiptDigest == null) return@query null
+            null
+        }
+        DelegationDevice.SERVER -> {
+            if (sender != source.assistantId || sender == target) return@query null
+            val receipt = HostWire.json.decodeFromString<AgentMessage>(row.getString(5) ?: return@query null)
+            if (!receipt.isHandoffReceipt(id, target)) return@query null
+            receipt.id
+        }
+    }
+    HandoffAdmission(run, row.getInt(2) != 0, source, receiptId)
+}.singleOrNull()
+
+private fun AgentMessage.isHandoffReceipt(run: String, target: String): Boolean {
+    if (!validUuid(id) || role != MessageRole.TOOL || toolName != DELEGATE_TASK_TOOL ||
+        toolStatus != ToolOutcomeStatus.SUCCEEDED || isStreaming || isError) return false
+    val fields = receiptFields()
+    return fields["ok"]?.jsonPrimitive?.booleanOrNull == true && fields["id"]?.jsonPrimitive?.content == run &&
+        fields["targetId"]?.jsonPrimitive?.content == target
+}
+
+internal fun ServerStore.canReturnHandoffImages(target: String, run: HostRun): Boolean = readHistory {
+    handoffAdmission(target, run.id)?.let { it.active && it.run.issuer == run.issuer } == true
+}
+
+/** A run ID alone can retrieve an issuer's own text result, never bytes or media descriptors. */
+internal fun ServerStore.handoffReply(lane: String, request: HostRequest): HostReply = synchronized(this) {
+    val id = request.runId
+    val ref = request.handoff
+    val missing = ServerEngine.error("NOT_FOUND")
+    if (!validUuid(id) || ref != null && (ref.runId != id || !validUuid(ref.receiptId) || !validUuid(ref.targetId))) return missing
+    val result = if (ref?.phoneOwnerId != null) {
+        val admitted = readHistory { handoffAdmission(lane, id) }?.takeIf { it.matches(lane, ref) } ?: return missing
+        HostRun(id, admitted.run.status, admitted.run.detail.take(MAX_DELEGATION_DETAIL))
+    } else {
+        val item = handoff(lane, id) ?: return missing
+        if (ref != null && (ref.targetId != item.targetId || handoffReceipt(lane, id)?.id != ref.receiptId)) return missing
+        HostRun(id, item.status, item.detail)
+    }
+    val images = if (ref != null && result.status == ServerEngine.SUCCEEDED) readHistory {
+        handoffImages(lane, ref)
+    } else emptyList()
+    HostReply(true, run = result, handoffImages = images)
+}
+
+/** No copied grant or recipient path survives either journal. Recheck the same scope for every block. */
+internal fun Connection.handoffImages(lane: String, ref: HostHandoffRef): List<MessageAttachment> {
+    if (!validUuid(ref.runId) || !validUuid(ref.targetId) || !validUuid(ref.receiptId)) return emptyList()
+    val admission = handoffAdmission(ref.targetId, ref.runId) ?: return emptyList()
+    if (admission.active || admission.run.status != ServerEngine.SUCCEEDED || !admission.matches(lane, ref)) return emptyList()
+    val committed = query("""SELECT receipt,descriptor FROM generated_media
+        WHERE owner=? AND run_id=? AND receipt IS NOT NULL""", ref.targetId, ref.runId) {
+        it.getString(1) to it.getString(2)
+    }.toHashSet()
+    if (committed.isEmpty()) return emptyList()
+    // Keep call pairing and the latest accepted plan, not the recipient's unbounded private tool output.
+    val rows = query("""SELECT json_remove(body,'$.providerPayloadJson','$.thoughts') FROM messages
+        WHERE owner=? AND journal=? AND (json_extract(body,'$.role') IN ('ASSISTANT','CHECKPOINT') OR
+            json_extract(body,'$.toolName') IN (?,?)) ORDER BY seq""", ref.targetId, ref.runId,
+        com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME, com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME) {
+        HostWire.json.decodeFromString<AgentMessage>(it.getString(1))
+    }
+    val products = rows.map { row -> row.copy(attachments = row.attachments.filter { (row.id to it.mediaDescriptor) in committed }) }
+    return generatedHandoffImages(products).filter { it.isHandoffImage() }
 }
 
 private fun AgentMessage.receiptFields() = AgentJson.parseToJsonElement(content).jsonObject

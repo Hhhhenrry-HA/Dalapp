@@ -14,8 +14,21 @@ object ImageGenChoices {
     val GPT_QUALITIES = listOf("auto", "low", "medium", "high", "xhigh", "max")
     val OPENAI_IMAGE_QUALITIES = listOf("auto", "low", "medium", "high")
     val BACKGROUNDS = listOf("auto", "opaque", "transparent")
-    val GPT_FORMATS = listOf("png", "jpeg", "webp", "gif")
     val OPENAI_IMAGE_FORMATS = listOf("png", "jpeg", "webp")
+    val GPT_FORMATS = OPENAI_IMAGE_FORMATS + "gif"
+    internal val TRANSPARENT_STATIC_FORMATS = setOf("png", "webp")
+    internal const val GIF_DEFAULT_SIZE = "512x512"
+    internal val GIF_FRAMES = 2..16
+    internal const val GIF_DEFAULT_FRAMES = 8
+    internal val GIF_FRAME_DURATION_MS = 20..2000
+    internal const val GIF_DEFAULT_FRAME_DURATION_MS = 150
+    internal val GEMINI_FORMATS = listOf("png", "jpeg")
+    internal val GEMINI_CUSTOM_SIDES = 512..2048
+    internal const val GEMINI_CUSTOM_MAX_RATIO = 8
+    internal val GEMINI_CUSTOM_PIXELS = 262_144L..4_194_304L
+    internal val SEED_RANGE = 0L..0xffff_ffffL
+    internal const val SAMPLING_MIN_STEPS = 1
+    internal const val SAMPLING_MIN_CFG = 0.0
     val GEMINI_ASPECT_RATIOS = listOf("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9", "1:4", "4:1", "1:8", "8:1")
     val GEMINI_TIERS = listOf("1K", "2K", "4K", "8K")
     val GEMINI_THINKING_LEVELS = listOf("minimal", "medium", "high")
@@ -57,6 +70,10 @@ data class ComflyNode(
     /** 输入名 → 上游节点 ID。 */
     val links: Map<String, String>,
 )
+
+internal enum class ComflySamplingInput(val input: String) {
+    STEPS("steps"), CFG("cfg"), SAMPLER("sampler_name"), SCHEDULER("scheduler"),
+}
 
 object ComflyWorkflow {
     internal data class Target(val nodeId: String, val input: String?)
@@ -118,6 +135,11 @@ object ComflyWorkflow {
     /** 映射里每个必填位置都有对应节点，写入位置不能重叠。 */
     fun isComplete(nodes: List<ComflyNode>, map: Map<ComflyRole, String>): Boolean =
         runCatching { resolve(nodes, map) }.isSuccess
+
+    internal fun resolve(graph: JsonObject, nodeMapJson: String): Map<ComflyRole, Target> {
+        val map = parseMap(nodeMapJson.ifBlank { DEFAULT_COMFLY_NODE_MAP })
+        return resolve(nodes(graph), map)
+    }
 
     internal fun resolve(nodes: List<ComflyNode>, map: Map<ComflyRole, String>): Map<ComflyRole, Target> {
         val byId = nodes.associateBy { it.id }

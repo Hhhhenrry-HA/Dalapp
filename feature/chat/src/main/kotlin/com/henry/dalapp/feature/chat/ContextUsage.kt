@@ -49,7 +49,11 @@ internal data class PrivateChatTranscript(
     fun showing(draft: RegenerationDraft?): PrivateChatTranscript {
         if (draft == null) return this
         val question = committed.indexOfLast { it.id == draft.questionId }
-        return if (question < 0) this else copy(visible = committed.take(question + 1) + draft.messages)
+        if (question < 0) return this
+        val edit = draft.messages.firstOrNull()?.takeIf { it.role == MessageRole.USER }
+            ?: return copy(visible = committed.take(question + 1) + draft.messages)
+        val input = committed[question].copy(content = edit.content, translation = null)
+        return copy(visible = committed.take(question) + input + draft.messages.drop(1))
     }
 }
 

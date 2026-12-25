@@ -8,6 +8,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -46,17 +47,18 @@ import com.henry.dalapp.ui.components.DalappSpacing
 @Composable
 internal fun AssistantChatHeading(title: String, presence: AssistantPresence, modifier: Modifier, onProfile: (() -> Unit)?) {
     val status = stringResource(presence.label)
-    // Use the entire heading as the long-press target, not just the 7 dp light.
-    TooltipBox(
-        modifier = modifier,
-        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
-        tooltip = { PlainTooltip { Text(status) } },
-        state = rememberTooltipState(),
-        focusable = false,
-    ) {
-        ChatHeading(title, stringResource(R.string.chat_profile), onProfile,
-            Modifier.semantics(mergeDescendants = true) { stateDescription = status }) {
-            PresenceLight(presence)
+    // TooltipBox applies its modifier to an inner anchor. Keep the top bar's weight on its direct child.
+    Box(modifier) {
+        TooltipBox(
+            positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+            tooltip = { PlainTooltip { Text(status) } },
+            state = rememberTooltipState(),
+            focusable = false,
+        ) {
+            ChatHeading(title, stringResource(R.string.chat_profile), onProfile,
+                Modifier.semantics(mergeDescendants = true) { stateDescription = status }) {
+                PresenceLight(presence)
+            }
         }
     }
 }

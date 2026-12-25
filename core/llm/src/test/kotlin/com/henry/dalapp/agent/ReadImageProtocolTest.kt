@@ -54,6 +54,29 @@ class ReadImageProtocolTest {
         }
     }
 
+    @Test fun `hosted snapshots are optional across protocols but required input and interruptions still fail`() {
+        val bytes = Base64.getDecoder().decode(png)
+        val hosted = MessageAttachment(name = "shot.png", mimeType = "image/png", localPath = "",
+            kind = AttachmentKind.IMAGE, sizeBytes = bytes.size.toLong(), contentSource = { bytes })
+        val missing = hosted.copy(contentSource = { throw java.io.IOException() })
+        for (tool in listOf(READ_IMAGE_TOOL_NAME, READ_OFFICE_TOOL_NAME)) {
+            val batch = assistant.copy(toolCalls = listOf(imageCall.copy(name = tool), otherCall))
+            fun rows(image: MessageAttachment) = listOf(user, batch, receipt(image).copy(toolName = tool), other)
+            for (provider in ProviderType.entries) {
+                assertEquals(expected(png), wireParts(provider, rows(hosted)))
+                assertEquals(expected() + Wire.Note(hosted.name), wireParts(provider, rows(missing)))
+                assertEquals(expected(), wireParts(provider, rows(hosted.copy(contentSource = { error("unexpected read") })), vision = false))
+            }
+            val interrupted = hosted.copy(contentSource = { throw java.io.InterruptedIOException() })
+            org.junit.Assert.assertThrows(java.io.InterruptedIOException::class.java) {
+                RequestImages(rows(interrupted), true).toolImages(2, 3)
+            }
+        }
+        org.junit.Assert.assertThrows(java.io.IOException::class.java) {
+            RequestImages(listOf(user.copy(attachments = listOf(missing))), true).userImages(0).single().encode()
+        }
+    }
+
     @Test fun `group media overflow preserves user input and newest generated image without reading omitted bytes`() {
         val file = tmp.newFile().apply { writeBytes(byteArrayOf(42)) }
         val image = MessageAttachment(name = "new.png", mimeType = "image/png", localPath = file.path, kind = AttachmentKind.IMAGE)

@@ -21,21 +21,100 @@ class AssistantToolsTest {
         val history = ConversationHistorySource(member.id, { emptyList() }, { listOf(thread) }) { emptyList() }
         val profile = UpdateProfileTool(ResidentProfile()) { _, _ -> error("Registration only") }
         val skill = SkillSaveTool({ null }) { _, _ -> error("Registration only") }
-        fun names(group: GroupTurn?, interactive: Boolean = true, regenerating: Boolean = false) = conversationTools(history, profile, skill,
-            listOf(TaskPlanTool), group, interactive, ownerTools = { listOf(createReadSkillTool { null }) }, regenerating = regenerating) {
-            check(group == null && !regenerating)
+        fun names(entry: AssistantEntry) = entry.conversationTools(history, profile, skill,
+            { listOf(TaskPlanTool) }, ownerTools = { listOf(createReadSkillTool { null }) }) {
+            check(entry == AssistantEntry.Private || entry == AssistantEntry.FollowUp)
             listOf(cancelContinuationsTool { false })
         }.map { it.definition.name }.toSet()
-        val private = names(null)
-        val owner = names(direct)
+        val private = names(AssistantEntry.Private)
+        val owner = names(AssistantEntry.Group(direct))
         assertTrue(CANCEL_CONTINUATIONS_TOOL in private && GROUP_REPLY !in private)
-        assertEquals(private - CANCEL_CONTINUATIONS_TOOL, names(null, regenerating = true))
+        assertEquals(private - CANCEL_CONTINUATIONS_TOOL, names(AssistantEntry.Replacement))
         assertEquals(private - CANCEL_CONTINUATIONS_TOOL + GROUP_REPLY, owner)
         val restricted = setOf(UpdateProfileTool.TOOL_NAME, SKILL_SAVE_TOOL_NAME, TASK_PLAN_TOOL_NAME, SKILL_READ_TOOL_NAME)
         assertTrue(owner.containsAll(restricted))
-        assertEquals(owner - restricted, names(relay))
-        assertEquals(private - restricted, names(null, interactive = false))
-        assertEquals(owner, names(GroupTurn.idle(thread, member.id, remote = true)))
+        assertEquals(owner - restricted, names(AssistantEntry.Group(relay)))
+        assertEquals(private - restricted, names(AssistantEntry.FollowUp))
+        assertEquals(private - restricted - CANCEL_CONTINUATIONS_TOOL, names(AssistantEntry.Scheduled))
+        assertTrue(names(AssistantEntry.Delegated(true)).isEmpty())
+        assertEquals(owner, names(AssistantEntry.Group(GroupTurn.idle(thread, member.id, remote = true))))
+    }
+
+    @Test fun bothHostsRequireARealReturnChannelAndOnlyScheduledRunsReportTasks() {
+        val files = LocalDirectoryWorkspace(temporary.newFolder())
+        val hosts = listOf(AssistantToolWorkspace.FilesOnly(files),
+            AssistantToolWorkspace.Routed(TurnWorkspaces(files, LOCAL_WORKSPACE_ID, emptyList())))
+        val report = com.henry.dalapp.tasks.REPORT_TASK
+        val public = setOf(IMAGE_GENERATE_TOOL_NAME, GENERATE_SPEECH_TOOL, ToolNames.PRESENT)
+        val expected = mapOf(
+            AssistantEntry.Private to public,
+            AssistantEntry.Replacement to public,
+            AssistantEntry.FollowUp to public,
+            AssistantEntry.Scheduled to public + report,
+            AssistantEntry.Delegated(true) to setOf(IMAGE_GENERATE_TOOL_NAME),
+            AssistantEntry.Delegated(false) to emptySet(),
+        )
+        fun tool(name: String) = object : AgentTool {
+            override val definition = ToolDefinition(name, name, kotlinx.serialization.json.buildJsonObject {})
+            override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject): ToolExecutionResult =
+                error("Assembly must not execute a service")
+        }
+        for (host in hosts) for ((entry, allowed) in expected) {
+            val registry = assembleAssistantTools(ModelPreset(name = "tools"), host, entry = entry,
+                serviceTools = { listOf(tool(IMAGE_GENERATE_TOOL_NAME), tool(GENERATE_SPEECH_TOOL)) }, taskReport = tool(report))
+            assertEquals(allowed, registry.definitions().map { it.name }.intersect(public + report))
+        }
+    }
+
+    @Test fun bothHostsAcceptOnlyReleasedHandoffArtAsACompleteReplyWithoutText() = kotlinx.coroutines.test.runTest {
+        val files = LocalDirectoryWorkspace(temporary.newFolder())
+        val preset = ModelPreset(name = "agent", model = "mock")
+        val image = MessageAttachment(name = "icon.png", mimeType = "image/png", localPath = "icon", kind = AttachmentKind.IMAGE)
+        val handoff = AssistantEntry.Delegated(true)
+        val hosts = listOf(AssistantToolWorkspace.FilesOnly(files),
+            AssistantToolWorkspace.Routed(TurnWorkspaces(files, LOCAL_WORKSPACE_ID, emptyList())))
+        for (host in hosts) for ((entry, product) in listOf(
+            handoff to image, handoff to image.copy(awaitingReview = true), handoff to null, AssistantEntry.Private to image,
+        )) {
+            val acceptsImageOnly = entry == handoff && product == image
+            var generations = 0
+            val draw = object : AgentTool {
+                override val definition = ToolDefinition(IMAGE_GENERATE_TOOL_NAME, "draw", kotlinx.serialization.json.buildJsonObject {}, readOnly = false)
+                override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject): ToolExecutionResult {
+                    generations++
+                    return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}", attachments = listOf(product ?: image),
+                        privateToTurn = product == null)
+                }
+            }
+            val registry = assembleAssistantTools(preset, host, entry = entry, serviceTools = { listOf(draw) })
+            var requests = 0
+            val adapter = object : LlmAdapter {
+                override suspend fun fetchModels(preset: ModelPreset) = emptyList<String>()
+                override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+                    val log = RequestLogEntry(provider = preset.provider, model = preset.model, url = "mock")
+                    return when (++requests) {
+                        1 -> LlmChatResult("Working", toolCalls = listOf(ToolCall("draw", IMAGE_GENERATE_TOOL_NAME, "{}")), requestLog = log)
+                        2 -> LlmChatResult("", requestLog = log)
+                        else -> LlmChatResult("Final text", requestLog = log)
+                    }
+                }
+            }
+            val rows = AgentRunner(adapter).run(preset, "", emptyList(), registry, ApprovalMode.AUTO, object : ApprovalRequester {
+                override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = error("Unexpected approval")
+            })
+            val result = TurnConclusion(rows)
+            assertEquals(1, generations)
+            assertEquals(if (acceptsImageOnly) 2 else 3, requests)
+            if (acceptsImageOnly) {
+                assertNull(result.delegationFailure)
+                assertEquals(listOf(image), result.images)
+                assertTrue(result.answer.isEmpty())
+                assertEquals(MessageRole.TOOL, rows.last().role)
+            } else {
+                assertEquals("Final text", result.answer)
+                if (entry == handoff) assertTrue(result.images.isEmpty())
+            }
+        }
     }
 
     @Test fun textOnlyModelsDoNotRegisterOrLoadTools() {
@@ -43,7 +122,7 @@ class AssistantToolsTest {
         val registry = assembleAssistantTools(
             preset = ModelPreset(name = "plain", supportsTools = false),
             workspace = AssistantToolWorkspace.FilesOnly(workspace),
-            delivery = DeliverResponseConfig(enabled = true),
+            entry = AssistantEntry.Private, delivery = DeliverResponseConfig(enabled = true),
             assistantTools = { error("Assistant tools must not be loaded") },
             serviceTools = { error("Service tools must not be loaded") },
             mcp = { error("MCP tools must not be loaded") },
@@ -58,8 +137,8 @@ class AssistantToolsTest {
         val preset = ModelPreset(name = "agent")
         val read: (String) -> com.henry.dalapp.agent.SkillDocument? = { null }
         val routed = TurnWorkspaces(workspace, LOCAL_WORKSPACE_ID, emptyList())
-        val server = assembleAssistantTools(preset, AssistantToolWorkspace.FilesOnly(workspace), memory, readSkill = read)
-        val phone = assembleAssistantTools(preset, AssistantToolWorkspace.Routed(routed), memory, readSkill = read)
+        val server = assembleAssistantTools(preset, AssistantToolWorkspace.FilesOnly(workspace), memory, readSkill = read, entry = AssistantEntry.Private)
+        val phone = assembleAssistantTools(preset, AssistantToolWorkspace.Routed(routed), memory, readSkill = read, entry = AssistantEntry.Private)
         val shared = setOf(ToolNames.READ, ToolNames.WRITE, TASK_PLAN_TOOL_NAME, SKILL_READ_TOOL_NAME)
         val serverNames = server.definitions().map { it.name }.toSet()
         val phoneNames = phone.definitions().map { it.name }.toSet()
@@ -77,7 +156,7 @@ class AssistantToolsTest {
         val workspace = AssistantToolWorkspace.FilesOnly(LocalDirectoryWorkspace(temporary.newFolder()))
         val snapshot = ImageSnapshot { _, _, _ -> error("Registration must not snapshot a file") }
         fun names(delivery: DeliverResponseConfig?, vision: Boolean, images: ImageSnapshot?) = assembleAssistantTools(
-            ModelPreset(name = "agent", supportsVision = vision), workspace, images = images, delivery = delivery,
+            ModelPreset(name = "agent", supportsVision = vision), workspace, images = images, delivery = delivery, entry = AssistantEntry.Private,
         ).definitions().map { it.name }.toSet()
         val inactive = names(null, vision = true, images = null)
         assertEquals(inactive, names(DeliverResponseConfig(enabled = false), vision = false, images = snapshot))

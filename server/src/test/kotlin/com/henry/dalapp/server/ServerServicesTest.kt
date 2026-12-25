@@ -22,7 +22,7 @@ class ServerServicesTest {
             val main = HostRun("run", "running")
             fun tools(kinds: List<HostServiceKind>, run: HostRun = main): List<AgentTool> {
                 val config = store.config().copy(services = kinds.associate { it.wireId to Revision(1L, it.project(source)) })
-                return services.tools(config, "owner", run, store, emptyList())
+                return services.tools(config, "owner", run, store, null)
             }
             assertTrue(tools(emptyList()).isEmpty())
             val web = tools(listOf(HostServiceKind.WEB))
@@ -34,7 +34,18 @@ class ServerServicesTest {
                 assertEquals(setOf(GENERATE_SPEECH_TOOL, IMAGE_GENERATE_TOOL_NAME), generated.map { it.definition.name }.toSet())
                 assertTrue(generated.all { it.requiresApproval(ApprovalMode.ASK) && !it.requiresApproval(ApprovalMode.AUTO) })
             }
-            assertTrue(tools(media, main.copy(issuer = "delegated")).isEmpty())
+            val delegated = main.copy(issuer = "delegated")
+            val workspace = com.henry.dalapp.env.AssistantToolWorkspace.FilesOnly(
+                com.henry.dalapp.env.LocalDirectoryWorkspace(root.newFolder()))
+            fun offered(channel: Boolean, supportsTools: Boolean = true) = com.henry.dalapp.env.assembleAssistantTools(
+                ModelPreset(name = "Fixture", supportsTools = supportsTools), workspace,
+                serviceTools = { tools(media, delegated) },
+                entry = com.henry.dalapp.env.AssistantEntry.Delegated(channel),
+            ).definitions().map { it.name }.toSet().intersect(setOf(GENERATE_SPEECH_TOOL, IMAGE_GENERATE_TOOL_NAME,
+                DELEGATE_TASK_TOOL, PRESENT_TOOL_NAME))
+            assertEquals(setOf(IMAGE_GENERATE_TOOL_NAME), offered(true))
+            assertTrue(offered(false).isEmpty())
+            assertTrue(offered(true, supportsTools = false).isEmpty())
         }
     }
 

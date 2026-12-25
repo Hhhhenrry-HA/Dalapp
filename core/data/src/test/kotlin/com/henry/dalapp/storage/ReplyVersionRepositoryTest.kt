@@ -7,6 +7,7 @@ import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.ReplyKind
 import com.henry.dalapp.agent.ReplyLayout
 import com.henry.dalapp.agent.ReplyPart
+import com.henry.dalapp.agent.ReplyRecovery
 import com.henry.dalapp.agent.CompactionRecord
 import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupMember
@@ -81,6 +82,7 @@ class ReplyVersionRepositoryTest {
         assertEquals(prefix + listOf(previousReply, afterQuestion), repo.getMessages(id))
         val newReply = answer("new reply")
         repo.commitReply(id, newReply)
+        repo.completeRun(id)
 
         assertNull(repo.observeRegenerationDraft(id).first())
         assertEquals(prefix + listOf(toolRequest, toolResult, newReply), repo.getMessages(id))
@@ -126,6 +128,34 @@ class ReplyVersionRepositoryTest {
             if (regenerating) repo.finishRun(owner) else repo.commitReply(owner, original)
         }
         assertEquals(original, repo.getMessages(owner).last())
+    }
+
+    @Test fun stoppingAfterTheFinalRowOrLosingAReceiptNeverPromotesTheCandidate() = runTest {
+        for (case in com.henry.dalapp.parity.Replacement.entries) {
+            val question = user("question")
+            val original = answer("original")
+            val id = saveQuestion(repo.ensureAssistant(), question)
+            repo.commitReply(id, original)
+            val before = repo.getMessages(id)
+            checkNotNull(repo.beginRegeneration(id, question.id, original.id))
+            val draft = case.draft()
+            for (row in draft) {
+                if (row.role == MessageRole.TOOL) assertTrue(repo.appendMessage(id, row)) else repo.commitReply(id, row)
+            }
+            assertEquals(original, repo.getMessages(id).last())
+            if (!case.stopped) {
+                val result = runCatching { repo.completeRun(id) }
+                if (case.promotes) result.getOrThrow()
+                else assertTrue(result.exceptionOrNull() is com.henry.dalapp.agent.IncompleteToolWork)
+            }
+            assertEquals(!case.promotes, repo.finishRun(id))
+            assertFalse(repo.finishRun(id))
+            val expected = if (case.promotes) before.dropLast(1) + draft else before
+            assertEquals(expected, repo.getMessages(id))
+            val archive = repo.observeReplyVersions(id).first().getValue(question.id).single()
+            assertEquals(!case.promotes, archive.interrupted)
+            assertEquals(if (case.promotes) listOf(original) else draft, archive.messages)
+        }
     }
 
     @Test
@@ -197,6 +227,7 @@ class ReplyVersionRepositoryTest {
         assertEquals(listOf(question), repo.beginRegeneration(id, question.id, reply.id))
         val replacement = answer("A new answer")
         repo.commitReply(id, replacement)
+        repo.completeRun(id)
         val archived = repo.observeReplyVersions(id).first().getValue(question.id).single()
         assertEquals(listOf(reply), archived.messages)
         assertEquals(listOf(question, replacement), repo.getMessages(id))
@@ -255,6 +286,7 @@ class ReplyVersionRepositoryTest {
         checkNotNull(repo.beginRegeneration(id, question.id, previous.id))
         val current = answer("no attachment")
         repo.commitReply(id, current)
+        repo.completeRun(id)
         repo.deleteMessage(id, oldReply.id)
         assertTrue(file.exists())
         val bytes = ByteArrayOutputStream().also { repo.backupManager.export(it, includeSecrets = false) }.toByteArray()
@@ -337,6 +369,7 @@ class ReplyVersionRepositoryTest {
         repo.saveRunSummary(id, DalappRepository.PendingSummary(update, candidate))
         assertEquals(committed, repo.getMessages(id))
         repo.commitReply(id, answer("done"))
+        repo.completeRun(id)
         assertEquals(update, HistoryProjector.currentCheckpoint(repo.getMessages(id)))
         repo.deleteMessage(id, prior.id)
         assertNull(HistoryProjector.currentCheckpoint(repo.getMessages(id)))
@@ -371,6 +404,7 @@ class ReplyVersionRepositoryTest {
         checkNotNull(repo.beginRegeneration(owner, question.id, old.id))
         val replacement = answer("bad replay").copy(providerPayloadJson = """{"function_call_output":{"missing_call_id":true}}""")
         repo.commitReply(owner, replacement)
+        repo.completeRun(owner)
         val marker = AgentMessage(role = MessageRole.CHECKPOINT, content = "summary", compaction = CompactionRecord(50, 10, 1))
         repo.appendMessage(owner, marker)
         val draft = LocalDraft(owner, "unsent", listOf(pending))
@@ -422,6 +456,7 @@ class ReplyVersionRepositoryTest {
         repo.commitReply(owner, old)
         checkNotNull(repo.beginRegeneration(owner, question.id, old.id))
         repo.commitReply(owner, answer("replacement").copy(attachments = listOf(live)))
+        repo.completeRun(owner)
         val group = repo.groups.create(GroupProfile("Team", listOf(GroupMember(owner, "Owner", "Phone"))))
         repo.groups.append(group, GroupEvent(text = "group", attachments = listOf(groupOnly)))
         repo.saveDraft(LocalDraft(owner, "draft", listOf(unsent)))
@@ -504,6 +539,209 @@ class ReplyVersionRepositoryTest {
         assertTrue(repo.getMessages(owner).isEmpty())
         assertNull(repo.beginRegeneration(owner, question.id, reply.id))
         repo.clearPrivateHistory(owner, null)
+    }
+
+    @Test
+    fun latestBareOrCheckpointOnlyQuestionCanReplaceWithoutAnEmptyVersion() = runTest {
+        val owner = repo.ensureAssistant()
+        val question = user("unanswered")
+        saveQuestion(owner, question)
+        assertTrue(repo.finishRun(owner))
+        assertEquals(listOf(question), repo.beginRegeneration(owner, question.id, question.id))
+        assertTrue(repo.finishRun(owner))
+        assertTrue(repo.observeReplyVersions(owner).first().isEmpty())
+
+        val marker = AgentMessage(role = MessageRole.CHECKPOINT, content = "previous context",
+            compaction = CompactionRecord(100, 30, 0))
+        repo.appendMessage(owner, marker)
+        assertNull(repo.beginRegeneration(owner, question.id, question.id))
+        assertEquals(listOf(question), repo.beginRegeneration(owner, question.id, marker.id))
+        val reply = answer("new answer")
+        repo.commitReply(owner, reply)
+        repo.completeRun(owner)
+        assertEquals(listOf(question, reply), repo.getMessages(owner))
+        assertTrue(repo.observeReplyVersions(owner).first().isEmpty())
+    }
+
+    @Test fun editingAnUnansweredQuestionArchivesItsWordingButNotItsStopMarker() = runTest {
+        val question = user("first wording")
+        val owner = saveQuestion(repo.ensureAssistant(), question)
+        val stop = AgentMessage(role = MessageRole.NOTICE)
+        assertTrue(repo.finishRun(owner, notice = stop))
+        val edited = question.copy(content = "second wording")
+        assertEquals(listOf(edited), repo.beginRegeneration(owner, question.id, stop.id, edited.content))
+        val reply = answer("completed")
+        repo.commitReply(owner, reply)
+        repo.completeRun(owner)
+        assertEquals(listOf(edited, reply), repo.getMessages(owner))
+        val version = repo.observeReplyVersions(owner).first().getValue(question.id).single()
+        assertFalse(version.interrupted)
+        assertEquals(question.content, version.messages.single().content)
+        assertEquals(MessageRole.USER, version.messages.single().role)
+    }
+
+    @Test
+    fun editsChangeOneQuestionOnlyOnSuccessAndKeepVersionAttributionThroughRestore() = runTest {
+        val file = repo.attachmentStore.fileFor("question.txt").apply { writeText("attachment") }
+        val question = user("original wording").copy(attachments = listOf(
+            MessageAttachment(name = file.name, mimeType = "text/plain", localPath = file.path),
+        ))
+        val owner = saveQuestion(repo.ensureAssistant(), question)
+        val firstReply = answer("first reply")
+        repo.commitReply(owner, firstReply)
+        checkNotNull(repo.beginRegeneration(owner, question.id, firstReply.id))
+        val secondReply = answer("second reply")
+        repo.commitReply(owner, secondReply)
+        repo.completeRun(owner)
+
+        val draft = checkNotNull(repo.beginRegeneration(owner, question.id, secondReply.id, "failed wording"))
+        assertEquals(listOf(question.copy(content = "failed wording")), draft)
+        val snapshot = checkNotNull(repo.observeRegenerationDraft(owner).first()).messages.single()
+        assertEquals(MessageRole.USER, snapshot.role)
+        assertEquals("failed wording", snapshot.content)
+        assertTrue(snapshot.id != question.id && snapshot.attachments.isEmpty())
+        assertTrue(repo.finishRun(owner))
+        assertEquals(listOf(question, secondReply), repo.getMessages(owner))
+
+        val final = checkNotNull(repo.beginRegeneration(owner, question.id, secondReply.id, "final wording"))
+        val summary = AgentMessage(role = MessageRole.CHECKPOINT, compaction = CompactionRecord(100, 30, 0))
+        repo.saveRunSummary(owner, DalappRepository.PendingSummary(summary, final))
+        val finalReply = answer("final reply")
+        repo.commitReply(owner, finalReply)
+        repo.completeRun(owner)
+        assertEquals(listOf(question.copy(content = "final wording"), summary, finalReply), repo.getMessages(owner))
+        val archived = repo.observeReplyVersions(owner).first().getValue(question.id)
+        assertEquals(listOf(secondReply, snapshot, firstReply), archived.map { it.messages.last() })
+        assertEquals(listOf("original wording", "failed wording", "original wording"),
+            archived.map { it.messages.first().content })
+        assertTrue(archived.map { it.messages.first().id }.toSet().size == 3)
+        assertTrue(archived.all { it.messages.first().role == MessageRole.USER && it.messages.first().attachments.isEmpty() })
+        assertTrue(archived[1].interrupted)
+
+        val bytes = ByteArrayOutputStream().also { repo.backupManager.export(it, includeSecrets = false) }.toByteArray()
+        memoryDatabases(context).use { restoredDb ->
+            val restored = repository(restoredDb, context.cacheDir.resolve("restored-edit"))
+            restored.backupManager.import(ByteArrayInputStream(bytes)) {}
+            assertEquals(archived, restored.observeReplyVersions(owner).first().getValue(question.id))
+            val restoredQuestion = restored.getMessages(owner).first()
+            assertEquals(question.id, restoredQuestion.id)
+            assertEquals("final wording", restoredQuestion.content)
+            assertEquals("attachment", File(restoredQuestion.attachments.single().localPath).readText())
+        }
+    }
+
+    @Test
+    fun continuationClaimsTheFailureOnceAndRecoversDisplacedProseWithoutReplay() = runTest {
+        val question = user("question")
+        val owner = saveQuestion(repo.ensureAssistant(), question)
+        val call = ToolCall("search", "test_tool", "{}")
+        val batch = answer("").copy(toolCalls = listOf(call))
+        val receipt = AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name,
+            toolStatus = ToolOutcomeStatus.SUCCEEDED, content = "result")
+        repo.commitReply(owner, batch)
+        repo.appendMessage(owner, receipt)
+        val prefix = answer("partial prose")
+        val marker = AgentMessage(role = MessageRole.NOTICE, isError = true,
+            recovery = ReplyRecovery(receipts = 1, hasPrefix = true))
+        assertTrue(repo.finishRun(owner, prefix.copy(isStreaming = true), marker))
+        val before = listOf(question, batch, receipt, prefix, marker)
+        assertEquals(before, repo.getMessages(owner))
+        assertEquals(before, repo.snapshotForBackup(false).conversations.single().messages)
+        assertNull(repo.beginReplyContinuation(owner, question.id, prefix.id))
+        assertNull(repo.beginReplyContinuation(owner, "other question", marker.id))
+        val resumed = checkNotNull(repo.beginReplyContinuation(owner, question.id, marker.id))
+        assertEquals(before.take(3), resumed.history)
+        assertEquals(prefix, resumed.prefix)
+        assertEquals(resumed.history, repo.getMessages(owner))
+        assertNull(repo.beginReplyContinuation(owner, question.id, marker.id))
+
+        assertEquals(listOf(owner), repo.recoverInterruptedRuns("interrupted"))
+        assertTrue(repo.recoverInterruptedRuns("interrupted").isEmpty())
+        val recovered = repo.getMessages(owner)
+        assertEquals(resumed.history, recovered.take(3))
+        assertEquals(prefix.id, recovered[3].id)
+        assertEquals(prefix.content, recovered[3].content)
+        assertNull(recovered.last().recovery)
+        assertTrue(recovered.last().requiresReview)
+        assertNull(repo.beginReplyContinuation(owner, question.id, recovered.last().id))
+    }
+
+    @Test
+    fun aFailureMarkedForReviewCannotBeClaimedAsAContinuation() = runTest {
+        val question = user("question")
+        val owner = saveQuestion(repo.ensureAssistant(), question)
+        val prefix = answer("some prose")
+        val marker = AgentMessage(role = MessageRole.NOTICE, isError = true, requiresReview = true,
+            recovery = ReplyRecovery(receipts = 0, hasPrefix = true))
+        assertTrue(repo.finishRun(owner, prefix.copy(isStreaming = true), marker))
+        assertNull(repo.beginReplyContinuation(owner, question.id, marker.id))
+        assertEquals(listOf(question, prefix, marker), repo.getMessages(owner))
+        val snapshot = repo.snapshotForBackup(false)
+        assertEquals(marker, snapshot.conversations.single().messages.last())
+    }
+
+    @Test
+    fun resumingAnEditedCandidateRetainsItsOnlySnapshotAndPromotesOnlyAfterSuccess() = runTest {
+        val file = repo.attachmentStore.fileFor("candidate.txt").apply { writeText("input") }
+        val question = user("old question").copy(attachments = listOf(
+            MessageAttachment(name = file.name, mimeType = "text/plain", localPath = file.path),
+        ))
+        val owner = saveQuestion(repo.ensureAssistant(), question)
+        val original = answer("old answer")
+        repo.commitReply(owner, original)
+        val edit = question.copy(content = "edited question")
+        checkNotNull(repo.beginRegeneration(owner, question.id, original.id, edit.content))
+        val snapshot = checkNotNull(repo.observeRegenerationDraft(owner).first()).messages.single()
+        val tool = ToolCall("search", "test_tool", "{}")
+        val batch = answer("").copy(toolCalls = listOf(tool))
+        val receipt = AgentMessage(role = MessageRole.TOOL, toolCallId = tool.id, toolName = tool.name,
+            toolStatus = ToolOutcomeStatus.SUCCEEDED, content = "receipt")
+        repo.commitReply(owner, batch)
+        repo.appendMessage(owner, receipt)
+        val prefix = answer("unfinished")
+        val marker = AgentMessage(role = MessageRole.NOTICE, isError = true,
+            recovery = ReplyRecovery(receipts = 1, hasPrefix = true))
+        assertTrue(repo.finishRun(owner, prefix.copy(isStreaming = true), marker))
+        val active = listOf(question, original)
+        assertEquals(active, repo.getMessages(owner))
+        val versions = repo.observeReplyVersions(owner).first()
+        val candidate = checkNotNull(latestRegenerationContinuation(active, versions))
+        assertEquals(marker, candidate.notice)
+        assertNull(latestRegenerationContinuation(active.dropLast(1), versions))
+        assertNull(repo.beginReplyContinuation(owner, question.id, question.id, candidate.versionId, marker.id))
+        assertNull(repo.beginReplyContinuation(owner, question.id, original.id, candidate.versionId))
+        assertNull(repo.beginReplyContinuation(owner, question.id, original.id, candidate.versionId, "stale marker"))
+        val resumed = checkNotNull(repo.beginReplyContinuation(owner, question.id, original.id, candidate.versionId, marker.id))
+        assertEquals(listOf(edit, batch, receipt), resumed.history)
+        assertEquals(prefix, resumed.prefix)
+        assertEquals(active, repo.getMessages(owner))
+        assertEquals(listOf(snapshot, batch, receipt), repo.observeRegenerationDraft(owner).first()?.messages)
+        assertNull(repo.beginReplyContinuation(owner, question.id, original.id, candidate.versionId, marker.id))
+
+        val final = answer("edited answer")
+        repo.commitReply(owner, final)
+        repo.completeRun(owner)
+        val committed = repo.getMessages(owner)
+        assertEquals(listOf(edit, batch, receipt, final), committed)
+        val stored = repo.observeReplyVersions(owner).first()
+        assertEquals(original, stored.getValue(question.id).single().messages.last())
+        assertNull(latestRegenerationContinuation(committed, stored))
+    }
+
+    @Test
+    fun deletingAQuestionCannotMakeItsFailureResumableFromAnEarlierQuestion() = runTest {
+        val previous = user("previous question")
+        val owner = saveQuestion(repo.ensureAssistant(), previous)
+        assertTrue(repo.finishRun(owner))
+        val question = user("this question")
+        saveQuestion(owner, question)
+        val prefix = answer("partial prose")
+        val marker = AgentMessage(role = MessageRole.NOTICE, isError = true,
+            recovery = ReplyRecovery(receipts = 0, hasPrefix = true))
+        assertTrue(repo.finishRun(owner, prefix.copy(isStreaming = true), marker))
+        repo.deleteMessage(owner, question.id)
+        assertEquals(listOf(previous, prefix, marker.copy(recovery = null)), repo.getMessages(owner))
+        assertNull(repo.beginReplyContinuation(owner, previous.id, marker.id))
     }
 
     private suspend fun saveQuestion(id: String, question: AgentMessage, checkpoint: AgentMessage? = null) =

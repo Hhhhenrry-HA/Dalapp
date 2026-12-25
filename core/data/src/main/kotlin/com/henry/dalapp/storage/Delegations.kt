@@ -16,6 +16,16 @@ import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.ToolReceipts
+import com.henry.dalapp.host.HostFileChunk
+import com.henry.dalapp.host.HostFileRequest
+import com.henry.dalapp.host.HostHandoffRef
+import com.henry.dalapp.host.HostedId
+import com.henry.dalapp.host.copyTo
+import com.henry.dalapp.host.hostedMediaExtension
+import com.henry.dalapp.host.isHandoffImage
+import java.io.File
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
@@ -49,8 +59,8 @@ data class DelegationReceipt(
 
         /** Only call on a tool receipt already paired with its accepted handoff. */
         fun fromCommitted(message: AgentMessage): DelegationReceipt? {
-            if (message.role != MessageRole.TOOL || message.toolName != Delegation.TOOL_NAME ||
-                message.toolStatus != ToolOutcomeStatus.SUCCEEDED) return null
+            if (message.role != MessageRole.TOOL || message.toolName != Delegation.TOOL_NAME || message.isError ||
+                message.isStreaming || message.privateToTurn || message.toolStatus != ToolOutcomeStatus.SUCCEEDED) return null
             val fields = try { AgentJson.parseToJsonElement(message.content) as? JsonObject }
                 catch (_: IllegalArgumentException) { null } ?: return null
             if (fields["ok"] != JsonPrimitive(true)) return null
@@ -88,8 +98,22 @@ data class Delegation(
 
     fun handoff() = DelegationHandoff(id, ownerId, targetId, targetName, title, status.name, detail)
 
-    internal fun archived(): Delegation = if (!status.active) this else
-        copy(status = DelegationStatus.INTERRUPTED, detail = INTERRUPTED_DETAIL)
+    internal fun phoneReceipt() = HostHandoffRef(id, receiptId, requireNotNull(HostedId.parse(targetId)).assistant, ownerId)
+
+    /** Keep the original locator for locally received copies. Imported files are self-contained, not leases. */
+    fun cardImages(): List<MessageAttachment> = if (HostedId.parse(targetId) == null) images else images.map {
+        if (isGeneratedMediaPath(it.localPath)) it.copy(localPath = "") else it
+    }
+
+    /** Resolving the original on this phone does not invalidate a pending continuation. */
+    internal fun sameResult(current: Delegation?): Boolean = current != null &&
+        copy(images = cardImages()) == current.copy(images = current.cardImages())
+
+    /** Portable history may keep a delivered copy, never a live request for the remote original. */
+    internal fun archived(): Delegation = when {
+        status.active -> copy(status = DelegationStatus.INTERRUPTED, detail = INTERRUPTED_DETAIL, images = emptyList())
+        else -> copy(images = images.filter { it.localPath.isNotEmpty() })
+    }
 
     internal fun row() = DelegationRow(id, ownerId, targetId, targetName, title, status, detail,
         AgentJson.encodeToString(images), receiptId)
@@ -135,6 +159,16 @@ internal interface DelegationDao {
 
     @Query("SELECT * FROM delegations WHERE ownerId=:owner AND id=:id")
     suspend fun find(owner: String, id: String): DelegationRow?
+
+    @Query("""SELECT r.* FROM reply_version_messages r JOIN reply_versions v ON v.id=r.versionId
+        JOIN messages q ON q.id=v.questionId WHERE q.conversationId=:owner AND r.id=:id AND v.state='${ReplyVersionRow.SUPERSEDED}'""")
+    suspend fun archivedReceipt(owner: String, id: String): ReplyVersionMessageRow?
+
+    @Query("SELECT * FROM delegations WHERE targetId GLOB :scope AND status='SUCCEEDED' AND imagesJson <> '[]'")
+    suspend fun hostedImages(scope: String): List<DelegationRow>
+
+    @Query("UPDATE delegations SET imagesJson=:images WHERE ownerId=:owner AND id=:id AND status='SUCCEEDED'")
+    suspend fun updateImages(owner: String, id: String, images: String): Int
 
     @Query("UPDATE delegations SET status=:next, detail=:detail, imagesJson=:images WHERE id=:id AND status IN (:from)")
     suspend fun transition(id: String, from: List<DelegationStatus>, next: DelegationStatus, detail: String, images: String = "[]"): Int
@@ -210,12 +244,82 @@ class DelegationStore internal constructor(db: DalappDatabase, private val mutex
 
     internal suspend fun outstanding() = dao.outstanding(active).map { it.model() }
 
-    internal suspend fun reconcile(item: Delegation, run: com.henry.dalapp.host.HostRun) = mutex.withLock {
-        require(run.id == item.id && com.henry.dalapp.host.HostedId.parse(item.targetId) != null)
-        val current = dao.find(item.ownerId, item.id) ?: return@withLock
-        if (current.targetId != item.targetId || !current.status.active) return@withLock
+    private val messages = db.conversationDao()
+
+    /** Under the repository lock. The original may have moved to a completed reply version. */
+    private suspend fun committed(item: Delegation): Delegation? {
+        val current = dao.find(item.ownerId, item.id)?.model() ?: return null
+        if (item.receiptId != current.receiptId || item.targetId != current.targetId) return null
+        val row = messages.liveToolMessages(item.ownerId, listOf(item.receiptId)).singleOrNull()?.toDomain()
+            ?: dao.archivedReceipt(item.ownerId, item.receiptId)?.decode() ?: return null
+        val receipt = DelegationReceipt.fromCommitted(row) ?: return null
+        return current.takeIf { receipt.messageId == item.receiptId && receipt.matches(it) && receipt.matches(item) }
+    }
+
+    internal suspend fun dispatchReceipt(item: Delegation): HostHandoffRef = mutex.withLock {
+        check(item.status == DelegationStatus.QUEUED && committed(item) == item)
+        item.phoneReceipt()
+    }
+
+    internal suspend fun reconcile(item: Delegation, run: com.henry.dalapp.host.HostRun,
+        images: List<MessageAttachment> = emptyList(),
+    ) = mutex.withLock {
+        require(run.id == item.id && HostedId.parse(item.targetId) != null)
+        val current = committed(item)?.takeIf { it.status.active } ?: return@withLock
         val next = DelegationStatus.valueOf(run.status)
-        if (next != current.status) dao.transition(item.id, active, next, if (next.active) "" else run.detail.take(MAX_DETAIL))
+        require(images.isEmpty() || next == DelegationStatus.SUCCEEDED && images.all { it.isHandoffImage() } &&
+            images.distinctBy { it.id }.size == images.size)
+        if (next != current.status) dao.transition(item.id, active, next, if (next.active) "" else run.detail.take(MAX_DETAIL),
+            AgentJson.encodeToString(images))
+    }
+
+    /** Resolve only a listed original. Never hold the repository lock over a network operation. */
+    internal suspend fun receiveImage(item: Delegation, image: MessageAttachment, store: AttachmentStore,
+        fetch: suspend (HostFileRequest) -> HostFileChunk,
+    ): File {
+        require(item.status == DelegationStatus.SUCCEEDED && image.isHandoffImage() && image in item.cardImages())
+        val ref = item.phoneReceipt()
+        suspend fun current(): Pair<Delegation, MessageAttachment> {
+            val card = checkNotNull(committed(item)?.takeIf { it.status == DelegationStatus.SUCCEEDED })
+            check(image in card.cardImages())
+            return card to card.images.single { it.copy(localPath = "") == image }
+        }
+        fun resolve(file: MessageAttachment) = file.localPath.takeIf { it.isNotEmpty() }?.let(store::resolveOwned)
+        mutex.withLock { resolve(current().second) }?.let { return it }
+        val staged = store.createGeneratedMedia(requireNotNull(image.hostedMediaExtension()))
+        var published = false
+        try {
+            staged.outputStream().use { output ->
+                HostFileRequest(attachmentId = image.id, handoff = ref).copyTo(output, image.sizeBytes) { request ->
+                    mutex.withLock { current() }
+                    fetch(request)
+                }
+            }
+            return mutex.withLock {
+                val (card, original) = current()
+                resolve(original)?.let { return@withLock it }
+                val files = card.images.map { if (it == original) it.copy(localPath = staged.absolutePath) else it }
+                withContext(NonCancellable) {
+                    check(dao.updateImages(card.ownerId, card.id, AgentJson.encodeToString(files)) == 1)
+                    published = true
+                }
+                staged
+            }
+        } finally {
+            if (!published) staged.delete() // Cold recovery also prunes unpublished generated files.
+        }
+    }
+
+    /** Uninstalling the service preserves the installation's journals. Missing from a live roster is different. */
+    internal suspend fun discardRetiredImages(device: HostDevice, store: AttachmentStore) = mutex.withLock {
+        if (!device.hasCurrentRoster) return@withLock
+        for (row in dao.hostedImages("host:${device.serverId}:*")) {
+            val key = HostedId.parse(row.targetId) ?: continue
+            if (key.server != device.serverId || device.confirmsAssistant(key.assistant)) continue
+            val card = row.model()
+            val retained = card.images.filter { it.localPath.isNotEmpty() && store.resolveOwned(it.localPath) != null }
+            if (retained.size != card.images.size) dao.updateImages(card.ownerId, card.id, AgentJson.encodeToString(retained))
+        }
     }
 
     suspend fun start(id: String): Boolean = mutex.withLock {
@@ -231,7 +335,8 @@ class DelegationStore internal constructor(db: DalappDatabase, private val mutex
     suspend fun finish(id: String, status: DelegationStatus, detail: String,
                        images: List<MessageAttachment> = emptyList()): Boolean = mutex.withLock {
         require(!status.active)
-        require(images.isEmpty() || (status == DelegationStatus.SUCCEEDED && images.all { it.kind == AttachmentKind.IMAGE }))
+        require(images.isEmpty() || status == DelegationStatus.SUCCEEDED &&
+            images.all { it.kind == AttachmentKind.IMAGE && !it.awaitingReview && it.localPath.isNotEmpty() })
         dao.transition(id, active, status, detail.take(MAX_DETAIL), AgentJson.encodeToString(images)) == 1
     }
 

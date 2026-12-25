@@ -13,6 +13,14 @@ import kotlin.coroutines.resumeWithException
 
 internal const val WEB_SOURCE_BYTES = 1024 * 1024
 
+/** No transparent replay of a purchased search or a potentially mutating MCP call, even on 503. */
+internal class OneShotRequestBody(private val delegate: okhttp3.RequestBody) : okhttp3.RequestBody() {
+    override fun contentType() = delegate.contentType()
+    override fun contentLength() = delegate.contentLength()
+    override fun writeTo(sink: okio.BufferedSink) = delegate.writeTo(sink)
+    override fun isOneShot() = true
+}
+
 internal class WebText(
     val bytes: ByteArray,
     val truncated: Boolean,

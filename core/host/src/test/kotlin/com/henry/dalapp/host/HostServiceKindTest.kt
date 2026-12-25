@@ -40,6 +40,15 @@ class HostServiceKindTest {
         assertEquals(HostService(web = true), HostServiceKind.WEB.project(source))
     }
 
+    @Test fun `search sharing rejects unusable active channels without falling back to saved credentials`() {
+        val valid = WebSearchConfig(WebSearchProvider.EXA, "fixture", profiles =
+            mapOf(WebSearchProvider.TAVILY to WebSearchProviderProfile(apiKey = "other")))
+        for (invalid in listOf(valid.copy(apiKey = " "), valid.copy(apiKey = "x\ny"),
+            valid.copy(provider = WebSearchProvider.NONE), valid.copy(endpointOverride = "not a URL"))) {
+            assertNull(HostServiceKind.SEARCH.project(HostService(search = invalid)))
+        }
+    }
+
     @Test fun `image sharing rejects invalid endpoints and an unauthenticated official endpoint`() {
         val openAi = ImageGenConfig(ImageGenProvider.OPENAI)
         fun project(image: ImageGenConfig) = HostServiceKind.IMAGE.project(HostService(image = image))

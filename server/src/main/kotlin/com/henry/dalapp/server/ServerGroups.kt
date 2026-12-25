@@ -69,21 +69,20 @@ internal fun GroupOutput.validFor(input: GroupInput): Boolean {
 private val HostRun.canRecoverMedia: Boolean
     get() = isGroup && !compacting && status in setOf(ServerEngine.FAILED, ServerEngine.INTERRUPTED, ServerEngine.STOPPED)
 
-private fun HostRun.canRecover(receipt: AgentMessage): Boolean =
-    canRecoverMedia && (status != ServerEngine.STOPPED || receipt.expression != null)
-
 /** The authenticated caller must also select this exact run and its committed attachment. */
 internal fun HostRun.allowsGroupDownload(receipt: AgentMessage, attachmentId: String): Boolean {
-    val file = receipt.groupMedia().singleOrNull { it.id == attachmentId } ?: return false
-    return file.isGroupMediaDescriptor() && groupOutput?.attachments?.contains(file) == true &&
-        (canRecover(receipt) || isGroup && status == ServerEngine.SUCCEEDED)
+    if (!canRecoverMedia && !(isGroup && !compacting && status == ServerEngine.SUCCEEDED)) return false
+    val file = groupOutput?.attachments?.singleOrNull { it.id == attachmentId } ?: return false
+    return file.isGroupMediaDescriptor() && file in receipt.groupMedia()
 }
 
 internal fun ServerStore.withRecoverableMedia(owner: String, run: HostRun): HostRun {
     if (!run.canRecoverMedia) return run
-    // One private journal per admitted run. Read only committed receipts, never staging or drafts.
-    val output = recoveredGroupOutput(history(owner, run.journal).filter(run::canRecover)) ?: return run
-    if (!output.attachments.validGroupMedia() ||
-        HostWire.json.encodeToString(output).encodeToByteArray().size > MAX_GROUP_OUTPUT_BYTES) return run
+    // Keep the whole journal: the latest accepted plan can withhold even earlier products.
+    val output = if (groupKey(owner, run.id)?.groupId == run.groupId) {
+        recoveredGroupOutput(history(owner, run.journal))?.takeIf {
+            it.attachments.validGroupMedia() && HostWire.json.encodeToString(it).encodeToByteArray().size <= MAX_GROUP_OUTPUT_BYTES
+        }
+    } else null
     return run.copy(groupOutput = output)
 }

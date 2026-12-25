@@ -24,9 +24,28 @@ interface TurnToolWork {
     suspend fun settle(): List<AgentMessage>
 }
 
+/** One instance per admitted turn, shared with its owner until settlement. Preparation, approval and
+ * concurrent reads never create an outstanding write. A lost receipt is sticky across later calls. */
+class TurnEffects {
+    @Volatile private var outstanding: String? = null
+    @Volatile private var unknown = false
+    val unconfirmed get() = outstanding != null || unknown
+    @Volatile private var interrupted: ReplyRecovery? = null
+    val replyRecovery: ReplyRecovery? get() = interrupted?.takeUnless { unconfirmed }
+    internal fun modelInterrupted(recovery: ReplyRecovery?) { interrupted = recovery }
+
+    internal fun started(call: ToolCall) { outstanding = call.wireId() }
+    internal fun awaitingReceipt(call: ToolCall) = outstanding == call.wireId()
+    internal fun lost() { unknown = true }
+    internal fun recorded(message: AgentMessage) {
+        if (message.toolStatus == ToolOutcomeStatus.UNCONFIRMED) lost()
+        if (outstanding == message.toolCallId) outstanding = null
+    }
+}
+
 /** A final answer cannot establish the outcome of work that was still pending. */
 class IncompleteToolWork(val unconfirmed: Boolean) : Exception() {
-    val detail = if (unconfirmed) "命令结果未确认。请先在对应设备上核对，再决定是否重试。"
+    val detail = if (unconfirmed) "有操作未确认结果。请先在对应设备上核对，再决定是否重试。"
         else "后台命令未成功完成，请查看命令记录并核对工作区。"
 }
 
@@ -60,6 +79,7 @@ class PreparedTool private constructor(
     val failure: ToolExecutionResult?,
     val requiresExplicitApproval: Boolean,
     private val action: suspend () -> ToolExecutionResult,
+    private val revalidate: suspend () -> ToolExecutionResult? = { null },
 ) {
     constructor(preview: JsonObject? = null, action: suspend () -> ToolExecutionResult) : this(preview, null, false, action)
     constructor(preview: JsonObject, requiresExplicitApproval: Boolean, action: suspend () -> ToolExecutionResult) :
@@ -67,13 +87,28 @@ class PreparedTool private constructor(
     constructor(failure: ToolExecutionResult) : this(null, failure, false, { failure }) {
         require(failure.status == ToolOutcomeStatus.FAILED)
     }
-    internal fun guarded(current: suspend () -> Boolean) = PreparedTool(preview, failure, requiresExplicitApproval) {
-        if (current()) action() else ToolExecutionResult(ToolOutcomeStatus.FAILED, """{"ok":false,"error":"media_settings_changed"}""")
+    /** Refresh volatile permissions after approval but before marking a write as dispatched. */
+    fun beforeDispatch(denied: ToolExecutionResult, current: suspend () -> Boolean): PreparedTool {
+        require(denied.status == ToolOutcomeStatus.FAILED)
+        return PreparedTool(preview, failure, requiresExplicitApproval, action) {
+            revalidate() ?: denied.takeUnless { current() }
+        }
     }
-    suspend operator fun invoke(): ToolExecutionResult = action()
+
+    internal suspend fun dispatch(start: () -> Unit): ToolExecutionResult {
+        revalidate()?.let { return it }
+        currentCoroutineContext().ensureActive()
+        start()
+        return action()
+    }
+
+    suspend operator fun invoke(): ToolExecutionResult = dispatch { }
 }
 
-class ToolRegistry(tools: List<AgentTool> = emptyList()) {
+class ToolRegistry(
+    tools: List<AgentTool> = emptyList(),
+    internal val returnsHandoffImages: Boolean = false,
+) {
     private val map = LinkedHashMap<String, AgentTool>()
 
     init {
@@ -98,7 +133,8 @@ class ToolRegistry(tools: List<AgentTool> = emptyList()) {
             override suspend fun prepare(arguments: JsonObject): PreparedTool {
                 val prepared = tool.prepare(arguments)
                 if (prepared.failure != null) return prepared
-                return prepared.guarded(current)
+                return prepared.beforeDispatch(ToolExecutionResult(ToolOutcomeStatus.FAILED,
+                    """{"ok":false,"error":"media_settings_changed"}"""), current)
             }
         })
     }
@@ -178,26 +214,48 @@ class AgentRunner(
         // Only private chat hosts persist a baseline. Jobs and group runs have separate histories.
         contextRevisions: Map<String, Long>? = null,
         awaitingDelegations: suspend () -> Boolean = { false },
+        effects: TurnEffects = TurnEffects(),
+        resumedPlan: TaskPlan? = null,
+        replyContinuation: ReplyContinuation? = null,
         onEvent: suspend (AgentRunEvent) -> Unit = {},
     ): List<AgentMessage> {
+        if (replyContinuation != null) {
+            require(resumedPlan == null && initialHistory == replyContinuation.history)
+            effects.modelInterrupted(replyContinuation.recovery)
+        }
+        var resuming = replyContinuation
         val working = initialHistory.toMutableList()
         val produced = ArrayList<AgentMessage>()
 
         val feedback = ToolLoopFeedback()
-        val taskPlan = TaskPlanRun()
+        if (resumedPlan != null) {
+            require(!resumedPlan.needsReview && !resumedPlan.handedBack && initialHistory.latestTaskPlan() == resumedPlan)
+        }
+        val taskPlan = TaskPlanRun(resumedPlan ?: replyContinuation?.history?.latestTaskPlan())
         val pendingMedia = mutableListOf<Int>()
+        if (replyContinuation != null && taskPlan.needsReview) {
+            for (row in initialHistory.takeLastWhile { !it.startsModelTurn }) {
+                if (row.isGeneratedProduct() && row.attachments.all { it.awaitingReview }) {
+                    pendingMedia.add(produced.size)
+                    produced.add(row)
+                }
+            }
+        }
+        val retainedMediaCount = produced.size
         val group = toolRegistry.find(GROUP_REPLY) != null
         var hasGroupMedia = false
         // A premature final reply is not a public message or a durable tool action. Only the
         // immediately following request needs this correction, outside the stored history cut.
         var finalCorrection = emptyList<AgentMessage>()
+        suspend fun settle(): Boolean = toolRegistry.settle { event ->
+            effects.recorded(event.message)
+            onEvent(event)
+            produced.add(event.message)
+        }
         suspend fun finishWork() {
-            val success = toolRegistry.settle { event ->
-                onEvent(event)
-                produced.add(event.message)
-            }
+            val success = settle()
             currentCoroutineContext().ensureActive()
-            if (!success) throw IncompleteToolWork(toolRegistry.hasUnconfirmedWork)
+            if (effects.unconfirmed || !success) throw IncompleteToolWork(effects.unconfirmed || toolRegistry.hasUnconfirmedWork)
         }
 
         suspend fun step(): Boolean {
@@ -206,15 +264,22 @@ class AgentRunner(
             val writtenReply = toolRegistry.find(DeliverResponseProtocol.DELIVER_RESPONSE_TOOL)?.takeIf { it.concludesTurn }
             val tools = if (handoff == null) toolRegistry.definitions() else listOfNotNull(writtenReply?.definition)
             val request = LlmChatRequest(preset, systemPrompt, working.toList(), tools, conversationId, reasoningLevel, contextRevisions.orEmpty())
-            val marker = beforeRequest(request)
+            val marker = if (resuming == null) beforeRequest(request) else {
+                requireContextFits(request)
+                null
+            }
             if (marker != null) {
                 require(marker.role == MessageRole.CHECKPOINT)
                 working.add(marker)
             }
-            val draftId = UUID.randomUUID().toString()
+            val continuation = resuming
+            resuming = null
+            val prefix = continuation?.prefix
+            val draftId = prefix?.id ?: UUID.randomUUID().toString()
             val emptyDraft = AgentMessage(id = draftId, role = MessageRole.ASSISTANT, isStreaming = true)
-            onStreamDraft(emptyDraft)
-            var previewed = false
+            var preview = prefix?.copy(isStreaming = true) ?: emptyDraft
+            onStreamDraft(preview)
+            var previewed = prefix != null
             fun withdrawDraft(calls: List<ToolCall>): Boolean {
                 if (!taskPlan.needsReview && calls.none { it.name == TASK_PLAN_TOOL_NAME } &&
                     (!(taskPlan.verified || handoff != null) || calls.isEmpty())) return false
@@ -232,10 +297,14 @@ class AgentRunner(
                 marker != null -> request.copy(messages = working.toList())
                 else -> request
             }
-            var retried = false
-            val result = adapter.requestWithRetry(
+            var retried = prefix != null
+            suspend fun requestStep() = adapter.requestWithRetry(
                 request = prepared,
-                allowMediaOnly = hasGroupMedia && handoff == null,
+                initialPrefix = prefix?.content.orEmpty(),
+                allowMediaOnly = {
+                    handoff == null && (hasGroupMedia ||
+                        toolRegistry.returnsHandoffImages && generatedHandoffImages(produced).isNotEmpty())
+                },
                 onEvent = { event ->
                     if (event is AgentRunEvent.ModelRetry) retried = true
                     onEvent(event)
@@ -243,17 +312,28 @@ class AgentRunner(
             ) { draft ->
                 if (withdrawDraft(draft.provisionalToolCalls)) return@requestWithRetry
                 previewed = true
-                onStreamDraft(
-                    AgentMessage(
-                        id = draftId,
-                        role = MessageRole.ASSISTANT,
-                        content = draft.text,
-                        thoughts = draft.thoughts,
-                        toolCalls = draft.provisionalToolCalls.filterNot { it.name == toolRegistry.expression?.protocol?.definition?.name },
-                        modelName = preset.model,
-                        isStreaming = true,
-                    ),
+                preview = AgentMessage(
+                    id = draftId,
+                    role = MessageRole.ASSISTANT,
+                    content = draft.text,
+                    thoughts = draft.thoughts,
+                    toolCalls = draft.provisionalToolCalls.filterNot { it.name == toolRegistry.expression?.protocol?.definition?.name },
+                    modelName = preset.model,
+                    isStreaming = true,
                 )
+                onStreamDraft(preview)
+            }
+            effects.modelInterrupted(null)
+            val result = try {
+                requestStep()
+            } catch (failure: Exception) {
+                val resumable = failure is CancellationException || failure is InterruptedReply ||
+                    failure is ProviderRequestException && failure.retryable && failure.issue != ReplyIssue.UNCONFIRMED
+                if (resumable && !group && !toolRegistry.hasPendingWork && !effects.unconfirmed && !correctingFinal) {
+                    val hasPrefix = previewed && preview.content.isNotBlank()
+                    effects.modelInterrupted(working.interruptedModelStep(hasPrefix))
+                }
+                throw failure
             }
 
             withdrawDraft(result.toolCalls)
@@ -277,8 +357,8 @@ class AgentRunner(
             }
             if (result.toolCalls.isEmpty() && taskPlan.needsReview) return continueGoal()
             if (result.toolCalls.isEmpty()) finishWork()
-            // The successful media receipts are the reply. Do not replay a blank assistant row.
-            if (hasGroupMedia && result.text.isBlank() && result.toolCalls.isEmpty()) return true
+            // requestWithRetry accepts a blank completion only when committed media is the reply.
+            if (result.text.isBlank() && result.toolCalls.isEmpty()) return true
 
             // requestWithRetry validated the whole batch. Record the original route before any side
             // effects, including when the model omitted the workspace and the process dies mid-call.
@@ -335,7 +415,7 @@ class AgentRunner(
                     onEvent(AgentRunEvent.AssistantCommitted(message))
                     produced.add(message)
                 }
-                val reply = media.send(result.toolCalls.single(), plan, approvalMode, approvalRequester,
+                val reply = media.send(result.toolCalls.single(), plan, approvalMode, approvalRequester, effects = effects,
                     draft = { onStreamDraft(it.message(assistantMsg, pending = true)) },
                     interrupted = { partial ->
                         val message = partial.message(assistantMsg)
@@ -384,6 +464,7 @@ class AgentRunner(
                 produced.add(retained)
                 if (group && (reviewed.isNotEmpty() || retained.groupMedia().isNotEmpty())) hasGroupMedia = true
                 onEvent(AgentRunEvent.ToolFinished(retained, reviewed))
+                effects.recorded(retained)
                 tool?.turnWork?.recorded(retained)
                 if (toolMsg.toolStatus == ToolOutcomeStatus.SUCCEEDED && tool?.concludesTurn == true) turnConcluded = true
             }
@@ -418,6 +499,7 @@ class AgentRunner(
                 val tool = toolRegistry.find(call.name)
                 fun reject(reason: String) = toolResultMessage(call, ToolOutcomeStatus.FAILED,
                     buildJsonObject { put("error", JsonPrimitive(reason)) }.toString())
+                if (effects.unconfirmed) return reject(PENDING_WORK)
                 if (taskPlan.handoffReason != null && (writtenReply == null || tool !== writtenReply)) {
                     return reject("task_handed_back")
                 }
@@ -442,7 +524,7 @@ class AgentRunner(
                     }
                 }
                 return executeSingleTool(call, arguments[index], toolRegistry, approvalMode, approvalRequester,
-                    parallel, launchAhead = index < lastLaunch, taskPlan = taskPlan)
+                    parallel, launchAhead = index < lastLaunch, taskPlan = taskPlan, effects = effects)
             }
 
             var next = 0
@@ -466,7 +548,7 @@ class AgentRunner(
                 runParallel(batch, lanes, execute = { execute(it, parallel = true) },
                     completed = { onEvent(AgentRunEvent.ParallelCompleted(calls[it])) }, record = ::record)
             }
-            if (turnConcluded || (toolRegistry.hasUnconfirmedWork && closingCalls > 0)) {
+            if (turnConcluded || effects.unconfirmed || (toolRegistry.hasUnconfirmedWork && closingCalls > 0)) {
                 finishWork()
             }
             if (deferredDelivery && !turnConcluded && taskPlan.needsReview) return continueGoal()
@@ -475,13 +557,13 @@ class AgentRunner(
 
         try {
             while (!step()) currentCoroutineContext().ensureActive()
-            return produced
+            return if (retainedMediaCount == 0) produced else produced.drop(retainedMediaCount)
         } catch (unfinished: UnfinishedGoal) {
             finishWork()
             throw unfinished
         } finally {
             // Model failure, stop or an expired execution window: never detach a command from its owner.
-            toolRegistry.settle(onEvent)
+            settle()
         }
     }
 
@@ -542,6 +624,7 @@ class AgentRunner(
         parallel: Boolean,
         launchAhead: Boolean,
         taskPlan: TaskPlanRun,
+        effects: TurnEffects,
     ): AgentMessage {
         fun failure(message: String) = toolResultMessage(call, ToolOutcomeStatus.FAILED, buildJsonObject {
             call.workspace?.receiptFields()?.forEach { (key, value) -> put(key, value) }
@@ -584,12 +667,22 @@ class AgentRunner(
 
         currentCoroutineContext().ensureActive()
         return try {
-            val res = execute()
+            // The handoff tool reserves a peer; the host starts it only after saving its receipt.
+            // Commands settle through their own session. Media can still be reading local references.
+            val res = when {
+                call.name == IMAGE_GENERATE_TOOL_NAME || call.name == GENERATE_SPEECH_TOOL ->
+                    withContext(MediaDispatch { effects.started(call) }) { execute() }
+                tool.definition.readOnly || tool.turnWork != null || call.name == DELEGATE_TASK_TOOL -> execute()
+                else -> execute.dispatch { effects.started(call) }
+            }
             toolResultMessage(call = call, status = res.status, contentJson = res.contentJson, attachments = res.attachments)
                 .copy(privateToTurn = res.privateToTurn)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
+            // No explicit outcome was returned. Never let a synthetic FAILED receipt clear a dispatched write.
+            if (effects.awaitingReceipt(call)) return toolResultMessage(call, ToolOutcomeStatus.UNCONFIRMED,
+                """{"ok":false,"status":"unconfirmed"}""")
             failure(e.message ?: "Tool execution failed")
         }
     }

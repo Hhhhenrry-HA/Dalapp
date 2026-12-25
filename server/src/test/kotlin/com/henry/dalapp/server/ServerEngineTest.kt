@@ -333,7 +333,7 @@ class ServerEngineTest {
         val factory = ServerMcpFactory { config ->
             opened += config
             object : ServerMcpSession {
-                override suspend fun tools() = listOf(object : AgentTool {
+                override suspend fun tools(current: () -> Boolean) = listOf(object : AgentTool {
                     override val definition = ToolDefinition("mcp__search__find", "find", buildJsonObject { put("type", JsonPrimitive("object")) })
                     override suspend fun execute(arguments: JsonObject) = ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
                 })
@@ -376,13 +376,93 @@ class ServerEngineTest {
         assertNull(store.config().mcps.getValue(mcp.id).item)
     }
 
+    @Test fun `empty editable profile has a grant and only the current proposer keeps its lease`() {
+        val sharing = ServerSharing(open())
+        assertTrue(sharing.sync(HostRequest("sync", itemId = provider.id, revision = 1, provider = provider)).ok)
+        val profile = HostRequest("user", text = "", revision = 1)
+        assertTrue(sharing.sync(profile).ok)
+        fun admit(owner: String) = Job().also { job ->
+            assertNull(sharing.admit(owner, model.id, sharing.config.grant(model.id)) { _, _ -> job })
+        }
+        val stale = admit("old")
+        assertTrue(sharing.sync(profile).ok)
+        assertTrue(stale.isActive)
+        assertTrue(sharing.sync(profile.copy(revision = 3)).ok)
+        assertTrue(stale.isCancelled)
+        val change = PhoneProposal.User("", "Owner")
+        val edit = HostPhoneEdit(true, revision = 4)
+        assertEquals("STALE", sharing.acceptPhoneEdit("old", change, edit).error)
+        assertEquals(3L, sharing.config.userRevision)
+        val current = admit("proposer")
+        val peer = admit("peer")
+        assertTrue(sharing.acceptPhoneEdit("proposer", change, edit).ok)
+        assertTrue(sharing.sync(profile.copy(text = change.text, revision = edit.revision)).ok)
+        assertTrue(current.isActive)
+        assertTrue(peer.isCancelled)
+        current.cancel()
+    }
+
+    @Test fun `same payload regrant retires pending approvals but repeated sync leaves the new turn usable`() = runTest {
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val tool = object : AgentTool {
+            override val definition = ToolDefinition("mcp__gate", "gate", buildJsonObject {}, readOnly = false)
+            override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+                calls.incrementAndGet()
+                return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}")
+            }
+        }
+        val factory = ServerMcpFactory {
+            object : ServerMcpSession {
+                override suspend fun tools(current: () -> Boolean) = listOf(tool)
+                override fun close() = Unit
+            }
+        }
+        val engine = ServerEngine(open(), worker, fake { request ->
+            if (request.messages.last().role == MessageRole.TOOL) response(request, "Done")
+            else response(request, "", listOf(ToolCall(uuid(), tool.definition.name, "{}")))
+        }, factory)
+        val base = setup(engine)
+        val mcp = McpServerConfig(id = "gate", name = "Gate", url = "https://mcp.example/rpc")
+        val skill = SkillDocument("guide", "Guide", "Checklist", "Steps")
+        val grants = listOf(
+            base.copy(action = "mcp", itemId = mcp.id, revision = 1, text = HostWire.json.encodeToString(mcp)),
+            base.copy(action = "skill", itemId = skill.id, revision = 1, text = HostWire.json.encodeToString(skill)),
+            base.copy(action = "user", revision = 1, text = "Owner"),
+            base.copy(action = "service", itemId = "web", revision = 1, text = """{"web":true}"""),
+        )
+        for (grant in grants) assertTrue(engine.request(grant).ok)
+        val owner = base.copy(action = "create", assistantId = uuid(), name = "Writer", modelId = model.id)
+        assertTrue(engine.request(owner).ok)
+        suspend fun pending(): HostRequest {
+            val send = owner.copy(action = "send", runId = uuid(), text = "Call")
+            assertTrue(engine.request(send).ok)
+            val run = awaitRun(engine, send, "APPROVAL")
+            return send.copy(action = "approve", approved = true, approvalId = run.approvalId)
+        }
+        for ((index, grant) in grants.withIndex()) {
+            val old = pending()
+            val renewed = grant.copy(revision = 3)
+            assertTrue(engine.request(renewed).ok)
+            assertEquals("STALE", engine.request(old).error)
+            awaitRun(engine, old, "INTERRUPTED")
+            assertEquals(index, calls.get())
+            val fresh = pending()
+            assertTrue(engine.request(renewed).ok)
+            assertEquals("STALE", engine.request(grant).error)
+            assertTrue(engine.request(fresh).ok)
+            awaitRun(engine, fresh, "SUCCEEDED")
+            assertEquals(index + 1, calls.get())
+        }
+    }
+
     @Test fun `text only assistant sends no tools and does not open configured MCP`() = runTest {
         val store = open()
         val seen = CompletableDeferred<LlmChatRequest>()
         val engine = ServerEngine(store, backgroundScope, fake { request ->
             seen.complete(request)
             response(request, "Done")
-        }, ServerMcpFactory { error("MCP must not be opened for a text-only model") })
+        }, ServerMcpFactory { throw AssertionError("MCP must not be opened for a text-only model") })
         val base = setup(engine)
         assertTrue(engine.request(base.copy(action = "sync", itemId = provider.id, revision = 2,
             provider = provider.copy(models = listOf(model.copy(supportsTools = false))))).ok)
@@ -483,12 +563,15 @@ class ServerEngineTest {
             assertNull(finished.assistants.single().active)
             assertNull(finished.draft)
             assertNull(finished.toolActivity)
-            assertEquals(2L, finished.firstSequence)
-            assertEquals(2L, finished.lastSequence)
-            assertEquals(MessageRole.NOTICE, finished.messages.single().role)
+            assertEquals(0L, finished.firstSequence)
+            assertEquals(0L, finished.lastSequence)
+            assertTrue(finished.messages.isEmpty())
+            assertEquals(accepted.history?.tail, finished.history?.tail)
+            assertEquals(accepted.history?.tail, finished.history?.replaceableQuestion)
+            assertEquals("STOPPED", engine.request(send.copy(action = "run")).run?.status)
             assertEquals(finished.messages, engine.request(read.copy(after = accepted.lastSequence)).messages)
             val deleting = async(start = CoroutineStart.UNDISPATCHED) {
-                engine.request(read.copy(after = finished.lastSequence, changeToken = finished.changeToken, waitMillis = 12_000))
+                engine.request(read.copy(after = accepted.lastSequence, changeToken = finished.changeToken, waitMillis = 12_000))
             }
             assertFalse(deleting.isCompleted)
             assertTrue(engine.request(read.copy(action = "delete")).ok)
@@ -502,20 +585,22 @@ class ServerEngineTest {
         val contextStarted = CompletableDeferred<Unit>()
         val emitDraft = CompletableDeferred<Unit>()
         val draftEmitted = CompletableDeferred<Unit>()
-        val finishContext = CompletableDeferred<Unit>()
+        val finishContext = java.util.concurrent.CountDownLatch(1)
         val finishModel = CompletableDeferred<Unit>()
         val discoveryCalls = java.util.concurrent.atomic.AtomicInteger()
         val factory = ServerMcpFactory {
+            discoveryCalls.incrementAndGet()
             object : ServerMcpSession {
-                override suspend fun tools(): List<AgentTool> {
-                    if (discoveryCalls.incrementAndGet() == 2) {
-                        contextStarted.complete(Unit)
-                        finishContext.await()
-                    }
-                    return emptyList()
-                }
+                override suspend fun tools(current: () -> Boolean) = emptyList<AgentTool>()
                 override fun close() = Unit
             }
+        }
+        val workspace = ServerCommandFactory { root ->
+            if (modelStarted.isCompleted) {
+                contextStarted.complete(Unit)
+                check(finishContext.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            }
+            LinuxCommands.open(root)
         }
         val adapter = object : LlmAdapter {
             override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
@@ -529,7 +614,7 @@ class ServerEngineTest {
             override suspend fun fetchModels(preset: ModelPreset) = emptyList<String>()
         }
         val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
-        val engine = ServerEngine(open(), worker, adapter, factory)
+        val engine = ServerEngine(open(), worker, adapter, factory, workspace)
         val base = setup(engine)
         val mcp = McpServerConfig(id = "context-gate", name = "Context gate", url = "https://mcp.example/rpc")
         assertTrue(engine.request(base.copy(action = "mcp", itemId = mcp.id, revision = 1,
@@ -552,11 +637,12 @@ class ServerEngineTest {
                 assertNotEquals(before.changeToken, after.changeToken)
                 assertEquals(before.messages, after.messages)
                 assertEquals("not committed", after.draft?.content)
-                finishContext.complete(Unit)
+                finishContext.countDown()
                 assertNotNull(request.await().context?.estimate)
+                assertEquals(1, discoveryCalls.get())
             } }
         } finally {
-            finishContext.complete(Unit)
+            finishContext.countDown()
             finishModel.complete(Unit)
         }
         awaitRun(engine, send, "SUCCEEDED")
@@ -1031,6 +1117,50 @@ class ServerEngineTest {
         assertEquals(listOf("wire-start", "write"), HistoryProjector.projectForModel(finished.messages).mapNotNull { it.toolCallId })
     }
 
+    @Test fun `an unknown external write cannot replace an answer or buy another request`() = runTest {
+        val store = open()
+        var calls = 0
+        var requests = 0
+        val factory = ServerMcpFactory {
+            object : ServerMcpSession {
+                override suspend fun tools(current: () -> Boolean) = listOf(object : AgentTool {
+                    override val definition = ToolDefinition("mcp__orders__create", "create", buildJsonObject {}, readOnly = false)
+                    override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+                        calls++
+                        return ToolExecutionResult(ToolOutcomeStatus.UNCONFIRMED, "{}")
+                    }
+                })
+                override fun close() = Unit
+            }
+        }
+        val engine = ServerEngine(store, backgroundScope, fake { request ->
+            requests++
+            if (requests == 1) response(request, "", listOf(ToolCall("first", "mcp__orders__create", "{}")))
+            else response(request, "Replacement")
+        }, factory)
+        val base = setup(engine)
+        val mcp = McpServerConfig(id = "orders", name = "Orders", url = "https://orders.invalid/mcp")
+        assertTrue(engine.request(base.copy(action = "mcp", itemId = mcp.id, revision = 1,
+            text = HostWire.json.encodeToString(mcp))).ok)
+        val create = base.copy(action = "create", assistantId = uuid(), name = "A", modelId = model.id, mode = ApprovalMode.AUTO)
+        assertTrue(engine.request(create).ok)
+        val question = AgentMessage(role = MessageRole.USER, content = "Place order")
+        val original = HostRun(uuid(), "RUNNING")
+        store.begin(create.assistantId, question, original)
+        store.finishRun(create.assistantId, original, "SUCCEEDED", "", draft = AgentMessage(role = MessageRole.ASSISTANT, content = "Original"))
+        val chat = create.copy(action = "chat")
+        val before = engine.request(chat)
+        val cursor = checkNotNull(before.history)
+        val retry = create.copy(action = HostHistoryActions.REGENERATE, runId = uuid(),
+            history = HostHistoryRequest(epoch = cursor.epoch, messageId = question.id, expectedTail = cursor.tail))
+        assertTrue(engine.request(retry).ok)
+        runCurrent()
+        awaitRun(engine, retry, "INTERRUPTED")
+        assertEquals(before.messages, engine.request(chat).messages)
+        assertEquals(1, requests)
+        assertEquals(1, calls)
+    }
+
     @Test fun `regenerating private tool activity is visible without replacing the committed reply until success`() = runTest {
         val store = open()
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
@@ -1292,9 +1422,11 @@ class ServerEngineTest {
         assertEquals("STALE", engine.request(incomplete.copy(modelId = "")).error)
         val paused = engine.request(a.copy(action = "tasks")).tasks.single()
         assertTrue(paused.paused)
-        assertEquals("STALE", engine.request(a.copy(action = "resumeTask", task = paused)).error)
-        val resume = a.copy(action = "resumeTask", task = paused.copy(mode = automatic.mode))
-        assertFalse(engine.request(resume).tasks.single().paused)
+        assertEquals("STALE", engine.request(a.copy(action = "resumeTask", task = paused.copy(mode = automatic.mode))).error)
+        val resume = a.copy(action = "resumeTask", task = paused)
+        val confirmed = engine.request(resume).tasks.single()
+        assertFalse(confirmed.paused)
+        assertEquals(ApprovalMode.ASK, confirmed.mode)
         val revoke = a.copy(action = "sync", itemId = provider.id, revision = 2)
         assertTrue(engine.request(revoke).ok)
         assertTrue(engine.request(revoke.copy(revision = 3, provider = provider)).ok)
@@ -1333,6 +1465,58 @@ class ServerEngineTest {
         assertFalse(store.tasks(owner.assistantId).single().paused)
     }
 
+    private fun drawingGrant(base: HostRequest) = base.copy(action = "service", itemId = "image", revision = 1,
+        text = HostWire.json.encodeToString(com.henry.dalapp.host.HostService(
+            image = ImageGenConfig(provider = ImageGenProvider.OPENAI, apiKey = "fixture"))))
+
+    @Test fun `phone drawing needs a committed channel and revoked approval cannot start it`() = runTest {
+        val store = open()
+        val target = uuid()
+        val offered = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(store, worker, fake { request ->
+            val source = checkNotNull(request.messages.first().delegationSource)
+            offered[source.delegationId] = request.tools.map { it.name }.toSet()
+            if (request.messages.first().content == "approval" && request.messages.last().role == MessageRole.USER)
+                response(request, "", listOf(ToolCall("draw", IMAGE_GENERATE_TOOL_NAME, """{"prompt":"icon"}""")))
+            else response(request, "Done")
+        })
+        val base = setup(engine)
+        val artist = base.copy(action = "create", assistantId = target, name = "Artist", modelId = model.id, mode = ApprovalMode.ASK)
+        assertTrue(engine.request(artist).ok)
+        val image = drawingGrant(base)
+        assertTrue(engine.request(image).ok)
+        val phone = uuid()
+        fun send(text: String, channel: Boolean): HostRequest {
+            val id = uuid()
+            return artist.copy(action = "send", runId = id, text = text,
+                delegationSource = DelegationSource(id, phone, "Owner", DelegationDevice.PHONE),
+                handoff = if (channel) com.henry.dalapp.host.HostHandoffRef(id, uuid(), target, phone) else null)
+        }
+        val noChannel = send("no-channel", false)
+        assertTrue(engine.request(noChannel).ok)
+        awaitRun(engine, artist.copy(runId = noChannel.runId), "SUCCEEDED")
+        assertFalse(IMAGE_GENERATE_TOOL_NAME in offered.getValue(noChannel.runId))
+        val bound = send("approval", true)
+        val ref = checkNotNull(bound.handoff)
+        assertEquals("INVALID", engine.request(bound.copy(handoff = ref.copy(phoneOwnerId = uuid()))).error)
+        assertTrue(engine.request(bound).ok)
+        val check = artist.copy(runId = bound.runId)
+        val pending = awaitRun(engine, check, "APPROVAL")
+        assertEquals(IMAGE_GENERATE_TOOL_NAME, pending.approvalCall?.name)
+        val names = offered.getValue(bound.runId)
+        assertTrue(IMAGE_GENERATE_TOOL_NAME in names)
+        assertFalse(DELEGATE_TASK_TOOL in names || GENERATE_SPEECH_TOOL in names || PRESENT_TOOL_NAME in names)
+        assertTrue(engine.request(image.copy(revision = 2, text = "")).ok)
+        awaitRun(engine, check, "INTERRUPTED")
+        assertFalse(engine.request(check.copy(action = "approve", approvalId = pending.approvalId, approved = true)).ok)
+        assertTrue(engine.request(check.copy(action = "handoff", handoff = ref)).handoffImages.isEmpty())
+        val revoked = send("revoked", true)
+        assertTrue(engine.request(revoked).ok)
+        awaitRun(engine, artist.copy(runId = revoked.runId), "SUCCEEDED")
+        assertFalse(IMAGE_GENERATE_TOOL_NAME in offered.getValue(revoked.runId))
+    }
+
     @Test fun `a committed handoff owns only its peer result and survives recipient deletion`() = runTest {
         val root = folder.newFolder().toPath()
         val store = open(root)
@@ -1346,7 +1530,8 @@ class ServerEngineTest {
                     """{"targetId":"$target","title":"Report","task":"Check"}""")))
             } else {
                 assertEquals(request.messages.first().delegationSource?.delegationId, request.conversationId)
-                assertFalse(request.tools.any { it.name == DELEGATE_TASK_TOOL })
+                assertTrue(request.tools.any { it.name == IMAGE_GENERATE_TOOL_NAME })
+                assertFalse(request.tools.any { it.name in setOf(DELEGATE_TASK_TOOL, GENERATE_SPEECH_TOOL, PRESENT_TOOL_NAME) })
                 val active = store.activeRuns().single { it.first == target }.second
                 assertNotNull(store.handoffReceipt(sender, active.id))
                 if (request.messages.last().role == MessageRole.TOOL) response(request, "Returned")
@@ -1356,6 +1541,7 @@ class ServerEngineTest {
         })
         val a = setup(engine).copy(action = "create", assistantId = sender, name = "Same", modelId = model.id, mode = ApprovalMode.AUTO)
         val b = a.copy(assistantId = target, mode = ApprovalMode.ASK)
+        assertTrue(engine.request(drawingGrant(a.copy(assistantId = ""))).ok)
         assertTrue(engine.request(a).ok && engine.request(b).ok)
         val start = a.copy(action = "send", runId = uuid(), text = "Delegate")
         assertTrue(engine.request(start).ok)
@@ -1712,6 +1898,7 @@ class ServerEngineTest {
         assertEquals("INVALID", engine.request(allow).error)
         val approved = allow.copy(phoneEdit = HostPhoneEdit(true, revision = 2))
         assertEquals("STALE", engine.request(approved.copy(approvalId = uuid())).error)
+        assertEquals("STALE", engine.request(approved.copy(phoneEdit = HostPhoneEdit(true, revision = 4))).error)
         assertEquals(sync.text, store.config().user)
         assertEquals(assistant.name, store.assistants().single().name)
         assertEquals(2L, engine.request(approved).revision)
@@ -1766,6 +1953,7 @@ class ServerEngineTest {
             val document = proposal.document.copy(updatedAt = 123L)
             val receipt = if (proposal.updating) HostPhoneEdit(true, 2, document) else HostPhoneEdit(true)
             assertEquals("INVALID", engine.request(approve.copy(phoneEdit = receipt.copy(skill = document.copy(body = "other")))).error)
+            if (proposal.updating) assertEquals("STALE", engine.request(approve.copy(phoneEdit = receipt.copy(revision = 4))).error)
             assertEquals(shared, store.config().skills.getValue(shared.id).item)
             assertTrue(engine.request(approve.copy(phoneEdit = receipt)).ok)
             awaitRun(engine, send, "SUCCEEDED")

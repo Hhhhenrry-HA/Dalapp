@@ -5,6 +5,10 @@ import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.env.ToolNames
+import com.henry.dalapp.env.office.alignOffsetX
+import com.henry.dalapp.env.office.alignOffsetY
+import com.henry.dalapp.env.office.slideIntersects
+import com.henry.dalapp.env.office.textBoxGeometry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

@@ -772,7 +772,7 @@ class GroupChat internal constructor(
                 }.also { update(sender.id) { it.copy(uploadPercent = null) } } else
                     PendingGroupRun(id, sender.id, UUID.randomUUID().toString(), input.triggerId)
                 suspend fun recover(): GroupOutput? {
-                    val media = checkNotNull(GroupTurn(input).recoverMedia(store.work(id, sender.id)))
+                    val media = GroupTurn(input).recoverMedia(store.work(id, sender.id)) ?: return null
                     return confirmGroupMedia(media, input.triggerId) { ask(sender, it) }
                 }
                 var notified = false
@@ -804,21 +804,24 @@ class GroupChat internal constructor(
                         }
                     }
                 }
-                currentCoroutineContext().ensureActive()
-                if (output != null) {
-                    require((output.text.isNotBlank() || output.attachments.isNotEmpty()) && sender.id !in output.mentions)
-                    val event = GroupEvent(id = run.runId, sender = sender,
-                        text = output.text, mentions = output.mentions.distinct(), replyTo = output.replyTo, triggerId = input.triggerId,
-                        attachments = output.attachments, expression = output.expression)
-                    if (hosted) remote.publish(run, event) else store.publishLocal(run, event)
-                    if (prior == null) {
-                        onReplyCommitted(id, event)
-                        enqueue(event)
-                    } else if (event.mentions.isNotEmpty()) change(id) {
-                        it.copy(error = "已取回回复。如需其他成员回答，请重新点名。")
-                    }
+                if (output == null) {
+                    // An explicit refusal closes this original offer, even if Stop follows immediately.
+                    withContext(NonCancellable) { store.forget(run.runId) }
+                    return
                 }
-                if (output == null) store.forget(run.runId)
+                currentCoroutineContext().ensureActive()
+                require((output.text.isNotBlank() || output.attachments.isNotEmpty()) && sender.id !in output.mentions)
+                val event = GroupEvent(id = run.runId, sender = sender,
+                    text = output.text, mentions = output.mentions.distinct(), replyTo = output.replyTo, triggerId = input.triggerId,
+                    attachments = output.attachments, expression = output.expression)
+                if (hosted) remote.publish(run, event) else store.publishLocal(run, event)
+                currentCoroutineContext().ensureActive()
+                if (prior == null) {
+                    onReplyCommitted(id, event)
+                    enqueue(event)
+                } else if (event.mentions.isNotEmpty()) change(id) {
+                    it.copy(error = "已取回回复。如需其他成员回答，请重新点名。")
+                }
             } finally { release() }
         }
     }

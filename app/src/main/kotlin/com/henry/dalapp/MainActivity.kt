@@ -629,6 +629,7 @@ class MainActivity : ComponentActivity() {
                         currentApproval = assistant?.approvalMode ?: com.henry.dalapp.agent.ApprovalMode.ASK,
                         currentAssistantId = assistant?.id,
                         assistantNames = phoneAssistants,
+                        assistantModes = shellState.conversations.filter { it.isAssistant }.associate { it.id to it.approvalMode },
                         runningChats = chatState.activities.entries.filterNot { it.value.scheduled || com.henry.dalapp.host.HostedId.parse(it.key) != null }.map { (id, activity) ->
                             RunningTaskChat(id, phoneAssistants[id]?.takeIf(String::isNotBlank), activity)
                         } + devices.values.filter { it.hasCurrentRoster }.flatMap { host -> host.assistants.mapNotNull { assistant ->
@@ -967,12 +968,11 @@ private fun LocalChatEntry(
         },
         onCompactContext = chat::compactCurrentConversation,
         onOpenCompactionSettings = { navigate(Route.CompactionSettings) },
-        onRegenerateHere = chat::regenerateHere,
+        onRepeat = chat::repeatReply,
         speech = chat.speech,
         onOpenSpeech = { navigate(Route.Speech) },
         onOpenSkills = { navigate(Route.Skills) },
         readingPositions = chat.readingPositions,
-        onResubmit = chat::resubmitQuestion,
         onOpenConversation = onOpenConversation,
         onCreateAssistant = onCreateAssistant,
         onTranslateMessage = chat::translateMessage,

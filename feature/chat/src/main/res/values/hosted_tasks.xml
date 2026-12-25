@@ -14,6 +14,9 @@
     <string name="hosted_tasks_tool_approval">权限模式：%1$s</string>
     <string name="hosted_tasks_accept_auto">我同意此任务无需逐次确认，即可在服务器账户内执行命令、修改文件。</string>
     <string name="hosted_tasks_no_push">服务器任务不会推送通知；请在这里查看执行结果。</string>
+    <string name="hosted_tasks_check_hint">条件未满足或仍是同一事件时，只记入执行记录。</string>
+    <string name="hosted_tasks_run_now_hint">现在排队执行一次。不会恢复已暂停的计划，也不会提前取消下一次安排。</string>
+    <string name="hosted_tasks_reconfirm">请核对当前模型和审批模式，再恢复计划或单独执行一次。</string>
     <string name="hosted_tasks_settings_changed">好友的模型或权限已改变。请返回，再确认新的执行设置。</string>
     <string name="hosted_tasks_unverified">好友尚未连上服务器，暂时不能更改计划。</string>
     <string name="hosted_tasks_pending">「%1$s」的操作结果尚未确认。手机只查询状态，不会重新提交。</string>

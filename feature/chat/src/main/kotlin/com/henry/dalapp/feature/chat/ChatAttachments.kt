@@ -40,7 +40,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -62,6 +61,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.agent.isGroupFileSnapshot
 import com.henry.dalapp.host.hostedAttachmentExtension
 import com.henry.dalapp.speech.PlaybackPhase
 import com.henry.dalapp.ui.components.AttachmentFileChip
@@ -178,16 +178,18 @@ internal fun ChatAttachments(
     showFileActions: Boolean = false,
     received: Boolean = true,
     preferredFriendPhotoTarget: String? = null,
+    publicGroupFiles: Boolean = false,
 ) {
     if (attachments.isEmpty()) return
     val hostedLoader = LocalHostedMedia.current
     val player = LocalVoiceMessages.current
     Column(verticalArrangement = Arrangement.spacedBy(6.dp),
         horizontalAlignment = if (alignEnd) Alignment.End else Alignment.Start) {
-        for (attachment in attachments) key(attachment.id) {
+        for (attachment in attachments) key(attachment, hostedLoader) {
             val hosted = attachment.isHostedMedia
             val loader = if (hosted) hostedLoader else ::localMediaFile
             when {
+                attachment.awaitingReview -> Unit
                 loader == null -> AttachmentFileChip(
                     attachment = attachment,
                     modifier = if (onLongClick != null) {
@@ -198,12 +200,12 @@ internal fun ChatAttachments(
                     VoiceBubble(attachment, player, loader, alignEnd, onLongClick)
                 attachment.kind == AttachmentKind.IMAGE -> {
                     val actions = friendPhotoActions(received, preferredFriendPhotoTarget) { loader(attachment) }
-                    if (hosted) HostedImage(attachment, loader, alignEnd, onSaveImage, onLongClick, actions)
-                    else MessageAttachmentsView(listOf(attachment), alignEnd, onSaveImage, onLongClick, extraImageActions = actions)
+                    MessageAttachmentsView(listOf(attachment), alignEnd, onSaveImage?.takeIf { attachment.localPath.isNotBlank() }, onLongClick,
+                        resolveFile = loader.takeIf { hosted }, extraImageActions = actions)
                 }
                 hosted || showFileActions ->
                     OpenableAttachmentChip(attachment, loadFile = { loader(attachment) }, onLongClick = onLongClick,
-                        showFileActions = showFileActions)
+                        showFileActions = showFileActions, previewImage = publicGroupFiles && attachment.canPreviewGroupCopy())
                 else ->
                     MessageAttachmentsView(listOf(attachment), alignEnd, onSaveImage, onLongClick)
             }
@@ -211,60 +213,9 @@ internal fun ChatAttachments(
     }
 }
 
-@Composable
-private fun HostedImage(
-    attachment: MessageAttachment,
-    loader: ChatMediaLoader,
-    alignEnd: Boolean,
-    onSaveImage: ((MessageAttachment) -> Unit)? = null,
-    onLongClick: (() -> Unit)? = null,
-    extraImageActions: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
-) = key(loader) {
-    var attempt by remember(attachment.id) { mutableStateOf(0) }
-    val result by produceState<Result<File>?>(null, attachment, attempt) {
-        value = null
-        value = try { Result.success(loader(attachment)) }
-        catch (e: CancellationException) { throw e }
-        catch (e: Exception) { Result.failure(e) }
-    }
-    val file = result?.getOrNull()
-    if (file != null) {
-        MessageAttachmentsView(
-            attachments = listOf(attachment.copy(localPath = file.absolutePath)),
-            alignEnd = alignEnd,
-            onSaveImage = onSaveImage,
-            onLongClick = onLongClick,
-            resolveFile = { loader(attachment) },
-            extraImageActions = extraImageActions,
-        )
-    } else if (result == null) {
-        Text(
-            stringResource(R.string.chat_media_loading),
-            style = MaterialTheme.typography.labelMedium,
-            modifier = if (onLongClick != null) Modifier.combinedClickable(onClick = {}, onLongClick = onLongClick) else Modifier,
-        )
-    } else {
-        val retryShape = RoundedCornerShape(12.dp)
-        Surface(
-            shape = retryShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            modifier = Modifier
-                .clip(retryShape)
-                .combinedClickable(
-                    role = Role.Button,
-                    onClick = { attempt++ },
-                    onLongClick = onLongClick,
-                ),
-        ) {
-            Text(
-                stringResource(R.string.chat_media_retry),
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            )
-        }
-    }
-}
+/** A public file is still opaque to the model. Never turn a host descriptor into a new fetch path. */
+internal fun MessageAttachment.canPreviewGroupCopy(): Boolean =
+    !awaitingReview && localPath.isNotBlank() && isGroupFileSnapshot()
 
 private val VoiceBarHeights = floatArrayOf(0.34f, 0.72f, 0.50f, 0.94f, 0.60f, 0.86f, 0.44f, 0.90f, 0.56f, 0.76f, 0.38f)
 

@@ -38,8 +38,23 @@ internal data class HostedChatPages(
     val replaceableQuestion: String? = null,
     val versionQuestions: Set<String> = emptySet(),
     val tail: String = "",
+    val continuableQuestion: String? = null,
+    val continuationVersion: String? = null,
+    val candidateNotice: AgentMessage? = null,
+    val draftQuestion: String? = null,
+    val hasToolActivity: Boolean = false,
+    // Only a complete snapshot sets the baseline. An empty chat starts at the empty id.
+    private val initialFeedbackId: String? = null,
 ) {
     val last: Long get() = if (history.isEmpty()) 0 else first + (history.size - 1)
+
+    val freshIssue: Boolean get() = latestFeedback?.let { it.isChatIssue() && initialFeedbackId != null && it.id != initialFeedbackId } == true
+
+    val latestFeedback: AgentMessage? get() {
+        if (hasLater || head == null || head.assistant.active != null) return null
+        val lastRow = history.lastOrNull()?.row?.takeIf { it.id == tail } ?: return null
+        return candidateNotice ?: lastRow
+    }
 
     // Keep the existing streaming text policy. A regeneration tool preview requires a live tail snapshot.
     fun visibleDraft(verified: Boolean): HostedMessage? {
@@ -61,8 +76,11 @@ internal data class HostedChatPages(
 
     fun retainsFailedRegeneration(request: HostRequest, result: HostRun): Boolean {
         val address = request.history ?: return false
-        return request.action == com.henry.dalapp.host.HostHistoryActions.REGENERATE && request.runId == result.id &&
-            result.status in setOf("FAILED", "INTERRUPTED", "STOPPED") && !result.compacting &&
+        val replaces = request.action == com.henry.dalapp.host.HostHistoryActions.REGENERATE ||
+            request.action == com.henry.dalapp.host.HostHistoryActions.RESUBMIT ||
+            request.action == com.henry.dalapp.host.HostHistoryActions.CONTINUE && address.versionId.isNotEmpty()
+        return replaces && request.runId == result.id &&
+            result.status in setOf("FAILED", "INTERRUPTED") && !result.compacting &&
             !hasLater && head != null && head.assistant.active == null && address.epoch == epoch &&
             address.expectedTail.isNotEmpty() && address.expectedTail == tail && tail == history.lastOrNull()?.row?.id
     }
@@ -115,6 +133,14 @@ internal data class HostedChatPages(
             epoch = reply.history?.epoch.orEmpty(),
             tail = reply.history?.tail.orEmpty(),
             replaceableQuestion = reply.history?.replaceableQuestion,
+            continuableQuestion = reply.history?.continuableQuestion,
+            continuationVersion = reply.history?.continuationVersion,
+            candidateNotice = reply.history?.candidateNotice,
+            draftQuestion = reply.history?.draftQuestion,
+            hasToolActivity = reply.history?.hasToolActivity == true,
+            initialFeedbackId = initialFeedbackId ?: if (reply.hasLater) null else {
+                reply.history?.candidateNotice?.id ?: reply.history?.tail.orEmpty()
+            },
             versionQuestions = (if (replaces) emptySet() else versionQuestions) + reply.history?.versionQuestions.orEmpty(),
         )
     }
@@ -141,6 +167,7 @@ private fun HostReply.checkRange() {
 /** Only scan the tail committed since the reader's last verified cursor. */
 internal fun hostedAutoRead(pages: HostedChatPages, previous: Long, owner: String,
                             legacyDelivery: (AgentMessage) -> String? = { null }): ChatWrittenReply? {
+    if (pages.history.lastOrNull()?.row?.interruptsReply == true) return null
     val newRows = (pages.last - previous).coerceIn(0L, pages.history.size.toLong()).toInt()
     return pages.history.asReversed().take(newRows).firstNotNullOfOrNull { row ->
         row.row.writtenForSpeech(owner, legacyDelivery(row.row))

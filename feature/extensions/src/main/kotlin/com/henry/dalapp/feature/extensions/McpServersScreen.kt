@@ -169,7 +169,7 @@ fun McpServersScreen(
                                 Text(when {
                                     isLoading -> "正在获取工具…"
                                     server.id in discoveredTools -> "服务没有返回可用工具。请检查服务配置或访问权限。"
-                                    else -> "手机尚未获取工具。点「连接并刷新」后，手机好友才能使用。"
+                                    else -> "好友使用支持工具的模型时会自动获取。也可以点「连接并刷新」检查服务。"
                                 }, style = MaterialTheme.typography.bodySmall)
                             }
                             if (tools.isNotEmpty()) {
@@ -189,7 +189,7 @@ fun McpServersScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 TextButton(
-                                    enabled = !isLoading,
+                                    enabled = server.enabled && !isLoading,
                                     onClick = {
                                         loadingServerId = server.id
                                         onRefreshServer(server) { loadingServerId = null }

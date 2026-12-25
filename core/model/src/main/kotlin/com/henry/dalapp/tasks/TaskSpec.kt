@@ -11,6 +11,10 @@ import kotlinx.serialization.Serializable
 
 @Serializable enum class TaskNotice { ALL, ERRORS, NONE }
 
+/** A schedule can ask more often than its owner, never less. Reconfirmation does not upgrade it. */
+fun ApprovalMode.forSchedule(owner: ApprovalMode) =
+    if (this == ApprovalMode.AUTO && owner == ApprovalMode.AUTO) ApprovalMode.AUTO else ApprovalMode.ASK
+
 /** The settings of a schedule, independent of its storage revision and next occurrence. */
 @Serializable
 data class TaskSpec(
@@ -25,6 +29,9 @@ data class TaskSpec(
     val assistantId: String? = null,
 ) {
     val usesModel get() = kind.usesModel
+
+    fun sameBaselineInput(other: TaskSpec) = kind == other.kind && assistantId == other.assistantId &&
+        instruction == other.instruction && presetId == other.presetId && workspaceId == other.workspaceId
 
     fun validate() {
         require(validContent(title, instruction))

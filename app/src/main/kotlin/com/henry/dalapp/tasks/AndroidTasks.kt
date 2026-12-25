@@ -12,6 +12,8 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.henry.dalapp.DalappApplication
+import com.henry.dalapp.agent.TurnEffects
+import com.henry.dalapp.agent.IncompleteToolWork
 import com.henry.dalapp.TaskNoticeKind
 import com.henry.dalapp.TaskNotificationTarget
 import com.henry.dalapp.TaskNotifications
@@ -213,13 +215,14 @@ internal class AndroidTasks(
         val release = modelOwner?.let { owner -> generation.tryAcquireChatOperation(owner) ?: return false }
         try {
             return supervisorScope {
+                val effects = TurnEffects()
                 val (run, work) = gate.withLock {
                     currentCoroutineContext().ensureActive()
                     val claimed = withContext(NonCancellable) {
                         if (ticket.runId == null) store.claim(task, System.currentTimeMillis())
                         else store.claimContinuation(task, ticket.runId, checkNotNull(ticket.cursor))
                     } ?: return@supervisorScope false
-                    val work = async(start = CoroutineStart.LAZY) { execute(task, claimed, windowEnding) }
+                    val work = async(start = CoroutineStart.LAZY) { execute(task, claimed, windowEnding, effects) }
                     active[claimed.id] = work
                     claimed to work
                 }
@@ -227,7 +230,10 @@ internal class AndroidTasks(
                     val outcome = try {
                         work.await()
                     } catch (e: CancellationException) {
-                        if (e is StoppedByUser) stopped else {
+                        if (e is StoppedByUser) {
+                            // await has observed completion of the child, including its non-cancellable receipts.
+                            if (effects.unconfirmed) TaskResult(RunStatus.INTERRUPTED, IncompleteToolWork(true).detail) else stopped
+                        } else {
                             withContext(NonCancellable) { work.join() }
                             settle(run.id, TaskResult(RunStatus.INTERRUPTED, "执行中断，未自动重试。请核对已执行的操作。"))
                             throw e
@@ -250,11 +256,11 @@ internal class AndroidTasks(
         }
     }
 
-    private suspend fun execute(task: ScheduledTask, run: TaskRun, windowEnding: () -> Boolean) = when (task.spec.kind) {
+    private suspend fun execute(task: ScheduledTask, run: TaskRun, windowEnding: () -> Boolean, effects: TurnEffects) = when (task.spec.kind) {
         TaskKind.REMINDER -> TaskResult(RunStatus.SUCCEEDED, task.spec.instruction)
         TaskKind.RELEASE -> releases.check(task)
         TaskKind.ASSISTANT, TaskKind.CHECK -> withContext(Dispatchers.Main.immediate) {
-            (app as DalappApplication).graph.localChat.executeScheduled(task, run, windowEnding)
+            (app as DalappApplication).graph.localChat.executeScheduled(task, run, windowEnding, effects)
         }
     }
 

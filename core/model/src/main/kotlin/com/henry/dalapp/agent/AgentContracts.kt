@@ -214,12 +214,21 @@ data class MessageAttachment(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val awaitingReview: Boolean = false,
+    /** Receipt facts that must survive reopening a message or forwarding its original handoff card. */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val imageIssue: ImageDeliveryIssue? = null,
 ) {
     companion object {
         /** 单个附件上限：导入时拒绝，发送给模型时同样按此判定。 */
         const val MAX_BYTES: Long = 20L * 1024 * 1024
+        const val MAX_BASE64_BYTES = ((MAX_BYTES + 2) / 3) * 4
     }
 }
+
+/** Describes a cut in the existing transcript. No copy of the prompt, permissions or tool data. */
+@Serializable
+data class ReplyRecovery(val receipts: Int, val hasPrefix: Boolean = false)
 
 @Serializable
 data class AgentMessage(
@@ -252,6 +261,13 @@ data class AgentMessage(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val expression: ReplyLayout? = null,
+    /** Only the terminal notice of an interrupted private model step can offer continuation. */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val recovery: ReplyRecovery? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val requiresReview: Boolean = false,
 ) {
     fun hasVisibleText(): Boolean = content.isNotBlank()
 

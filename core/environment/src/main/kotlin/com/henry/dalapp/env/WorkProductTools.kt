@@ -10,11 +10,16 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.*
 import java.io.IOException
 
-/** The phone can attach a diagram through its existing, turn-owned image store. */
+/** The sketch is a private tool attachment, not a delivered work product. */
 data class SlideSketch(val image: MessageAttachment, val warnings: List<String> = emptyList())
 
 fun interface SlidePreview {
     fun sketch(page: JsonObject): SlideSketch
+}
+
+fun ImageSnapshot.saveSlide(page: JsonObject, png: ByteArray, warnings: List<String>): SlideSketch {
+    val number = page.getValue("page").jsonPrimitive.int
+    return SlideSketch(save("slide-$number-layout.png", ImageFileFormat.PNG.mime, png), warnings)
 }
 
 /** The host owns staged bytes until the tool receipt is committed. */
@@ -111,8 +116,9 @@ internal class WorkProductTools(
         currentCoroutineContext().ensureActive()
         require(!sketch || info["format"].patchString() == "pptx") { "Layout sketches are available for PPTX slides." }
         if (files.view.stat(path) != entry) throw WorkspaceConflict(listOf(path))
-        run.observeBinary(path, entry, source)
         val rendered = if (sketch) checkNotNull(preview).sketch(info) else null
+        currentCoroutineContext().ensureActive()
+        run.observeBinary(path, entry, source)
         val warnings = (info["warnings"] as? JsonArray)?.let { existing ->
             if (rendered == null || rendered.warnings.isEmpty()) existing
             else JsonArray((existing.mapNotNull { (it as? JsonPrimitive)?.content } + rendered.warnings).distinct().map(::JsonPrimitive))

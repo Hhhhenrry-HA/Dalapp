@@ -26,13 +26,14 @@ private const val MAX_PAGE_CHARS = WEB_SOURCE_BYTES
 private const val MAX_SAVED_CHARS = WEB_BATCH_SIZE * MAX_PAGE_CHARS
 
 /** The tool registry owns these pages. A receipt is a copy of a range, never a live view of the cache. */
-internal class WebPageTools(private val http: OkHttpClient) {
+internal class WebPageTools(private val http: OkHttpClient, private val current: suspend () -> Boolean) {
     private val snapshots = linkedMapOf<String, Page>()
 
     val fetch: AgentTool = object : AgentTool {
         override val definition = webFetchDefinition
 
         override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+            if (!current()) return webFailure(WEB_ACCESS_CHANGED)
             val targets = arguments.targets() ?: return webFailure("Supply url or 1–$WEB_BATCH_SIZE urls.")
             val budget = arguments.budget() ?: return invalidBudget()
             if (budget < targets.size) return webFailure("Allow at least one character per URL.")
@@ -49,6 +50,7 @@ internal class WebPageTools(private val http: OkHttpClient) {
         override val definition = webReadMoreDefinition
 
         override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
+            if (!current()) return webFailure(WEB_ACCESS_CHANGED)
             val reference = arguments.webString("reference") ?: return webFailure("Missing reference.")
             val page = snapshots[reference] ?: return webFailure("Unknown or expired page reference.")
             val offset = (arguments["offset"] as? JsonPrimitive)?.intOrNull
@@ -116,6 +118,7 @@ internal class WebPageTools(private val http: OkHttpClient) {
     private suspend fun download(url: HttpUrl, refresh: Boolean): Page {
         val request = Request.Builder().url(url).header("User-Agent", "Dalapp/0.3 (Android)")
         if (refresh) request.header("Cache-Control", "no-cache")
+        if (!current()) throw IOException()
         val source = http.webText(request.build())
         val text = if (source.html) extractReadableTextFromHtml(source.bytes, source.httpCharset?.name()) else source.decode()
         if (text.isBlank()) throw IOException("No readable page text.")

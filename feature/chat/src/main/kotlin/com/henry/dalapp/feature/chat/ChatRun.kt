@@ -1,12 +1,7 @@
 package com.henry.dalapp.feature.chat
 
 import com.henry.dalapp.agent.AgentMessage
-import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.ModelPreset
-import com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME
-import com.henry.dalapp.agent.MessageAttachment
-import com.henry.dalapp.agent.MessageRole
-import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.session.GenerationPhase
 import com.henry.dalapp.session.TaskAlerts
@@ -18,11 +13,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.serialization.json.JsonObject
-
-/** Only newly generated outputs are user-facing deliverables. Never forward reference or workspace images. */
-internal fun generatedHandoffImages(produced: List<AgentMessage>): List<MessageAttachment> = produced
-    .filter { it.role == MessageRole.TOOL && it.toolName == IMAGE_GENERATE_TOOL_NAME && it.toolStatus == ToolOutcomeStatus.SUCCEEDED }
-    .flatMap { it.attachments }.filter { it.kind == AttachmentKind.IMAGE && !it.awaitingReview }.distinctBy { it.id }
 
 /** Only counts from the recipient's live plan may be shown on the issuer's card. */
 data class DelegationProgress(val delegationId: String, val done: Int, val total: Int)
@@ -56,7 +46,9 @@ internal class ChatRun(
     val delegation: Delegation? = null,
     private val fromName: String? = null,
     val continuation: DelegationContinuation? = null,
+    val effects: com.henry.dalapp.agent.TurnEffects = com.henry.dalapp.agent.TurnEffects(),
 ) {
+    val delegatedEntry = delegation?.let { com.henry.dalapp.env.AssistantEntry.Delegated(it.receiptId.isNotBlank()) }
     val runId = scheduled?.runId ?: java.util.UUID.randomUUID().toString()
     val assistantId = if (scheduled == null) id else checkNotNull(scheduled.plan.spec.assistantId)
     var job: Job? = null

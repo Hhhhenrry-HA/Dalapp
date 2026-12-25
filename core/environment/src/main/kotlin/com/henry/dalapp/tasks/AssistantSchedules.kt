@@ -42,7 +42,7 @@ class ScheduleEntry<T>(
 enum class ScheduleIssue {
     INVALID_OFFSET, INVALID_START_OR_ZONE, INVALID_TASK_PARAMETERS, INVALID_OR_EXPIRED_SCHEDULE,
     TASK_CHANGED_OR_MISSING, TASK_CHANGED_OR_RUNNING, TASK_LIMIT, TURN_UNAVAILABLE,
-    MODEL_UNAVAILABLE, WORKSPACE_UNAVAILABLE, SCHEDULING_UNAVAILABLE_NOT_SAVED,
+    MODEL_UNAVAILABLE, CHECK_REQUIRES_TOOLS, APPROVAL_CHANGED, WORKSPACE_UNAVAILABLE, SCHEDULING_UNAVAILABLE_NOT_SAVED,
 }
 
 class ScheduleRejected(val issue: ScheduleIssue) : Exception(issue.name)
@@ -85,8 +85,7 @@ class AssistantSchedules<T>(
     private val now: () -> Instant = { Instant.now() },
 ) {
     private val phone = host as? ScheduleHost.Phone
-    private val actions = ScheduleAction.entries.filter { it != ScheduleAction.RUN_NOW || phone != null }
-    private val kinds = if (phone != null) TaskKind.entries else listOf(TaskKind.ASSISTANT)
+    private val kinds = if (phone != null) TaskKind.entries else TaskKind.entries.filter { it.usesModel }
 
     fun tools(): List<AgentTool> = listOf(TaskListTool(), ScheduleTool())
 
@@ -143,13 +142,12 @@ class AssistantSchedules<T>(
 
     private inner class ScheduleTool : AgentTool {
         private val properties = buildJsonObject {
-            put("action", field("Editing saves and enables the schedule. Deleting removes its run logs." +
-                if (ScheduleAction.RUN_NOW in actions) " Running now queues one extra occurrence." else "", actions.map { it.wire() }))
+            put("action", field("Editing saves and enables the schedule. Deleting removes its run logs. Running now queues one extra occurrence.", ScheduleAction.entries.map { it.wire() }))
             put("id", field("Task id from $LIST_TASKS for any change to an existing schedule."))
             put("revision", field("Revision from the same listing as id."))
             put("title", field("Short name, up to ${TaskSpec.MAX_TITLE} characters."))
             put("kind", field(if (phone != null) "Required on creation. reminder shows a note; assistant runs a fresh turn; check notifies on a matching event; release compares public GitHub releases without a model, starting silently."
-                else "Defaults to assistant: a fresh turn in this assistant's server workspace.", kinds.map { it.wire() }))
+                else "Defaults to assistant: a fresh turn in this assistant's server workspace. A check records a new matching event; repeated matches and clear results stay in the task log.", kinds.map { it.wire() }))
             put("instruction", field((if (phone != null) "Reminder text, a self-contained instruction or check condition, or owner/repository for release."
                 else "Self-contained instructions for a run with its own history.") + " Up to ${TaskSpec.MAX_INSTRUCTION} characters."))
             put("start", field("Local date and time in ISO yyyy-MM-dd'T'HH:mm. First occurrence anchors the weekday or day of month."))
@@ -163,12 +161,13 @@ class AssistantSchedules<T>(
         }
         override val definition = ToolDefinition(SCHEDULE_TASK,
             "Manage this assistant's future tasks. Create needs title, instruction and start. Changes need id and revision; edit keeps omitted fields. " +
+                "Editing, resuming or running a paused assistant task asks the user to confirm the execution settings. " +
                 "Returns ok and task as in $LIST_TASKS, or deletedId. Failures return ok=false with error. " + when (host) {
                     is ScheduleHost.Phone -> "Model tasks inherit this turn's model and approval mode on creation. Android may delay execution. " +
                         "The result also includes notificationsEnabled. When false, results stay in 任务 → 执行记录. For reminders, point the user to 任务 → 任务通知设置. " +
                         "${ScheduleIssue.SCHEDULING_UNAVAILABLE_NOT_SAVED.wire()} means the phone could not register the change and the previous schedule still applies."
-                    is ScheduleHost.Server -> "This assistant can save up to ${host.limit} schedules on this server. Runs use its model and approval mode. " +
-                        "Enabling a paused task asks the user to confirm the current settings. Results stay in the task log, without push notifications."
+                    is ScheduleHost.Server -> "This assistant can save up to ${host.limit} schedules on this server. Runs use its model and the schedule's approval mode. " +
+                        "Results stay in the task log, without push notifications."
                 }, schema(properties, "action"), readOnly = false)
 
         override suspend fun execute(arguments: JsonObject) = prepare(arguments).invoke()
@@ -186,7 +185,6 @@ class AssistantSchedules<T>(
         private suspend fun prepareChange(args: JsonObject): PreparedTool {
             require(properties.keys.containsAll(args.keys))
             val action = requireNotNull(args.choice<ScheduleAction>("action"))
-            require(action in actions)
             val old = if (action == ScheduleAction.CREATE) {
                 require("id" !in args && "revision" !in args)
                 null
@@ -200,10 +198,10 @@ class AssistantSchedules<T>(
             if (!saving) require(args.keys == setOf("action", "id", "revision"))
             val spec = when {
                 saving -> parseSpec(args, old?.spec)
-                action == ScheduleAction.RESUME && host is ScheduleHost.Server -> {
+                host is ScheduleHost.Server && (action == ScheduleAction.RESUME || action == ScheduleAction.RUN_NOW) -> {
                     val saved = checkNotNull(old)
-                    require(saved.paused == true && saved.spec.timing.nextAfter(now().toEpochMilli()) != null)
-                    saved.spec.copy(presetId = preset.id, approval = mode)
+                    if (action == ScheduleAction.RESUME) require(saved.paused == true && saved.spec.timing.nextAfter(now().toEpochMilli()) != null)
+                    saved.spec.copy(presetId = preset.id, approval = saved.spec.approval.forSchedule(mode))
                 }
                 else -> checkNotNull(old).spec
             }
@@ -220,9 +218,11 @@ class AssistantSchedules<T>(
                     }
                 }
             }
-            // A hosted pause can represent a revoked grant, even when the model id did not change.
-            val reconfirm = host is ScheduleHost.Server && old != null && (saving || action == ScheduleAction.RESUME) &&
-                (old.paused == true || old.spec.presetId != spec.presetId || old.spec.approval != spec.approval)
+            val enabling = saving || action == ScheduleAction.RESUME || action == ScheduleAction.RUN_NOW
+            if (enabling && spec.kind == TaskKind.CHECK && spec.presetId == preset.id && !preset.supportsTools)
+                throw ScheduleRejected(ScheduleIssue.CHECK_REQUIRES_TOOLS)
+            val reconfirm = enabling && old != null && (old.spec.usesModel || spec.usesModel) &&
+                (old.nextAt == null || old.spec.presetId != spec.presetId || old.spec.approval != spec.approval)
             return PreparedTool(preview, requiresExplicitApproval = reconfirm) {
                 try {
                     val saved = change(action, old?.original, spec)
@@ -236,7 +236,7 @@ class AssistantSchedules<T>(
     }
 
     private fun parseSpec(args: JsonObject, old: TaskSpec?): TaskSpec {
-        val kind = args.choice<TaskKind>("kind") ?: old?.kind ?: requireNotNull(kinds.singleOrNull())
+        val kind = args.choice<TaskKind>("kind") ?: old?.kind ?: TaskKind.ASSISTANT.also { require(host is ScheduleHost.Server) }
         require(kind in kinds)
         val timing = old?.timing
         val repeat = args.choice<TaskRepeat>("repeat") ?: timing?.repeat ?: TaskRepeat.ONCE
@@ -256,7 +256,8 @@ class AssistantSchedules<T>(
         val spec = TaskSpec(args.string("title") ?: requireNotNull(old).title, kind,
             args.string("instruction") ?: requireNotNull(old).instruction, rule,
             if (kind.usesModel) inherited?.presetId ?: preset.id else null, workspace,
-            inherited?.approval ?: mode, args.choice<TaskNotice>("notice") ?: old?.notice ?: TaskNotice.ALL, assistantId)
+            old?.takeIf { it.usesModel && kind.usesModel }?.approval?.forSchedule(mode) ?: mode,
+            args.choice<TaskNotice>("notice") ?: old?.notice ?: TaskNotice.ALL, assistantId)
         spec.validate()
         if (host is ScheduleHost.Server) require(host.validContent(spec.title, spec.instruction, spec.timing))
         return spec

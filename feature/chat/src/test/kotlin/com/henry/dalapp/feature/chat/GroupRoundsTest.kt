@@ -45,6 +45,35 @@ class GroupRoundsTest {
         assertEquals(GroupOutput("", emptyList(), question.id, listOf(file)), approved)
     }
 
+    @Test fun stopOvertakingSuccessStillOffersOnlyTheOriginalFilesAndNeverTheRelay() = runBlocking {
+        val waiting = com.henry.dalapp.storage.PendingGroupRun(thread.id, a.id, "original", question.id)
+        val stopped = waiting.copy(stopping = true)
+        val image = MessageAttachment(name = "p.png", mimeType = "image/png", localPath = "", kind = AttachmentKind.IMAGE, sizeBytes = 1)
+        val voice = MessageAttachment(name = "v.mp3", mimeType = "audio/mpeg", localPath = "", transcript = "Hi", sizeBytes = 1)
+        val file = MessageAttachment(name = "r.bin", mimeType = GROUP_FILE_MIME, localPath = "", sizeBytes = 1)
+        val files = listOf(image, voice, file)
+        val answer = GroupOutput("draft", listOf(b.id), "other", files)
+        val success = com.henry.dalapp.host.HostRun(waiting.runId, "SUCCEEDED", groupId = waiting.groupId, groupOutput = answer)
+        assertNull(waiting.recoveryOffer(success))
+        assertNull(stopped.recoveryOffer(success.copy(groupOutput = answer.copy(attachments = emptyList()))))
+        assertNull(stopped.recoveryOffer(success.copy(groupOutput = answer.copy(attachments = listOf(image.copy(awaitingReview = true))))))
+        assertNull(stopped.recoveryOffer(success.copy(compacting = true)))
+        assertTrue(runCatching { stopped.recoveryOffer(success.copy(id = "other")) }.isFailure)
+        assertTrue(runCatching { stopped.recoveryOffer(success.copy(groupId = "other")) }.isFailure)
+        val expected = GroupOutput("", emptyList(), question.id, files)
+        for (status in listOf("FAILED", "INTERRUPTED", "STOPPED", "SUCCEEDED")) {
+            val receipt = success.copy(status = status)
+            val offer = checkNotNull(stopped.recoveryOffer(receipt))
+            assertEquals(expected, offer)
+            if (status != "SUCCEEDED") assertEquals(expected, waiting.recoveryOffer(receipt))
+            assertNull(confirmGroupMedia(offer, question.id) { false })
+            assertEquals(expected, confirmGroupMedia(offer, question.id) { approval ->
+                assertEquals(files.map { it.name }, (approval as GroupApproval.Media).names)
+                true
+            })
+        }
+    }
+
     @Test fun stopSuppressesWakeBeforeAndAfterCommitButDoesNotStopASeparateSend() = runBlocking {
         val old = GroupSendAdmission()
         val inFlight = GroupSendAdmission()

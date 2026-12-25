@@ -31,6 +31,7 @@ class ChatExpressionTest {
         val route = when { group != null -> GROUP_REPLY; delivery -> DeliverResponseProtocol.DELIVER_RESPONSE_TOOL; else -> SEND_EXPRESSION }
         val approvals = mutableListOf<ExpressionApproval>()
         val events = mutableListOf<AgentRunEvent>()
+        val effects = TurnEffects()
         val drafts = mutableListOf<AgentMessage>()
         var approved = true
         var requests = 0
@@ -71,7 +72,7 @@ class ChatExpressionTest {
         override suspend fun fetchModels(preset: ModelPreset) = emptyList<String>()
         suspend fun run(json: String = sequence, mode: ApprovalMode = ApprovalMode.ASK, sibling: ToolCall? = null): AgentMessage {
             calls = listOfNotNull(ToolCall("r", route, json), sibling)
-            val result = AgentRunner(this).run(ModelPreset(name = "m", model = "model"), "", emptyList(), registry, mode, this,
+            val result = AgentRunner(this).run(ModelPreset(name = "m", model = "model"), "", emptyList(), registry, mode, this, effects = effects,
                 onStreamDraft = { drafts += it }, onEvent = { events += it })
             return result.single()
         }
@@ -127,8 +128,37 @@ class ChatExpressionTest {
         }
     }
 
+    @Test fun onlyStoppingAfterMediaSubmissionLosesTheOutcome() = runTest {
+        for (submitted in listOf(false, true)) {
+            val run = Run().apply {
+                configure()
+                draw = {
+                    if (submitted) checkNotNull(currentCoroutineContext()[MediaDispatch]).submit()
+                    throw CancellationException()
+                }
+            }
+            val failure = runCatching { run.run("""{"parts":[$imagePart]}""") }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertEquals(submitted, run.effects.unconfirmed)
+            assertTrue(run.events.none { it is AgentRunEvent.AssistantCommitted })
+        }
+    }
+
+    @Test fun anUnknownPaidResultKeepsOnlyFinishedFilesWithoutPublishingOrRetrying() = runTest {
+        for (room in listOf(null, group())) {
+            val run = Run(room).apply { configure(); draw = { throw java.io.IOException() } }
+            val failure = runCatching { run.run(sequence) }.exceptionOrNull()
+            assertTrue((failure as? IncompleteToolWork)?.unconfirmed == true)
+            assertEquals(1, run.requests)
+            assertTrue(run.events.none { it is AgentRunEvent.AssistantCommitted })
+            val partial = run.events.filterIsInstance<AgentRunEvent.AssistantInterrupted>().single().message
+            assertEquals(listOf(recording), partial.attachments)
+            assertTrue(partial.content.isEmpty())
+        }
+    }
+
     @Test fun failedSlotsRetainOnlySpokenWordsAndConfirmedProductsWithoutRetrying() = runTest {
-        val run = Run().apply { configure(); speak = { _, _ -> error("private detail") } }
+        val run = Run().apply { configure(); speak = { _, _ -> throw com.henry.dalapp.speech.SpeechException(com.henry.dalapp.speech.SpeechError.HTTP, 403) } }
         val result = run.run()
         assertTrue(result.validExpression())
         assertEquals(listOf(photo), result.attachments)

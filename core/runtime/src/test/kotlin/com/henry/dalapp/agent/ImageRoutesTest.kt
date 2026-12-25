@@ -24,6 +24,31 @@ class ImageRoutesTest {
     private val query = "?route=a%2Fb&route=c+z"
     private val novel = ImageGenConfig().selectProvider(ImageGenProvider.NOVELAI)
 
+    @Test fun delegatedToolsOmitImageInputsAndNeverRetryAnUnconfirmedSubmission() = runBlocking {
+        var calls = 0
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            calls++
+            if (calls == 1) throw java.net.SocketTimeoutException()
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(403).message("Forbidden").body("".toResponseBody()).build()
+        }.build()
+        val config = ImageGenConfig(ImageGenProvider.GPT_RESPONSES, apiKey = "fixture")
+        val client = ImageGenClient(httpClient = http, saveImage = { _, _, _ -> error("unexpected image") })
+        val tool = client.createTool({ config })
+        val private = client.createTool({ config }) { emptyList() }
+        val keys = setOf("reference_names", "use_recent_images")
+        assertTrue(tool.definition.parametersSchema.getValue("properties").jsonObject.keys.intersect(keys).isEmpty())
+        assertTrue(private.definition.parametersSchema.getValue("properties").jsonObject.keys.containsAll(keys))
+        fun arguments(text: String) = AgentJson.parseToJsonElement(text).jsonObject
+        assertTrue(runCatching { tool.execute(arguments("""{"prompt":"x","use_recent_images":1}""")) }.isFailure)
+        assertEquals(0, calls)
+        val args = arguments("""{"prompt":"x"}""")
+        assertEquals(ToolOutcomeStatus.UNCONFIRMED, tool.execute(args).status)
+        assertEquals(1, calls)
+        assertEquals(ToolOutcomeStatus.FAILED, tool.execute(args).status)
+        assertEquals(2, calls)
+    }
+
     @Test fun novelProxyPrefixAndFullRoutesSendOneAuthorizedRequestPerDraw() = runBlocking {
         val calls = mutableListOf<Request>()
         val http = OkHttpClient.Builder().addInterceptor { chain ->
@@ -88,6 +113,12 @@ class ImageRoutesTest {
             val expected = root + version.ifEmpty { "/v1beta" }
             assertEquals("$expected/models/a%2Fb:generateContent$query", config.generationUrl().toString())
             assertEquals("$expected$query", config.imageModelListBase())
+            val preview = checkNotNull(config.geminiRoutePreview())
+            assertEquals(version.ifEmpty { "/v1beta" }, preview.version)
+            assertEquals("${preview.version}/models/…:generateContent", preview.path)
+        }
+        for (url in listOf("https://bad:credentials@proxy.invalid/v1", "not a URL")) {
+            assertEquals(null, ImageGenConfig(ImageGenProvider.GEMINI, url).geminiRoutePreview())
         }
         val comfy = ImageGenConfig(ImageGenProvider.COMFLY, "$root/$query").imageApiBase()
         for (path in listOf("/prompt", "/history", "/view")) assertEquals("$root$path$query", comfy.imageRoute(path).toString())

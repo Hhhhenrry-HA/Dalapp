@@ -293,6 +293,71 @@ class AgentRunnerTaskGoalTest {
         assertDeliveredOnly(final, harness, result)
     }
 
+    @Test fun aVerifiedOccurrenceGuardsWritesAndTheOriginalGoalAcrossWindows() = runTest {
+        val accepted = plan("verified", met = true, status = "completed", stepStatus = "completed")
+        val call = accepted.calls.single()
+        val history = listOf(AgentMessage(role = MessageRole.USER, content = "scheduled"),
+            AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call)),
+            AgentMessage(role = MessageRole.TOOL, content = call.argumentsJson, toolCallId = call.id,
+                toolName = call.name, toolStatus = ToolOutcomeStatus.SUCCEEDED))
+        val write = object : AgentTool {
+            override val definition = ToolDefinition("write", "write", buildJsonObject {}, readOnly = false)
+            override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject): ToolExecutionResult =
+                error("No write before reopening the goal")
+        }
+        val after = listOf(Reply(calls = listOf(ToolCall("change", "write", "{}"))),
+            plan("replace", goal = "Other goal"), plan("remove", criteria = null), Reply("Done"))
+        for (park in listOf(false, true)) {
+            val script = RunScript(if (park) after else listOf(accepted) + after, listOf(write))
+            val rows = if (park) script.run(history, resumedPlan = checkNotNull(history.latestTaskPlan())) else script.run()
+            assertTrue(script.approvals.isEmpty())
+            assertEquals(List(3) { ToolOutcomeStatus.FAILED }, rows.filter { it.toolCallId in setOf("change", "replace", "remove") }.map { it.toolStatus })
+            assertDeliveredOnly("Done", script, rows)
+        }
+    }
+
+    @Test fun stoppingBeforeDispatchIsNotALostWriteAndAnUnknownReceiptEndsTheBatch() = runTest {
+        for (phase in listOf("approval", "guard", "dispatch", "unknown", "thrown", "confirmed")) {
+            val lost = phase == "unknown" || phase == "thrown"
+            var writes = 0
+            val effects = TurnEffects()
+            val tool = object : AgentTool {
+                override val definition = ToolDefinition("write", "write", buildJsonObject {}, readOnly = false)
+                override suspend fun prepare(arguments: kotlinx.serialization.json.JsonObject) =
+                    PreparedTool { execute(arguments) }.beforeDispatch(ToolExecutionResult(ToolOutcomeStatus.FAILED, "{}")) {
+                        if (phase == "guard") throw kotlinx.coroutines.CancellationException()
+                        true
+                    }
+                override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject): ToolExecutionResult {
+                    writes++
+                    if (phase == "dispatch") throw kotlinx.coroutines.CancellationException()
+                    if (phase == "thrown") throw java.io.IOException()
+                    return ToolExecutionResult(if (phase == "unknown") ToolOutcomeStatus.UNCONFIRMED else ToolOutcomeStatus.SUCCEEDED, "{}")
+                }
+            }
+            val calls = listOf(ToolCall("first", "write", "{}")) +
+                if (lost) listOf(ToolCall("second", "write", "{}")) else emptyList()
+            val script = RunScript(listOf(Reply(calls = calls), Reply("Done")), listOf(tool))
+            val result = runCatching { script.run(effects = effects, approve = {
+                if (phase == "approval") throw kotlinx.coroutines.CancellationException()
+                true
+            }) }
+            assertEquals(if (phase == "approval" || phase == "guard") 0 else 1, writes)
+            assertEquals(phase == "dispatch" || lost, effects.unconfirmed)
+            when (phase) {
+                "confirmed" -> assertDeliveredOnly("Done", script, result.getOrThrow())
+                "unknown", "thrown" -> {
+                    assertTrue((result.exceptionOrNull() as? IncompleteToolWork)?.unconfirmed == true)
+                    assertEquals(1, script.requests)
+                    assertEquals(listOf(ToolOutcomeStatus.UNCONFIRMED, ToolOutcomeStatus.FAILED),
+                        script.events.filterIsInstance<AgentRunEvent.ToolFinished>().map { it.message.toolStatus })
+                    assertTrue(deliveredBy(script).isEmpty())
+                }
+                else -> assertTrue(result.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+            }
+        }
+    }
+
     @Test fun anOldActivePlanReceiptDoesNotRequireContinuationInANewRun() = runTest {
         val oldCall = plan("old-plan", goal = "Find last month's listings", status = "active").calls.single()
         val oldHistory = listOf(
@@ -360,6 +425,9 @@ class AgentRunnerTaskGoalTest {
         suspend fun run(
             history: List<AgentMessage> = listOf(AgentMessage(role = MessageRole.USER, content = "Compare VPS offers.")),
             awaitingDelegations: suspend () -> Boolean = { false },
+            effects: TurnEffects = TurnEffects(),
+            resumedPlan: TaskPlan? = null,
+            approve: () -> Boolean = { false },
         ): List<AgentMessage> {
             val adapter = object : LlmAdapter {
                 override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
@@ -382,10 +450,10 @@ class AgentRunnerTaskGoalTest {
                 approvalRequester = object : ApprovalRequester {
                     override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean {
                         approvals += call.id
-                        return false
+                        return approve()
                     }
                 },
-                awaitingDelegations = awaitingDelegations,
+                awaitingDelegations = awaitingDelegations, effects = effects, resumedPlan = resumedPlan,
                 onStreamDraft = { drafts += it },
                 onEvent = { events += it },
             )

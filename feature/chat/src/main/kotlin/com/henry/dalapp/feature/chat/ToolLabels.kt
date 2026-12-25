@@ -67,7 +67,7 @@ internal fun profileChangesText(fields: JsonObject): String {
 private fun toolActionName(name: String): String = when (name) {
     com.henry.dalapp.tasks.LIST_TASKS -> stringResource(R.string.local_tasks_list)
     com.henry.dalapp.tasks.SCHEDULE_TASK -> stringResource(R.string.local_tasks_manage)
-    REPORT_TASK -> stringResource(R.string.local_tasks_report)
+    com.henry.dalapp.tasks.REPORT_TASK -> stringResource(R.string.local_tasks_report)
     DELEGATE_TASK_TOOL -> stringResource(R.string.assistant_delegate_action)
     com.henry.dalapp.agent.CANCEL_CONTINUATIONS_TOOL -> stringResource(R.string.continuation_cancel)
     DELEGATION_STATUS_TOOL -> stringResource(R.string.assistant_delegate_status_action)

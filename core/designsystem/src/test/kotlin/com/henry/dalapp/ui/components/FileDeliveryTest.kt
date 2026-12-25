@@ -81,6 +81,24 @@ class FileDeliveryTest {
         }
     }
 
+    @Test fun aReplacedOrEvictedStagedOriginalIsNotReusable() = runTest {
+        val dir = Files.createTempDirectory("delivery-version").toFile()
+        try {
+            val content = byteArrayOf(1, 2, 3)
+            val digest = java.util.Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(content))
+            val staged = FileDelivery.stageInto(dir.resolve("copies"), dir.resolve("staging"), "photo.png", "image/png") {
+                it.write(content)
+            }
+            assertTrue(staged.matchesVersion(content.size.toLong(), digest))
+            staged.file.writeBytes(byteArrayOf(3, 2, 1))
+            assertFalse(staged.matchesVersion(content.size.toLong(), digest))
+            assertTrue(staged.file.delete())
+            assertFalse(staged.matchesVersion(content.size.toLong(), digest))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun expiredCopiesAreCleanedBeforeCheckingQuota() = runTest {
         val dir = Files.createTempDirectory("delivery-test-expiry").toFile()
         try {

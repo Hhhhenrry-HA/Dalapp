@@ -87,6 +87,25 @@ class BackupCodecTest {
         ByteArrayOutputStream().also { DalappBackupCodec.write(payload, it, if (payload.includeSecrets) password else "") }.toByteArray()
 
     @Test
+    fun versionQuestionMustBeTheFirstTextOnlyRowWithASeparateIdentity() {
+        val payload = samplePayload(false)
+        val conversation = payload.conversations.single()
+        val question = conversation.messages.single()
+        val snapshot = AgentMessage(role = MessageRole.USER, content = "earlier wording")
+        val answer = AgentMessage(role = MessageRole.ASSISTANT, content = "answer to earlier wording")
+        fun withVersion(rows: List<AgentMessage>, interrupted: Boolean = false): DalappBackupPayload =
+            payload.copy(conversations = listOf(conversation.copy(replyVersions =
+                mapOf(question.id to listOf(ReplyVersion("revision", rows, interrupted))))))
+
+        DalappBackupCodec.validate(withVersion(listOf(snapshot, answer)))
+        DalappBackupCodec.validate(withVersion(listOf(snapshot), interrupted = true))
+        for (rows in listOf(listOf(answer, snapshot), listOf(snapshot.copy(id = question.id), answer),
+            listOf(snapshot.copy(attachments = question.attachments), answer), listOf(snapshot))) {
+            assertTrue(runCatching { DalappBackupCodec.validate(withVersion(rows)) }.exceptionOrNull() is BackupFormatException)
+        }
+    }
+
+    @Test
     fun importedAttributionMustDescribeOneIncomingPhoneQuestion() {
         val payload = samplePayload(false)
         val recipient = payload.conversations.single()

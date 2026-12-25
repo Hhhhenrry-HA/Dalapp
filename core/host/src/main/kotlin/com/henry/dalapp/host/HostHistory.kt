@@ -20,6 +20,11 @@ data class HostHistoryReply(
     val moreHits: Boolean = false,
     val versions: List<HostHistoryVersion> = emptyList(),
     val replaceableQuestion: String? = null,
+    val continuableQuestion: String? = null,
+    val continuationVersion: String? = null,
+    val candidateNotice: com.henry.dalapp.agent.AgentMessage? = null,
+    val draftQuestion: String? = null,
+    val hasToolActivity: Boolean = false,
     val versionQuestions: List<String> = emptyList(),
     /** Latest message in the private transcript; clients echo it for destructive operations. */
     val tail: String = "",
@@ -41,5 +46,6 @@ object HostHistoryActions {
     const val REGENERATE = "historyRegenerate"
     const val VERSIONS = "historyVersions"
     const val VERSION = "historyVersion"
-    val all = setOf(SEARCH, LOCATE, DELETE_RECEIPT, DELETE, CLEAR, RESUBMIT, REGENERATE, VERSIONS, VERSION)
+    const val CONTINUE = "historyContinue"
+    val all = setOf(SEARCH, LOCATE, DELETE_RECEIPT, DELETE, CLEAR, RESUBMIT, REGENERATE, CONTINUE, VERSIONS, VERSION)
 }

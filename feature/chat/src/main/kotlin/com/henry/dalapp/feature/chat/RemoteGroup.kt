@@ -26,6 +26,16 @@ import java.util.UUID
 
 internal class GroupIssue(val reason: String) : Exception(reason)
 
+private val groupTerminalStatuses = setOf("SUCCEEDED", "FAILED", "STOPPED", "INTERRUPTED")
+
+/** A stop can overtake a successful server commit. Neither its text nor its routing survives the stop. */
+internal fun PendingGroupRun.recoveryOffer(state: HostRun): GroupOutput? {
+    check(state.id == runId && state.groupId == groupId && state.status in groupTerminalStatuses)
+    if (compacting || state.compacting || !stopping && state.status == "SUCCEEDED") return null
+    val files = state.groupOutput?.attachments?.takeIf { it.isNotEmpty() && it.validGroupMedia() } ?: return null
+    return GroupOutput("", emptyList(), triggerId, files)
+}
+
 /** Persist only the identity needed to query an uncertain remote write. Never replay a send. */
 internal class RemoteGroup(
     private val resources: android.content.res.Resources,
@@ -248,10 +258,22 @@ internal class RemoteGroup(
 
     suspend fun await(run: PendingGroupRun, publishProgress: suspend (com.henry.dalapp.agent.GroupProgress) -> Unit,
                       sharedChannel: Boolean, settleStop: Boolean = false, ask: suspend (GroupApproval) -> Boolean): GroupOutput? {
-        suspend fun stoppedMedia(state: HostRun): GroupOutput? {
-            val media = state.groupOutput.takeUnless { run.compacting || state.status == "SUCCEEDED" && it?.expression == null }
-                ?.takeIf { it.attachments.isNotEmpty() && it.attachments.validGroupMedia() } ?: return null
-            return if (settleStop) media else confirmGroupMedia(media, run.triggerId, ask)
+        check(!settleStop || run.stopping)
+        var guestProblem: String? = null
+        suspend fun terminal(state: HostRun): GroupOutput? {
+            if (!run.stopping && state.status == "SUCCEEDED") {
+                check(state.compacting == run.compacting)
+                if (!run.compacting) return checkNotNull(state.groupOutput)
+                store.forget(run.runId)
+                return null
+            }
+            val offer = run.recoveryOffer(state)
+            if (settleStop) return offer
+            if (offer != null) return confirmGroupMedia(offer, run.triggerId, ask)
+            if (run.stopping) return null
+            store.forget(run.runId)
+            val detail = state.detail.takeIf { state.status == "FAILED" && it.isNotBlank() }
+            throw GroupIssue(guestProblem ?: detail ?: "服务器上的任务未完成，请核对已执行的操作。")
         }
         val key = checkNotNull(HostedId.parse(run.memberId))
         val ssh = device(key).sshId
@@ -259,13 +281,12 @@ internal class RemoteGroup(
         if (run.stopping) {
             // An unregistered run only returns a terminal stop receipt after the VPS has fenced the send.
             val state = stop(run, ssh, base)
-            if (state.status in setOf("STOPPED", "SUCCEEDED", "FAILED", "INTERRUPTED")) return stoppedMedia(state)
+            if (state.status in groupTerminalStatuses) return terminal(state)
         }
         // Group readers on one VPS share a serial SSH channel; give peers a turn even during a quiet generation.
         val wait = if (sharedChannel) 1_000 else HostWire.MAX_WAIT_MILLIS
         var token = ""
         var after = 0L
-        var guestProblem: String? = null
         while (true) {
             currentCoroutineContext().ensureActive()
             val reply = try {
@@ -283,7 +304,7 @@ internal class RemoteGroup(
             check(state.id == run.runId && state.groupId == run.groupId)
             reply.groupProgress?.let { progress ->
                 check(reply.lastSequence > after && progress.id != run.runId && !run.compacting)
-                if (!run.stopping) publishProgress(progress)
+                if (!run.stopping && state.status != "STOPPED") publishProgress(progress)
             }
             after = reply.lastSequence
             if (reply.hasLater) {
@@ -293,14 +314,7 @@ internal class RemoteGroup(
             }
             token = reply.changeToken
             when (state.status) {
-                "SUCCEEDED" -> {
-                    if (run.compacting) {
-                        check(state.compacting)
-                        store.forget(run.runId)
-                        return null
-                    }
-                    return if (run.stopping) stoppedMedia(state) else checkNotNull(state.groupOutput)
-                }
+                in groupTerminalStatuses -> return terminal(state)
                 "RUNNING" -> {
                     check(token.isNotBlank())
                     val request = reply.groupAttachment
@@ -365,16 +379,6 @@ internal class RemoteGroup(
                         }
                     }
                     token = ""
-                }
-                "FAILED", "STOPPED", "INTERRUPTED" -> {
-                    if (run.stopping) return stoppedMedia(state)
-                    val media = state.groupOutput
-                    if (media != null && media.attachments.isNotEmpty() && media.attachments.validGroupMedia()) {
-                        return confirmGroupMedia(media, run.triggerId, ask)
-                    }
-                    store.forget(run.runId)
-                    val detail = state.detail.takeIf { state.status == "FAILED" && it.isNotBlank() }
-                    throw GroupIssue(guestProblem ?: detail ?: "服务器上的任务未完成，请核对已执行的操作。")
                 }
                 else -> throw GroupIssue("无法确认服务器上的任务状态。")
             }

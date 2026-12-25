@@ -13,6 +13,10 @@ data class DelegationSource(
     val assistantId: String,
     val assistantName: String,
     val device: DelegationDevice,
+    /** Phone admission only. The recipient never needs the issuer's receipt ID. */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val imageReceiptDigest: String? = null,
 )
 
 @Serializable

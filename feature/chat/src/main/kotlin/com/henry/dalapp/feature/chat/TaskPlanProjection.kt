@@ -11,6 +11,10 @@ internal class TaskPlanProjection(private val runId: String) {
     val state = active.asStateFlow()
     private var finished = false
 
+    fun resume(plan: TaskPlan) {
+        if (!finished) active.value = TaskPlanUiState(runId, plan)
+    }
+
     fun onToolFinished(event: AgentRunEvent.ToolFinished): TaskPlan? {
         if (finished) return null
         val plan = TaskPlanTool.fromReceipt(event.message) ?: return null

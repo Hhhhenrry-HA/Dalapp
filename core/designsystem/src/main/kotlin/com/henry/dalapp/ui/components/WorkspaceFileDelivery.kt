@@ -16,9 +16,11 @@ suspend fun stageWorkspaceFile(
     name: String? = null,
     mimeType: String? = null,
     expectedDigest: String? = null,
+    expectedSize: Long? = null,
+    preview: Boolean = false,
 ): DeliveredFile {
     val segments = deliveryPathSegments(relativePath) ?: throw IOException()
-    return FileDelivery.stage(context, name ?: segments.last(), mimeType) { output ->
+    return FileDelivery.stage(context, name ?: segments.last(), mimeType, preview) { output ->
         var directory = openDirectory(root.absolutePath)
         try {
             // Anchor each lookup at an open directory. A concurrent rename or symlink replacement
@@ -33,6 +35,7 @@ suspend fun stageWorkspaceFile(
                 val attributes = Os.fstat(fd)
                 if (!OsConstants.S_ISREG(attributes.st_mode) || attributes.st_nlink.toLong() != 1L) throw IOException()
                 if (attributes.st_size > FileDelivery.MAX_BYTES) throw FileDeliveryLimit()
+                if (expectedSize != null && attributes.st_size != expectedSize) throw IOException()
                 val file = ParcelFileDescriptor.dup(fd)
                 ParcelFileDescriptor.AutoCloseInputStream(file).use { input ->
                     if (expectedDigest == null) FileDelivery.copy(input, output) else {

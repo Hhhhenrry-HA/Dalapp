@@ -35,6 +35,8 @@ private const val MEDIA_SUFFIX = "[a-zA-Z0-9]{1,12}"
 private val generatedName = Regex("$GENERATED_MEDIA_PREFIX-?[0-9]+\\.$MEDIA_SUFFIX")
 private val mediaSuffix = Regex(MEDIA_SUFFIX)
 
+internal fun isGeneratedMediaPath(path: String): Boolean = generatedName.matches(File(path).name)
+
 internal fun AttachmentStore.createGeneratedMedia(extension: String): File {
     val suffix = extension.takeIf(mediaSuffix::matches) ?: "bin"
     return File.createTempFile(GENERATED_MEDIA_PREFIX, ".$suffix", root)

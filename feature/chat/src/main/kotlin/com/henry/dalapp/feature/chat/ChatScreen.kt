@@ -5,6 +5,8 @@ import com.henry.dalapp.storage.summaryPreset
 
 import com.henry.dalapp.designsystem.R as DesignR
 
+import com.henry.dalapp.agent.hasRepeatRisk
+import com.henry.dalapp.agent.replyContinuation
 import com.henry.dalapp.ui.chat.ChatNotice
 import com.henry.dalapp.ui.chat.GeneratingIndicator
 import com.henry.dalapp.ui.components.DalappIconButton
@@ -14,17 +16,11 @@ import com.henry.dalapp.ui.chat.UserMessageBubble
 
 import com.henry.dalapp.ui.components.ModelCapabilityBadgesRow
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.safeDrawing
@@ -54,14 +50,9 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.Button
@@ -159,11 +150,12 @@ fun ChatScreen(
     onResolveApproval: (PendingApproval, Boolean) -> Unit,
     onCompactContext: (ChatUiState) -> Unit,
     onOpenCompactionSettings: () -> Unit,
-    onRegenerateHere: (String, String) -> Unit,
+    onRepeat: (questionId: String, expectedTail: String, editedText: String?, resume: Boolean,
+        versionId: String?, expectedVersionTail: String?, accepted: () -> Unit) -> Unit,
     speech: ChatSpeech,
     onOpenSpeech: () -> Unit,
     onOpenSkills: () -> Unit,
-    onResubmit: (String, String, () -> Unit) -> Unit,
+
     onOpenConversation: (String) -> Unit,
     readingPositions: ChatReadingPositions,
     onTranslateMessage: (AgentMessage) -> Unit,
@@ -217,8 +209,27 @@ fun ChatScreen(
     val referenceProduct: ((String) -> Unit)? = if (canSubmit && draft.owner == conversation.id && !draft.saving) draft::insert else null
     val latestReplaceable = remember(state.messages) { com.henry.dalapp.storage.latestReplaceableQuestion(state.messages)?.id }
     val canTranslate = isAssistant && state.activePreset != null && state.translatingMessageId == null
-    var regenerate by remember(draft) { mutableStateOf<AgentMessage?>(null) }
-    var deleting by remember(draft) { mutableStateOf<AgentMessage?>(null) }
+    val attempt = remember(state.messages, state.versions) {
+        com.henry.dalapp.storage.latestRegenerationAttempt(state.messages, state.versions)
+    }
+    val candidate = remember(state.messages, attempt) {
+        com.henry.dalapp.storage.latestRegenerationContinuation(state.messages, state.versions)
+    }
+    val actions = rememberMessageActions(
+        owner = conversation.id, messages = state.messages, questionId = latestReplaceable,
+        canChange = canSubmit && !draft.saving && draft.imports == 0,
+        canResume = if (attempt != null) candidate != null else remember(state.messages) { state.messages.replyContinuation() != null },
+        expectedTail = state.messages.lastOrNull()?.id.orEmpty(),
+        onRepeat = { id, tail, edit, resume, accepted ->
+            val pendingReply = candidate.takeIf { resume }
+            onRepeat(id, tail, edit, resume, pendingReply?.versionId, pendingReply?.notice?.id, accepted)
+        },
+        onDelete = onDeleteMessage,
+        hasToolActivity = remember(state.messages, attempt) {
+            state.messages.hasRepeatRisk(latestReplaceable) || attempt?.messages?.any { it.hasRepeatRisk() } == true
+        },
+    )
+
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     // Do not restore editor focus on return from tools, pickers or dialogs.
@@ -227,15 +238,10 @@ fun ChatScreen(
         keyboard?.hide()
     }
     fun leaveThen(action: (() -> Unit)?): (() -> Unit)? = action?.let { { leaveEditing(); it() } }
-    var expandedActionMessageId by remember(draft) { mutableStateOf<String?>(null) }
+
     var showContextSheet by remember(draft) { mutableStateOf(false) }
     var contextPage by remember(draft) { mutableStateOf(ContextPage.MAIN) }
     val openChatModels = { leaveEditing(); contextPage = ContextPage.CHAT_MODEL; showContextSheet = true }
-    var editingMessage by remember(draft) { mutableStateOf<AgentMessage?>(null) }
-
-    BackHandler(enabled = expandedActionMessageId != null && !showContextSheet && editingMessage == null) {
-        expandedActionMessageId = null
-    }
 
     val context = LocalContext.current
     val media = rememberComposerMedia(
@@ -279,10 +285,10 @@ fun ChatScreen(
     val retry = state.retry?.takeIf {
         replyDraft?.isStreaming == true && replyDraft.toolCalls.isEmpty() && replyDraft.thoughts.isEmpty()
     }
-    val timeline = rememberTranscript(state.messages, replyDraft, isolateDraft = retry != null)
+    val timeline = rememberTranscript(state.messages, replyDraft, isolateDraft = retry != null, privateChat = isAssistant)
     val displayMessages = timeline.rows
-    val delegationSnapshot = remember(conversation.id, state.delegations, state.activities) {
-        DelegationSnapshot(conversation.id, state.delegations, state.activities)
+    val delegationSnapshot = remember(conversation.id, state.delegations, state.activities, communications.fleet) {
+        DelegationSnapshot(conversation.id, state.delegations, state.activities, communications.fleet)
     }
 
     val browserChat = BrowserChat.Private(conversation.id)
@@ -300,7 +306,7 @@ fun ChatScreen(
         committedTail = committedTail,
         historyReady = state.ready,
         transcriptVisible = state.ready && BrowserHost.shown(browserChat) == null && !showLogs &&
-            !showContextSheet && editingMessage == null && deleting == null && regenerate == null,
+            !showContextSheet && !actions.modal,
         hasFooter = taskReceipt != null,
         onReadThrough = onReadThrough,
     )
@@ -355,29 +361,7 @@ fun ChatScreen(
 
                 // 正文区分配剩余高度，错误提示不会把输入坞挤出视窗。
                 Column(Modifier.weight(1f).fillMaxWidth()) {
-                    AnimatedVisibility(visible = state.errorBanner != null) {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.errorContainer,
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(start = 12.dp, end = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(Icons.Rounded.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = state.errorBanner.orEmpty(),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.weight(1f).heightIn(max = 64.dp).verticalScroll(rememberScrollState()),
-                                )
-                                IconButton(onClick = onDismissError, modifier = Modifier.size(ChatTouchTarget)) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "关闭", modifier = Modifier.size(16.dp))
-                                }
-                            }
-                        }
-                    }
+
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         if (displayMessages.isEmpty() && isAssistant && taskReceipt == null) {
                             ChatWelcome(
@@ -415,29 +399,11 @@ fun ChatScreen(
                                         MessageRole.USER -> Column {
                                             UserBubble(
                                                 message = msg,
-                                                canBranch = canSubmit && msg.delegationSource == null,
+                                                actions = actions,
                                                 canDelete = canDelete,
                                                 canTranslate = canTranslate,
-                                                actionsExpanded = expandedActionMessageId == msg.id,
                                                 isTranslating = state.translatingMessageId == msg.id,
-                                                onToggleActions = {
-                                                    leaveEditing()
-                                                    expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
-                                                },
-                                                onEdit = {
-                                                    leaveEditing()
-                                                    expandedActionMessageId = null
-                                                    editingMessage = msg
-
-                                                },
-                                                onTranslate = {
-                                                    expandedActionMessageId = null
-                                                    onTranslateMessage(msg)
-                                                },
-                                                onDelete = {
-                                                    expandedActionMessageId = null
-                                                    deleting = msg
-                                                },
+                                                onTranslate = { onTranslateMessage(msg) },
                                             )
                                             state.versions[msg.id]?.let {
                                                 ReplyVersionsButton(it, delegations = delegationSnapshot,
@@ -447,49 +413,32 @@ fun ChatScreen(
 
                                         MessageRole.ASSISTANT -> {
                                             AssistantBlock(
-                                            message = msg,
-                                            deliveredBody = timeline.deliveredBody(msg),
-                                            retry = retry.takeIf { msg.id == replyDraft?.id },
-                                            toolContent = {
-                                                val projected = remember(activity) { DelegationActivity(activity) }
-                                                projected.otherTools?.let {
-                                                    ToolActivityBar(it, saveImage, state.workspaceStatus?.rootPath, referenceProduct,
-                                                        pendingThought = timeline.pendingThought(msg.id))
-                                                }
-                                                if (projected.cards.isNotEmpty() && projected.otherTools != null) Spacer(Modifier.height(8.dp))
-                                                DelegationCards(projected.cards, delegationSnapshot,
-                                                    onOpenRecipient = { id -> leaveEditing(); onOpenConversation(id) }, onSaveImage = saveImage)
-                                                if (activity != null && (msg.content.isNotBlank() || timeline.deliveredBody(msg) != null)) {
-                                                    Spacer(Modifier.height(8.dp))
-                                                }
-                                            },
-                                            canBranch = canSubmit && latestReplaceable != null &&
-                                                displayMessages.ownerQuestionBefore(index)?.id == latestReplaceable,
-                                            canDelete = canDelete,
-                                            canTranslate = canTranslate,
-                                            actionsExpanded = expandedActionMessageId == msg.id && !msg.isStreaming,
-                                            isTranslating = state.translatingMessageId == msg.id,
-                                            isSpeaking = state.media.speakingMessageId == msg.id,
-                                            onToggleActions = {
-                                                if (!msg.isStreaming) {
-                                                    leaveEditing()
-                                                    expandedActionMessageId = if (expandedActionMessageId == msg.id) null else msg.id
-                                                }
-                                            },
-                                            onSpeak = { if (audio != null) speech.toggleVisible(audio, conversation.id,
-                                                msg.writtenForSpeech(conversation.id.takeIf { isAssistant }, timeline.deliveredBody(msg))) },
-                                            onRegenerate = {
-                                                expandedActionMessageId = null
-                                                regenerate = displayMessages.ownerQuestionBefore(index)
-                                            },
-                                            onTranslate = {
-                                                expandedActionMessageId = null
-                                                onTranslateMessage(msg)
-                                            },
-                                            onDelete = {
-                                                expandedActionMessageId = null
-                                                deleting = msg
-                                            },
+                                                message = msg,
+                                                deliveredBody = timeline.deliveredBody(msg),
+                                                retry = retry.takeIf { msg.id == replyDraft?.id },
+                                                toolContent = {
+                                                    val projected = remember(activity) { DelegationActivity(activity) }
+                                                    projected.otherTools?.let {
+                                                        ToolActivityBar(it, saveImage, state.workspaceStatus?.rootPath, referenceProduct,
+                                                            pendingThought = timeline.pendingThought(msg.id))
+                                                    }
+                                                    if (projected.cards.isNotEmpty() && projected.otherTools != null) Spacer(Modifier.height(8.dp))
+                                                    DelegationCards(projected.cards, delegationSnapshot,
+                                                        onOpenRecipient = { id -> leaveEditing(); onOpenConversation(id) }, onSaveImage = saveImage)
+                                                    if (activity != null && (msg.content.isNotBlank() || timeline.deliveredBody(msg) != null)) {
+                                                        Spacer(Modifier.height(8.dp))
+                                                    }
+                                                },
+                                                actions = actions,
+                                                canBranch = canSubmit && latestReplaceable != null &&
+                                                    displayMessages.ownerQuestionBefore(index)?.id == latestReplaceable,
+                                                canDelete = canDelete,
+                                                canTranslate = canTranslate,
+                                                isTranslating = state.translatingMessageId == msg.id,
+                                                isSpeaking = state.media.speakingMessageId == msg.id,
+                                                onSpeak = { if (audio != null) speech.toggleVisible(audio, conversation.id,
+                                                    msg.writtenForSpeech(conversation.id.takeIf { isAssistant }, timeline.deliveredBody(msg))) },
+                                                onTranslate = { onTranslateMessage(msg) },
                                             )
                                             if (msg.expression == null) ChatAttachments(
                                                 msg.attachments.filter { it.kind == com.henry.dalapp.agent.AttachmentKind.IMAGE },
@@ -499,14 +448,7 @@ fun ChatScreen(
 
                                         MessageRole.CHECKPOINT -> CheckpointDividerCard(message = msg)
 
-                                        MessageRole.NOTICE -> {
-                                            val question = if (msg.isError && index == displayMessages.lastIndex) {
-                                                displayMessages.ownerQuestionBefore(index)
-                                            } else null
-                                            NoticeBanner(msg, if (canSubmit && question?.id == latestReplaceable) question else null,
-                                                onRetry = { regenerate = it },
-                                                onEdit = { editingMessage = it })
-                                        }
+                                        MessageRole.NOTICE -> if (!isAssistant) ChatNotice(msg.content, msg.isError)
 
                                         MessageRole.TOOL -> ToolActivityBar(
                                             activity = requireNotNull(activity),
@@ -558,12 +500,16 @@ fun ChatScreen(
                 }
                 if (isAssistant) DraftImportNotice(draft, offered, { !recording && communications.canImportInto(draft) },
                     { communications.consumeSystemDraft(conversation.id, it) }) { communications.importInto(draft, it) }
-                draft.error?.let { error ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(error, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                        IconButton(onClick = { draft.error = null }) { Icon(Icons.Rounded.Close, "关闭") }
-                    }
-                }
+                val error = draft.error ?: state.errorBanner
+                ChatIssue(
+                    actions, latest = (if (attempt != null) attempt.messages.lastOrNull() else state.messages.lastOrNull())
+                        .takeIf { isAssistant && !state.isGenerating && !state.isCompacting },
+                    allowRepeat = error == null && (attempt == null || candidate != null),
+                    error = error, onDismissError = {
+                        if (draft.error != null) draft.error = null else onDismissError()
+                    }, dismissals = communications.issueDismissals,
+                )
+
                 if (state.pendingApproval == null) state.taskPlan?.let { TaskPlanBar(plan = it) }
                 ChatAudioBar(speech)
                 if (scheduledElsewhere) {
@@ -580,7 +526,7 @@ fun ChatScreen(
                 if (isAssistant) ChatComposer(
                     text = draft.text,
                     saving = state.saving || draft.saving,
-                    blocked = scheduledElsewhere || recording,
+                    blocked = scheduledElsewhere || recording || actions.modal,
                     textHeightBudget = composerHeight,
                     onTextChange = { draft.text = it },
                     attachments = draft.attachments,
@@ -669,87 +615,7 @@ fun ChatScreen(
         }
     }
 
-    if (isAssistant) MessageChangeDialogs(editingMessage, regenerate, deleting, state.messages, latestReplaceable,
-        canSubmit, draft.saving, draft.error, timeline::deliveredBody, onRegenerateHere, onResubmit, onDeleteMessage,
-        onClose = { editingMessage = null; regenerate = null; deleting = null })
-}
-
-@Composable
-internal fun MessageChangeDialogs(
-    editingMessage: AgentMessage?, regenerate: AgentMessage?, deleting: AgentMessage?, messages: List<AgentMessage>,
-    latestReplaceable: String?, canSubmit: Boolean, saving: Boolean, error: String?, deliveredBody: (AgentMessage) -> String?,
-    onRegenerateHere: (String, String) -> Unit, onResubmit: (String, String, () -> Unit) -> Unit,
-    onDeleteMessage: (String) -> Unit, onClose: () -> Unit,
-) {
-    val branchTarget = editingMessage ?: regenerate
-    if (branchTarget != null) {
-        var editDraft by remember(branchTarget.id) { mutableStateOf(branchTarget.content) }
-        val editing = editingMessage != null
-        val replaceHere = !editing && latestReplaceable == branchTarget.id
-        val usesTools = remember(messages, branchTarget.id) {
-            messages.asSequence().dropWhile { it.id != branchTarget.id }.drop(1)
-                .takeWhile { it.role != MessageRole.USER }.any { it.toolCalls.isNotEmpty() }
-        }
-        var discard by remember(branchTarget.id) { mutableStateOf(false) }
-        val close = onClose
-        val requestClose = {
-            if (!saving) {
-                if (editing && editDraft != branchTarget.content) discard = true else close()
-            }
-        }
-        if (discard) AlertDialog(
-            onDismissRequest = { discard = false },
-            title = { Text("放弃这次修改？") },
-            dismissButton = { TextButton(onClick = { discard = false }) { Text("继续编辑") } },
-            confirmButton = { TextButton(onClick = close) { Text("放弃修改") } },
-        ) else AlertDialog(
-            onDismissRequest = requestClose,
-            title = { Text(if (editing) stringResource(R.string.assistant_edit_resubmit) else "重新回答？") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (editing) OutlinedTextField(value = editDraft, onValueChange = { editDraft = it },
-                        readOnly = saving, label = { Text("修改提问") },
-                        modifier = Modifier.fillMaxWidth(), minLines = 3, maxLines = 8)
-                    else Text(branchTarget.content.ifBlank { "附件消息" }, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    if (branchTarget.attachments.isNotEmpty()) {
-                        Text("附件：" + branchTarget.attachments.joinToString("、") { it.name })
-                    }
-                    Text(if (replaceHere) "原回答将保存在「旧回复」中。" else stringResource(R.string.assistant_edit_resubmit_hint))
-                    if (usesTools && replaceHere) Text("已执行的操作不会撤销，可能再次执行。")
-                    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                }
-            },
-            confirmButton = {
-                Button(enabled = canSubmit && (if (editing) editDraft.isNotBlank() else replaceHere), onClick = {
-                    // Resubmit within this assistant; the original message is not replaced.
-                    if (replaceHere) {
-                        onRegenerateHere(branchTarget.id, messages.last().id)
-                        onClose()
-                    } else if (editing) {
-                        onResubmit(branchTarget.id, editDraft, close)
-                    }
-                }) { Text(if (editing) "发送" else "重答") }
-            },
-            dismissButton = { TextButton(onClick = requestClose, enabled = !saving) { Text("取消") } },
-        )
-    }
-    deleting?.let { target ->
-        AlertDialog(
-            onDismissRequest = { onClose() },
-            title = { Text("删除这条消息？") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    val preview = deliveredBody(target) ?: target.content
-                    Text(preview.ifBlank { target.attachments.joinToString("、") { it.name } }, maxLines = 4, overflow = TextOverflow.Ellipsis)
-                    if (target.toolCalls.isNotEmpty()) Text("关联记录一并删除，已执行的操作不会撤销。")
-                }
-            },
-            confirmButton = { TextButton(onClick = { onClose(); onDeleteMessage(target.id) }) {
-                Text("删除", color = MaterialTheme.colorScheme.error)
-            } },
-            dismissButton = { TextButton(onClick = { onClose() }) { Text("取消") } },
-        )
-    }
+    if (isAssistant) MessageChangeDialogs(actions, timeline::deliveredBody)
 }
 
 @Composable
@@ -828,24 +694,22 @@ internal fun ConversationIdentity(
 }
 
 @Composable
-private fun MessageActions(expanded: Boolean, canDelete: Boolean, onDelete: () -> Unit, content: @Composable () -> Unit) {
-    val requester = remember { BringIntoViewRequester() }
-    AnimatedVisibility(expanded, enter = fadeIn(tween(120)), exit = fadeOut(tween(90))) {
-        FlowRow(Modifier.bringIntoViewRequester(requester)) {
-            content()
-            if (canDelete) DalappIconButton(Icons.Rounded.DeleteOutline, "删除消息", onDelete)
-        }
-        if (expanded) LaunchedEffect(requester) { requester.bringIntoView() }
-    }
-}
-
-@Composable
-internal fun CopyMessageAction(text: String) {
+internal fun CopyMessageAction(text: String, onCopied: () -> Unit = {}) {
+    val context = LocalContext.current
     CopyFeedback(text) { copied, copy ->
         DalappIconButton(
             if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-            if (copied) "已复制" else "复制",
-            onClick = copy,
+            stringResource(if (copied) R.string.message_copied else R.string.message_copy),
+            onClick = {
+                val copiedSuccessfully = try {
+                    copy()
+                    true
+                } catch (_: RuntimeException) {
+                    android.widget.Toast.makeText(context, R.string.message_copy_failed, android.widget.Toast.LENGTH_SHORT).show()
+                    false
+                }
+                if (copiedSuccessfully) onCopied()
+            },
         )
     }
 }
@@ -853,17 +717,16 @@ internal fun CopyMessageAction(text: String) {
 @Composable
 internal fun UserBubble(
     message: AgentMessage,
-    canBranch: Boolean,
+    actions: MessageActions,
     canDelete: Boolean,
     canTranslate: Boolean,
-    actionsExpanded: Boolean,
     isTranslating: Boolean,
-    onToggleActions: () -> Unit,
-    onEdit: () -> Unit,
     onTranslate: () -> Unit,
-    onDelete: () -> Unit,
 ) {
     val source = message.delegationSource
+    val canBranch = source == null && message.id == actions.questionId
+    val editor = actions.editing?.takeIf { it.question.id == message.id }
+    val toggle = { actions.toggle(message.id) }
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (source == null) Alignment.End else Alignment.Start,
@@ -873,36 +736,20 @@ internal fun UserBubble(
             ChatAttachments(
                 message.attachments,
                 alignEnd = source == null,
-                onLongClick = if (!hasText && (canBranch || canDelete)) onToggleActions else null,
+                onLongClick = if (!hasText && (canBranch || canDelete)) toggle else null,
                 received = source != null,
             )
-            if (hasText) Spacer(Modifier.height(6.dp))
+            if (hasText || editor != null) Spacer(Modifier.height(6.dp))
         }
-        if (hasText) {
-            if (source == null) UserMessageBubble(text = message.content, onClick = onToggleActions)
-            else DelegatedMessageBubble(message.content, source, onClick = onToggleActions)
-        }
-
-        if (isTranslating) {
-            Row(
-                modifier = Modifier.padding(top = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp)
-                Spacer(Modifier.width(6.dp))
-                Text("正在翻译…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (editor != null) {
+            InlineQuestionEditor(actions, editor)
+        } else {
+            if (hasText) {
+                if (source == null) UserMessageBubble(text = message.content, onClick = toggle)
+                else DelegatedMessageBubble(message.content, source, onClick = toggle)
             }
-        }
-
-        if (!message.translation.isNullOrBlank()) {
-            Spacer(Modifier.height(6.dp))
-            TranslationCard(text = message.translation!!)
-        }
-
-        MessageActions(actionsExpanded, canDelete, onDelete) {
-            if (hasText) CopyMessageAction(message.content)
-            if (canBranch) DalappIconButton(Icons.Rounded.Edit, "编辑", onEdit)
-            if (canTranslate && hasText) DalappIconButton(Icons.Rounded.Translate, "翻译", onTranslate)
+            TranslationState(message, isTranslating)
+            MessageActionBar(actions, message, message.content, canBranch, canDelete, canTranslate, onTranslate)
         }
     }
 }
@@ -949,7 +796,7 @@ internal fun AssistantMessageBody(
                 MarkdownText(markdown = effectiveText)
             }
         }
-        if (retry != null) RetryIndicator(retry, hasText = message.content.isNotBlank())
+        if (retry != null) RetryIndicator(retry)
     }
 }
 
@@ -959,44 +806,42 @@ internal fun AssistantBlock(
     deliveredBody: String?,
     retry: ChatRetry?,
     toolContent: @Composable () -> Unit,
+    actions: MessageActions,
     canBranch: Boolean,
     canDelete: Boolean,
     canTranslate: Boolean,
-    actionsExpanded: Boolean,
     isTranslating: Boolean,
     isSpeaking: Boolean,
-    onToggleActions: () -> Unit,
     onSpeak: () -> Unit,
-    onRegenerate: () -> Unit,
     onTranslate: () -> Unit,
-    onDelete: () -> Unit,
 ) {
     val effectiveText = deliveredBody ?: message.writtenText()
     Column(modifier = Modifier.fillMaxWidth()) {
-        AssistantMessageBody(message, deliveredBody, retry, toolContent, onToggleActions)
-
-        if (isTranslating) {
-            Row(
-                modifier = Modifier.padding(top = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp)
-                Spacer(Modifier.width(6.dp))
-                Text("正在翻译…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        AssistantMessageBody(message, deliveredBody, retry, toolContent, {
+            if (!message.isStreaming) actions.toggle(message.id)
+        })
+        TranslationState(message, isTranslating)
+        MessageActionBar(actions, message, effectiveText, canBranch, canDelete, canTranslate, onTranslate) {
+            if (message.writtenForSpeech(owner = null, legacyDelivery = deliveredBody) != null) {
+                MessageReadAction(isSpeaking, onSpeak)
             }
         }
+    }
+}
 
-        if (!message.translation.isNullOrBlank()) {
-            Spacer(Modifier.height(8.dp))
-            TranslationCard(text = message.translation!!)
+@Composable
+private fun TranslationState(message: AgentMessage, isTranslating: Boolean) {
+    if (isTranslating) {
+        Row(modifier = Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp)
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.message_translating), style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-
-        MessageActions(actionsExpanded, canDelete, onDelete) {
-            if (effectiveText.isNotBlank()) CopyMessageAction(effectiveText)
-            if (canTranslate && effectiveText.isNotBlank()) DalappIconButton(Icons.Rounded.Translate, "翻译", onTranslate)
-            if (message.writtenForSpeech(owner = null, legacyDelivery = deliveredBody) != null) MessageReadAction(isSpeaking, onSpeak)
-            if (canBranch) DalappIconButton(Icons.Rounded.Refresh, "重答", onRegenerate)
-        }
+    }
+    message.translation?.takeIf { it.isNotBlank() }?.let {
+        Spacer(Modifier.height(6.dp))
+        TranslationCard(text = it)
     }
 }
 
@@ -1009,7 +854,7 @@ private fun TranslationCard(text: String) {
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             Text(
-                text = "译文",
+                text = stringResource(R.string.message_translation),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Medium,
@@ -1023,7 +868,7 @@ private fun TranslationCard(text: String) {
 }
 
 @Composable
-private fun RetryIndicator(retry: ChatRetry, hasText: Boolean) {
+private fun RetryIndicator(retry: ChatRetry) {
     fun remaining() = (retry.retryAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)
     var ms by remember(retry) { mutableStateOf(remaining()) }
     LaunchedEffect(retry) {
@@ -1032,47 +877,9 @@ private fun RetryIndicator(retry: ChatRetry, hasText: Boolean) {
             ms = remaining()
         }
     }
-    if (hasText && ms == 0L) return
-    val event = retry.event
-    val status = event.status
-    val reason = when (status) {
-        null -> event.issue?.label ?: stringResource(R.string.retry_connection_failed)
-        429 -> stringResource(R.string.retry_rate_limited)
-        else -> stringResource(R.string.retry_service_error, status)
-    }
-    val action = when {
-        ms > 0 -> stringResource(if (event.continuing) R.string.retry_waiting_continue else R.string.retry_waiting, ((ms + 999) / 1000).toInt())
-        else -> stringResource(if (event.continuing) R.string.retry_now_continue else R.string.retry_now)
-    }
-    GeneratingIndicator(stringResource(R.string.retry_status, reason, action, event.attempt, event.limit))
-}
+    GeneratingIndicator(if (ms > 0) stringResource(R.string.message_reconnect_wait, ((ms + 999) / 1000).toInt())
+        else stringResource(R.string.message_reconnecting))
 
-@Composable
-internal fun NoticeBanner(
-    message: AgentMessage,
-    question: AgentMessage?,
-    onRetry: (AgentMessage) -> Unit,
-    onEdit: (AgentMessage) -> Unit,
-) {
-    if (!message.isError) {
-        ChatNotice(text = message.content, isError = false)
-        return
-    }
-    var details by remember { mutableStateOf(false) }
-    Column {
-        val headline = message.content.substringBefore('\n').takeIf { it.startsWith("回复中断，已自动重试 ") }
-        ChatNotice(text = headline ?: "回复中断", isError = true)
-        FlowRow {
-            if (question != null) {
-                TextButton(onClick = { onRetry(question) }) { Text("重试") }
-                if (question.content.isNotBlank()) TextButton(onClick = { onEdit(question) }) { Text("修改提问") }
-            }
-            TextButton(onClick = { details = !details }) { Text(if (details) "收起详情" else "查看详情") }
-        }
-        if (details) SelectionContainer {
-            Text(if (headline == null) message.content else message.content.substringAfter('\n'), style = MaterialTheme.typography.bodySmall)
-        }
-    }
 }
 
 @Composable

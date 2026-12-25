@@ -44,12 +44,13 @@ private fun joinReply(prefix: String, text: String): String = when {
 internal suspend fun LlmAdapter.requestWithRetry(
     request: LlmChatRequest,
     onEvent: suspend (AgentRunEvent) -> Unit,
-    allowMediaOnly: Boolean,
+    allowMediaOnly: () -> Boolean,
+    initialPrefix: String = "",
     onDraft: (StreamDraft) -> Unit,
 ): LlmChatResult {
     var retries = 0
-    var current = request
-    var prefix = ""
+    var prefix = initialPrefix
+    var current = if (prefix.isEmpty()) request else request.recover(prefix, ReplyIssue.DISCONNECTED).also { requireContextFits(it) }
     var continued = false
     var corrected = false
     while (true) {
@@ -67,7 +68,7 @@ internal suspend fun LlmAdapter.requestWithRetry(
         }
         currentCoroutineContext().ensureActive()
         val issue = result?.issue() ?: failure?.issue
-        if (result != null && allowMediaOnly && !continued && (issue == ReplyIssue.EMPTY || issue == ReplyIssue.THOUGHT_ONLY)) return result
+        if (result != null && !continued && (issue == ReplyIssue.EMPTY || issue == ReplyIssue.THOUGHT_ONLY) && allowMediaOnly()) return result
         if (result != null && issue == null) {
             if (prefix.isEmpty()) return result
             // A native text-only payload contains just the suffix. Rebuild it from the joined text.
@@ -88,6 +89,8 @@ internal suspend fun LlmAdapter.requestWithRetry(
         val resume = !fixCalls && (partial.text.isNotBlank() || issue == ReplyIssue.TRUNCATED ||
             issue == ReplyIssue.EMPTY || issue == ReplyIssue.THOUGHT_ONLY)
         if (retries >= MAX_RETRIES || waitMs > MODEL_RETRY_MAX_WAIT_MS || (fixCalls && corrected) || (resume && continued)) {
+            if (fixCalls) onDraft(StreamDraft(text = prefix))
+            else if (partial.text.isNotBlank()) onDraft(partial.copy(text = joinReply(prefix, partial.text)))
             if (failure != null) throw failure
             throw InterruptedReply(requireNotNull(result).completionState, requireNotNull(issue))
         }
@@ -97,7 +100,7 @@ internal suspend fun LlmAdapter.requestWithRetry(
             current = request.recover(prefix, ReplyIssue.TOOL_ARGUMENTS)
         } else if (resume) {
             continued = true
-            prefix = partial.text.takeIf { it.isNotBlank() }.orEmpty()
+            if (partial.text.isNotBlank()) prefix = joinReply(prefix, partial.text)
             current = request.recover(prefix, issue ?: ReplyIssue.DISCONNECTED)
         }
         onDraft(StreamDraft(text = prefix))

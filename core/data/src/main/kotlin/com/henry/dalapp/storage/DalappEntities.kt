@@ -19,6 +19,7 @@ import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.agent.ReplyLayout
+import com.henry.dalapp.agent.ReplyRecovery
 import com.henry.dalapp.agent.validExpression
 import com.henry.dalapp.agent.ThoughtBlock
 import com.henry.dalapp.agent.TokenUsage
@@ -79,6 +80,8 @@ data class MessageEntity(
     val delegationSourceJson: String? = null,
     val conversationNoticeJson: String? = null,
     @ColumnInfo(defaultValue = "NULL") val expressionJson: String? = null,
+    @ColumnInfo(defaultValue = "NULL") val recoveryJson: String? = null,
+    @ColumnInfo(defaultValue = "0") val requiresReview: Boolean = false,
 )
 
 @Entity(tableName = "provider_profiles")
@@ -217,10 +220,15 @@ fun MessageEntity.toDomain(): AgentMessage = AgentMessage(
     conversationNotice = conversationNoticeJson?.let { AgentJson.decodeFromString<com.henry.dalapp.agent.ConversationNotice>(it) },
     delegationSource = delegationSourceJson?.let { AgentJson.decodeFromString<com.henry.dalapp.agent.DelegationSource>(it) },
     expression = expressionJson?.let { AgentJson.decodeFromString<ReplyLayout>(it) },
-).also { check(it.validExpression()) { "Invalid stored reply layout" } }
+    recovery = recoveryJson?.let { AgentJson.decodeFromString<ReplyRecovery>(it) },
+    requiresReview = requiresReview,
+).also { check(it.validStoredMessage()) { "Invalid stored message metadata" } }
+
+internal fun AgentMessage.validStoredMessage(): Boolean = validExpression() &&
+    (role == MessageRole.NOTICE || recovery == null && !requiresReview)
 
 fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity {
-    require(validExpression()) { "Invalid reply layout" }
+    require(validStoredMessage()) { "Invalid message metadata" }
     return MessageEntity(
         id = id,
         conversationId = conversationId,
@@ -243,6 +251,8 @@ fun AgentMessage.toEntity(conversationId: String, position: Int): MessageEntity 
         delegationSourceJson = delegationSource?.let { AgentJson.encodeToString(it) },
         conversationNoticeJson = conversationNotice?.let { AgentJson.encodeToString(it) },
         expressionJson = expression?.let { AgentJson.encodeToString(it) },
+        recoveryJson = recovery?.let { AgentJson.encodeToString(it) },
+        requiresReview = requiresReview,
     )
 }
 

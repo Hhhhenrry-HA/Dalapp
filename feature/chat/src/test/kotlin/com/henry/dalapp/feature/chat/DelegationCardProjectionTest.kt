@@ -4,9 +4,9 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AgentRunEvent
 import com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME
 import com.henry.dalapp.agent.AttachmentKind
-import com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME
+import com.henry.dalapp.parity.Artwork
+import com.henry.dalapp.agent.generatedHandoffImages
 import com.henry.dalapp.agent.MessageAttachment
-import com.henry.dalapp.agent.READ_IMAGE_TOOL_NAME
 import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolCall
@@ -22,6 +22,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -167,14 +168,15 @@ class DelegationCardProjectionTest {
     }
 
     @Test fun onlySuccessfulNewArtworkIsProjectedNotReadImagesOrReferences() {
-        val icon = MessageAttachment(name = "icon.png", mimeType = "image/png", localPath = "icon", kind = AttachmentKind.IMAGE)
-        val reference = icon.copy(id = "reference", localPath = "private")
-        val generated = AgentMessage(role = MessageRole.TOOL, toolName = IMAGE_GENERATE_TOOL_NAME,
-            toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(icon))
-        val read = generated.copy(toolName = READ_IMAGE_TOOL_NAME, attachments = listOf(reference))
-        val failed = generated.copy(toolStatus = ToolOutcomeStatus.FAILED, attachments = listOf(reference))
-        val input = AgentMessage(role = MessageRole.USER, attachments = listOf(reference))
-        assertEquals(listOf(icon), generatedHandoffImages(listOf(input, read, failed, generated)))
+        val art = Artwork { name ->
+            MessageAttachment(name = "$name.png", mimeType = "image/png", localPath = name, kind = AttachmentKind.IMAGE)
+        }
+        val input = AgentMessage(role = MessageRole.USER, attachments = listOf(art.excluded.first()))
+        val prefix = listOf(input, art.batch)
+        assertEquals(art.expected, generatedHandoffImages(prefix + art.receipts))
+        assertTrue(generatedHandoffImages(prefix + art.receipts + input.copy(id = "another-turn")).isEmpty())
+        assertTrue(generatedHandoffImages(listOf(art.batch.copy(privateToTurn = true)) + art.receipts).isEmpty())
+        assertTrue(generatedHandoffImages(prefix + art.receipts.map { it.copy(isError = true) }).isEmpty())
     }
 
     private fun projection(timeline: ToolTimeline, row: AgentMessage) =

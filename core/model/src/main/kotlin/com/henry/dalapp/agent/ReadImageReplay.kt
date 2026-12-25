@@ -8,6 +8,11 @@ const val READ_OFFICE_TOOL_NAME = "read_office"
 fun isOptionalImageTool(name: String?): Boolean = name == READ_IMAGE_TOOL_NAME ||
     name == BROWSER_CAPTURE_TOOL_NAME || name == READ_OFFICE_TOOL_NAME
 
+/** A member's private inspection evidence is not a public image-generation reference. */
+fun AgentMessage.referenceImages(group: Boolean): List<MessageAttachment> =
+    if (group && role == MessageRole.TOOL && isOptionalImageTool(toolName)) emptyList()
+    else attachments.filter { it.kind == AttachmentKind.IMAGE }
+
 /** Whether the active model can be offered the workspace image tool. */
 val ModelPreset.canReadWorkspaceImages: Boolean get() = supportsTools && supportsVision
 
@@ -20,7 +25,7 @@ fun AgentMessage.toolImageAttachmentsForReplay(supportsVision: Boolean): List<Me
 
 /** Request image budget, independent of provider limits and token estimates. */
 object ImageReplayPlan {
-    const val MAX_BASE64_BYTES = ((MessageAttachment.MAX_BYTES + 2) / 3) * 4
+    const val MAX_BASE64_BYTES = MessageAttachment.MAX_BASE64_BYTES
 
     // OpenAI input images need their own carrier. Keep the assistant reply separate and identify the carrier's source.
     const val ASSISTANT_IMAGES_HEADER =

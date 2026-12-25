@@ -97,6 +97,12 @@ data class PendingGroupRun(
     val compacting: Boolean = false,
 )
 
+private fun PendingGroupRun.requirePublication(event: GroupEvent) {
+    require(!compacting && event.id == runId && event.sender?.id == memberId && event.triggerId == triggerId)
+    if (stopping) require(event.text.isEmpty() && event.mentions.isEmpty() && event.replyTo == triggerId &&
+        event.expression == null && event.attachments.isNotEmpty() && event.attachmentNames.isEmpty())
+}
+
 internal fun GroupBackupItem.valid(): Boolean {
     if (!validGroupId(id) || events.isEmpty()) return false
     val anchors = mutableMapOf<String, MutableSet<String>>()
@@ -190,9 +196,7 @@ class GroupStore internal constructor(
     /** Only publish after every attachment is complete. A lost connection keeps the run recoverable. */
     suspend fun publishHosted(run: PendingGroupRun, event: GroupEvent, fetch: suspend (HostFileRequest) -> HostFileChunk) =
         withContext(Dispatchers.IO) {
-            require(event.id == run.runId && event.sender?.id == run.memberId && event.triggerId == run.triggerId)
-            require(!run.stopping || !run.compacting && event.text.isEmpty() && event.mentions.isEmpty() &&
-                event.replyTo == run.triggerId && event.expression == null && event.attachments.isNotEmpty())
+            run.requirePublication(event)
             require(HostedId.parse(run.memberId) != null && validGroupId(run.runId) && event.attachments.validGroupMedia())
             if (event.attachments.isNotEmpty()) writes.withLock { check(run in readPending()) }
             val staged = mutableListOf<File>()
@@ -207,12 +211,14 @@ class GroupStore internal constructor(
                     descriptor.copy(localPath = file.absolutePath)
                 }
                 writes.withLock {
-                    currentCoroutineContext().ensureActive()
+                    val publication = currentCoroutineContext()
+                    publication.ensureActive()
                     withContext(NonCancellable) {
                         db.withTransaction {
                             check(run in readPending())
                             appendLocked(run.groupId, event.copy(attachments = files))
                             dao.deleteMessages(PENDING, listOf(PENDING + run.runId))
+                            publication.ensureActive()
                         }
                         staged.clear()
                     }
@@ -328,13 +334,29 @@ class GroupStore internal constructor(
             GroupWork(after, records)
         }
 
-    suspend fun record(id: String, memberId: String, after: String, message: AgentMessage,
-                       localRun: PendingGroupRun? = null, reviewedMedia: Set<String> = emptySet()): com.henry.dalapp.agent.GroupProgress? = writes.withLock {
+    /** Called by the repository under the shared write lock, after provider revalidation. */
+    internal suspend fun appendSummaryLocked(group: GroupTurn, summary: DalappRepository.PendingSummary) {
+        val id = group.input.thread.id
+        val owner = group.input.memberId
+        val history = requireEvents(publicJournal(id))
+        if (history != group.input.thread.events || group.history(workLocked(id, owner)).map { it.id } != summary.sourceIds) {
+            throw DalappRepository.HistoryChanged()
+        }
+        val journal = workJournal(id, owner)
+        if (dao.findById(journal) == null) dao.upsert(ConversationEntity(id = journal, title = ""))
+        dao.appendToHistory(journal, GroupWorkRecord(history.last().id, summary.message).row(journal, 0))
+    }
+
+    suspend fun record(
+        id: String, memberId: String, after: String, message: AgentMessage,
+        localRun: PendingGroupRun? = null, reviewedMedia: Set<String> = emptySet(), allowProgress: () -> Boolean = { true },
+    ): com.henry.dalapp.agent.GroupProgress? = writes.withLock {
         val history = requireEvents(publicJournal(id))
         val anchor = history.indexOfFirst { it.id == after }
         require(anchor >= 0 && message.id.isNotBlank())
         require(history.subList(0, anchor + 1).asReversed().firstNotNullOfOrNull { it.profile }?.members?.any { it.id == memberId } == true)
-        require(!message.isStreaming && message.validExpression())
+        require(!message.isStreaming && !message.privateToTurn && message.validExpression())
+        if (localRun != null) require(localRun.groupId == id && localRun.memberId == memberId && HostedId.parse(memberId) == null)
         val journal = workJournal(id, memberId)
         val committed = GroupWorkRecord(after, message.copy(attachments = normalize(message.attachments)))
         val previous = readWork(journal)
@@ -342,13 +364,20 @@ class GroupStore internal constructor(
             require(prior == committed) { "Group work record ID already used" }
             return@withLock null
         }
-        val progress = if (localRun != null) message.groupProgress() else null
+        val mediaTurn = localRun?.takeIf {
+            reviewedMedia.isNotEmpty() || message.expression != null || message.groupMedia().isNotEmpty() ||
+                com.henry.dalapp.agent.TaskPlanTool.fromReceipt(message) != null
+        }?.let { GroupTurn(GroupInput(GroupThread(id, history), memberId, it.triggerId)) }
         db.withTransaction {
             if (dao.findById(journal) == null) dao.upsert(ConversationEntity(id = journal, title = ""))
             if (reviewedMedia.isNotEmpty()) {
                 val rows = dao.getMessages(journal)
                 check(rows.size == previous.size)
-                val matched = previous.withIndex().filter { (_, record) -> record.after == after && record.message.id in reviewedMedia }
+                val start = previous.indexOfLast { it.after == after && it.message.role == MessageRole.USER }
+                check(previous.getOrNull(start)?.message?.id == checkNotNull(mediaTurn).question.id)
+                val matched = previous.withIndex().filter { (index, record) ->
+                    index > start && record.after == after && record.message.id in reviewedMedia
+                }
                 check(matched.size == reviewedMedia.size)
                 for ((index, record) in matched) {
                     val files = record.message.releaseMedia(message).attachments
@@ -356,43 +385,38 @@ class GroupStore internal constructor(
                 }
             }
             dao.appendToHistory(journal, committed.row(journal, 0))
-            if (localRun != null) {
-                require(localRun.groupId == id && localRun.memberId == memberId && HostedId.parse(memberId) == null)
-                if (progress?.text != null) {
-                    val sender = history.asReversed().firstNotNullOf { it.profile }.members.single { it.id == memberId }
-                    appendLocked(id, progress.event(sender, localRun.triggerId), history = history)
-                }
-                val plan = com.henry.dalapp.agent.TaskPlanTool.fromReceipt(message)
-                when {
-                    reviewedMedia.isNotEmpty() || message.groupMedia().isNotEmpty() -> trackLocked(localRun)
-                    plan?.needsReview == true || plan?.handedBack == true -> {
-                        if (localRun in readPending()) dao.deleteMessages(PENDING, listOf(PENDING + localRun.runId))
-                    }
-                    // A reopened plan can verify earlier products without creating another file.
-                    plan?.verified == true && previous.any { it.after == after && it.message.groupMedia().isNotEmpty() } -> {
-                        val turn = GroupTurn(GroupInput(GroupThread(id, history), memberId, localRun.triggerId))
-                        if (turn.recoverMedia(workLocked(id, memberId)) != null) trackLocked(localRun)
-                    }
-                }
+            if (localRun != null && mediaTurn != null) {
+                // Reopening or handing back a plan can also withdraw earlier products. Re-read the
+                // committed set, including receipts released above, rather than inferring it from one row.
+                if (mediaTurn.recoverMedia(workLocked(id, memberId)) != null) trackLocked(localRun)
+                else if (localRun in readPending()) dao.deleteMessages(PENDING, listOf(PENDING + localRun.runId))
             }
+            val progress = if (localRun != null && allowProgress()) message.groupProgress() else null
+            if (localRun != null && progress?.text != null) {
+                val sender = history.asReversed().firstNotNullOf { it.profile }.members.single { it.id == memberId }
+                appendLocked(id, progress.event(sender, localRun.triggerId), history = history)
+            }
+            progress
         }
-        progress
     }
 
     suspend fun publishLocal(run: PendingGroupRun, event: GroupEvent) = writes.withLock {
-        require(HostedId.parse(run.memberId) == null && !run.stopping && run.runId == event.id &&
-            run.memberId == event.sender?.id && run.triggerId == event.triggerId)
+        run.requirePublication(event)
+        require(HostedId.parse(run.memberId) == null)
         val history = requireEvents(publicJournal(run.groupId))
+        val pending = readPending().singleOrNull { it.runId == run.runId }
+        check(if (event.attachments.isEmpty()) pending == null else pending == run)
         if (event.attachments.isNotEmpty()) {
-            check(run in readPending())
             val turn = GroupTurn(GroupInput(GroupThread(run.groupId, history), run.memberId, run.triggerId))
             val committed = turn.recoverMedia(workLocked(run.groupId, run.memberId))?.attachments
             require(normalize(event.attachments) == committed)
             for (file in event.attachments) if (file.isGroupFileSnapshot()) checkNotNull(attachments.ownedGroupFile(file))
         }
+        val publication = currentCoroutineContext()
         db.withTransaction {
             appendLocked(run.groupId, event, history)
             dao.deleteMessages(PENDING, listOf(PENDING + run.runId))
+            publication.ensureActive()
         }
     }
 
@@ -424,17 +448,17 @@ class GroupStore internal constructor(
 
     suspend fun pending(): List<PendingGroupRun> = writes.withLock { readPending() }
 
-    /** Record remote stop intent before network I/O; a completed local receipt still awaits review. */
+    /** Fence stale automatic replies on both hosts. Only remote runs need a stop RPC. */
     suspend fun stopPending(groupId: String): List<PendingGroupRun> = writes.withLock {
-        val remote = readPending().filter { it.groupId == groupId && HostedId.parse(it.memberId) != null }
-        if (remote.any { !it.stopping }) db.withTransaction {
+        val runs = readPending().filter { it.groupId == groupId }
+        if (runs.any { !it.stopping }) db.withTransaction {
             val rows = dao.getMessages(PENDING).associateBy { it.id }
-            for (run in remote) if (!run.stopping) {
+            for (run in runs) if (!run.stopping) {
                 val stored = rows.getValue(PENDING + run.runId)
                 dao.upsertMessage(stored.copy(content = AgentJson.encodeToString(run.copy(stopping = true))))
             }
         }
-        remote.map { it.copy(stopping = true) }
+        runs.filter { HostedId.parse(it.memberId) != null }.map { it.copy(stopping = true) }
     }
 
     suspend fun track(run: PendingGroupRun): Unit = writes.withLock { trackLocked(run) }

@@ -19,6 +19,8 @@ import com.henry.dalapp.agent.releaseMedia
 import com.henry.dalapp.agent.validExpression
 import com.henry.dalapp.host.validGroupMedia
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ReplyContinuation
+import com.henry.dalapp.host.HostHistoryActions
 import com.henry.dalapp.agent.delegationResultId
 import com.henry.dalapp.agent.delegationResultMessage
 import kotlinx.serialization.json.JsonObject
@@ -296,7 +298,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
             revision=excluded.revision,payload=excluded.payload WHERE sharing.revision<excluded.revision""", kind, id, revision, stored)
         if (changedModels.isNotEmpty()) for (assistant in assistants()) {
             if (assistant.modelId in changedModels) for (task in tasks(assistant.id)) {
-                if (task.nextAt != null) replaceTask(assistant.id, task, task.pause())
+                if (task.dueAt != null) replaceTask(assistant.id, task, task.pause())
             }
         }
     }
@@ -336,8 +338,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
         if (portraits == null) check(profile.expression.portraits == retained)
         else replacePortraits(profile.id, retained, profile.expression.portraits, portraits)
         change("UPDATE assistants SET profile=? WHERE id=? AND profile IS NOT NULL", HostWire.json.encodeToString(profile), profile.id)
-        for (task in tasks(profile.id)) {
-            if (task.nextAt != null && !task.matches(profile)) replaceTask(profile.id, task, task.pause())
+        if (previous.modelId != profile.modelId || previous.mode != profile.mode) {
+            for (task in tasks(profile.id)) replaceTask(profile.id, task, task.pause().copy(mode = task.confirmedFor(profile).mode))
         }
     }
 
@@ -378,7 +380,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
     ) { HostWire.json.decodeFromString<AgentMessage>(it.getString(1)) }.singleOrNull()
 
     fun begin(owner: String, question: AgentMessage, run: HostRun, task: HostTask? = null, sender: String? = null,
-              incoming: List<HostAttachmentRef> = emptyList(), history: HistoryOperation? = null) = transaction {
+              incoming: List<HostAttachmentRef> = emptyList(), history: HistoryOperation? = null,
+              continuation: ReplyContinuation? = null) = transaction {
         check(run.groupId.isEmpty() && (task?.id ?: "") == run.taskId)
         val source = question.delegationSource
         check(run.issuer == source?.assistantName.orEmpty())
@@ -386,22 +389,39 @@ internal class ServerStore(root: Path) : AutoCloseable {
         // Only a reserved peer has a return channel. Never create one from incoming metadata.
         check(sender == source?.takeIf { it.device == com.henry.dalapp.agent.DelegationDevice.SERVER }?.assistantId)
         if (task != null) {
-            val due = checkNotNull(task.nextAt)
+            val due = checkNotNull(task.dueAt)
             check(run.startedAt >= due)
-            replaceTask(owner, task, task.copy(nextAt = task.timing.nextAfter(run.startedAt), revision = task.revision + 1))
+            val next = task.nextAt?.let { if (it <= run.startedAt) task.timing.nextAfter(run.startedAt) else it }
+            replaceTask(owner, task, task.copy(nextAt = next, manualAt = null, revision = task.revision + 1))
         }
-        // Store outcome events and the new input atomically. The event ID is its delivery receipt.
-        if (run.journal.isEmpty() && history?.action != com.henry.dalapp.host.HostHistoryActions.REGENERATE) {
-            for (result in undeliveredHandoffs(owner)) append(owner, delegationResultMessage(result), "")
+        // History actions keep their original question anchor; only an ordinary admission appends input.
+        if (history != null) {
+            check(run.journal.isEmpty() && incoming.isEmpty() && task == null && sender == null && source == null)
+            check(question.id == history.target && historyEpoch(owner) == history.epoch && historyTail(owner) == history.tail)
+            when (history.action) {
+                HostHistoryActions.REGENERATE, HostHistoryActions.RESUBMIT -> {
+                    check(continuation == null)
+                    val original = checkNotNull(message(owner, question.id, ""))
+                    check(original.role == MessageRole.USER && original.delegationSource == null)
+                    beginRegeneration(owner, run.id, history)
+                    if (history.action == HostHistoryActions.RESUBMIT && original.content != question.content) {
+                        stageEditedQuestion(owner, run.id, question)
+                    }
+                    preQuestionSummary(owner, question.id)?.let { append(owner, it, versionJournal(run.id)) }
+                }
+                HostHistoryActions.CONTINUE -> consumeContinuation(owner, run.id, history, checkNotNull(continuation))
+                else -> error("Not a history run")
+            }
+            recordHistoryOperation(owner, run.id, history)
+        } else {
+            check(continuation == null)
+            if (run.journal.isEmpty()) {
+                for (result in undeliveredHandoffs(owner)) append(owner, delegationResultMessage(result), "")
+            }
+            append(owner, question, run.journal)
         }
-        if (history?.action == com.henry.dalapp.host.HostHistoryActions.REGENERATE) {
-            checkNotNull(historySequence(owner, question.id))
-            beginRegeneration(owner, run.id, history)
-        } else append(owner, question, run.journal)
         change("INSERT INTO runs VALUES (?,?,?,?,1,?)", owner, run.id, question.id, HostWire.json.encodeToString(run), sender)
-        if (history != null) recordHistoryOperation(owner, run.id, history)
-        if (history?.action == com.henry.dalapp.host.HostHistoryActions.RESUBMIT) copyHistoryMedia(owner, run.id, history.target, question)
-        else commitIncoming(owner, run.id, question, incoming)
+        if (history == null) commitIncoming(owner, run.id, question, incoming)
     }
 
     /** A maintenance run uses an existing history row for the FK; it adds no fake question. */
@@ -566,7 +586,13 @@ internal class ServerStore(root: Path) : AutoCloseable {
 
     /** Keep an approval's preview and capability ID in memory only. A restart invalidates both. */
     fun publish(owner: String, run: HostRun, messages: List<AgentMessage> = emptyList(), finished: Boolean = false,
-        handoffId: String? = null, reviewedMedia: Set<String> = emptySet()) = transaction {
+        handoffId: String? = null, reviewedMedia: Set<String> = emptySet(), taskBaseline: String? = null) = transaction {
+        if (taskBaseline != null) {
+            check(finished && (run.status == SUCCEEDED || run.status == com.henry.dalapp.tasks.RunStatus.QUIET.name))
+            val plan = checkNotNull(task(owner, run.taskId))
+            check(plan.kind == com.henry.dalapp.tasks.TaskKind.CHECK)
+            replaceTask(owner, plan, plan.copy(baseline = taskBaseline))
+        }
         check(handoffId == null || messages.size == 1 && run.journal.isEmpty())
         val state = run.withoutApproval()
         change("UPDATE runs SET state=?, active=? WHERE owner=? AND id=? AND active=1",
@@ -574,6 +600,14 @@ internal class ServerStore(root: Path) : AutoCloseable {
         val regeneration = regenerationQuestion(owner, run.id)
         check(regeneration == null || handoffId == null)
         val journal = if (regeneration == null) run.journal else versionJournal(run.id)
+        val continuing = historyOperation(owner, run.id)?.action == HostHistoryActions.CONTINUE
+        if (finished && continuing) {
+            val prefix = takeContinuationPrefix(owner, run.id, journal)
+            if (prefix != null && run.status != SUCCEEDED && messages.none { it.role == MessageRole.ASSISTANT }) {
+                append(owner, prefix, journal)
+            }
+        }
+        if (continuing) for (row in messages) discardContinuationPrefix(owner, run.id, row.id)
         for (row in messages) {
             append(owner, row, journal, handoffId)
             commitGeneratedMedia(owner, run, row)
@@ -581,9 +615,11 @@ internal class ServerStore(root: Path) : AutoCloseable {
         if (reviewedMedia.isNotEmpty()) {
             val verification = messages.single()
             for (receipt in reviewedMedia) {
-                val row = query("""SELECT body FROM messages WHERE owner=? AND journal=? AND id=? AND EXISTS (
-                    SELECT 1 FROM generated_media WHERE owner=? AND run_id=? AND receipt=?)""",
-                    owner, journal, receipt, owner, run.id, receipt) {
+                val row = query("""SELECT m.body FROM messages m WHERE m.owner=? AND m.journal=? AND m.id=? AND EXISTS (
+                    SELECT 1 FROM generated_media g WHERE g.owner=m.owner AND g.receipt=m.id AND (g.run_id=? OR (? AND
+                        (m.journal<>'' OR m.seq > (SELECT q.seq FROM runs r JOIN messages q ON q.owner=r.owner AND q.id=r.question
+                            WHERE r.owner=m.owner AND r.id=? AND q.journal='')))))""",
+                    owner, journal, receipt, run.id, continuing, run.id) {
                     HostWire.json.decodeFromString<AgentMessage>(it.getString(1))
                 }.single()
                 val released = row.releaseMedia(verification)
@@ -600,13 +636,22 @@ internal class ServerStore(root: Path) : AutoCloseable {
                 WHERE m.owner=? AND m.run_id=? AND EXISTS ($GROUP_QUESTION_MEDIA)""", owner, run.id)
             // Only a peer admission records a sender. A phone-provided display name is never an owner.
             val sender = query("SELECT sender FROM runs WHERE owner=? AND id=?", owner, run.id) { it.getString(1) }.single()
-            if (sender != null) {
-                val result = HostRun(run.id, run.status, run.detail.take(com.henry.dalapp.agent.MAX_DELEGATION_DETAIL))
-                val returned = HostWire.json.encodeToJsonElement(HostRun.serializer(), result).jsonObject
-                val dated = JsonObject(returned + ("returnedAt" to JsonPrimitive(System.currentTimeMillis())))
-                change("UPDATE messages SET returned=? WHERE owner=? AND handoff=?", dated.toString(), sender, run.id)
-            }
+            if (sender != null) returnHandoff(sender, run)
         }
+    }
+
+    /** A committed reservation is not evidence that its recipient ever started. */
+    fun declineHandoff(owner: String, id: String, stopped: Boolean) = transaction {
+        check(query("SELECT 1 FROM runs WHERE sender=? AND id=?", owner, id) { it.getInt(1) }.isEmpty())
+        returnHandoff(owner, HostRun(id, if (stopped) ServerEngine.STOPPED else ServerEngine.FAILED,
+            if (stopped) "委托已停止，接手好友未开始执行。" else "接手好友暂时无法接单，未开始执行。"))
+    }
+
+    private fun Connection.returnHandoff(sender: String, run: HostRun) {
+        val result = HostRun(run.id, run.status, run.detail.take(com.henry.dalapp.agent.MAX_DELEGATION_DETAIL))
+        val returned = HostWire.json.encodeToJsonElement(HostRun.serializer(), result).jsonObject
+        val dated = JsonObject(returned + ("returnedAt" to JsonPrimitive(System.currentTimeMillis())))
+        change("UPDATE messages SET returned=? WHERE owner=? AND handoff=? AND returned IS NULL", dated.toString(), sender, run.id)
     }
 
     private fun Connection.append(owner: String, message: AgentMessage, journal: String, handoff: String? = null) = change(
@@ -720,7 +765,8 @@ internal class ServerStore(root: Path) : AutoCloseable {
     ) { HostWire.json.decodeFromString<HostTask>(it.getString(1)) }.singleOrNull()
 
     @Synchronized fun due(now: Long) = db.query(
-        "SELECT owner,id FROM tasks WHERE next_at<=? ORDER BY next_at,owner,id", now,
+        """SELECT owner,id FROM tasks WHERE next_at<=? OR json_extract(spec,'$.manualAt')<=?
+            ORDER BY coalesce(json_extract(spec,'$.manualAt'),next_at),owner,id""", now, now,
     ) { it.getString(1) to it.getString(2) }
 
     @Synchronized fun recentTasks(owner: String) = db.query(
@@ -859,17 +905,21 @@ internal class ServerStore(root: Path) : AutoCloseable {
         if (!validUuid(owner) || !validUuid(id) || request.receiptId.isNotEmpty() || request.index != -1 ||
             request.taskRunId.isNotEmpty() || request.offset < 0 || request.offset % HostFileChunk.BYTES != 0L) return null
         if (request.groupRunId.isNotEmpty() && !validUuid(request.groupRunId)) return null
-        // Both paths require a released receipt. Group requests must also select the owning run
-        // and a published or recoverable output; group inputs are never downloadable.
+        val handoff = request.handoff
+        if (handoff != null && (request.groupRunId.isNotEmpty() || db.handoffImages(owner, handoff).none { it.id == id })) return null
+        // Ordinary downloads cannot select a delegated journal, even through the recipient's own lane.
+        val mediaOwner = handoff?.targetId ?: owner
         return db.query("""SELECT m.size,b.data,m.digest,r.state,t.body FROM generated_media m
             JOIN generated_media_block b ON b.owner=m.owner AND b.media_id=m.id
+            JOIN runs source ON source.owner=m.owner AND source.id=m.run_id
             LEFT JOIN group_work g ON g.owner=m.owner AND g.id=m.run_id
             LEFT JOIN runs r ON r.owner=g.owner AND r.id=g.id
             JOIN messages t ON t.owner=m.owner AND t.id=m.receipt
             WHERE m.owner=? AND m.id=? AND m.receipt IS NOT NULL AND b.start=?
+            AND CASE WHEN json_extract(source.state,'$.issuer')<>'' THEN source.id ELSE '' END=?
             AND NOT EXISTS (SELECT 1 FROM json_each(t.body,'$.attachments') a WHERE json_extract(a.value,'$.awaitingReview')=1)
             AND coalesce(g.id,'')=? AND (g.id IS NULL OR (r.active=0 AND m.receipt<>r.question))""",
-            owner, id, request.offset, request.groupRunId) {
+            mediaOwner, id, request.offset, handoff?.runId.orEmpty(), request.groupRunId) {
             if (request.groupRunId.isNotEmpty()) {
                 val run = HostWire.json.decodeFromString<HostRun>(it.getString(4))
                 val receipt = HostWire.json.decodeFromString<AgentMessage>(it.getString(5))
@@ -906,11 +956,13 @@ internal class ServerStore(root: Path) : AutoCloseable {
     }
 
     private fun Connection.commitGeneratedMedia(owner: String, run: HostRun, message: AgentMessage) {
+        check(!run.isGroup || !message.privateToTurn)
         if (message.expression != null) {
             check(message.validExpression() && !message.isStreaming && !message.isError && !message.privateToTurn &&
                 message.attachments.validGroupMedia())
         }
         if (message.role != MessageRole.TOOL && message.role != MessageRole.ASSISTANT) return
+        if (run.issuer.isNotEmpty() && message.privateToTurn) return
         for (attachment in message.attachments) {
             if (attachment.localPath.isNotEmpty()) continue
             if (attachment.hostedMediaExtension() == null) {
@@ -944,9 +996,9 @@ internal data class DelegationRunPage(val rows: List<HostRun>, val earlier: Bool
 private fun decodePeerState(json: String): HostRun = HostWire.json.decodeFromJsonElement(HostRun.serializer(),
     JsonObject(HostWire.json.parseToJsonElement(json).jsonObject - "returnedAt"))
 
-// Review belongs to the receipt; the staged bytes have one stable descriptor throughout the run.
+// Review and delivery notes belong to the receipt, not the immutable bytes staged before the batch finished.
 internal val MessageAttachment.mediaDescriptor: String
-    get() = HostWire.json.encodeToString(if (awaitingReview) copy(awaitingReview = false) else this)
+    get() = HostWire.json.encodeToString(if (awaitingReview || imageIssue != null) copy(awaitingReview = false, imageIssue = null) else this)
 
 internal fun AgentMessage.forDisplay() = forMediaDisplay().let { visible ->
     visible.copy(providerPayloadJson = null, attachments = visible.attachments.map { it.copy(localPath = "") })

@@ -81,6 +81,11 @@ class HostedChatPagesTest {
             history = com.henry.dalapp.host.HostHistoryRequest(epoch = "epoch", expectedTail = "m3"))
         val failed = HostRun("r1", "FAILED")
         assertTrue(pages.retainsFailedRegeneration(retry, failed))
+        assertFalse(pages.retainsFailedRegeneration(retry, failed.copy(status = "STOPPED")))
+        assertTrue(pages.retainsFailedRegeneration(retry.copy(action = com.henry.dalapp.host.HostHistoryActions.RESUBMIT), failed))
+        val resume = retry.copy(action = com.henry.dalapp.host.HostHistoryActions.CONTINUE)
+        assertFalse(pages.retainsFailedRegeneration(resume, failed))
+        assertTrue(pages.retainsFailedRegeneration(resume.copy(history = checkNotNull(resume.history).copy(versionId = "v")), failed))
         assertFalse(pages.retainsFailedRegeneration(retry, failed.copy(status = "SUCCEEDED")))
         assertFalse(pages.retainsFailedRegeneration(retry, failed.copy(id = "r2")))
         assertFalse(pages.retainsFailedRegeneration(retry.copy(action = "send"), failed))
@@ -88,6 +93,44 @@ class HostedChatPagesTest {
         assertFalse(pages.copy(head = pages.head?.copy(assistant = nextRun)).retainsFailedRegeneration(retry, failed))
         assertFalse(pages.copy(epoch = "replacement").retainsFailedRegeneration(retry, failed))
         assertFalse(pages.copy(tail = "m4").retainsFailedRegeneration(retry, failed))
+    }
+
+    @Test fun anInterruptedReplacementOwnsFeedbackOnlyAtTheVerifiedTail() {
+        val warning = AgentMessage(role = MessageRole.NOTICE, requiresReview = true)
+        val metadata = HostHistoryReply("epoch", tail = "m3", candidateNotice = warning, hasToolActivity = true)
+        val retained = latest(page(2, 3).copy(history = metadata))
+        assertEquals(warning, retained.latestFeedback)
+        assertTrue(retained.hasToolActivity)
+        assertNull(retained.copy(hasLater = true).latestFeedback)
+        assertNull(retained.copy(tail = "m4").latestFeedback)
+        val running = assistant.copy(active = HostRun("run", "RUNNING"))
+        val preview = retained.acceptTail(HostReply(true, assistants = listOf(running), changeToken = "draft",
+            history = metadata.copy(candidateNotice = null, draftQuestion = "changed")), assistant.id, latest = false)
+        assertNull(preview.latestFeedback)
+        assertEquals("changed", preview.draftQuestion)
+        assertNull(preview.candidateNotice)
+        val replaced = preview.acceptTail(page(1, 3).copy(history = HostHistoryReply("new", tail = "m3")), assistant.id, latest = true)
+        assertNull(replaced.draftQuestion)
+        assertEquals("m3", replaced.latestFeedback?.id)
+    }
+
+    @Test fun onlyNewFailuresAreFreshAcrossMultiplePagesAndSearch() {
+        val old = message(2).copy(role = MessageRole.NOTICE, isError = true)
+        val initial = latest(page(2, 2).copy(messages = listOf(old), history = HostHistoryReply("epoch", tail = old.id)))
+        assertFalse(initial.freshIssue)
+        val earlier = initial.acceptLocated(page(1, 1, later = true).copy(history = HostHistoryReply("epoch", tail = old.id)),
+            assistant.id, "m1")
+        val back = earlier.acceptTail(page(2, 2).copy(messages = listOf(old), history = HostHistoryReply("epoch", tail = old.id)),
+            assistant.id, latest = false)
+        assertFalse(back.freshIssue)
+        val failure = old.copy(id = "m4")
+        val next = HostHistoryReply("epoch", tail = failure.id)
+        val partial = back.acceptTail(page(3, 3, later = true).copy(history = next), assistant.id, latest = false)
+        assertFalse(partial.freshIssue)
+        val caughtUp = partial.acceptTail(page(4, 4).copy(messages = listOf(failure), history = next), assistant.id, latest = false)
+        assertTrue(caughtUp.freshIssue)
+        assertTrue(caughtUp.acceptTail(HostReply(true, assistants = listOf(assistant), history = next, changeToken = "again"),
+            assistant.id, latest = false).freshIssue)
     }
 
     @Test fun currentPlanOnlyUsesTheVerifiedPrivateRunSnapshot() {
@@ -224,5 +267,7 @@ class HostedChatPagesTest {
         assertEquals(ChatWrittenReply(committed.id, "Delivered text", owner), hostedAutoRead(older, 2L, owner, ::delivered))
         assertNull(hostedAutoRead(older, 3L, owner, ::delivered))
         assertNull(hostedAutoRead(older, loaded.last, owner, ::delivered))
+        val stopped = latest(page(2, 4).copy(messages = listOf(old, committed, message(4).copy(role = MessageRole.NOTICE))))
+        assertNull(hostedAutoRead(stopped, 2L, owner, ::delivered))
     }
 }

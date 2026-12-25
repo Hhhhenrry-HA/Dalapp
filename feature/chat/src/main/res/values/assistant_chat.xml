@@ -19,8 +19,6 @@
     <string name="assistant_create_action">添加好友</string>
     <string name="task_journal_back">返回</string>
     <string name="task_journal_caption">任务执行记录</string>
-    <string name="assistant_edit_resubmit">修改后再发送</string>
-    <string name="assistant_edit_resubmit_hint">修改后的内容会作为新消息发给这位好友。原消息与对话会保留，对方仍会看到之前的对话。</string>
     <string name="assistant_delegate_action">委托好友</string>
     <string name="chat_delegation_source">%1$s 发起的委托 · %2$s</string>
     <string name="chat_delegation_phone">本机</string>

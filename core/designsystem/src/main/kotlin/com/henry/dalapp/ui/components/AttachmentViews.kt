@@ -1,13 +1,11 @@
 package com.henry.dalapp.ui.components
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,7 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,9 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -70,23 +66,13 @@ fun AttachmentImage(
     showMenuOnLongClick: Boolean = true,
     resolveFile: (suspend () -> File)? = null,
     extraImageActions: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
-) {
+): Unit = key(attachment) {
     val context = LocalContext.current
-    var bitmap by remember(attachment.localPath) { mutableStateOf<ImageBitmap?>(null) }
-    var failed by remember(attachment.localPath) { mutableStateOf(false) }
-    var viewing by remember(attachment.localPath) { mutableStateOf(false) }
-    var menuOpen by remember(attachment.localPath) { mutableStateOf(false) }
-    LaunchedEffect(attachment.localPath) {
-        bitmap = decodeThumbnail(attachment.localPath, 1024)
-        failed = bitmap == null
-    }
-    val hasLocalFile = attachment.localPath.isNotBlank()
-    val canResolveFile = hasLocalFile || resolveFile != null
+    var viewing by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
+    val canResolveFile = attachment.localPath.isNotBlank() || resolveFile != null
     val loadSource: suspend () -> File = {
-        val local = withContext(Dispatchers.IO) {
-            attachment.localPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile && it.canRead() }
-        }
-        local ?: resolveFile?.invoke() ?: withContext(Dispatchers.IO) { localAttachmentFile(attachment) }
+        resolveFile?.invoke() ?: withContext(Dispatchers.IO) { localAttachmentFile(attachment) }
     }
     val delivery = if (canResolveFile && showMenuOnLongClick) {
         rememberFileDeliveryActions(
@@ -104,86 +90,63 @@ fun AttachmentImage(
         hasSecondaryMenu -> { { menuOpen = true } }
         else -> onLongClick
     }
-    val shape = RoundedCornerShape(14.dp)
-    val bmp = bitmap
-    when {
-        bmp != null -> Box {
-            Image(
-                bitmap = bmp,
-                contentDescription = attachment.name,
-                contentScale = ContentScale.Fit,
-                modifier = modifier
-                    .widthIn(max = maxSize)
-                    .heightIn(max = maxSize)
-                    .clip(shape)
-                    .combinedClickable(
-                        role = Role.Image,
-                        onClickLabel = stringResource(R.string.delivery_fullscreen_image),
-                        onLongClickLabel = if (hasSecondaryMenu) stringResource(R.string.delivery_more_actions) else null,
-                        onClick = { viewing = true },
-                        onLongClick = effectiveLongClick,
-                    ),
-            )
-            if (hasSecondaryMenu) {
-                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    extraImageActions?.invoke { menuOpen = false }
-                    if (onSaveImage != null) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.delivery_save_gallery)) },
-                            onClick = {
-                                menuOpen = false
-                                onSaveImage(attachment)
-                            },
-                        )
-                    }
-                    if (delivery != null) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.delivery_workspace_action)) },
-                            onClick = {
-                                menuOpen = false
-                                delivery.showDetails()
-                            },
-                        )
-                    }
-                    if (onLongClick != null) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.delivery_message_actions)) },
-                            onClick = {
-                                menuOpen = false
-                                onLongClick()
-                            },
-                        )
-                    }
+    Box {
+        InlineDeliveryImage(
+            name = attachment.name,
+            load = {
+                if (!canResolveFile) null else decodeDeliveryImage(loadSource(), attachment.sizeBytes.takeIf { it > 0 })
+            },
+            onClick = { viewing = true },
+            onLongClick = effectiveLongClick,
+            modifier = modifier,
+            maxSize = maxSize,
+        ) {
+            if (canResolveFile) {
+                OpenableAttachmentChip(attachment, loadSource, modifier, Icons.Rounded.BrokenImage, onLongClick)
+            } else {
+                AttachmentFileChip(
+                    attachment = attachment,
+                    modifier = if (onLongClick != null) {
+                        modifier.clip(RoundedCornerShape(12.dp)).combinedClickable(onClick = {}, onLongClick = onLongClick)
+                    } else modifier,
+                    iconOverride = Icons.Rounded.BrokenImage,
+                )
+            }
+        }
+        if (hasSecondaryMenu) {
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                extraImageActions?.invoke { menuOpen = false }
+                if (onSaveImage != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.delivery_save_gallery)) },
+                        onClick = {
+                            menuOpen = false
+                            onSaveImage(attachment)
+                        },
+                    )
+                }
+                if (delivery != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.delivery_workspace_action)) },
+                        onClick = {
+                            menuOpen = false
+                            delivery.showDetails()
+                        },
+                    )
+                }
+                if (onLongClick != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.delivery_message_actions)) },
+                        onClick = {
+                            menuOpen = false
+                            onLongClick()
+                        },
+                    )
                 }
             }
         }
-
-        failed && canResolveFile -> OpenableAttachmentChip(
-            attachment = attachment,
-            loadFile = loadSource,
-            modifier = modifier,
-            iconOverride = Icons.Rounded.BrokenImage,
-            onLongClick = onLongClick,
-        )
-
-        failed -> AttachmentFileChip(
-            attachment = attachment,
-            modifier = if (onLongClick != null) {
-                modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .combinedClickable(onClick = {}, onLongClick = onLongClick)
-            } else modifier,
-            iconOverride = Icons.Rounded.BrokenImage,
-        )
-
-        else -> Surface(
-            shape = shape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            modifier = (if (onLongClick != null) {
-                modifier.clip(shape).combinedClickable(onClick = {}, onLongClick = onLongClick)
-            } else modifier).size(96.dp),
-        ) {}
     }
+    if (showMenuOnLongClick) ImageDeliveryNote(attachment, maxSize)
     if (viewing) {
         FullScreenImageDialog(
             attachment = attachment,
@@ -193,6 +156,21 @@ fun AttachmentImage(
             extraImageActions = extraImageActions,
         )
     }
+}
+
+@Composable
+private fun ImageDeliveryNote(attachment: MessageAttachment, maxSize: Dp) {
+    val issue = attachment.imageIssue ?: return
+    val notes = mutableListOf<String>()
+    issue.requestedFormat?.let { requested ->
+        val actual = com.henry.dalapp.agent.ImageFileFormat.entries.firstOrNull { it.mime == attachment.mimeType }
+        if (actual != null) notes += stringResource(R.string.delivery_image_actual_format, requested.name, actual.name)
+    }
+    if (issue.missingTransparency) notes += stringResource(R.string.delivery_image_not_transparent)
+    if (issue.missingAnimation) notes += stringResource(R.string.delivery_image_not_animated)
+    if (issue.unavailable > 0) notes += stringResource(R.string.delivery_image_partial, issue.unavailable)
+    if (notes.isNotEmpty()) Text(notes.joinToString("\n"), modifier = Modifier.widthIn(max = maxSize),
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
@@ -242,9 +220,10 @@ fun OpenableAttachmentChip(
     iconOverride: ImageVector? = null,
     onLongClick: (() -> Unit)? = null,
     showFileActions: Boolean = false,
-) {
+    previewImage: Boolean = false,
+): Unit = key(attachment) {
     val context = LocalContext.current
-    var menuOpen by remember(attachment.id, attachment.localPath) { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
     val actions = rememberFileDeliveryActions(
         name = attachment.name,
         load = {
@@ -259,6 +238,16 @@ fun OpenableAttachmentChip(
             }
         },
     )
+    val more: () -> Unit = { if (onLongClick != null) menuOpen = true else actions.showDetails() }
+    if (previewImage) {
+        InlineDeliveryImage(
+            name = attachment.name,
+            load = { decodeDeliveryImage(loadFile(), attachment.sizeBytes) },
+            onClick = actions::open,
+            onLongClick = more,
+            enabled = !actions.opening,
+        )
+    }
     Box {
         AttachmentFileChip(
             attachment = attachment,
@@ -271,9 +260,7 @@ fun OpenableAttachmentChip(
                     onClickLabel = stringResource(R.string.delivery_open_file),
                     onLongClickLabel = stringResource(R.string.delivery_workspace_action),
                     onClick = actions::open,
-                    onLongClick = {
-                        if (onLongClick != null) menuOpen = true else actions.showDetails()
-                    },
+                    onLongClick = more,
                 ),
             trailing = if (showFileActions) {
                 {
@@ -344,33 +331,14 @@ fun MessageAttachmentsView(
                     )
                 }
             } else {
-                val isGif = isGifMedia(att.name, att.mimeType)
-                Box {
-                    AttachmentImage(
-                        att,
-                        maxSize = 260.dp,
-                        onSaveImage = onSaveImage,
-                        onLongClick = onLongClick,
-                        resolveFile = resolveFile?.let { resolver -> { resolver(att) } },
-                        extraImageActions = extraImageActions,
-                    )
-                    if (isGif) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.82f),
-                            modifier = Modifier
-                                .align(Alignment.TopStart)
-                                .padding(6.dp),
-                        ) {
-                            Text(
-                                "GIF",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.inverseOnSurface,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
-                }
+                AttachmentImage(
+                    att,
+                    maxSize = 260.dp,
+                    onSaveImage = onSaveImage,
+                    onLongClick = onLongClick,
+                    resolveFile = resolveFile?.let { resolver -> { resolver(att) } },
+                    extraImageActions = extraImageActions,
+                )
             }
         }
     }

@@ -33,7 +33,10 @@ import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostTask
 import com.henry.dalapp.storage.HostFailure
 import com.henry.dalapp.storage.HostedModel
+import com.henry.dalapp.tasks.RunStatus
+import com.henry.dalapp.tasks.TaskKind
 import com.henry.dalapp.tasks.TaskRepeat
+import com.henry.dalapp.tasks.forSchedule
 import com.henry.dalapp.tasks.TaskTiming
 import com.henry.dalapp.ui.markdown.MarkdownText
 import java.time.Instant
@@ -53,7 +56,10 @@ internal enum class TaskChange(val action: String, val label: Int) {
     CREATE("schedule", R.string.hosted_tasks_create),
     PAUSE("pauseTask", R.string.local_tasks_pause),
     RESUME("resumeTask", R.string.local_tasks_resume),
-    DELETE("deleteTask", R.string.hosted_tasks_delete_confirm),
+    RUN_NOW(com.henry.dalapp.host.RUN_TASK_NOW, R.string.local_tasks_run_now),
+    DELETE("deleteTask", R.string.hosted_tasks_delete_confirm);
+
+    val needsGrant get() = this == CREATE || this == RESUME || this == RUN_NOW
 }
 
 internal data class TaskWrite(val change: TaskChange, val task: HostTask, val model: HostedModel? = null) {
@@ -61,6 +67,7 @@ internal data class TaskWrite(val change: TaskChange, val task: HostTask, val mo
     fun reflected(tasks: List<HostTask>): Boolean {
         val current = tasks.find { it.id == task.id }
         return when (change) {
+            TaskChange.RUN_NOW -> current?.manualAt != null && current.revision == task.revision + 1
             TaskChange.CREATE -> current != null
             TaskChange.DELETE -> current == null
             TaskChange.PAUSE -> current != null && current.revision > task.revision && current.paused
@@ -236,10 +243,13 @@ private fun String?.taskError(): Int? = when (this) {
     "MODEL_UNAVAILABLE" -> R.string.hosted_chat_model_missing
     "BUSY" -> R.string.local_tasks_running_block
     "TASK_LIMIT" -> R.string.hosted_tasks_limit
+    "CHECK_REQUIRES_TOOLS" -> R.string.local_tasks_check_model
     else -> null
 }
 
 internal class HostedTaskEditor {
+    var kind by mutableStateOf(TaskKind.ASSISTANT)
+    var approval by mutableStateOf(ApprovalMode.ASK)
     private val id = UUID.randomUUID().toString()
     val zone: ZoneId = ZoneId.systemDefault()
     var start by mutableStateOf(LocalDateTime.now(zone).plusHours(1).truncatedTo(ChronoUnit.MINUTES))
@@ -260,7 +270,7 @@ internal class HostedTaskEditor {
         if (!titleValid || !instructionValid || !intervalValid || pastOnce || !dateValid) return null
         return HostTask(id, title.trim(), instruction.trim(),
             TaskTiming(start.toString(), zone.id, repeat, if (repeat == TaskRepeat.INTERVAL) interval.toInt() else 60),
-            assistant.modelId, assistant.mode)
+            assistant.modelId, approval.forSchedule(assistant.mode), kind = kind)
     }
 }
 
@@ -287,8 +297,10 @@ internal fun HostedTasksDialog(
     val canRead = !state.reading && !state.sending
     val canWrite = verified && canRead && state.listCurrent && pending == null
     val hasModel = model != null
-    val needsGrant = confirm?.change == TaskChange.CREATE || confirm?.change == TaskChange.RESUME
-    val permissionsMatch = !needsGrant || confirm != null && model != null && confirm.model == model && confirm.task.matches(assistant)
+    val canCheck = model?.draftPreset?.supportsTools == true
+    val needsGrant = confirm?.change?.needsGrant == true
+    val permissionsMatch = !needsGrant || confirm != null && model != null && confirm.model == model && confirm.task.matches(assistant) &&
+        (confirm.task.kind != TaskKind.CHECK || canCheck)
     val broadGrant = needsGrant && confirm?.task?.mode == ApprovalMode.AUTO
     var acknowledged by remember(confirm) { mutableStateOf(false) }
     fun back() { if (!state.back()) onClose() }
@@ -331,8 +343,10 @@ internal fun HostedTasksDialog(
                                     else R.string.hosted_tasks_confirm_permissions, confirm.task.title))
                                 if (needsGrant) {
                                     confirm.model?.let { Text("${it.name} · ${it.service}", style = MaterialTheme.typography.titleMedium) }
+                                    Text(stringResource(confirm.task.kind.label()))
                                     Text(confirm.task.instruction)
-                                    HostedTiming(confirm.task)
+                                    if (confirm.change == TaskChange.RUN_NOW) HostedTaskCaption(stringResource(R.string.hosted_tasks_run_now_hint))
+                                    else HostedTiming(confirm.task)
                                     TaskPermissions(confirm.task)
                                 }
                                 if (broadGrant) Row(
@@ -355,21 +369,20 @@ internal fun HostedTasksDialog(
                                 val timeline = ToolTimeline(journal.rows)
                                 items(timeline.rows, key = { it.id }) { row ->
                                     JournalRow(row, timeline) { activity ->
-                                        HostedFileDeliveries(activity.steps, verified && assistant.active == null) {
-                                            download(it.copy(taskRunId = journal.run.id))
-                                        }
+                                        HostedFileDeliveries(activity.steps, verified && assistant.active == null,
+                                            taskRunId = journal.run.id, fetch = download)
                                     }
                                 }
                             }
-                            editor != null -> item { HostedTaskFields(editor, canWrite) }
+                            editor != null -> item { HostedTaskFields(editor, canWrite, assistant.mode, canCheck) }
                             listing == null -> if (state.reading) item { HostedTaskCaption(stringResource(R.string.local_tasks_loading)) }
                             else -> {
                                 if (listing.tasks.isEmpty()) item { HostedTaskCaption(stringResource(R.string.local_tasks_no_plans)) }
                                 items(listing.tasks, key = { "task/${it.id}" }) { task ->
-                                    HostedTaskListRow(task, canWrite, hasModel) { change ->
-                                        val write = TaskWrite(change, if (change == TaskChange.RESUME) task.copy(
-                                            modelId = assistant.modelId, mode = assistant.mode,
-                                        ) else task, model.takeIf { change == TaskChange.RESUME })
+                                    val running = assistant.active?.taskId == task.id
+                                    HostedTaskListRow(task, canWrite && !running, hasModel, canCheck) { change ->
+                                        val write = TaskWrite(change, if (change.needsGrant) task.confirmedFor(assistant) else task,
+                                            model.takeIf { change.needsGrant })
                                         if (change == TaskChange.PAUSE) state.mutate(write) else state.propose(write)
                                     }
                                 }
@@ -403,7 +416,7 @@ internal fun HostedTasksDialog(
                             if (!state.listCurrent) TextButton(enabled = canRead, onClick = state::load) {
                                 Text(stringResource(R.string.hosted_chat_refresh))
                             }
-                            Button(enabled = canWrite && hasModel, onClick = {
+                            Button(enabled = canWrite && hasModel && (editor.kind != TaskKind.CHECK || canCheck), onClick = {
                                 editor.build(assistant)?.let { state.propose(TaskWrite(TaskChange.CREATE, it, model)) }
                             }) { Text(stringResource(R.string.hosted_tasks_review)) }
                         }
@@ -420,16 +433,28 @@ internal fun HostedTasksDialog(
 }
 
 @Composable
-private fun HostedTaskFields(editor: HostedTaskEditor, enabled: Boolean) {
+private fun HostedTaskFields(editor: HostedTaskEditor, enabled: Boolean, mode: ApprovalMode, canCheck: Boolean) {
     val context = LocalContext.current
     var choosingRepeat by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TaskChoiceField(
+            label = stringResource(R.string.local_tasks_kind),
+            selected = stringResource(editor.kind.label()),
+            choices = TaskKind.entries.filter { it.usesModel }.map { it to stringResource(it.label()) },
+            enabled = enabled,
+            onChoose = { editor.kind = it },
+        )
+        if (editor.kind == TaskKind.CHECK) {
+            if (canCheck) HostedTaskCaption(stringResource(R.string.hosted_tasks_check_hint))
+            else TaskError(R.string.local_tasks_check_model)
+        }
+        TaskApprovalField(editor.approval, mode, enabled) { editor.approval = it }
         OutlinedTextField(editor.title, { editor.title = it }, Modifier.fillMaxWidth(), enabled = enabled,
             label = { Text(stringResource(R.string.local_tasks_field_title)) }, singleLine = true,
             isError = editor.attempted && !editor.titleValid,
             supportingText = if (editor.attempted && !editor.titleValid) ({ Text(stringResource(R.string.local_tasks_text_length, HostTask.MAX_TITLE)) }) else null)
         OutlinedTextField(editor.instruction, { editor.instruction = it }, Modifier.fillMaxWidth(), enabled = enabled,
-            label = { Text(stringResource(R.string.local_tasks_instruction_assistant)) }, minLines = 3, maxLines = 6,
+            label = { Text(stringResource(editor.kind.instructionLabel())) }, minLines = 3, maxLines = 6,
             isError = editor.attempted && !editor.instructionValid,
             supportingText = if (editor.attempted && !editor.instructionValid) ({ Text(stringResource(R.string.local_tasks_text_length, HostTask.MAX_INSTRUCTION)) }) else null)
         Text(stringResource(R.string.local_tasks_schedule), style = MaterialTheme.typography.titleMedium)
@@ -479,28 +504,34 @@ private fun HostedTiming(task: HostTask) {
 
 @Composable
 private fun TaskPermissions(task: HostTask) {
-    HostedTaskCaption(stringResource(R.string.hosted_tasks_tool_approval,
-        stringResource(if (task.mode == ApprovalMode.ASK) R.string.local_tasks_approval_ask else R.string.local_tasks_approval_auto)))
+    HostedTaskCaption(stringResource(R.string.hosted_tasks_tool_approval, stringResource(task.mode.label())))
     HostedTaskCaption(stringResource(R.string.hosted_tasks_no_push))
 }
 
 @Composable
-private fun HostedTaskListRow(task: HostTask, enabled: Boolean, hasModel: Boolean, onChange: (TaskChange) -> Unit) {
+private fun HostedTaskListRow(task: HostTask, enabled: Boolean, hasModel: Boolean, canCheck: Boolean, onChange: (TaskChange) -> Unit) {
     val next = task.nextAt
-    Text(task.title, style = MaterialTheme.typography.titleMedium)
+    val queued = task.manualAt != null
+    val missingTools = task.kind == TaskKind.CHECK && !canCheck
+    val canStart = enabled && hasModel && !queued && !missingTools
+    Text(stringResource(R.string.local_tasks_option_qualified, task.title, stringResource(task.kind.label())), style = MaterialTheme.typography.titleMedium)
     HostedTaskCaption(task.instruction)
     HostedTiming(task)
     HostedTaskCaption(when {
+        queued -> stringResource(R.string.local_tasks_queued)
         task.paused -> stringResource(R.string.local_tasks_paused)
         next != null -> stringResource(R.string.local_tasks_next, formatTaskMoment(next, ZoneId.of(task.timing.zone)))
         else -> stringResource(R.string.local_tasks_no_next)
     })
+    if (task.paused && !queued) HostedTaskCaption(stringResource(R.string.hosted_tasks_reconfirm))
+    if (missingTools && hasModel) TaskError(R.string.local_tasks_check_model)
     FlowRow {
-        if (task.paused && task.timing.nextAfter(System.currentTimeMillis()) != null) {
-            TextButton(enabled = enabled && hasModel, onClick = { onChange(TaskChange.RESUME) }) {
+        TextButton(enabled = canStart, onClick = { onChange(TaskChange.RUN_NOW) }) { Text(stringResource(R.string.local_tasks_run_now)) }
+        if (task.paused && !queued && task.timing.nextAfter(System.currentTimeMillis()) != null) {
+            TextButton(enabled = canStart, onClick = { onChange(TaskChange.RESUME) }) {
                 Text(stringResource(R.string.local_tasks_resume))
             }
-        } else if (!task.paused && next != null) {
+        } else if (task.dueAt != null) {
             TextButton(enabled = enabled, onClick = { onChange(TaskChange.PAUSE) }) { Text(stringResource(R.string.local_tasks_pause)) }
         }
         TextButton(enabled = enabled, onClick = { onChange(TaskChange.DELETE) }) { Text(stringResource(R.string.local_tasks_delete)) }
@@ -511,6 +542,7 @@ fun hostedTaskStatusLabel(status: String) = when (status) {
     "RUNNING" -> R.string.local_tasks_run_running
     "APPROVAL" -> DesignR.string.status_waiting_for_you
     "SUCCEEDED" -> R.string.local_tasks_run_succeeded
+    RunStatus.QUIET.name -> R.string.local_tasks_run_quiet
     "FAILED" -> R.string.local_tasks_run_failed
     "INTERRUPTED" -> R.string.local_tasks_run_interrupted
     "STOPPED" -> R.string.local_tasks_run_stopped

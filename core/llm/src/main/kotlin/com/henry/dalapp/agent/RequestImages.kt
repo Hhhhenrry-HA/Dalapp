@@ -61,7 +61,8 @@ internal class RequestImages(
         for (index in start until endExclusive) for (part in parts[index]) {
             val label = part.toolLabel(projected[index].toolName)
             val encoder = Part(part)
-            add(if (part.optional) encoder.optionalImage(label) else ToolImage(label, encoder.encode()))
+            add(if (part.optional) encoder.optionalImage(label, isOptionalImageTool(projected[index].toolName))
+                else ToolImage(label, encoder.encode()))
         }
     }
 
@@ -70,12 +71,14 @@ internal class RequestImages(
         private val attachment get() = plan.attachment
         private val file = File(attachment.localPath)
 
-        fun optionalImage(label: String): ToolImage {
+        fun optionalImage(label: String, preview: Boolean = false): ToolImage {
             plan.omission?.let { return ToolImage(it.text(plan.name)) }
             return try {
                 ToolImage(label, encode())
-            } catch (e: FileNotFoundException) {
-                if (file.isFile) throw e
+            } catch (e: java.io.IOException) {
+                val missingFile = e is FileNotFoundException && !file.isFile
+                val unavailablePreview = preview && attachment.contentSource != null && e !is java.io.InterruptedIOException
+                if (!missingFile && !unavailablePreview) throw e
                 ToolImage(ImageReplayPlan.Omission.UNAVAILABLE.text(plan.name))
             }
         }

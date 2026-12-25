@@ -11,7 +11,9 @@ import java.io.IOException
 /** Receipt authorization is narrower than authenticated workspace browsing; both use the same byte reader. */
 internal fun ServerStore.download(owner: String, request: HostFileRequest): HostReply {
     val missing = ServerEngine.error("FILE_UNAVAILABLE")
-    if (request.groupRunId.isNotEmpty() || request.taskRunId.isNotEmpty() && !validUuid(request.taskRunId)) return missing
+    if (request.handoff != null || request.groupRunId.isNotEmpty() ||
+        request.taskRunId.isNotEmpty() && (!validUuid(request.taskRunId) ||
+            runState(owner, request.taskRunId)?.taskId.isNullOrEmpty())) return missing
     val receipt = message(owner, request.receiptId, request.taskRunId) ?: return missing
     val output = workspaceDeliveries(receipt, EnvironmentKind.SERVER_WORKSPACE)
         .getOrNull(request.index) ?: return missing

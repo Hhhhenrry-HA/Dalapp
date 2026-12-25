@@ -5,7 +5,6 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.FriendExpression
 import com.henry.dalapp.agent.PortraitRef
 import com.henry.dalapp.agent.VoiceBinding
-import com.henry.dalapp.agent.validExpression
 import com.henry.dalapp.agent.isDelegationEvent
 import com.henry.dalapp.agent.isDelegationResume
 import com.henry.dalapp.agent.delegationResultId
@@ -425,7 +424,7 @@ object DalappBackupCodec {
                 }) {
                 throw BackupFormatException("备份中的好友参考图与资料不匹配")
             }
-            if (conversation.backupMessages().any { !it.validExpression() ||
+            if (conversation.backupMessages().any { !it.validStoredMessage() ||
                     (it.expression != null && it.attachments.any { file -> file.localPath.isEmpty() }) }) {
                 throw BackupFormatException("备份中的好友答复布局无效")
             }
@@ -460,7 +459,7 @@ object DalappBackupCodec {
                 val source = message.delegationSource ?: continue
                 // The issuer and its receipt may already have been deleted. This is history, never a live grant.
                 if (message.role != MessageRole.USER || source.device != com.henry.dalapp.agent.DelegationDevice.PHONE ||
-                    source.assistantId == conversation.id || source.delegationId.isBlank() ||
+                    source.imageReceiptDigest != null || source.assistantId == conversation.id || source.delegationId.isBlank() ||
                     !com.henry.dalapp.agent.ResidentProfile.validName(source.assistantName) ||
                     incoming.put(source.delegationId, source.assistantId to conversation.id) != null) {
                     throw BackupFormatException("备份中的委托来源无效")
@@ -492,7 +491,9 @@ object DalappBackupCodec {
                     (participants != null && participants != (item.ownerId to item.targetId)) ||
                     item.targetId.isBlank() || item.targetId == conversation.id || item.detail.length > DelegationStore.MAX_DETAIL ||
                     !receiptIds.add(item.receiptId) || receipts[item.receiptId]?.matches(item) != true ||
-                    item.images.any { it.kind != AttachmentKind.IMAGE || item.status != DelegationStatus.SUCCEEDED }) {
+                    item.images.any { it.kind != AttachmentKind.IMAGE || it.awaitingReview ||
+                        it.localPath.isEmpty() && com.henry.dalapp.host.HostedId.parse(item.targetId) != null ||
+                        item.status != DelegationStatus.SUCCEEDED }) {
                     throw BackupFormatException("备份中的委托记录与好友不匹配")
                 }
             }
@@ -515,8 +516,10 @@ object DalappBackupCodec {
             for ((questionId, versions) in conversation.replyVersions) {
                 if (questionId !in questions || versions.isEmpty()) throw BackupFormatException("备份中的回复版本缺少原提问")
                 for (version in versions) {
-                    if (version.id.isBlank() || !versionIds.add(version.id) || version.messages.isEmpty() ||
-                        version.messages.any { it.id.isBlank() || it.role == MessageRole.USER || !messageIds.add(it.id) }) {
+                    val messages = version.messages
+                    if (version.id.isBlank() || !versionIds.add(version.id) || messages.isEmpty() ||
+                        !messages.validVersionQuestion() ||
+                        messages.any { it.id.isBlank() || !messageIds.add(it.id) }) {
                         throw BackupFormatException("备份中的回复版本无效")
                     }
                 }

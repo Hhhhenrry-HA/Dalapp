@@ -44,6 +44,7 @@ import com.henry.dalapp.tasks.TaskNotice
 import com.henry.dalapp.tasks.TaskRepeat
 import com.henry.dalapp.tasks.TaskSpec
 import com.henry.dalapp.tasks.TaskTiming
+import com.henry.dalapp.tasks.forSchedule
 import com.henry.dalapp.ui.components.DalappSpacing
 import com.henry.dalapp.ui.components.SectionCard
 import com.henry.dalapp.ui.components.SubPageScaffold
@@ -70,6 +71,7 @@ internal fun TaskEditorScreen(
     defaultApproval: ApprovalMode,
     currentAssistantId: String?,
     assistantNames: Map<String, String>,
+    assistantModes: Map<String, ApprovalMode>,
     saving: Boolean,
     blocked: Int?,
     failed: Int?,
@@ -92,14 +94,18 @@ internal fun TaskEditorScreen(
     // A null target uses the assistant's workspace on the phone. Keep a revoked target visible.
     var workspaceId by rememberSaveable { mutableStateOf(originalSpec?.workspaceId) }
     var confirmWorkspace by rememberSaveable { mutableStateOf(false) }
-    var approval by rememberSaveable { mutableStateOf(originalSpec?.approval ?: defaultApproval) }
+    val ownerMode = assistantId?.let(assistantModes::get) ?: ApprovalMode.ASK
+    var approval by rememberSaveable(assistantId, ownerMode) {
+        val initial = originalSpec?.approval ?: defaultApproval
+        mutableStateOf(if (assistantId == (originalSpec?.assistantId ?: currentAssistantId)) initial.forSchedule(ownerMode) else ApprovalMode.ASK)
+    }
     var notice by rememberSaveable { mutableStateOf(originalSpec?.notice ?: TaskNotice.ALL) }
     var attempted by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     val whenLocal = parseTaskStart(start)
     val zoneId = ZoneId.of(zone)
     val invalidMinutes = repeat == TaskRepeat.INTERVAL && (minutes.toIntOrNull() ?: 0) < TaskTiming.MIN_INTERVAL
-    val usesModel = kind == TaskKind.ASSISTANT || kind == TaskKind.CHECK
+    val usesModel = kind.usesModel
     val owner = assistantId?.takeIf(assistantNames::containsKey)
     val selectedModel = models.find { it.id == modelId }
     val authorizedWorkspaces = owner?.let { id -> workspaces.filter { it.allowsAssistant(id) } }.orEmpty()
@@ -132,7 +138,8 @@ internal fun TaskEditorScreen(
         )
         onSave(TaskSpec(
             title = title.trim(), kind = kind, instruction = instruction.trim(), timing = timing,
-            presetId = modelId.takeIf { usesModel }, workspaceId = workspaceId.takeIf { usesModel }, approval = approval, notice = notice,
+            presetId = modelId.takeIf { usesModel }, workspaceId = workspaceId.takeIf { usesModel },
+            approval = if (usesModel) approval.forSchedule(ownerMode) else approval, notice = notice,
             assistantId = if (usesModel) owner else originalSpec?.takeUnless { it.usesModel }?.assistantId,
         ))
     }
@@ -291,13 +298,7 @@ internal fun TaskEditorScreen(
                     )
                     if (workspaceIssue != null) TaskError(workspaceIssue)
                     else if (confirmWorkspace && owner != null) TaskError(R.string.local_tasks_workspace_confirm)
-                    TaskChoiceField(
-                        label = stringResource(R.string.local_tasks_approval),
-                        selected = stringResource(approval.label()),
-                        choices = ApprovalMode.entries.map { it to stringResource(it.label()) },
-                        enabled = canEdit,
-                        onChoose = { approval = it },
-                    )
+                    TaskApprovalField(approval, ownerMode, canEdit && owner != null) { approval = it }
                 }
                 TaskChoiceField(
                     label = stringResource(R.string.local_tasks_notice),
@@ -314,9 +315,21 @@ internal fun TaskEditorScreen(
     }
 }
 
+@Composable
+internal fun TaskApprovalField(mode: ApprovalMode, owner: ApprovalMode, enabled: Boolean, change: (ApprovalMode) -> Unit) {
+    val choices = ApprovalMode.entries.filter { it.forSchedule(owner) == it }
+    TaskChoiceField(
+        label = stringResource(R.string.local_tasks_approval),
+        selected = stringResource(mode.forSchedule(owner).label()),
+        choices = choices.map { it to stringResource(it.label()) },
+        enabled = enabled && choices.size > 1,
+        onChoose = change,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun <T> TaskChoiceField(
+internal fun <T> TaskChoiceField(
     label: String,
     selected: String,
     choices: List<Pair<T, String>>,
@@ -357,7 +370,7 @@ internal fun TaskKind.label(): Int = when (this) {
     TaskKind.RELEASE -> R.string.local_tasks_kind_release
 }
 
-private fun TaskKind.instructionLabel(): Int = when (this) {
+internal fun TaskKind.instructionLabel(): Int = when (this) {
     TaskKind.REMINDER -> R.string.local_tasks_instruction_reminder
     TaskKind.ASSISTANT -> R.string.local_tasks_instruction_assistant
     TaskKind.CHECK -> R.string.local_tasks_instruction_check
@@ -401,7 +414,7 @@ internal fun taskChangePreview(fields: kotlinx.serialization.json.JsonObject): S
     return rows.joinToString("\n\n")
 }
 
-private fun ApprovalMode.label(): Int = when (this) {
+internal fun ApprovalMode.label(): Int = when (this) {
     ApprovalMode.ASK -> R.string.local_tasks_approval_ask
     ApprovalMode.AUTO -> R.string.local_tasks_approval_auto
 }

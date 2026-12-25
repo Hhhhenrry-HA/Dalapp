@@ -2,7 +2,6 @@ package com.henry.dalapp.host
 
 import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.ImageGenProvider
-import com.henry.dalapp.agent.WebSearchProvider
 import kotlinx.serialization.Serializable
 
 /** Separately revocable grants. Wire IDs are also the persisted sharing item IDs. */
@@ -14,8 +13,7 @@ enum class HostServiceKind(val wireId: String) {
     fun project(source: HostService): HostService? = when (this) {
         SPEECH -> source.speech?.takeIf { it.hasCloudConnection }?.let { HostService(speech = it) }
         IMAGE -> source.image?.activeHostBackend()?.let { HostService(image = it) }
-        SEARCH -> source.search?.takeIf { it.provider != WebSearchProvider.NONE && it.apiKey.isNotBlank() }
-            ?.let { HostService(search = it.copy(profiles = emptyMap())) }
+        SEARCH -> source.search?.activeSearch()?.let { HostService(search = it) }
         WEB -> HostService(web = true).takeIf { source.web }
     }
 

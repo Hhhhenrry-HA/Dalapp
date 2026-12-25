@@ -1,5 +1,10 @@
 package com.henry.dalapp.tasks
 
+enum class RunStatus { RUNNING, APPROVAL, CONTINUING, SUCCEEDED, QUIET, FAILED, INTERRUPTED, STOPPED;
+    val executing get() = this == RUNNING || this == APPROVAL
+    val active get() = executing || this == CONTINUING
+}
+
 /** A null baseline preserves the last confirmed observation. An empty one re-arms the condition. */
 data class TaskResult(val status: RunStatus, val detail: String, val baseline: String? = null) {
     fun shouldNotify(notice: TaskNotice): Boolean = when (status) {

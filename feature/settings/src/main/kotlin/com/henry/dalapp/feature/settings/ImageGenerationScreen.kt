@@ -46,10 +46,12 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.ComflyNode
 import com.henry.dalapp.agent.ComflyRole
 import com.henry.dalapp.agent.ComflyWorkflow
+import com.henry.dalapp.agent.GEMINI_DEFAULT_VERSION
 import com.henry.dalapp.agent.ImageGenChoices
 import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.ImageGenProvider
 import com.henry.dalapp.agent.ImageGenProviderProfile
+import com.henry.dalapp.agent.geminiRoutePreview
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -157,6 +159,13 @@ private fun ProviderFields(
 
         ImageGenProvider.GEMINI -> {
             Endpoint("接口地址")
+            val route = img.geminiRoutePreview()
+            when {
+                route == null -> Hint("请填写完整的服务地址，例如 https://example.com。")
+                route.version.equals("/v1", ignoreCase = true) ->
+                    Hint("绘图路径：${route.path}。已保留 /v1。若从 OpenAI 兼容接口复制地址，请确认服务是否支持这条路径。去掉末尾的 /v1 即可使用 $GEMINI_DEFAULT_VERSION。")
+                else -> Hint("绘图路径：${route.path}。地址不含版本号时会补上 $GEMINI_DEFAULT_VERSION，已有版本号和代理前缀会保留。")
+            }
             SecretField("API Key", img.apiKey) { v -> editProfile { it.copy(apiKey = v) } }
             Model("模型")
             ChoiceField("默认画面比例", img.aspectRatio, listOf("" to "由模型决定") + ImageGenChoices.GEMINI_ASPECT_RATIOS.map { it to it }) { v ->
@@ -350,7 +359,7 @@ private fun TestDrawSection(img: ImageGenConfig, state: TestDraw, setup: ImageGe
                 OutlinedButton(onClick = setup::dismissResult) { Text("清除结果") }
             }
 
-            is TestDraw.Failed -> ErrorText("没有出图：${state.reason}")
+            is TestDraw.Failed -> ErrorText("试画未收到图片：${state.reason}")
             else -> Unit
         }
     }
@@ -572,6 +581,13 @@ private fun FormatField(value: String, onChange: (String) -> Unit) {
     ChoiceField(
         "输出格式",
         value,
-        listOf("" to "由服务决定", "png" to "PNG（支持透明）", "jpeg" to "JPEG（体积小，不支持透明）", "webp" to "WebP（体积小，支持透明）"),
+        listOf("" to "由服务决定") + ImageGenChoices.OPENAI_IMAGE_FORMATS.map { format ->
+            format to when (format) {
+                "png" -> "PNG（支持透明）"
+                "jpeg" -> "JPEG（体积小，不支持透明）"
+                "webp" -> "WebP（体积小，支持透明）"
+                else -> format.uppercase()
+            }
+        },
     ) { v -> onChange(v) }
 }

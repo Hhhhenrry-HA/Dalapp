@@ -38,7 +38,7 @@ class WebRetrievalTest {
     @Before fun start() = server.start()
     @After fun close() = server.close()
 
-    private fun newRun(config: WebSearchConfig = WebSearchConfig()) = ToolRegistry(client.createTools { config })
+    private fun newRun(config: WebSearchConfig = WebSearchConfig()) = ToolRegistry(client.createTools(config))
     private fun url(path: String) = server.url(path).toString()
     private fun enqueue(text: String, type: String = "text/plain", code: Int = 200) {
         server.enqueue(MockResponse.Builder().code(code).addHeader("Content-Type", type).body(text).build())
@@ -90,7 +90,7 @@ class WebRetrievalTest {
             chain.proceed(chain.request())
         }.build()
         val config = WebSearchConfig(WebSearchProvider.TAVILY, "fixture", url("/search"))
-        val registered = WebToolsClient(transport).createTools { config }
+        val registered = WebToolsClient(transport).createTools(config)
         val search = registered.single { it.definition.name == WEB_SEARCH_TOOL }
         val inputs = listOf("first", "second").map { query -> buildJsonObject { put("query", query) } }
         assertTrue(inputs.all(search::supportsParallelExecution))
@@ -152,11 +152,49 @@ class WebRetrievalTest {
         assertEquals(1, server.requestCount)
     }
 
+    @Test fun searchRequiresOneUsableActiveChannelAndCannotFollowAChangedGrant() = runBlocking {
+        val original = WebSearchConfig(WebSearchProvider.EXA, "key", url("/search"))
+        val disabled = listOf(WebSearchConfig(), original.copy(apiKey = "  "), original.copy(endpointOverride = "file:///local"))
+        for (config in disabled) {
+            val registry = newRun(config)
+            assertNull(registry.find(WEB_SEARCH_TOOL))
+            assertTrue(registry.find(WEB_FETCH_TOOL) != null)
+            assertTrue(runCatching { client.search(config, "query") }.isFailure)
+        }
+        var current: WebSearchConfig? = original
+        var pages = true
+        val registry = ToolRegistry(client.createTools(original, currentSearch = { current }, pagesCurrent = { pages }))
+        val search = checkNotNull(registry.find(WEB_SEARCH_TOOL)).prepare(buildJsonObject { put("query", "question") })
+        val fetch = checkNotNull(registry.find(WEB_FETCH_TOOL)).prepare(one("/page"))
+        current = original.copy(endpointOverride = url("/other"))
+        pages = false
+        assertEquals(ToolOutcomeStatus.FAILED, search().status)
+        assertEquals(ToolOutcomeStatus.FAILED, fetch().status)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun revokingWebPageAccessBlocksPreviouslyCachedContentButNotSearch() = runBlocking {
+        val config = WebSearchConfig(WebSearchProvider.TAVILY, "key", url("/search"))
+        var pages = true
+        val registry = ToolRegistry(client.createTools(config, pagesCurrent = { pages }))
+        enqueue("page body")
+        val args = buildJsonObject { put("url", url("/one")); put("max_chars", 2) }
+        val saved = registry.invokeTool(WEB_FETCH_TOOL, args).results().single()
+        pages = false
+        registry.invokeTool(WEB_READ_MORE_TOOL, next(saved), ok = false)
+        registry.invokeTool(WEB_FETCH_TOOL, args, ok = false)
+        assertEquals(1, server.requestCount)
+        enqueue("""{"results":[]}""", "application/json")
+        registry.invokeTool(WEB_SEARCH_TOOL, buildJsonObject { put("query", "fixture") })
+        assertEquals(2, server.requestCount)
+    }
+
     @Test fun invalidSearchKeyAndMalformedResponseNeverReachTheReceipt() = runBlocking {
         val invalidKey = WebSearchConfig(WebSearchProvider.EXA, "secret-key\nleak", url("/search"))
-        val invalid = newRun(invalidKey).invokeTool(WEB_SEARCH_TOOL, buildJsonObject { put("query", "secret") }, ok = false)
-        assertFalse(invalid.getValue("error").jsonPrimitive.content.contains("secret-key"))
-        assertFalse(invalid.getValue("error").jsonPrimitive.content.contains("leak"))
+        assertNull(newRun(invalidKey).find(WEB_SEARCH_TOOL))
+        val invalid = checkNotNull(runCatching { client.search(invalidKey, "secret") }.exceptionOrNull())
+        assertFalse(invalid.stackTraceToString().contains("secret-key"))
+        assertFalse(invalid.stackTraceToString().contains("leak"))
         assertEquals(0, server.requestCount)
 
         val config = WebSearchConfig(WebSearchProvider.EXA, "fixture-sensitive-token", url("/search"))

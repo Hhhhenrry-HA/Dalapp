@@ -76,6 +76,19 @@ class ToolTimelineTest {
         assertEquals(tail, timeline.formalTail(history, emptySet()))
     }
 
+    @Test fun privateChatKeepsOnlyAppliedCheckpointsAndNeverPromotesPartialProse() {
+        val partial = AgentMessage(role = MessageRole.ASSISTANT, content = "partial")
+        val checkpoint = AgentMessage(role = MessageRole.CHECKPOINT,
+            compaction = com.henry.dalapp.agent.CompactionRecord(15, 10, 0))
+        val skipped = checkpoint.copy(id = "skip", compaction = checkpoint.compaction?.copy(skipped = true))
+        val failed = checkpoint.copy(id = "failed", compaction = checkpoint.compaction?.copy(error = "failure"))
+        val stop = AgentMessage(role = MessageRole.NOTICE)
+        val issue = stop.copy(id = "error", isError = true, recovery = com.henry.dalapp.agent.ReplyRecovery(0, true))
+        val timeline = ToolTimeline(listOf(checkpoint, skipped, failed, stop, partial, issue), privateChat = true)
+        assertEquals(listOf(checkpoint, partial), timeline.rows)
+        assertNull(timeline.completedReply(turnFinished = true))
+    }
+
     @Test fun automaticDelegationEventsSeparateToolRoundsWithoutAddingChatRows() {
         val received = AgentMessage(role = MessageRole.NOTICE, id = com.henry.dalapp.agent.delegationResultId("task"))
         val resumed = received.copy(id = com.henry.dalapp.agent.delegationResumeId("group"))

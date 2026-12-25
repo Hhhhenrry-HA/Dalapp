@@ -16,7 +16,29 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.Locale
 
-class DeliveredFile internal constructor(internal val file: File, val name: String, val mimeType: String)
+class DeliveredFile internal constructor(internal val file: File, val name: String, val mimeType: String) {
+    /** A staged private copy may have been pruned since the thumbnail was decoded. */
+    suspend fun matchesVersion(sizeBytes: Long, digest: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            if (!Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) || file.length() != sizeBytes) return@withContext false
+            val hash = java.security.MessageDigest.getInstance("SHA-256")
+            Files.newInputStream(file.toPath(), NOFOLLOW_LINKS).use { input ->
+                val buffer = ByteArray(64 * 1024)
+                var read = 0L
+                while (read < sizeBytes) {
+                    currentCoroutineContext().ensureActive()
+                    val count = input.read(buffer)
+                    if (count <= 0) return@withContext false
+                    hash.update(buffer, 0, count)
+                    read += count
+                }
+                read == sizeBytes && input.read() == -1 && java.util.Base64.getEncoder().encodeToString(hash.digest()) == digest
+            }
+        } catch (_: IOException) {
+            false
+        }
+    }
+}
 
 class FileDeliveryLimit : IOException()
 
@@ -33,23 +55,31 @@ object FileDelivery {
         .filterNot { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() || it in ":*?\"<>|" }
         .trim().trim('.').takeLast(80).trim().ifBlank { "文件" }
 
+    /** A scheduling hint only. The filename never establishes that content is an image. */
+    fun suggestedMimeType(name: String, mediaType: String? = null): String =
+        mediaType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+            ?.takeIf { it != "application/octet-stream" && it.matches(MIME) }
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase(Locale.ROOT))
+            ?: "application/octet-stream"
+
     suspend fun stage(
         context: Context,
         suggestedName: String,
         mediaType: String? = null,
+        preview: Boolean = false,
         write: suspend (OutputStream) -> Unit,
     ): DeliveredFile = withContext(Dispatchers.IO) {
         lock.withLock {
             val name = name(suggestedName)
-            val mime = mediaType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
-                ?.takeIf { it != "application/octet-stream" && it.matches(MIME) }
-                ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase(Locale.ROOT))
-                ?: "application/octet-stream"
+            val mime = suggestedMimeType(name, mediaType)
             stageInto(
                 root = File(context.cacheDir, DIRECTORY),
                 staging = File(context.cacheDir, "$DIRECTORY-staging"),
                 name = name,
                 mime = mime,
+                // Scrolling through a conversation must not consume the last manual export slot.
+                maxCopies = if (preview) MAX_COPIES - 1 else MAX_COPIES,
+                maxCacheBytes = if (preview) MAX_CACHE_BYTES - MAX_BYTES else MAX_CACHE_BYTES,
                 now = System.currentTimeMillis(),
                 write = write,
             )

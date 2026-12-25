@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="message_copy">复制</string>
+    <string name="message_copied">已复制</string>
+    <string name="message_copy_failed">复制失败</string>
+    <string name="message_edit">编辑</string>
+    <string name="message_repeat">重答</string>
+    <string name="message_resume">继续</string>
+    <string name="message_repeat_risk">本轮工具可能再次执行，已完成的操作不会撤销。</string>
+    <string name="message_translate">翻译</string>
+    <string name="message_translating">正在翻译…</string>
+    <string name="message_translation">译文</string>
+    <string name="message_delete">删除消息</string>
+    <string name="message_delete_confirm">删除这条消息？</string>
+    <string name="message_delete_tools">关联记录一并删除，已执行的操作不会撤销。</string>
+    <string name="message_discard">放弃这次修改？</string>
+    <string name="message_discard_confirm">放弃修改</string>
+    <string name="message_discard_cancel">继续编辑</string>
+    <string name="message_issue">操作失败</string>
+    <string name="message_issue_reply">回复中断</string>
+    <string name="message_issue_review">请先核对操作结果</string>
+    <string name="message_issue_details">详情</string>
+    <string name="message_reconnecting">正在重连…</string>
+    <string name="message_reconnect_wait">%1$d 秒后重连</string>
+</resources>

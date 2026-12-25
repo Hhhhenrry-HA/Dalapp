@@ -26,9 +26,9 @@ class ImageGenProtocolTest {
     @get:Rule
     val tmp = TemporaryFolder()
 
-    private val validPng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
-    private val validJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 1)
-    private val validWebp = "RIFF\u0000\u0000\u0000\u0000WEBPxxxx".toByteArray(Charsets.ISO_8859_1)
+    private val pngHeader = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
+    private val jpegHeader = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 1)
+    private val webpHeader = "RIFF\u0000\u0000\u0000\u0000WEBPxxxx".toByteArray(Charsets.ISO_8859_1)
 
     @Test
     fun gptResponsesRequestSeparatesMainAndImageModelAndPreservesReferenceOrder() {
@@ -116,8 +116,8 @@ class ImageGenProtocolTest {
 
     @Test
     fun geminiExtractionSkipsThoughtPartsAndKeepsMultipleFinalImages() {
-        val pngB64 = Base64.getEncoder().encodeToString(validPng)
-        val jpgB64 = Base64.getEncoder().encodeToString(validJpeg)
+        val pngB64 = Base64.getEncoder().encodeToString(pngHeader)
+        val jpgB64 = Base64.getEncoder().encodeToString(jpegHeader)
         val raw = """
             {
               "candidates": [{"finishReason":"SAFETY"}, {
@@ -132,10 +132,8 @@ class ImageGenProtocolTest {
               }]
             }
         """.trimIndent()
-        val (images, _) = ImageGenClient.extractGeminiImages(raw, expectedFormat = null)
-        assertEquals(2, images.size)
-        assertEquals("png", images[0].second.ext)
-        assertEquals("jpg", images[1].second.ext)
+        val (images, _) = ImageGenClient.extractGeminiImages(AgentJson.parseToJsonElement(raw).jsonObject)
+        assertEquals(listOf(pngB64, jpgB64), images)
     }
 
     @Test
@@ -154,9 +152,9 @@ class ImageGenProtocolTest {
 
         val stream = ByteArrayOutputStream().apply {
             writeFramedMsgPack(mapOf("event_type" to "intermediate", "samp_ix" to 0, "image" to byteArrayOf(0, 1, 2)))
-            writeFramedMsgPack(mapOf("event_type" to "final", "samp_ix" to 0, "image" to validPng))
+            writeFramedMsgPack(mapOf("event_type" to "final", "samp_ix" to 0, "image" to pngHeader))
         }.toByteArray()
-        assertArrayEquals(validPng, MsgPackDecoder.extractNovelAiFinalPng(ByteArrayInputStream(stream)))
+        assertArrayEquals(pngHeader, MsgPackDecoder.extractNovelAiFinalPng(ByteArrayInputStream(stream)))
 
         val errStream = ByteArrayOutputStream().apply {
             writeFramedMsgPack(mapOf("event_type" to "error", "message" to "quota exceeded"))
@@ -279,7 +277,7 @@ class ImageGenProtocolTest {
     @Test
     fun backendsWithoutReferenceSupportRefuseReferenceImagesInsteadOfDropping() = runTest {
         val client = ImageGenClient(tmp.newFolder("out"))
-        val ref = tmp.newFile("ref.png").apply { writeBytes(validPng) }
+        val ref = tmp.newFile("ref.png").apply { writeBytes(pngHeader) }
         for (config in listOf(
             ImageGenConfig(provider = ImageGenProvider.NOVELAI),
             ImageGenConfig(provider = ImageGenProvider.COMFLY),
@@ -297,48 +295,44 @@ class ImageGenProtocolTest {
         }
     }
 
-    @Test
-    fun magicByteAndGifFrameValidationRejectsFakeOrSingleFrameOutputs() {
-        assertEquals("png", ImageGenClient.detectAndVerifyImageType(validPng, "png").ext)
-        assertEquals("jpg", ImageGenClient.detectAndVerifyImageType(validJpeg, "jpeg").ext)
-        assertEquals("webp", ImageGenClient.detectAndVerifyImageType(validWebp, "webp").ext)
-        assertEquals("gif", ImageGenClient.detectAndVerifyImageType(buildMinimalGif(frames = 2), "gif").ext)
-
-        try {
-            ImageGenClient.detectAndVerifyImageType(buildMinimalGif(frames = 1), "gif")
-            fail("single-frame GIF must be rejected")
-        } catch (_: IOException) {
-            // expected
-        }
-        try {
-            ImageGenClient.detectAndVerifyImageType("""{"error":"nope"}""".toByteArray(), null)
-            fail("error JSON must not be accepted as image")
-        } catch (_: IOException) {
-            // expected
+    @Test fun onlyCompleteGifFramesCountAsAnimation() {
+        val two = buildMinimalGif(frames = 2)
+        val single = buildMinimalGif(frames = 1)
+        assertTrue(inspectImage(two, ImageFileFormat.GIF).animated)
+        assertFalse(inspectImage(single, ImageFileFormat.GIF).animated)
+        for (invalid in listOf(buildMinimalGif(0), two.copyOf(two.size - 1))) {
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                inspectImage(invalid, ImageFileFormat.GIF)
+            }
         }
     }
 
     @Test fun signaturesRequireCompleteHeadersAndTheCorrectRiffForm() {
-        for (bytes in listOf(validPng.copyOf(7), validJpeg.copyOf(2), validWebp.copyOf(11),
+        for (bytes in listOf(pngHeader.copyOf(7), jpegHeader.copyOf(2), webpHeader.copyOf(11),
             "RIFF1234WAVE".encodeToByteArray(), "xxxx1234WEBP".encodeToByteArray())) {
             assertEquals(null, ImageFileFormat.detect(bytes))
         }
         assertEquals(ImageFileFormat.WEBP, ImageFileFormat.detect("RIFF1234WEBP".encodeToByteArray()))
-        org.junit.Assert.assertThrows(IOException::class.java) {
-            ImageGenClient.detectAndVerifyImageType(validWebp, "png")
+        assertEquals(null, ImageFileFormat.detect("""{"error":"nope"}""".encodeToByteArray()))
+        for (header in listOf(pngHeader, jpegHeader, webpHeader)) {
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                inspectImage(header, checkNotNull(ImageFileFormat.detect(header)))
+            }
         }
     }
 
     private fun buildMinimalGif(frames: Int): ByteArray {
         val out = ByteArrayOutputStream()
         out.write("GIF89a".toByteArray(Charsets.ISO_8859_1))
-        out.write(byteArrayOf(1, 0, 1, 0, 0x00, 0, 0)) // 1x1, no global color table
+        out.write(byteArrayOf(1, 0, 1, 0, 0x80.toByte(), 0, 0))
+        out.write(byteArrayOf(0, 0, 0, -1, -1, -1)) // global black/white palette
         repeat(frames) {
             out.write(0x2C) // image descriptor
             out.write(byteArrayOf(0, 0, 0, 0, 1, 0, 1, 0, 0x00)) // 1x1, no local color table
             out.write(0x02) // LZW min code size
-            out.write(0x01) // 1 byte sub-block
-            out.write(0x00)
+            out.write(0x02) // clear, one black pixel, end
+            out.write(0x44)
+            out.write(0x01)
             out.write(0x00) // sub-block terminator
         }
         out.write(0x3B) // trailer

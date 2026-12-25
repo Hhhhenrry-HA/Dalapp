@@ -1,10 +1,9 @@
 package com.henry.dalapp.feature.chat
 
-import com.henry.dalapp.agent.ApprovalMode
+import com.henry.dalapp.agent.ContinuationIdentity
 import com.henry.dalapp.agent.ImageGenConfig
 import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.ModelPreset
-import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.agent.WebSearchConfig
 import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.env.SshEnvironmentConfig
@@ -17,8 +16,7 @@ internal data class DelegationContinuation(val originalQuestionId: String, val e
 internal data class DelegationExecution(
     val main: ModelPreset,
     val summary: ModelPreset?,
-    val reasoning: ReasoningLevel,
-    val approval: ApprovalMode,
+    val identity: ContinuationIdentity,
     val workspace: EnvironmentStatus,
     val ssh: List<SshEnvironmentConfig>,
     val mcp: List<McpServerConfig>,

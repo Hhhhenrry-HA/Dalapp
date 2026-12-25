@@ -155,10 +155,10 @@ object TaskPlanTool : AgentTool {
     override suspend fun execute(arguments: JsonObject): ToolExecutionResult = TaskPlanRun().execute(arguments)
 }
 
-/** Never restore the wake-up budget or authorization from conversation history. */
-internal class TaskPlanRun : AgentTool {
+/** Only the scheduler's validated occurrence window may carry plan constraints. */
+internal class TaskPlanRun(previous: TaskPlan? = null) : AgentTool {
     override val definition get() = TaskPlanTool.definition
-    private var current: TaskPlan? = null
+    private var current: TaskPlan? = previous
     private var continuations = 0
     val needsReview get() = current?.needsReview == true
     val verified get() = current?.verified == true

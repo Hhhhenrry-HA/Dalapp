@@ -1,6 +1,19 @@
 package com.henry.dalapp.agent
 
+import kotlinx.serialization.Serializable
+
+/** Only deviations are stored. The attachment's MIME type and bytes describe the actual image.
+ * A partial batch reports its unavailable count once, on the first delivered image. */
+@Serializable
+data class ImageDeliveryIssue(
+    val requestedFormat: ImageFileFormat? = null,
+    val missingTransparency: Boolean = false,
+    val missingAnimation: Boolean = false,
+    val unavailable: Int = 0,
+)
+
 /** A file signature identifies the container only. Decoding and animation checks belong to the caller. */
+@Serializable
 enum class ImageFileFormat(val mime: String, val ext: String) {
     PNG("image/png", "png"), JPEG("image/jpeg", "jpg"), WEBP("image/webp", "webp"), GIF("image/gif", "gif");
 

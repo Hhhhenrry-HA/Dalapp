@@ -22,7 +22,7 @@ import java.util.Base64
 
 /** Uses a terminating interceptor: all requests are local fixtures and no provider is contacted. */
 class PortraitDrawingTest {
-    private val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1)
+    private val png = drawingPng()
     private val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 2)
     private val webp = "RIFF1234WEBPthird".encodeToByteArray()
     private val b64 = Base64.getEncoder()

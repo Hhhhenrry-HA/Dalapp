@@ -7,6 +7,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -109,15 +113,42 @@ private fun archiveVersionLabel(version: ReplyVersion, number: Int): String = st
 )
 
 @Composable
+private fun ArchivedQuestion(message: AgentMessage) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        ChatAttachments(message.attachments, alignEnd = true, received = false)
+        if (message.content.isNotBlank()) {
+            Surface(
+                modifier = Modifier.widthIn(max = 520.dp),
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 6.dp, bottomStart = 20.dp, bottomEnd = 20.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+            ) {
+                SelectionContainer {
+                    Text(message.content, Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        style = MaterialTheme.typography.bodyLarge)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 internal fun ArchivedReply(
     messages: List<AgentMessage>,
     delegations: DelegationSnapshot,
     onOpenRecipient: (String) -> Unit,
     onSaveImage: (MessageAttachment) -> Unit,
 ) {
-    val timeline = remember(messages) { ToolTimeline(messages) }
+    val timeline = remember(messages) { ToolTimeline(messages, privateChat = true) }
+    if (timeline.rows.isEmpty()) {
+        Text(stringResource(R.string.reply_versions_empty_body))
+        return
+    }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(vertical = 12.dp)) {
         items(timeline.rows, key = { it.id }) { message ->
+            if (message.role == MessageRole.USER) {
+                ArchivedQuestion(message)
+                return@items
+            }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val prelude = timeline.prelude(message)
                 val delivered = timeline.deliveredBody(message)

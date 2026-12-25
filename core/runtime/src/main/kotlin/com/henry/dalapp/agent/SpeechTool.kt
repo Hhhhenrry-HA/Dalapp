@@ -81,9 +81,9 @@ class SpeechTool(
             throw e
         } catch (e: SpeechException) {
             if (e.error == SpeechError.INVALID_ARGUMENTS) failure(invalid)
-            else failure("Speech generation failed (${e.error.name}). The charge is uncertain.")
-        } catch (_: Exception) {
-            failure("Could not save the audio. The charge is uncertain.")
+            else e.mediaToolFailure("Speech generation failed (${e.error.name}).")
+        } catch (e: Exception) {
+            e.mediaToolFailure("Speech generation failed. The charge is uncertain.")
         }
     }
 
@@ -91,7 +91,9 @@ class SpeechTool(
         check(current() == config)
         val bytes = generateVoice(config, text, voice, speed, instructions, format)
         val mime = if (format == "wav") "audio/wav" else "audio/mpeg"
-        return withContext(Dispatchers.IO) { save("voice-${UUID.randomUUID()}.$format", mime, bytes, text) }
+        return withContext(Dispatchers.IO) {
+            speechOperation(SpeechError.STORAGE) { save("voice-${UUID.randomUUID()}.$format", mime, bytes, text) }
+        }
     }
 
     private fun failure(reason: String) = ToolExecutionResult(ToolOutcomeStatus.FAILED, buildJsonObject {

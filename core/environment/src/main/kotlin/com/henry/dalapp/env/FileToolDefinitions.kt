@@ -42,7 +42,7 @@ private val patchFiles = field("array", "File operations in order. Group edits t
     })
 }
 
-internal fun fileDefinitions(memory: Boolean, vision: Boolean, shared: Boolean = false): List<ToolDefinition> = buildList {
+internal fun fileDefinitions(memory: Boolean, images: ImageSnapshot?, shared: Boolean = false): List<ToolDefinition> = buildList {
     val scope = field("string", buildString {
         append("workspace (default) uses paths relative to the selected directory.")
         if (memory) append(" memory uses .md paths in your private memory.")
@@ -77,7 +77,9 @@ internal fun fileDefinitions(memory: Boolean, vision: Boolean, shared: Boolean =
     mutation(ToolNames.DELETE,
         "Remove one file or a directory and all its contents. Returns path, mode and removedCount. Removing an empty directory reports zero files.",
         "path") { put("path", field("string", "File or directory below the root.")) }
-    if (vision) add(ToolDefinition(ToolNames.READ_IMAGE,
-        "View a PNG, JPEG, WebP or GIF from the selected workspace. Returns path, mimeType, sizeBytes and an image for you and the user. Large images are resized; GIFs use the first frame.",
+    if (images != null) add(ToolDefinition(ToolNames.READ_IMAGE,
+        "Inspect a ${images.formatList} file in the selected workspace. The receipt gives ok, scope, path, mimeType and sizeBytes for the source; " +
+            "imageMimeType and imageBytes describe the preview. Large images may be resized and animations use the first frame. " +
+            "A preview is for inspection, not a file delivery or a new drawing. A failed read returns ok=false, error and message.",
         schema("path") { put("path", field("string", "Workspace-relative image path. Maximum ${MessageAttachment.MAX_BYTES} bytes.")) }))
 }

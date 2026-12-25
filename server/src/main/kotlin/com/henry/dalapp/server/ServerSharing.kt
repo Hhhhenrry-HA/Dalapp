@@ -68,6 +68,8 @@ internal class ServerSharing(private val store: ServerStore) {
 
     /** Only the lane holding this exact approval may continue after the phone returns its edit. */
     @Synchronized fun acceptPhoneEdit(owner: String, proposal: PhoneProposal, receipt: HostPhoneEdit): HostReply {
+        // Sync may have revoked this lane after it matched the pending approval ID.
+        if (leases[owner]?.job?.isActive != true) return error("STALE")
         val revision = receipt.revision
         return when (proposal) {
             is PhoneProposal.User -> {
@@ -103,10 +105,13 @@ internal class ServerSharing(private val store: ServerStore) {
             if (req.text.length > MAX_PROFILE) return error("INVALID")
             val previous = config.userRevision
             if (req.revision <= previous) return repeated(req, previous, req.text == config.user)
+            if (origin != null && req.revision - 1 != previous) return error("STALE")
             store.user(req.text, req.revision)
-            val changed = config.user != req.text
+            // An empty shared profile can still be editable. A newer revision replaces that right,
+            // even if an offline revoke and re-share left the text unchanged.
+            val invalidates = previous > 0 || config.user != req.text
             config = config.copy(user = req.text, userRevision = req.revision)
-            if (changed) leases.filterKeys { it != origin }.values.forEach { it.job.cancel() }
+            if (invalidates) leases.filterKeys { it != origin }.values.forEach { it.job.cancel() }
             return synced(req.revision)
         }
         val id = req.itemId
@@ -147,6 +152,7 @@ internal class ServerSharing(private val store: ServerStore) {
         val id = req.itemId
         val old = items[id]
         if (old != null && req.revision <= old.revision) return repeated(req, old.revision, item == old.item)
+        if (origin != null && req.revision - 1 != old?.revision) return error("STALE")
         if (item != null && !valid(item)) return error("INVALID")
         val next = replace(items + (id to Revision(req.revision, item)))
         val changedModels = if (req.action == "sync") {
@@ -157,11 +163,11 @@ internal class ServerSharing(private val store: ServerStore) {
         } else emptySet()
         store.share(req.action, id, req.revision, item?.let { HostWire.json.encodeToString(it) }, changedModels)
         config = next
-        // An edit can also introduce an ambiguous model ID in another profile.
+        // All accepted revisions replace the previous grant, even for identical payloads.
+        // A previously disabled or absent tool was not part of any admitted tool list.
         val toolRevoked = when (val previous = old?.item) {
-            is McpServerConfig -> previous.enabled && previous != item
-            is SkillDocument -> previous.enabled && previous != item
-            // Even a same-payload newer revision may represent an offline revoke and re-share.
+            is McpServerConfig -> previous.enabled
+            is SkillDocument -> previous.enabled
             is HostService -> true
             else -> false
         }

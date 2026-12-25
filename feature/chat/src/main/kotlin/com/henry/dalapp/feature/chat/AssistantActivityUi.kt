@@ -109,6 +109,7 @@ internal class DelegationSnapshot(
     private val ownerId: String,
     private val records: Map<String, Delegation>,
     activities: Map<String, AssistantActivity>,
+    val fleet: com.henry.dalapp.storage.HostFleet? = null,
 ) {
     private val counts = buildMap {
         for ((target, activity) in activities) {
@@ -142,7 +143,12 @@ internal fun DelegationCards(
     if (cards.isEmpty()) return
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for (receipt in cards) key(receipt.id) {
-            DelegationCard(receipt, snapshot.record(receipt), snapshot.progress(receipt), onOpenRecipient, onSaveImage)
+            val item = snapshot.record(receipt)?.let { it.copy(images = it.cardImages()) }
+            val fleet = snapshot.fleet
+            val media: ChatMediaLoader? = if (fleet != null && item != null && item.images.any { it.isHostedMedia }) {
+                remember(fleet, item) { { image -> fleet.phoneHandoffFile(item, image) } }
+            } else null
+            DelegationCard(receipt, item, snapshot.progress(receipt), onOpenRecipient, onSaveImage, media)
         }
     }
 }
@@ -153,7 +159,8 @@ internal fun DelegationCard(
     record: Delegation?,
     progress: DelegationProgress?,
     onOpen: (String) -> Unit,
-    onSaveImage: (MessageAttachment) -> Unit,
+    onSaveImage: ((MessageAttachment) -> Unit)? = null,
+    media: ChatMediaLoader?,
 ) {
     val status = record?.status
     val result = when (status) {
@@ -188,7 +195,9 @@ internal fun DelegationCard(
             )
             if (result.isNotBlank()) Text(result, style = MaterialTheme.typography.bodyMedium,
                 maxLines = 3, overflow = TextOverflow.Ellipsis, onTextLayout = { overflow = it.hasVisualOverflow })
-            ChatAttachments(record?.images.orEmpty(), onSaveImage = onSaveImage)
+            if (status == DelegationStatus.SUCCEEDED) androidx.compose.runtime.CompositionLocalProvider(LocalHostedMedia provides media) {
+                ChatAttachments(record?.images.orEmpty(), onSaveImage = onSaveImage)
+            }
             if (status == DelegationStatus.APPROVAL) {
                 Text(stringResource(R.string.assistant_delegate_request, name), style = MaterialTheme.typography.bodyMedium)
                 TextButton(onClick = { onOpen(receipt.assistantId) }) {

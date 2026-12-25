@@ -1,6 +1,7 @@
 package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.env.AssistantEntry
 import com.henry.dalapp.env.AssistantToolWorkspace
 import com.henry.dalapp.env.CommandSession
 import com.henry.dalapp.env.EnvironmentKind
@@ -10,6 +11,7 @@ import com.henry.dalapp.env.LocalDirectoryWorkspace
 import com.henry.dalapp.env.assembleAssistantTools
 import com.henry.dalapp.env.isFileStagingPath
 import com.henry.dalapp.host.HostAssistant
+import com.henry.dalapp.tasks.ScheduledExecution
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import com.henry.dalapp.env.conversationTools
@@ -26,7 +28,7 @@ import java.nio.file.Path
 internal class ServerTurn(
     private val store: ServerStore,
     private val adapter: LlmAdapter,
-    private val mcpFactory: ServerMcpFactory,
+    private val mcp: ServerMcp,
     val commands: ServerCommandFactory,
     private val replica: ServerReplica,
 ) {
@@ -35,10 +37,10 @@ internal class ServerTurn(
     suspend fun translate(owner: String, text: String, model: ModelPreset): String =
         adapter.streamChat(messageTranslationRequest(text, model, owner)).text.trim()
     data class Permissions(val memory: Long?, val tools: Map<String, Long>, val skills: Map<String, Long>,
-                           val services: Map<String, Long>)
+                           val services: Map<String, Long>, val userRevision: Long)
     fun permissions(config: ServerConfig) = Permissions(replica.accessGrant,
         config.mcps.mapValues { it.value.revision }, config.skills.mapValues { it.value.revision },
-        config.services.mapValues { it.value.revision })
+        config.services.mapValues { it.value.revision }, config.userRevision)
 
     suspend fun run(
         assistant: HostAssistant,
@@ -55,24 +57,28 @@ internal class ServerTurn(
         groupFiles: ServerGroupAttachments?,
         userGrant: Long?,
         schedules: ServerScheduleAccess,
+        scheduled: ScheduledExecution?,
         replaceProfile: suspend (ResidentProfile, ResidentProfile) -> Boolean,
-        onInterruptedReply: suspend (AgentMessage) -> Unit,
+        effects: TurnEffects, followingUp: Boolean, replyContinuation: ReplyContinuation?,
+        onModelTurn: () -> Unit, onInterruptedReply: suspend (AgentMessage) -> Unit,
         commit: suspend (AgentMessage, Set<String>) -> Unit,
     ): List<AgentMessage> {
         val id = assistant.id
         val regeneration = store.regenerationHistory(id, run.id)
-        val history = if (group == null) regeneration ?: store.history(id, run.journal)
+        val history = if (group == null) replyContinuation?.history ?: regeneration ?: store.history(id, run.journal)
             else group.history(store.groupWork(id, run.groupId, run.id)).dropLast(1) + store.history(id, run.journal).first()
-        val question = history.last()
-        check(question.role == MessageRole.USER || (run.journal.isEmpty() && question.isDelegationEvent))
+        val question = replyContinuation?.question ?: regeneration?.last { it.role == MessageRole.USER } ?: history.last()
+        check(if (followingUp) run.journal.isEmpty() && question.isDelegationResume else question.role == MessageRole.USER)
         return withInput(assistant, config, model, run, history, handoffs, cancelContinuations, group,
-            regeneration = regeneration != null, currentAttachments = question.attachments,
-            groupFiles = groupFiles, schedules = schedules, guests = approvals as? GuestPortraits,
+            executing = true, regeneration = regeneration != null, followingUp = followingUp, currentAttachments = question.attachments,
+            groupFiles = groupFiles, schedules = schedules, scheduled = scheduled, guests = approvals as? GuestPortraits,
             replaceProfile = replaceProfile, userGrant = userGrant) { input, registry, images ->
             val mediaAdapter = adapter.withGeneratedImages(store, id, run.id.takeIf { run.isGroup }.orEmpty())
             val compression = compaction(mediaAdapter, config, model)
-            AgentRunner(mediaAdapter).run(model, input.systemPrompt, history, registry, assistant.mode, approvals,
-                conversationId = input.conversationId, awaitingDelegations = awaitingDelegations,
+            onModelTurn()
+            AgentRunner(mediaAdapter).run(model, input.systemPrompt, history, registry, scheduled?.approval ?: assistant.mode, approvals,
+                conversationId = input.conversationId, awaitingDelegations = awaitingDelegations, effects = effects,
+                replyContinuation = replyContinuation,
                 contextRevisions = if (run.journal.isEmpty() && group == null) emptyMap() else null,
                 beforeRequest = { request ->
                     val save: suspend (AgentMessage) -> Unit = { commit(it, emptySet()) }
@@ -87,7 +93,7 @@ internal class ServerTurn(
                         is AgentRunEvent.WorkFinished -> commit(event.message, emptySet())
                         is AgentRunEvent.ToolFinished -> {
                             commit(event.message, event.reviewedMedia)
-                            event.message.attachments.filterTo(images) { it.kind == AttachmentKind.IMAGE }
+                            images.addAll(event.message.referenceImages(group != null))
                         }
                         else -> Unit // Request logs contain provider details and are not chat records.
                     }
@@ -142,9 +148,10 @@ internal class ServerTurn(
     private suspend fun <T> withInput(
         assistant: HostAssistant, config: ServerConfig, model: ModelPreset, run: com.henry.dalapp.host.HostRun,
         history: List<AgentMessage>, handoffs: ServerHandoffs, cancelContinuations: suspend () -> Boolean,
-        group: GroupTurn?, regeneration: Boolean = false, currentAttachments: List<MessageAttachment> = emptyList(),
+        group: GroupTurn?, executing: Boolean = false, regeneration: Boolean = false, followingUp: Boolean = false,
+        currentAttachments: List<MessageAttachment> = emptyList(),
         userGrant: Long? = null, groupFiles: ServerGroupAttachments? = null, schedules: ServerScheduleAccess? = null,
-        guests: GuestPortraits? = null,
+        guests: GuestPortraits? = null, scheduled: ScheduledExecution? = null,
         replaceProfile: suspend (ResidentProfile, ResidentProfile) -> Boolean = { _, _ -> error("No active turn") },
         use: suspend (LlmChatRequest, ToolRegistry, MutableList<MessageAttachment>) -> T,
     ): T {
@@ -159,30 +166,33 @@ internal class ServerTurn(
             LOCAL_WORKSPACE_ID, kind.labelZh, kind, workspace.toString(), true,
         ))
         val profile = ResidentProfile(assistant.name, assistant.identity, assistant.soul, config.user, assistant.expression)
-        val interactive = run.taskId.isEmpty() && run.issuer.isEmpty() && history.lastOrNull()?.isDelegationEvent != true
+        val entry = when {
+            group != null -> AssistantEntry.Group(group)
+            run.issuer.isNotEmpty() -> AssistantEntry.Delegated(store.canReturnHandoffImages(id, run))
+            run.taskId.isNotEmpty() -> AssistantEntry.Scheduled
+            regeneration -> AssistantEntry.Replacement
+            followingUp -> AssistantEntry.FollowUp
+            else -> AssistantEntry.Private
+        }
         val skills = config.skills.values.mapNotNull { it.item }.filter { it.enabled }.associateByTo(linkedMapOf()) { it.id }
         val readSkill: (String) -> SkillDocument? = skills::get
         val sessions = mutableListOf<ServerMcpSession>()
         val commandSession = CommandSession()
         try {
-            val mcpTools = if (model.supportsTools) config.mcps.values.mapNotNull { it.item }.filter { it.enabled }.flatMap { server ->
-                currentCoroutineContext().ensureActive()
-                val session = mcpFactory.open(server).also(sessions::add)
-                try { session.tools() } catch (e: CancellationException) { throw e } catch (_: Exception) {
-                    currentCoroutineContext().ensureActive()
-                    emptyList() // Isolate discovery failures to the unreachable endpoint.
-                }
-            } else emptyList()
-            val images = history.flatMap { it.attachments }.filterTo(mutableListOf()) { it.kind == AttachmentKind.IMAGE }
+            val mcpTools = mcp.tools(model, executing, config.mcps, sessions)
+            val images = history.flatMapTo(mutableListOf()) { it.referenceImages(group != null) }
+            val snapshots = if (model.canReadWorkspaceImages) ServerImageSnapshot(store, id, run.id) else null
             val registry = assembleAssistantTools(
                 preset = model,
                 workspace = AssistantToolWorkspace.FilesOnly(workspacePort, commandSession),
+                images = snapshots,
+                preview = snapshots?.let(::ServerSlidePreview),
                 memory = personalMemory,
                 shared = shared?.files,
                 readSkill = readSkill,
                 assistantTools = { buildList {
                     addAll(commands.tools(workspace, commandSession))
-                    if (run.issuer.isEmpty()) addAll(conversationTools(
+                    addAll(entry.conversationTools(
                         store.conversationHistory(id, config.serverId),
                         UpdateProfileTool(profile, canEditUser = config.userRevision > 0 && userGrant == config.userRevision, replace = replaceProfile),
                         SkillSaveTool(readSkill) { _, saved ->
@@ -190,28 +200,27 @@ internal class ServerTurn(
                             if (saved.enabled) skills[saved.id] = saved
                             saved
                         },
-                        serverScheduleTools(assistant, model, schedules), group, interactive, regenerating = regeneration,
-                    ) {
-                        if (run.journal.isEmpty()) handoffs.tools() + cancelContinuationsTool(cancelContinuations)
-                        else emptyList()
-                    })
+                        { serverScheduleTools(assistant, model, schedules) },
+                    ) { handoffs.tools() + cancelContinuationsTool(cancelContinuations) })
                 } },
-                serviceTools = { services.tools(config, id, run, store, images) },
+                serviceTools = { services.tools(config, id, run, store, entry.imageReferences { images }) },
                 mcp = { mcpTools },
-                workProducts = run.issuer.isEmpty(),
+                entry = entry,
+                taskReport = scheduled?.report,
                 groupFile = group?.let { GroupFileSnapshot { name, mime, bytes -> store.saveGroupFile(id, run.id, name, mime, bytes) } },
                 turnAttachmentTool = store.turnAttachmentTool(id, run, currentAttachments, group?.input, groupFiles),
             )
             if (model.supportsTools) {
-                registry.enableExpression(profile, group, services.expression(config, assistant, run, store, guests), interactive)
+                registry.enableExpression(profile, group, services.expression(config, assistant, run, store, guests), entry.interactive)
             }
+            val definitions = registry.definitions()
             val base = DalappPrompts.buildSystemPrompt(profile, memoryDirectory(memory), supportsTools = model.supportsTools,
                 home = DalappPrompts.Home.Server(sharedPending = shared?.pending == true), sharedDirectory = shared?.directory,
-                tools = registry.definitions(), delegated = run.issuer.isNotEmpty(),
+                tools = definitions, handoff = (entry as? AssistantEntry.Delegated)?.drawing(model, profile, definitions),
                 skillCatalog = if (model.supportsTools) SkillActivationProjector.buildCatalogPrompt(skills.values.toList()) else "")
 
-            val prompt = group?.prompt(base, model.supportsTools) ?: base
-            val input = LlmChatRequest(model, prompt, history, registry.definitions(), run.journal.ifEmpty { id })
+            val prompt = group?.prompt(base, model.supportsTools) ?: (base + scheduled?.context().orEmpty())
+            val input = LlmChatRequest(model, prompt, history, definitions, run.journal.ifEmpty { id })
             return use(input, registry, images)
         } finally {
             try {

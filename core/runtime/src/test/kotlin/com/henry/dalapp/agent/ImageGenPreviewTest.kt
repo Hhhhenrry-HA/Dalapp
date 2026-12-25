@@ -16,7 +16,6 @@ import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -39,19 +38,15 @@ class ImageGenPreviewTest {
         assertTrue(cache.listFiles()!!.isEmpty())
     }
 
-    @Test fun failedAndFinishedPreviewsRemoveOnlyTheirOwnFiles() = runBlocking {
+    @Test fun partialAndCompletePreviewsRemoveOnlyTheirOwnFiles() = runBlocking {
         val cache = tmp.newFolder()
         val unrelated = File(cache, "keep").apply { writeText("fixture") }
         for (failSecond in listOf(true, false)) {
             val fixture = PreviewFixture(tmp.newFolder(), failSecond = failSecond)
-            val result = runCatching {
-                fixture.client.withPreview(fixture.config, ImageGenRequest("test"), cache) { preview ->
-                    assertFalse(failSecond)
-                    assertEquals(2, preview.attachments.count { File(it.localPath).isFile })
-                }
+            fixture.client.withPreview(fixture.config, ImageGenRequest("test"), cache) { preview ->
+                assertEquals(if (failSecond) 1 else 2, preview.attachments.count { File(it.localPath).isFile })
+                assertEquals(if (failSecond) 1 else 0, preview.attachment.imageIssue?.unavailable ?: 0)
             }
-            assertEquals(failSecond, result.isFailure)
-            if (failSecond) assertTrue(result.exceptionOrNull() is ImageServiceFailure)
             assertEquals(listOf(unrelated), cache.listFiles()!!.toList())
         }
     }
@@ -59,7 +54,7 @@ class ImageGenPreviewTest {
     private class PreviewFixture(output: File, stallSecond: Boolean = false, failSecond: Boolean = false) {
         val secondStarted = CompletableDeferred<Unit>()
         private val cancellation = CountDownLatch(1)
-        private val png = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4)
+        private val png = drawingPng()
         val config = ImageGenConfig(provider = ImageGenProvider.COMFLY, baseUrl = "https://preview-fixture.invalid",
             comflyWorkflowJson = """{"1":{"inputs":{"text":""}},"3":{"inputs":{"seed":1}},
                 "2":{"inputs":{"text":""}},"4":{"inputs":{"width":512,"height":512}},"5":{"inputs":{"images":["3",0]}}}""")

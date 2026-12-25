@@ -16,7 +16,13 @@
     <string name="delivery_continue_editing">继续修改</string>
     <string name="delivery_save_gallery">保存到相册</string>
     <string name="delivery_fullscreen_image">全屏查看图片</string>
+    <string name="delivery_preview_loading">正在加载预览…</string>
+    <string name="delivery_preview_retry">无法加载预览，点按重试</string>
     <string name="delivery_open_file">打开文件</string>
     <string name="delivery_message_actions">消息操作</string>
     <string name="delivery_more_actions">更多操作</string>
+    <string name="delivery_image_actual_format">要求 %1$s，实际收到 %2$s，已保留原图。</string>
+    <string name="delivery_image_not_transparent">这张图没有透明背景。</string>
+    <string name="delivery_image_not_animated">收到的是静图，不是动图。</string>
+    <string name="delivery_image_partial">同批另有 %1$d 张未能交付。重新绘制前请先核对用量。</string>
 </resources>

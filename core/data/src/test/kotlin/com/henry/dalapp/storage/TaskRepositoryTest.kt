@@ -259,7 +259,7 @@ class TaskRepositoryTest {
         val renamed = store.save(advanced, advanced.spec.copy(title = "Renamed"), first)
         assertEquals("same", renamed.baseline)
         val run2 = checkNotNull(store.claim(renamed, first + step))
-        store.finish(run2.id, RunStatus.FAILED, "", first + step)
+        store.finish(run2.id, RunStatus.FAILED, "", first + step, baseline = "unverified")
         assertEquals("same", store.get(task.id)?.baseline)
         val afterFailure = checkNotNull(store.get(task.id))
         assertInvalid { store.save(afterFailure, spec.copy(timing = spec.timing.copy(zone = "invalid/zone")), now) }
@@ -400,6 +400,7 @@ class TaskRepositoryTest {
         fun tools(selected: String, mode: ApprovalMode) = scheduleTools(controller, model, mode, { id ->
             (id ?: selected).takeIf { it in setOf("local", "vps") }?.let { ToolWorkspace(it, it) }
         }, ownerId) { Instant.ofEpochMilli(now) }.associateBy { it.definition.name }
+        repo.updateConversation(ownerId) { it.copy(approvalMode = ApprovalMode.AUTO) }
         val auto = tools("vps", ApprovalMode.AUTO)
         val changes = auto.getValue(SCHEDULE_TASK)
         assertTrue(changes.requiresApproval(ApprovalMode.ASK))
@@ -433,7 +434,7 @@ class TaskRepositoryTest {
             }).status
         }
         assertEquals(ToolOutcomeStatus.SUCCEEDED, change("edit"))
-        assertEquals(plan.spec.copy(title = "Rename"), store.tasks.first().single().spec)
+        assertEquals(plan.spec.copy(title = "Rename", approval = ApprovalMode.ASK), store.tasks.first().single().spec)
         assertEquals(ToolOutcomeStatus.FAILED, change("delete", plan))
         assertEquals(ToolOutcomeStatus.SUCCEEDED, change("pause"))
         assertNull(store.tasks.first().single().nextAt)
@@ -450,6 +451,38 @@ class TaskRepositoryTest {
         assertTrue(AgentJson.parseToJsonElement(own.contentJson).jsonObject.getValue("tasks").jsonArray.isEmpty())
         assertEquals(ToolOutcomeStatus.FAILED, change("delete", foreign))
         assertEquals(foreign, store.get(foreign.id))
+    }
+
+    @Test fun changingOwnerApprovalInvalidatesManualAndParkedWorkAndNeverWidensPlans() = runTest {
+        val store = repo.taskStore
+        val automatic = spec.copy(approval = ApprovalMode.AUTO)
+        val denied = runCatching { store.save(null, automatic, now) }.exceptionOrNull()
+        assertEquals(TaskTargetIssue.APPROVAL_CHANGED, (denied as? TaskTargetUnavailable)?.issue)
+        repo.updateConversation(ownerId) { it.copy(approvalMode = ApprovalMode.AUTO) }
+        val task = store.save(null, automatic, now)
+        val other = store.save(null, spec, now)
+        val queued = store.runNow(other, now)
+        val run = checkNotNull(store.claim(task, first))
+        val input = question(spec.instruction)
+        val journal = repo.startTaskQuestion(task, run.id, input, ReasoningLevel.AUTO)
+        val call = ToolCall("read", "read_file", "{}")
+        val calls = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call))
+        val receipt = AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name, toolStatus = ToolOutcomeStatus.SUCCEEDED)
+        repo.commitReply(journal, calls)
+        repo.appendMessage(journal, receipt)
+        repo.parkTask(run.id, listOf(input, calls, receipt))
+        val cursor = checkNotNull(store.run(run.id)?.cursor)
+        repo.updateConversation(ownerId) { it.copy(approvalMode = ApprovalMode.ASK) }
+        assertEquals(RunStatus.STOPPED, store.run(run.id)?.status)
+        assertNull(store.claimContinuation(task, run.id, cursor))
+        assertNull(store.claim(queued, first))
+        assertTrue(store.tasks.first().all { it.dueAt == null && it.spec.approval == ApprovalMode.ASK })
+        repo.updateConversation(ownerId) { it.copy(approvalMode = ApprovalMode.AUTO) }
+        val resumed = store.setEnabled(checkNotNull(store.get(task.id)), true, now)
+        assertEquals(ApprovalMode.ASK, resumed.spec.approval)
+        assertEquals(automatic.presetId, resumed.spec.presetId)
+        repo.updateConversation(ownerId) { it.copy(title = "Renamed") }
+        assertEquals(resumed, store.get(task.id))
     }
 
     @Test fun onlyADurableCompleteBatchCanCrossWorkerWindows() = runTest {

@@ -2,6 +2,7 @@ package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ReplyContinuation
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostHistoryActions
 import com.henry.dalapp.host.HostHistoryReply
@@ -9,17 +10,20 @@ import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.server.ServerEngine.Companion.error
-import java.util.UUID
+import java.security.MessageDigest
+import java.util.Base64
 
 /** Ordinary private chat only. Writes are admitted under the same assistant lane as sends and tasks. */
 internal class ServerHistoryRequests(private val id: String, private val store: ServerStore) {
-    fun metadata(messages: List<AgentMessage> = emptyList()): HostHistoryReply = store.readHistory {
-        val candidate = historyCandidate(id)?.question?.id
-        val questions = (messages.filter { it.role == MessageRole.USER }.map { it.id } + listOfNotNull(candidate)).distinct()
+    fun metadata(messages: List<AgentMessage> = emptyList(), activeRun: String? = null): HostHistoryReply = store.readHistory {
+        val candidate = historyCandidate(id)
+        val questions = (messages.filter { it.role == MessageRole.USER }.map { it.id } + listOfNotNull(candidate?.question?.id)).distinct()
         val tail = historyTail(id)
-        HostHistoryReply(historyEpoch(id), replaceableQuestion = candidate, versionQuestions = questions.filter { question ->
+        HostHistoryReply(historyEpoch(id), replaceableQuestion = candidate?.question?.id, versionQuestions = questions.filter { question ->
             historyVersions(id, question, Long.MAX_VALUE).isNotEmpty()
-        }, tail = tail)
+        }, tail = tail, continuableQuestion = candidate?.takeIf { it.continuation != null }?.question?.id,
+            hasToolActivity = candidate?.hasToolActivity == true, continuationVersion = candidate?.continuationVersion,
+            candidateNotice = candidate?.candidateNotice, draftQuestion = activeRun?.let { draftQuestion(id, it) })
     }
 
     fun search(req: HostRequest): HostReply {
@@ -37,7 +41,7 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
     }
 
     fun request(current: HostAssistant, req: HostRequest, token: String,
-        launch: (AgentMessage, HistoryOperation) -> HostReply, changed: () -> Unit): HostReply {
+        launch: (AgentMessage, HistoryOperation, ReplyContinuation?) -> HostReply, changed: () -> Unit): HostReply {
         val address = req.history ?: return error("INVALID")
         val clear = req.action == HostHistoryActions.CLEAR ||
             (req.action == HostHistoryActions.DELETE_RECEIPT && address.messageId.isEmpty())
@@ -45,7 +49,16 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
         if (target.length !in 1..160 || target.any(Char::isISOControl) || (clear && address.messageId.isNotEmpty()) ||
             address.expectedTail.length > 160 || address.epoch.length > 40 || req.waitMillis != 0) return error("INVALID")
         val epoch = store.readHistory { historyEpoch(id) }
-        val op = HistoryOperation(req.action, target, address.epoch, address.expectedTail)
+        val text = req.text.trim()
+        // The stable question may be edited again; a receipt must still identify exactly what was admitted.
+        val editDigest = if (req.action == HostHistoryActions.RESUBMIT && text.length <= com.henry.dalapp.host.HostWire.MAX_CHAT_CHARS)
+            Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(text.encodeToByteArray())) else ""
+        val variant = when (req.action) {
+            HostHistoryActions.RESUBMIT -> editDigest
+            HostHistoryActions.CONTINUE -> address.versionId
+            else -> ""
+        }
+        val op = HistoryOperation(req.action, target, address.epoch, address.expectedTail, variant)
         when (req.action) {
             HostHistoryActions.DELETE_RECEIPT -> {
                 if (!validUuid(req.runId) || address.epoch.isBlank()) return error("INVALID")
@@ -79,19 +92,22 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
                     hasEarlier = page.earlier, hasLater = page.later, history = HostHistoryReply(epoch))
             }
         }
-        if (req.action !in setOf(HostHistoryActions.CLEAR, HostHistoryActions.DELETE, HostHistoryActions.RESUBMIT, HostHistoryActions.REGENERATE) ||
+        if (req.action !in setOf(HostHistoryActions.CLEAR, HostHistoryActions.DELETE, HostHistoryActions.RESUBMIT,
+                HostHistoryActions.REGENERATE, HostHistoryActions.CONTINUE) ||
             !validUuid(req.runId) || address.epoch.isBlank() || req.upload != null || req.attachments.isNotEmpty() ||
             req.task != null || req.delegationTitle.isNotEmpty()) return error("INVALID")
-        val text = req.text.trim()
+        if (!clear && req.action != HostHistoryActions.DELETE && address.expectedTail.isBlank()) return error("INVALID")
         if (req.action == HostHistoryActions.RESUBMIT) {
-            if (text.isBlank() || text.length > com.henry.dalapp.host.HostWire.MAX_CHAT_CHARS) return error("INVALID")
+            if (editDigest.isEmpty()) return error("INVALID")
         } else if (req.text.isNotEmpty()) return error("INVALID")
+        if (req.action == HostHistoryActions.CONTINUE) {
+            if (address.versionId.isNotEmpty() && !validUuid(address.versionId)) return error("INVALID")
+        } else if (address.versionId.isNotEmpty()) return error("INVALID")
         store.readHistory { historyOperation(id, req.runId) }?.let { previous ->
             if (previous != op) return error("INVALID")
             if (clear || req.action == HostHistoryActions.DELETE) return HostReply(true, history = metadata())
-            val run = store.run(id, req.runId) ?: return error("NOT_FOUND")
-            if (req.action == HostHistoryActions.RESUBMIT && text != run.question.content) return error("INVALID")
-            return HostReply(true, run = current.active?.takeIf { it.id == req.runId } ?: run.state)
+            val run = store.runState(id, req.runId) ?: return error("NOT_FOUND")
+            return HostReply(true, run = current.active?.takeIf { it.id == req.runId } ?: run)
         }
         if (store.runState(id, req.runId) != null || store.groupKey(id, req.runId) != null) return error("INVALID")
         if (current.active != null) return error("BUSY")
@@ -117,15 +133,18 @@ internal class ServerHistoryRequests(private val id: String, private val store: 
             return HostReply(true, history = metadata())
         }
         if (current.modelId != req.modelId || current.mode != req.mode) return error("STALE")
-        val original = if (req.action == HostHistoryActions.REGENERATE) {
-            val candidate = store.readHistory { historyCandidate(id) } ?: return error("STALE")
-            if (candidate.question.id != address.messageId || candidate.tail != address.expectedTail) return error("STALE")
-            candidate.question
-        } else store.message(id, address.messageId, "") ?: return error("NOT_FOUND")
-        if (original.role != MessageRole.USER || original.delegationSource != null) return error("INVALID")
-        if (req.action == HostHistoryActions.RESUBMIT && !store.readHistory { ownsHistoryMedia(id, original) }) return error("FILE_UNAVAILABLE")
-        val question = if (req.action == HostHistoryActions.REGENERATE) original else AgentMessage(role = MessageRole.USER,
-            content = text, attachments = original.attachments.map { it.copy(id = UUID.randomUUID().toString()) })
-        return launch(question, op)
+        val candidate = store.readHistory { historyCandidate(id) } ?: return error("STALE")
+        val original = candidate.question
+        if (original.id != address.messageId || candidate.tail != address.expectedTail) return error("STALE")
+        if (!store.readHistory { ownsHistoryMedia(id, original) }) return error("FILE_UNAVAILABLE")
+        val continuation = if (req.action == HostHistoryActions.CONTINUE) {
+            if (candidate.continuationVersion.orEmpty() != address.versionId) return error("STALE")
+            candidate.continuation ?: return error("STALE")
+        } else null
+        val question = if (req.action == HostHistoryActions.RESUBMIT && text != original.content) {
+            if (text.isEmpty() && original.attachments.isEmpty()) return error("INVALID")
+            original.copy(content = text, translation = null)
+        } else original
+        return launch(question, op, continuation)
     }
 }

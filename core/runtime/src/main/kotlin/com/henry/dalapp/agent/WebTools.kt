@@ -12,6 +12,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -21,14 +22,9 @@ import java.util.concurrent.TimeUnit
 
 private val WEB_JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
-private fun safeHeaderValue(value: String): Boolean = value.all { it == '\t' || it in '\u0020'..'\u007e' }
+internal const val WEB_ACCESS_CHANGED = "web_access_changed"
 
-private class OneShotRequestBody(private val delegate: okhttp3.RequestBody) : okhttp3.RequestBody() {
-    override fun contentType() = delegate.contentType()
-    override fun contentLength() = delegate.contentLength()
-    override fun writeTo(sink: okio.BufferedSink) = delegate.writeTo(sink)
-    override fun isOneShot() = true
-}
+private fun validSearchKey(value: String): Boolean = value.isNotBlank() && value.trim().all { it == '\t' || it in '\u0020'..'\u007e' }
 
 private class SearchFailure(val reason: String) : IOException(reason)
 
@@ -59,6 +55,14 @@ data class WebSearchConfig(
     val profiles: Map<WebSearchProvider, WebSearchProviderProfile> = emptyMap(),
 ) {
     override fun toString() = "WebSearchConfig(provider=$provider)"
+
+    internal val endpoint get() = endpointOverride.trim().ifEmpty { provider.defaultEndpoint }
+
+    /** Only the active channel can authorize a search or be sent to another host. */
+    fun activeSearch(): WebSearchConfig? {
+        if (provider == WebSearchProvider.NONE || !validSearchKey(apiKey) || endpoint.toHttpUrlOrNull() == null) return null
+        return copy(profiles = emptyMap())
+    }
 
     fun selectProvider(target: WebSearchProvider): WebSearchConfig =
         if (provider == target) this else applyProfiles(target, syncedProfiles())
@@ -131,25 +135,29 @@ class WebToolsClient(
         .build()
 
     /** LocalChat creates a fresh registry per run. Only the HTTP connection pool is shared. */
-    fun createTools(allowPages: Boolean = true, configProvider: () -> WebSearchConfig): List<AgentTool> = buildList {
-        if (configProvider().provider != WebSearchProvider.NONE) add(searchTool(configProvider))
+    fun createTools(
+        config: WebSearchConfig,
+        allowPages: Boolean = true,
+        currentSearch: suspend () -> WebSearchConfig? = { config },
+        pagesCurrent: suspend () -> Boolean = { true },
+    ): List<AgentTool> = buildList {
+        config.activeSearch()?.let { add(searchTool(it, currentSearch)) }
         if (!allowPages) return@buildList
-        val pages = WebPageTools(httpClient)
+        val pages = WebPageTools(httpClient, pagesCurrent)
         add(pages.fetch)
         add(pages.readMore)
     }
 
-    private fun searchTool(configProvider: () -> WebSearchConfig) = object : AgentTool {
+    private fun searchTool(config: WebSearchConfig, currentSearch: suspend () -> WebSearchConfig?) = object : AgentTool {
         override val definition = webSearchDefinition
         // Each query owns its request, cancellation and result. Only the thread-safe HTTP client is shared.
         override fun supportsParallelExecution(arguments: JsonObject): Boolean = true
 
         override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
             val query = arguments.webString("query")?.takeIf { it.isNotEmpty() } ?: return webFailure("Missing query")
-            val config = configProvider()
             val limit = (arguments["max_results"] as? JsonPrimitive)?.intOrNull ?: config.maxResults
             return try {
-                val hits = search(config, query, limit)
+                val hits = search(config, query, limit) { currentSearch()?.activeSearch() == config }
                 ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, buildJsonObject {
                     put("ok", true)
                     put("query", query)
@@ -168,9 +176,11 @@ class WebToolsClient(
     }
 
     // A malformed header, URL or JSON body can end up verbatim in an exception, including its cause.
-    suspend fun search(config: WebSearchConfig, query: String, maxResults: Int = config.maxResults): List<WebSearchHit> =
+    suspend fun search(
+        config: WebSearchConfig, query: String, maxResults: Int = config.maxResults, current: suspend () -> Boolean = { true },
+    ): List<WebSearchHit> =
         try {
-            requestHits(config, query, maxResults)
+            requestHits(config, query, maxResults, current)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: SearchFailure) {
@@ -183,15 +193,16 @@ class WebToolsClient(
             throw SearchFailure("Search response was invalid.")
         }
 
-    private suspend fun requestHits(config: WebSearchConfig, query: String, maxResults: Int): List<WebSearchHit> =
+    private suspend fun requestHits(
+        config: WebSearchConfig, query: String, maxResults: Int, current: suspend () -> Boolean,
+    ): List<WebSearchHit> =
         withContext(Dispatchers.Default) {
             val cleaned = query.trim()
             if (cleaned.isEmpty()) return@withContext emptyList()
             val count = maxResults.coerceIn(1, WEB_SEARCH_LIMIT)
             val provider = config.provider
-            val endpoint = config.endpointOverride.trim().ifEmpty { provider.defaultEndpoint }
             val apiKey = config.apiKey.trim()
-            if (!safeHeaderValue(apiKey)) throw SearchFailure("Invalid search API key. Check the search settings.")
+            if (provider != WebSearchProvider.NONE && !validSearchKey(apiKey)) throw SearchFailure("Invalid search API key. Check the search settings.")
             val builder = Request.Builder()
             val payload = buildJsonObject {
                 put("query", cleaned)
@@ -213,7 +224,8 @@ class WebToolsClient(
                 }
             }
             val requestBody = OneShotRequestBody(payload.toString().toRequestBody(WEB_JSON_MEDIA))
-            val request = builder.url(endpoint).post(requestBody).build()
+            val request = builder.url(config.endpoint).post(requestBody).build()
+            if (!current()) throw SearchFailure(WEB_ACCESS_CHANGED)
             val response = searchHttpClient.webText(request)
             if (response.truncated) throw SearchFailure("Search response exceeded $WEB_SOURCE_BYTES bytes")
             val results = AgentJson.parseToJsonElement(response.decode()).jsonObject["results"] as? JsonArray

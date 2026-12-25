@@ -45,8 +45,12 @@ data class EnvironmentStatus(
 )
 
 fun interface ImageSnapshot {
+    val supportsWebP: Boolean get() = true
     fun save(name: String, mime: String, bytes: ByteArray): MessageAttachment
 }
+
+internal val ImageSnapshot.formatList: String
+    get() = if (supportsWebP) "PNG, JPEG, WebP or GIF" else "PNG, JPEG or GIF"
 
 interface WorkspacePort {
     val status: EnvironmentStatus
@@ -62,7 +66,7 @@ internal fun WorkspacePort.toolsForRun(workspace: RunFiles, memory: FileSpace?, 
     check(workspace.space === files)
     val documents = memory?.let(::RunFiles)
     val common = shared?.let(::RunFiles)
-    return fileDefinitions(memory != null, images != null, shared != null).map {
+    return fileDefinitions(memory != null, images, shared != null).map {
         FileTool(it, workspace, documents, common, images, status, commands)
     }
 }
@@ -146,11 +150,17 @@ private class FileTool(
     private suspend fun readImage(args: JsonObject): ToolExecutionResult {
         val fs = workspace.space.view
         val path = fs.path(requireNotNull(args["path"].patchString()) { "Expected an image path." })
-        val mime = requireNotNull(imageType(path)) { "Expected a PNG, JPEG, WebP or GIF file." }
+        val sink = checkNotNull(images)
+        val mime = requireNotNull(imageType(path)?.takeIf { sink.supportsWebP || it != "image/webp" }) {
+            "Expected a ${sink.formatList} file."
+        }
         val entry = fs.stat(path) ?: throw FilePathFailure("file_not_found", path, "File not found: $path")
-        val bytes = fs.read(path)
+        (workspace.space.backend as? LocalFiles)?.checkProductSource(path)
+        val bytes = fs.read(path, entry.size)
         currentCoroutineContext().ensureActive()
-        val snapshot = checkNotNull(images).save(path.substringAfterLast('/'), mime, bytes)
+        if (fs.stat(path) != entry) throw WorkspaceConflict(listOf(path))
+        val snapshot = sink.save(path.substringAfterLast('/'), mime, bytes)
+        currentCoroutineContext().ensureActive()
         workspace.observeBinary(path, entry, bytes)
         return result(WORKSPACE_SCOPE, buildJsonObject {
             put("path", path)

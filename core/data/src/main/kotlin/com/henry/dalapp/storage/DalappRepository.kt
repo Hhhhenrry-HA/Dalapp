@@ -13,7 +13,13 @@ import com.henry.dalapp.agent.RequestLogEntry
 import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.agent.SkillMarkdownCodec
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.agent.ReplyContinuation
+import com.henry.dalapp.agent.replyContinuation
+import com.henry.dalapp.agent.containsArchivedWork
+import com.henry.dalapp.agent.containsInterruptedAttempt
+import com.henry.dalapp.agent.rewindMarker
 import com.henry.dalapp.agent.ToolReceipts
+import com.henry.dalapp.agent.TurnConclusion
 import com.henry.dalapp.agent.delegationContinuationMessage
 import com.henry.dalapp.agent.delegationResultId
 import com.henry.dalapp.agent.delegationResultMessage
@@ -31,6 +37,8 @@ import com.henry.dalapp.tasks.ScheduledTask
 import com.henry.dalapp.tasks.TaskStore
 import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
@@ -533,6 +541,18 @@ class DalappRepository internal constructor(
         convDao.appendToHistory(id, summary.message.toEntity(id, 0))
     }
 
+    suspend fun saveManualSummary(id: String, permit: ManualCompaction, summary: PendingSummary,
+                                  group: com.henry.dalapp.agent.GroupTurn? = null) = writeMutex.withLock {
+        require(group == null || group.input.memberId == id)
+        val profiles = readProfiles(includeSecrets = true)
+        val owner = getConversation(id)?.takeIf { it.isAssistant } ?: throw HistoryChanged()
+        if (owner.presetId != null && owner.presetId != permit.main.id || owner.reasoningLevel != permit.main.reasoningLevel ||
+            !permit.authorized(profiles)) throw HistoryChanged()
+        db.withTransaction {
+            if (group == null) appendSummary(id, summary) else groups.appendSummaryLocked(group, summary)
+        }
+    }
+
     suspend fun saveSummary(id: String, summary: PendingSummary) = writeMutex.withLock {
         db.withTransaction { appendSummary(id, summary) }
     }
@@ -546,7 +566,9 @@ class DalappRepository internal constructor(
             val ids = if (draft == null) history.map { it.id } else {
                 val question = history.indexOfLast { it.id == draft.questionId }
                 if (question < 0) throw HistoryChanged()
-                history.take(question + 1).map { it.id } + versions.messages(draft.id).map { it.id }
+                val candidate = versions.messages(draft.id).map { it.decode() }
+                history.take(question + 1).map { it.id } +
+                    candidate.drop(if (candidate.versionQuestion() == null) 0 else 1).map { it.id }
             }
             if (ids != summary.sourceIds) throw HistoryChanged()
             if (draft == null) convDao.appendToHistory(id, summary.message.toEntity(id, 0))
@@ -666,7 +688,7 @@ class DalappRepository internal constructor(
                 ?.takeIf { it.delegationSource == null } ?: return@withTransaction false
             val receipts = results.associateBy { it.receiptId }
             if (results.isEmpty() || receipts.size != results.size || results.any {
-                    it.ownerId != id || it.status.active || handoffDao.find(id, it.id)?.model() != it
+                    it.ownerId != id || it.status.active || !it.sameResult(handoffDao.find(id, it.id)?.model())
                 }) return@withTransaction false
             val live = receipts.keys.chunked(256).flatMap { convDao.liveToolMessages(id, it) }
             if (live.size != receipts.size || live.any { message ->
@@ -774,25 +796,72 @@ class DalappRepository internal constructor(
         return TaskCursor.batchId(joinToString("\u0000") { it.id })
     }
 
-    /** Reserve the latest turn and return the exact input history for its replacement run. */
+    /** The main question stays unchanged until a complete replacement can be committed. */
     suspend fun beginRegeneration(
         conversationId: String,
         questionId: String,
         expectedReplyTailId: String,
+        editedText: String? = null,
     ): List<AgentMessage>? = writeMutex.withLock {
         db.withTransaction {
-            if (assistants.find(conversationId) == null || local.isRunning(conversationId)) return@withTransaction null
+            if (!idleReplyOwner(conversationId)) return@withTransaction null
             val history = convDao.getMessages(conversationId).map { it.toDomain() }
             val index = history.latestReplaceableQuestionIndex() ?: return@withTransaction null
-            if (history[index].id != questionId || history.last().id != expectedReplyTailId) return@withTransaction null
-            val candidate = ReplyVersionRow(UUID.randomUUID().toString(), questionId, ReplyVersionRow.DRAFT)
+            val question = history[index]
+            if (question.id != questionId || history.last().id != expectedReplyTailId) return@withTransaction null
+            val text = editedText?.takeUnless { it == question.content }
+            if (text != null && text.isBlank() && question.attachments.isEmpty()) return@withTransaction null
+            val candidate = ReplyVersionRow(UUID.randomUUID().toString(), questionId, ReplyVersionRow.DRAFT, expectedReplyTailId)
             versions.insert(candidate)
+            if (text != null) appendVersionMessage(candidate.id, questionSnapshot(text))
             val boundary = history.subList(index + 1, history.size).rewindMarker()
             if (boundary != null) appendVersionMessage(candidate.id, boundary)
             local.start(InflightRow(conversationId))
-            history.take(index + 1) + listOfNotNull(boundary)
+            history.take(index) + (if (text == null) question else question.copy(content = text, translation = null)) + listOfNotNull(boundary)
         }
     }
+
+    /** Claim a failed model step without moving the work already committed in that branch. */
+    suspend fun beginReplyContinuation(
+        conversationId: String,
+        questionId: String,
+        expectedTail: String,
+        versionId: String? = null,
+        expectedVersionTail: String? = null,
+    ): ReplyContinuation? = writeMutex.withLock {
+        db.withTransaction {
+            if (!idleReplyOwner(conversationId)) return@withTransaction null
+            val history = convDao.getMessages(conversationId).map { it.toDomain() }
+            val index = history.latestReplaceableQuestionIndex() ?: return@withTransaction null
+            if (history[index].id != questionId || history.last().id != expectedTail) return@withTransaction null
+            val latestAttempt = versions.newestArchive(questionId)?.takeIf {
+                it.state == ReplyVersionRow.INTERRUPTED && it.baseTailId == expectedTail
+            }
+            val continuation = if (versionId == null) {
+                if (expectedVersionTail != null || latestAttempt != null) return@withTransaction null
+                val main = history.replyContinuation() ?: return@withTransaction null
+                convDao.deleteMessages(conversationId, listOfNotNull(main.prefix?.id, expectedTail))
+                convDao.touchConversation(conversationId, System.currentTimeMillis())
+                main
+            } else {
+                val candidate = latestAttempt?.takeIf { it.id == versionId } ?: return@withTransaction null
+                val rows = versions.messages(candidate.id).map { it.decode() }
+                val admission = history.regenerationContinuation(index, ReplyVersion(candidate.id, rows,
+                    interrupted = true, baseTailId = candidate.baseTailId)) ?: return@withTransaction null
+                if (admission.notice.id != expectedVersionTail) return@withTransaction null
+                versions.deleteMessages(candidate.id, listOfNotNull(admission.continuation.prefix?.id, admission.notice.id))
+                versions.updateState(candidate.id, ReplyVersionRow.DRAFT)
+                admission.continuation
+            }
+            // Preserve displaced prose across process death without saving a runnable checkpoint.
+            val prefix = continuation.prefix
+            local.start(InflightRow(conversationId, prefix?.id, prefix?.content.orEmpty()))
+            continuation
+        }
+    }
+
+    private suspend fun idleReplyOwner(id: String): Boolean =
+        assistants.find(id) != null && !local.isRunning(id) && versions.draft(id) == null
 
     suspend fun checkpointReply(id: String, reply: AgentMessage) = writeMutex.withLock {
         if (reply.expression == null) local.checkpoint(id, reply.id, reply.content)
@@ -817,12 +886,9 @@ class DalappRepository internal constructor(
         db.withTransaction {
             val draft = versions.draft(id)
             if (draft != null) {
-                if (reply.toolCalls.isEmpty()) {
-                    promoteRegeneration(id, draft, reply)
-                } else {
-                    appendVersionMessage(draft.id, reply)
-                    local.checkpoint(id, null, "")
-                }
+                // A final row alone cannot settle an attempted replacement.
+                appendVersionMessage(draft.id, reply)
+                local.checkpoint(id, null, "")
             } else {
                 convDao.appendToHistory(id, reply.toEntity(id, 0))
                 if (reply.toolCalls.isEmpty()) local.finish(id) else local.checkpoint(id, null, "")
@@ -830,15 +896,13 @@ class DalappRepository internal constructor(
         }
     }
 
-    /** Finish a normally completed run, promoting any regeneration draft concluded by a terminal tool. */
+    /** Promotion and archiving commit once, only after the runner has settled. */
     suspend fun completeRun(id: String) = writeMutex.withLock {
+        val operation = currentCoroutineContext()
         db.withTransaction {
-            val draft = versions.draft(id)
-            if (draft != null) {
-                promoteRegeneration(id, draft, reply = null)
-            } else {
-                local.finish(id)
-            }
+            versions.draft(id)?.let { promoteRegeneration(id, it) }
+            local.finish(id)
+            operation.ensureActive()
         }
     }
 
@@ -847,33 +911,48 @@ class DalappRepository internal constructor(
     }
 
     /** Keep the prior answer in the main transcript until a complete replacement exists. */
-    private suspend fun promoteRegeneration(conversationId: String, draft: ReplyVersionRow, reply: AgentMessage?) {
+    private suspend fun promoteRegeneration(conversationId: String, draft: ReplyVersionRow) {
+        val candidate = versions.messages(draft.id).map { it.decode() }
+        check(candidate.validVersionQuestion())
+        val edit = candidate.versionQuestion()
+        val updatedSuffix = if (edit == null) candidate else candidate.drop(1)
+        TurnConclusion(updatedSuffix).requireReplacement()
         val history = convDao.getMessages(conversationId)
         val question = checkNotNull(history.lastOrNull { it.role == MessageRole.USER.name })
         check(question.id == draft.questionId)
-        val superseded = ReplyVersionRow(UUID.randomUUID().toString(), question.id, ReplyVersionRow.SUPERSEDED)
-        versions.insert(superseded)
-        val oldSuffix = history.filter { it.position > question.position }
-        versions.insertMessages(oldSuffix.mapIndexed { index, row -> row.toDomain().versionRow(superseded.id, index) })
-        val updatedSuffix = versions.messages(draft.id).map { it.decode() } + listOfNotNull(reply)
-        if (reply == null) {
-            // A yielded plan or handoff is not a replacement. Only the terminal written delivery counts.
-            val batch = updatedSuffix.lastOrNull { it.role == MessageRole.ASSISTANT }
-            check(batch != null && com.henry.dalapp.agent.DeliverResponseProtocol
-                .deliveredBodyOrNull(batch, ToolReceipts(updatedSuffix)) != null)
+        val oldSuffix = history.filter { it.position > question.position }.map { it.toDomain() }
+        val changedText = edit?.content?.takeUnless { it == question.content }
+        if (changedText != null) {
+            // Versions without their own snapshot refer to the current question. Freeze that association before renaming it.
+            for (id in versions.archivedIds(question.id)) {
+                if (versions.firstMessage(id)?.decode()?.role != MessageRole.USER) {
+                    versions.insertMessages(listOf(questionSnapshot(question.content).versionRow(id, -1)))
+                }
+            }
         }
+        val hasOldAnswer = oldSuffix.containsArchivedWork()
+        if (hasOldAnswer || changedText != null) {
+            val superseded = ReplyVersionRow(UUID.randomUUID().toString(), question.id, ReplyVersionRow.SUPERSEDED)
+            versions.insert(superseded)
+            val archived = buildList {
+                if (changedText != null) add(questionSnapshot(question.content))
+                if (hasOldAnswer) addAll(oldSuffix)
+            }
+            versions.insertMessages(archived.mapIndexed { index, row -> row.versionRow(superseded.id, index) })
+        }
+        if (changedText != null) check(convDao.updateQuestionText(conversationId, question.id, changedText) == 1)
         convDao.deleteFromPosition(conversationId, question.position + 1)
         convDao.insertMessages(updatedSuffix.mapIndexed { index, message -> message.toEntity(conversationId, question.position + 1 + index) })
         convDao.touchConversation(conversationId, System.currentTimeMillis())
         versions.delete(draft.id)
-        local.finish(conversationId)
+        versions.retireAttempts(question.id)
     }
 
     private suspend fun interruptRegeneration(draft: ReplyVersionRow, partial: AgentMessage?, notice: AgentMessage?) {
         val saved = versions.messages(draft.id)
         if (partial != null && saved.none { it.id == partial.id }) appendVersionMessage(draft.id, partial)
         if (notice != null) appendVersionMessage(draft.id, notice)
-        if (saved.isEmpty() && partial == null && notice == null) {
+        if (partial == null && notice == null && !saved.map { it.decode() }.containsInterruptedAttempt()) {
             versions.delete(draft.id)
         } else {
             versions.updateState(draft.id, ReplyVersionRow.INTERRUPTED)
@@ -882,7 +961,7 @@ class DalappRepository internal constructor(
 
     suspend fun finishRun(id: String, partial: AgentMessage? = null, notice: AgentMessage? = null) = writeMutex.withLock {
         db.withTransaction {
-            if (local.finish(id) == 0) return@withTransaction
+            if (local.finish(id) == 0) return@withTransaction false
             val retained = partial?.takeIf { it.isStreaming && it.expression == null &&
                 (it.content.isNotBlank() || it.thoughts.isNotEmpty()) }
                 ?.copy(isStreaming = false, toolCalls = emptyList())
@@ -893,6 +972,7 @@ class DalappRepository internal constructor(
                 if (retained != null) convDao.appendToHistory(id, retained.toEntity(id, 0))
                 if (notice != null) convDao.appendToHistory(id, notice.toEntity(id, 0))
             }
+            true
         }
     }
 
@@ -904,7 +984,8 @@ class DalappRepository internal constructor(
                 val recovered = row.replyId?.takeIf { row.body.isNotBlank() }?.let {
                     AgentMessage(id = it, role = MessageRole.ASSISTANT, content = row.body)
                 }
-                val notice = AgentMessage(role = MessageRole.NOTICE, content = reason, isError = true)
+                val notice = AgentMessage(role = MessageRole.NOTICE, content = reason, isError = true,
+                    requiresReview = assistants.find(id) != null)
                 val draft = versions.draft(id)
                 if (draft != null) {
                     interruptRegeneration(draft, recovered, notice)
@@ -930,17 +1011,22 @@ class DalappRepository internal constructor(
             check(next.presetId == existing.presetId && next.approvalMode == existing.approvalMode &&
                 next.reasoningLevel == existing.reasoningLevel) { "Assistant already running" }
         }
-        convDao.upsert(
-            ConversationEntity(
-                id = next.id,
-                title = title,
-                presetId = next.presetId,
-                reasoningLevel = next.reasoningLevel.name,
-                approvalMode = next.approvalMode.name,
-                createdAt = existing.createdAt,
-                updatedAt = System.currentTimeMillis(),
-            ),
-        )
+        val approvalChanged = next.approvalMode != existing.approvalMode
+        db.withTransaction {
+            if (approvalChanged) taskStore.pauseForApprovalChange(id, next.approvalMode)
+            convDao.upsert(
+                ConversationEntity(
+                    id = next.id,
+                    title = title,
+                    presetId = next.presetId,
+                    reasoningLevel = next.reasoningLevel.name,
+                    approvalMode = next.approvalMode.name,
+                    createdAt = existing.createdAt,
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+        if (approvalChanged) taskStore.sweepOutputs()
         getConversation(id)
     }
 
@@ -1119,9 +1205,16 @@ class DalappRepository internal constructor(
         if (cards.any { it.status.active }) throw HandoffInProgress()
         val resultIds = cards.map { delegationResultId(it.id) }
         db.withTransaction {
-            if (target.role == MessageRole.USER.name) for (row in domainHistory) {
-                val redacted = row.withoutDelegationQuestion(messageId) ?: continue
-                convDao.redactContinuation(conversationId, row.id, redacted)
+            if (target.role == MessageRole.USER.name) {
+                for (row in domainHistory) {
+                    val redacted = row.withoutDelegationQuestion(messageId) ?: continue
+                    convDao.redactContinuation(conversationId, row.id, redacted)
+                }
+                // Deleting the only turn boundary must not attach this turn's resumable work to the previous question.
+                domainHistory.asSequence().drop(targetIndex + 1)
+                    .takeWhile { it.role != MessageRole.USER }
+                    .filter { it.recovery != null }.map { it.id }.chunked(256)
+                    .forEach { convDao.clearReplyRecovery(conversationId, it) }
             }
             val released = removed.flatMap { it.toDomain().attachments } + archived.flatMap { it.attachments } +
                 cards.flatMap { it.model().images }
@@ -1273,7 +1366,7 @@ class DalappRepository internal constructor(
                     AgentMessage(id = it, role = MessageRole.ASSISTANT, content = journal.body)
                 }
                 val attempted = candidate.messages + listOfNotNull(recovered)
-                if (attempted.isNotEmpty()) {
+                if (attempted.containsInterruptedAttempt()) {
                     val draftId = entries.first { it.state == ReplyVersionRow.DRAFT }.versionId
                     archive[candidate.questionId] = listOf(ReplyVersion(draftId, attempted, interrupted = true)) +
                         archive[candidate.questionId].orEmpty()
@@ -1420,7 +1513,9 @@ class DalappRepository internal constructor(
             messages = messages.map(::mapMessage),
             received = received.map { it.map(::mapMessage) },
             replyVersions = replyVersions.mapValues { (_, versions) -> versions.map { it.copy(messages = it.messages.map(::mapMessage)) } },
-            assistant = assistant.copy(delegations = assistant.delegations.map { it.copy(images = it.images.map(transform)) }),
+            assistant = assistant.copy(delegations = assistant.delegations.map { card ->
+                card.copy(images = card.images.map(transform).filter { it.localPath.isNotEmpty() })
+            }),
         )
     }
 

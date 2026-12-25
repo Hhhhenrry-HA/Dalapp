@@ -12,6 +12,7 @@ java {
 }
 
 kotlin {
+    sourceSets.getByName("test").kotlin.srcDir(rootProject.file("core/runtime/src/parityTest/kotlin"))
     compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
 }
 

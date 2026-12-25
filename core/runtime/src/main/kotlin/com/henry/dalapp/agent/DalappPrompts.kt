@@ -58,14 +58,24 @@ object DalappPrompts {
         home: Home = Home.Phone,
         sharedDirectory: MemoryDirectory? = null,
         tools: List<ToolDefinition> = emptyList(),
-        delegated: Boolean = false,
+        handoff: HandoffDrawing? = null,
     ): String = buildString {
         append(WORLD.trim())
         append('\n').append(if (home is Home.Server) "你住在用户的一台服务器上。" else "你住在用户的手机上。")
         if (tools.any { it.name == UpdateProfileTool.TOOL_NAME }) {
             append("\n用户希望长期修改你的人设时，通过 ").append(UpdateProfileTool.TOOL_NAME).append(" 提议。")
         }
-        if (delegated || tools.any { it.name == DELEGATE_TASK_TOOL }) append('\n').append(PRIVATE_HANDOFFS.trim())
+        if (handoff != null || tools.any { it.name == DELEGATE_TASK_TOOL }) append('\n').append(PRIVATE_HANDOFFS.trim())
+        if (handoff != null) {
+            val delivery = when (handoff) {
+                HandoffDrawing.NEW_IMAGES -> "委托完成后，发起方的卡片会显示本次用 $IMAGE_GENERATE_TOOL_NAME 生成并通过核对的新图。绘图依据是文字描述。"
+                HandoffDrawing.NO_CHANNEL -> "本次委托只能交回文字。需要图片时，请用户直接在你的私聊中提出绘图要求。"
+                HandoffDrawing.NO_TOOLS -> "本轮模型未启用工具。需要绘图时，请用户为你选择能调用工具的模型。"
+                HandoffDrawing.DENIED -> "你的好友设置不允许生成图片。需要绘图时，先说明这项限制。"
+                HandoffDrawing.NO_SERVICE -> "你所在的设备没有可用的绘图服务。需要绘图时，请用户核对这台设备的服务配置和授权。"
+            }
+            append('\n').append(delivery)
+        }
 
         append("\n\n[IDENTITY · 你的身份]\n名称：").append(profile.name)
         if (profile.identity.isNotBlank()) append('\n').append(profile.identity)

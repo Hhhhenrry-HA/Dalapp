@@ -17,7 +17,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -64,13 +63,22 @@ private fun qualifiedToolName(prefix: String, id: String, name: String, remote: 
 /** Both transports expose the same service-supplied schema and receipt. */
 fun mcpDescriptors(id: String, name: String, tools: JsonArray, prefix: String = MCP_HTTP_PREFIX): List<McpToolDescriptor> {
     val names = mutableSetOf<String>()
-    return tools.map { item ->
+    // A short remote name can expand into a much larger qualified name and repeated service label.
+    // Bound the complete HTTP catalog as well as the decoded response. Never hide an arbitrary tail.
+    var bytes = 2L // JSON array brackets
+    return tools.mapIndexed { index, item ->
         val obj = item.jsonObject
         val remote = obj["name"]?.jsonPrimitive?.takeIf { it.isString }?.content.orEmpty()
         require(McpEndpoint.validName(remote) && names.add(remote))
         val description = obj["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        McpToolDescriptor(id, name, remote, qualifiedToolName(prefix, id, name, remote), "[MCP:$name] $description".trim(),
+        val descriptor = McpToolDescriptor(id, name, remote, qualifiedToolName(prefix, id, name, remote), "[MCP:$name] $description".trim(),
             obj["inputSchema"]?.jsonObject ?: buildJsonObject { put("type", "object") })
+        if (prefix == MCP_HTTP_PREFIX) {
+            bytes += AgentJson.encodeToString(ToolDefinition.serializer(), descriptor.definition()).encodeToByteArray().size
+            if (index != 0) bytes++
+            if (bytes > MAX_RESPONSE) throw McpFailure("MCP 工具目录过大，请减少服务返回的工具或缩短工具说明。")
+        }
+        descriptor
     }
 }
 
@@ -95,6 +103,46 @@ fun mcpReceipt(server: String, remoteName: String, result: JsonObject): ToolExec
     )
 }
 
+private fun deniedMcp() = ToolExecutionResult(ToolOutcomeStatus.FAILED, """{"ok":false}""")
+
+/** Context estimates can reuse definitions, never the session or the right to call it. */
+fun ToolDefinition.mcpEstimate(): AgentTool = object : AgentTool {
+    override val definition = this@mcpEstimate
+    override suspend fun execute(arguments: JsonObject) = deniedMcp()
+}
+
+class McpHttpCatalog internal constructor(
+    val server: McpServerConfig,
+    val descriptors: List<McpToolDescriptor>,
+    private val call: suspend (String, JsonObject) -> ToolExecutionResult,
+) {
+    fun agentTools(current: suspend () -> Boolean): List<AgentTool> = descriptors.map { descriptor ->
+        object : AgentTool {
+            override val definition = descriptor.definition()
+            override suspend fun prepare(arguments: JsonObject): PreparedTool {
+                val target = buildJsonObject {
+                    put("server", server.name)
+                    put("host", checkNotNull(McpEndpoint.host(server.url)))
+                    put("tool", descriptor.remoteName)
+                }
+                return PreparedTool(target) {
+                    try { call(descriptor.remoteName, arguments) }
+                    catch (cancel: CancellationException) { throw cancel }
+                    catch (_: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        ToolExecutionResult(ToolOutcomeStatus.UNCONFIRMED, """{"ok":false,"status":"unconfirmed"}""")
+                    }
+                }.beforeDispatch(deniedMcp()) {
+                    currentCoroutineContext().ensureActive()
+                    server.enabled && descriptor.serverId == server.id && current()
+                }
+            }
+
+            override suspend fun execute(arguments: JsonObject) = prepare(arguments).invoke()
+        }
+    }
+}
+
 /** Streamable HTTP, including text/event-stream responses to POST. No legacy GET endpoint discovery. */
 class McpHttpClient(
     httpClient: OkHttpClient = com.henry.dalapp.network.NetworkRoute.httpBuilder()
@@ -105,57 +153,17 @@ class McpHttpClient(
         .retryOnConnectionFailure(false).build()
     private val ids = AtomicInteger(1)
     private class Session(val server: McpServerConfig, var token: String? = null, var version: String? = null)
-    private val sessions = ConcurrentHashMap<String, Session>()
 
-    fun forget(id: String) { sessions.remove(id) }
-
-    suspend fun discoverTools(server: McpServerConfig, retain: Boolean = true): List<McpToolDescriptor> = mcpOperation {
-        val session = start(server)
-        val result = post(session, "tools/list", buildJsonObject {})
-        val tools = mcpDescriptors(server.id, server.name, result.getValue("tools").jsonArray)
-        if (retain) sessions[server.id] = session
-        tools
-    }
-
-    suspend fun callTool(server: McpServerConfig, remoteName: String, arguments: JsonObject): ToolExecutionResult = mcpOperation {
-        val session = sessions[server.id]?.takeIf { it.server == server } ?: start(server)
-        val result = post(session, "tools/call", buildJsonObject {
-            put("name", remoteName)
-            put("arguments", arguments)
-        })
-        mcpReceipt(server.name, remoteName, result)
-    }
-
-    /** Prepare only a public target. Each host revalidates the live grant after any approval wait. */
-    fun toAgentTool(server: McpServerConfig, descriptor: McpToolDescriptor, admit: suspend () -> Boolean): AgentTool = object : AgentTool {
-        override val definition = descriptor.definition()
-        override suspend fun prepare(arguments: JsonObject): PreparedTool {
-            val target = buildJsonObject {
-                put("server", server.name)
-                put("host", checkNotNull(McpEndpoint.host(server.url)))
-                put("tool", descriptor.remoteName)
-            }
-            return PreparedTool(target) { execute(arguments) }
-        }
-
-        override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-            currentCoroutineContext().ensureActive()
-            if (server.id != descriptor.serverId || !server.enabled || !admit()) {
-                return ToolExecutionResult(ToolOutcomeStatus.FAILED, """{"ok":false}""")
-            }
-            return try { callTool(server, descriptor.remoteName, arguments) }
-            catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) {
-                currentCoroutineContext().ensureActive()
-                ToolExecutionResult(ToolOutcomeStatus.UNCONFIRMED, """{"ok":false,"status":"unconfirmed"}""")
-            }
-        }
-    }
-
-    private suspend fun start(server: McpServerConfig): Session {
+    /** The directory and its transport session have one lifetime. Even a concurrent probe of the
+     * same ID cannot replace the credentials or session used by an approved tool. */
+    suspend fun discoverTools(server: McpServerConfig, current: suspend () -> Boolean = { true }): McpHttpCatalog = mcpOperation {
         if (!McpEndpoint.valid(server)) throw McpFailure("请检查 MCP 服务地址和请求头")
         val session = Session(server.copy(headers = server.headers.toMap()))
-        val initialized = post(session, "initialize", buildJsonObject {
+        suspend fun discover(method: String, params: JsonObject?): JsonObject {
+            if (!current()) throw McpFailure("服务已更改，请重新连接")
+            return post(session, method, params)
+        }
+        val initialized = discover("initialize", buildJsonObject {
             put("protocolVersion", "2025-03-26")
             putJsonObject("capabilities") {}
             putJsonObject("clientInfo") { put("name", "Dalapp"); put("version", "0.2.0") }
@@ -163,8 +171,17 @@ class McpHttpClient(
         session.version = initialized["protocolVersion"]?.jsonPrimitive?.contentOrNull
             ?.takeIf { it in setOf("2025-03-26", "2025-06-18", "2025-11-25") }
             ?: throw McpFailure("服务未确认支持的 MCP 协议版本，请检查端点")
-        post(session, "notifications/initialized", null)
-        return session
+        discover("notifications/initialized", null)
+        val result = discover("tools/list", buildJsonObject {})
+        val descriptors = mcpDescriptors(server.id, server.name, result.getValue("tools").jsonArray)
+        if (!current()) throw McpFailure("服务已更改，请重新连接")
+        McpHttpCatalog(session.server, descriptors) { remote, arguments ->
+            val response = post(session, "tools/call", buildJsonObject {
+                put("name", remote)
+                put("arguments", arguments)
+            })
+            mcpReceipt(server.name, remote, response)
+        }
     }
 
     private suspend fun post(session: Session, method: String, params: JsonObject?): JsonObject {
@@ -175,11 +192,12 @@ class McpHttpClient(
             if (id != null) put("id", id)
             if (params != null) put("params", params)
         }.toString()
-        val builder = Request.Builder().url(session.server.url).post(body.toRequestBody(MCP_JSON_MEDIA))
+        val builder = Request.Builder().url(session.server.url).post(OneShotRequestBody(body.toRequestBody(MCP_JSON_MEDIA)))
             .header("Accept", "application/json, text/event-stream")
         session.token?.let { builder.header("Mcp-Session-Id", it) }
         session.version?.let { builder.header("MCP-Protocol-Version", it) }
         for ((key, value) in session.server.headers) builder.header(key, value)
+        currentCoroutineContext().ensureActive()
         val call = httpClient.newCall(builder.build())
         return suspendCancellableCoroutine { pending ->
             pending.invokeOnCancellation { call.cancel() }

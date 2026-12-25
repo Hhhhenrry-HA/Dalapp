@@ -16,6 +16,7 @@ android {
         minSdk = 26
     }
 
+    sourceSets.getByName("test").kotlin.srcDir(rootProject.file("core/runtime/src/parityTest/kotlin"))
     testOptions {
         unitTests.isIncludeAndroidResources = true
     }

@@ -225,7 +225,7 @@ class CommandSessionTest {
                         }, onEvent = { events += it })
                 }.exceptionOrNull()
                 assertTrue(failure is IncompleteToolWork && failure.unconfirmed)
-                assertEquals(if (delivery in calls) 1 else 2, rounds)
+                assertEquals(1, rounds) // No further model call after an unknown outcome, even without a delivery tool.
                 assertEquals(1, events.filterIsInstance<AgentRunEvent.AssistantCommitted>().size)
                 assertTrue(events.none { it is AgentRunEvent.WorkFinished })
                 val receipts = events.filterIsInstance<AgentRunEvent.ToolFinished>().map { it.message }

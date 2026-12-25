@@ -23,9 +23,9 @@ internal fun assistantRequestLane(action: String): Lane = when (action) {
     com.henry.dalapp.host.HOST_GROUP_REPLICA_BEGIN, com.henry.dalapp.host.HOST_GROUP_REPLICA_PAGE,
     com.henry.dalapp.host.HOST_GROUP_REPLICA_COMMIT, com.henry.dalapp.host.HOST_GROUP_COMPACT,
     com.henry.dalapp.host.HOST_GROUP_ATTACHMENT,
-    "deleteTask", "cancelContinuations", "groupSend", "groupDelete", "upload", HOST_WORKSPACE_WRITE,
+    "deleteTask", com.henry.dalapp.host.RUN_TASK_NOW, "cancelContinuations", "groupSend", "groupDelete", "upload", HOST_WORKSPACE_WRITE,
     HOST_PRIVATE_MEMORY_WRITE, HOST_COMPACT_ACTION, HostHistoryActions.DELETE, HostHistoryActions.CLEAR, HostHistoryActions.RESUBMIT,
     HostPortraitActions.STAGE, HostPortraitActions.DISCARD, HostPortraitActions.SAVE,
-    HostHistoryActions.REGENERATE -> Lane.RPC
+    HostHistoryActions.REGENERATE, HostHistoryActions.CONTINUE -> Lane.RPC
     else -> throw IllegalArgumentException("Not an assistant request")
 }

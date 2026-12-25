@@ -1,7 +1,5 @@
 package com.henry.dalapp.ui.components
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
@@ -46,7 +44,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -157,21 +154,6 @@ internal fun settleImageTransform(scale: Float, offset: Offset): Pair<Float, Off
 internal fun isGifMedia(name: String, mimeType: String): Boolean =
     mimeType.equals("image/gif", ignoreCase = true) || name.endsWith(".gif", ignoreCase = true)
 
-/** 按目标边长下采样解码本地图片；文件缺失或损坏时返回 null。 */
-internal suspend fun decodeThumbnail(path: String, maxPx: Int): ImageBitmap? = withContext(Dispatchers.IO) {
-    if (path.isBlank()) return@withContext null
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
-    var sample = 1
-    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxPx) sample *= 2
-    val opts = BitmapFactory.Options().apply {
-        inSampleSize = sample
-        inPreferredConfig = Bitmap.Config.ARGB_8888
-    }
-    BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
-}
-
 private sealed interface DecodedFullImage {
     val width: Int
     val height: Int
@@ -186,11 +168,12 @@ private sealed interface DecodedFullImage {
 
 private suspend fun decodeFullImage(file: File, name: String, mimeType: String, maxPx: Int = 2048): DecodedFullImage? =
     withContext(Dispatchers.IO) {
-        if (!file.isFile || !file.canRead()) return@withContext null
+        if (!file.isFile || !file.canRead() || file.length() !in 1..FileDelivery.MAX_BYTES) return@withContext null
         if (isGifMedia(name, mimeType) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val animated = runCatching {
                 val source = ImageDecoder.createSource(file)
                 ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
+                    requireNotNull(imageSample(info.size.width, info.size.height, maxPx))
                     val maxSide = maxOf(info.size.width, info.size.height)
                     if (maxSide > maxPx) {
                         val factor = maxPx.toFloat() / maxSide.toFloat()
@@ -209,7 +192,13 @@ private suspend fun decodeFullImage(file: File, name: String, mimeType: String, 
                 )
             }
         }
-        decodeThumbnail(file.absolutePath, maxPx)?.let { DecodedFullImage.Static(it) }
+        try {
+            decodeDeliveryImage(file, maxPx = maxPx)?.let { DecodedFullImage.Static(it.bitmap) }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            null
+        }
     }
 
 @Composable

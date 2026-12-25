@@ -65,6 +65,9 @@ class GroupTurnTest {
         assertTrue(runCatching { GroupTurn(input.copy(memberId = server.id)) }.isFailure)
         val answer = AgentMessage(role = MessageRole.ASSISTANT, content = "@Sam")
         assertEquals(GroupOutput(answer.content, emptyList(), trigger.id), GroupTurn(input).result(listOf(answer)))
+        for (draft in listOf(answer.copy(isStreaming = true), answer.copy(isError = true), answer.copy(privateToTurn = true))) {
+            assertTrue(runCatching { GroupTurn(input).result(listOf(draft)) }.isFailure)
+        }
     }
 
     @Test fun structuredMentionRejectsNamesSelfAndUnknownIds() = runTest {
@@ -121,6 +124,31 @@ class GroupTurnTest {
                     toolStatus = ToolOutcomeStatus.SUCCEEDED), AgentMessage(role = MessageRole.ASSISTANT, content = "Which version?"))
             assertEquals(GroupOutput("Which version?", emptyList(), trigger.id), GroupTurn(input).result(rows))
             assertEquals(null, recoveredGroupOutput(rows))
+        }
+    }
+
+    @Test fun recoveryScopesProductsToTheQuestionAndHonorsAnOrderedReplyBeforeTerminalNotices() {
+        val image = MessageAttachment(name = "new.png", mimeType = "image/png", localPath = "/local/new", kind = AttachmentKind.IMAGE)
+        val draw = AgentMessage(role = MessageRole.TOOL, toolName = IMAGE_GENERATE_TOOL_NAME,
+            toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(image))
+        val voice = MessageAttachment(name = "voice.mp3", mimeType = "audio/mpeg", localPath = "/local/audio", transcript = "Hi")
+        val reply = AgentMessage(role = MessageRole.ASSISTANT, content = "draft", attachments = listOf(voice),
+            expression = ReplyLayout(listOf(ReplyPart(ReplyKind.TEXT, 5), ReplyPart(ReplyKind.VOICE))))
+        val ended = AgentMessage(role = MessageRole.NOTICE, isError = true)
+        val turn = GroupTurn(input)
+        val other = trigger.copy(id = java.util.UUID.randomUUID().toString())
+        val next = GroupTurn(GroupInput(thread.copy(events = thread.events + other), phone.id, other.id))
+        val work = listOf(GroupWork(other.id, listOf(turn.question, draw, next.question, reply, ended)))
+        assertEquals(GroupOutput("", emptyList(), trigger.id, listOf(image)), turn.recoverMedia(work))
+        assertEquals(GroupOutput("", emptyList(), other.id, listOf(voice)), next.recoverMedia(work))
+        assertEquals(GroupOutput("", emptyList(), attachments = listOf(voice)), recoveredGroupOutput(listOf(draw, reply, ended)))
+        val failed = reply.copy(attachments = emptyList(), expression = ReplyLayout(listOf(ReplyPart(ReplyKind.VOICE_FAILED, 5))))
+        assertNull(recoveredGroupOutput(listOf(draw, failed, ended)))
+        for (invalid in listOf(draw.copy(privateToTurn = true), draw.copy(isError = true), draw.copy(isStreaming = true),
+            draw.copy(toolStatus = ToolOutcomeStatus.UNCONFIRMED), draw.copy(toolName = READ_IMAGE_TOOL_NAME),
+            draw.copy(attachments = listOf(image.copy(awaitingReview = true))), reply.copy(isStreaming = true),
+            reply.copy(expression = null))) {
+            assertNull(recoveredGroupOutput(listOf(draw, next.question, invalid, ended)))
         }
     }
 

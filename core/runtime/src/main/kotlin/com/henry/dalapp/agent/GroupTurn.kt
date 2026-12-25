@@ -198,6 +198,7 @@ class GroupTurn private constructor(
         // Never publish workspace previews, reference images or attachments from private tools.
         val media = recoveredGroupOutput(produced)?.attachments.orEmpty()
         val final = produced.lastOrNull()
+        if (final?.role == MessageRole.ASSISTANT) check(!final.isStreaming && !final.isError && !final.privateToTurn)
         if (final?.hasExpression == true) {
             check(final.validExpression() && media == final.attachments)
             return checkNotNull(outgoing).copy(text = final.content, attachments = media, expression = final.expression)
@@ -219,12 +220,14 @@ fun AgentMessage.groupProgress(): GroupProgress? =
 internal fun AgentMessage.forGroupReplay() = if (toolName == IMAGE_GENERATE_TOOL_NAME && attachments.isNotEmpty())
     copy(optionalImages = true) else this
 
+/** The same committed products feed normal publication, recovery and the download allow-list. */
 fun recoveredGroupOutput(records: List<AgentMessage>): GroupOutput? {
-    // An ordered final reply owns its complete file set, even if all its media slots failed.
-    if (records.latestTaskPlan()?.let { it.needsReview || it.handedBack } == true) return null
-    val final = records.lastOrNull()
+    val turn = records.subList(records.indexOfLast { it.startsModelTurn } + 1, records.size)
+    if (turn.latestTaskPlan()?.let { it.needsReview || it.handedBack } == true) return null
+    // Terminal notices and checkpoints do not change which reply owns the complete file set.
+    val final = turn.lastOrNull { it.role == MessageRole.ASSISTANT || it.role == MessageRole.TOOL }
     val media = if (final?.hasExpression == true) final.groupMedia()
-        else records.flatMap { it.groupMedia() }.distinctBy { it.id }
+        else turn.filter { it.role == MessageRole.TOOL }.flatMap { it.groupMedia() }.distinctBy { it.id }
     return if (media.isEmpty()) null else GroupOutput("", emptyList(), attachments = media)
 }
 
@@ -236,12 +239,12 @@ fun MessageAttachment.isGroupFileSnapshot(): Boolean = kind == AttachmentKind.BI
     transcript.isEmpty() && sizeBytes in 1..MessageAttachment.MAX_BYTES && WorkspacePath.deliverySegments(name)?.size == 1
 
 fun AgentMessage.groupMedia(): List<MessageAttachment> {
-    if (isError || isStreaming || privateToTurn || attachments.any { it.awaitingReview }) return emptyList()
+    if (isError || isStreaming || privateToTurn || delegationSource != null || attachments.any { it.awaitingReview }) return emptyList()
     if (hasExpression) return if (validExpression()) attachments else emptyList()
     if (role != MessageRole.TOOL || toolStatus != ToolOutcomeStatus.SUCCEEDED) return emptyList()
     return when (toolName) {
-        IMAGE_GENERATE_TOOL_NAME -> attachments.filter { it.kind == AttachmentKind.IMAGE }
-        GENERATE_SPEECH_TOOL -> attachments.filter { it.kind == AttachmentKind.BINARY && it.transcript.isNotBlank() }
+        IMAGE_GENERATE_TOOL_NAME -> attachments.filter { it.kind == AttachmentKind.IMAGE && it.transcript.isEmpty() }
+        GENERATE_SPEECH_TOOL -> attachments.filter { it.isSpokenMessage() }
         PRESENT_TOOL_NAME -> listOfNotNull(attachments.singleOrNull()?.takeIf { it.isGroupFileSnapshot() })
         else -> emptyList()
     }

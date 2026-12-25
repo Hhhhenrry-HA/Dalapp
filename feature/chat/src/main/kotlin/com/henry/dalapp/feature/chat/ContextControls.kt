@@ -24,7 +24,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Compress
-import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.AlertDialog
@@ -555,29 +554,19 @@ private fun ContextHint(text: String) {
 @Composable
 internal fun CheckpointDividerCard(message: AgentMessage) {
     val record = message.compaction
-    val failed = record?.error != null
-    val skipped = record?.skipped == true
-    val label = when {
-        failed -> stringResource(R.string.context_row_failed)
-        skipped -> stringResource(R.string.context_row_skipped)
-        else -> stringResource(R.string.context_row_completed)
-    }
-    val showMeasuredUsage = record != null && !record.restored && !failed && !skipped
-    val canExpand = !failed && !skipped && message.content.isNotBlank()
+    if (record != null && !record.applied) return
+    val canExpand = message.content.isNotBlank()
     var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
     val stateLabel = if (canExpand) stringResource(if (expanded) R.string.context_row_expanded else R.string.context_row_collapsed) else null
     val body: @Composable () -> Unit = {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(if (failed) Icons.Rounded.ErrorOutline else Icons.Rounded.Compress, contentDescription = null, modifier = Modifier.size(18.dp))
-                Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                Icon(Icons.Rounded.Compress, contentDescription = null, modifier = Modifier.size(18.dp))
+                Text(stringResource(R.string.context_row_completed), modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
                 if (canExpand) Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                     contentDescription = null, modifier = Modifier.size(18.dp))
             }
-            record?.error?.takeIf { it.isNotBlank() }?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall)
-            }
-            if (record != null && showMeasuredUsage) {
+            if (record != null && !record.restored) {
                 ContextHint(stringResource(R.string.context_row_usage, number(record.before), number(record.after)))
             }
             AnimatedVisibility(visible = canExpand && expanded) {
@@ -588,16 +577,8 @@ internal fun CheckpointDividerCard(message: AgentMessage) {
         }
     }
     val modifier = Modifier.fillMaxWidth().heightIn(min = DalappSpacing.TouchTarget)
-    val color = when {
-        failed -> MaterialTheme.colorScheme.errorContainer
-        skipped -> MaterialTheme.colorScheme.surfaceContainer
-        else -> MaterialTheme.colorScheme.tertiaryContainer
-    }
-    val contentColor = when {
-        failed -> MaterialTheme.colorScheme.onErrorContainer
-        skipped -> MaterialTheme.colorScheme.onSurface
-        else -> MaterialTheme.colorScheme.onTertiaryContainer
-    }
+    val color = MaterialTheme.colorScheme.tertiaryContainer
+    val contentColor = MaterialTheme.colorScheme.onTertiaryContainer
     val shape = RoundedCornerShape(14.dp)
     if (canExpand) {
         Surface(onClick = { expanded = !expanded }, shape = shape, color = color, contentColor = contentColor,

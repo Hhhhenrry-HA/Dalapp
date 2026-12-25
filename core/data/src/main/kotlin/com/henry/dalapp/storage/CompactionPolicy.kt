@@ -24,6 +24,15 @@ fun AppSettings.selectedCompactionPreset(profiles: Collection<ProviderProfile>) 
 fun AppSettings.summaryPreset(main: ModelPreset, profiles: Collection<ProviderProfile>): ModelPreset? =
     if (compactionPresetId == null) main else selectedCompactionPreset(profiles)
 
+/** Short-lived confirmation for a manual cut, never persisted. Re-selecting a threshold or
+ * summary model affects future admissions; losing either admitted provider invalidates this one. */
+class ManualCompaction(val main: ModelPreset, val summary: ModelPreset, private val followChat: Boolean) {
+    fun authorized(profiles: Collection<ProviderProfile>): Boolean {
+        val available = profiles.selectedPreset(main.id)?.copy(reasoningLevel = main.reasoningLevel)
+        return available == main && (if (followChat) main else profiles.selectedPreset(summary.id)) == summary
+    }
+}
+
 val AppSettings.compactionPolicy get() = HostCompaction(autoCompactPercent, compactionPresetId)
 
 internal fun HostCompaction.digest() = contentDigest(HostWire.json.encodeToString(this))

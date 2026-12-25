@@ -131,6 +131,7 @@ fun <T> delegationTools(
         override val definition = ToolDefinition(DELEGATE_TASK_TOOL,
             "Assign one independent part of the request to another assistant so you can continue while they work. Their separate task session receives your name, title and task; include necessary context, constraints and the deliverable. " +
                 "They work with their own memory, tools and approvals, and cannot see your conversation. A queued receipt gives ok, id, targetId, targetName, title, status and $RESUME_ON_COMPLETION, not a result. " +
+                "For artwork, describe the image in the task. If the recipient can generate images, the user can open the returned originals on the handoff card. " +
                 "Send independent handoffs together and finish this turn without polling. A failure returns ok=false and error; duplicate_handoff means this dispatch was already attempted.",
             schema("targetId" to "Assistant id from $LIST_ASSISTANTS_TOOL.", "title" to "Short activity label on one line, up to $MAX_TITLE characters.",
                 "task" to "Self-contained instruction, up to $MAX_TASK characters. Share only what the task requires.", delegation = true), readOnly = false)
@@ -172,7 +173,8 @@ fun <T> delegationTools(
         override val definition = ToolDefinition(DELEGATION_STATUS_TOOL,
             "Check your own handoff for progress or retrieve a missing or truncated result by id. " +
                 "Status is queued, running, approval, succeeded, failed, interrupted or stopped. " +
-                "Succeeded means a reply was returned, not that every requested action succeeded. Check detail (up to $MAX_DELEGATION_DETAIL characters) for the answer or issue.",
+                "Returns ok, id, targetId, targetName, title, status and optional detail (up to $MAX_DELEGATION_DETAIL characters). " +
+                "Succeeded describes the handoff, not every requested action. An image-only result can have no detail; the status receipt contains no pixels. On failure, check error.",
             schema("id" to "Handoff id from the $DELEGATE_TASK_TOOL receipt."))
         override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
             val id = arguments.argument("id") ?: return failure("missing_id")

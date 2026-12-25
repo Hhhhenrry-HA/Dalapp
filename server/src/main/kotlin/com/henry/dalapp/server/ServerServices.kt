@@ -43,6 +43,7 @@ internal class ServerServices {
                 val profile = store.currentProfile(owner)
                 latest.serverId == config.serverId && profile != null && profile.expression == assistant.expression && profile.mode == assistant.mode &&
                     (!draws || latest.services[imageKey] == config.services[imageKey] &&
+                        (run.issuer.isEmpty() || store.canReturnHandoffImages(owner, run)) &&
                         (guests as? ServerRunApprovals)?.guestConsentCurrent() != false) &&
                     (!speaks || latest.services[speechKey] == config.services[speechKey])
             },
@@ -64,24 +65,29 @@ internal class ServerServices {
     }
 
     fun tools(config: ServerConfig, owner: String, run: HostRun, store: ServerStore,
-              references: List<MessageAttachment>): List<AgentTool> = buildList {
+              references: (() -> List<MessageAttachment>)?): List<AgentTool> = buildList {
         fun grant(kind: HostServiceKind) = config.services[kind.wireId]?.item
-        if (grant(HostServiceKind.WEB)?.web == true) addAll(pages.createTools { WebSearchConfig() })
-        grant(HostServiceKind.SEARCH)?.search?.let { search ->
-            addAll(searches.createTools(allowPages = false) { search })
+        fun current(kind: HostServiceKind): Boolean {
+            val latest = store.config()
+            return latest.serverId == config.serverId && latest.services[kind.wireId] == config.services[kind.wireId]
         }
-        // Handoffs return a text result; groups publish generated media with the final answer.
-        if (run.issuer.isNotEmpty()) return@buildList
+        if (grant(HostServiceKind.WEB)?.web == true) addAll(pages.createTools(WebSearchConfig(),
+            pagesCurrent = { current(HostServiceKind.WEB) }))
+        grant(HostServiceKind.SEARCH)?.search?.let { search ->
+            addAll(searches.createTools(search, allowPages = false,
+                currentSearch = { search.takeIf { current(HostServiceKind.SEARCH) } }))
+        }
         grant(HostServiceKind.SPEECH)?.speech?.takeIf { it.canGenerateVoice }?.let { speech ->
             add(SpeechTool(speech, { speech }) { name, mime, bytes, text ->
                 store.saveGeneratedMedia(owner, run.id, name, mime, bytes, text)
             })
         }
-        grant(HostServiceKind.IMAGE)?.image?.let { image ->
+        grant(HostServiceKind.IMAGE)?.image?.takeIf(::canDraw)?.let { image ->
             val client = imageClient(store, owner, run)
-            add(client.createTool({ image }) {
-                references.map { it.withMediaSource(store, owner, run.id.takeIf { run.isGroup }.orEmpty()) }
-            })
+            val inputs = references?.let { read ->
+                { read().map { it.withMediaSource(store, owner, run.id.takeIf { run.isGroup }.orEmpty()) } }
+            }
+            add(client.createTool({ image }, conversationImagesProvider = inputs))
         }
     }
 }

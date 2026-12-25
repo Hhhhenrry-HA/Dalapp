@@ -33,8 +33,11 @@ private suspend fun TaskController.change(action: ScheduleAction, original: Sche
 } catch (_: TaskQueueUnavailable) {
     throw ScheduleRejected(ScheduleIssue.SCHEDULING_UNAVAILABLE_NOT_SAVED)
 } catch (e: TaskTargetUnavailable) {
-    throw ScheduleRejected(if (e.issue == TaskTargetIssue.ASSISTANT_MISSING) ScheduleIssue.TASK_CHANGED_OR_MISSING
-        else ScheduleIssue.WORKSPACE_UNAVAILABLE)
+    throw ScheduleRejected(when (e.issue) {
+        TaskTargetIssue.ASSISTANT_MISSING -> ScheduleIssue.TASK_CHANGED_OR_MISSING
+        TaskTargetIssue.APPROVAL_CHANGED -> ScheduleIssue.APPROVAL_CHANGED
+        TaskTargetIssue.DEVICE_MISSING, TaskTargetIssue.DEVICE_NOT_AUTHORIZED -> ScheduleIssue.WORKSPACE_UNAVAILABLE
+    })
 } catch (_: IllegalArgumentException) {
     throw ScheduleRejected(ScheduleIssue.INVALID_OR_EXPIRED_SCHEDULE)
 } catch (_: IllegalStateException) {

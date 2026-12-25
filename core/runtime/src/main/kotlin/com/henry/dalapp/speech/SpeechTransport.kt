@@ -1,6 +1,7 @@
 package com.henry.dalapp.speech
 
 import com.henry.dalapp.agent.ApiHttpRisk
+import com.henry.dalapp.agent.MediaDispatch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -161,6 +162,8 @@ class SpeechTransport(client: OkHttpClient = com.henry.dalapp.network.NetworkRou
         suspendCancellableCoroutine { continuation ->
             val call = (if (request.url.isHttps) http else loopbackHttp).newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
+            if (!continuation.isActive) return@suspendCancellableCoroutine
+            if (audioType != null) continuation.context[MediaDispatch]?.submit()
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     continuation.resumeWithException(SpeechException(SpeechError.NETWORK))

@@ -5,7 +5,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -35,7 +34,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -458,16 +456,8 @@ private sealed interface FilePreview {
     data object External : FilePreview
 }
 
-private fun readPreview(file: DeliveredFile): FilePreview {
-    if (file.mimeType in setOf("image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp")) {
-        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.file.path, options)
-        val side = maxOf(options.outWidth, options.outHeight)
-        if (side !in 1..32768 || minOf(options.outWidth, options.outHeight) <= 0) return FilePreview.External
-        val sample = Integer.highestOneBit((side / 1280).coerceAtLeast(1))
-        val bitmap = BitmapFactory.decodeFile(file.file.path, BitmapFactory.Options().apply { inSampleSize = sample })
-        return bitmap?.let { FilePreview.Image(it.asImageBitmap()) } ?: FilePreview.External
-    }
+private suspend fun readPreview(file: DeliveredFile): FilePreview {
+    decodeDeliveryImage(file.file, maxPx = 1280)?.let { return FilePreview.Image(it.bitmap) }
     if (isInlineTextPreview(file.mimeType, file.file.length())) {
         val text = runCatching { Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(file.file.readBytes())).toString() }.getOrNull()
         if (text != null && '\u0000' !in text) return FilePreview.Text(text)

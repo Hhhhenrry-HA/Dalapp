@@ -446,7 +446,7 @@ private fun GroupTranscript(
                                 if (isOwner) SelectionContainer { Text(event.text) } else MarkdownText(event.text)
                             }
                             ChatAttachments(event.attachments, alignEnd = isOwner, showFileActions = true,
-                                received = !isOwner, preferredFriendPhotoTarget = sender?.id)
+                                received = !isOwner, preferredFriendPhotoTarget = sender?.id, publicGroupFiles = !isOwner)
                         }
                     }
                     if (isOwner) {

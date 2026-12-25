@@ -22,9 +22,18 @@ import kotlinx.coroutines.flow.map
 private const val ATTACHMENT_CLEANUP_VERSION = 13
 private const val CONVERSATION_NOTICE_VERSION = 14
 private const val INBOX_STORAGE_VERSION = 15
-internal const val DATABASE_VERSION = 16
+private const val FRIEND_EXPRESSION_VERSION = 16
+internal const val DATABASE_VERSION = 17
 
-internal val ADD_FRIEND_EXPRESSION: Migration = object : Migration(INBOX_STORAGE_VERSION, DATABASE_VERSION) {
+internal val ADD_REPLY_RECOVERY: Migration = object : Migration(FRIEND_EXPRESSION_VERSION, DATABASE_VERSION) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE messages ADD COLUMN recoveryJson TEXT DEFAULT NULL")
+        db.execSQL("ALTER TABLE messages ADD COLUMN requiresReview INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE reply_versions ADD COLUMN baseTailId TEXT DEFAULT NULL")
+    }
+}
+
+internal val ADD_FRIEND_EXPRESSION: Migration = object : Migration(INBOX_STORAGE_VERSION, FRIEND_EXPRESSION_VERSION) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE local_assistants ADD COLUMN expressionJson TEXT DEFAULT NULL")
         db.execSQL("ALTER TABLE messages ADD COLUMN expressionJson TEXT DEFAULT NULL")
@@ -193,6 +202,12 @@ interface ConversationDao {
 
     @Query("UPDATE messages SET content=:body WHERE conversationId=:owner AND id=:id AND role='NOTICE'")
     suspend fun redactContinuation(owner: String, id: String, body: String)
+
+    @Query("UPDATE messages SET recoveryJson=NULL WHERE conversationId=:owner AND id IN (:ids)")
+    suspend fun clearReplyRecovery(owner: String, ids: List<String>)
+
+    @Query("UPDATE messages SET content=:text, translation=NULL WHERE conversationId=:owner AND id=:question AND role='USER'")
+    suspend fun updateQuestionText(owner: String, question: String, text: String): Int
 
     @Query("UPDATE messages SET translation = :translation WHERE id = :messageId")
     suspend fun updateTranslation(messageId: String, translation: String?)
@@ -399,7 +414,8 @@ abstract class DalappDatabase : RoomDatabase() {
     companion object {
         internal fun build(context: Context, services: ServiceDatabase): DalappDatabase = Room.databaseBuilder(
             context.applicationContext, DalappDatabase::class.java, "dalapp.db",
-        ).addMigrations(SplitServices(services), ADD_ATTACHMENT_CLEANUP, ADD_CONVERSATION_NOTICE, ADD_INBOX_STORAGE, ADD_FRIEND_EXPRESSION)
+        ).addMigrations(SplitServices(services), ADD_ATTACHMENT_CLEANUP, ADD_CONVERSATION_NOTICE, ADD_INBOX_STORAGE,
+            ADD_FRIEND_EXPRESSION, ADD_REPLY_RECOVERY)
             // Only the incompatible pre-assistant-grants schema may reset, after its services are safe.
             .openHelperFactory(legacyServiceTransfer(services))
             .fallbackToDestructiveMigrationFrom(true, LEGACY_RESET_VERSION)

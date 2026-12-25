@@ -7,7 +7,40 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.UUID
 
+/** An unattended continuation is a new admission. A display rename changes the next prompt,
+ * not the authority to continue. The host still checks the original receipts and live grants. */
+data class ContinuationIdentity private constructor(
+    private val profile: ResidentProfile,
+    private val model: String,
+    private val reasoning: ReasoningLevel,
+    private val approval: ApprovalMode,
+    private val summary: String?,
+) {
+    override fun toString() = "ContinuationIdentity(redacted)"
+
+    companion object {
+        fun of(profile: ResidentProfile, model: ModelPreset, approval: ApprovalMode, summary: ModelPreset?) =
+            ContinuationIdentity(profile.copy(name = ""), model.id, model.reasoningLevel, approval, summary?.id)
+    }
+}
+
+/** Derived from the current recipient's actual offer, never stored or accepted as a grant. */
+enum class HandoffDrawing { NEW_IMAGES, NO_CHANNEL, NO_TOOLS, DENIED, NO_SERVICE }
+
 private const val PREVIEW = 2_000
+
+/** Only this turn's released image-generation receipts can contribute to a handoff. */
+fun generatedHandoffImages(produced: List<AgentMessage>): List<MessageAttachment> {
+    val turn = produced.subList(produced.indexOfLast { it.startsModelTurn } + 1, produced.size)
+    if (turn.latestTaskPlan()?.let { it.needsReview || it.handedBack } == true) return emptyList()
+    val receipts = ToolReceipts(turn)
+    return turn.asSequence().filter { it.role == MessageRole.ASSISTANT && !it.isError && !it.isStreaming && !it.privateToTurn }
+        .flatMap { batch -> batch.toolCalls.asSequence().filter { it.name == IMAGE_GENERATE_TOOL_NAME }
+            .mapNotNull { receipts[batch.id][it.id] } }
+        .filter { it.toolName == IMAGE_GENERATE_TOOL_NAME && it.isGeneratedProduct() }
+        .filterNot { row -> row.attachments.any { it.awaitingReview } }
+        .flatMap { it.attachments }.filter { it.kind == AttachmentKind.IMAGE }.distinctBy { it.id }.toList()
+}
 private fun String.excerpt(limit: Int) = take(limit).dropLastWhile { it.isHighSurrogate() }
 
 /** The receipt id is the delivery key. This record never changes when another handoff arrives. */

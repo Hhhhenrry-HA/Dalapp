@@ -5,11 +5,6 @@ import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.env.isConfirmedStoppedOutput
 import kotlinx.coroutines.flow.Flow
 
-enum class RunStatus { RUNNING, APPROVAL, CONTINUING, SUCCEEDED, QUIET, FAILED, INTERRUPTED, STOPPED;
-    val executing get() = this == RUNNING || this == APPROVAL
-    val active get() = executing || this == CONTINUING
-}
-
 /** A terminal receipt may cross a window even when the command did not succeed. */
 fun AgentMessage.canResumeTask(): Boolean = when (toolStatus) {
     ToolOutcomeStatus.SUCCEEDED, ToolOutcomeStatus.FAILED, ToolOutcomeStatus.SKIPPED -> true
@@ -43,7 +38,7 @@ data class TaskRun(
     val active get() = status.active
 }
 
-enum class TaskTargetIssue { ASSISTANT_MISSING, DEVICE_MISSING, DEVICE_NOT_AUTHORIZED }
+enum class TaskTargetIssue { ASSISTANT_MISSING, APPROVAL_CHANGED, DEVICE_MISSING, DEVICE_NOT_AUTHORIZED }
 
 class TaskTargetUnavailable(val issue: TaskTargetIssue) : IllegalStateException(issue.name)
 

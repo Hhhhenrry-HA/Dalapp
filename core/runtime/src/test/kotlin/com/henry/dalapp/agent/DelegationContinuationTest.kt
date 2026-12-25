@@ -59,6 +59,19 @@ class DelegationContinuationTest {
         assertEquals(listOf(marker.id, resume.id), after.map { it.id })
     }
 
+    @Test fun displayRenameDoesNotChangeAnUnattendedAdmissionButIdentityOrAuthorityDoes() {
+        val model = ModelPreset(name = "test", model = "mock", reasoningLevel = ReasoningLevel.OFF)
+        val profile = ResidentProfile(name = "A", identity = "researcher")
+        fun identity(person: ResidentProfile = profile, main: ModelPreset = model, mode: ApprovalMode = ApprovalMode.ASK) =
+            ContinuationIdentity.of(person, main, mode, model)
+        assertEquals(identity(), identity(profile.copy(name = "B")))
+        assertNotEquals(identity(), identity(profile.copy(identity = "editor")))
+        assertNotEquals(identity(), identity(profile.copy(user = "different")))
+        assertNotEquals(identity(), identity(main = model.copy(id = "another")))
+        assertNotEquals(identity(), identity(main = model.copy(reasoningLevel = ReasoningLevel.HIGH)))
+        assertNotEquals(identity(), identity(mode = ApprovalMode.AUTO))
+    }
+
     @Test fun eventFollowsUnconfirmedReceiptsInsteadOfSplittingTheBatch() {
         val batch = AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(ToolCall("id", "read", "{}")))
         val event = delegationResultMessage(result)

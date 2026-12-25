@@ -7,6 +7,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FullScreenImageMathTest {
+    @Test fun malformedOrOversizedSourcesAreRejectedBeforeAllocation() {
+        for ((width, height) in listOf(0 to 2, 1 to -1, 10000 to 10000, Int.MAX_VALUE to Int.MAX_VALUE, 32769 to 1)) {
+            org.junit.Assert.assertNull(imageSample(width, height, 768))
+        }
+        for (target in listOf(768, 2048)) {
+            val sample = requireNotNull(imageSample(4097, 4000, target))
+            assertTrue((4097 + sample - 1) / sample <= target)
+        }
+    }
+
     @Test fun wideScreenshotCannotBeDraggedVerticallyOffScreen() {
         val container = IntSize(1080, 2400)
         val (fitW, fitH) = fitImageSize(container, imageWidth = 2400, imageHeight = 400)

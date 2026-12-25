@@ -204,6 +204,8 @@ class AssistantStorageTest {
                 val oldReply = repo.getMessages(owner).single()
                 assertEquals("Old reply", oldReply.content)
                 assertNull(oldReply.expression)
+                assertNull(oldReply.recovery)
+                assertFalse(oldReply.requiresReview)
                 val current = repo.observePersona(owner).first()
                 assertTrue(repo.replacePersona(owner, current, current.copy(expression = FriendExpression(portraits = listOf(ref))),
                     mapOf(ref.id to bytes)))
@@ -927,6 +929,84 @@ class AssistantStorageTest {
         assertFalse(copy.exists())
     }
 
+    @Test fun hostedHandoffReceivesOnlyTheCommittedOriginalAndBackupNeverRestoresAFetch() = runTest {
+        val repo = newRepository()
+        repo.delegations.recover()
+        val owner = repo.ensureAssistant()
+        val target = HostedId(UUID.randomUUID().toString(), UUID.randomUUID().toString())
+        val pending = Delegation(UUID.randomUUID().toString(), owner, target.key, "Artist", "Icon", DelegationStatus.QUEUED)
+        val receipt = pending.testReceipt()
+        val queued = pending.copy(receiptId = receipt.id)
+        val batch = delegationBatch(pending)
+        assertTrue(repo.appendMessage(owner, question("Icon")))
+        assertTrue(repo.appendMessage(owner, batch))
+        assertTrue(runCatching { repo.delegations.dispatchReceipt(queued) }.isFailure)
+        assertTrue(repo.appendMessage(owner, receipt, pending))
+        val ref = repo.delegations.dispatchReceipt(queued)
+        assertEquals(receipt.id, ref.receiptId)
+        assertEquals(owner, ref.phoneOwnerId)
+        val bytes = portraitBytes()
+        val first = MessageAttachment(name = "icon.png", mimeType = "image/png", localPath = "",
+            kind = AttachmentKind.IMAGE, sizeBytes = bytes.size.toLong(),
+            imageIssue = com.henry.dalapp.agent.ImageDeliveryIssue(com.henry.dalapp.agent.ImageFileFormat.JPEG, unavailable = 1))
+        val second = first.copy(id = UUID.randomUUID().toString(), imageIssue = null)
+        val success = com.henry.dalapp.host.HostRun(queued.id, "SUCCEEDED")
+        repo.delegations.reconcile(queued.copy(ownerId = UUID.randomUUID().toString()), success, listOf(first))
+        assertEquals(queued, repo.delegations.find(owner, queued.id))
+        assertTrue(runCatching { repo.delegations.reconcile(queued, success, listOf(first.copy(awaitingReview = true))) }.isFailure)
+        repo.delegations.reconcile(queued, success, listOf(first, second))
+        val card = checkNotNull(repo.delegations.find(owner, queued.id))
+        assertEquals(listOf(first, second), card.images)
+        assertTrue(repo.snapshotForBackup(false).conversations.single().assistant.delegations.single().images.isEmpty())
+        val attempts = mutableListOf<com.henry.dalapp.host.HostFileRequest>()
+        fun chunk() = com.henry.dalapp.host.HostFileChunk(0, bytes.size.toLong(), java.util.Base64.getEncoder().encodeToString(bytes),
+            java.util.Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)))
+        suspend fun receive(item: Delegation, image: MessageAttachment) = repo.delegations.receiveImage(item, image, repo.attachmentStore) {
+            attempts += it
+            if (attempts.size == 1) throw java.io.IOException()
+            chunk()
+        }
+        assertTrue(runCatching { receive(card.copy(receiptId = UUID.randomUUID().toString()), first) }.isFailure)
+        assertTrue(runCatching { receive(card, first.copy(id = UUID.randomUUID().toString())) }.isFailure)
+        assertTrue(attempts.isEmpty())
+        assertTrue(runCatching { receive(card, first) }.exceptionOrNull() is java.io.IOException)
+        assertTrue(repo.attachmentStore.root.list().orEmpty().isEmpty())
+        val original = receive(card, first)
+        assertEquals(original, receive(card, first))
+        assertTrue(original.delete())
+        val repaired = receive(card, first)
+        assertArrayEquals(bytes, repaired.readBytes())
+        assertEquals(List(3) { com.henry.dalapp.host.HostFileRequest(attachmentId = first.id, handoff = ref) }, attempts)
+        val delivered = checkNotNull(repo.delegations.find(owner, card.id))
+        assertTrue(card.sameResult(delivered))
+        val service = HostDevice("ssh", "VPS", target.server, true, emptyMap(), null, emptyList(), online = true)
+        for (unchanged in listOf(service.copy(paired = false), service.copy(rosterConfirmed = false),
+            service.copy(assistants = listOf(com.henry.dalapp.host.HostAssistant(target.assistant, "Artist", "m"))))) {
+            repo.delegations.discardRetiredImages(unchanged, repo.attachmentStore)
+            assertEquals(delivered, repo.delegations.find(owner, card.id))
+        }
+        val archive = repo.snapshotForBackup(false)
+        val restored = newRepository()
+        restored.restoreFromBackup(archive)
+        val copy = checkNotNull(restored.delegations.find(owner, card.id))
+        assertEquals(first.id, copy.cardImages().single().id)
+        assertEquals(first.imageIssue, copy.cardImages().single().imageIssue)
+        assertArrayEquals(bytes, File(copy.cardImages().single().localPath).readBytes())
+        assertTrue(runCatching {
+            repo.delegations.receiveImage(card, second, repo.attachmentStore) {
+                repo.delegations.discardRetiredImages(service, repo.attachmentStore)
+                chunk()
+            }
+        }.isFailure)
+        assertEquals(listOf(first), repo.delegations.find(owner, card.id)?.cardImages())
+        assertEquals(repaired, receive(card, first))
+        assertTrue(runCatching { receive(card, second) }.isFailure)
+        assertEquals(3, attempts.size)
+        repo.deleteMessage(owner, batch.id)
+        assertNull(repo.delegations.find(owner, card.id))
+        assertTrue(repo.attachmentStore.root.list().orEmpty().isEmpty())
+    }
+
     private fun question(content: String) = AgentMessage(role = MessageRole.USER, content = content)
     @Test fun groupHistoryKeepsAttributionOrderAndPrivateWorkSeparateFromOwnerChat() = runTest {
         val repo = newRepository()
@@ -983,6 +1063,10 @@ class AssistantStorageTest {
         assertNull(checkNotNull(record(oversized)).text)
         assertEquals(update, checkNotNull(store.get(id)).events.last())
         record(AgentMessage(role = MessageRole.TOOL, toolCallId = "call", content = "private result"))
+        val late = step.copy(id = UUID.randomUUID().toString(), content = "Late progress")
+        assertNull(store.record(id, member.id, trigger.id, late, run, allowProgress = { false }))
+        assertEquals(late, store.work(id, member.id).single().records.last())
+        assertEquals(update, checkNotNull(store.get(id)).events.last())
         val final = GroupEvent(id = run.runId, sender = member, triggerId = trigger.id, text = "Done")
         record(AgentMessage(role = MessageRole.ASSISTANT, content = final.text))
         store.publishLocal(run, final)
@@ -1279,21 +1363,32 @@ class AssistantStorageTest {
             val reply = GroupEvent(sender = member, replyTo = trigger.id, triggerId = trigger.id, attachments = listOf(picture))
             val pending = PendingGroupRun(group, member.id, reply.id, trigger.id)
             repo.groups.track(pending)
-            val stopped = repo.groups.stopPending(group).single()
-            assertTrue(stopped.stopping)
+            val data = byteArrayOf(1, 2, 3)
+            val base64 = java.util.Base64.getEncoder()
+            val chunk = com.henry.dalapp.host.HostFileChunk(0, 3, base64.encodeToString(data),
+                base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(data)))
+            val automatic = reply.copy(text = "Completed")
+            assertTrue(runCatching { repo.groups.publishHosted(pending, automatic) {
+                repo.groups.stopPending(group)
+                chunk
+            } }.isFailure)
+            val stopped = repo.groups.pending().single()
+            assertEquals(pending.copy(stopping = true), stopped)
+            assertTrue(repo.attachmentStore.root.listFiles().orEmpty().isEmpty())
             for (forged in listOf(reply.copy(text = "Private draft"), reply.copy(mentions = listOf(member.id)), reply.copy(replyTo = null))) {
                 assertTrue(runCatching { repo.groups.publishHosted(stopped, forged) { error("Rejected before downloading") } }.isFailure)
             }
             assertEquals(trigger, repo.groups.get(group)!!.events.last())
             assertEquals(listOf(stopped), repo.groups.pending())
-            val data = byteArrayOf(1, 2, 3)
-            val base64 = java.util.Base64.getEncoder()
             repo.groups.publishHosted(stopped, reply) { request ->
                 assertEquals(stopped.runId, request.groupRunId)
                 assertEquals(picture.id, request.attachmentId)
-                com.henry.dalapp.host.HostFileChunk(0, 3, base64.encodeToString(data),
-                    base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(data)))
+                chunk
             }
+            var extraDownloads = 0
+            assertTrue(runCatching { repo.groups.publishHosted(stopped, reply) { extraDownloads++; chunk } }.isFailure)
+            assertEquals(0, extraDownloads)
+            assertEquals(1, repo.groups.get(group)!!.events.count { it.id == stopped.runId })
             assertEquals(reply, repo.groups.get(group)!!.events.last().let { it.copy(attachments = it.attachments.map { file -> file.copy(localPath = "") }) })
             assertTrue(repo.groups.pending().isEmpty())
         }
@@ -1305,14 +1400,22 @@ class AssistantStorageTest {
             val member = GroupMember("phone", "A", "Phone")
             val trigger = GroupEvent(text = "Draw", mentions = listOf(member.id))
             val id = repo.groups.create(GroupProfile("G", listOf(member)))
+            val earlier = trigger.copy(id = UUID.randomUUID().toString())
+            repo.groups.append(id, earlier)
             repo.groups.append(id, trigger)
             val pending = PendingGroupRun(id, member.id, UUID.randomUUID().toString(), trigger.id)
             val turn = com.henry.dalapp.agent.GroupTurn(com.henry.dalapp.agent.GroupInput(repo.groups.get(id)!!, member.id, trigger.id))
-            repo.groups.record(id, member.id, trigger.id, turn.question, pending)
             val file = repo.attachmentStore.fileFor("picture.png").apply { writeBytes(byteArrayOf(1, 2)) }
             val picture = MessageAttachment(name = file.name, mimeType = "image/png", localPath = file.path, kind = AttachmentKind.IMAGE)
             val row = AgentMessage(role = MessageRole.TOOL, toolName = com.henry.dalapp.agent.IMAGE_GENERATE_TOOL_NAME,
                 toolStatus = ToolOutcomeStatus.SUCCEEDED, attachments = listOf(picture.copy(awaitingReview = true)))
+            val first = com.henry.dalapp.agent.GroupTurn(turn.input.copy(triggerId = earlier.id))
+            val prior = pending.copy(runId = UUID.randomUUID().toString(), triggerId = earlier.id)
+            val old = row.copy(id = UUID.randomUUID().toString(), attachments = listOf(
+                picture.copy(id = UUID.randomUUID().toString(), awaitingReview = true)))
+            repo.groups.record(id, member.id, trigger.id, first.question, prior)
+            repo.groups.record(id, member.id, trigger.id, old, prior)
+            repo.groups.record(id, member.id, trigger.id, turn.question, pending)
             repo.groups.record(id, member.id, trigger.id, row, pending)
             assertTrue(repo.groups.pending().isEmpty())
             assertNull(turn.recoverMedia(repo.groups.work(id, member.id)))
@@ -1321,7 +1424,10 @@ class AssistantStorageTest {
             repo.groups.record(id, member.id, trigger.id, AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(plan)), pending)
             val receipt = AgentMessage(role = MessageRole.TOOL, toolName = plan.name, toolCallId = plan.id,
                 toolStatus = ToolOutcomeStatus.SUCCEEDED, content = plan.argumentsJson)
+            assertTrue(runCatching { repo.groups.record(id, member.id, trigger.id, receipt, pending, setOf(old.id)) }.isFailure)
+            assertTrue(repo.groups.pending().isEmpty())
             repo.groups.record(id, member.id, trigger.id, receipt, pending, setOf(row.id))
+            assertNull(first.recoverMedia(repo.groups.work(id, member.id)))
             assertEquals(listOf(pending), repo.groups.pending())
             assertEquals(listOf(picture), turn.recoverMedia(repo.groups.work(id, member.id))?.attachments)
             val completed = checkNotNull(com.henry.dalapp.agent.TaskPlanTool.fromReceipt(receipt))
@@ -1356,6 +1462,11 @@ class AssistantStorageTest {
             repo.groups.record(id, member.id, trigger.id, row.copy(id = "preview", toolName = "read_image"), pending)
             assertTrue(repo.groups.pending().isEmpty())
             repo.groups.record(id, member.id, trigger.id, row, pending)
+            val audio = repo.attachmentStore.fileFor("voice.mp3").apply { writeBytes(byteArrayOf(7, 8)) }
+            val voice = MessageAttachment(name = audio.name, mimeType = "audio/mpeg", localPath = audio.path,
+                transcript = "Hi", sizeBytes = audio.length())
+            repo.groups.record(id, member.id, trigger.id, row.copy(id = "voice",
+                toolName = com.henry.dalapp.agent.GENERATE_SPEECH_TOOL, attachments = listOf(voice)), pending)
             val snapshots = com.henry.dalapp.media.WorkspaceImageSnapshot(repo.attachmentStore)
             val document = snapshots.saveDocument("report.bin", com.henry.dalapp.agent.GROUP_FILE_MIME, byteArrayOf(3, 4))
             repo.groups.record(id, member.id, trigger.id, row.copy(id = "published-file",
@@ -1365,23 +1476,30 @@ class AssistantStorageTest {
             snapshots.discardPending()
             assertFalse(File(unpublished.localPath).exists())
             assertEquals(trigger, repo.groups.get(id)!!.events.last())
+            assertTrue(repo.groups.stopPending(id).isEmpty())
             pending
         }
         withFileRepository(root) { repo ->
             repo.openStorage()
-            assertEquals(run, repo.groups.pending().single())
+            val stopped = run.copy(stopping = true)
+            assertEquals(stopped, repo.groups.pending().single())
             val thread = repo.groups.get(run.groupId)!!
             val turn = com.henry.dalapp.agent.GroupTurn(com.henry.dalapp.agent.GroupInput(thread, member.id, trigger.id))
             val media = checkNotNull(turn.recoverMedia(repo.groups.work(run.groupId, member.id)))
-            assertEquals(listOf("picture.png", "report.bin"), media.attachments.map { it.name })
+            assertEquals(listOf("picture.png", "voice.mp3", "report.bin"), media.attachments.map { it.name })
             val document = media.attachments.last()
             assertArrayEquals(byteArrayOf(3, 4), File(document.localPath).readBytes())
-            val event = GroupEvent(id = run.runId, sender = member, triggerId = trigger.id, attachments = media.attachments)
-            val forged = event.copy(attachments = listOf(media.attachments.first(), document.copy(name = "changed.bin")))
-            assertTrue(runCatching { repo.groups.publishLocal(run, forged) }.isFailure)
-            repo.groups.publishLocal(run, event)
+            val event = GroupEvent(id = run.runId, sender = member, replyTo = trigger.id, triggerId = trigger.id, attachments = media.attachments)
+            val forged = event.copy(attachments = media.attachments.dropLast(1) + document.copy(name = "changed.bin"))
+            assertTrue(runCatching { repo.groups.publishLocal(stopped, forged) }.isFailure)
+            assertTrue(runCatching { repo.groups.publishLocal(stopped, event.copy(text = "draft")) }.isFailure)
+            assertTrue(runCatching { repo.groups.publishLocal(run, event.copy(text = "late success")) }.isFailure)
+            assertTrue(runCatching { repo.groups.publishLocal(run, event.copy(text = "late success", attachments = emptyList())) }.isFailure)
+            assertEquals(trigger, repo.groups.get(run.groupId)!!.events.last())
+            repo.groups.publishLocal(stopped, event)
+            assertTrue(runCatching { repo.groups.publishLocal(stopped, event) }.isFailure)
             assertTrue(repo.groups.pending().isEmpty())
-            assertEquals(event, repo.groups.get(run.groupId)!!.events.last())
+            assertEquals(event, repo.groups.get(run.groupId)!!.events.single { it.id == run.runId })
             val next = trigger.copy(id = UUID.randomUUID().toString())
             repo.groups.append(run.groupId, next)
             val interrupted = run.copy(runId = UUID.randomUUID().toString(), triggerId = next.id)
@@ -1395,15 +1513,16 @@ class AssistantStorageTest {
             repo.groups.record(run.groupId, member.id, next.id, native, interrupted)
             assertEquals(interrupted, repo.groups.pending().single())
             assertTrue(repo.groups.stopPending(run.groupId).isEmpty())
-            assertEquals(interrupted, repo.groups.pending().single())
+            val declined = interrupted.copy(stopping = true)
+            assertEquals(declined, repo.groups.pending().single())
             assertEquals(native, repo.groups.work(run.groupId, member.id).last().records.last())
             val pendingMedia = checkNotNull(nextTurn.recoverMedia(repo.groups.work(run.groupId, member.id)))
             assertEquals(listOf(image), pendingMedia.attachments)
             assertEquals(next, repo.groups.get(run.groupId)!!.events.last())
             repo.groups.forget(interrupted.runId)
             assertTrue(repo.groups.pending().isEmpty())
-            val refused = event.copy(id = interrupted.runId, triggerId = next.id, attachments = pendingMedia.attachments)
-            assertTrue(runCatching { repo.groups.publishLocal(interrupted, refused) }.isFailure)
+            val refused = event.copy(id = interrupted.runId, triggerId = next.id, replyTo = next.id, attachments = pendingMedia.attachments)
+            assertTrue(runCatching { repo.groups.publishLocal(declined, refused) }.isFailure)
             assertEquals(next, repo.groups.get(run.groupId)!!.events.last())
         }
     }

@@ -6,6 +6,8 @@ import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.tasks.RunStatus
+import com.henry.dalapp.parity.checkSequence
+import com.henry.dalapp.parity.AfterFailure
 import com.henry.dalapp.tasks.ScheduledTask
 import com.henry.dalapp.tasks.TaskKind
 import com.henry.dalapp.tasks.TaskNotice
@@ -25,38 +27,64 @@ class ScheduledTurnTest {
         ScheduledTask("id", "version", spec.copy(kind = kind), null, baseline = previous), "run", preset,
         windowEnding = { true },
     )
-    private suspend fun ScheduledTurn.signal(status: String, key: String? = null) = checkNotNull(report).execute(buildJsonObject {
-        put("outcome", status)
-        if (key != null) put("event", key)
-    }).status
+    private suspend fun ScheduledTurn.signal(status: String, key: String? = null): List<AgentMessage> {
+        val args = buildJsonObject {
+            put("outcome", status)
+            if (key != null) put("event", key)
+        }
+        val tool = checkNotNull(report)
+        val call = com.henry.dalapp.agent.ToolCall("report", tool.definition.name, args.toString())
+        val receipt = tool.execute(args)
+        return listOf(AgentMessage(role = MessageRole.ASSISTANT, toolCalls = listOf(call)),
+            AgentMessage(role = MessageRole.TOOL, toolCallId = call.id, toolName = call.name,
+                toolStatus = receipt.status, content = receipt.contentJson))
+    }
 
     @Test fun proseAndMalformedSignalsCannotSilenceAFailedCheck() = runBlocking {
         val check = turn("old")
         assertFalse(checkNotNull(check.report).requiresApproval(ApprovalMode.ASK))
-        assertEquals(ToolOutcomeStatus.FAILED, check.signal("matched"))
-        assertEquals(ToolOutcomeStatus.FAILED, check.signal("clear", "abc"))
-        assertEquals(ToolOutcomeStatus.FAILED, check.signal("completed"))
-        check.complete(emptyList(), "No change")
+        val invalid = listOf(check.signal("matched"), check.signal("clear", "abc"), check.signal("completed"))
+        assertTrue(invalid.all { it.last().toolStatus == ToolOutcomeStatus.FAILED })
+        check.complete(invalid.flatten(), "No change")
         assertEquals(RunStatus.FAILED, check.result?.status)
         assertNull(check.result?.baseline)
     }
 
-    @Test fun sameEventStaysQuietUntilClearButFailuresNeverRearmIt() = runBlocking {
-        suspend fun evaluate(previous: String?, status: String, key: String? = null) = turn(previous).let { check ->
-            assertEquals(ToolOutcomeStatus.SUCCEEDED, check.signal(status, key))
-            check.complete(emptyList(), "Same visible answer")
-            checkNotNull(check.result)
+    @Test fun aReportMustHaveItsOwnCommittedReceiptAfterTheFailedBatch() = runBlocking {
+        val task = turn(kind = TaskKind.ASSISTANT)
+        val failure = AgentMessage(role = MessageRole.TOOL, toolName = "read", toolCallId = "read", toolStatus = ToolOutcomeStatus.FAILED)
+        val (batch, accepted) = task.signal("completed")
+        val call = batch.toolCalls.single()
+        val sameBatch = batch.copy(toolCalls = listOf(com.henry.dalapp.agent.ToolCall("read", "read", "{}"), call))
+        for (rows in listOf(
+            listOf(sameBatch, failure, accepted),
+            listOf(failure, batch),
+            listOf(failure, accepted),
+            listOf(failure, batch, accepted.copy(toolCallId = "wrong")),
+            listOf(failure, batch.copy(isStreaming = true), accepted),
+            listOf(failure, batch, accepted.copy(isError = true)),
+            listOf(failure, batch.copy(toolCalls = listOf(call.copy(argumentsJson = "{"))), accepted),
+        )) {
+            task.complete(rows, "Done")
+            assertEquals(RunStatus.FAILED, task.result?.status)
         }
-        val first = evaluate(null, "matched", "build-12")
-        assertTrue(first.shouldNotify(TaskNotice.ALL))
-        val repeat = evaluate(first.baseline, "matched", "build-12")
-        assertFalse(repeat.shouldNotify(TaskNotice.ALL))
-        val failure = evaluate(repeat.baseline, "failed")
-        assertTrue(failure.shouldNotify(TaskNotice.ERRORS))
-        assertNull(failure.baseline)
-        val cleared = evaluate(repeat.baseline, "clear")
-        assertFalse(cleared.shouldNotify(TaskNotice.ALL))
-        assertTrue(evaluate(cleared.baseline, "matched", "build-12").shouldNotify(TaskNotice.ALL))
+    }
+
+    @Test fun sameEventStaysQuietUntilClearButFailuresNeverRearmIt() = runBlocking {
+        var saved: String? = null
+        for (step in checkSequence) {
+            val job = turn(saved)
+            val batch = job.signal(step.outcome, step.event)
+            assertEquals(ToolOutcomeStatus.SUCCEEDED, batch.last().toolStatus)
+            job.complete(batch, "Same visible answer")
+            val result = checkNotNull(job.result)
+            assertEquals(step.expected, result.status)
+            assertEquals(step.expected != RunStatus.QUIET, result.shouldNotify(TaskNotice.ALL))
+            assertEquals(step.expected == RunStatus.FAILED, result.shouldNotify(TaskNotice.ERRORS))
+            if (step.expected == RunStatus.FAILED) assertNull(result.baseline)
+            saved = result.baseline ?: saved
+            assertEquals(step.saved, saved)
+        }
     }
 
     @Test fun aCheckedGoalCannotLoseItsReviewOrHandoffAtTheWindowBoundary() {
@@ -87,10 +115,10 @@ class ScheduledTurnTest {
         assertTrue(task.shouldYield(task.history + completed))
         task.complete(completed, "Done")
         assertEquals(RunStatus.FAILED, task.result?.status)
-        assertEquals(ToolOutcomeStatus.SUCCEEDED, task.signal("completed"))
-        task.complete(completed, "Done")
+        val reported = completed + task.signal("completed")
+        task.complete(reported, "Done")
         assertEquals(RunStatus.SUCCEEDED, task.result?.status)
-        task.complete(completed + batch(planReceipt("blocked", "No access")), "Done")
+        task.complete(reported + batch(planReceipt("blocked", "No access")), "Done")
         assertEquals(RunStatus.FAILED, task.result?.status)
         assertEquals("No access", task.result?.detail)
     }
@@ -101,11 +129,23 @@ class ScheduledTurnTest {
         assertFalse(task.shouldYield(task.history))
         assertFalse(task.shouldYield(task.history + failed, pendingWork = true))
         assertTrue(task.shouldYield(task.history + failed, pendingWork = false))
-        assertEquals(ToolOutcomeStatus.SUCCEEDED, task.signal("completed"))
-        assertFalse(task.shouldYield(task.history + failed))
-        task.complete(listOf(failed, failed.copy(toolStatus = ToolOutcomeStatus.SUCCEEDED)), "Done")
-        assertEquals(RunStatus.SUCCEEDED, task.result?.status)
-        task.complete(listOf(failed.copy(toolStatus = ToolOutcomeStatus.UNCONFIRMED)), "Done")
+        val fixed = listOf(failed, failed.copy(id = "fixed", toolStatus = ToolOutcomeStatus.SUCCEEDED))
+        val report = task.signal("completed")
+        assertFalse(task.shouldYield(task.history + fixed + report))
+        for (case in AfterFailure.entries) {
+            val rows = if (case.repair) fixed else listOf(failed)
+            task.complete(if (case.report) rows + report else rows, "Done")
+            assertEquals(case.expected, task.result?.status)
+        }
+        task.complete(report + failed, "Done")
+        assertEquals(RunStatus.FAILED, task.result?.status)
+        task.complete(listOf(failed.copy(toolStatus = ToolOutcomeStatus.UNCONFIRMED)) + report, "Done")
         assertEquals(RunStatus.INTERRUPTED, task.result?.status)
+
+        val resumed = ScheduledTurn(task.plan, task.runId, preset, task.history + fixed)
+        resumed.complete(emptyList(), "Done")
+        assertEquals(RunStatus.FAILED, resumed.result?.status)
+        resumed.complete(report, "Done")
+        assertEquals(RunStatus.SUCCEEDED, resumed.result?.status)
     }
 }

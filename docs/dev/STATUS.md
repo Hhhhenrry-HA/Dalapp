@@ -4,6 +4,9 @@
 
 ## 当前交接
 
+- **v0.0.33 正式发布**：主人授权发布[系统分享修正](../releases/v0.0.33.md)，见[决策 #202](DECISIONS.md#202-系统分享选聊天即追加2026-12-26)。提交前本地和远端 `main` 同为 `727a6a0`，[v0.0.32 已上架](https://github.com/Hhhhenrry-HA/Dalapp/releases/tag/v0.0.32)。本次不带 Windows 评审或临时文件，按[正式发布约定](../../AGENTS.md#发布)跟到云端检查通过、签名 APK 开始构建。
+  - 已核对接收人、队首和草稿追加路径，完成 Kotlin PSI、资源 XML 与差异静态检查。未在本机构建、运行测试或上机。待真机验未知文件确认和取消、已有草稿追加、目标失效后重选，以及敏感文件仍不可进聊天。
+
 - **v0.0.32 正式发布**：主人授权发布[三项聊天界面修正](../releases/v0.0.32.md)，见[决策 #200](DECISIONS.md#200-工具卡操作与进群定位2026-12-25)。提交前本地与远端 `main` 同为 `fb72c28`，[v0.0.31 已上架](https://github.com/Hhhhenrry-HA/Dalapp/releases/tag/v0.0.31)。本次不夹带 Windows 评审与临时文件；按[正式发布约定](../../AGENTS.md#发布)跟到云端检查完成、签名 APK 开始构建。
   - 已补[进群定位回归](../../feature/chat/src/test/kotlin/com/henry/dalapp/feature/chat/GroupChatPresentationTest.kt)并做 Kotlin 语法和差异检查。未在本机构建、运行测试或上机。待真机验证：手机和 VPS 连续使用工具后成功答复，工具卡收起无多余操作；首次和再次进群核对末行、长消息、主动上翻和搜索；检查自设头像及无照片时的占位和复制位置。
 

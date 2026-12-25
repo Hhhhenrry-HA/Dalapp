@@ -82,24 +82,13 @@ internal fun IncomingDialog(
     val unreadable = IncomingFileKind.Unreadable in kinds
     val unknown = IncomingFileKind.Unknown in kinds
     var fileConsent by remember(entry.id) { mutableStateOf(false) }
-    var pendingTarget by remember(entry.id) { mutableStateOf<String?>(null) }
+    val needsConsent = inspection != null && !unreadable && !sensitive && unknown && !fileConsent
     var rejected by remember(entry.id) { mutableStateOf(false) }
     val acceptable = targets.filter(entry::accepts).sortedByDescending { it.id == entry.target }
-    val selected = acceptable.firstOrNull { it.id == pendingTarget }
-    val eligible = ready && inspection != null && !sensitive && !unreadable && (!unknown || fileConsent)
-
-    fun handoff(targetId: String) {
-        open(targetId) { if (!canAppend || pendingTarget == targetId) rejected = true }
-    }
-    fun reselect() {
-        pendingTarget = null
-        rejected = false
-    }
     AlertDialog(
-        onDismissRequest = { if (pendingTarget != null) reselect() else dismiss() },
+        onDismissRequest = dismiss,
         title = {
             Text(stringResource(when {
-                pendingTarget != null -> R.string.integration_incoming_append_title
                 entry.mode == "voice" -> R.string.integration_incoming_voice
                 entry.mode == "camera" -> R.string.integration_incoming_camera
                 else -> R.string.integration_incoming_title
@@ -134,17 +123,7 @@ internal fun IncomingDialog(
                             else -> Unit
                         }
                     }
-                    unknown && !fileConsent -> {
-                        Text(stringResource(R.string.integration_incoming_unknown))
-                        OutlinedButton(onClick = { fileConsent = true }) { Text(stringResource(R.string.integration_incoming_confirm_files)) }
-                    }
-                    pendingTarget != null -> {
-                        if (selected == null) Text(stringResource(R.string.integration_incoming_target_missing))
-                        else {
-                            Text(stringResource(R.string.integration_incoming_target_label, selected.displayName, selected.device))
-                            Text(stringResource(R.string.integration_incoming_append_hint))
-                        }
-                    }
+                    needsConsent -> Text(stringResource(R.string.integration_incoming_unknown))
                     else -> {
                         if (entry.text.isEmpty() && inspection.isNotEmpty()) {
                             if (inspection.singleOrNull()?.name?.endsWith(".md", ignoreCase = true) == true) {
@@ -157,7 +136,8 @@ internal fun IncomingDialog(
                             if (canAppend) Text(stringResource(R.string.integration_incoming_draft_hint), style = MaterialTheme.typography.bodySmall)
                             if (acceptable.isEmpty()) Text(stringResource(R.string.integration_incoming_empty_targets))
                             for (item in acceptable) OutlinedButton(onClick = {
-                                if (canAppend) pendingTarget = item.id else handoff(item.id)
+                                rejected = false
+                                open(item.id) { rejected = true }
                             }, modifier = Modifier.fillMaxWidth()) {
                                 Text(stringResource(R.string.integration_incoming_target_label, item.displayName, item.device))
                             }
@@ -167,14 +147,12 @@ internal fun IncomingDialog(
             }
         },
         confirmButton = {
-            if (pendingTarget != null) TextButton(enabled = eligible && selected != null, onClick = {
-                selected?.id?.takeIf { eligible && it == pendingTarget }?.let(::handoff)
-            }) { Text(stringResource(R.string.integration_incoming_append)) }
+            if (needsConsent) TextButton(onClick = { fileConsent = true }) {
+                Text(stringResource(R.string.integration_incoming_confirm_files))
+            }
         },
         dismissButton = {
-            if (pendingTarget != null) {
-                TextButton(onClick = ::reselect) { Text(stringResource(R.string.integration_incoming_reselect)) }
-            } else TextButton(onClick = dismiss) { Text(stringResource(R.string.integration_screen_cancel)) }
+            TextButton(onClick = dismiss) { Text(stringResource(R.string.integration_screen_cancel)) }
         },
     )
 }

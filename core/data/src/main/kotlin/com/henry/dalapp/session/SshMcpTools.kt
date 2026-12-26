@@ -17,7 +17,7 @@ internal fun sshCatalog(item: McpInstallation, list: JsonArray): List<SshTool> {
 /** The preview is private to the Android approval dialog. Network I/O begins only after approval. */
 internal fun sshMcpTool(item: McpInstallation, tool: SshTool, invoke: suspend (JsonObject) -> ToolExecutionResult): AgentTool = object : AgentTool {
     override val definition = tool.descriptor.definition()
-    override fun requiresApproval(mode: ApprovalMode) = true
+    override fun requiresApproval(mode: ApprovalMode, arguments: JsonObject?) = true
     override suspend fun prepare(arguments: JsonObject): PreparedTool {
         val used = java.util.concurrent.atomic.AtomicBoolean()
         val preview = buildJsonObject {

@@ -1,6 +1,7 @@
 package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.DeliverResponseConfig
 import com.henry.dalapp.agent.groupMedia
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupOutput
@@ -29,8 +30,11 @@ internal fun validGroupRequest(req: HostRequest): Boolean {
     if (req.guestPortraits.isNotEmpty() && (req.action != "approve" || !req.approved || req.phoneEdit != null ||
             !validUuid(req.groupId) || !validUuid(req.runId) || !validUuid(req.approvalId) ||
             req.guestPortraits.size > MAX_CROSS_HOST_GUESTS)) return false
-    val refs = setOf("groupSend", HOST_GROUP_CONTEXT, HOST_GROUP_COMPACT,
-        HOST_GROUP_REPLICA_BEGIN, HOST_GROUP_REPLICA_PAGE, HOST_GROUP_REPLICA_COMMIT)
+    val turns = setOf("groupSend", HOST_GROUP_CONTEXT, HOST_GROUP_COMPACT)
+    req.groupDelivery?.let {
+        if (req.action !in turns || !it.enabled || it.effectiveWorkRequirements.length > HostWire.MAX_CHAT_CHARS) return false
+    }
+    val refs = turns + setOf(HOST_GROUP_REPLICA_BEGIN, HOST_GROUP_REPLICA_PAGE, HOST_GROUP_REPLICA_COMMIT)
     if (req.action == HOST_GROUP_ATTACHMENT) {
         val answer = req.groupAttachment ?: return false
         return validUuid(req.groupId) && validUuid(req.runId) && validUuid(req.assistantId) && answer.validFor(req.runId) &&
@@ -51,11 +55,18 @@ internal fun GroupThread.groupInput(member: String, triggerId: String, refs: Lis
     }), member, triggerId,
 )
 
-/** Bind retries to the exact committed public prefix, trigger and uploads. */
-internal fun HostGroupRef.sendDigest(triggerId: String, refs: List<HostAttachmentRef>): String =
-    contentDigest("${HostWire.json.encodeToString(this)}\n$triggerId\n${HostWire.json.encodeToString(refs)}")
+/** Bind retries to the exact public prefix, trigger, uploads and delivery requirements. */
+internal fun HostGroupRef.sendDigest(
+    triggerId: String, refs: List<HostAttachmentRef>, delivery: DeliverResponseConfig? = null,
+): String {
+    val prefix = "${HostWire.json.encodeToString(this)}\n$triggerId\n${HostWire.json.encodeToString(refs)}"
+    return contentDigest(if (delivery == null) prefix else "$prefix\n${HostWire.json.encodeToString(delivery)}")
+}
 
-internal fun HostGroupRef.compactionDigest(): String = "compact:$generation:$through:$digest"
+internal fun HostGroupRef.compactionDigest(delivery: DeliverResponseConfig?): String {
+    val prefix = "compact:$generation:$through:$digest"
+    return if (delivery == null) prefix else "$prefix:${contentDigest(HostWire.json.encodeToString(delivery))}"
+}
 
 internal fun GroupOutput.validFor(input: GroupInput): Boolean {
     val members = input.thread.profile.members.mapTo(hashSetOf()) { it.id }

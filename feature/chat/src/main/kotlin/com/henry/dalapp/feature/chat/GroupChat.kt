@@ -94,12 +94,13 @@ class GroupChat internal constructor(
     private val messages: UiMessages,
     private val importer: AttachmentImporter,
     private val draftInbox: SystemDraftInbox,
-    private val local: suspend (GroupInput, PendingGroupRun, ApprovalRequester, () -> Unit, (Boolean) -> Unit) -> GroupOutput,
+    private val local: suspend (GroupTurn, PendingGroupRun, ApprovalRequester, () -> Unit, (Boolean) -> Unit) -> GroupOutput,
     private val localContext: suspend (GroupTurn, GroupCompaction?) -> GroupMemberContext,
     private val onReplyCommitted: (String, GroupEvent) -> Unit,
 ) {
     private val store = repo.groups
     internal val readingPositions = ChatReadingPositions()
+    internal val contextDelivery = repo.preferences.settings.map { it.deliverResponse.takeIf { config -> config.enabled } }.distinctUntilChanged()
     private val confirmations = GroupReplicaConfirmations()
     private val remote = RemoteGroup(resources, fleet, store, confirmations, repo)
     private val rosterAttempt = MutableStateFlow(0)
@@ -419,8 +420,9 @@ class GroupChat internal constructor(
             if (store.get(id)?.events?.lastOrNull()?.id != thread.events.last().id) throw GroupIssue("群记录已变化，请刷新。")
             suspend fun read() = withContext(Dispatchers.Default) {
                 val key = HostedId.parse(member.id)
-                if (key == null) localContext(GroupTurn.idle(thread, member.id, remote = false), target)
-                else remote.context(thread, key, target)
+                val delivery = repo.preferences.settings.first().deliverResponse
+                if (key == null) localContext(GroupTurn.idle(thread, member.id, remote = false, delivery = delivery), target)
+                else remote.context(thread, key, target, delivery)
             }
             return if (!compact) read() else {
                 var task: Job? = null
@@ -440,7 +442,7 @@ class GroupChat internal constructor(
             return null
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
-            if (compact) messages.toast(when (e) {
+            if (compact || e is GroupDeliveryTooLong) messages.toast(when (e) {
                 is GroupIssue -> e.reason
                 is CompactionFailure -> e.reason
                 else -> "未能确认压缩结果，请先刷新核对。"
@@ -721,6 +723,8 @@ class GroupChat internal constructor(
         }
 
         private suspend fun respond(inputs: List<GroupInput>, discussion: Boolean, prior: Map<String, PendingGroupRun>) {
+            // All members of a new round share one setting, independent of where or when they start.
+            val delivery = if (prior.isEmpty()) repo.preferences.settings.first().deliverResponse else DeliverResponseConfig()
             val roster = inputs.first().thread.profile.members.associateBy { it.id }
             change(id) { state -> state.copy(responders = inputs.map { GroupResponder(roster.getValue(it.memberId)) },
                 discussing = discussion, waiting = rounds.waiting.mapNotNull(roster::get)) }
@@ -730,6 +734,7 @@ class GroupChat internal constructor(
                 val name = roster.getValue(input.memberId).name
                 val reason = when (e) {
                     is GroupIssue -> e.reason
+                    is InterruptedReply -> e.issue.label
                     is com.henry.dalapp.agent.ExpressionProblem -> e.detail
                     is com.henry.dalapp.agent.UnfinishedGoal -> e.detail
                     is com.henry.dalapp.agent.IncompleteToolWork -> e.detail
@@ -739,7 +744,7 @@ class GroupChat internal constructor(
             }) { input ->
                 val member = input.memberId
                 val sharedChannel = (HostedId.parse(member)?.server?.let(servers::get) ?: 0) > 1
-                try { execute(input, roster.getValue(member), prior[member], sharedChannel) }
+                try { execute(input, roster.getValue(member), prior[member], sharedChannel, delivery) }
                 finally {
                     change(id) { state -> state.copy(responders = state.responders.filterNot { it.member.id == member }) }
                     progress()
@@ -759,7 +764,8 @@ class GroupChat internal constructor(
             }
         }
 
-        private suspend fun execute(input: GroupInput, sender: GroupMember, prior: PendingGroupRun?, sharedChannel: Boolean) {
+        private suspend fun execute(input: GroupInput, sender: GroupMember, prior: PendingGroupRun?, sharedChannel: Boolean,
+                                    delivery: DeliverResponseConfig) {
             if (prior != null && input.thread.events.any { it.id == prior.runId }) {
                 store.forget(prior.runId)
                 return
@@ -767,7 +773,7 @@ class GroupChat internal constructor(
             val release = generation.tryAcquireChatOperation(sender.id) ?: throw GroupIssue(resources.getString(DesignR.string.status_busy))
             try {
                 val hosted = HostedId.parse(sender.id) != null
-                val run = prior ?: if (hosted) remote.start(input) { sent, total ->
+                val run = prior ?: if (hosted) remote.start(input, delivery) { sent, total ->
                     update(sender.id) { it.copy(uploadPercent = if (total > 0) (sent * 100 / total).toInt() else null) }
                 }.also { update(sender.id) { it.copy(uploadPercent = null) } } else
                     PendingGroupRun(id, sender.id, UUID.randomUUID().toString(), input.triggerId)
@@ -792,7 +798,7 @@ class GroupChat internal constructor(
                     else -> {
                         if (pending().any { it.memberId == sender.id }) throw GroupIssue("请先核对上一次回复。")
                         try {
-                            local(input, run, approvals(sender), ::reportOversizedProgress) { active ->
+                            local(GroupTurn(input, delivery = delivery), run, approvals(sender), ::reportOversizedProgress) { active ->
                                 update(sender.id) { it.copy(compacting = active) }
                                 progress()
                             }

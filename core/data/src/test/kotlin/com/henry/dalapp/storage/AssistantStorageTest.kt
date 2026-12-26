@@ -4,6 +4,10 @@ import android.content.Context
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.DeliverResponseConfig
+import com.henry.dalapp.agent.DeliverResponseProtocol
+import com.henry.dalapp.agent.GroupInput
+import com.henry.dalapp.agent.GroupTurn
 import com.henry.dalapp.agent.FriendExpression
 import com.henry.dalapp.agent.MediaPermission
 import com.henry.dalapp.agent.PortraitRef
@@ -1041,6 +1045,36 @@ class AssistantStorageTest {
         repo.deleteConversation(local)
         assertEquals(initial.events + listOf(trigger, announcement, response), repo.groups.get(group)?.events)
         assertEquals(listOf(GroupWork(trigger.id, listOf(input, batch, result))), repo.groups.work(group, a.id))
+    }
+
+    @Test fun groupQuestionAndPreludeStayTogetherInOnlyTheAddressedMembersJournal() = runTest {
+        val repo = newRepository()
+        val a = GroupMember(repo.ensureAssistant(), "A", "Phone")
+        val b = GroupMember("peer", "B", "Phone")
+        val store = repo.groups
+        val id = store.create(GroupProfile("G", listOf(a, b)))
+        val file = repo.attachmentStore.fileFor("group-question.txt").apply { writeText("reference") }
+        val attachment = MessageAttachment(name = file.name, mimeType = "text/plain", localPath = file.path)
+        val trigger = GroupEvent(text = "Review", mentions = listOf(a.id, b.id), attachments = listOf(attachment))
+        store.append(id, trigger)
+        val thread = checkNotNull(store.get(id))
+        val turn = GroupTurn(GroupInput(thread, a.id, trigger.id), delivery = DeliverResponseConfig(enabled = true))
+        val prelude = DeliverResponseProtocol.buildPreludeMessages()
+
+        assertTrue(runCatching { store.recordQuestion(turn, turn.question, prelude.dropLast(1)) }.isFailure)
+        assertTrue(store.work(id, a.id).isEmpty())
+        repeat(2) { store.recordQuestion(turn, turn.question, prelude) }
+
+        val work = store.work(id, a.id)
+        assertEquals(listOf(GroupWork(trigger.id, listOf(turn.question) + prelude)), work)
+        val replay = GroupTurn.idle(thread, a.id, remote = false).history(work)
+        assertEquals(listOf(turn.question) + prelude, replay.takeLast(1 + prelude.size))
+        assertEquals(listOf(attachment), checkNotNull(store.get(id)).events.last().attachments)
+        assertTrue(turn.question.attachments.isEmpty())
+        assertEquals(thread.events, checkNotNull(store.get(id)).events)
+        assertTrue(store.work(id, b.id).isEmpty())
+        assertTrue(repo.getMessages(a.id).isEmpty())
+        assertTrue(store.pending().isEmpty())
     }
 
     @Test fun groupProgressCommitsBeforeToolsAndDoesNotConsumeFinalReply() = runTest {

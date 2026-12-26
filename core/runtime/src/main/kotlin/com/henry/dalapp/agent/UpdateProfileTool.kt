@@ -33,7 +33,7 @@ class UpdateProfileTool(
         readOnly = false,
     )
 
-    override fun requiresApproval(mode: ApprovalMode) = true
+    override fun requiresApproval(mode: ApprovalMode, arguments: JsonObject?) = true
     override suspend fun execute(arguments: JsonObject) = prepare(arguments).invoke()
 
     override suspend fun prepare(arguments: JsonObject): PreparedTool {

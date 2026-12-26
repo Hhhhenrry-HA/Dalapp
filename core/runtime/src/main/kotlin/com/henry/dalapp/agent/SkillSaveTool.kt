@@ -62,7 +62,7 @@ class SkillSaveTool(
     private val save: suspend (original: SkillDocument?, document: SkillDocument) -> SkillDocument,
 ) : AgentTool {
     // A skill can change instructions in future conversations, beyond this run's permissions.
-    override fun requiresApproval(mode: ApprovalMode): Boolean = true
+    override fun requiresApproval(mode: ApprovalMode, arguments: JsonObject?): Boolean = true
 
     private val fields = mapOf(
         "id" to "Stable id, 1–64 lowercase letters, digits, hyphens or underscores, starting with a letter or digit.",

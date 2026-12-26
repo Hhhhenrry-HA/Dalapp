@@ -4,6 +4,7 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.ChatPreview
 import com.henry.dalapp.agent.DelegationSource
+import com.henry.dalapp.agent.DeliverResponseConfig
 import com.henry.dalapp.agent.FriendExpression
 import com.henry.dalapp.agent.GroupOutput
 import com.henry.dalapp.agent.ProviderProfile
@@ -12,7 +13,7 @@ import kotlinx.serialization.json.Json
 
 /** Sequential request/reply frames per SSH exec. Only ping is public. */
 object HostWire {
-    const val VERSION = 26
+    const val VERSION = 27
     const val MAX_CHAT_CHARS = 512 * 1024
     // Reserve room in the SSH frame for admission metadata and credentials.
     const val MAX_GROUP_INPUT_BYTES = 3 * 1024 * 1024
@@ -101,6 +102,9 @@ data class HostRequest(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val handoff: HostHandoffRef? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val groupDelivery: DeliverResponseConfig? = null,
 ) {
     override fun toString() = "HostRequest(action=$action)"
 }

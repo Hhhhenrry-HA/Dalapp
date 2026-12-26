@@ -1,5 +1,6 @@
 <resources>
-    <string name="delivery_scope">支持工具调用的模型会在每轮答复前核对工作要求。</string>
+    <string name="delivery_scope_title">本机私聊与所有群聊</string>
+    <string name="delivery_scope">支持工具调用的模型会在答复前核对工作要求。群聊中，点名 VPS 助手、查看它的上下文用量或为它压缩上下文时，工作要求会发到它所在的 VPS。</string>
     <string name="delivery_enable">启用答复交付</string>
     <string name="delivery_unsaved">未保存</string>
 </resources>

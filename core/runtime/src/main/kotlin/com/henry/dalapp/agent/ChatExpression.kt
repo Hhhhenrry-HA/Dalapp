@@ -71,7 +71,7 @@ suspend fun FriendExpression.asGuest(name: String, bytes: suspend (PortraitRef) 
     return PortraitSubject(name, appearance, portraits.take(1).map { it.attachment(bytes(it)) })
 }
 
-fun ToolRegistry.enableExpression(profile: ResidentProfile, group: GroupTurn?, services: ExpressionServices, interactive: Boolean = true) {
+fun ToolRegistry.enableExpression(profile: ResidentProfile, services: ExpressionServices, interactive: Boolean = true) {
     val settings = profile.expression
     constrainMediaTool(IMAGE_GENERATE_TOOL_NAME, settings.images) { services.current(true, false) }
     constrainMediaTool(GENERATE_SPEECH_TOOL, settings.speech) { services.current(false, true) }
@@ -79,7 +79,7 @@ fun ToolRegistry.enableExpression(profile: ResidentProfile, group: GroupTurn?, s
     val image = services.image?.takeIf { settings.images != MediaPermission.DENY && canDraw(it) }
     val speech = services.tts?.let(settings::resolveSpeech)?.takeIf { settings.speech != MediaPermission.DENY && it.canGenerateVoice }
     if (image == null && speech == null) return
-    val original = if (group == null) find(DeliverResponseProtocol.DELIVER_RESPONSE_TOOL) else checkNotNull(find(GROUP_REPLY))
+    val original = if (group == null) find(DeliverResponseProtocol.DELIVER_RESPONSE_TOOL) else checkNotNull(find(group.replyToolName))
     val peers = if (group?.addressedByOwner == true && image != null && image.portraitLimit > 1) {
         group.input.thread.profile.members.filter { it.id != group.input.memberId }
     } else emptyList()
@@ -94,10 +94,11 @@ internal class ChatExpression(
 ) {
     private val settings = profile.expression
 
+    /** Null means the full group approval would not fit. No consent or media work has started. */
     suspend fun send(
         call: ToolCall, plan: ExpressionPlan, mode: ApprovalMode, approvals: ApprovalRequester,
         draft: (ReplyContent) -> Unit, interrupted: suspend (ReplyContent) -> Unit, effects: TurnEffects,
-    ): ReplyContent {
+    ): ReplyContent? {
         val picture = plan.picture
         val voice = plan.voice
         val people = picture?.subjects.orEmpty()
@@ -116,8 +117,10 @@ internal class ChatExpression(
             mentions, descriptionOnly, imageHost, speechHost, refs.size, plan.parts)
         if (hasPeer || preview.surcharge || descriptionOnly || picture != null && settings.images.needsApproval(mode) ||
             voice != null && settings.speech.needsApproval(mode) || mentions.isNotEmpty() && mode == ApprovalMode.ASK) {
-            val confirmed = approvals.requestPreparedApproval(call.copy(name = SEND_EXPRESSION, argumentsJson = "{}"),
-                protocol.definition, AgentJson.encodeToJsonElement(preview).jsonObject)
+            val approvalCall = call.copy(name = SEND_EXPRESSION, argumentsJson = "{}")
+            val payload = AgentJson.encodeToJsonElement(preview).jsonObject
+            if (group != null && !ApprovalLimits.fits(approvalCall, payload.toString())) return null
+            val confirmed = approvals.requestPreparedApproval(approvalCall, protocol.definition, payload)
             if (!confirmed) throw ExpressionProblem(ExpressionProblem.DECLINED)
         }
         suspend fun verify() {

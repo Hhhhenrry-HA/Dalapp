@@ -3,6 +3,7 @@ package com.henry.dalapp.storage
 import androidx.room.withTransaction
 import com.henry.dalapp.agent.AgentJson
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupProfile
 import com.henry.dalapp.agent.GroupHistory
@@ -347,14 +348,45 @@ class GroupStore internal constructor(
         dao.appendToHistory(journal, GroupWorkRecord(history.last().id, summary.message).row(journal, 0))
     }
 
+    /** Start the member's private turn without recognizing synthetic calls as public progress. */
+    suspend fun recordQuestion(group: GroupTurn, question: AgentMessage, prelude: List<AgentMessage>): Unit = writes.withLock {
+        val input = group.input
+        val id = input.thread.id
+        val after = input.thread.events.last().id
+        require(HostedId.parse(input.memberId) == null && question == group.question.copy(conversationNotice = question.conversationNotice))
+        requireWorkAnchor(requireEvents(publicJournal(id)), input.memberId, after)
+        require(prelude.isEmpty() || DeliverResponseProtocol.matchPreludeAt(prelude, 0)?.messages == prelude)
+        require(prelude.all { !it.isStreaming && !it.isError && !it.privateToTurn && it.attachments.isEmpty() && it.validExpression() })
+        val journal = workJournal(id, input.memberId)
+        val committed = (listOf(question.copy(attachments = normalize(question.attachments))) + prelude).map { GroupWorkRecord(after, it) }
+        val ids = committed.mapTo(hashSetOf()) { it.message.id }
+        require(ids.size == committed.size && ids.none { it.isBlank() })
+        val previous = readWork(journal)
+        val start = previous.indexOfFirst { it.after == after && it.message.id == question.id }
+        if (start >= 0) {
+            require(previous.drop(start).take(committed.size) == committed) { "Group question batch already used" }
+            return@withLock
+        }
+        require(previous.none { it.after == after && it.message.id in ids }) { "Group work record ID already used" }
+        db.withTransaction {
+            if (dao.findById(journal) == null) dao.upsert(ConversationEntity(id = journal, title = ""))
+            for (record in committed) dao.appendToHistory(journal, record.row(journal, 0))
+        }
+    }
+
+    private fun requireWorkAnchor(history: List<GroupEvent>, memberId: String, after: String) {
+        val anchor = history.indexOfFirst { it.id == after }
+        require(anchor >= 0)
+        require(history.subList(0, anchor + 1).asReversed().firstNotNullOfOrNull { it.profile }?.members?.any { it.id == memberId } == true)
+    }
+
     suspend fun record(
         id: String, memberId: String, after: String, message: AgentMessage,
         localRun: PendingGroupRun? = null, reviewedMedia: Set<String> = emptySet(), allowProgress: () -> Boolean = { true },
     ): com.henry.dalapp.agent.GroupProgress? = writes.withLock {
         val history = requireEvents(publicJournal(id))
-        val anchor = history.indexOfFirst { it.id == after }
-        require(anchor >= 0 && message.id.isNotBlank())
-        require(history.subList(0, anchor + 1).asReversed().firstNotNullOfOrNull { it.profile }?.members?.any { it.id == memberId } == true)
+        requireWorkAnchor(history, memberId, after)
+        require(message.id.isNotBlank())
         require(!message.isStreaming && !message.privateToTurn && message.validExpression())
         if (localRun != null) require(localRun.groupId == id && localRun.memberId == memberId && HostedId.parse(memberId) == null)
         val journal = workJournal(id, memberId)

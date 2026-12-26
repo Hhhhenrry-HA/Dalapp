@@ -64,10 +64,12 @@ internal class ServerTurn(
         commit: suspend (AgentMessage, Set<String>) -> Unit,
     ): List<AgentMessage> {
         val id = assistant.id
-        val regeneration = store.regenerationHistory(id, run.id)
-        val history = if (group == null) replyContinuation?.history ?: regeneration ?: store.history(id, run.journal)
-            else group.history(store.groupWork(id, run.groupId, run.id)).dropLast(1) + store.history(id, run.journal).first()
-        val question = replyContinuation?.question ?: regeneration?.last { it.role == MessageRole.USER } ?: history.last()
+        val regeneration = if (group == null) store.regenerationHistory(id, run.id) else null
+        val journal = replyContinuation?.history ?: regeneration ?: store.history(id, run.journal)
+        val history = if (group == null) journal
+            else group.history(store.groupWork(id, run.groupId, run.id)).dropLast(1) + journal
+        val question = if (group != null) journal.first()
+            else replyContinuation?.question ?: regeneration?.last { it.role == MessageRole.USER } ?: journal.last()
         check(if (followingUp) run.journal.isEmpty() && question.isDelegationResume else question.role == MessageRole.USER)
         return withInput(assistant, config, model, run, history, handoffs, cancelContinuations, group,
             executing = true, regeneration = regeneration != null, followingUp = followingUp, currentAttachments = question.attachments,
@@ -130,7 +132,8 @@ internal class ServerTurn(
         val run = com.henry.dalapp.host.HostRun("estimate", ServerEngine.RUNNING, groupId = groupId)
         val history = group.history(store.groupWork(assistant.id, groupId, ""))
         withInput(assistant, config, model, run, history, handoffs, { false }, group, userGrant = userGrant) { input, _, _ ->
-            com.henry.dalapp.host.groupContextSnapshot(input, config.compaction, config.summaryPreset(model) != null)
+            com.henry.dalapp.host.groupContextSnapshot(input, config.compaction, config.summaryPreset(model) != null,
+                prelude = group.prelude(model))
         }
     }
 
@@ -211,7 +214,7 @@ internal class ServerTurn(
                 turnAttachmentTool = store.turnAttachmentTool(id, run, currentAttachments, group?.input, groupFiles),
             )
             if (model.supportsTools) {
-                registry.enableExpression(profile, group, services.expression(config, assistant, run, store, guests), entry.interactive)
+                registry.enableExpression(profile, services.expression(config, assistant, run, store, guests), entry.interactive)
             }
             val definitions = registry.definitions()
             val base = DalappPrompts.buildSystemPrompt(profile, memoryDirectory(memory), supportsTools = model.supportsTools,

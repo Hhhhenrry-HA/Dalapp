@@ -198,7 +198,7 @@ class ConversationHistoryToolsTest {
     @Test fun approvedPrivateHistoryReachesOnlyTheCurrentModelRequest() = runTest {
         val trigger = publicMessage.copy(mentions = listOf(member.id))
         val turn = GroupTurn(GroupInput(group.copy(events = listOf(group.events.first(), trigger)), member.id, trigger.id))
-        val registry = ToolRegistry(ConversationHistoryTools(source, "group:one", true).tools() + turn.tool())
+        val registry = ToolRegistry(ConversationHistoryTools(source, "group:one", true).tools() + turn.tool(), group = turn)
         val receipts = mutableListOf<AgentMessage>()
         val adapter = object : LlmAdapter {
             override suspend fun fetchModels(preset: ModelPreset) = emptyList<String>()

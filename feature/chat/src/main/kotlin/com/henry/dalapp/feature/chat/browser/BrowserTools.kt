@@ -22,7 +22,7 @@ internal class BrowserTools(
     fun tools(): List<AgentTool> = BrowserOp.entries.map { op -> object : AgentTool {
         override val definition = op.definition()
         // ACT classifies the actual action at preparation, including in automatic approval mode.
-        override fun requiresApproval(mode: ApprovalMode) = op == BrowserOp.FILES && mode == ApprovalMode.ASK
+        override fun requiresApproval(mode: ApprovalMode, arguments: JsonObject?) = op == BrowserOp.FILES && mode == ApprovalMode.ASK
 
         override suspend fun parallelAdmission(arguments: JsonObject) = browserParallelAdmission(op, arguments) {
             BrowserAccess.resolve(owner, arguments, BrowserHost.loginSaved, BrowserProfiles.grants::contains)

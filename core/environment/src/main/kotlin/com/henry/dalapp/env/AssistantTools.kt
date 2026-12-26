@@ -23,6 +23,7 @@ import com.henry.dalapp.agent.ToolRegistry
 import com.henry.dalapp.agent.canReadWorkspaceImages
 import com.henry.dalapp.agent.createDeliverResponseTools
 import com.henry.dalapp.agent.createReadSkillTool
+import com.henry.dalapp.agent.replyTools
 
 sealed interface AssistantToolWorkspace {
     data class Routed(val turn: TurnWorkspaces) : AssistantToolWorkspace
@@ -81,7 +82,6 @@ fun AssistantEntry.conversationTools(
     }
     addAll(ConversationHistoryTools(history, group?.input?.thread?.id?.let(::groupConversation),
         group?.addressedByOwner == true).tools())
-    if (group != null) add(group.tool())
     if (entry == AssistantEntry.Private || entry == AssistantEntry.FollowUp) addAll(privateTools())
 }
 
@@ -107,7 +107,8 @@ fun assembleAssistantTools(
     preview: SlidePreview? = null,
     groupFile: GroupFileSnapshot? = null,
 ): ToolRegistry {
-    if (!preset.supportsTools) return ToolRegistry()
+    val group = (entry as? AssistantEntry.Group)?.turn
+    if (!preset.supportsTools) return ToolRegistry(group = group)
     val imageSnapshot = images.takeIf { preset.canReadWorkspaceImages }
     return ToolRegistry(buildList {
         val renderer = preview.takeIf { preset.canReadWorkspaceImages }
@@ -126,13 +127,14 @@ fun assembleAssistantTools(
         }
         if (readSkill != null) add(createReadSkillTool(readSkill))
         addAll(assistantTools())
-        if (delivery != null && DeliverResponseProtocol.isActive(delivery, preset)) {
-            addAll(createDeliverResponseTools(delivery))
+        when {
+            group != null -> addAll(group.replyTools())
+            delivery != null && DeliverResponseProtocol.isActive(delivery, preset) -> addAll(createDeliverResponseTools(delivery))
         }
         serviceTools().filterTo(this) { entry.offersService(it.definition.name) }
         addAll(mcp())
         if (entry.workProducts) turnAttachmentTool?.let(::add)
         add(TaskPlanTool)
         if (entry == AssistantEntry.Scheduled && taskReport != null) add(taskReport)
-    }, returnsHandoffImages = entry is AssistantEntry.Delegated && entry.canReturnImages)
+    }, returnsHandoffImages = entry is AssistantEntry.Delegated && entry.canReturnImages, group = group)
 }

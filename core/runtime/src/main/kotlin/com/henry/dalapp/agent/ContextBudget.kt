@@ -78,10 +78,13 @@ internal class CompactionRange(
         while (end > 0) {
             var start = end - 1
             while (start > 0 && records[start].role == MessageRole.TOOL && records[start - 1].role != MessageRole.USER) start--
+            // The approval pair and preceding read pair form one local prelude, even on a later cut.
+            if (DeliverResponseProtocol.matchPreludeAt(records, start - 2) != null) start -= 2
             if (start <= required) break
             if (start != user) {
-                if (costs[start] > cap - retained) break
-                retained += costs[start]
+                val cost = (start until end).sumOf { costs[it].toLong() }
+                if (cost > cap - retained) break
+                retained += cost.toInt()
             }
             end = start
         }

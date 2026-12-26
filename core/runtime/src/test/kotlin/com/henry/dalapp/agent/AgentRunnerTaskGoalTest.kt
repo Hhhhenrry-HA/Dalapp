@@ -88,6 +88,98 @@ class AgentRunnerTaskGoalTest {
         }
     }
 
+    private fun group(delivery: Boolean): GroupTurn {
+        val members = listOf(GroupMember("a", "A", "phone"), GroupMember("b", "B", "server"))
+        val start = GroupEvent(profile = GroupProfile("Team", members))
+        val question = GroupEvent(text = "Check offers", mentions = listOf("a"))
+        return GroupTurn(GroupInput(GroupThread("team", listOf(start, question)), "a", question.id),
+            delivery = DeliverResponseConfig(enabled = delivery))
+    }
+
+    @Test fun aPeerQuestionEndsOnlyTheSpeakingTurnAndNeverReleasesUnverifiedWork() = runTest {
+        val image = MessageAttachment(name = "chart.png", mimeType = "image/png", localPath = "chart", kind = AttachmentKind.IMAGE)
+        val draw = object : AgentTool {
+            override val definition = ToolDefinition(IMAGE_GENERATE_TOOL_NAME, "", buildJsonObject {}, readOnly = true)
+            override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject) =
+                ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}", attachments = listOf(image))
+        }
+        for (enabled in listOf(false, true)) for (status in listOf("active", "waiting", "blocked")) {
+            val group = group(enabled)
+            val body = if (enabled) "body" else "text"
+            val ask = ToolCall("ask", group.replyToolName, """{"$body":"Can you check?","mentions":["b"]}""")
+            val harness = RunScript(listOf(
+                Reply(calls = listOf(ToolCall("draw", IMAGE_GENERATE_TOOL_NAME, "{}"))),
+                plan("start", status = status, reason = "Missing price".takeUnless { status == "active" }),
+                Reply("Draft", listOf(ask)),
+            ), listOf(draw), group)
+            val rows = harness.run(approve = { true })
+            assertEquals(listOf("ask"), harness.approvals)
+            assertEquals(status, rows.latestTaskPlan()?.status)
+            assertEquals(GroupOutput("Can you check?", listOf("b"), group.input.triggerId), group.result(rows))
+            assertTrue(rows.none { it.groupProgress() != null })
+            assertEquals(null, recoveredGroupOutput(rows))
+        }
+    }
+
+    @Test fun decliningAPeerQuestionCannotLeakItsTextOrRecipientsIntoTheNextReply() = runTest {
+        val group = group(delivery = true)
+        val ask = ToolCall("ask", group.replyToolName, """{"body":"Ask B","mentions":["b"]}""")
+        val explanation = ToolCall("explain", group.replyToolName, """{"body":"Missing price"}""")
+        val harness = RunScript(listOf(plan("hold", status = "blocked", reason = "Missing price"),
+            Reply("Draft", listOf(ask)), Reply(calls = listOf(explanation))), group = group)
+        val rows = harness.run()
+        assertEquals(listOf("ask"), harness.approvals)
+        assertEquals(ToolOutcomeStatus.SKIPPED, rows.single { it.toolCallId == "ask" }.toolStatus)
+        assertEquals(GroupOutput("Missing price", emptyList(), group.input.triggerId), group.result(rows))
+        assertTrue(rows.none { it.groupProgress() != null })
+    }
+
+    @Test fun groupApprovalMeasuresTheWholePreviewAndRawArgumentsWithoutTruncation() = runTest {
+        for (enabled in listOf(false, true)) {
+            val turn = group(enabled)
+            val key = if (enabled) "body" else "text"
+            val target = GroupOutput("", listOf("b"), turn.input.triggerId)
+            val overhead = AgentJson.encodeToString(GroupOutput.serializer(), target).length
+            val body = "x".repeat(ApprovalLimits.MAX_PREVIEW_CHARS - overhead)
+            fun ask(id: String, text: String, length: Int = 0) = Reply(calls = listOf(ToolCall(id, turn.replyToolName,
+                """{"$key":"$text","mentions":["b"]}""".padEnd(length))))
+            val script = RunScript(listOf(
+                ask("preview", body + "x"), ask("arguments", "Short", ApprovalLimits.MAX_ARGUMENT_CHARS + 1),
+                ask("fits", body, ApprovalLimits.MAX_ARGUMENT_CHARS),
+            ), group = turn)
+            val rows = script.run(approve = { true })
+            assertEquals(listOf("fits"), script.approvals)
+            assertEquals(listOf("preview", "arguments"), rows.filter { it.toolStatus == ToolOutcomeStatus.FAILED }.map { it.toolCallId })
+            assertEquals(target.copy(text = body), turn.result(rows))
+
+            val automatic = group(enabled)
+            val direct = RunScript(listOf(ask("auto", body + "x")), group = automatic)
+            val sent = direct.run(mode = ApprovalMode.AUTO)
+            assertTrue(direct.approvals.isEmpty())
+            assertEquals(body + "x", automatic.result(sent).text)
+        }
+    }
+
+    @Test fun handedBackGoalsKeepOnlyTheOriginalDeliveryReviewAndWrittenReply() = runTest {
+        val read = ToolCall("read", DeliverResponseProtocol.READ_REQUIREMENTS_TOOL, "{}")
+        val check = ToolCall("check", DeliverResponseProtocol.REQUEST_APPROVAL_TOOL, "{}")
+        val send = ToolCall("send", DeliverResponseProtocol.DELIVER_RESPONSE_TOOL, """{"body":"Missing price"}""")
+        for (status in listOf("waiting", "blocked")) for (turn in listOf(null, group(delivery = true))) {
+            val delivery = turn?.replyTools() ?: createDeliverResponseTools(DeliverResponseConfig(true, "Check currency."))
+            val hold = plan("hold", status = status, reason = "Missing price")
+            val harness = RunScript(listOf(
+                Reply(calls = hold.calls + read), Reply(calls = listOf(check)), Reply(calls = listOf(send)),
+            ), if (turn == null) delivery else emptyList(), turn)
+            val rows = harness.run()
+            val expected = delivery.map { it.definition }.toSet()
+            assertEquals(listOf(expected, expected), harness.offeredTools.drop(1).map { it.toSet() })
+            assertEquals(List(4) { ToolOutcomeStatus.SUCCEEDED }, rows.mapNotNull { it.toolStatus })
+            assertEquals(status, rows.latestTaskPlan()?.status)
+            assertTrue(harness.approvals.isEmpty())
+            if (turn != null) assertEquals(GroupOutput("Missing price", emptyList(), turn.input.triggerId), turn.result(rows))
+        }
+    }
+
     @Test fun aHandoffCannotBeUndoneByAnotherToolCallWithoutUserInput() = runTest {
         val waiting = plan("wait", status = "waiting", reason = "Which region should I check?")
         val resume = plan("resume")
@@ -196,7 +288,7 @@ class AgentRunnerTaskGoalTest {
             var generations = 0
             val generator = object : AgentTool {
                 override val definition = ToolDefinition(name, name, buildJsonObject {}, readOnly = false)
-                override fun requiresApproval(mode: ApprovalMode) = false
+                override fun requiresApproval(mode: ApprovalMode, arguments: kotlinx.serialization.json.JsonObject?) = false
                 override suspend fun execute(arguments: kotlinx.serialization.json.JsonObject): ToolExecutionResult {
                     generations++
                     return ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}", attachments = listOf(file))
@@ -414,8 +506,11 @@ class AgentRunnerTaskGoalTest {
         val stopAfterTextThenCalls: Boolean = false,
     )
 
-    private class RunScript(private val replies: List<Reply>, private val tools: List<AgentTool> = emptyList()) {
+    private class RunScript(
+        private val replies: List<Reply>, private val tools: List<AgentTool> = emptyList(), private val group: GroupTurn? = null,
+    ) {
         val drafts = mutableListOf<AgentMessage>()
+        val offeredTools = mutableListOf<List<ToolDefinition>>()
         val approvals = mutableListOf<String>()
         val events = mutableListOf<AgentRunEvent>()
         var requests = 0
@@ -427,10 +522,12 @@ class AgentRunnerTaskGoalTest {
             awaitingDelegations: suspend () -> Boolean = { false },
             effects: TurnEffects = TurnEffects(),
             resumedPlan: TaskPlan? = null,
+            mode: ApprovalMode = ApprovalMode.ASK,
             approve: () -> Boolean = { false },
         ): List<AgentMessage> {
             val adapter = object : LlmAdapter {
                 override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+                    offeredTools += request.tools
                     val reply = replies.getOrNull(requests++) ?: throw AssertionError("Unexpected request after handoff")
                     if (reply.stopAfterTextThenCalls) onDraft(StreamDraft(text = reply.text))
                     onDraft(StreamDraft(text = reply.text, provisionalToolCalls = reply.calls))
@@ -445,8 +542,8 @@ class AgentRunnerTaskGoalTest {
                 preset = ModelPreset(name = "Test", model = "mock"),
                 systemPrompt = "",
                 initialHistory = history,
-                toolRegistry = ToolRegistry(listOf(TaskPlanTool) + tools),
-                approvalMode = ApprovalMode.ASK,
+                toolRegistry = ToolRegistry(listOf(TaskPlanTool) + tools + group?.replyTools().orEmpty(), group = group),
+                approvalMode = mode,
                 approvalRequester = object : ApprovalRequester {
                     override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean {
                         approvals += call.id

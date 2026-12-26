@@ -385,7 +385,7 @@ internal class AssistantLane(
         val ref = if (req.action == com.henry.dalapp.host.HOST_GROUP_CONTEXT) req.groupRef ?: return error("INVALID") else null
         val group = ref?.let {
             val thread = store.authorizedGroup(id, it) ?: return error("STALE_GROUP_HISTORY")
-            GroupTurn.idle(thread, HostedId(req.serverId, id).key, remote = true)
+            GroupTurn.idle(thread, HostedId(req.serverId, id).key, remote = true, delivery = req.groupDelivery ?: DeliverResponseConfig())
         }
         val value = try {
             val handoffs = ServerHandoffs(assistant, lanes, store, sharing)
@@ -437,15 +437,16 @@ internal class AssistantLane(
         val grant = req.modelGrant ?: return error("INVALID")
         if (!validUuid(req.runId) || req.text.isNotEmpty() || store.hasHistoryOperation(id, req.runId)) return error("INVALID")
         val thread = store.authorizedGroup(id, ref) ?: return error("STALE_GROUP_HISTORY")
+        val digest = ref.compactionDigest(req.groupDelivery)
         store.groupKey(id, req.runId)?.let { prior ->
-            if (prior.groupId != thread.id || prior.digest != ref.compactionDigest()) return error("INVALID")
+            if (prior.groupId != thread.id || prior.digest != digest) return error("INVALID")
             val run = store.runState(id, req.runId) ?: return error("NOT_FOUND")
             return if (run.compacting) HostReply(true, run = run) else error("INVALID")
         }
         if (store.runState(id, req.runId) != null) return error("INVALID")
         if (current.active != null) return error("BUSY")
         if (current.revision != req.revision || current.modelId != req.modelId) return error("STALE")
-        val group = GroupTurn.idle(thread, HostedId(req.serverId, id).key, remote = true)
+        val group = GroupTurn.idle(thread, HostedId(req.serverId, id).key, remote = true, delivery = req.groupDelivery ?: DeliverResponseConfig())
         val history = group.history(store.groupWork(id, thread.id, ""))
         val model = sharing.config.preset(req.modelId) ?: return error("MODEL_UNAVAILABLE")
         if (!ContextBudget.canCompact(history, current.applyReasoning(model))) return error("NO_COMPACTION")
@@ -453,7 +454,7 @@ internal class AssistantLane(
         val failure = try {
             sharing.admit(id, current.modelId, grant, req.compaction, ServerSharing.Compression.MANUAL) { config, admitted ->
                 scope.ensureActive()
-                store.beginGroupCompaction(id, ref, run, thread.events.last().id)
+                store.beginGroupCompaction(id, ref, run, thread.events.last().id, digest)
                 stopRequested = false
                 publish(current.copy(active = run))
                 scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -559,7 +560,7 @@ internal class AssistantLane(
         val thread = store.authorizedGroup(id, ref) ?: return error("STALE_GROUP_HISTORY")
         val input = thread.groupInput(member, req.itemId, req.attachments)
         input.validateFor(req.groupId, member, req.attachments)?.let { return error(it) }
-        val digest = ref.sendDigest(req.itemId, req.attachments)
+        val digest = ref.sendDigest(req.itemId, req.attachments, req.groupDelivery)
         val group = ref.groupId
         if (previous != null) {
             if (previous.groupId != group || previous.digest != digest) return error("INVALID")
@@ -576,7 +577,7 @@ internal class AssistantLane(
             if (next < index) return error("STALE_GROUP_HISTORY")
             index = next
         }
-        val prepared = GroupTurn(input, req.attachments.map { it.attachment() })
+        val prepared = GroupTurn(input, req.attachments.map { it.attachment() }, delivery = req.groupDelivery ?: DeliverResponseConfig())
         if (store.groupQuestionUsed(id, prepared.question.id)) return error("STALE")
         return try {
             start(current, HostRun(req.runId, RUNNING, groupId = group, sharesGroupProgress = true, startedAt = System.currentTimeMillis()), "",
@@ -704,7 +705,8 @@ internal class AssistantLane(
             val questionToStore = if (continuation == null && task == null && source == null && history == null)
                 store.withConversationNotice(id, config.serverId, question, group) else question
             if (group == null) store.begin(id, questionToStore, run, task, sender, incoming, history, replyContinuation)
-            else store.beginGroup(id, questionToStore, run, group.input.thread.events.last().id, checkNotNull(groupDigest), incoming, checkNotNull(groupRef))
+            else store.beginGroup(id, questionToStore, run, group.input.thread.events.last().id, checkNotNull(groupDigest),
+                incoming, checkNotNull(groupRef), prelude = group.prelude(model))
             // Cleanup failure never turns a committed send into a failure. The bounded sweep will retry.
             if (incoming.isNotEmpty()) runCatching { store.uploads.discard(id, run.id) }
             groupFiles = group?.let { ServerGroupAttachments(id, run, it.input, store.uploads, mutex, ::transcriptChanged) }
@@ -761,8 +763,8 @@ internal class AssistantLane(
             currentCoroutineContext().ensureActive()
             val current = checkNotNull(view)
             // Never ask for approval of an abbreviated command or a partial change set.
-            val previewLimit = if (call.name == UpdateProfileTool.TOOL_NAME) HostWire.MAX_CHAT_CHARS else 64 * 1024
-            require(preview.length <= previewLimit && call.argumentsJson.length <= 128 * 1024)
+            val previewLimit = if (call.name == UpdateProfileTool.TOOL_NAME) HostWire.MAX_CHAT_CHARS else ApprovalLimits.MAX_PREVIEW_CHARS
+            require(ApprovalLimits.fits(call, preview, previewLimit))
             val next = checkNotNull(current.active).copy(status = APPROVAL, approvalId = UUID.randomUUID().toString(),
                 approvalCall = call, preview = preview)
             store.publish(id, next)
@@ -935,7 +937,10 @@ internal class AssistantLane(
             }
         } catch (failure: InterruptedReply) {
             // A partial stream never authorizes the provisional tool calls.
-            if (!effects.unconfirmed) detail = if (admitted.isOrdinaryPrivateReply && admitted.id == origin) failure.issue.label
+            if (!effects.unconfirmed && group != null && failure.issue == ReplyIssue.DELIVERY_REQUIRED) {
+                status = FAILED
+                detail = failure.issue.label
+            } else if (!effects.unconfirmed) detail = if (admitted.isOrdinaryPrivateReply && admitted.id == origin) failure.issue.label
                 else "模型没有返回完整回复。请核对已有结果后再决定是否重试。"
         } catch (_: Exception) {
             if (!effects.unconfirmed) { status = FAILED; detail = "好友未能完成请求，请核对模型服务或查看对话。" }

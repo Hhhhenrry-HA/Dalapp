@@ -934,7 +934,9 @@ internal fun ToolApprovalInlineCard(
     val workspaceLabel = hostedTarget ?: target?.label() ?: if (isWorkspaceTool(call.name) && memory == null) {
         stringResource(R.string.tool_workspace_unrecorded)
     } else null
-    val action = toolAction(call.name, memory)
+    val mention = groupMembers.isNotEmpty() && (call.name == com.henry.dalapp.agent.GROUP_REPLY ||
+        call.name == com.henry.dalapp.agent.DeliverResponseProtocol.DELIVER_RESPONSE_TOOL)
+    val action = if (mention) stringResource(R.string.group_ask_members) else toolAction(call.name, memory)
     val proposal = remember(call) {
         if (call.name == com.henry.dalapp.agent.SKILL_SAVE_TOOL_NAME && args != null)
             com.henry.dalapp.agent.SkillProposal.parse(args)?.document else null
@@ -953,7 +955,7 @@ internal fun ToolApprovalInlineCard(
     }
     val browser = preview?.takeIf { com.henry.dalapp.feature.chat.browser.BrowserOp.named(call.name) != null }
     val detail = when {
-        call.name == com.henry.dalapp.agent.GROUP_REPLY && preview != null -> {
+        mention && preview != null -> {
             val recipients = mutableListOf<String>()
             for (id in preview.strings("mentions")) {
                 val member = groupMembers.singleOrNull { it.id == id } ?: continue

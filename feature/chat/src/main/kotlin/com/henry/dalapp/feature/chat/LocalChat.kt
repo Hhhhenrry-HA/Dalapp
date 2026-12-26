@@ -4,7 +4,6 @@ import com.henry.dalapp.designsystem.R as DesignR
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.env.conversationTools
 import com.henry.dalapp.env.AssistantEntry
 import com.henry.dalapp.agent.TurnConclusion
@@ -970,7 +969,7 @@ class LocalChat(
             hasMemory = true,
         )
         val prompt = if (turn?.scheduled != null) base + turn.scheduled.context() else base
-        return if (DeliverResponseProtocol.isActive(currentSettings.deliverResponse, preset)) {
+        return if (group == null && DeliverResponseProtocol.isActive(currentSettings.deliverResponse, preset)) {
             DeliverResponseProtocol.systemPrompt(prompt)
         } else prompt
     }
@@ -1050,7 +1049,7 @@ class LocalChat(
             if (preset.supportsTools) {
                 val image = currentSettings.imageGen
                 val speech = speechStore.config.value.tts
-                registry.enableExpression(persona.profile, group, chatMedia(image, speech,
+                registry.enableExpression(persona.profile, chatMedia(image, speech,
                     imageGen.withImageStorage(snapshots::saveGeneratedImage), snapshots::saveVoice,
                     current = { usesImage, usesSpeech ->
                         val owner = repo.getConversation(persona.id)
@@ -1099,7 +1098,7 @@ class LocalChat(
                 } ?: throw GroupIssue("已保留最近一轮，暂时没有更早的内容可压缩。")
             } else null
             val next = if (marker == null) request else request.copy(messages = request.messages + marker)
-            com.henry.dalapp.host.groupContextSnapshot(next, policy, target != null).forMember(target)
+            com.henry.dalapp.host.groupContextSnapshot(next, policy, target != null, prelude = group.prelude(next.preset)).forMember(target)
         }
 
     private suspend fun <T> withGroupInput(
@@ -1111,7 +1110,7 @@ class LocalChat(
         val owner = input.memberId
         val id = input.thread.id
         val target = checkNotNull(repo.getConversation(owner)?.takeIf { it.isAssistant && owner !in deleting })
-        val current = repo.preferences.settings.first().copy(deliverResponse = DeliverResponseConfig())
+        val current = repo.preferences.settings.first()
         val profiles = repo.getProviderProfiles()
         val preset = checkNotNull(target.resolvePreset(profiles.flatMap { it.toPresets() }, current.defaultPresetId))
             .copy(reasoningLevel = target.reasoningLevel)
@@ -1145,10 +1144,10 @@ class LocalChat(
         }
     }
 
-    private suspend fun runGroupMember(input: GroupInput, delivery: PendingGroupRun, approvals: ApprovalRequester,
+    private suspend fun runGroupMember(group: GroupTurn, delivery: PendingGroupRun, approvals: ApprovalRequester,
         onOversizedProgress: () -> Unit, compacting: (Boolean) -> Unit,
     ): GroupOutput {
-        val group = GroupTurn(input)
+        val input = group.input
         val operation = currentCoroutineContext().job
         val effects = TurnEffects()
         suspend fun save(message: AgentMessage, reviewedMedia: Set<String> = emptySet()): Unit = withContext(NonCancellable) {
@@ -1157,8 +1156,9 @@ class LocalChat(
             if (progress != null && progress.text == null) onOversizedProgress()
         }
         return withGroupInput(group, delivery, compacting) { request, registry, mode, snapshots, images, compression, _, _ ->
-            save(request.messages.last())
-            val produced = runner.run(request.preset, request.systemPrompt, request.messages, registry, mode, approvals,
+            val prelude = group.prelude(request.preset)
+            withContext(NonCancellable) { repo.groups.recordQuestion(group, request.messages.last(), prelude) }
+            val produced = runner.run(request.preset, request.systemPrompt, request.messages + prelude, registry, mode, approvals,
                 conversationId = request.conversationId, effects = effects,
                 beforeRequest = { request -> group.prepare(request, compression) { save(it) } },
                 onEvent = { event ->

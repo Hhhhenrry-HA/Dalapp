@@ -8,7 +8,7 @@ import java.util.UUID
 import kotlin.random.Random
 
 /**
- * 本机答复交付配置。
+ * 答复交付配置。群聊按执行轮冻结，工作要求仅进入对应成员的模型请求。
  *
  * [workRequirements] 为 null 时沿用内置默认要求，支持“使用默认 / 已自定义 / 恢复默认”语义。
  */
@@ -42,7 +42,7 @@ data class DeliveryPrelude(
 }
 
 /**
- * 本机答复交付协议的唯一事实来源。
+ * 答复交付协议的唯一事实来源。
  * 工具名、标记、提示文本、预演构造/匹配和已交付正文提取均由此处提供。
  */
 object DeliverResponseProtocol {

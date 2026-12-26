@@ -34,10 +34,12 @@ data class HostContext(
 )
 
 /** Idle group requests include the member's own work but no invented mention or draft. */
-fun groupContextSnapshot(input: LlmChatRequest, policy: HostCompaction, available: Boolean): HostContext {
+fun groupContextSnapshot(
+    input: LlmChatRequest, policy: HostCompaction, available: Boolean, prelude: List<AgentMessage> = emptyList(),
+): HostContext {
     val history = input.messages
     val usage = conversationUsage(history)
-    val estimate = ContextProjection.project(input)
+    val estimate = ContextProjection.project(if (prelude.isEmpty()) input else input.copy(messages = history + prelude))
     val markers = history.filter { it.compaction?.applied == true }
     val summary = markers.lastOrNull()?.content?.let { if (it.length > 64_000) it.take(64_000) + "…" else it }
     return HostContext(estimate.tokens, ContextBudget.inputLimit(input.preset), policy.trigger(input.preset),

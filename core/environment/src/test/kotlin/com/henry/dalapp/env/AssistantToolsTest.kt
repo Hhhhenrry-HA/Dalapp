@@ -30,7 +30,7 @@ class AssistantToolsTest {
         val owner = names(AssistantEntry.Group(direct))
         assertTrue(CANCEL_CONTINUATIONS_TOOL in private && GROUP_REPLY !in private)
         assertEquals(private - CANCEL_CONTINUATIONS_TOOL, names(AssistantEntry.Replacement))
-        assertEquals(private - CANCEL_CONTINUATIONS_TOOL + GROUP_REPLY, owner)
+        assertEquals(private - CANCEL_CONTINUATIONS_TOOL, owner)
         val restricted = setOf(UpdateProfileTool.TOOL_NAME, SKILL_SAVE_TOOL_NAME, TASK_PLAN_TOOL_NAME, SKILL_READ_TOOL_NAME)
         assertTrue(owner.containsAll(restricted))
         assertEquals(owner - restricted, names(AssistantEntry.Group(relay)))
@@ -38,6 +38,31 @@ class AssistantToolsTest {
         assertEquals(private - restricted - CANCEL_CONTINUATIONS_TOOL, names(AssistantEntry.Scheduled))
         assertTrue(names(AssistantEntry.Delegated(true)).isEmpty())
         assertEquals(owner, names(AssistantEntry.Group(GroupTurn.idle(thread, member.id, remote = true))))
+    }
+
+    @Test fun groupRouteUsesOnlyTheAdmittedMembersDeliveryAndModelCapabilities() {
+        val speaker = GroupMember("a", "A", "phone")
+        val peer = GroupMember("b", "B", "server")
+        val profile = GroupEvent(profile = GroupProfile("Team", listOf(speaker, peer)))
+        val invite = GroupEvent(sender = peer, text = "Check", mentions = listOf(speaker.id))
+        val input = GroupInput(GroupThread("room", listOf(profile, invite)), speaker.id, invite.id)
+        val files = LocalDirectoryWorkspace(temporary.newFolder())
+        val hosts = listOf(AssistantToolWorkspace.FilesOnly(files),
+            AssistantToolWorkspace.Routed(TurnWorkspaces(files, LOCAL_WORKSPACE_ID, emptyList())))
+        val preset = ModelPreset(name = "Tools")
+        val config = DeliverResponseConfig(enabled = true, workRequirements = "Use metric units.")
+        val routeNames = DeliverResponseProtocol.TOOL_NAMES + GROUP_REPLY
+        for (host in hosts) {
+            fun routes(turn: GroupTurn, model: ModelPreset = preset) = assembleAssistantTools(model, host,
+                entry = AssistantEntry.Group(turn), delivery = config.copy(enabled = !turn.delivery.enabled))
+                .definitions().map { it.name }.filter { it in routeNames }
+            val active = GroupTurn(input, delivery = config)
+            assertFalse(active.addressedByOwner)
+            assertEquals(listOf(GROUP_REPLY), routes(GroupTurn(input)))
+            assertEquals(DeliverResponseProtocol.TOOL_NAMES.toList(), routes(active))
+            assertEquals(routes(active), routes(GroupTurn.idle(input.thread, speaker.id, remote = true, delivery = config)))
+            assertTrue(routes(active, preset.copy(supportsTools = false)).isEmpty())
+        }
     }
 
     @Test fun bothHostsRequireARealReturnChannelAndOnlyScheduledRunsReportTasks() {

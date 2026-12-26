@@ -8,16 +8,27 @@ import kotlinx.serialization.json.JsonObject
 private const val MAX_RETRIES = 3
 const val MODEL_RETRY_MAX_WAIT_MS = 30_000L
 
-private fun LlmChatResult.issue(): ReplyIssue? = when {
+/** Receipts can address either ID. The two aliases of one call must not name a sibling. */
+private fun List<ToolCall>.hasAmbiguousIds(): Boolean {
+    if (isEmpty()) return false
+    val seen = hashSetOf<String>()
+    return any { call ->
+        val wire = call.wireId()
+        call.id.isBlank() || !seen.add(call.id) || (wire != call.id && !seen.add(wire))
+    }
+}
+
+private fun LlmChatResult.issue(requireDelivery: Boolean): ReplyIssue? = when {
     completionState != CompletionState.COMPLETE && (toolCalls.isNotEmpty() ||
         finishReason == "MALFORMED_FUNCTION_CALL" || finishReason == "UNEXPECTED_TOOL_CALL") -> ReplyIssue.TOOL_ARGUMENTS
     completionState == CompletionState.TRUNCATED -> ReplyIssue.TRUNCATED
     completionState != CompletionState.COMPLETE -> ReplyIssue.INCOMPLETE
-    toolCalls.any { call ->
+    toolCalls.hasAmbiguousIds() || toolCalls.any { call ->
         call.name.isBlank() || try {
             AgentJson.parseToJsonElement(call.argumentsJson.ifBlank { "{}" }) !is JsonObject
         } catch (_: IllegalArgumentException) { true }
     } -> ReplyIssue.TOOL_ARGUMENTS
+    requireDelivery && toolCalls.isEmpty() && text.isNotBlank() -> ReplyIssue.DELIVERY_REQUIRED
     toolCalls.isNotEmpty() || text.isNotBlank() -> null
     thoughts.isNotEmpty() -> ReplyIssue.THOUGHT_ONLY
     else -> ReplyIssue.EMPTY
@@ -38,13 +49,14 @@ private fun LlmChatRequest.correct(issue: ReplyIssue): LlmChatRequest {
 internal suspend fun LlmAdapter.requestWithRetry(
     request: LlmChatRequest,
     onEvent: suspend (AgentRunEvent) -> Unit,
+    requireDelivery: Boolean,
     allowMediaOnly: () -> Boolean,
     onDraft: (StreamDraft) -> Unit,
 ): LlmChatResult {
     var retries = 0
     var current = request
     var correctedCalls = false
-    var correctedEmpty = false
+    var correctedReply = false
     while (true) {
         currentCoroutineContext().ensureActive()
         var failure: ProviderRequestException? = null
@@ -55,10 +67,11 @@ internal suspend fun LlmAdapter.requestWithRetry(
             null
         }
         currentCoroutineContext().ensureActive()
-        val issue = result?.issue() ?: failure?.issue
+        val issue = result?.issue(requireDelivery) ?: failure?.issue
         val empty = issue == ReplyIssue.EMPTY || issue == ReplyIssue.THOUGHT_ONLY
+        val fixReply = empty || issue == ReplyIssue.DELIVERY_REQUIRED
         if (result != null) {
-            if (issue == null || empty && allowMediaOnly()) return result
+            if (issue == null || empty && !requireDelivery && allowMediaOnly()) return result
             onEvent(AgentRunEvent.RequestLogged(result.requestLog.copy(errorMessage = issue.label)))
         } else {
             val error = requireNotNull(failure)
@@ -68,14 +81,14 @@ internal suspend fun LlmAdapter.requestWithRetry(
         val waitMs = maxOf(1000L shl retries, failure?.retryAfterMillis ?: 0L)
         val fixCalls = issue == ReplyIssue.TOOL_ARGUMENTS
         if (retries >= MAX_RETRIES || waitMs > MODEL_RETRY_MAX_WAIT_MS || issue == ReplyIssue.TRUNCATED ||
-            (fixCalls && correctedCalls) || (empty && correctedEmpty)) {
+            (fixCalls && correctedCalls) || (fixReply && correctedReply)) {
             if (fixCalls) onDraft(StreamDraft())
             if (failure != null) throw failure
             throw InterruptedReply(requireNotNull(result).completionState, requireNotNull(issue))
         }
         onDraft(StreamDraft())
-        if (fixCalls || empty) {
-            if (fixCalls) correctedCalls = true else correctedEmpty = true
+        if (fixCalls || fixReply) {
+            if (fixCalls) correctedCalls = true else correctedReply = true
             current = request.correct(requireNotNull(issue)).also { requireContextFits(it) }
         }
         onEvent(AgentRunEvent.ModelRetry(failure?.failureStatus, ++retries, MAX_RETRIES, waitMs, issue = issue))

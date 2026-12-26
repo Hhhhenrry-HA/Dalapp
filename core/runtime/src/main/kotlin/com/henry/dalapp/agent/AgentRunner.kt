@@ -55,7 +55,7 @@ interface AgentTool {
     val concludesTurn: Boolean get() = false
     /** A file can be delivered without ending the turn. */
     val deliversResult: Boolean get() = concludesTurn
-    fun requiresApproval(mode: ApprovalMode): Boolean = !definition.readOnly && mode == ApprovalMode.ASK
+    fun requiresApproval(mode: ApprovalMode, arguments: JsonObject? = null): Boolean = !definition.readOnly && mode == ApprovalMode.ASK
     /** Pure admission. Opt in only if preparation and execution are concurrent-safe and cannot ask for approval. */
     fun supportsParallelExecution(arguments: JsonObject): Boolean = false
     /** Read-only admission may switch to the dispatcher that owns the policy snapshot. */
@@ -108,6 +108,7 @@ class PreparedTool private constructor(
 class ToolRegistry(
     tools: List<AgentTool> = emptyList(),
     internal val returnsHandoffImages: Boolean = false,
+    internal val group: GroupTurn? = null,
 ) {
     private val map = LinkedHashMap<String, AgentTool>()
 
@@ -129,7 +130,8 @@ class ToolRegistry(
             return
         }
         register(object : AgentTool by tool {
-            override fun requiresApproval(mode: ApprovalMode) = permission == MediaPermission.ASK || tool.requiresApproval(mode)
+            override fun requiresApproval(mode: ApprovalMode, arguments: JsonObject?) =
+                permission == MediaPermission.ASK || tool.requiresApproval(mode, arguments)
             override suspend fun prepare(arguments: JsonObject): PreparedTool {
                 val prepared = tool.prepare(arguments)
                 if (prepared.failure != null) return prepared
@@ -165,6 +167,22 @@ class ToolRegistry(
 
 /** Approval was granted, but the device owning the proposed change could not commit it. */
 class ApprovalSaveFailed : Exception()
+
+/** Measure the full serialized approval, not the visible text or the transport's byte count. */
+object ApprovalLimits {
+    const val MAX_PREVIEW_CHARS = 64 * 1024
+    const val MAX_ARGUMENT_CHARS = 128 * 1024
+
+    fun fits(call: ToolCall, preview: String, previewLimit: Int = MAX_PREVIEW_CHARS) =
+        preview.length <= previewLimit && call.argumentsJson.length <= MAX_ARGUMENT_CHARS
+
+    internal val oversizedReceipt = buildJsonObject {
+        put("ok", JsonPrimitive(false))
+        put("error", JsonPrimitive("approval_too_large"))
+        put("maxPreviewChars", JsonPrimitive(MAX_PREVIEW_CHARS))
+        put("maxArgumentChars", JsonPrimitive(MAX_ARGUMENT_CHARS))
+    }.toString()
+}
 
 interface ApprovalRequester {
     suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean
@@ -242,7 +260,17 @@ class AgentRunner(
             }
         }
         val retainedMediaCount = produced.size
-        val group = toolRegistry.find(GROUP_REPLY) != null
+        val group = toolRegistry.group != null
+        val writtenReply = toolRegistry.find(toolRegistry.group?.replyToolName ?: DeliverResponseProtocol.DELIVER_RESPONSE_TOOL)
+            ?.takeIf { it.concludesTurn }
+        val delivery = writtenReply?.definition?.name == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL
+        // Use the original written schema, not the media overlay. Only the delivery review may accompany it.
+        val handoffTools = if (delivery) {
+            DeliverResponseProtocol.TOOL_NAMES.mapNotNull { name ->
+                toolRegistry.find(name)?.takeIf { it === writtenReply || it.definition.readOnly }?.definition
+            }
+        } else listOfNotNull(writtenReply?.definition)
+        fun allowedAfterHandoff(call: ToolCall) = handoffTools.any { it.name == call.name }
         var hasGroupMedia = false
         // A premature final reply is not a public message or a durable tool action. Only the
         // immediately following request needs this correction, outside the stored history cut.
@@ -261,8 +289,7 @@ class AgentRunner(
         suspend fun step(): Boolean {
             currentCoroutineContext().ensureActive()
             val handoff = taskPlan.handoffReason
-            val writtenReply = toolRegistry.find(DeliverResponseProtocol.DELIVER_RESPONSE_TOOL)?.takeIf { it.concludesTurn }
-            val tools = if (handoff == null) toolRegistry.definitions() else listOfNotNull(writtenReply?.definition)
+            val tools = if (handoff == null) toolRegistry.definitions() else handoffTools
             val request = LlmChatRequest(preset, systemPrompt, working.toList(), tools, conversationId, reasoningLevel, contextRevisions.orEmpty())
             val marker = if (resuming == null) beforeRequest(request) else {
                 requireContextFits(request)
@@ -298,6 +325,7 @@ class AgentRunner(
             }
             suspend fun requestStep() = adapter.requestWithRetry(
                 request = prepared,
+                requireDelivery = group && delivery && !taskPlan.needsReview,
                 allowMediaOnly = {
                     handoff == null && (hasGroupMedia ||
                         toolRegistry.returnsHandoffImages && generatedHandoffImages(produced).isNotEmpty())
@@ -354,7 +382,7 @@ class AgentRunner(
                 finalCorrection = listOf(taskPlan.review(toolRegistry.hasPendingWork))
                 return false
             }
-            if (handoff != null && result.toolCalls.any { it.name != writtenReply?.definition?.name }) {
+            if (handoff != null && !result.toolCalls.all(::allowedAfterHandoff)) {
                 throw UnfinishedGoal(handoff)
             }
             if (result.toolCalls.isEmpty() && taskPlan.needsReview) return continueGoal()
@@ -404,12 +432,15 @@ class AgentRunner(
                 if (plan == null) throw InterruptedReply(CompletionState.INCOMPLETE, ReplyIssue.TOOL_ARGUMENTS)
                 if (taskPlan.needsReview) return continueGoal()
                 if (toolRegistry.hasUnconfirmedWork) throw IncompleteToolWork(true)
-                if (toolRegistry.hasPendingWork) {
-                    if (correctingFinal) throw IncompleteToolWork(false)
-                    val call = result.toolCalls.single()
-                    val rejected = toolResultMessage(call, ToolOutcomeStatus.FAILED, """{"ok":false,"error":"${PENDING_WORK}"}""")
+                val call = result.toolCalls.single()
+                fun correctMedia(receipt: String): Boolean {
+                    val rejected = toolResultMessage(call, ToolOutcomeStatus.FAILED, receipt)
                     finalCorrection = listOf(assistantMsg, feedback.forModel(call, rejected))
                     return false
+                }
+                if (toolRegistry.hasPendingWork) {
+                    if (correctingFinal) throw IncompleteToolWork(false)
+                    return correctMedia("""{"ok":false,"error":"${PENDING_WORK}"}""")
                 }
                 suspend fun commit(content: ReplyContent) {
                     val message = content.message(assistantMsg)
@@ -417,19 +448,26 @@ class AgentRunner(
                     onEvent(AgentRunEvent.AssistantCommitted(message))
                     produced.add(message)
                 }
-                val reply = media.send(result.toolCalls.single(), plan, approvalMode, approvalRequester, effects = effects,
+                val reply = media.send(call, plan, approvalMode, approvalRequester, effects = effects,
                     draft = { onStreamDraft(it.message(assistantMsg, pending = true)) },
                     interrupted = { partial ->
                         val message = partial.message(assistantMsg)
                         check(message.validExpression())
                         onEvent(AgentRunEvent.AssistantInterrupted(message))
                     })
+                if (reply == null) {
+                    if (correctingFinal) throw InterruptedReply(CompletionState.INCOMPLETE, ReplyIssue.TOOL_ARGUMENTS)
+                    return correctMedia(ApprovalLimits.oversizedReceipt)
+                }
                 commit(reply)
                 return true
             }
+            // Asking a peer closes this speaking turn, not the task. The group tool validates
+            // recipients and obtains approval; the media path above never gets this exemption.
+            fun asksPeer(index: Int) = group && result.toolCalls[index].name == writtenReply?.definition?.name &&
+                "mentions" in arguments[index]
             val finalOnly = closingCalls == result.toolCalls.size
-            if (handoff != null && !finalOnly) throw UnfinishedGoal(handoff)
-            if (taskPlan.needsReview && finalOnly) return continueGoal()
+            if (taskPlan.needsReview && finalOnly && arguments.indices.none(::asksPeer)) return continueGoal()
             working.add(assistantMsg)
             produced.add(assistantMsg)
             onEvent(AgentRunEvent.AssistantCommitted(assistantMsg))
@@ -472,7 +510,7 @@ class AgentRunner(
             }
             suspend fun admitParallel(index: Int): ParallelToolAdmission? {
                 val tool = toolRegistry.find(calls[index].name) ?: return null
-                if (!tool.definition.readOnly || tool.deliversResult || tool.requiresApproval(approvalMode)) return null
+                if (!tool.definition.readOnly || tool.deliversResult || tool.requiresApproval(approvalMode, arguments[index])) return null
                 return try {
                     tool.parallelAdmission(arguments[index])
                 } catch (cancelled: CancellationException) {
@@ -502,7 +540,7 @@ class AgentRunner(
                 fun reject(reason: String) = toolResultMessage(call, ToolOutcomeStatus.FAILED,
                     buildJsonObject { put("error", JsonPrimitive(reason)) }.toString())
                 if (effects.unconfirmed) return reject(PENDING_WORK)
-                if (taskPlan.handoffReason != null && (writtenReply == null || tool !== writtenReply)) {
+                if (taskPlan.handoffReason != null && !allowedAfterHandoff(call)) {
                     return reject("task_handed_back")
                 }
                 if (taskPlan.verified && tool != null && !tool.definition.readOnly && !tool.deliversResult) {
@@ -517,7 +555,7 @@ class AgentRunner(
                     return reject("Review the goal and record its outcome before delivery.")
                 }
                 if (tool?.deliversResult == true) {
-                    if (taskPlan.needsReview || index < lastPlan || rejectedPlan) {
+                    if ((taskPlan.needsReview && !asksPeer(index)) || index < lastPlan || rejectedPlan) {
                         deferredDelivery = true
                         return reject("Review the goal and record its outcome before delivery.")
                     }
@@ -645,8 +683,11 @@ class AgentRunner(
             return failure(e.message ?: "Tool preparation failed")
         }
         execute.failure?.let { return toolResultMessage(call, it.status, it.contentJson) }
-        if (execute.requiresExplicitApproval || tool.requiresApproval(approvalMode)) {
+        if (execute.requiresExplicitApproval || tool.requiresApproval(approvalMode, parsedArgs)) {
             if (parallel) return failure("Parallel operation now requires approval; request it separately.")
+            if (call.name == toolRegistry.group?.replyToolName && !ApprovalLimits.fits(call, checkNotNull(execute.preview).toString())) {
+                return toolResultMessage(call, ToolOutcomeStatus.FAILED, ApprovalLimits.oversizedReceipt)
+            }
             val approved = try {
                 execute.preview?.let { approvalRequester.requestPreparedApproval(call, tool.definition, it) }
                     ?: approvalRequester.requestApproval(call, tool.definition)

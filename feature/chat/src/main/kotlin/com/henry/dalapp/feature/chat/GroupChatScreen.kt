@@ -165,7 +165,8 @@ fun GroupChatScreen(
     }
     var search by rememberSaveable { mutableStateOf(false) }
     var panel by rememberSaveable(thread.id) { mutableStateOf<String?>(null) }
-    val context = remember(groups, thread.id, events.firstOrNull()?.id, profile.members.map { it.id }) { GroupContextUi() }
+    val contextDelivery by groups.contextDelivery.collectAsStateWithLifecycle(null)
+    val context = remember(groups, thread.id, events.firstOrNull()?.id, memberIds, contextDelivery) { GroupContextUi() }
     val selection = recipients.singleOrNull()
     LaunchedEffect(context, selection) {
         val member = profile.members.singleOrNull { it.id == selection } ?: return@LaunchedEffect

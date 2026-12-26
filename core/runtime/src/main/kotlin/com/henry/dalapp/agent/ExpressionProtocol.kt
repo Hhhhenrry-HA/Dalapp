@@ -133,8 +133,8 @@ internal class ExpressionProtocol(
         append("Use parts when ${listOfNotNull(image?.let { "sharing a picture" }, speech?.let { "speaking in your own voice" }).joinToString(" or ")} fits the conversation. ")
         append("The app delivers the parts in order and ends the turn. Each medium can occur once, with written text anywhere. ")
         when {
+            original?.name == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL -> append("For a written reply use body. For a media reply use parts instead.")
             group != null -> append("For a written question to other members use text and mentions. With parts, mentions are optional.")
-            original != null -> append("For a written reply use body. For a media reply use parts instead.")
             else -> append("For a written reply, answer directly.")
         }
     }, buildJsonObject {

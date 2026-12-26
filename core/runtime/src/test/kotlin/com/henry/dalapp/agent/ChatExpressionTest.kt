@@ -23,12 +23,18 @@ class ChatExpressionTest {
     private val speaker = GroupMember("a", "Sam", "phone")
     private val peer = GroupMember("b", "Sam", "server")
     private val question = GroupEvent(text = "photo", mentions = listOf(speaker.id))
-    private fun group() = GroupTurn(GroupInput(GroupThread("room", listOf(GroupEvent(profile =
-        GroupProfile("room", listOf(speaker, peer))), question)), speaker.id, question.id))
+    private fun group(delivery: Boolean = false) = GroupTurn(GroupInput(GroupThread("room", listOf(GroupEvent(profile =
+        GroupProfile("room", listOf(speaker, peer))), question)), speaker.id, question.id),
+        delivery = DeliverResponseConfig(enabled = delivery, workRequirements = "Review the scene."))
 
     private inner class Run(val group: GroupTurn? = null, delivery: Boolean = false) : LlmAdapter, ApprovalRequester {
-        val registry = ToolRegistry(group?.let { listOf(it.tool()) } ?: if (delivery) createDeliverResponseTools(DeliverResponseConfig()) else emptyList())
-        val route = when { group != null -> GROUP_REPLY; delivery -> DeliverResponseProtocol.DELIVER_RESPONSE_TOOL; else -> SEND_EXPRESSION }
+        val registry = ToolRegistry(group?.replyTools() ?: if (delivery) createDeliverResponseTools(DeliverResponseConfig()) else emptyList(),
+            group = group)
+        val route = when {
+            delivery || group?.delivery?.enabled == true -> DeliverResponseProtocol.DELIVER_RESPONSE_TOOL
+            group != null -> GROUP_REPLY
+            else -> SEND_EXPRESSION
+        }
         val approvals = mutableListOf<ExpressionApproval>()
         val events = mutableListOf<AgentRunEvent>()
         val effects = TurnEffects()
@@ -43,7 +49,7 @@ class ChatExpressionTest {
         var draw: suspend (ImageGenRequest) -> MessageAttachment = { photo }
         var speak: suspend (TtsConfig, ExpressionPart) -> MessageAttachment = { _, _ -> recording }
         fun configure(person: ResidentProfile = profile, image: ImageGenConfig = camera, speech: TtsConfig = voice) {
-            registry.enableExpression(person, group, ExpressionServices(image, speech,
+            registry.enableExpression(person, ExpressionServices(image, speech,
                 draw = { writes++; draw(it) }, speak = { config, part -> writes++; speak(config, part) },
                 current = { _, _ -> valid }, portrait = { reads++; reference },
                 guest = { member ->
@@ -204,6 +210,39 @@ class ChatExpressionTest {
         assertEquals(result.expression, output.expression)
         assertEquals(listOf(photo), output.attachments)
         assertTrue(recoveredGroupOutput(listOf(result))!!.mentions.isEmpty())
+    }
+
+    @Test fun groupDeliveryUsesOneRouteAndReviewsTheCompleteMediaReplyOnce() = runTest {
+        val room = group(delivery = true)
+        val run = Run(room).apply { configure() }
+        val names = run.registry.definitions().map { it.name }
+        assertFalse(GROUP_REPLY in names || SEND_EXPRESSION in names)
+        val definition = run.registry.definitions().single { it.name == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL }
+        assertEquals(setOf("body", "mentions", "replyTo", "parts"), definition.parametersSchema.getValue("properties").jsonObject.keys)
+        val message = run.run("""{"mentions":["b"],"parts":[{"type":"text","text":"See this"},$imagePart,$spokenPart]}""")
+        assertEquals(listOf(peer.id), run.approvals.single().mentions)
+        val output = room.result(listOf(message))
+        assertEquals(GroupOutput("See this", listOf(peer.id), question.id, listOf(photo, recording), message.expression), output)
+        assertTrue(recoveredGroupOutput(listOf(message))!!.mentions.isEmpty())
+    }
+
+    @Test fun oversizedGroupMediaPreviewCanBeRewrittenBeforeAnyApprovalOrPaidRequest() = runTest {
+        val room = group(delivery = true)
+        val run = Run(room).apply { configure() }
+        val expanded = JsonPrimitive("x" + "\u0001".repeat(12_000))
+        run.correction = { request ->
+            assertEquals(0, run.approvals.size + run.reads + run.writes)
+            val receipt = request.messages.last()
+            assertEquals(ToolOutcomeStatus.FAILED, receipt.toolStatus)
+            assertEquals(JsonPrimitive("approval_too_large"), AgentJson.parseToJsonElement(receipt.content).jsonObject["error"])
+            run.calls = listOf(ToolCall("short", run.route, """{"mentions":["b"],"parts":[$imagePart]}"""))
+        }
+        val result = run.run("""{"mentions":["b"],"parts":[{"type":"text","text":$expanded},$imagePart]}""")
+        assertEquals(2, run.requests)
+        assertEquals(listOf(peer.id), run.approvals.single().mentions)
+        assertEquals(1, run.writes)
+        assertEquals(listOf(photo), room.result(listOf(result)).attachments)
+        assertTrue(run.events.none { it is AgentRunEvent.ToolFinished })
     }
 
     @Test fun prematureMediaDoesNotSettlePendingWorkOrCreateAnExtraHistoryEntry() = runTest {

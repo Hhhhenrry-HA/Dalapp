@@ -75,6 +75,56 @@ class ContextBudgetTest {
         })
     }
 
+    @Test fun laterCutsKeepOrArchiveBothPreludePairsTogether() = runTest {
+        val prelude = DeliverResponseProtocol.buildPreludeMessages(callPrefix = "prior123")
+        val tail = listOf(answer("文".repeat(350)), user("next"))
+        val history = previous + user("earlier") + prelude + tail
+        val wide = main.copy(contextLength = 16_000)
+        val range = CompactionRange(history, wide)
+        val price = ContextTokens.replayCosts(prelude + tail, wide, hasTools = true).dropLast(1).sum()
+        assertEquals(prelude + tail, history.drop(range.select(price, false).end))
+        assertEquals(tail, history.drop(range.select(price - 1, false).end))
+
+        // In the small window only the second pair would fit beside the answer. A later cut
+        // must not feed an orphaned approval to the next handoff either.
+        val model = Model { "summary" }
+        val run = ContextCompactor(model).newRun(80, auxiliary, {}, {})
+        val first = checkNotNull(run.prepare(request(history)))
+        assertEquals(listOf(first) + tail, HistoryProjector.activeSlice(history + first))
+        val next = history + first + answer("文".repeat(12000)) + user("last")
+        val second = checkNotNull(run.prepare(request(next)))
+        assertTrue(second.compaction?.applied == true)
+        val names = prelude.mapNotNull { it.toolName }
+        assertTrue(model.requests.isNotEmpty())
+        assertTrue(model.requests.all { req -> names.none { it in req.messages.single().content } })
+    }
+
+    @Test fun groupCompressionPricesOneReviewWithoutArchivingItOrInventingAQuestion() = runTest {
+        val member = GroupMember("a", "A", "phone")
+        val roster = GroupEvent(profile = GroupProfile("Team", listOf(member)))
+        val trigger = GroupEvent(text = "Next", mentions = listOf(member.id))
+        val thread = GroupThread("group", listOf(roster, GroupEvent(text = "文".repeat(12000)), trigger))
+        val config = DeliverResponseConfig(true, "Check units.")
+        val idle = GroupTurn.idle(thread, member.id, remote = false, delivery = config)
+        val active = GroupTurn(GroupInput(thread, member.id, trigger.id), delivery = config)
+        for (turn in listOf(idle, active)) {
+            val adapter = Model { "summary" }
+            val compression = ContextCompactor(adapter).newRun(80, auxiliary, {}, {})
+            val history = turn.history(emptyList())
+            val review = turn.prelude(main)
+            val messages = if (turn == idle) history else history + review
+            val marker = checkNotNull(turn.prepare(request(messages), compression) { })
+            val cost = checkNotNull(marker.compaction)
+            assertTrue(cost.applied)
+            assertEquals(ContextTokens.estimate(request(history + review)), cost.before)
+            assertEquals(ContextTokens.estimate(request(history + marker + review)), cost.after)
+            val visible = HistoryProjector.activeSlice(messages + marker)
+            assertEquals(if (turn == idle) emptyList() else review, visible.filter { it in review })
+            assertEquals(history.last(), visible.last { it.startsModelTurn })
+            assertTrue(adapter.requests.all { req -> req.messages.none { DeliverResponseProtocol.READ_RESULT in it.content } })
+        }
+    }
+
     @Test fun aQuestionThatFitsAloneCanOverflowWithItsDeliveryPrelude() = runTest {
         val model = Model { error("No history to summarize") }
         val question = user("文".repeat(2000))

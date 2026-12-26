@@ -64,7 +64,8 @@ class CompactionRun internal constructor(
     ): AgentMessage? =
         withContext(Dispatchers.Default) {
             require(pending == null || (!manual && pending.role == MessageRole.USER))
-            require(pending != null || pendingTail.isEmpty())
+            require(pending != null || pendingTail.isEmpty() ||
+                DeliverResponseProtocol.matchPreludeAt(pendingTail, 0)?.messages == pendingTail)
             val history = request.messages
             val main = request.preset.copy(reasoningLevel = request.reasoningLevel)
             val limit = main.usableContextInputLimit()

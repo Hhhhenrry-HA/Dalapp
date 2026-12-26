@@ -463,7 +463,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
     @Synchronized fun groupReplicaConfirmedAt(owner: String, group: String, now: Long = System.currentTimeMillis()): Long? =
         ServerGroupReplica.confirmedAt(db, com.henry.dalapp.host.HostedId(serverId, owner), group, now)
 
-    fun beginGroupCompaction(owner: String, ref: com.henry.dalapp.host.HostGroupRef, run: HostRun, anchor: String): Unit = transaction {
+    fun beginGroupCompaction(owner: String, ref: com.henry.dalapp.host.HostGroupRef, run: HostRun, anchor: String, digest: String): Unit = transaction {
         val thread = ServerGroupReplica.read(this, com.henry.dalapp.host.HostedId(serverId, owner), ref, System.currentTimeMillis())
         check(run.isGroup && run.compacting && run.groupId == ref.groupId)
         if (thread?.events?.lastOrNull()?.id != anchor || !ServerGroupReplica.isCurrent(this, ref))
@@ -472,12 +472,12 @@ internal class ServerStore(root: Path) : AutoCloseable {
         val row = AgentMessage(id = GROUP_COMPACTION_ANCHOR + run.id, role = MessageRole.USER, content = "")
         append(owner, row, run.journal)
         change("INSERT INTO runs VALUES (?,?,?,?,1,NULL)", owner, run.id, row.id, HostWire.json.encodeToString(run))
-        change("INSERT INTO group_work(owner,id,group_id,anchor,digest) VALUES (?,?,?,?,?)", owner, run.id, ref.groupId, anchor,
-            ref.compactionDigest())
+        change("INSERT INTO group_work(owner,id,group_id,anchor,digest) VALUES (?,?,?,?,?)", owner, run.id, ref.groupId, anchor, digest)
     }
 
     fun beginGroup(owner: String, question: AgentMessage, run: HostRun, anchor: String, digest: String,
-                   incoming: List<HostAttachmentRef> = emptyList(), ref: com.henry.dalapp.host.HostGroupRef? = null) = transaction {
+                   incoming: List<HostAttachmentRef> = emptyList(), ref: com.henry.dalapp.host.HostGroupRef? = null,
+                   prelude: List<AgentMessage> = emptyList()) = transaction {
         if (ref != null && (run.groupId != ref.groupId || !ServerGroupReplica.canRead(this,
                 com.henry.dalapp.host.HostedId(serverId, owner), ref, System.currentTimeMillis()))) {
             throw GroupReplicaRejected("STALE_GROUP_HISTORY")
@@ -485,6 +485,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
         check(run.isGroup && run.taskId.isEmpty() && run.issuer.isEmpty() && run.groupOutput == null)
         check(question.role == MessageRole.USER && question.attachments == incoming.map { it.attachment() })
         append(owner, question, run.journal)
+        prelude.forEach { append(owner, it, run.journal) }
         change("INSERT INTO runs VALUES (?,?,?,?,1,NULL)", owner, run.id, question.id, HostWire.json.encodeToString(run))
         change("INSERT INTO group_work(owner,id,group_id,anchor,digest) VALUES (?,?,?,?,?)", owner, run.id, run.groupId, anchor, digest)
         commitIncoming(owner, run.id, question, incoming)

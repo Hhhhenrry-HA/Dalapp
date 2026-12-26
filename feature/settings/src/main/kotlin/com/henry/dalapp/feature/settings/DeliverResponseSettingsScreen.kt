@@ -120,7 +120,7 @@ fun DeliverResponseSettingsScreen(
         ) {
             item {
                 SectionCard(
-                    title = "本机答复交付",
+                    title = androidx.compose.ui.res.stringResource(R.string.delivery_scope_title),
                     subtitle = androidx.compose.ui.res.stringResource(R.string.delivery_scope),
                 ) {
                     Row(

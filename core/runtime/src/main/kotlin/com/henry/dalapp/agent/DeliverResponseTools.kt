@@ -5,12 +5,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 
-/**
- * 创建本机答复交付协议的三个原生工具：
- * `read_work_requirements`、`request_approval`、`deliver_response`。
- * 三者均不触发普通工具执行审批（`readOnly = true`），与危险工具审批通道独立。
- */
-fun createDeliverResponseTools(config: DeliverResponseConfig): List<AgentTool> {
+/** Both routes share the review contract. Only the group route can ask peers to reply. */
+fun createDeliverResponseTools(config: DeliverResponseConfig): List<AgentTool> = reviewTools(config) + deliverTool
+
+fun GroupTurn.replyTools(): List<AgentTool> = if (delivery.enabled) reviewTools(delivery) + tool() else listOf(tool())
+
+private fun reviewTools(config: DeliverResponseConfig): List<AgentTool> {
     val requirements = config.effectiveWorkRequirements.trim()
     val readDescription = if (requirements.isEmpty()) {
         DeliverResponseProtocol.READ_DESCRIPTION
@@ -54,44 +54,32 @@ fun createDeliverResponseTools(config: DeliverResponseConfig): List<AgentTool> {
             )
     }
 
-    val deliverTool = object : AgentTool {
-        override val concludesTurn: Boolean = true
-        override val definition = ToolDefinition(
-            name = DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
-            description = DeliverResponseProtocol.DELIVERY_DESCRIPTION,
-            parametersSchema = buildJsonObject {
-                put("type", JsonPrimitive("object"))
-                put(
-                    "properties",
-                    buildJsonObject {
-                        put(
-                            "body",
-                            buildJsonObject {
-                                put("type", JsonPrimitive("string"))
-                                put("description", JsonPrimitive(DeliverResponseProtocol.DELIVERY_BODY_DESCRIPTION))
-                            },
-                        )
-                    },
-                )
-                put("required", buildJsonArray { add(JsonPrimitive("body")) })
-                put("additionalProperties", JsonPrimitive(false))
-            },
-            readOnly = true,
-        )
+    return listOf(readTool, approvalTool)
+}
 
-        override suspend fun execute(arguments: JsonObject): ToolExecutionResult {
-            if (DeliverResponseProtocol.extractBody(arguments) == null) {
-                return ToolExecutionResult(
-                    status = ToolOutcomeStatus.FAILED,
-                    contentJson = DeliverResponseProtocol.INVALID_BODY_RECEIPT,
-                )
-            }
-            return ToolExecutionResult(
-                status = ToolOutcomeStatus.SUCCEEDED,
-                contentJson = DeliverResponseProtocol.DELIVERY_RECEIPT,
-            )
+internal val deliveryBodySchema = buildJsonObject {
+    put("type", JsonPrimitive("string"))
+    put("description", JsonPrimitive(DeliverResponseProtocol.DELIVERY_BODY_DESCRIPTION))
+}
+
+private val deliverTool = object : AgentTool {
+    override val concludesTurn = true
+    override val definition = ToolDefinition(
+        name = DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
+        description = DeliverResponseProtocol.DELIVERY_DESCRIPTION,
+        parametersSchema = buildJsonObject {
+            put("type", JsonPrimitive("object"))
+            put("properties", buildJsonObject { put("body", deliveryBodySchema) })
+            put("required", buildJsonArray { add(JsonPrimitive("body")) })
+            put("additionalProperties", JsonPrimitive(false))
+        },
+        readOnly = true,
+    )
+
+    override suspend fun execute(arguments: JsonObject): ToolExecutionResult =
+        if (DeliverResponseProtocol.extractBody(arguments) == null) {
+            ToolExecutionResult(ToolOutcomeStatus.FAILED, DeliverResponseProtocol.INVALID_BODY_RECEIPT)
+        } else {
+            ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, DeliverResponseProtocol.DELIVERY_RECEIPT)
         }
-    }
-
-    return listOf(readTool, approvalTool, deliverTool)
 }

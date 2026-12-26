@@ -68,6 +68,7 @@ enum class ReplyIssue(val label: String) {
     EMPTY("模型未返回正文或工具调用"),
     THOUGHT_ONLY("只收到思考内容，未收到正文或工具调用"),
     TRUNCATED("回复达到输出长度上限"),
+    DELIVERY_REQUIRED("这次答复未发到群里。请先核对已执行的操作，再决定是否重新点名。"),
     TOOL_ARGUMENTS("工具调用不完整，本批工具均未执行"),
 }
 

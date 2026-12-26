@@ -46,6 +46,7 @@ class ServerEngineTest {
 
     private val model = ProviderModel(id = "model", modelId = "test")
     private val provider = ProviderProfile(id = "provider", name = "Test service", apiKey = "private-test-key", models = listOf(model))
+    private val deliveryConfig = DeliverResponseConfig(enabled = true, workRequirements = "Use one sentence.")
     private val token = uuid()
     private val openedStores = mutableListOf<ServerStore>()
     private fun open(root: java.nio.file.Path = folder.newFolder().toPath()) = ServerStore(root).also(openedStores::add)
@@ -2116,6 +2117,88 @@ class ServerEngineTest {
         assertFalse(download(request).ok)
     }
 
+    @Test fun `group delivery is private until publication and retries cannot change its requirements`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val requests = java.util.concurrent.CopyOnWriteArrayList<LlmChatRequest>()
+        val config = deliveryConfig
+        val engine = ServerEngine(store, worker, fake { request ->
+            requests += request
+            if (requests.size == 1) response(request, "Private draft", listOf(
+                ToolCall("delivery", DeliverResponseProtocol.DELIVER_RESPONSE_TOOL, """{"body":"Ready."}""")))
+            else response(request, "Next reply")
+        })
+        val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
+        assertTrue(engine.request(assistant).ok)
+        val (plain, input) = groupRequest(engine, assistant)
+        val send = plain.copy(groupDelivery = config)
+        val poll = plain.copy(action = "groupRun", groupRef = null)
+        val encoded = HostWire.json.parseToJsonElement(HostWire.json.encodeToString(plain)).jsonObject
+        assertFalse("groupDelivery" in encoded)
+        assertEquals("INVALID", engine.request(poll.copy(groupDelivery = config)).error)
+        assertEquals("INVALID", engine.request(assistant.copy(action = "send", runId = uuid(), text = "Hi", groupDelivery = config)).error)
+        assertEquals("INVALID", engine.request(send.copy(groupDelivery = config.copy(enabled = false))).error)
+        assertEquals("INVALID", engine.request(send.copy(groupDelivery = config.copy(
+            workRequirements = "x".repeat(HostWire.MAX_CHAT_CHARS + 1)))).error)
+        assertEquals("AUTH", engine.request(send.copy(token = uuid())).error)
+        assertTrue(store.groupWork(assistant.assistantId, send.groupId, "").isEmpty())
+        assertTrue(dispatch(engine, HostWire.json.encodeToString(send).encodeToByteArray()).ok)
+        val done = awaitRun(engine, plain, "SUCCEEDED")
+        assertEquals(GroupOutput("Ready.", emptyList(), input.triggerId), done.groupOutput)
+        assertNull(engine.request(poll).groupProgress)
+        assertEquals(done, engine.request(send).run)
+        assertEquals("INVALID", engine.request(plain).error)
+        assertEquals("INVALID", engine.request(send.copy(groupDelivery = config.copy(workRequirements = "Use two sentences."))).error)
+        assertTrue(store.history(assistant.assistantId).isEmpty())
+        val records = store.groupWork(assistant.assistantId, send.groupId, "").single().records
+        assertEquals(MessageRole.USER, records.first().role)
+        val prelude = checkNotNull(DeliverResponseProtocol.matchPreludeAt(records, 1))
+        val first = requests.single()
+        assertEquals(records.take(1) + prelude.messages, first.messages.takeLast(5))
+        assertFalse(first.tools.any { it.name == GROUP_REPLY })
+        val read = first.tools.single { it.name == DeliverResponseProtocol.READ_REQUIREMENTS_TOOL }
+        assertTrue(config.effectiveWorkRequirements in read.description)
+        val deliver = first.tools.single { it.name == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL }
+        assertEquals(listOf("body"), deliver.parametersSchema.getValue("required").jsonArray.map { it.jsonPrimitive.content })
+        assertTrue(deliver.parametersSchema.getValue("properties").jsonObject.keys.containsAll(listOf("mentions", "replyTo")))
+
+        val (next, nextInput) = groupRequest(engine, assistant, input.thread)
+        assertTrue(engine.request(next).ok)
+        awaitRun(engine, next, "SUCCEEDED")
+        val replay = requests.last()
+        assertTrue(replay.tools.any { it.name == GROUP_REPLY })
+        assertFalse(replay.tools.any { it.name in DeliverResponseProtocol.TOOL_NAMES })
+        assertEquals(prelude.messages, replay.messages.filter { it.id in prelude.ids })
+
+        val (missing) = groupRequest(engine, assistant, nextInput.thread)
+        assertTrue(engine.request(missing.copy(groupDelivery = config)).ok)
+        val failed = awaitRun(engine, missing, "FAILED")
+        assertNull(failed.groupOutput)
+        assertNull(engine.request(missing.copy(action = "groupRun", groupRef = null)).groupProgress)
+    }
+
+    @Test fun `group delivery does not force tools on a text only model`() = runTest {
+        val store = open()
+        val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(store, worker, fake { request ->
+            assertTrue(request.tools.isEmpty())
+            response(request, "Ready.")
+        })
+        val base = setup(engine)
+        val textModel = model.copy(id = "text-only", supportsTools = false)
+        val service = provider.copy(id = "text-service", models = listOf(textModel))
+        assertTrue(engine.request(base.copy(action = "sync", itemId = service.id, revision = 1, provider = service)).ok)
+        val assistant = base.copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = textModel.id,
+            modelGrant = HostModelGrant(service.id, 1))
+        assertTrue(engine.request(assistant).ok)
+        val (group, input) = groupRequest(engine, assistant)
+        val send = group.copy(groupDelivery = deliveryConfig)
+        assertTrue(engine.request(send).ok)
+        assertEquals(GroupOutput("Ready.", emptyList(), input.triggerId), awaitRun(engine, send, "SUCCEEDED").groupOutput)
+        val records = store.groupWork(assistant.assistantId, send.groupId, "").single().records
+        assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), records.map { it.role })
+    }
+
     @Test fun `group replies survive reboot and use only that group's private work with a durable public replica`() = runTest {
         val root = folder.newFolder().toPath()
         val store = open(root)
@@ -2181,7 +2264,9 @@ class ServerEngineTest {
         val engine = ServerEngine(store, worker, fake { request ->
             requests += request
             received.addAll(request.messages.flatMap { it.attachments }.map { file -> checkNotNull(file.contentSource)() })
-            response(request, "Done")
+            if (request.tools.any { it.name == DeliverResponseProtocol.DELIVER_RESPONSE_TOOL }) {
+                response(request, "", listOf(ToolCall("delivery", DeliverResponseProtocol.DELIVER_RESPONSE_TOOL, """{"body":"Done"}""")))
+            } else response(request, "Done")
         })
         val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
         val other = assistant.copy(assistantId = uuid(), name = "Other")
@@ -2200,7 +2285,8 @@ class ServerEngineTest {
             assertTrue(engine.request(upload).ok)
             assertTrue(engine.request(upload.copy(upload = spec.copy(data = encoder.encodeToString(bytes)))).ok)
         }
-        val sent = groupRequest(engine, assistant, input = input.copy(thread = thread)).first.copy(attachments = listOf(ref))
+        val sent = groupRequest(engine, assistant, input = input.copy(thread = thread)).first.copy(attachments = listOf(ref),
+            groupDelivery = deliveryConfig)
         stage(other, sent.runId)
         stage(assistant, uuid())
         assertEquals("FILE_UNAVAILABLE", engine.request(sent).error)
@@ -2242,8 +2328,12 @@ class ServerEngineTest {
         val thread = original.thread.copy(events = original.thread.events.dropLast(1) +
             GroupEvent(text = "文".repeat(12_000)) + original.thread.events.last())
         val (send) = groupRequest(engine, assistant, input = original.copy(thread = thread))
-        val read = send.copy(action = com.henry.dalapp.host.HOST_GROUP_CONTEXT, runId = "", itemId = "")
+        val read = send.copy(action = com.henry.dalapp.host.HOST_GROUP_CONTEXT, runId = "", itemId = "",
+            groupDelivery = deliveryConfig)
+        val plain = checkNotNull(engine.request(read.copy(groupDelivery = null)).context)
         val snapshot = checkNotNull(engine.request(read).context)
+        assertTrue(checkNotNull(snapshot.estimate) > checkNotNull(plain.estimate))
+        assertTrue(store.groupWork(assistant.assistantId, thread.id, "").isEmpty())
         assertTrue(snapshot.canCompact)
         assertNull(snapshot.trigger)
         assertEquals(policy, snapshot.compaction)
@@ -2256,14 +2346,16 @@ class ServerEngineTest {
         val calls = count.get()
         assertTrue(calls > 0)
         assertEquals(done, engine.request(command).run)
+        assertEquals("INVALID", engine.request(command.copy(groupDelivery = null)).error)
         assertEquals(calls, count.get())
         assertTrue(store.history(assistant.assistantId).isEmpty())
         val work = store.groupWork(assistant.assistantId, thread.id, "").single()
         assertEquals(thread.events.last().id, work.after)
         assertNotNull(work.records.single().compaction)
-        assertTrue(engine.request(command.copy(action = "groupDelete", groupRef = null)).ok)
+        val lookup = command.copy(groupRef = null, groupDelivery = null)
+        assertTrue(engine.request(lookup.copy(action = "groupDelete")).ok)
         assertTrue(store.groupWork(assistant.assistantId, thread.id, "").isEmpty())
-        assertEquals("NOT_FOUND", engine.request(command.copy(action = "groupRun", groupRef = null)).error)
+        assertEquals("NOT_FOUND", engine.request(lookup.copy(action = "groupRun")).error)
     }
 
     @Test fun `group progress is readable before approval and replayed in commit order after completion`() = runTest {
@@ -2379,28 +2471,50 @@ class ServerEngineTest {
     }
 
     @Test fun `approved group mention returns a structured response for the phone without dispatching peers`() = runTest {
+        checkGroupMention(null)
+        checkGroupMention(deliveryConfig)
+    }
+
+    @Test fun `oversized group mention can be corrected before the phone receives an approval`() = runTest {
+        checkGroupMention(deliveryConfig, oversizedFirst = true)
+    }
+
+    private suspend fun kotlinx.coroutines.test.TestScope.checkGroupMention(delivery: DeliverResponseConfig?, oversizedFirst: Boolean = false) {
         val worker = CoroutineScope(Dispatchers.Default + SupervisorJob(backgroundScope.coroutineContext[Job]))
         var peer = ""
         val calls = java.util.concurrent.atomic.AtomicInteger()
+        val name = if (delivery == null) GROUP_REPLY else DeliverResponseProtocol.DELIVER_RESPONSE_TOOL
         val engine = ServerEngine(open(), worker, fake { request ->
-            calls.incrementAndGet()
-            response(request, "", listOf(ToolCall("public-reply", "group_reply", buildJsonObject {
-                put("text", JsonPrimitive("Please review"))
+            val attempt = calls.incrementAndGet()
+            val oversized = oversizedFirst && attempt == 1
+            if (oversizedFirst && attempt == 2) {
+                val failed = request.messages.last()
+                assertEquals(ToolOutcomeStatus.FAILED, failed.toolStatus)
+                assertEquals(JsonPrimitive("approval_too_large"), AgentJson.parseToJsonElement(failed.content).jsonObject["error"])
+            }
+            val body = if (oversized) "x".repeat(ApprovalLimits.MAX_PREVIEW_CHARS) else "Please review"
+            response(request, "", listOf(ToolCall(if (oversized) "oversized" else "public-reply", name, buildJsonObject {
+                put(if (delivery == null) "text" else "body", JsonPrimitive(body))
                 put("mentions", kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive(peer))))
             }.toString())))
         })
         val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Reviewer", modelId = model.id)
         assertTrue(engine.request(assistant).ok)
         val (group, input) = groupRequest(engine, assistant)
+        val send = group.copy(groupDelivery = delivery)
         peer = input.thread.profile.members.single { it.id != input.memberId }.id
-        assertTrue(engine.request(group).ok)
-        val waiting = awaitRun(engine, group, "APPROVAL")
+        assertTrue(engine.request(send).ok)
+        val waiting = awaitRun(engine, send, "APPROVAL")
         assertNull(waiting.groupOutput)
+        assertEquals(name, waiting.approvalCall?.name)
+        assertEquals("public-reply", waiting.approvalCall?.id)
+        val expected = GroupOutput("Please review", listOf(peer), input.triggerId)
+        assertEquals(expected, AgentJson.decodeFromString<GroupOutput>(waiting.preview))
         assertTrue(engine.request(group.copy(action = "approve", groupRef = null,
             approvalId = waiting.approvalId, approved = true)).ok)
         val terminal = awaitRun(engine, group, "SUCCEEDED")
-        assertEquals(GroupOutput("Please review", listOf(peer), input.triggerId), terminal.groupOutput)
-        assertEquals(1, calls.get())
+        assertEquals(expected, terminal.groupOutput)
+        assertEquals(if (oversizedFirst) 2 else 1, calls.get())
     }
 
     @Test fun `reopening interrupts an accepted group run without reissuing the model call`() = runTest {
@@ -2457,7 +2571,8 @@ class ServerEngineTest {
     private suspend fun awaitRun(engine: ServerEngine, request: HostRequest, expected: String): HostRun =
         withContext(Dispatchers.Default) {
             withTimeout(5_000) {
-                val query = if (request.groupId.isEmpty()) request.copy(action = "run") else request.copy(action = "groupRun", groupRef = null)
+                val query = if (request.groupId.isEmpty()) request.copy(action = "run")
+                    else request.copy(action = "groupRun", groupRef = null, groupDelivery = null)
                 var run = checkNotNull(engine.request(query).run)
                 while (run.status != expected && run.status in setOf("RUNNING", "APPROVAL")) {
                     delay(10)

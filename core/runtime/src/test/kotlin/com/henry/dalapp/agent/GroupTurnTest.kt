@@ -91,6 +91,39 @@ class GroupTurnTest {
         assertEquals(ToolOutcomeStatus.FAILED, tool.execute(args(server.id)).status)
     }
 
+    @Test fun deliveryValidatesTheWholeMessageBeforeApprovalAndUsesTheQuotedEvent() = runTest {
+        val earlier = GroupEvent(text = "Offer")
+        val extended = thread.copy(events = listOf(created, earlier, trigger))
+        val turn = GroupTurn(input.copy(thread = extended), delivery = DeliverResponseConfig(enabled = true))
+        val tool = turn.tool()
+        val body = "    quoted code\n"
+        val written = buildJsonObject { put("body", body); put("replyTo", earlier.id) }
+        fun ask(id: String) = buildJsonObject {
+            written.forEach { (key, value) -> put(key, value) }
+            putJsonArray("mentions") { add(id); add(id) }
+        }
+        val invalid = listOf(ask(phone.id), ask("missing"), ask(server.name),
+            buildJsonObject { put("body", " ") }, buildJsonObject { put("text", "Wrong route") },
+            buildJsonObject { put("body", body); put("replyTo", created.id) },
+            buildJsonObject { put("body", body); putJsonArray("mentions") {} })
+        for (args in invalid) {
+            val proposal = tool.prepare(args)
+            assertNull(proposal.preview)
+            assertEquals(ToolOutcomeStatus.FAILED, proposal.failure?.status)
+        }
+        assertFalse(tool.requiresApproval(ApprovalMode.ASK, written))
+        assertNull(tool.prepare(written).preview)
+        val args = ask(server.id)
+        assertTrue(tool.requiresApproval(ApprovalMode.ASK, args))
+        assertFalse(tool.requiresApproval(ApprovalMode.AUTO, args))
+        val pending = tool.prepare(args)
+        val expected = GroupOutput(body, listOf(server.id), earlier.id)
+        assertEquals(expected, AgentJson.decodeFromJsonElement<GroupOutput>(checkNotNull(pending.preview)))
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, pending().status)
+        assertEquals(expected, turn.result(emptyList()))
+        assertEquals(ToolOutcomeStatus.FAILED, tool.execute(written).status)
+    }
+
     @Test fun editingRosterPreservesPrefixAndPeersDoNotSeePrivateWork() {
         val first = GroupTurn(input)
         val original = first.history(emptyList())

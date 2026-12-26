@@ -1,6 +1,7 @@
 package com.henry.dalapp.feature.chat
 
 import com.henry.dalapp.designsystem.R as DesignR
+import com.henry.dalapp.agent.DeliverResponseConfig
 import com.henry.dalapp.agent.GroupEvent
 import com.henry.dalapp.agent.GroupInput
 import com.henry.dalapp.agent.GroupOutput
@@ -12,6 +13,7 @@ import com.henry.dalapp.storage.GroupStore
 import com.henry.dalapp.storage.HostDevice
 import com.henry.dalapp.storage.HostFailure
 import com.henry.dalapp.storage.HostFleet
+import com.henry.dalapp.storage.HostedModel
 import com.henry.dalapp.storage.PendingGroupRun
 import com.henry.dalapp.storage.DalappRepository
 import com.henry.dalapp.storage.approveGroupGuests
@@ -24,7 +26,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
-internal class GroupIssue(val reason: String) : Exception(reason)
+internal open class GroupIssue(val reason: String) : Exception(reason)
+internal class GroupDeliveryTooLong(reason: String) : GroupIssue(reason)
 
 private val groupTerminalStatuses = setOf("SUCCEEDED", "FAILED", "STOPPED", "INTERRUPTED")
 
@@ -141,19 +144,28 @@ internal class RemoteGroup(
         ref
     }
 
-    suspend fun context(thread: GroupThread, key: HostedId, confirmed: GroupCompaction?): GroupMemberContext {
+    private fun DeliverResponseConfig.forRemote(model: HostedModel): DeliverResponseConfig? {
+        if (!enabled || model.draftPreset?.supportsTools != true) return null
+        if (workRequirements.orEmpty().length > HostWire.MAX_CHAT_CHARS) {
+            throw GroupDeliveryTooLong(resources.getString(R.string.group_delivery_requirements_limit, HostWire.MAX_CHAT_CHARS))
+        }
+        return this
+    }
+
+    suspend fun context(thread: GroupThread, key: HostedId, confirmed: GroupCompaction?, delivery: DeliverResponseConfig): GroupMemberContext {
         val host = availableForNewOperation(key)
         val member = host.assistants.singleOrNull { it.id == key.assistant } ?: throw GroupIssue("这位成员已不在原设备上。")
         val profiles = repository.getProviderProfiles()
         val models = host.models(profiles)
         val model = models.singleOrNull { it.id == member.modelId }
             ?: throw GroupIssue("请先在设备管理中共享这位成员使用的模型。")
+        val groupDelivery = delivery.forRemote(model)
         val policy = host.compactionPolicy(repository.preferences.settings.first(), profiles)
         val target = policy.summaryModel(model, models)?.let { GroupCompaction(policy, it.id, it.name, it.service, grant = it.grant) }
         if (confirmed != null && confirmed != target) throw GroupIssue(resources.getString(R.string.group_compact_changed))
         val ref = sync(thread, key)
         val request = HostRequest(HOST_GROUP_CONTEXT, key.server, assistantId = key.assistant, groupId = thread.id,
-            groupRef = ref, modelId = model.id, modelGrant = model.grant, revision = member.revision)
+            groupRef = ref, modelId = model.id, modelGrant = model.grant, revision = member.revision, groupDelivery = groupDelivery)
         if (confirmed != null) {
             val pending = PendingGroupRun(thread.id, key.key, UUID.randomUUID().toString(), thread.events.last().id, compacting = true)
             admit(host.sshId, pending, request.copy(action = HOST_GROUP_COMPACT, runId = pending.runId, compaction = confirmed.policy))
@@ -178,12 +190,13 @@ internal class RemoteGroup(
         }
     }
 
-    suspend fun start(input: GroupInput, progress: (Long, Long) -> Unit): PendingGroupRun {
+    suspend fun start(input: GroupInput, delivery: DeliverResponseConfig, progress: (Long, Long) -> Unit): PendingGroupRun {
         val key = checkNotNull(HostedId.parse(input.memberId))
         val host = availableForNewOperation(key)
         val member = host.assistants.singleOrNull { it.id == key.assistant } ?: throw GroupIssue("这位成员已不在原设备上。")
         val model = host.models(fleet.profiles.value).singleOrNull { it.id == member.modelId }
             ?: throw GroupIssue("请先在设备管理中共享这位成员使用的模型。")
+        val groupDelivery = delivery.forRemote(model)
         val pending = PendingGroupRun(input.thread.id, input.memberId, UUID.randomUUID().toString(), input.triggerId)
         val ref = sync(input.thread, key)
         val files = input.authorizedAttachments()
@@ -197,7 +210,7 @@ internal class RemoteGroup(
         }
         val req = HostRequest("groupSend", key.server, assistantId = key.assistant, groupId = pending.groupId,
             runId = pending.runId, groupRef = ref, itemId = input.triggerId, modelId = model.id, modelGrant = model.grant,
-            mode = member.mode, attachments = refs)
+            mode = member.mode, attachments = refs, groupDelivery = groupDelivery)
         return admit(host.sshId, pending, req)
     }
 

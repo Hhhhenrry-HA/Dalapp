@@ -46,27 +46,35 @@ class ModelRetryTest {
             }, beforeRequest = { prepared++; null }, onStreamDraft = { drafts += it }, effects = effects,
             replyContinuation = continuation, onEvent = { events += it })
 
-    @Test fun completedGroupMediaNeedsNoTextRetryOrEmptyAssistantHistoryRow() = runTest {
+    @Test fun aCommittedGroupImageNeedsNoRegenerationWhenOnlyTheDeliveryIsMissing() = runTest {
         val member = GroupMember("a", "A", "phone")
         val trigger = GroupEvent(text = "Draw", mentions = listOf(member.id))
         val thread = GroupThread("room", listOf(GroupEvent(profile = GroupProfile("G", listOf(member))), trigger))
-        val turn = GroupTurn(GroupInput(thread, member.id, trigger.id))
+        val input = GroupInput(thread, member.id, trigger.id)
         val picture = MessageAttachment(name = "draw.png", mimeType = "image/png", localPath = "draw", kind = AttachmentKind.IMAGE)
         val draw = object : AgentTool {
             override val definition = ToolDefinition(IMAGE_GENERATE_TOOL_NAME, "", JsonObject(emptyMap()), readOnly = false)
             override suspend fun execute(arguments: JsonObject) = ToolExecutionResult(ToolOutcomeStatus.SUCCEEDED, "{}", attachments = listOf(picture))
         }
-        var calls = 0
-        val produced = run(adapter { _, _ ->
-            when (++calls) {
-                1 -> LlmChatResult("", toolCalls = listOf(ToolCall("draw", IMAGE_GENERATE_TOOL_NAME, "{}")), requestLog = log(200))
-                2 -> LlmChatResult("", requestLog = log(200))
-                else -> error("No retry after successful media")
-            }
-        }, tools = ToolRegistry(listOf(draw, turn.tool())))
-        assertEquals(1, approvals)
-        assertEquals(listOf(MessageRole.ASSISTANT, MessageRole.TOOL), produced.map { it.role })
-        assertEquals(GroupOutput("", emptyList(), trigger.id, listOf(picture)), turn.result(produced))
+        for (enabled in listOf(false, true)) {
+            val turn = GroupTurn(input, delivery = DeliverResponseConfig(enabled = enabled))
+            val priorApprovals = approvals
+            var calls = 0
+            val produced = run(adapter { _, _ ->
+                when (++calls) {
+                    1 -> LlmChatResult("", toolCalls = listOf(ToolCall("draw", IMAGE_GENERATE_TOOL_NAME, "{}")), requestLog = log(200))
+                    2 -> LlmChatResult("", requestLog = log(200))
+                    3 -> LlmChatResult("", toolCalls = listOf(ToolCall("d", DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
+                        """{"body":"Chart"}""")), requestLog = log(200))
+                    else -> error("Unexpected retry")
+                }
+            }, tools = ToolRegistry(turn.replyTools() + draw, group = turn))
+            assertEquals(if (enabled) 3 else 2, calls)
+            assertEquals(priorApprovals + 1, approvals)
+            assertEquals(1, produced.count { it.toolName == IMAGE_GENERATE_TOOL_NAME })
+            assertTrue(produced.none { it.role == MessageRole.ASSISTANT && it.toolCalls.isEmpty() })
+            assertEquals(GroupOutput(if (enabled) "Chart" else "", emptyList(), trigger.id, listOf(picture)), turn.result(produced))
+        }
     }
 
     @Test fun onlyAppGatewayPostsRetirePlaintextSocketsWithoutAResponseCloseHeader() = runTest {
@@ -392,6 +400,29 @@ class ModelRetryTest {
         assertEquals(ReplyIssue.TOOL_ARGUMENTS, retries.single().issue)
     }
 
+    @Test fun ambiguousCallIdsRejectTheWholeBatchBeforeApprovalButCanBeReusedInAnotherBatch() = runTest {
+        val first = ToolCall("one", "write", "{}", providerId = "wire")
+        val valid = listOf(first, ToolCall("two", "write", "{}", providerId = "two"))
+        for (second in listOf(first.copy(providerId = "other"), first.copy(id = "two"),
+            first.copy(id = "wire", providerId = "other"), first.copy(id = "two", providerId = "one"))) {
+            events.clear()
+            val prior = approvals
+            var step = 0
+            val rows = run(adapter { _, _ ->
+                when (++step) {
+                    1 -> LlmChatResult("", toolCalls = listOf(first, second), requestLog = log(200))
+                    2, 3 -> LlmChatResult("", toolCalls = valid, requestLog = log(200))
+                    else -> LlmChatResult("Done", requestLog = log(200))
+                }
+            }, tools = writeTools)
+            assertEquals(ReplyIssue.TOOL_ARGUMENTS, retries.single().issue)
+            assertEquals(4, approvals - prior)
+            assertEquals(approvals, writes)
+            assertEquals(listOf(valid, valid), rows.filter { it.toolCalls.isNotEmpty() }.map { it.toolCalls })
+            assertEquals(listOf("wire", "two", "wire", "two"), rows.mapNotNull { it.toolCallId })
+        }
+    }
+
     @Test fun emptyAnswersGetOneCorrectionAndLogTheActualFailure() = runTest {
         var calls = 0
         val failure = runCatching { run(adapter { _, _ ->
@@ -402,6 +433,44 @@ class ModelRetryTest {
         assertEquals(2, calls)
         assertTrue(events.filterIsInstance<AgentRunEvent.RequestLogged>().all { it.log.errorMessage == ReplyIssue.THOUGHT_ONLY.label })
         assertTrue(events.none { it is AgentRunEvent.AssistantCommitted })
+    }
+
+    @Test fun aMissingGroupDeliveryRetriesOnlyTheLastStepAndNeverPublishesDrafts() = runTest {
+        val member = GroupMember("a", "A", "phone")
+        val trigger = GroupEvent(text = "Check", mentions = listOf(member.id))
+        val thread = GroupThread("room", listOf(GroupEvent(profile = GroupProfile("G", listOf(member))), trigger))
+        val input = GroupInput(thread, member.id, trigger.id)
+        val turn = GroupTurn(input, delivery = DeliverResponseConfig(enabled = true))
+        val tools = ToolRegistry(turn.replyTools(), group = turn)
+        var calls = 0
+        val result = run(adapter { request, _ ->
+            when (++calls) {
+                1 -> LlmChatResult("Draft 1", toolCalls = listOf(ToolCall("review", DeliverResponseProtocol.READ_REQUIREMENTS_TOOL, "{}")), requestLog = log(200))
+                2 -> LlmChatResult("Draft 2", requestLog = log(200))
+                else -> {
+                    assertEquals(1, request.messages.count { it.toolCallId == "review" })
+                    assertTrue(request.messages.none { it.content == "Draft 2" })
+                    LlmChatResult("Draft 3", toolCalls = listOf(ToolCall("d", DeliverResponseProtocol.DELIVER_RESPONSE_TOOL,
+                        """{"body":"Ready"}""")), requestLog = log(200))
+                }
+            }
+        }, tools = tools)
+        assertEquals(3, calls)
+        assertEquals(2, prepared)
+        assertEquals(0, approvals)
+        assertEquals(ReplyIssue.DELIVERY_REQUIRED, retries.single().issue)
+        assertTrue(result.none { it.groupProgress() != null })
+        assertEquals(GroupOutput("Ready", emptyList(), trigger.id), turn.result(result))
+
+        val next = GroupTurn(input, delivery = turn.delivery)
+        var attempts = 0
+        val failure = runCatching { run(adapter { _, _ ->
+            attempts++
+            LlmChatResult("Missing", requestLog = log(200))
+        }, tools = ToolRegistry(next.replyTools(), group = next)) }.exceptionOrNull()
+        assertEquals(ReplyIssue.DELIVERY_REQUIRED, (failure as InterruptedReply).issue)
+        assertEquals(2, attempts)
+        assertTrue(events.filterIsInstance<AgentRunEvent.AssistantCommitted>().none { it.message.content == "Missing" })
     }
 
     @Test fun emptyAnswerWithDeliveryToolsIsAskedToDeliver() = runTest {

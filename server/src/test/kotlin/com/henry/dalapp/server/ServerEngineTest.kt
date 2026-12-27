@@ -1121,7 +1121,7 @@ class ServerEngineTest {
                 response(request, "Done")
             } else {
                 val command = if (windowsHost) "Write-Output approval_probe" else "printf approval_probe"
-                response(request, "", listOf(ToolCall("probe", ToolNames.SHELL, """{"command":"$command"}""")))
+                response(request, "", listOf(ToolCall("probe", ToolNames.SHELL, """{"command":"$command","wait_ms":60000}""")))
             }
         })
         val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "Assistant", modelId = model.id)

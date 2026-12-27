@@ -13,7 +13,7 @@ import kotlinx.serialization.json.Json
 
 /** Sequential frames. Ping discovers the protocol; enrollment and proof never substitute for pairing. */
 object HostWire {
-    const val VERSION = 29
+    const val VERSION = 30
     const val MAX_CHAT_CHARS = 512 * 1024
     // Reserve room in the SSH frame for admission metadata and credentials.
     const val MAX_GROUP_INPUT_BYTES = 3 * 1024 * 1024
@@ -101,6 +101,9 @@ data class HostRequest(
     val compaction: HostCompaction? = null,
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val defaultModel: HostDefaultModel? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val handoff: HostHandoffRef? = null,
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
@@ -127,6 +130,9 @@ data class HostRequest(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val familyLink: FamilyLink? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val ownerFrame: OwnerFrame? = null,
 ) {
     override fun toString() = "HostRequest(action=$action)"
 }
@@ -134,6 +140,21 @@ data class HostRequest(
 /** Bind a new admission to the shared service shown at confirmation, even if a model ID is reused. */
 @Serializable
 data class HostModelGrant(val serviceId: String, val revision: Long)
+
+const val HOST_DEFAULT_MODEL = "defaultModel"
+const val HOST_SELECT_MODEL = "selectModel"
+
+/** A creation preference, never permission to call a model. An empty choice clears the default. */
+@Serializable
+data class HostDefaultModel(val id: String = "", val grant: HostModelGrant? = null) {
+    fun valid() = if (grant == null) id.isEmpty()
+        else id.isNotBlank() && grant.serviceId.isNotBlank() && grant.revision > 0
+}
+
+/** A model edit must not write back another device's cached name, persona or approval mode. */
+fun HostAssistant.selectModelRequest(modelId: String, grant: HostModelGrant) = HostRequest(
+    HOST_SELECT_MODEL, assistantId = id, revision = revision + 1, modelId = modelId, modelGrant = grant,
+)
 
 @Serializable
 data class HostReply(
@@ -231,6 +252,9 @@ data class HostReply(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val commandTail: com.henry.dalapp.env.CommandTail? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val ownerFrame: OwnerFrame? = null,
 )
 
 /** Live output of the command behind one tool step (itemId = the call's wire ID) of the active run.

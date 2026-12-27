@@ -6,6 +6,7 @@ import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MarkdownSkillRepository
 import com.henry.dalapp.agent.McpServerConfig
+import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.PortraitRef
 import com.henry.dalapp.agent.ReasoningLevel
@@ -116,13 +117,12 @@ class DalappRepository internal constructor(
     internal val committedSkills by lazy { skillDocuments.asStateFlow() }
     private val writeMutex = Mutex()
 
-    /** Skill edits, grant confirmations and backup restores share the same exclusion boundary. */
-    internal suspend fun <T> withSkillsLocked(block: MarkdownSkillRepository.() -> T): T =
-        withContext(Dispatchers.IO) { writeMutex.withLock { skillRepo.block() } }
-
-    internal suspend fun <T> editSkills(block: MarkdownSkillRepository.() -> T): T = withSkillsLocked {
-        val documents = skillDocuments
-        block().also { documents.value = listSkills() }
+    /** Edits and backup restores publish the committed catalogue under the same write lock. */
+    internal suspend fun <T> editSkills(block: MarkdownSkillRepository.() -> T): T = withContext(Dispatchers.IO) {
+        writeMutex.withLock {
+            val documents = skillDocuments
+            skillRepo.block().also { documents.value = skillRepo.listSkills() }
+        }
     }
     private val convDao = db.conversationDao()
     private val versions = db.replyVersionDao()
@@ -288,7 +288,9 @@ class DalappRepository internal constructor(
     }
 
     private suspend fun createAssistantLocked(profile: ResidentProfile): String {
-        val presetId = preferences.settings.first().defaultPresetId
+        val preset = preferences.settings.first().defaultPresetId?.takeIf { it.isNotBlank() }?.let { id ->
+            providerDao.findModelById(id)?.takeIf { it.modelId.isNotBlank() }
+        }
         val id = UUID.randomUUID().toString()
         val row = AssistantRow(id, profile.identity, profile.soul, UUID.randomUUID().toString())
         val home = memoryRepo.forAssistant(row.memoryKey)
@@ -298,7 +300,8 @@ class DalappRepository internal constructor(
             try {
                 db.withTransaction {
                     if (assistants.home() == null) assistants.saveHome(AssistantHomeRow(user = ""))
-                    convDao.upsert(ConversationEntity(id = id, title = profile.name, presetId = presetId))
+                    convDao.upsert(ConversationEntity(id = id, title = profile.name, presetId = preset?.id,
+                        reasoningLevel = preset?.reasoningLevel ?: ReasoningLevel.AUTO.name))
                     assistants.insert(row)
                 }
             } catch (error: Throwable) {
@@ -1017,6 +1020,22 @@ class DalappRepository internal constructor(
                 local.finish(id)
                 id
             }
+        }
+    }
+
+    /** The caller owns the assistant operation. Recheck the exact friend and service under the same
+     * write lock as provider edits, restore and local admissions, then change only this chat's binding. */
+    suspend fun selectAssistantModel(expected: ConversationSummary, preset: ModelPreset): Boolean = writeMutex.withLock {
+        if (!expected.isAssistant || preset.id.isBlank() || preset.model.isBlank()) return@withLock false
+        val available = readProfiles(includeSecrets = true).flatMap { it.toPresets() }.singleOrNull { it.id == preset.id }
+        if (available != preset) return@withLock false
+        db.withTransaction {
+            val row = assistants.conversation(expected.id)?.takeIf { it.isAssistant }?.conversation ?: return@withTransaction false
+            if (row.toSummary(isAssistant = true) != expected || local.isRunning(expected.id)) return@withTransaction false
+            convDao.upsert(row.copy(presetId = preset.id,
+                reasoningLevel = if (row.presetId == preset.id) row.reasoningLevel else preset.reasoningLevel.name,
+                updatedAt = maxOf(row.updatedAt + 1, System.currentTimeMillis())))
+            true
         }
     }
 

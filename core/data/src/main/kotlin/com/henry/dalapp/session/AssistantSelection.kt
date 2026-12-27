@@ -8,9 +8,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 
 /** A removed explicit model must not silently reroute a private conversation to a different provider. */
 fun ConversationSummary?.resolvePreset(presets: List<ModelPreset>, defaultId: String?): ModelPreset? {
-    val bound = this?.takeIf { it.isAssistant }?.presetId
-    return if (bound != null) presets.find { it.id == bound }
-        else presets.find { it.id == defaultId } ?: presets.firstOrNull()
+    val id = this?.takeIf { it.isAssistant }?.presetId ?: defaultId ?: return null
+    return presets.singleOrNull { it.id == id }?.takeIf { it.id.isNotBlank() && it.model.isNotBlank() }
 }
 
 /** The active ID changes before the derived selection catches up; neither alone identifies ownership. */

@@ -69,6 +69,11 @@ internal class ServerFamilyLinks(
         else -> error("UNSUPPORTED")
     }
 
+    @Synchronized fun retire() {
+        offers.clear()
+        for (link in links.links()) remove(link.link.id)
+    }
+
     private fun view() = HostReply(true, familyLinks = links.links().map { it.link })
 
     /** Keys are made here and only their public halves leave. An unused offer lasts this process only. */

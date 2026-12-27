@@ -28,6 +28,8 @@ internal class ServerProjects(private val store: ServerStore, scope: CoroutineSc
     private val links get() = serverPlatform.workspace.fileLinks
     private val phoneCommands = ProjectCommands(scope)
 
+    @Synchronized fun revokePhone() { phoneCommands.revoke { false } }
+
     @Synchronized fun request(req: HostRequest): HostReply {
         val project = req.project
         if ((req.action == HostProjectActions.LIST) != (project == null)) return ServerEngine.error("INVALID")

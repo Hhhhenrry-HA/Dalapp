@@ -57,6 +57,7 @@ fun WebSearchSettingsScreen(
                     return@item
                 }
                 SectionCard("搜索服务", "搜索词会发送给所选服务。各渠道密钥与参数独立保存，直接读取网页无需配置。") {
+                    Text(androidx.compose.ui.res.stringResource(R.string.settings_channel_sync), style = MaterialTheme.typography.bodySmall)
                     ProviderChoices(WebSearchProvider.entries, web.provider, { it.labelZh }) { target ->
                         onUpdate { it.selectProvider(target) }
                     }

@@ -49,6 +49,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Menu
@@ -146,7 +147,7 @@ fun ChatScreen(
     onCreateAssistant: () -> Unit,
     onSend: (ChatDraft) -> Unit,
     onStop: () -> Unit,
-    onSelectPreset: (ModelPreset) -> Unit,
+    onSelectPreset: (com.henry.dalapp.storage.ConversationSummary, ModelPreset) -> Unit,
     onSetReasoningLevel: (ReasoningLevel) -> Unit,
     onSetApprovalMode: (ApprovalMode) -> Unit,
     /** Approved or declined; a decline may carry the user's note for the assistant. */
@@ -247,7 +248,7 @@ fun ChatScreen(
 
     var showContextSheet by remember(draft) { mutableStateOf(false) }
     var contextPage by remember(draft) { mutableStateOf(ContextPage.MAIN) }
-    val openChatModels = { leaveEditing(); contextPage = ContextPage.CHAT_MODEL; showContextSheet = true }
+    val openChatModels = { leaveEditing(); contextPage = ContextPage.DIRECT_MODEL; showContextSheet = true }
 
     val context = LocalContext.current
     val media = rememberComposerMedia(
@@ -351,7 +352,7 @@ fun ChatScreen(
                             onProfile = leaveThen(onProfile),
                             settings = ChatQuickSettings(
                                 model = state.activePreset?.name,
-                                onModel = { leaveEditing(); showContextSheet = true },
+                                onModel = openChatModels,
                                 approvalMode = state.activeApprovalMode,
                                 onApproval = onSetApprovalMode,
                                 leaveEditing = leaveEditing,
@@ -372,7 +373,6 @@ fun ChatScreen(
                         if (displayMessages.isEmpty() && isAssistant && taskReceipt == null) {
                             ChatWelcome(
                                 hasPreset = state.activePreset != null,
-                                onConfigureModel = { leaveEditing(); onOpenPresets() },
                                 onInsertSuggestion = draft::insert,
                             )
                         } else {
@@ -526,10 +526,8 @@ fun ChatScreen(
                         else R.string.assistant_scheduled_starting), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp))
                 }
-                if (isAssistant && activePreset == null && displayMessages.isNotEmpty()) {
-                    TextButton(onClick = openChatModels) {
-                        Text(stringResource(R.string.composer_choose_model))
-                    }
+                if (canDelete && !scheduledElsewhere) {
+                    ChatModelButton(activePreset?.let { modelLabel(it.name, it.providerName) }, openChatModels)
                 }
                 }) {
                 if (isAssistant) ChatComposer(
@@ -569,19 +567,20 @@ fun ChatScreen(
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         )
         ModalBottomSheet(sheetState = contextSheet, onDismissRequest = closePanel) {
-            BackHandler(enabled = contextPage != ContextPage.MAIN) {
-                contextPage = ContextPage.MAIN
+            val backFromModels = {
+                if (contextPage == ContextPage.DIRECT_MODEL) closePanel() else contextPage = ContextPage.MAIN
             }
+            BackHandler(enabled = contextPage != ContextPage.MAIN, onBack = backFromModels)
             when (contextPage) {
-                ContextPage.CHAT_MODEL -> ModelPickerSheet(
+                ContextPage.DIRECT_MODEL, ContextPage.CHAT_MODEL -> ModelPickerSheet(
                     profiles = state.providerProfiles,
                     activePreset = state.activePreset,
                     onSelectPreset = {
-                        onSelectPreset(it)
-                        contextPage = ContextPage.MAIN
+                        onSelectPreset(conversation, it)
+                        closePanel()
                     },
                     onManagePresets = { closePanel(); onOpenPresets() },
-                    onBack = { contextPage = ContextPage.MAIN },
+                    onBack = backFromModels,
                 )
                 ContextPage.MAIN -> {
                     val hasEarlierTurns = remember(state.messages) {
@@ -1147,7 +1146,19 @@ private fun ProfileChangeReview(change: ProfileChange) {
     }
 }
 
-private enum class ContextPage { MAIN, CHAT_MODEL }
+private enum class ContextPage { MAIN, CHAT_MODEL, DIRECT_MODEL }
+
+/** Always show the destination before Send. Selection is independent of the editor and its draft. */
+@Composable
+internal fun ChatModelButton(label: String?, choose: () -> Unit) {
+    TextButton(onClick = choose) {
+        Text(if (label == null) stringResource(R.string.composer_choose_model)
+            else stringResource(R.string.chat_menu_model_value, label),
+            style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false))
+        Icon(Icons.Rounded.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp))
+    }
+}
 
 @Composable
 internal fun ModelPickerSheet(
@@ -1246,7 +1257,10 @@ internal fun ModelPickerSheet(
             )
         }
 
-        if (onFollowChat != null) {
+        if (onFollowChat == null) {
+            Text(stringResource(R.string.chat_welcome_model_cost), style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
             Surface(
                 onClick = { finishSearch(); onFollowChat() },
                 shape = RoundedCornerShape(16.dp),
@@ -1259,17 +1273,22 @@ internal fun ModelPickerSheet(
         Spacer(Modifier.height(10.dp))
 
         if (filteredGroups.isEmpty()) {
+            val empty = profiles.none { it.models.isNotEmpty() }
             Text(
-                text = if (profiles.none { it.models.isNotEmpty() }) {
-                    if (onFollowChat == null) "尚未添加模型"
-                    else stringResource(R.string.context_no_separate_models)
-                } else {
-                    "没有匹配的模型"
-                },
+                text = stringResource(when {
+                    !empty -> R.string.chat_model_no_match
+                    onFollowChat == null -> R.string.chat_model_empty
+                    else -> R.string.context_no_separate_models
+                }),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(vertical = 12.dp),
             )
+            if (empty && onFollowChat == null) {
+                TextButton(onClick = { finishSearch(); onManagePresets() }) {
+                    Text(stringResource(R.string.context_manage_models))
+                }
+            }
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 filteredGroups.forEach { (profile, models) ->

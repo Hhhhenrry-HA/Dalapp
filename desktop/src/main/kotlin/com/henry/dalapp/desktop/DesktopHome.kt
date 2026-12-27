@@ -26,9 +26,13 @@ internal class DesktopHome(
     private val onConfirmed: suspend () -> Unit = {},
     private val closeTransport: () -> Unit = {},
     awaitManager: Boolean = false,
+    private val pairedHome: OwnerHome? = null,
 ) : Closeable {
-    val local get() = clientId == null
-    val device get() = if (local) LOCAL_DEVICE else "$label · ${serverId.take(8)}"
+    init { require(pairedHome == null || clientId == null && pairedHome.server == serverId) }
+    val owned get() = clientId == null
+    val local get() = owned && pairedHome == null
+    val phone get() = pairedHome?.phone == true
+    val device get() = when { local -> LOCAL_DEVICE; owned -> label; else -> "$label · ${serverId.take(8)}" }
     var confirmed = confirmed
         private set
     var state = if (awaitManager) HomeState.WAITING else HomeState.CONNECTING
@@ -114,12 +118,12 @@ internal class DesktopHome(
                 DesktopFriend(ChatAddress(this, owner.id), owner, accepted.grant.assistants.getValue(owner.id))
             }
         }
-        check(local && reply.clientGrant == null && reply.changeToken.isNotEmpty())
+        check(owned && reply.clientGrant == null && reply.changeToken.isNotEmpty())
         if (token == reply.changeToken) return friends
         val owners = reply.assistants
         check(owners.map { it.id }.toSet().size == owners.size && owners.all { it.id.isNotBlank() && it.name.isNotBlank() })
         return owners.map { owner ->
-            val rights = ClientRights(send = true, approve = true, stop = true, files = true)
+            val rights = ClientRights(send = true, approve = true, stop = true, files = !phone)
             DesktopFriend(ChatAddress(this, owner.id), owner, rights)
         }
     }

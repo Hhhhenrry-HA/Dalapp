@@ -11,7 +11,7 @@
     <string name="friend_voice_hint">选用只影响这位好友，不会改变默认音色，也不影响已发出的语音。</string>
     <string name="friend_voice_mismatch">手机朗读未使用这项服务。绑定仍会保留；在语音设置切换或重新选用音色后可用。</string>
     <string name="friend_voice_unavailable">手机还没有可用的语音连接。可先选用音色，再到语音设置完成连接。</string>
-    <string name="friend_voice_phone_only">这里的试听和文字朗读在手机上运行。好友在服务器生成语音，还需要向该设备授权同一语音服务。</string>
+    <string name="friend_voice_phone_only">试听和文字朗读在手机上运行。其他设备上的好友会使用手机同步的云端语音服务。</string>
     <string name="friend_voice_settings">打开语音设置</string>
     <string name="friend_appearance_hint">写下希望一直保留的特征。衣服、表情和场景可以在聊天里变化。</string>
     <string name="friend_appearance_label">外貌描述</string>

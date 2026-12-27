@@ -76,7 +76,8 @@ internal class PhoneHistory {
             return HostReply(false, "CURSOR_INVALID")
         val start = after?.toInt() ?: 0
         val end = before?.toInt()?.minus(1) ?: rows.size
-        var space = 4 * 1024 * 1024
+        // The return path to a paired window uses a request frame, including a possible live draft.
+        var space = com.henry.dalapp.env.DalappRpcLimits.MAX_REQUEST_BYTES - 1024 * 1024
         val page = mutableListOf<AgentMessage>()
         val order = if (after != null) start until end else (end - 1) downTo start
         for (i in order) {

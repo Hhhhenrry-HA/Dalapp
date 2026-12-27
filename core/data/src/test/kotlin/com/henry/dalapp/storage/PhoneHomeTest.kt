@@ -100,6 +100,34 @@ class PhoneHomeTest {
         return device
     }
 
+    @Test fun ownerModelSwitchChangesOnlyTheOriginalPhoneFriendAndNotTheGuestGrant() = runBlocking {
+        setup()
+        val guest = enroll(true)
+        val chats = PhoneChats(repo, turns)
+        val residents = repo.phoneResidents()
+        val lease = PhoneLease(id(), residents.mapValues { ClientRights(send = true) }, residents.getValue(owner), null) { it() }
+        val roster = chats.request(lease, HostRequest("list"))
+        assertNull(roster.clientGrant)
+        assertEquals(setOf(owner, other), roster.assistants.map { it.id }.toSet())
+        val before = roster.assistants.single { it.id == owner }
+        val next = roster.desktopServices!!.models.single { it.id != preset }
+        val change = before.selectModelRequest(next.id, next.grant)
+        assertEquals("FORBIDDEN", guest.call(change).error)
+        val history = repo.getMessages(owner)
+        val generation = com.henry.dalapp.session.GenerationState()
+        val saved = chats.select(lease, change, generation).assistants.single()
+        assertEquals(owner, saved.id)
+        assertTrue(saved.revision > before.revision)
+        assertEquals(next.id, saved.modelId)
+        assertEquals("STALE", chats.select(lease, change, generation).error)
+        assertEquals(next.id, repo.getConversation(owner)?.presetId)
+        assertEquals(history, repo.getMessages(owner))
+        assertEquals("phone only", repo.loadDrafts().single().text)
+        val limited = guest.call(HostRequest("list"))
+        assertEquals(owner, limited.assistants.single().id)
+        assertEquals(next.id, limited.desktopServices!!.models.single().id)
+    }
+
     @Test fun sameHistoryAndReceiptSurviveReopeningWithoutExportingPhoneConfiguration() = runBlocking {
         setup()
         val desk = enroll(true)

@@ -1,4 +1,11 @@
+import java.awt.Image
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Properties
+import javax.imageio.ImageIO
+import javax.swing.ImageIcon
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -109,6 +116,40 @@ tasks.register<JavaExec>("windowsImageTest") {
     args(layout.buildDirectory.dir("windows/image").get().asFile.absolutePath, application.mainClass.get())
 }
 
+// Windows accepts PNG frames in an ICO directory. Derive them from the same master as the window.
+val installerIcon = layout.buildDirectory.file("windows/Dalapp.ico")
+val windowsIcon = tasks.register("windowsIcon") {
+    val master = rootProject.file("docs/icon.png")
+    val target = installerIcon.get().asFile
+    inputs.file(master)
+    outputs.file(target)
+    doLast {
+        val source = checkNotNull(ImageIO.read(master))
+        val frames = listOf(16, 20, 24, 32, 40, 48, 64, 96, 128, 256).associateWith { size ->
+            val scaled = ImageIcon(source.getScaledInstance(size, size, Image.SCALE_AREA_AVERAGING))
+            val frame = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)
+            val graphics = frame.createGraphics()
+            try { scaled.paintIcon(null, graphics, 0, 0) } finally { graphics.dispose() }
+            val png = ByteArrayOutputStream()
+            check(ImageIO.write(frame, "png", png))
+            png.toByteArray()
+        }
+        val directory = ByteBuffer.allocate(6 + 16 * frames.size).order(ByteOrder.LITTLE_ENDIAN)
+        directory.putShort(0).putShort(1).putShort(frames.size.toShort())
+        var offset = directory.capacity()
+        for ((size, bytes) in frames) {
+            // ICO stores a 256-pixel dimension as zero.
+            directory.put(size.toByte()).put(size.toByte()).putShort(0)
+                .putShort(1).putShort(32).putInt(bytes.size).putInt(offset)
+            offset += bytes.size
+        }
+        target.outputStream().buffered().use { out ->
+            out.write(directory.array())
+            frames.values.forEach { out.write(it) }
+        }
+    }
+}
+
 tasks.register<Exec>("windowsInstaller") {
     group = "distribution"
     description = "Build the per-user Windows MSI with WiX 5."
@@ -117,13 +158,14 @@ tasks.register<Exec>("windowsInstaller") {
     val output = layout.buildDirectory.file("distributions/Dalapp-x64.msi")
     val release = providers.gradleProperty("releaseVersionName").orElse("0.0.0").get()
     val compiler = providers.gradleProperty("windowsWix").orElse("wix").get()
-    inputs.files(windowsImage, source)
+    inputs.files(windowsImage, windowsIcon, source)
     inputs.property("release", release)
     inputs.property("wix", compiler)
     outputs.file(output)
     inputs.property("desktop", desktopMain)
     inputs.property("host", application.mainClass)
     commandLine(compiler, "build", "-arch", "x64", "-d", "Version=$release", "-d", "Image=${image.get().asFile}",
+        "-d", "IconPath=${installerIcon.get().asFile}", "-d", "DesktopId=${desktopMain.substringBeforeLast('.')}",
         "-d", "Main=${application.mainClass.get()}", "-d", "Desktop=$desktopMain", "-pdbtype", "none", source.asFile, "-o", output.get().asFile)
 }
 

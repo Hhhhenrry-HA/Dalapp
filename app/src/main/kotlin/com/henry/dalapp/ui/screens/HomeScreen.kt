@@ -78,8 +78,6 @@ internal fun HomeScreen(
                             DropdownMenu(expanded = show, onDismissRequest = { show = false }, shape = MaterialTheme.shapes.large) {
                                 DropdownMenuItem(text = { Text(stringResource(R.string.home_new_friend)) },
                                     leadingIcon = { Icon(Icons.Rounded.PersonAdd, null) }, onClick = { show = false; onAdd() })
-                                DropdownMenuItem(text = { Text(stringResource(com.henry.dalapp.feature.environment.R.string.family_title)) },
-                                    leadingIcon = { Icon(Icons.Rounded.Devices, null) }, onClick = { show = false; onNavigate(Route.Family) })
                                 DropdownMenuItem(text = { Text(stringResource(R.string.home_create_group)) },
                                     leadingIcon = { Icon(Icons.Rounded.GroupAdd, null) }, onClick = { show = false; onGroup() })
                             }

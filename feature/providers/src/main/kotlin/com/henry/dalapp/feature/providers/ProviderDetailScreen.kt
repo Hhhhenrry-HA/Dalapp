@@ -72,7 +72,6 @@ internal fun ProviderDetailScreen(
     draft: ProviderProfile,
     showModels: Boolean,
     isSaved: Boolean,
-    availability: (@Composable () -> Unit)?,
     activePresetId: String?,
     saving: Boolean,
     saveFailed: Boolean,
@@ -200,7 +199,7 @@ internal fun ProviderDetailScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         SaveStatus(saving, saveFailed)
-                        availability?.invoke()
+                        ProviderHint(R.string.provider_host_local)
                         if (showModels) {
                             fetchNotice?.let { notice -> ProviderStatus(notice, error = notice != R.string.providers_fetch_all_added) }
                             if (invalidAddress) ProviderStatus(R.string.providers_address_invalid, error = true)

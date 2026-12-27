@@ -59,7 +59,7 @@ internal fun HostFamilyLinksDialog(fleet: HostFleet, device: HostDevice, onDismi
     LaunchedEffect(device.serverId) { run(R.string.host_links_failed) { fleet.familyLinks(device) } }
 
     if (adding) {
-        AddFamilyLink(fleet, device, devices.values.filter { it.paired && it.serverId != device.serverId }, ::label,
+        AddFamilyLink(fleet, device, devices.values.filter { it.paired && it.removal == null && it.serverId != device.serverId }, ::label,
             busy = busy, notice = notice, onCancel = { adding = false; notice = null }) { target, chosen ->
             run(R.string.host_links_failed, R.string.host_links_added) {
                 fleet.createFamilyLink(device, target, linkName(label(device)), linkName(label(target)), chosen).also { adding = false }

@@ -17,6 +17,8 @@
     <string name="hosted_chat_invalid">服务器没有接受这些内容，请检查内容后再试。</string>
     <string name="hosted_chat_model_missing">当前模型在这台设备上不可用，请选择已同步的模型。</string>
     <string name="hosted_chat_model">选择模型</string>
+    <string name="hosted_group_model_missing">这位成员还没有可用的模型。请打开与这位好友的私聊，在输入框上方选择模型。</string>
+    <string name="hosted_group_unavailable">服务器没有开始回复，请检查成员状态和模型同步情况。</string>
     <string name="hosted_chat_models_empty">还没有可用的已同步模型。</string>
     <string name="hosted_chat_providers">管理模型服务</string>
     <string name="hosted_chat_status">%1$s · %2$s</string>
@@ -46,8 +48,6 @@
     <string name="hosted_update_on_pc">请在「%1$s」上更新 Dalapp，再连接并同步。</string>
     <string name="hosted_lan_sync_failed">未能确认电脑已同步。请确认电脑上的 Dalapp 正在运行，并检查局域网连接。</string>
     <string name="hosted_sync_retry">重新连接并同步</string>
-    <string name="hosted_service_disabled">%1$s 已关闭同步：%2$s</string>
+    <string name="hosted_sync_consent">要使用手机上的全部模型，请在「我 → 设备管理 → %1$s」确认开启自动同步。</string>
     <string name="hosted_service_pending">%1$s 待同步：%2$s</string>
-    <string name="hosted_service_enable">恢复同步</string>
-    <string name="hosted_service_consent">把「%1$s」的地址、协议、模型和密钥同步到「%2$s」？以后保存的更改也会自动同步。</string>
 </resources>

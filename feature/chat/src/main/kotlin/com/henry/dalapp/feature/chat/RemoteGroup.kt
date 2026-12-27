@@ -158,7 +158,7 @@ internal class RemoteGroup(
         val profiles = repository.getProviderProfiles()
         val models = host.models(profiles)
         val model = models.singleOrNull { it.id == member.modelId }
-            ?: throw GroupIssue("请先在设备管理中共享这位成员使用的模型。")
+            ?: throw GroupIssue(resources.getString(R.string.hosted_group_model_missing))
         val groupDelivery = delivery.forRemote(model)
         val policy = host.compactionPolicy(repository.preferences.settings.first(), profiles)
         val target = policy.summaryModel(model, models)?.let { GroupCompaction(policy, it.id, it.name, it.service, grant = it.grant) }
@@ -195,7 +195,7 @@ internal class RemoteGroup(
         val host = availableForNewOperation(key)
         val member = host.assistants.singleOrNull { it.id == key.assistant } ?: throw GroupIssue("这位成员已不在原设备上。")
         val model = host.models(fleet.profiles.value).singleOrNull { it.id == member.modelId }
-            ?: throw GroupIssue("请先在设备管理中共享这位成员使用的模型。")
+            ?: throw GroupIssue(resources.getString(R.string.hosted_group_model_missing))
         val groupDelivery = delivery.forRemote(model)
         val pending = PendingGroupRun(input.thread.id, input.memberId, UUID.randomUUID().toString(), input.triggerId)
         val ref = sync(input.thread, key)
@@ -226,11 +226,12 @@ internal class RemoteGroup(
                 throw GroupIssue(when (e.code) {
                     "COMPACTION_STALE" -> resources.getString(if (pending.compacting) R.string.group_compact_changed else R.string.context_policy_pending)
                     "COMPACTION_UNAVAILABLE" -> resources.getString(R.string.context_model_unavailable)
+                    "MODEL_UNAVAILABLE" -> resources.getString(R.string.hosted_group_model_missing)
                     "NO_COMPACTION" -> "暂时没有可压缩的早期内容。"
                     "BUSY" -> resources.getString(DesignR.string.status_busy)
                     "STALE_GROUP_HISTORY" -> "群记录与服务器已有工作不一致，未开始新任务。"
                     "FILE_UNAVAILABLE" -> "服务器无法读取本轮附件，该成员未开始回复。请检查文件和原设备后再发送。"
-                    else -> "服务器未接手，请检查成员和共享配置。"
+                    else -> resources.getString(R.string.hosted_group_unavailable)
                 })
             }
             throw e

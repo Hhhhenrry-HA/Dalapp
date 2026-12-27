@@ -42,7 +42,10 @@ internal class WindowsRelay(private val root: Path, private val localPort: () ->
                 save(route)
                 restart(route)
             }
-            HostRelayActions.CLEAR -> clear()
+            HostRelayActions.CLEAR -> {
+                clear()
+                return HostReply(true)
+            }
             HostRelayActions.STATUS -> Unit
             else -> return HostReply(false, "INVALID")
         }

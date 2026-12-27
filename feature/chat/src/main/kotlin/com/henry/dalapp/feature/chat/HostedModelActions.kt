@@ -13,14 +13,13 @@ import com.henry.dalapp.storage.HostFleet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-/** Creation and model switching both keep the draft while a server catches up. */
+/** Retry automatic sync without leaving the current chat or changing the draft. */
 @Composable
-fun HostedModelActions(fleet: HostFleet, device: HostDevice, enabled: Boolean, showServices: Boolean = true,
+internal fun HostedModelActions(fleet: HostFleet, device: HostDevice, enabled: Boolean, showServices: Boolean = true,
     onUpdated: () -> Unit = {}) = key(device.sshId, device.serverId) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var issue by remember { mutableStateOf<Int?>(null) }
-    var confirm by remember { mutableStateOf<String?>(null) }
     fun run(change: suspend () -> Unit) {
         if (busy || !enabled) return
         issue = null
@@ -52,30 +51,17 @@ fun HostedModelActions(fleet: HostFleet, device: HostDevice, enabled: Boolean, s
     if (showServices) {
         val profiles by fleet.profiles.collectAsStateWithLifecycle()
         val available = device.models(profiles).mapTo(mutableSetOf()) { it.grant.serviceId }
-        val missing = profiles.filter { it.models.isNotEmpty() && it.id !in available }
-        if (!device.outdated && (!device.online || missing.any { device.grants[it.id]?.shared != false && it.id !in device.unsupported })) {
+        val missing = profiles.filter { it.models.isNotEmpty() && it.id !in available &&
+            (device.unified || device.grants[it.id]?.shared == true) }
+        if (!device.unified && device.removal == null) Text(stringResource(R.string.hosted_sync_consent, device.name))
+        if (device.removal == null && !device.outdated && (!device.online || missing.any { it.id !in device.unsupported })) {
             TextButton(enabled = enabled && !busy, onClick = { run { fleet.refresh(device.sshId) } }) {
                 Text(stringResource(R.string.hosted_sync_retry))
             }
         }
         for (profile in missing) {
-            val off = device.grants[profile.id]?.shared == false
             val names = profile.models.joinToString("、") { it.effectiveDisplayName() }
-            Text(stringResource(if (off) R.string.hosted_service_disabled else R.string.hosted_service_pending,
-                profile.effectiveName(), names))
-            if (off) TextButton(enabled = enabled && !busy, onClick = { confirm = profile.id }) {
-                Text(stringResource(R.string.hosted_service_enable))
-            }
-        }
-        missing.firstOrNull { it.id == confirm }?.let { profile ->
-            AlertDialog(onDismissRequest = { confirm = null },
-                title = { Text(stringResource(R.string.hosted_service_enable)) },
-                text = { Text(stringResource(R.string.hosted_service_consent, profile.effectiveName(), device.name)) },
-                confirmButton = { TextButton(onClick = {
-                    confirm = null
-                    run { fleet.share(device.sshId, profile.id, true) }
-                }) { Text(stringResource(R.string.hosted_service_enable)) } },
-                dismissButton = { TextButton(onClick = { confirm = null }) { Text(stringResource(R.string.hosted_chat_cancel)) } })
+            Text(stringResource(R.string.hosted_service_pending, profile.effectiveName(), names))
         }
     }
 }

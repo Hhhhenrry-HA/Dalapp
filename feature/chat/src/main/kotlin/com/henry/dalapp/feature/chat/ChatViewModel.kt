@@ -23,13 +23,13 @@ class ChatViewModel(val chat: LocalChat) : ViewModel() {
     private val creating = MutableStateFlow(Creation.IDLE)
     val creation = creating.asStateFlow()
 
-    fun createAssistant(name: String, identity: String, soul: String) {
+    fun createAssistant(name: String) {
         val prior = creating.value
         if (prior != Creation.IDLE && prior != Creation.FAILED) return
         if (!creating.compareAndSet(prior, Creation.SAVING)) return
         viewModelScope.launch {
             try {
-                createdId = chat.createAssistant(name, identity, soul)
+                createdId = chat.createAssistant(name)
                 creating.value = Creation.COMPLETE
             } catch (cancelled: CancellationException) {
                 creating.value = Creation.IDLE

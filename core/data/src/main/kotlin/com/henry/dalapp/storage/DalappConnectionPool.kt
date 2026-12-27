@@ -24,7 +24,7 @@ internal class DalappConnectionPool<T : Closeable>(
         override fun toString() = "DalappBinding($sshId)"
     }
     /** PROJECT carries a phone assistant's file and command calls, apart from management and chat. */
-    enum class Lane { RPC, CONTROL, CHAT, DOWNLOAD, DISCOVERY, PROJECT }
+    enum class Lane { RPC, CONTROL, CHAT, DOWNLOAD, DISCOVERY, PROJECT, OWNER_POLL, OWNER_RESULT }
     private class Retired : IOException("Dalapp SSH connection was retired")
     private data class Slot(val sshId: String, val lane: Lane)
     private class Entry<T>(val binding: Binding, var connection: T?) {

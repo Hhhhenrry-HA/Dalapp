@@ -74,10 +74,15 @@ internal class DesktopPreview private constructor(
             view.background = java.awt.Color.WHITE
         }
         view.border = BorderFactory.createEmptyBorder(14, 16, 16, 16)
-        val save = JButton("另存为…").apply { font = face(13); addActionListener { saveAs(this) } }
-        return JPanel(BorderLayout()).apply {
-            add(JScrollPane(view).apply { border = null }, BorderLayout.CENTER)
-            add(row(save), BorderLayout.SOUTH)
+        view.putClientProperty("original", true)
+        val save = DeskButton().apply {
+            text = "另存为…"; icon = LineIcon(Glyph.SAVE, 16); addActionListener { saveAs(this) }
+        }
+        return panel(BorderLayout(), x = 14).apply {
+            add(scroll(view).apply {
+                horizontalScrollBarPolicy = JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED
+            }, BorderLayout.CENTER)
+            add(panel().apply { add(save, BorderLayout.EAST) }, BorderLayout.SOUTH)
         }
     }
 

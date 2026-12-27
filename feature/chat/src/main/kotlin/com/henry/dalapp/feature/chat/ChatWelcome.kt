@@ -14,7 +14,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -31,7 +30,6 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun ChatWelcome(
     hasPreset: Boolean,
-    onConfigureModel: () -> Unit,
     onInsertSuggestion: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -72,12 +70,8 @@ internal fun ChatWelcome(
                         modifier = Modifier.semantics { heading() },
                     )
                 }
-                WelcomeAction(
-                    title = stringResource(R.string.chat_welcome_local),
-                    icon = Icons.Rounded.Smartphone,
-                    onClick = onConfigureModel,
-                    prominent = true,
-                )
+                Text(stringResource(R.string.chat_welcome_model_cost), style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -88,15 +82,14 @@ private fun WelcomeAction(
     title: String,
     icon: ImageVector,
     onClick: () -> Unit,
-    prominent: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         shape = MaterialTheme.shapes.large,
-        color = if (prominent) colors.primaryContainer else colors.surfaceContainerLow,
-        contentColor = if (prominent) colors.onPrimaryContainer else colors.onSurface,
+        color = colors.surfaceContainerLow,
+        contentColor = colors.onSurface,
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),

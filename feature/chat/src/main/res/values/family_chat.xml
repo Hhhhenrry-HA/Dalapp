@@ -1,7 +1,7 @@
 <resources>
-    <string name="family_chat_back">返回家庭互联</string>
+    <string name="family_chat_back">返回受邀访问</string>
     <string name="family_chat_identity">设备身份不符，已停止访问。请在管理手机上核对。</string>
-    <string name="family_chat_access">无法核对这台手机的访问权限。请返回家庭互联，检查连接和授权。</string>
+    <string name="family_chat_access">无法核对这台手机的访问权限。请返回受邀访问，检查连接和授权。</string>
     <string name="family_chat_ended">这台手机已不能查看这位好友。请在管理手机上核对授权。</string>
     <string name="family_chat_connecting">正在连接原设备…</string>
     <string name="family_chat_offline">暂时连不上原设备，正在重连。当前进度可能不是最新的。</string>

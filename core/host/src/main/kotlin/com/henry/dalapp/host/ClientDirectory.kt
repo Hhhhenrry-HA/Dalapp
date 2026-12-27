@@ -57,6 +57,16 @@ class ClientDirectory(
 
     private fun Entry.available() = login == null || logins?.access == VpsAccess.READY
 
+    /** Owner unpair invalidates even unclaimed invitations and all outstanding challenges. */
+    @Synchronized fun retire() {
+        pending = null
+        for (id in entries.keys.toList()) {
+            registry.revoke(id)
+            entries.remove(id)
+        }
+        publish()
+    }
+
     private fun failed(error: String) = HostReply(false, error)
     private fun current(): Pending? {
         if (pending?.let { clock() - it.started >= SECONDS.toNanos(ClientInvitation.LIFETIME_SECONDS.toLong()) } == true) pending = null

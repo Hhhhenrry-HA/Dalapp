@@ -10,7 +10,7 @@ object HostRelayActions {
     const val STATUS = "relayStatus"
     /** Saves [HostRequest.relay] and starts publishing. */
     const val SET = "relaySet"
-    /** Stops publishing and forgets the route. The key stays so a later relay reuses it. */
+    /** Stops publishing and forgets both the route and its login key. */
     const val CLEAR = "relayClear"
     val all = setOf(STATUS, SET, CLEAR)
 }

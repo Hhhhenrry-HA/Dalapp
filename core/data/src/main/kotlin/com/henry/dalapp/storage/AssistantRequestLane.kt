@@ -19,7 +19,7 @@ internal fun assistantRequestLane(action: String): Lane = when (action) {
     com.henry.dalapp.host.HOST_GROUP_CONTEXT, com.henry.dalapp.host.HOST_COMMAND_TAIL,
     HOST_WORKSPACE_READ, HOST_PRIVATE_MEMORY_READ, HOST_TRANSLATE_ACTION, HOST_CONTEXT_ACTION, HostPortraitActions.READ,
     HostHistoryActions.SEARCH, HostHistoryActions.LOCATE, HostHistoryActions.DELETE_RECEIPT, HostHistoryActions.VERSIONS, HostHistoryActions.VERSION -> Lane.DOWNLOAD
-    "create", "update", "delete", "send", "stop", "run", "schedule", "pauseTask", "resumeTask",
+    "create", "update", com.henry.dalapp.host.HOST_SELECT_MODEL, "delete", "send", "stop", "run", "schedule", "pauseTask", "resumeTask",
     com.henry.dalapp.host.HOST_GROUP_REPLICA_BEGIN, com.henry.dalapp.host.HOST_GROUP_REPLICA_PAGE,
     com.henry.dalapp.host.HOST_GROUP_REPLICA_COMMIT, com.henry.dalapp.host.HOST_GROUP_COMPACT,
     com.henry.dalapp.host.HOST_GROUP_ATTACHMENT,

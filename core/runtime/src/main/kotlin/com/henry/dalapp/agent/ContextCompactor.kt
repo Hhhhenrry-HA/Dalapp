@@ -115,7 +115,7 @@ class CompactionRun internal constructor(
             onProgress(true)
             try {
                 val selected = summaryPreset?.takeIf { it.model.isNotBlank() }
-                    ?: throw CompactionFailure("压缩模型不可用。请在「我 → 压缩设置」检查模型；服务器好友还需共享该模型服务。")
+                    ?: throw CompactionFailure("压缩模型不可用。请在手机「我 → 压缩设置」检查模型；如果好友住在其他设备上，请在设备管理中核对同步状态。")
                 val writer = SummaryWriter(adapter, selected, request.conversationId) { log ->
                     log.usage?.let { usage = usage.plusUsage(it) }
                     onLog(log)

@@ -33,7 +33,7 @@ internal class FamilyPage(
         putClientProperty("tone", "paper")
         border = BorderFactory.createEmptyBorder(16, 16, 16, 16)
         add(panel(GridLayout(0, 1, 0, 6)).apply {
-            add(row(button("‹ 消息", back), label("家庭互联", 20, true)))
+            add(row(button("‹ 消息", back), label("受邀访问", 20, true)))
             add(row(add))
             localPair?.let { add(it) }
             add(notice)
@@ -45,7 +45,7 @@ internal class FamilyPage(
     fun restore() = operate("正在核对已保存的连接…", "读取连接失败，请检查当前 Windows 账号和存储。") {
         val restored = withContext(Dispatchers.IO) { keys.load() }
         for (key in restored) connect(key, session(key))
-        notice.text = if (restored.isEmpty()) "请在管理手机的设备管理里创建邀请。" else ""
+        notice.text = if (restored.isEmpty()) "这里只接收其他设备的邀请。自己的电脑用手机扫码配对即可。" else ""
     }
 
     private fun session(key: WindowsClientKey) = FamilySession(key.endpoint, key.clientId, key.key, key.login)

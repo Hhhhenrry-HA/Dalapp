@@ -7,17 +7,17 @@ import com.henry.dalapp.host.ServiceGrant
 import com.henry.dalapp.host.contentDigest
 import com.henry.dalapp.speech.TtsConfig
 
-/** A missing configuration is authoritative only if its source was readable. */
-enum class HostServiceAvailability { UNREADABLE, UNCONFIGURED, AVAILABLE }
-
 enum class HostServiceSyncFailure { INVALID_CONFIGURATION, UNSUPPORTED, STALE }
 
 internal data class HostServiceInputs private constructor(
     private val config: HostService,
-    private val unreadable: Set<HostServiceKind>,
+    val policy: com.henry.dalapp.host.HostCompaction,
+    val defaultPresetId: String?,
+    val unreadable: Set<HostServiceKind>,
 ) {
     constructor(app: AppSettings, speech: TtsConfig?) : this(
         HostService(speech = speech, image = app.imageGen, search = app.webSearch, web = true),
+        app.compactionPolicy, app.defaultPresetId,
         buildSet {
             if (speech == null) add(HostServiceKind.SPEECH)
             if (app.imageGenUnavailable) add(HostServiceKind.IMAGE)
@@ -25,25 +25,17 @@ internal data class HostServiceInputs private constructor(
         },
     )
 
-    fun availability(kind: HostServiceKind) = when {
-        kind in unreadable -> HostServiceAvailability.UNREADABLE
-        kind.project(config) == null -> HostServiceAvailability.UNCONFIGURED
-        else -> HostServiceAvailability.AVAILABLE
-    }
-
+    /** A missing configuration is authoritative only if its source was readable. */
     fun payload(kind: HostServiceKind): String? = if (kind in unreadable) null
         else kind.project(config)?.let { HostWire.json.encodeToString(it) }
 
-    fun reconcile(grants: Map<HostServiceKind, ServiceGrant>): HostServiceSyncPlan {
-        // Do not serialize a capability that wasn't shared with this device.
-        val payloads = mutableMapOf<HostServiceKind, String>()
-        val next = grants.mapValues { (kind, grant) ->
-            if (!grant.shared || kind in unreadable) grant else {
-                val payload = payload(kind)
-                if (payload != null) payloads[kind] = payload
-                grant.change(payload?.let(::contentDigest))
+    fun reconcile(grants: Map<HostServiceKind, ServiceGrant>, unified: Boolean): HostServiceSyncPlan {
+        val payloads = buildMap {
+            for (kind in HostServiceKind.entries) {
+                if (unified || grants[kind]?.shared == true) payload(kind)?.let { put(kind, it) }
             }
         }
+        val next = grants.project(payloads, unified, unreadable, ::contentDigest)
         return HostServiceSyncPlan(next, payloads)
     }
 }

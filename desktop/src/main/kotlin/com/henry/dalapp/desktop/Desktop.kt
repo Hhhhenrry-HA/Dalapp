@@ -19,32 +19,48 @@ internal object WindowDispatcher : CoroutineDispatcher() {
 
 fun main(args: Array<String>) {
     val hostMain = args.single()
+    DesktopIcon.identifyProcess()
     EventQueue.invokeLater {
         UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName())
         val window = JFrame("Dalapp").apply {
+            setIconImages(DesktopIcon.windowImages())
             defaultCloseOperation = WindowConstants.DISPOSE_ON_CLOSE
-            minimumSize = Dimension(370, 540)
-            setSize(980, 710)
-            setLocationRelativeTo(null)
         }
+        val prefs = java.util.prefs.Preferences.userNodeForPackage(Messages::class.java)
+        val appearance = readAppearance(prefs)
+        val frame = DesktopFrame(window, appearance)
+        window.contentPane = frame
         val scope = CoroutineScope(SupervisorJob() + WindowDispatcher)
         window.addWindowListener(object : WindowAdapter() {
             override fun windowClosed(event: WindowEvent) = scope.cancel()
         })
         val host = LocalSession(WindowsLocalHost(), hostMain)
         val pairing = PairingPage()
-        window.contentPane = pairing
+        tint(pairing, appearance)
+        frame.showPage(pairing)
         window.isVisible = true
         scope.launch {
-            var attempted = false
+            var wasPaired: Boolean? = null
             var messages: Messages? = null
+            var messageScope: CoroutineScope? = null
             var pairOnly = true
+            var currentAppearance = appearance
+            val tray by lazy { installTray(window) }
             val keys = com.henry.dalapp.server.WindowsClientKeys()
             while (isActive) {
                 try {
                     host.connect()
                     var page = checkNotNull(host.call(HostRequest(LOCAL_PAIRING)).localPairing)
-                    if (!page.paired && !attempted && messages == null) {
+                    if (!page.paired && wasPaired == true) {
+                        messageScope?.cancel()
+                        messageScope = null
+                        messages = null
+                        pairOnly = true
+                        wasPaired = false
+                        pairing.unavailable()
+                        frame.showPage(pairing)
+                    }
+                    if (!page.paired && wasPaired == null) {
                         val hasKeys = try { withContext(Dispatchers.IO) { keys.load().isNotEmpty() } }
                             catch (_: Exception) { ensureActive(); true } // The connections page explains a local storage failure.
                         if (hasKeys) pairing.usageRequested = true
@@ -57,33 +73,33 @@ fun main(args: Array<String>) {
                         pairing.usageRequested = false
                         pairOnly = false
                     }
-                    if (pairOnly && !page.paired && page.addresses.isNotEmpty() && (!attempted || pairing.requested != null)) {
-                        val address = pairing.requested?.takeIf { it in page.addresses } ?: page.addresses.first()
-                        pairing.requested = null
-                        attempted = true
-                        page = checkNotNull(host.call(HostRequest(LOCAL_PAIRING, text = address)).localPairing)
+                    if (pairOnly && window.isVisible && window.extendedState and Frame.ICONIFIED == 0) {
+                        val address = pairing.issueAddress(page)
+                        if (address != null) page = checkNotNull(host.call(HostRequest(LOCAL_PAIRING, text = address)).localPairing)
                     }
                     if (page.paired || !pairOnly) {
                         if (messages == null) {
-                            val prefs = java.util.prefs.Preferences.userNodeForPackage(Messages::class.java)
                             val pair: (() -> Unit)? = if (page.paired) null else ({
-                                pairOnly = true; attempted = false
+                                pairOnly = true
                                 pairing.unavailable()
-                                window.contentPane = pairing; window.revalidate(); window.repaint()
+                                frame.showPage(pairing)
                             })
-                            messages = Messages(scope, host::call, prefs.getBoolean("dark", false), { dark ->
-                                try { prefs.putBoolean("dark", dark) }
+                            val views = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext.job))
+                            messageScope = views
+                            messages = Messages(views, host::call, currentAppearance.dark, { ink ->
+                                currentAppearance = ink
+                                frame.theme(ink); tint(pairing, ink)
+                                try { saveAppearance(prefs, ink) }
                                 catch (_: SecurityException) { JOptionPane.showMessageDialog(window, "本次外观已更换，但未能保存。") }
-                            }, installTray(window), host.serverId, keys, pair, UpdateOffer(scope, host::stopHost))
+                            }, tray, host.serverId, keys, pair, UpdateOffer(views, host::stopHost), currentAppearance)
                             messages.start()
-                        } else if (page.paired) messages.paired()
-                        if (window.contentPane !== messages) {
+                        } else if (page.paired && wasPaired != true) messages.paired()
+                        if (messages.parent == null) {
                             pairing.display(com.henry.dalapp.host.LocalPairing(page.paired))
-                            window.contentPane = messages
-                            window.revalidate(); window.repaint()
+                            frame.showPage(messages)
                         }
-                        if (page.paired) break
                     } else pairing.display(page)
+                    wasPaired = page.paired
                 } catch (e: Exception) { ensureActive(); pairing.unavailable() }
                 delay(1_500)
             }
@@ -133,17 +149,9 @@ internal class LocalSession(private val pipe: WindowsLocalHost, private val main
 
 /** Minimize to tray is explicit. Closing the window removes the tray icon, never the host. */
 private fun installTray(window: JFrame): (() -> Unit)? {
-    val mark = java.awt.image.BufferedImage(64, 64, java.awt.image.BufferedImage.TYPE_INT_ARGB)
-    val g = mark.createGraphics()
-    try {
-        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-        g.color = Color(0x984b29); g.fillRoundRect(0, 0, 64, 64, 20, 20)
-        g.color = Color(0xfff5e5); g.font = Font("Segoe UI", Font.BOLD, 44); g.drawString("D", 15, 48)
-    } finally { g.dispose() }
-    window.iconImage = mark
     if (!SystemTray.isSupported()) return null
     val tray = SystemTray.getSystemTray()
-    val icon = TrayIcon(mark, "Dalapp").apply { isImageAutoSize = true }
+    val icon = TrayIcon(DesktopIcon.scaled(tray.trayIconSize.width), "Dalapp").apply { isImageAutoSize = true }
     fun restore() {
         tray.remove(icon)
         window.isVisible = true; window.extendedState = window.extendedState and Frame.ICONIFIED.inv(); window.toFront()

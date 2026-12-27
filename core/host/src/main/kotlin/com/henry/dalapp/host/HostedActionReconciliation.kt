@@ -28,6 +28,8 @@ fun reconcileHostedAction(request: HostRequest, assistant: HostAssistant, exact:
             HostedResolution.ACCEPTED else checkedRun
         "stop" -> if (current == null || receipt?.isTerminalHostedRun == true) HostedResolution.ACCEPTED else checkedRun
         "cancelContinuations" -> if (assistant.pendingContinuations == 0) HostedResolution.ACCEPTED else HostedResolution.CHECKED_MISSING
+        HOST_SELECT_MODEL -> if (assistant.id == request.assistantId && assistant.revision == request.revision &&
+            assistant.modelId == request.modelId) HostedResolution.ACCEPTED else HostedResolution.CHECKED_MISSING
         "update" -> if (assistant.matchesHostedUpdate(request)) HostedResolution.ACCEPTED else HostedResolution.CHECKED_MISSING
         HostHistoryActions.DELETE, HostHistoryActions.CLEAR, HostHistoryActions.DELETE_RECEIPT -> checkedMissing
         "delete" -> HostedResolution.CHECKED_MISSING // Only NOT_FOUND on chat confirms deletion.

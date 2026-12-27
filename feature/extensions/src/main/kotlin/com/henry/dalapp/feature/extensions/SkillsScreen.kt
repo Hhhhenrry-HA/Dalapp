@@ -98,7 +98,7 @@ internal fun SkillsContent(
     skills: List<SkillDocument>,
     activeSkillIds: Set<String> = emptySet(),
     onSaveSkill: ((SkillDocument?, SkillDocument, () -> Unit) -> Unit)? = null,
-    onToggleSkill: (SkillDocument, Boolean) -> Unit,
+    onToggleSkill: ((SkillDocument, Boolean) -> Unit)? = null,
     onDeleteSkill: ((SkillDocument) -> Unit)? = null,
     onGenerate: (() -> Unit)?,
     onBack: () -> Unit,
@@ -202,6 +202,9 @@ internal fun SkillsContent(
                 if (hosted != null) {
                     Text(hosted.scope, style = MaterialTheme.typography.titleSmall)
                     hosted.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                } else {
+                    Text(stringResource(R.string.skills_scope), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
                     FilledTonalButton(onClick = { onGenerate?.invoke() }, enabled = onGenerate != null && !isMutating) {
@@ -239,25 +242,17 @@ internal fun SkillsContent(
                     skill = skill,
                     status = status?.let { stringResource(it.label) }
                         ?: if (skill.enabled && skill.id in activeSkillIds) stringResource(R.string.skills_active) else null,
-                    checked = status?.shared ?: skill.enabled,
-                    switchLabel = stringResource(if (hosted == null) R.string.skills_enable_switch else R.string.hosted_skills_share_switch, skill.name),
                     enabled = !isMutating,
                     onOpen = { viewing = skill.id },
-                    onToggle = if (hosted?.canChange == false) null else ({ onToggleSkill(skill, it) }),
+                    onToggle = onToggleSkill?.let { toggle -> { enabled -> toggle(skill, enabled) } },
                     onDelete = onDeleteSkill?.let { { deleting = skill } },
                 )
             }
             if (hosted != null) {
-                items(hosted.unlisted, key = { "missing:${it.id}" }) { missing ->
+                items(hosted.removing, key = { "missing:$it" }) { id ->
                     ListItem(
-                        headlineContent = { Text(missing.id) },
-                        supportingContent = { Text(stringResource(missing.status.label)) },
-                        trailingContent = {
-                            if (missing.status.shared) TextButton(
-                                onClick = { hosted.onRevokeUnlisted(missing.id) },
-                                enabled = hosted.canChange && !isMutating,
-                            ) { Text(stringResource(R.string.hosted_skills_revoke)) }
-                        },
+                        headlineContent = { Text(id) },
+                        supportingContent = { Text(stringResource(R.string.hosted_skill_removing)) },
                     )
                 }
             }
@@ -282,8 +277,6 @@ internal fun SkillsContent(
 private fun SkillRow(
     skill: SkillDocument,
     status: String?,
-    checked: Boolean,
-    switchLabel: String,
     enabled: Boolean,
     onOpen: () -> Unit,
     onToggle: ((Boolean) -> Unit)?,
@@ -312,8 +305,11 @@ private fun SkillRow(
                     }
                 }
             }
-            Switch(checked = checked, onCheckedChange = onToggle, enabled = enabled && onToggle != null,
-                modifier = Modifier.semantics { contentDescription = switchLabel })
+            if (onToggle != null) {
+                val switchLabel = stringResource(R.string.skills_enable_switch, skill.name)
+                Switch(checked = skill.enabled, onCheckedChange = onToggle, enabled = enabled,
+                    modifier = Modifier.semantics { contentDescription = switchLabel })
+            }
             if (onDelete != null) Box {
                 DalappIconButton(
                     Icons.Rounded.MoreVert,

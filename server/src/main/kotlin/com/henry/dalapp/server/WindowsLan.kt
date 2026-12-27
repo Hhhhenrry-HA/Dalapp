@@ -18,7 +18,6 @@ import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Path
@@ -32,7 +31,7 @@ import javax.net.ssl.SSLSocket
  * until the current user displays a code. A paired daemon reconnects independently of the window. */
 internal class WindowsLan(
     private val root: Path,
-    private val interfaces: () -> Map<String, Inet4Address> = ::privateInterfaces,
+    private val selected: () -> Pair<String, Inet4Address>? = { windowsLanAddress()?.let { it.hostAddress to it } },
     private val clock: () -> Long = System::nanoTime,
 ) : PhoneListener {
     private lateinit var scope: CoroutineScope
@@ -63,7 +62,7 @@ internal class WindowsLan(
                         } catch (e: IOException) {
                             if (!failed) System.err.println("Dalapp relay unavailable (${e.javaClass.simpleName}).")
                         }
-                        if (!closed && (engine.paired || offer != null || listeners.isNotEmpty())) reconcile(interfaces())
+                        if (!closed && (engine.paired || offer != null || listeners.isNotEmpty())) reconcile(selected())
                     }
                     failed = false
                 } catch (e: CancellationException) { throw e }
@@ -83,45 +82,50 @@ internal class WindowsLan(
         // The paired listener manages its own lifecycle. A missing adapter or bind failure must
         // never prevent an already paired owner from opening the local window offline.
         if (engine.paired) return LocalPairing(true, listeners.keys.filter { it != LOOPBACK })
-        val candidates = interfaces()
-        if (address.isNotEmpty()) {
-            require(address in candidates)
+        val network = selected()
+        if (address.isNotEmpty() && address == network?.first) {
             val fingerprint = credentials().fingerprint
             offer = LanInvite(address, port, engine.serverId, fingerprint, UUID.randomUUID().toString())
             expires = clock() + SECONDS.toNanos(120)
         }
-        reconcile(candidates)
+        // The network can change between the window's observation and issue requests.
+        reconcile(network)
         val current = offer
-        return LocalPairing(false, candidates.keys.toList(), current?.encode(),
+        return LocalPairing(false, listOfNotNull(network?.first), current?.encode(),
             if (current == null) 0 else (SECONDS.convert((expires - clock()).coerceAtLeast(0), java.util.concurrent.TimeUnit.NANOSECONDS) + 1).toInt())
     }
 
     @Synchronized override fun consume(code: String): Boolean {
         val current = offer ?: return false
-        if (closed || current.address !in listeners || expires - clock() <= 0 || !validUuid(code) ||
+        if (closed || listeners[current.address]?.isClosed != false || expires - clock() <= 0 || !validUuid(code) ||
             !MessageDigest.isEqual(code.encodeToByteArray(), current.code.encodeToByteArray())) return false
+        // Even a previously accepted socket must not redeem an old code between network polls.
         offer = null
-        return true
+        return selected()?.first == current.address && expires - clock() > 0
     }
 
     /** The phone authorized this host on its VPS first; publishing starts from the saved route. */
     @Synchronized override fun relay(req: HostRequest): HostReply {
         if (closed || !engine.paired) return HostReply(false, "AUTH")
         return try {
-            relay.request(req).also { reconcile(interfaces()) }
+            relay.request(req).also { reconcile(selected()) }
         } catch (e: Exception) { HostReply(false, "UNAVAILABLE") }
     }
 
     private fun credentials() = identity ?: WindowsLanIdentity.open(root, engine.serverId, engine.paired).also { identity = it }
 
-    private fun reconcile(candidates: Map<String, Inet4Address>) {
-        if (engine.paired || expires - clock() <= 0 || offer?.address !in candidates) offer = null
-        val wanted = if (!engine.paired) candidates.filterKeys { it == offer?.address }
-            // sshd on the VPS forwards relayed connections to this loopback listener.
-            else if (relay.active) candidates + (LOOPBACK to InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)) as Inet4Address)
-            else candidates
+    private fun reconcile(network: Pair<String, Inet4Address>?) {
+        if (engine.paired || expires - clock() <= 0 || offer?.address != network?.first) offer = null
+        val wanted = buildMap {
+            if (network != null && (engine.paired || offer != null)) put(network.first, network.second)
+            // Only SSH relay forwarding needs a second, loopback-only listener.
+            if (engine.paired && relay.active) put(LOOPBACK, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)) as Inet4Address)
+        }
         listeners.keys.toList().forEach { address ->
             if (address !in wanted || listeners.getValue(address).isClosed) listeners.remove(address)?.close()
+        }
+        beacons.keys.toList().forEach { address ->
+            if (address !in listeners || !engine.paired) beacons.remove(address)?.close()
         }
         var unavailable: IOException? = null
         for ((address, ip) in wanted) if (address !in listeners) {
@@ -157,9 +161,6 @@ internal class WindowsLan(
         if (unavailable != null && listeners.isEmpty()) {
             offer = null
             throw unavailable
-        }
-        beacons.keys.toList().forEach { address ->
-            if (address !in listeners || !engine.paired) beacons.remove(address)?.close()
         }
         if (engine.paired) for (address in listeners.keys) if (address != LOOPBACK && address !in beacons) {
             val responder = try { LanBeaconResponder(wanted.getValue(address), port, engine.serverId) }
@@ -211,7 +212,3 @@ private suspend fun <T> Socket.io(timeout: Long, block: () -> T): T? = withTimeo
 }
 
 private const val LOOPBACK = "127.0.0.1"
-
-private fun privateInterfaces(): Map<String, Inet4Address> = NetworkInterface.getNetworkInterfaces().toList()
-    .filter { it.isUp && !it.isLoopback }.flatMap { it.inetAddresses.toList() }
-    .filterIsInstance<Inet4Address>().filter { it.isSiteLocalAddress }.associateBy { it.hostAddress }

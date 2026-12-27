@@ -57,6 +57,14 @@ internal class ServerReplica(private val store: ServerStore, private val invalid
         saved = Revision(revision, next)
     }
 
+    /** Manager requests have drained and the disabled replica's final edits were acknowledged. */
+    fun resetAfterUnpair() {
+        check(!state.enabled && state.edits.isEmpty() && view == null)
+        upload = null
+        download = null
+        saved = Revision(0, null)
+    }
+
     suspend fun access(): ReplicaAccess? {
         val active = view ?: return null
         return active.files.exclusive {

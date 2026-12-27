@@ -69,9 +69,13 @@ fun HostCompaction.summaryModel(main: HostedModel?, models: List<HostedModel>): 
 }
 
 /** Bind to the desired revision even before its ACK: the server cannot use a stale copy or a namesake. */
-internal fun HostCompaction.forDevice(profiles: Collection<ProviderProfile>, grants: Map<String, ServiceGrant>): HostCompaction {
-    val service = profiles.selectedPreset(modelId)?.providerProfileId
-    val profile = service?.let { id -> profiles.singleOrNull { it.id == id } }
-    val authorized = profile?.let { grants[it.id]?.takeIf { grant -> grant.shared && grant.digest == providerDigest(it) } }
-    return copy(grant = if (profile == null || authorized == null) null else HostModelGrant(profile.id, authorized.revision))
+internal fun HostCompaction.forDevice(profiles: Collection<ProviderProfile>, grants: Map<String, ServiceGrant>): HostCompaction =
+    copy(grant = profiles.desiredModelGrant(modelId, grants))
+
+internal fun Collection<ProviderProfile>.desiredModelGrant(modelId: String?, grants: Map<String, ServiceGrant>): HostModelGrant? {
+    if (modelId.isNullOrBlank()) return null
+    val service = selectedPreset(modelId)?.providerProfileId ?: return null
+    val profile = singleOrNull { it.id == service && it.id.isNotBlank() } ?: return null
+    val grant = grants[service]?.takeIf { it.shared && it.digest == providerDigest(profile) } ?: return null
+    return HostModelGrant(service, grant.revision)
 }

@@ -518,11 +518,11 @@ class LocalChat(
         readingPositions.openLatest = null
         switchTo(id)
     }
-    suspend fun createAssistant(name: String, identity: String, soul: String): String {
+    suspend fun createAssistant(name: String): String {
         check(restored.value == true)
         val release = checkNotNull(generation.tryAcquireChatOperation("create:${java.util.UUID.randomUUID()}"))
         try {
-            return repo.createAssistant(name, identity, soul)
+            return repo.createAssistant(name)
         } finally { release() }
     }
 
@@ -594,13 +594,14 @@ class LocalChat(
         }
     }
 
-    fun selectPresetForCurrent(preset: ModelPreset) {
-        val owner = currentState()?.currentConversation?.takeIf { it.isAssistant }?.id ?: return
+    fun selectPresetForCurrent(expected: ConversationSummary, preset: ModelPreset) {
+        if (!expected.isAssistant || currentState()?.currentConversation != expected) return
+        val owner = expected.id
         if (busy(owner)) return replyingNotice(owner)
         scope.launch {
-            try { session.selectPreset(preset, owner) }
+            try { session.selectPreset(preset, owner, expected) }
             catch (e: CancellationException) { throw e }
-            catch (_: Exception) { messages.error("未能切换模型，请核对当前选择。") }
+            catch (_: Exception) { messages.error(application.getString(R.string.chat_model_selection_failed)) }
         }
     }
 
@@ -680,6 +681,7 @@ class LocalChat(
     }
 
     val phoneTurns: PhoneTurns = LocalPhoneTurns(runs, ::phoneQuestion)
+    init { fleet.connectOwnerChats(phoneTurns, generation) }
 
     /** Off-screen submission never changes the visible selection, sends editor attachments, or
      * clears a phone draft. Only the job owning the existing generation slot can acknowledge it. */
@@ -794,7 +796,7 @@ class LocalChat(
         }
         val preset = state.activePreset
         if (preset == null || preset.model.isBlank()) {
-            messages.error("请先选择可用的模型，再发送消息。")
+            messages.error(application.getString(R.string.chat_model_required))
             return null
         }
 
@@ -1876,7 +1878,7 @@ class LocalChat(
         val owner = state.currentConversation?.id ?: return
         if (state.messages.none { it.id == message.id }) return
         val preset = state.activePreset ?: run {
-            messages.error("请先在「设置 → 模型服务」中添加模型。")
+            messages.error(application.getString(R.string.chat_model_required))
             return
         }
         val sourceText = DeliverResponseProtocol.readableText(message, ToolReceipts(state.messages))
@@ -1914,7 +1916,7 @@ class LocalChat(
     fun compactCurrentConversation(state: ChatUiState) {
         val convId = state.currentConversation?.id ?: return
         if (convId != activeConvId.value) return
-        val preset = state.activePreset ?: return messages.error("请先在「设置 → 模型服务」中添加模型。")
+        val preset = state.activePreset ?: return messages.error(application.getString(R.string.chat_model_required))
         if (state.currentConversation?.isAssistant != true || busy(convId)) return
         val release = generation.tryAcquireChatOperation(convId) ?: return messages.toast("另一项操作还在进行，请稍后再压缩。")
         val turn = ChatRun(convId, "对话压缩")

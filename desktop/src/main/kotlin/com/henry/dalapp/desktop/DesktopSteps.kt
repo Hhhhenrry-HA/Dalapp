@@ -67,7 +67,7 @@ internal fun ToolActivity.summary(): String {
     val actions = steps.map { it.action() }.distinct()
     val shown = actions.take(3).joinToString("、") + if (actions.size > 3) " 等" else ""
     val issues = steps.count { it.status == ToolOutcomeStatus.FAILED || it.status == ToolOutcomeStatus.UNCONFIRMED }
-    return "▸  ${steps.size} 个步骤  ·  $shown" + if (issues > 0) "  ·  $issues 个未成功" else ""
+    return "${steps.size} 个步骤  ·  $shown" + if (issues > 0) "  ·  $issues 个未成功" else ""
 }
 
 /** The same group across renders, as the phone keys its history card. */

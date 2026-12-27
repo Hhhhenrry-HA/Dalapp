@@ -12,7 +12,17 @@ internal class UpdateOffer(private val scope: CoroutineScope, private val stopHo
     val banner = button("") { install() }.apply { isVisible = false; putClientProperty("tone", "accent") }
     private val status = label(DesktopUpdate.installed?.let { "当前版本 $it" } ?: "开发版本，不检查更新", 13, muted = true)
     private val check = button("检查更新") { scope.launch { check(manual = true) } }.apply { isEnabled = DesktopUpdate.installed != null }
-    val settingsRow = row(label("版本"), status, check)
+    private val installButton = button("") { install() }.apply {
+        putClientProperty("tone", "accent"); radius = 17; isVisible = false
+    }
+    val settingsRow = panel().apply {
+        add(status, java.awt.BorderLayout.NORTH)
+        add(row(check, installButton))
+        banner.radius = 17
+        // Both entries follow the same in-progress download, including cancellation or failure.
+        banner.addPropertyChangeListener("text") { installButton.text = banner.text }
+        banner.addPropertyChangeListener("enabled") { installButton.isEnabled = banner.isEnabled }
+    }
 
     fun start() {
         if (DesktopUpdate.installed == null) return
@@ -36,6 +46,7 @@ internal class UpdateOffer(private val scope: CoroutineScope, private val stopHo
             release = next
             banner.text = next?.let { "更新到 ${it.version}" }.orEmpty()
             banner.isVisible = next != null
+            installButton.isVisible = banner.isVisible
             status.text = next?.let { "当前版本 ${DesktopUpdate.installed}，可更新到 ${it.version}" }
                 ?: "当前版本 ${DesktopUpdate.installed}，已是最新"
         }.onFailure { if (manual) status.text = "检查失败，请稍后再试" }

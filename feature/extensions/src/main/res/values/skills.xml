@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="skills_title">技能</string>
+    <string name="skills_scope">启用的技能会自动同步到其他设备。停用或删除后，设备会在连接时移除副本。</string>
     <string name="skills_create">新建技能</string>
     <string name="skills_generate">在聊天中生成</string>
     <string name="skills_empty">暂无技能</string>

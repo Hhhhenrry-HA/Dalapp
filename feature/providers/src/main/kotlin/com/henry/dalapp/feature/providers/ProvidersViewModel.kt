@@ -44,14 +44,8 @@ class ProvidersViewModel(
         })
     }
 
-    suspend fun saveProfile(profile: ProviderProfile, modelToSelect: String?, ownerId: String? = null) {
+    suspend fun saveProfile(profile: ProviderProfile) {
         repo.saveProviderProfile(profile)
-        if (ownerId == null && modelToSelect == null) {
-            val firstModelId = profile.models.firstOrNull()?.id ?: return
-            repo.preferences.update { settings ->
-                if (settings.defaultPresetId == null) settings.copy(defaultPresetId = firstModelId) else settings
-            }
-        }
     }
 
     suspend fun deleteProfile(profileId: String) {

@@ -37,6 +37,15 @@ try {
         $window.Arguments -cne ('-cp "[DalappFolder]lib\*" ' + $DesktopClass + ' ' + $MainClass)) {
         throw 'Start menu does not open the desktop client'
     }
+    $productIcon = $packageNode.SelectSingleNode(".//*[@Id='ARPPRODUCTICON']").Value
+    $icon = $packageNode.SelectSingleNode(".//*[local-name()='Icon' and @Id='$productIcon']")
+    if (!$icon -or $window.Icon -cne $productIcon -or $entry.Icon -cne $productIcon) {
+        throw 'Start menu, startup and installed apps must use the same embedded application icon'
+    }
+    $appId = $window.SelectSingleNode("./*[local-name()='ShortcutProperty' and @Key='System.AppUserModel.ID']")
+    if ($appId.Value -cne $DesktopClass.Substring(0, $DesktopClass.LastIndexOf('.'))) {
+        throw 'Taskbar identity does not match the desktop application'
+    }
     $start = $packageNode.SelectSingleNode(".//*[@Id='StartHostNow']")
     $schedule = $packageNode.SelectSingleNode(".//*[@Action='StartHostNow']")
     if ($start.ExeCommand -cne ('"' + $exe + '" ' + $cmd) -or $schedule.After -ne 'InstallFinalize' -or $schedule.Condition -ne 'NOT Installed AND NOT REMOVE') {

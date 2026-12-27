@@ -36,8 +36,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.LifecycleResumeEffect
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.env.LanIdentityChanged
 import com.henry.dalapp.host.LanInvite
 import com.henry.dalapp.storage.HostAlreadyPaired
@@ -52,7 +50,7 @@ private enum class PairIssue(val label: Int) {
     EXPIRED(R.string.devices_qr_expired), IDENTITY(R.string.devices_qr_identity),
     OFFLINE(R.string.devices_qr_offline), RECEIPT(R.string.devices_qr_receipt),
     ALREADY_PAIRED(R.string.devices_qr_already_paired), FAILED(R.string.devices_qr_failed),
-    SERVICES_CHANGED(R.string.devices_qr_services_changed),
+    VERSION(R.string.devices_pc_version),
 }
 
 private enum class PairAction { ENROLL, RESUME }
@@ -63,11 +61,8 @@ internal fun LanPairingDialog(
     initialPending: HostDevice? = null,
     onDismiss: () -> Unit,
     onPaired: (String) -> Unit,
-    onOpenProviders: () -> Unit,
 ) {
-    val profiles by fleet.profiles.collectAsStateWithLifecycle()
     val defaultName = stringResource(R.string.devices_pc_section)
-    val hasModel = profiles.any { it.models.isNotEmpty() }
     var name by remember { mutableStateOf(initialPending?.name ?: defaultName) }
     var pending by remember { mutableStateOf(initialPending) }
     // Neither the raw QR nor the parsed invite belongs in navigation, SavedStateHandle, or rememberSaveable.
@@ -75,7 +70,6 @@ internal fun LanPairingDialog(
     var scanning by remember { mutableStateOf(initialPending == null) }
     var issue by remember { mutableStateOf<PairIssue?>(null) }
     var action by remember { mutableStateOf<PairAction?>(null) }
-    var reviewedProfiles by remember { mutableStateOf<List<ProviderProfile>?>(null) }
     var busy by remember { mutableStateOf(false) }
     val currentInvite = invite
     val currentPending = pending
@@ -107,7 +101,6 @@ internal fun LanPairingDialog(
     }
     val networkReady = host != null && deviceNetworkReady(host, lanDevice = true) {
         action = null
-        reviewedProfiles = null
     }
     if (currentAction != null && host != null && !networkReady) return
 
@@ -117,13 +110,7 @@ internal fun LanPairingDialog(
         issue = null
         try {
             val id = when (currentAction) {
-                PairAction.ENROLL -> {
-                    if (reviewedProfiles != fleet.profiles.value) {
-                        issue = PairIssue.SERVICES_CHANGED
-                        return@LaunchedEffect
-                    }
-                    fleet.enrollLan(checkNotNull(currentInvite), name.trim())
-                }
+                PairAction.ENROLL -> fleet.enrollLan(checkNotNull(currentInvite), name.trim())
                 PairAction.RESUME -> checkNotNull(currentPending).sshId.also { fleet.resumeLan(it) }
             }
             invite = null
@@ -136,6 +123,7 @@ internal fun LanPairingDialog(
             val code = (e as? HostFailure)?.code
             issue = when {
                 e is LanIdentityChanged || code == "AUTH" -> PairIssue.IDENTITY
+                code == "OUTDATED" || code == "UNSUPPORTED" -> PairIssue.VERSION
                 code == "PAIR_CODE" -> PairIssue.EXPIRED
                 e is HostAlreadyPaired -> PairIssue.ALREADY_PAIRED
                 row != null && !row.paired && currentAction == PairAction.ENROLL -> PairIssue.RECEIPT
@@ -153,7 +141,6 @@ internal fun LanPairingDialog(
         } finally {
             busy = false
             action = null
-            reviewedProfiles = null
         }
     }
 
@@ -169,13 +156,7 @@ internal fun LanPairingDialog(
                         HostMessage(R.string.devices_qr_fingerprint, currentInvite.fingerprint)
                         OutlinedTextField(name, { name = it }, enabled = action == null, singleLine = true,
                             label = { Text(stringResource(R.string.devices_qr_name)) }, modifier = Modifier.fillMaxWidth())
-                        Text(stringResource(R.string.host_services), style = MaterialTheme.typography.titleSmall)
-                        profiles.forEach { Text(it.effectiveName()) }
-                        HostMessage(R.string.devices_qr_service_scope)
-                        if (!hasModel) {
-                            HostMessage(R.string.devices_qr_no_services)
-                            HostDialogButton(R.string.host_open_providers, onOpenProviders, enabled = action == null)
-                        }
+                        HostMessage(R.string.host_unified_scope)
                         if (action == null && issue == null) HostDialogButton(R.string.devices_qr_rescan, ::scanAgain)
                     }
                     currentPending != null -> {
@@ -196,8 +177,7 @@ internal fun LanPairingDialog(
                 action != null || issue == PairIssue.IDENTITY || issue == PairIssue.ALREADY_PAIRED -> Unit
                 issue in setOf(PairIssue.INVALID_QR, PairIssue.WRONG_DEVICE, PairIssue.EXPIRED) ->
                     Button(onClick = ::scanAgain) { Text(stringResource(R.string.devices_qr_rescan)) }
-                currentInvite != null -> Button(onClick = { reviewedProfiles = profiles; action = PairAction.ENROLL },
-                    enabled = name.isNotBlank() && hasModel) {
+                currentInvite != null -> Button(onClick = { action = PairAction.ENROLL }, enabled = name.isNotBlank()) {
                     Text(stringResource(if (issue == PairIssue.OFFLINE) R.string.devices_qr_retry else R.string.devices_qr_confirm))
                 }
                 currentPending?.lanAddress != null -> Button(onClick = { action = PairAction.RESUME }) {

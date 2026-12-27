@@ -280,13 +280,22 @@ class ChatSession(
         }
 
     /** A global choice changes only the default. A phone chat choice changes only that assistant. */
-    suspend fun selectPreset(preset: ModelPreset, owner: String? = null) {
+    suspend fun selectPreset(preset: ModelPreset, owner: String? = null, expected: ConversationSummary? = null) {
         val release = checkNotNull(generation.tryAcquireChatOperation(owner ?: "default-preset"))
         try {
+            // Save-and-use is given the editor's profile before storage stamps it. Only that path
+            // may adopt the saved timestamp, and only for an otherwise identical, unique model.
+            val choice = if (expected != null) preset else {
+                val saved = repo.getProviderProfiles().flatMap { it.toPresets() }.single { it.id == preset.id }
+                check(saved.id.isNotBlank() && saved.model.isNotBlank() && saved == preset.copy(updatedAt = saved.updatedAt))
+                saved
+            }
             if (owner == null) {
-                repo.preferences.update { it.copy(defaultPresetId = preset.id) }
+                check(expected == null)
+                repo.preferences.update { it.copy(defaultPresetId = choice.id) }
             } else {
-                checkNotNull(repo.updateConversation(owner) { it.copy(presetId = preset.id, reasoningLevel = preset.reasoningLevel) })
+                val assistant = expected ?: checkNotNull(repo.getConversation(owner))
+                check(assistant.id == owner && repo.selectAssistantModel(assistant, choice))
             }
         } finally { release() }
     }

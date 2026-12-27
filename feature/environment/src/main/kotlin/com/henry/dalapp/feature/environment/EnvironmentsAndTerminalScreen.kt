@@ -102,7 +102,6 @@ fun EnvironmentsScreen(
     onOpenProviders: () -> Unit,
     phoneHome: PhoneHomeViewModel,
     assistance: HostSetupAssistance? = null,
-    selectingBackendForCreation: Boolean = false,
 ) {
     val hostDevices by fleet.devices.collectAsStateWithLifecycle()
     val hostStorageFailed by fleet.storageFailed.collectAsStateWithLifecycle()
@@ -119,7 +118,7 @@ fun EnvironmentsScreen(
     val defaultServerName = stringResource(R.string.devices_default_server_name)
     fun addServer() {
         editingExisting = false
-        reopenSetupAfterEdit = selectingBackendForCreation
+        reopenSetupAfterEdit = false
         editingSsh = SshEnvironmentConfig(name = defaultServerName, host = "", port = 22, username = "root")
     }
     var pendingSsh by remember { mutableStateOf<Pair<SshEnvironmentConfig, (SshEnvironmentConfig) -> Unit>?>(null) }
@@ -170,21 +169,13 @@ fun EnvironmentsScreen(
             if (hostStorageFailed) item("pairing_error") {
                 Text(stringResource(R.string.host_storage_failed), color = MaterialTheme.colorScheme.error)
             }
-            if (selectingBackendForCreation) item("choose_backend_server") {
-                Text(stringResource(R.string.devices_choose_backend), style = MaterialTheme.typography.bodyMedium)
-            }
             if (computers.isNotEmpty()) item("lan_devices") { DeviceSectionTitle(stringResource(R.string.devices_pc_section)) }
             items(computers, key = { "lan:${it.sshId}" }) { computer ->
                 Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(computer.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        HostMessage(when {
-                            !computer.paired -> R.string.devices_qr_receipt
-                            computer.outdated -> R.string.devices_pc_version
-                            computer.online -> R.string.host_connected
-                            else -> R.string.host_not_connected
-                        })
+                        HostMessage(computer.statusLabel())
                         HostDialogButton(if (computer.paired) R.string.host_manage else R.string.devices_qr_resume,
                             onClick = { managingHostId = computer.sshId })
                     }
@@ -294,6 +285,7 @@ fun EnvironmentsScreen(
                                 Icon(Icons.Rounded.DeleteOutline, contentDescription = stringResource(R.string.devices_ssh_delete), modifier = Modifier.size(18.dp))
                             }
                         }
+                        if (device?.paired == true) HostMessage(device.statusLabel())
                         TextButton(onClick = { managingHostId = ssh.id }) {
                             Text(stringResource(when {
                                 device?.paired == true -> R.string.host_manage
@@ -335,7 +327,7 @@ fun EnvironmentsScreen(
         LanPairingDialog(fleet, onDismiss = { scanningComputer = false }, onPaired = { id ->
             scanningComputer = false
             managingHostId = id
-        }, onOpenProviders = { scanningComputer = false; onOpenProviders() })
+        })
     }
 
     hostDevices[managingHostId]?.takeIf { it.isLan }?.let { device ->
@@ -343,15 +335,14 @@ fun EnvironmentsScreen(
             val close = { managingHostId = null }
             if (device.paired) {
                 val address = device.lanAddress
-                if (address != null && deviceNetworkReady(address, lanDevice = true, onCancel = close)) {
-                    val profiles by fleet.profiles.collectAsStateWithLifecycle()
-                    HostManagementDialog(fleet, device, profiles, onDismiss = close,
+                val checkingReset = device.removal == com.henry.dalapp.storage.HostRemoval.UNPAIR_REQUESTED
+                if (checkingReset || address != null && deviceNetworkReady(address, lanDevice = true, onCancel = close)) {
+                    HostManagementDialog(fleet, device, onDismiss = close,
                         onCreateHosted = { id -> close(); onCreateHosted(id) }, onOpenProviders = onOpenProviders,
                         phoneAssistants = assistance?.phoneAssistants.orEmpty())
                 }
             } else {
-                LanPairingDialog(fleet, initialPending = device, onDismiss = close, onPaired = { managingHostId = it },
-                    onOpenProviders = { close(); onOpenProviders() })
+                LanPairingDialog(fleet, initialPending = device, onDismiss = close, onPaired = { managingHostId = it })
             }
         }
     }

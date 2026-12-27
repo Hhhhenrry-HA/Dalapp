@@ -1,0 +1,5 @@
+<resources>
+    <string name="mcp_enabled_scope">启用的网络服务会连同请求头和密钥同步到已开启自动同步的设备，由各设备直接连接。停用后，设备会在连接时移除副本。</string>
+    <string name="mcp_saved_disabled">保存后暂不启用。打开服务开关后才会同步。</string>
+    <string name="mcp_delete_scope">删除「%1$s」后无法恢复。已同步的设备会在连接时移除副本。</string>
+</resources>

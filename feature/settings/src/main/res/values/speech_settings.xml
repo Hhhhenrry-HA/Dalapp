@@ -43,12 +43,12 @@
     <string name="speech_settings_preview_loading">正在准备试听…</string>
     <string name="speech_settings_preview_sample">你好，这是语音试听。你可以在设置里选择喜欢的声音。</string>
     <string name="speech_settings_reset">清除语音服务配置</string>
-    <string name="speech_settings_reset_body">将删除本机保存的语音服务密钥、收藏的音色和朗读缓存，关闭自动朗读，并切回系统识别和朗读。聊天记录和模型预设会保留。</string>
+    <string name="speech_settings_reset_body">将删除本机保存的语音服务密钥、收藏的音色和朗读缓存，关闭自动朗读，并切回系统识别和朗读。已同步的设备会在连接时移除云端朗读配置。聊天记录和模型预设会保留。</string>
     <string name="speech_settings_reset_confirm">确认清除</string>
     <string name="speech_settings_save">保存语音设置</string>
     <string name="speech_settings_saving">正在保存…</string>
     <string name="speech_settings_saved">语音设置已保存</string>
-    <string name="speech_settings_saved_hint">API 密钥加密存储在此设备上。</string>
+    <string name="speech_settings_saved_hint">密钥在手机上加密保存。当前云端朗读服务和密钥会同步到已开启自动同步的设备。</string>
     <string name="speech_settings_save_failure">未能保存语音设置，请重试。</string>
     <string name="speech_settings_load_failure">未能读取语音设置，请重试。</string>
     <string name="speech_settings_loading">正在读取语音设置…</string>

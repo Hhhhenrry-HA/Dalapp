@@ -1,6 +1,5 @@
 package com.henry.dalapp.ui.screens
 
-import com.henry.dalapp.designsystem.R as DesignR
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -17,144 +16,128 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.launch
-import com.henry.dalapp.host.HostRequest
-import com.henry.dalapp.host.HostedId
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.ResidentProfile
+import com.henry.dalapp.designsystem.R as DesignR
 import com.henry.dalapp.feature.chat.ChatViewModel.Creation
 import com.henry.dalapp.feature.chat.R as ChatR
+import com.henry.dalapp.host.HostRequest
+import com.henry.dalapp.host.HostedId
+import com.henry.dalapp.storage.HostFleet
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun CreateAssistantDialog(
     submission: Creation,
     onDismiss: () -> Unit,
-    fleet: com.henry.dalapp.storage.HostFleet,
+    fleet: HostFleet,
     initialHost: String?,
+    chooseLocation: Boolean,
     onHosted: (String) -> Unit,
-    onCreate: (String, String, String) -> Unit,
-    onInstallBackend: () -> Unit,
-    visible: Boolean,
+    onCreate: (String) -> Unit,
 ) {
     val devices by fleet.devices.collectAsStateWithLifecycle()
-    val profiles by fleet.profiles.collectAsStateWithLifecycle()
-    var hostId by rememberSaveable(initialHost) { mutableStateOf(initialHost) }
     val ready by fleet.storageReady.collectAsStateWithLifecycle()
     val storageFailed by fleet.storageFailed.collectAsStateWithLifecycle()
-    val paired = devices.values.filter { it.paired }
-    val host = paired.firstOrNull { it.sshId == hostId }
-    var modelId by rememberSaveable(hostId) { mutableStateOf<String?>(null) }
-    val models = host?.models(profiles).orEmpty()
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    val assistantId = rememberSaveable(hostId) { java.util.UUID.randomUUID().toString() }
-    var sending by androidx.compose.runtime.remember { mutableStateOf(false) }
-    var unknown by rememberSaveable(hostId) { mutableStateOf(false) }
+    val paired = devices.values.filter { it.paired && it.removal == null }
+    // A missing selection is not a request to create on the phone. Keep the original server
+    // even if the connection slot is removed or later points at a different computer.
+    var selectedServer by rememberSaveable(initialHost) { mutableStateOf<String?>(null) }
+    val hostId = initialHost ?: selectedServer
+    val host = paired.singleOrNull { if (initialHost != null) it.sshId == initialHost else it.serverId == selectedServer }
+    val scope = rememberCoroutineScope()
+    val assistantId = rememberSaveable(hostId) { UUID.randomUUID().toString() }
+    var sending by remember { mutableStateOf(false) }
+    var checkingServer by rememberSaveable(hostId) { mutableStateOf<String?>(null) }
+    val unknown = checkingServer != null
     var error by rememberSaveable(hostId) { mutableStateOf(false) }
     var name by rememberSaveable { mutableStateOf("") }
-    var template by rememberSaveable { mutableStateOf(AssistantTemplate.GENERAL) }
-    val identity = stringResource(template.identity)
-    val soul = stringResource(template.soul)
     val submitted = sending || submission == Creation.SAVING || submission == Creation.COMPLETE
     val trimmedName = name.trim()
     val malformed = name.isNotEmpty() && !ResidentProfile.validEditedName(name)
-    val templateNames = AssistantTemplate.entries.associateWith { stringResource(it.label) }
-    if (!visible) return // Keep this composition (and the draft) across the installation detour.
     AlertDialog(
         onDismissRequest = { if (!submitted) onDismiss() },
         title = { Text(stringResource(ChatR.string.assistant_create_action)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(stringResource(R.string.host_location), style = MaterialTheme.typography.titleSmall)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = hostId == null, onClick = { hostId = null },
-                        enabled = !submitted && !unknown, label = { Text(stringResource(R.string.host_phone)) })
-                    for (device in paired) {
-                        FilterChip(selected = device.sshId == hostId, enabled = !submitted && !unknown,
-                            onClick = { hostId = device.sshId },
-                            label = { Text(if (device.isLan) device.name else stringResource(R.string.host_vps_device, device.name)) })
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it }, enabled = !submitted && !unknown, singleLine = true,
+                    label = { Text(stringResource(DesignR.string.persona_name)) }, isError = malformed,
+                    supportingText = if (malformed) ({ Text(stringResource(DesignR.string.assistant_name_limit,
+                        ResidentProfile.DISPLAY_NAME_UNITS / 2, ResidentProfile.DISPLAY_NAME_UNITS)) }) else null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (chooseLocation && (paired.isNotEmpty() || hostId != null)) {
+                    Text(stringResource(R.string.host_location), style = MaterialTheme.typography.titleSmall)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = hostId == null, onClick = { selectedServer = null },
+                            enabled = !submitted && !unknown, label = { Text(stringResource(R.string.host_phone)) })
+                        for (device in paired) {
+                            FilterChip(selected = device.serverId == selectedServer, enabled = !submitted && !unknown,
+                                onClick = { selectedServer = device.serverId },
+                                label = { Text(if (device.isLan) device.name else stringResource(R.string.host_vps_device, device.name)) })
+                        }
                     }
+                    Text(stringResource(R.string.host_location_fixed), style = MaterialTheme.typography.bodySmall)
                 }
-                Text(stringResource(R.string.host_location_fixed), style = MaterialTheme.typography.bodySmall)
                 val hint = when {
+                    hostId == null && !chooseLocation -> null
                     storageFailed -> R.string.host_storage_issue
                     !ready -> R.string.host_devices_loading
                     hostId == null -> null
-                    host?.outdated == true -> null
-                    host?.online != true -> R.string.host_offline
-                    models.isEmpty() -> R.string.host_no_model
-                    else -> R.string.host_pick_model
+                    host == null && chooseLocation && !unknown -> R.string.host_creation_unavailable
+                    host == null || unknown && checkingServer != host.serverId -> ChatR.string.hosted_chat_auth
+                    host.outdated -> ChatR.string.hosted_chat_unsupported
+                    !host.online -> R.string.host_offline
+                    else -> null
                 }
                 if (hint != null) Text(stringResource(hint), style = MaterialTheme.typography.bodySmall)
-                if (ready && !storageFailed) {
-                    TextButton(onClick = onInstallBackend, enabled = !submitted && !unknown) {
-                        Text(stringResource(com.henry.dalapp.feature.environment.R.string.devices_title))
-                    }
-                }
-                if (host != null) com.henry.dalapp.feature.chat.HostedModelActions(fleet, host, !submitted)
-                if (host?.online == true) {
-                    for (model in models) FilterChip(selected = modelId == model.id,
-                        enabled = !submitted && !unknown, onClick = { modelId = model.id },
-                        label = { Text("${model.name} · ${model.service}") })
-                }
-                Text(stringResource(R.string.assistant_template_title), style = MaterialTheme.typography.titleSmall)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (option in AssistantTemplate.entries) {
-                        val templateName = stringResource(option.label)
-                        FilterChip(
-                            selected = template == option,
-                            enabled = !submitted,
-                            onClick = {
-                                if (name.isBlank() || AssistantTemplate.entries.any { name == templateNames[it] }) name = templateName
-                                template = option
-                            },
-                            label = { Text(templateName) },
-                        )
-                    }
-                }
-                Text(identity, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                OutlinedTextField(
-                    value = name, onValueChange = { name = it }, enabled = !submitted, singleLine = true,
-                    label = { Text(stringResource(DesignR.string.persona_name)) }, isError = malformed,
-                    supportingText = if (malformed) ({ Text(stringResource(DesignR.string.assistant_name_limit, ResidentProfile.DISPLAY_NAME_UNITS / 2, ResidentProfile.DISPLAY_NAME_UNITS)) }) else null,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text(stringResource(R.string.assistant_create_persona_later), style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (error || unknown) Text(stringResource(if (unknown) R.string.host_check_creation else R.string.assistant_create_failed), color = MaterialTheme.colorScheme.error)
-                if (submission == Creation.FAILED) {
-                    Text(stringResource(R.string.assistant_create_failed), color = MaterialTheme.colorScheme.error)
+                if (!sending && (unknown || error || submission == Creation.FAILED)) {
+                    Text(stringResource(if (unknown) R.string.host_check_creation else R.string.assistant_create_failed),
+                        color = MaterialTheme.colorScheme.error)
                 }
             }
         },
         confirmButton = {
             Button(onClick = {
-                if (hostId == null) onCreate(trimmedName, identity, soul)
-                else if (host != null) {
+                if (hostId == null) onCreate(trimmedName)
+                else if (host != null && !sending) {
                     sending = true
                     scope.launch {
                         try {
                             if (!unknown) {
-                                unknown = true
-                                fleet.request(host.sshId, HostRequest("create", host.serverId, assistantId = assistantId,
-                                    name = trimmedName, identity = identity, soul = soul, modelId = checkNotNull(modelId)))
+                                val target = fleet.devices.value[host.sshId]
+                                check(target != null && target.serverId == host.serverId && target.paired && target.removal == null &&
+                                    target.online && !target.outdated)
+                                checkingServer = host.serverId
+                                val request = HostRequest("create", host.serverId, assistantId = assistantId, name = trimmedName)
+                                check(fleet.request(host.sshId, request).assistants.single().id == assistantId)
                             }
-                            fleet.refresh(host.sshId)
-                            val actual = fleet.devices.value[host.sshId]?.assistants?.any { it.id == assistantId } == true
-                            if (actual) onHosted(HostedId(host.serverId, assistantId).key)
-                            else { unknown = false; error = true }
-                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                            // Reconcile a lost reply on the original home only. A failed read never authorizes another create.
+                            val current = fleet.ensureAvailable(host.sshId, refreshRoster = true)
+                            check(current.serverId == checkingServer && current.hasCurrentRoster && current.removal == null)
+                            if (current.confirmsAssistant(assistantId)) onHosted(HostedId(current.serverId, assistantId).key)
+                            else { checkingServer = null; error = true }
+                        } catch (e: CancellationException) { throw e }
                         catch (_: Exception) { error = true }
                         finally { sending = false }
                     }
                 }
-            }, enabled = !submitted && (unknown || (trimmedName.isNotEmpty() && !malformed &&
-                (hostId == null || (host?.online == true && models.any { it.id == modelId }))))) {
+            }, enabled = !submitted && when {
+                hostId != null && (!ready || storageFailed) -> false
+                unknown -> host != null && host.serverId == checkingServer
+                else -> trimmedName.isNotEmpty() && !malformed && (hostId == null || host?.online == true && !host.outdated)
+            }) {
                 Text(stringResource(when { submitted -> R.string.assistant_create_saving; unknown -> R.string.host_check; else -> R.string.assistant_create_submit }))
             }
         },
@@ -162,12 +145,4 @@ internal fun CreateAssistantDialog(
             TextButton(onClick = onDismiss, enabled = !submitted) { Text(stringResource(R.string.drawer_cancel)) }
         },
     )
-}
-
-/** 新建助手的起点：只预填名字、身份和性格，创建后与手写的助手没有区别。 */
-private enum class AssistantTemplate(val label: Int, val identity: Int, val soul: Int) {
-    GENERAL(R.string.assistant_template_general, R.string.assistant_template_general_identity, R.string.assistant_template_general_soul),
-    CODER(R.string.assistant_template_coder, R.string.assistant_template_coder_identity, R.string.assistant_template_coder_soul),
-    WRITER(R.string.assistant_template_writer, R.string.assistant_template_writer_identity, R.string.assistant_template_writer_soul),
-    TUTOR(R.string.assistant_template_tutor, R.string.assistant_template_tutor_identity, R.string.assistant_template_tutor_soul),
 }

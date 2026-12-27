@@ -241,7 +241,6 @@ class MainActivity : ComponentActivity() {
         val systemDrafts by chat.systemDrafts.collectAsStateWithLifecycle()
         val creation by chatViewModel.creation.collectAsStateWithLifecycle()
         var createDialog by rememberSaveable { mutableStateOf(false) }
-        var installingForDraft by rememberSaveable { mutableStateOf(false) }
         val phoneAssistants = remember(shellState.conversations) {
             systemTargets(shellState.conversations, emptyList(), emptyList()).associate { it.id to it.displayName }
         }
@@ -389,20 +388,16 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(creation) {
             if (creation == ChatViewModel.Creation.COMPLETE) {
                 createDialog = false
-                navigate(Route.Contact(checkNotNull(chatViewModel.createdId)))
+                openConversation(checkNotNull(chatViewModel.createdId))
                 chatViewModel.clearCreation()
             }
         }
-        LaunchedEffect(nav.current) {
-            if (Route.Environments !in nav.backStack) installingForDraft = false
-        }
         if (createDialog) CreateAssistantDialog(
             submission = creation, fleet = fleet, initialHost = initialHost,
-            onHosted = { createDialog = false; navigate(Route.Contact(it)) },
+            chooseLocation = initialHost == null && (nav.current == Route.Messages || nav.current == Route.Contacts),
+            onHosted = { createDialog = false; openConversation(it) },
             onDismiss = { createDialog = false; chatViewModel.clearCreation() },
             onCreate = chatViewModel::createAssistant,
-            visible = !installingForDraft,
-            onInstallBackend = { installingForDraft = true; navigate(Route.Environments) },
         )
         val openCreate: () -> Unit = { initialHost = null; createDialog = true }
         if (createGroup) com.henry.dalapp.feature.chat.GroupProfileDialog(
@@ -414,10 +409,6 @@ class MainActivity : ComponentActivity() {
         )
         val createHosted: (String) -> Unit = {
             initialHost = it
-            if (installingForDraft) {
-                if (nav.current == Route.Environments) shell.navigateBack()
-                installingForDraft = false
-            }
             createDialog = true
         }
         val setup by chat.setupRequest.collectAsStateWithLifecycle()
@@ -726,7 +717,7 @@ class MainActivity : ComponentActivity() {
                             vm.selectPreset(preset, route.ownerId)
                             if (nav.current == route) shell.navigateBack()
                         },
-                        onSaveProfile = { profile, chosen -> vm.saveProfile(profile, chosen, route.ownerId) },
+                        onSaveProfile = vm::saveProfile,
                         onDeleteProfile = vm::deleteProfile,
                         onFetchModels = vm::fetchModels,
                     )
@@ -865,7 +856,6 @@ class MainActivity : ComponentActivity() {
                         onOpenProviders = { navigate(Route.Presets()) },
                         localAssistants = phoneAssistants,
                         assistance = assistance,
-                        selectingBackendForCreation = installingForDraft,
                         sshEnvironments = sshEnvs,
                         dsh = DshWebEntry(stringResource(chooseDevice.label), chooseDevice.open),
                         onSaveSsh = vm::saveSsh,

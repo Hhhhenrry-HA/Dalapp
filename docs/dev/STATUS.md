@@ -4,10 +4,22 @@
 
 ## 当前交接
 
+- **准备正式发布 v0.0.36**。本地 `main` 与 `origin/main` 基线同为 `b168c32`，远端最新标签是 `v0.0.35`；发布版本按工作流规则为 `v0.0.36`。说明见 [v0.0.36 发布说明](../releases/v0.0.36.md)。
+  - 内容：自有设备统一配置和原好友/私聊互通；旧配对明确确认同步；邀请设备保持独立授权；好友创建简化、聊天内精确切换模型；自动网络选择与直连/中继；Windows 窗口按已选样稿恢复真实宿主数据；保留 #229 兔子图标。技术决定见 [#229–232](DECISIONS.md#229-windows-窗口与快捷方式共用正式图标2026-12-27)。
+  - v0.0.35 的 Windows 偏差原因：真实宿主接入 Swing 时重新排了窗口、消息列表和输入区，未照评审稿；本版恢复窗口栏、侧栏、阅读分栏、对话和输入区层次及窄窗切换，没有用样稿假数据代替真实宿主。
+  - 静态验证：105 份 Kotlin PSI 语法通过，28 份变更 XML 可解析；`git diff --check` 按 CRLF 行尾规则检查通过。桌面模块额外做了依赖、调用和假数据静态审查，未发现确定问题。未本机构建或运行测试；由正式工作流执行 WebView 检查、全量 Gradle 测试、Windows 测试和打包。协议 HostWire 30，手机、Windows、VPS 须配套升级。
+  - `.tmp/` 内是本地临时材料，不纳入发布提交。
+  - 推送后跟踪本次 `main` 正式工作流，直到 WebView 检查、Gradle 测试通过且签名 Release APK 构建开始；之后按实际工作流状态交接。设备实际旅程仍需后续实机核对。
+
+- **Windows 图标修正随 v0.0.36 发布**。主人在 v0.0.35 看到窗口棕色 D、任务栏 Java 图标；按[决策 #229](DECISIONS.md#229-windows-窗口与快捷方式共用正式图标2026-12-27)改为兔子图标并加入 MSI，安装包核对见[脚本](../../server/windows/VerifyInstaller.ps1#L40-L48)。
+
 - **v0.0.35 正式发布（首个 Windows 安装包）**：主人授权一次发布第一至三阶段全部已完成改动，并要求 Windows 版接入正式发布、用正式版实测更新，不在本机装开发版。[本版说明](../releases/v0.0.35.md)，见[决策 #228](DECISIONS.md#228-windows-安装包随正式发布窗口内更新2026-12-27)。提交前本地与远端 `main` 同为 `b438a3a`，最新标签 `v0.0.34`。不提交 `.tmp/` 临时脚本与截图。
   - **新增**：[Release Dalapp](../../.github/workflows/release.yml) 拆为定版、手机、Windows、上架四个任务；Windows 任务在 `windows-latest` 跑宿主与窗口测试、Temurin 21 JRE 组装、隔离启动与 MSI 逐文件核对，两包都成功才上架。窗口新增 [DesktopUpdate](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/DesktopUpdate.kt)、[UpdateOffer](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/UpdateOffer.kt)；宿主新增仅本机管道可用的 `localShutdown`。最新版地址移到 [DalappRelease](../../core/host/src/main/kotlin/com/henry/dalapp/host/DalappRelease.kt)，手机与窗口共用。
   - **本机验证**（主人授权发布后仅跑定点检查）：`:app:compileDebugKotlin` 通过；桌面 17 项（新增 [DesktopUpdateTest](../../desktop/src/test/kotlin/com/henry/dalapp/desktop/DesktopUpdateTest.kt)）、`ServerEngineTest`（新增本机停宿主用例）、`FamilyLinkTest`、`WindowsEndpointTest` 通过。镜像冒烟测试新增「停宿主后正常退出」，只在云端 Windows 任务执行。未本机打 MSI 或 APK，未安装。
+  - **[v0.0.35 已上架](https://github.com/Hhhhenrry-HA/Dalapp/releases/tag/v0.0.35)**（2026-12-27 16:03，北京时间）：`main` 的 `b168c32` [正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52077848684)四项任务全部成功，含 Android 测试与签名构建、Windows 测试与安装包核对。GitHub 最新正式版接口已返回 APK 和 Windows x64 MSI，两包均已上传并带 SHA-256 摘要。
   - **待实测**：首次安装按 [W02](WINDOWS_DESIGN.md#验收)；更新按 W09，需等下一个正式版。v0.0.35 是第一个带更新功能的 Windows 版。之后集中实测 H01–H05、D01–D06。
+  - **三端实测反馈（v0.0.35，改造已落地，纳入 v0.0.36 发布）**：主人要求手机、Windows、VPS 作为同一套系统，去掉每台设备逐项勾选配置的步骤；API 自动同步，添加好友不列模型，模型在聊天中选择。本次以自有配对统一同步、旧配对显式确认、创建不依赖可用模型、手机与 Windows 聊天内换模型解决上述问题；各权限边界与清理规则见 #230–232。
+  - **W03a 首次配对受阻（v0.0.35 实机反馈，地址选择已修正，待复验）**：主人反馈手机无法配对。只读检查发现正式版宿主只在 WSL 虚拟网卡上等连接，未在当时联网的 WLAN 地址上监听。[WindowsLan](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsLan.kt#L215-L217) 按枚举顺序返回包括虚拟网卡在内的私网地址，[窗口](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/Desktop.kt#L60-L65)首次默认取第一项。新版按 Windows 路由选择实际网络并自动出码；配套更新后仍需实机验证。
   - **首轮云端（`a1240ea`）**：手机任务测试通过、签名开始；Windows 任务宿主 214 项中 173 项失败，均为环境所致：托管机 TEMP 是 8.3 短名（`RUNNER~1`），被宿主按别名路径拒绝；托管机以管理员提权运行，新文件默认归 Administrators，私有存储按设计拒绝。工作流改用 `RUNNER_TEMP`，并由 [windows-user-owner.ps1](../../.github/scripts/windows-user-owner.ps1) 把该步骤及子进程的默认所有者设为当前用户，等同普通未提权用户；不改宿主代码或断言。第二轮（`c55e92a`）剩 4 项：真实 PowerShell 命令的等待预算（5 秒、8 秒、默认 30 秒）在冷启动托管机上不够，已放宽等待时间并让后台子进程睡得更久，断言不变；第三轮（`e030bb4`）剩宿主审批用例的工具默认 5 秒等待，改为显式 `wait_ms`，并在收到回执前持续等待对话变化（第四轮 `42ad530`：实时输出会先唤醒一次）。第五轮（`42f1771`）Windows 测试全过，镜像冒烟测试失败：托管机 ANSI 代码页不能表示临时目录中的中文，经 `-Duser.home` 传给打包宿主后路径损坏；改为选用当前代码页能表示的非 ASCII 名称。安装版的宿主不经命令行传路径，不受影响。
   - **待主人决定**：关闭 UAC 或从提权终端启动时，Windows 宿主会因同一所有者检查无法启动。可在宿主启动时把进程默认所有者设为当前用户（与上面 CI 做法相同），未改。
 

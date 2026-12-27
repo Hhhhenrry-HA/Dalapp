@@ -13,6 +13,7 @@ import com.henry.dalapp.host.HostService
 import com.henry.dalapp.host.HostServiceKind
 import com.henry.dalapp.host.HostWire
 import com.henry.dalapp.host.HOST_COMPACTION_POLICY
+import com.henry.dalapp.host.HOST_DEFAULT_MODEL
 import com.henry.dalapp.host.HostCompaction
 import com.henry.dalapp.server.ServerEngine.Companion.error
 import kotlinx.coroutines.Job
@@ -40,6 +41,21 @@ internal class ServerSharing(private val store: ServerStore) {
             }
         }
         return MessageDigest.isEqual(config.token.encodeToByteArray(), req.token.encodeToByteArray())
+    }
+
+    /** No live turn or unreturned memory edit may outlive the pairing. Configuration revocations
+     * have their own acknowledged writes; do not turn a partial cleanup into success. */
+    @Synchronized fun unpair(retire: () -> Boolean): HostReply {
+        if (leases.isNotEmpty() || store.activeRuns().isNotEmpty()) return error("BUSY")
+        val memory = store.replica().item
+        if (config.user.isNotEmpty() || config.providers.values.any { it.item != null } ||
+            config.skills.values.any { it.item != null } || config.mcps.values.any { it.item != null } ||
+            config.services.values.any { it.item != null } || memory?.enabled == true || !memory?.edits.isNullOrEmpty())
+            return error("STALE")
+        if (!retire()) return error("BUSY")
+        store.unpair()
+        config = store.config()
+        return HostReply(true, serverId = config.serverId)
     }
 
     enum class Compression { NONE, AUTO, MANUAL }
@@ -93,15 +109,13 @@ internal class ServerSharing(private val store: ServerStore) {
 
     private fun sync(req: HostRequest, origin: String?): HostReply {
         if (req.revision <= 0) return error("INVALID")
+        if (req.action == HOST_DEFAULT_MODEL) {
+            val choice = req.defaultModel?.takeIf { it.valid() } ?: return error("INVALID")
+            return syncGlobal(req, config.defaultModel, choice) { config.copy(defaultModel = it) }
+        }
         if (req.action == HOST_COMPACTION_POLICY) {
-            if (req.assistantId.isNotEmpty() || req.itemId.isNotEmpty()) return error("INVALID")
             val policy = req.compaction?.takeIf { it.valid() } ?: return error("INVALID")
-            val old = config.policy
-            if (req.revision <= old.revision) return repeated(req, old.revision, policy == old.item)
-            store.share(HOST_COMPACTION_POLICY, GLOBAL_POLICY, req.revision, HostWire.json.encodeToString(policy), emptySet())
-            // Existing turns keep their admitted snapshot; a provider revocation still cancels its leases.
-            config = config.copy(policy = Revision(req.revision, policy))
-            return synced(req.revision)
+            return syncGlobal(req, config.policy, policy) { config.copy(policy = it) }
         }
         if (req.action == "user") {
             if (req.text.length > MAX_PROFILE) return error("INVALID")
@@ -119,6 +133,17 @@ internal class ServerSharing(private val store: ServerStore) {
         val id = req.itemId
         if (id.isBlank() || id.length > 256 || req.text.length > 1024 * 1024) return error("INVALID")
         return try { syncItem(req, id, origin) } catch (_: kotlinx.serialization.SerializationException) { error("INVALID") }
+    }
+
+    /** Neither global preference changes an existing assistant or an already admitted turn. */
+    private inline fun <reified T : Any> syncGlobal(
+        req: HostRequest, old: Revision<T>, value: T, replace: (Revision<T>) -> ServerConfig,
+    ): HostReply {
+        if (req.assistantId.isNotEmpty() || req.itemId.isNotEmpty()) return error("INVALID")
+        if (req.revision <= old.revision) return repeated(req, old.revision, value == old.item)
+        store.share(req.action, GLOBAL_POLICY, req.revision, HostWire.json.encodeToString(value), emptySet())
+        config = replace(Revision(req.revision, value))
+        return synced(req.revision)
     }
 
     private fun syncItem(req: HostRequest, id: String, origin: String?): HostReply = when (req.action) {

@@ -5,8 +5,12 @@ import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.agent.ResidentProfile
 import com.henry.dalapp.host.ClientActions
 import com.henry.dalapp.host.ClientDirectory
+import com.henry.dalapp.host.HOST_UNPAIR
+import com.henry.dalapp.host.OwnerActions
 import com.henry.dalapp.host.permits
 import com.henry.dalapp.host.HostAssistant
+import com.henry.dalapp.host.HOST_DEFAULT_MODEL
+import com.henry.dalapp.host.HOST_SELECT_MODEL
 import com.henry.dalapp.host.HostPortraitActions
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
@@ -30,6 +34,9 @@ internal class ServerEngine(
     private val onShutdown: () -> Unit = {},
 ) {
     private val sharing = ServerSharing(store)
+    private val inbox = OwnerInbox()
+    private val pairingGate = Any()
+    private var managerCalls = 0
     private val clients = ClientDirectory(sharing.config.serverId, store.clientRegistry(), logins)
     val serverId get() = sharing.config.serverId
     val paired get() = sharing.config.token.isNotEmpty()
@@ -95,6 +102,9 @@ internal class ServerEngine(
             if (peer == HostPeer.LOCAL_WINDOWS_USER || peer == HostPeer.LAN_PHONE && phones == null || !paired) return error("AUTH")
             return clientRequest(req)
         }
+        if ((req.action in OwnerActions.phone || req.action == OwnerActions.CALL) != (req.ownerFrame != null)) return error("INVALID")
+        if (req.action in OwnerActions.local && peer != HostPeer.LOCAL_WINDOWS_USER ||
+            (req.action in OwnerActions.phone || req.action == HOST_UNPAIR) && peer != HostPeer.LAN_PHONE) return error("AUTH")
         val linkGrant = req.action == com.henry.dalapp.host.FamilyLinkActions.GRANT
         if (req.clientLogin != null && !linkGrant || req.action in ClientActions.vpsManagement && peer != HostPeer.PAIRED_DEVICE) return error("AUTH")
         if (req.clientGrant != null && req.action != ClientActions.CONFIRM && !linkGrant || linkGrant && req.clientGrant == null) return error("INVALID")
@@ -102,6 +112,7 @@ internal class ServerEngine(
         if (req.delegationSource?.imageReceiptDigest != null || req.delegationSource != null && req.action != "send") return error("INVALID")
         if (req.handoff != null && req.action !in setOf("send", "handoff")) return error("INVALID")
         if (req.phoneEdit != null && (req.action != "approve" || !req.approved)) return error("INVALID")
+        if (req.defaultModel != null && req.action != HOST_DEFAULT_MODEL) return error("INVALID")
         if (!validGroupRequest(req)) return error("INVALID")
         val workspaceAction = req.action == com.henry.dalapp.host.HOST_WORKSPACE_READ || req.action == com.henry.dalapp.host.HOST_WORKSPACE_WRITE
         if (workspaceAction != (req.workspace != null)) return error("INVALID")
@@ -121,8 +132,12 @@ internal class ServerEngine(
             HostPeer.PAIRED_DEVICE -> if (!sharing.authenticate(req) { true }) return error("AUTH")
             HostPeer.LAN_PHONE -> {
                 val listener = phones ?: return error("AUTH")
-                if (!sharing.authenticate(req) { listener.consume(req.text) }) {
-                    return error(if (req.action == "pair" && req.serverId == serverId && !paired) "PAIR_CODE" else "AUTH")
+                synchronized(pairingGate) {
+                    if (!sharing.authenticate(req) { listener.consume(req.text) }) {
+                        return error(if (req.action == "pair" && req.serverId == serverId && !paired) "PAIR_CODE" else "AUTH")
+                    }
+                    if (req.action == HOST_UNPAIR) return unpair(listener)
+                    if (req.action !in OwnerActions.phone) managerCalls++
                 }
             }
             HostPeer.LOCAL_WINDOWS_USER -> {
@@ -142,10 +157,18 @@ internal class ServerEngine(
                     onShutdown()
                     return HostReply(true, serverId = serverId)
                 }
-                if (req.action !in desktopActions) return error("AUTH")
+                if (req.action !in desktopActions && req.action !in OwnerActions.local) return error("AUTH")
             }
         }
+        return try { authenticated(req, peer) } finally {
+            if (peer == HostPeer.LAN_PHONE && req.action !in OwnerActions.phone) synchronized(pairingGate) { managerCalls-- }
+        }
+    }
+
+    private suspend fun authenticated(req: HostRequest, peer: HostPeer): HostReply {
         val reply = when (req.action) {
+            in OwnerActions.local -> inbox.local(req)
+            in OwnerActions.phone -> inbox.phone(req) { sharing.config.token == req.token }
             in ClientActions.management, in ClientActions.vpsManagement, com.henry.dalapp.host.FamilyLinkActions.GRANT ->
                 clients.manage(req) { assistants.values.mapNotNull { it.view?.id }.toSet() }.also { reply ->
                     if (req.action == ClientActions.REVOKE && reply.ok) assistants.values.forEach { it.stopLinkRun(req.itemId) }
@@ -156,8 +179,9 @@ internal class ServerEngine(
             com.henry.dalapp.host.HostProjectActions.CALL -> projects.call(req)
             in com.henry.dalapp.host.HostRelayActions.all -> phones?.relay(req)?.copy(serverId = serverId) ?: error("UNSUPPORTED")
             "memoryPull", "memoryPush", "memoryAck" -> replica.request(req)
-            "sync", "user", "skill", "mcp", "service", com.henry.dalapp.host.HOST_COMPACTION_POLICY -> sharing.sync(req)
-            "list" -> {
+            "sync", "user", "skill", "mcp", "service", HOST_DEFAULT_MODEL, com.henry.dalapp.host.HOST_COMPACTION_POLICY -> sharing.sync(req)
+            "list", OwnerActions.ROSTER -> {
+                val forWindow = peer == HostPeer.LOCAL_WINDOWS_USER || req.action == OwnerActions.ROSTER
                 val (previews, tasks) = store.rosterRecords()
                 val roster = assistants.values.mapNotNull { lane ->
                     val current = lane.view ?: return@mapNotNull null
@@ -169,14 +193,15 @@ internal class ServerEngine(
                 val token = contentDigest(HostWire.json.encodeToString(roster))
                 info().copy(assistants = if (req.changeToken == token) emptyList() else roster,
                     changeToken = token, revision = replica.version,
-                    desktopServices = if (peer == HostPeer.LOCAL_WINDOWS_USER) sharing.config.desktopView() else null,
+                    desktopServices = if (forWindow) sharing.config.desktopView() else null,
                     // The phone learns its project grants here, so building a turn never connects.
-                    projects = if (peer == HostPeer.LOCAL_WINDOWS_USER) null else store.projects())
+                    projects = if (forWindow) null else store.projects())
             }
-            "create" -> if (peer == HostPeer.LOCAL_WINDOWS_USER) {
-                val grant = req.modelGrant ?: return error("STALE")
-                sharing.withModelGrant(req.modelId, grant) { create(req) } ?: error("STALE")
-            } else create(req)
+            "create" -> synchronized(sharing) {
+                if (peer == HostPeer.LOCAL_WINDOWS_USER && req.modelId.isNotEmpty() &&
+                    (req.modelGrant == null || sharing.config.grant(req.modelId) != req.modelGrant)) return error("STALE")
+                create(req)
+            }
             in com.henry.dalapp.host.HostHistoryActions.all -> assistants[req.assistantId]?.request(req) ?: error("NOT_FOUND")
             com.henry.dalapp.host.HOST_CONTEXT_ACTION, com.henry.dalapp.host.HOST_COMPACT_ACTION,
             com.henry.dalapp.host.HOST_GROUP_CONTEXT, com.henry.dalapp.host.HOST_GROUP_COMPACT,
@@ -184,7 +209,7 @@ internal class ServerEngine(
             com.henry.dalapp.host.HOST_GROUP_REPLICA_COMMIT, com.henry.dalapp.host.HOST_GROUP_ATTACHMENT,
             com.henry.dalapp.host.HOST_TRANSLATE_ACTION, com.henry.dalapp.host.HOST_COMMAND_TAIL,
             "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask", com.henry.dalapp.host.RUN_TASK_NOW,
-            "chat", "download", "upload", "handoff", "run", "update", "delete", "send", "approve", "stop",
+            "chat", "download", "upload", "handoff", "run", "update", HOST_SELECT_MODEL, "delete", "send", "approve", "stop",
             com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_WORKSPACE_WRITE,
             com.henry.dalapp.host.HOST_PRIVATE_MEMORY_READ, com.henry.dalapp.host.HOST_PRIVATE_MEMORY_WRITE,
             HostPortraitActions.READ, HostPortraitActions.STAGE, HostPortraitActions.DISCARD, HostPortraitActions.SAVE,
@@ -221,6 +246,30 @@ internal class ServerEngine(
         return if (reply.ok) reply.copy(serverId = sharing.config.serverId) else reply
     }
 
+    /** The pairing gate is held. Client admission takes the directory before sharing, never the
+     * opposite order. An idle return poll does not block unpair and cannot cross its token check. */
+    private fun unpair(listener: PhoneListener): HostReply {
+        if (managerCalls != 0) return error("BUSY")
+        val result = synchronized(clients) {
+            synchronized(projects) {
+                sharing.unpair retire@{
+                    val clear = HostRequest(com.henry.dalapp.host.HostRelayActions.CLEAR, serverId)
+                    if (listener.relay(clear)?.ok == false) return@retire false
+                    clients.retire()
+                    links.retire()
+                    projects.revokePhone()
+                    true
+                }
+            }
+        }
+        if (result.ok) {
+            replica.resetAfterUnpair()
+            inbox.retire()
+            listener.pairing("")
+        }
+        return result
+    }
+
     private suspend fun clientRequest(req: HostRequest, viaSsh: Boolean = false): HostReply {
         if (req.action == ClientActions.JOIN) return clients.join(req)
         if (req.action == ClientActions.CHALLENGE) return clients.challenge(req, viaSsh)
@@ -254,20 +303,28 @@ internal class ServerEngine(
     private fun create(req: HostRequest): HostReply {
         val id = req.assistantId.ifEmpty { UUID.randomUUID().toString() }
         if (!validUuid(id) || !validPersona(req)) return error("INVALID")
-        val profile = HostAssistant(id, req.name.trim(), req.modelId, req.mode, identity = req.identity, soul = req.soul)
-        if (sharing.config.preset(profile.modelId) == null) return error("MODEL_UNAVAILABLE")
+        val config = sharing.config
+        if (req.modelId.isEmpty() && req.modelGrant != null) return error("INVALID")
+        if (req.modelId.isNotEmpty() && config.preset(req.modelId) == null) return error("MODEL_UNAVAILABLE")
+        // No catalog fallback: a missing, ambiguous or reissued grant leaves a perfectly usable empty chat.
+        val modelId = req.modelId.ifEmpty {
+            config.defaultModel.item?.takeIf { it.grant != null && it.grant == config.grant(it.id) }?.id.orEmpty()
+        }
+        val profile = HostAssistant(id, req.name.trim(), modelId, req.mode, identity = req.identity, soul = req.soul)
         val lane = assistants.compute(id) { _, current ->
             current ?: if (store.create(profile)) lane(profile) else null
         }
         lane ?: return error("NOT_FOUND")
         val current = lane.view ?: return error("NOT_FOUND")
-        if (current.copy(active = null) != profile) return error("STALE")
+        // Rechecking the same name-only create after a default change must not rebind the original chat.
+        val expected = if (req.modelId.isEmpty()) profile.copy(modelId = current.modelId) else profile
+        if (current.copy(active = null) != expected) return error("STALE")
         return HostReply(true, assistants = listOf(lane.clientView(current)))
     }
 
     companion object {
         private val desktopActions = setOf(
-            "list", "create", "chat", "run", "send", "approve", "stop", "upload", "download",
+            "list", "create", HOST_SELECT_MODEL, "chat", "run", "send", "approve", "stop", "upload", "download",
             "tasks", "taskLog", "delegationLog", "delegationRuns", "cancelContinuations",
             com.henry.dalapp.host.HOST_CONTEXT_ACTION, com.henry.dalapp.host.HOST_COMPACT_ACTION,
             com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_WORKSPACE_WRITE,

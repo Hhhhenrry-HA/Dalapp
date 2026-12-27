@@ -9,8 +9,12 @@ import java.security.PrivateKey
 fun ClientGrant.permits(request: HostRequest): Boolean {
     val base = HostRequest(request.action, request.serverId, proof = request.proof)
     if (delegation) return permitsDelegation(request, base)
+    return privateChatPermits(request, base, assistants[request.assistantId])
+}
+
+internal fun privateChatPermits(request: HostRequest, base: HostRequest, permission: ClientRights?): Boolean {
     if (request.action == "list") return request == base.copy(changeToken = request.changeToken)
-    val rights = assistants[request.assistantId] ?: return false
+    val rights = permission ?: return false
     val chat = base.copy(assistantId = request.assistantId)
     val run = chat.copy(runId = request.runId)
     val cursor = request.history?.let { HostHistoryRequest(epoch = it.epoch) }

@@ -5,6 +5,8 @@
            UpgradeCode="90EFD634-E8BF-47F6-8DEF-B706F6E86235" Scope="perUser" InstallerVersion="500">
     <MajorUpgrade DowngradeErrorMessage="此电脑已安装更新版本的 Dalapp。" Schedule="afterInstallInitialize" />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="Dalapp.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="Dalapp.ico" />
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
         <Directory Id="DalappFolder" Name="Dalapp" />
@@ -14,15 +16,17 @@
          credentials are outside this directory and are never components of an upgrade/removal. -->
     <StandardDirectory Id="StartupFolder">
       <Component Id="Login" Guid="*">
-        <Shortcut Id="StartHost" Name="Dalapp" Target="[DalappFolder]runtime\bin\javaw.exe"
+        <Shortcut Id="StartHost" Name="Dalapp" Icon="Dalapp.ico" Target="[DalappFolder]runtime\bin\javaw.exe"
                   WorkingDirectory="DalappFolder" Arguments="$(var.HostArgs)" Description="登录后运行 Dalapp" />
         <RegistryValue Root="HKCU" Key="Software\Dalapp" Name="Login" Value="1" Type="integer" KeyPath="yes" />
       </Component>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="Desktop" Guid="*">
-        <Shortcut Id="OpenWindow" Name="Dalapp" Target="[DalappFolder]runtime\bin\javaw.exe"
-                  WorkingDirectory="DalappFolder" Arguments="-cp &quot;[DalappFolder]lib\*&quot; $(var.Desktop) $(var.Main)" />
+        <Shortcut Id="OpenWindow" Name="Dalapp" Icon="Dalapp.ico" Target="[DalappFolder]runtime\bin\javaw.exe"
+                  WorkingDirectory="DalappFolder" Arguments="-cp &quot;[DalappFolder]lib\*&quot; $(var.Desktop) $(var.Main)">
+          <ShortcutProperty Id="DalappWindowId" Key="System.AppUserModel.ID" Value="$(var.DesktopId)" />
+        </Shortcut>
         <RegistryValue Root="HKCU" Key="Software\Dalapp" Name="Desktop" Value="1" Type="integer" KeyPath="yes" />
       </Component>
     </StandardDirectory>

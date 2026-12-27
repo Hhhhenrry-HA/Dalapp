@@ -22,12 +22,14 @@ class HostedSkillsScopeTest {
         assistants = emptyList(), online = online, extensions = extensions,
     )
 
-    @Test fun authorizationsAreProjectedByServerIdNotNamesOrPhoneEnabledFlags() {
+    @Test fun confirmedDevicesShowDeliveryProgressAndLegacyDevicesWaitForConsent() {
         val hosts = listOf(host(other, mapOf(key to synced)), host(target.server, emptyMap()))
-        assertEquals(HostedSkillStatus.NOT_SHARED, hostedSkillScope(target, hosts, listOf(skill)).statuses[skill.id])
+        assertEquals(HostedSkillStatus.WAITING_CONFIRMATION, hostedSkillScope(target, hosts, listOf(skill)).statuses[skill.id])
         assertEquals(HostedSkillStatus.SYNCED,
             hostedSkillScope(target.copy(server = other), hosts, listOf(skill)).statuses[skill.id])
         assertEquals(HostedSkillStatus.UNKNOWN, hostedSkillScope(target, hosts.take(1), listOf(skill)).statuses[skill.id])
+        assertEquals(HostedSkillStatus.SYNCING, hostedSkillScope(target,
+            listOf(hosts.last().copy(unified = true)), listOf(skill)).statuses[skill.id])
         assertNull(hostedSkillScope(target, hosts.take(1), listOf(skill)).device)
     }
 
@@ -39,19 +41,18 @@ class HostedSkillsScopeTest {
         assertEquals(HostedSkillStatus.PENDING_OFFLINE, status(original.copy(online = false), changed))
         assertEquals(HostedSkillStatus.SYNCING, status(original.copy(extensions = mapOf(key to synced.copy(applied = 2))), skill))
         val disabled = skill.copy(enabled = false)
-        assertEquals(HostedSkillStatus.SYNCED_DISABLED, status(original.copy(extensions = mapOf(key to synced.copy(digest = hostSkillDigest(disabled)))), disabled))
+        assertEquals(HostedSkillStatus.REMOVING, status(original, disabled))
+        assertEquals(HostedSkillStatus.DISABLED, status(original.copy(extensions = mapOf(key to ServiceGrant(4, null, 4))), disabled))
     }
 
-    @Test fun missingSourcesAndUnacknowledgedRemovalsKeepTheirDistinctStatus() {
+    @Test fun pendingDeletionRemainsVisibleUntilConfirmed() {
         val extensions = mapOf(
             key to synced,
             hostSkillKey("waiting") to ServiceGrant(2, null, 1),
             hostSkillKey("removed") to ServiceGrant(2, null, 2),
             "mcp:review" to synced,
         )
-        assertEquals(listOf(
-            UnlistedHostedSkill("review", HostedSkillStatus.SOURCE_MISSING),
-            UnlistedHostedSkill("waiting", HostedSkillStatus.REVOKING),
-        ), hostedSkillScope(target, listOf(host(target.server, extensions)), emptyList()).unlisted)
+        assertEquals(listOf("review", "waiting"), hostedSkillScope(target,
+            listOf(host(target.server, extensions)), emptyList()).removing)
     }
 }

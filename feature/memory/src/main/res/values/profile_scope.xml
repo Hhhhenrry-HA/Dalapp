@@ -2,7 +2,7 @@
     <string name="profile_my_title">我的资料</string>
     <string name="profile_my_context">让好友认识我</string>
     <string name="profile_my_context_label">我想让好友知道的事</string>
-    <string name="profile_my_scope">可以写下你的称呼、偏好和长期约定。手机上的好友共用这份文字，并会将它提供给所选模型；只同步到你已授权的设备。</string>
+    <string name="profile_my_scope">可以写下你的称呼、偏好和长期约定。这份资料会同步到已开启自动同步的设备，好友会将它提供给所选模型。</string>
     <string name="profile_persona_heading">好友设定</string>
     <string name="profile_persona_scope">只用于这位好友，会提供给所选模型，不会改动你的资料。</string>
     <string name="profile_persona_identity_hint">可以写下这位好友是谁、与你是什么关系。</string>
@@ -14,7 +14,7 @@
     <string name="profile_saving">保存中…</string>
     <string name="memory_shared_title">共享记忆</string>
     <string name="memory_private_title">私有记忆</string>
-    <string name="memory_shared_scope">手机上的好友可以查阅和维护；只与授权共享记忆的设备同步。</string>
+    <string name="memory_shared_scope">已开启自动同步的设备会双向同步这份记忆。好友可以查阅和修改，离线时的更改会在重连后同步。</string>
     <string name="memory_private_scope">仅属于这位好友，其他好友不会自动获得。</string>
     <string name="memory_search">搜索记忆</string>
     <string name="memory_new">新建记忆</string>

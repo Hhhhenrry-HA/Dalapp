@@ -1,5 +1,5 @@
 <resources>
-    <string name="host_clients">Connected clients</string>
+    <string name="host_clients">Invited access</string>
     <string name="host_projects">Project folders</string>
     <string name="host_projects_scope">Register existing folders on this device, such as Git repositories. Checked friends can read and write files and run commands there, confirmed according to each friend\'s own approval setting. Commands run as the account running Dalapp on this device and can reach anything that account can reach. Removing a folder from the list does not delete it.</string>
     <string name="host_projects_empty">No project folders registered.</string>
@@ -27,7 +27,7 @@
     <string name="host_clients_vps_disabled">Client access is off by default and is not enabled on this VPS. You can still revoke registered devices.</string>
     <string name="host_clients_vps_check">The VPS login list has not been verified. A device listed below may not be able to log in, and revocations may not have taken effect yet. Refresh to check.</string>
     <string name="host_client_vps_endpoint_changed">This invitation could not be matched to the paired VPS address. Refresh or cancel this invitation.</string>
-    <string name="host_client_vps_invite_instructions">Send the invitation privately to your other device. In desktop Settings or the + menu on the phone home screen, open Family → Connect another device. Paste the invitation, choose Copy request, then send that request privately back to this phone.</string>
+    <string name="host_client_vps_invite_instructions">Send the invitation privately to your other device. From Settings on the desktop or Me on the phone, open Invited access → Connect another device. Paste the invitation, choose Copy request, then send that request privately back to this phone.</string>
     <string name="host_client_vps_copied">Invitation copied. When you receive the request, paste and forward it here for review.</string>
     <string name="host_client_vps_paste">Paste request</string>
     <string name="host_client_vps_pasted">Request pasted. After forwarding, compare the codes on both devices.</string>
@@ -46,7 +46,7 @@
     <string name="host_client_stale">The request expired or changed. Refresh to check.</string>
     <string name="host_client_revoke_failed">Revocation not confirmed. Refresh to check.</string>
     <string name="host_client_invite_expires">Confirm within %1$d seconds.</string>
-    <string name="host_client_invite_instructions">Send the invitation privately to your other device on the same network. In desktop Settings or the + menu on the phone home screen, open Family → Connect another device and paste the invitation.</string>
+    <string name="host_client_invite_instructions">Send the invitation privately to your other device on the same network. From Settings on the desktop or Me on the phone, open Invited access → Connect another device and paste the invitation.</string>
     <string name="host_client_copy_invite">Copy one-time invitation</string>
     <string name="host_client_copied">Copied. Compare both codes after the other device applies.</string>
     <string name="host_client_copy_failed">Could not copy. Check clipboard access.</string>
@@ -70,7 +70,10 @@
     <string name="host_client_stop">Stop</string>
     <string name="host_client_files">Files</string>
     <string name="host_client_check_code_confirmed">I have verified that both codes match</string>
-    <string name="host_relay">Away from home</string>
+    <string name="host_relay">Remote connection</string>
+    <string name="host_relay_enable">Enable remote connection</string>
+    <string name="host_relay_switch">Switch server</string>
+    <string name="host_relay_selected">Connect through %1$s</string>
     <string name="host_relay_scope">At home this phone connects to the computer directly. Away from home it goes through the server you choose. The server only forwards encrypted data and cannot see chats or files. Direct connection resumes when you are back home.</string>
     <string name="host_relay_working">Setting up…</string>
     <string name="host_relay_failed">Could not finish. Make sure the computer and the server are both connected, then try again.</string>
@@ -81,7 +84,7 @@
     <string name="host_relay_in_use">This phone is reaching the computer through the server. Relay settings can only be changed on the same network as the computer.</string>
     <string name="host_uninstall_relay_in_use">A computer uses this server as its relay. Turn that relay off or switch servers from the computer first.</string>
     <string name="host_relay_no_server">No paired server yet. Add one in Devices first.</string>
-    <string name="host_relay_off">Turn off away access</string>
+    <string name="host_relay_off">Turn off remote access</string>
     <string name="host_relay_needs_connection">Connect to this computer before changing this.</string>
     <string name="host_connected_relayed">Connected through the server</string>
     <string name="host_client_delegation">Tasks only</string>
@@ -95,13 +98,13 @@
     <string name="host_links_failed">Not done. Make sure both hosts are connected, then try again.</string>
     <string name="host_links_unknown_host">A host no longer on this phone</string>
     <string name="host_links_route_lan">Direct on the home network</string>
-    <string name="host_links_route_relay">Through this server\'s away access</string>
+    <string name="host_links_route_relay">Through this server\'s remote access</string>
     <string name="host_links_route_ssh">Through the other server\'s device login</string>
     <string name="host_links_target">Hand tasks to</string>
     <string name="host_links_no_target">No other paired host yet. Add one in Devices first.</string>
     <string name="host_links_target_offline">Connect to this host before choosing its friends.</string>
     <string name="host_links_checking_route">Finding a way to connect…</string>
-    <string name="host_links_no_route">This host cannot reach the other one. A server needs device logins turned on. A computer must be on the same home network, or use this server for away access.</string>
+    <string name="host_links_no_route">This host cannot reach the other one. A server needs device logins turned on. A computer must be on the same home network, or use this server for remote access.</string>
     <string name="host_links_assistants">Friends who can take tasks</string>
     <string name="host_links_assistants_scope">Only the friends you select receive tasks. Their chats stay private. Tasks may use model credit on the other host.</string>
     <string name="host_links_no_assistants">The other host has no friends yet.</string>

@@ -26,8 +26,10 @@ class LanPairingSelectionTest {
         assertEquals(invite.address, row.lanAddress)
         assertEquals(invite.port, row.lanPort)
         assertTrue(row.token.isNotBlank())
+        assertTrue(row.unified)
         val encoded = HostWire.json.encodeToString(listOf(row))
         assertTrue(!encoded.contains(invite.code))
+        assertTrue(decodePairings(encoded).single().unified)
     }
 
     @Test fun pendingRescanReusesOriginalIdAndToken() {

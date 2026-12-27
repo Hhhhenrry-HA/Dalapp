@@ -102,6 +102,10 @@ class ComposerMediaTest {
             text = "", hasAttachments = true))
         assertTrue(canSendComposer(editable = true, blocked = false, importing = false, hasModel = true,
             text = "caption", hasAttachments = false))
+        assertFalse(canSendComposer(editable = true, blocked = false, importing = false, hasModel = false,
+            text = "caption", hasAttachments = false))
+        assertFalse(canSendComposer(editable = true, blocked = false, importing = false, hasModel = false,
+            text = "", hasAttachments = true))
         assertFalse(canSendComposer(editable = true, blocked = false, importing = true, hasModel = true,
             text = "caption", hasAttachments = true))
         assertFalse(canSendComposer(editable = true, blocked = false, importing = false, hasModel = true,

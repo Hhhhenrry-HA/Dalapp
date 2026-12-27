@@ -28,16 +28,16 @@ class HostServiceSyncTest {
     @Test fun unreadableSettingsPreserveConfirmedAndPendingGrantsAndResumeWithRecoveredPayload() = runTest {
         val pending = grants + (IMAGE to grants.getValue(IMAGE).change("pending-fixture"))
         val unreadable = HostServiceInputs(AppSettings(imageGenUnavailable = true, webSearchUnavailable = true), null)
-        val suspended = unreadable.reconcile(pending)
+        val suspended = unreadable.reconcile(pending, unified = false)
         assertEquals(pending, suspended.grants)
         assertTrue(suspended.payloads.isEmpty())
-        for (kind in pending.keys) assertEquals(HostServiceAvailability.UNREADABLE, unreadable.availability(kind))
+        assertEquals(pending.keys, unreadable.unreadable)
 
         syncPendingHostServices(suspended.grants, suspended.payloads, true, mutableSetOf(),
             { _, _, _ -> error("Must not send unreadable settings") }, { _, _ -> error("Unexpected acknowledgment") },
             { _, _ -> error("Unexpected rejection") })
 
-        val recovered = HostServiceInputs(app, tts.copy(voiceId = "new-voice")).reconcile(suspended.grants)
+        val recovered = HostServiceInputs(app, tts.copy(voiceId = "new-voice")).reconcile(suspended.grants, unified = false)
         assertEquals(setOf(SPEECH, IMAGE, SEARCH), recovered.payloads.keys)
         assertEquals(grants.getValue(SEARCH), recovered.grants[SEARCH])
         assertEquals(3L, recovered.grants.getValue(SPEECH).revision)
@@ -48,8 +48,9 @@ class HostServiceSyncTest {
     @Test fun readableDeletionAndExplicitRevocationBothSyncWithoutConfig() = runTest {
         val explicit = grants.getValue(SPEECH).change(null)
         val inputs = HostServiceInputs(AppSettings(webSearch = app.webSearch), null)
-        val plan = inputs.reconcile(grants + (SPEECH to explicit))
-        assertEquals(HostServiceAvailability.UNCONFIGURED, inputs.availability(IMAGE))
+        val plan = inputs.reconcile(grants + (SPEECH to explicit), unified = false)
+        assertFalse(IMAGE in inputs.unreadable)
+        assertNull(inputs.payload(IMAGE))
         assertEquals(explicit, plan.grants[SPEECH])
         assertEquals(grants.getValue(IMAGE).change(null), plan.grants[IMAGE])
         assertEquals(setOf(SEARCH), plan.payloads.keys)
@@ -59,14 +60,29 @@ class HostServiceSyncTest {
             { kind, grant -> removed[kind] = grant }, { _, _ -> error("Unexpected rejection") })
         assertEquals(setOf(SPEECH, IMAGE), removed.keys)
         for (grant in removed.values) { assertFalse(grant.pending); assertFalse(grant.shared) }
-        assertEquals(removed, configured.reconcile(removed).grants) // Repairing credentials never undoes an explicit removal.
+        assertEquals(removed, configured.reconcile(removed, unified = false).grants) // Legacy devices still require consent.
+    }
+
+    @Test fun unifiedServicesJoinAutomaticallyAndRecoverAfterDisableButNeverAssumeUnreadableMeansRemoved() {
+        val first = configured.reconcile(emptyMap(), unified = true)
+        assertEquals(setOf(SPEECH, IMAGE, SEARCH, WEB), first.payloads.keys)
+        val applied = first.grants.mapValues { it.value.confirmed(it.value.revision) }
+        val unreadable = HostServiceInputs(app.copy(imageGenUnavailable = true), null).reconcile(applied, unified = true)
+        assertEquals(applied, unreadable.grants)
+        assertEquals(setOf(SEARCH, WEB), unreadable.payloads.keys)
+        val off = HostServiceInputs(AppSettings(), TtsConfig()).reconcile(applied, unified = true)
+        assertEquals(setOf(WEB), off.payloads.keys)
+        assertEquals(applied.getValue(WEB), off.grants[WEB])
+        for (kind in grants.keys) assertEquals(ServiceGrant(2, null, 1), off.grants[kind])
+        val restored = configured.reconcile(off.grants, unified = true)
+        for (kind in grants.keys) assertEquals(applied.getValue(kind).copy(revision = 3), restored.grants[kind])
     }
 
     @Test fun rejectingOversizedImageUpdateDoesNotPreventLaterSharingWrites() = runTest {
         val oversizedApp = app.copy(imageGen = ImageGenConfig(provider = ImageGenProvider.COMFLY,
             baseUrl = "https://example.invalid", comflyWorkflowJson = " ".repeat(1024 * 1024) + "{}"))
         val pending = linkedMapOf(IMAGE to grants.getValue(IMAGE), SEARCH to grants.getValue(SEARCH).copy(applied = 1L))
-        val plan = HostServiceInputs(oversizedApp, tts).reconcile(pending)
+        val plan = HostServiceInputs(oversizedApp, tts).reconcile(pending, unified = false)
         val errors = mutableMapOf<HostServiceKind, HostServiceSyncFailure>()
         val acks = mutableMapOf<HostServiceKind, ServiceGrant>()
         val written = mutableListOf<HostServiceKind>()
@@ -104,7 +120,7 @@ class HostServiceSyncTest {
     }
 
     @Test fun authenticationFailureDoesNotContinueSendingSecretsOrPretendTheServicesWereRejected() = runTest {
-        val plan = configured.reconcile(grants.mapValues { (_, grant) -> grant.copy(applied = 1L) })
+        val plan = configured.reconcile(grants.mapValues { (_, grant) -> grant.copy(applied = 1L) }, unified = false)
         val attempted = mutableListOf<HostServiceKind>()
         val error = runCatching {
             syncPendingHostServices(plan.grants, plan.payloads, true, mutableSetOf(),

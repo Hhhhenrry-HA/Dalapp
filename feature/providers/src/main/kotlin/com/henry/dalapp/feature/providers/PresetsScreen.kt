@@ -101,7 +101,7 @@ fun PresetsScreen(
     activePresetId: String?,
     onBack: () -> Unit,
     onSelectPreset: suspend (ModelPreset) -> Unit,
-    onSaveProfile: suspend (ProviderProfile, String?) -> Unit,
+    onSaveProfile: suspend (ProviderProfile) -> Unit,
     onDeleteProfile: suspend (String) -> Unit,
     onFetchModels: suspend (ProviderProfile) -> Result<List<String>>,
     fleet: HostFleet,
@@ -158,7 +158,7 @@ fun PresetsScreen(
     }
 
     fun saveDraft(profile: ProviderProfile) = save {
-        onSaveProfile(profile, null)
+        onSaveProfile(profile)
         leaveEditor()
     }
 
@@ -166,14 +166,10 @@ fun PresetsScreen(
     BackHandler(enabled = draft != null || saving, onBack = ::back)
     if (draft != null) {
         val saved = profiles.firstOrNull { it.id == draft.id }
-        val availability: (@Composable () -> Unit)? = if (saved == null) null else {
-            { ProviderAvailabilityEntry(fleet, saved, enabled = !saving, hasDraft = editor.dirty) }
-        }
         ProviderDetailScreen(
             draft = draft,
             showModels = editor.showModels,
             isSaved = saved != null,
-            availability = availability,
             activePresetId = activePresetId,
             saving = saving,
             saveFailed = saveFailed,
@@ -187,7 +183,7 @@ fun PresetsScreen(
             onSaveOnly = ::saveDraft,
             onSaveAndUse = { profile, model ->
                 save {
-                    onSaveProfile(profile, model.id)
+                    onSaveProfile(profile)
                     onSelectPreset(profile.toPreset(model))
                     leaveEditor()
                 }
@@ -267,7 +263,7 @@ fun PresetsScreen(
                     } else if (hostStorageFailed) {
                         ProviderStatus(R.string.provider_host_storage_failed, error = true)
                     } else {
-                        ProviderRevocationImpact(target, devices.values, servers, includePhone = true)
+                        ProviderRevocationImpact(target, devices.values, servers)
                         if (target.models.any { it.id == activePresetId }) ProviderHint(R.string.provider_host_uses_current_model)
                     }
                 }

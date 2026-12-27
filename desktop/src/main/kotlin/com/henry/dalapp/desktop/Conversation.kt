@@ -9,9 +9,9 @@ import java.util.UUID
 internal class Rejected(val code: String) : IOException()
 
 internal fun failureHint(error: Exception, device: String = LOCAL_DEVICE) = when ((error as? Rejected)?.code) {
-    "STALE", "COMPACTION_STALE" -> "手机上已有变动，请核对后再试。"
+    "STALE", "COMPACTION_STALE" -> "好友或模型设置已变动，请核对后再试。"
     "BUSY" -> "好友正在忙，稍后再试。"
-    "MODEL_UNAVAILABLE" -> "模型不可用，请在手机上检查分享设置。"
+    "MODEL_UNAVAILABLE" -> "当前模型不可用，请在聊天里重新选择模型。"
     "AUTH", "UNSUPPORTED" -> "无法核对「$device」的身份或版本，请检查设备连接。"
     "FORBIDDEN" -> "请在管理手机上核对这台设备的使用权限。"
     "INVALID" -> "内容或附件不符合要求，请检查后再试。"
@@ -121,6 +121,9 @@ internal class Conversation(
         draft = ""; paths = emptyList(); pending = null; pages = HostedChatPages()
     }
     fun loadEarlier() { if (watching && pages.hasEarlier) { earlier = true; watch() } }
+
+    /** A confirmed model change supersedes the last rejected send, never an outstanding submission. */
+    fun modelConfirmed() { if (editable) message = "" }
 
     fun send(services: DesktopServices) {
         if (!rights.canSend || !rights.canUpload && paths.isNotEmpty()) return

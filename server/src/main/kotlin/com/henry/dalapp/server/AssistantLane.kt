@@ -162,6 +162,7 @@ internal class AssistantLane(
                 com.henry.dalapp.host.HOST_PRIVATE_MEMORY_READ, com.henry.dalapp.host.HOST_PRIVATE_MEMORY_WRITE -> store.files.privateMemory(current, req)
                 HostPortraitActions.READ, HostPortraitActions.STAGE, HostPortraitActions.DISCARD, HostPortraitActions.SAVE -> portraitRequest(current, req)
                 "update" -> update(current, req)
+                com.henry.dalapp.host.HOST_SELECT_MODEL -> selectModel(current, req)
                 HOST_COMPACT_ACTION -> compact(current, req)
                 "send" -> send(current, req)
                 "groupSend" -> groupSend(current, req)
@@ -449,17 +450,28 @@ internal class AssistantLane(
         true
     }
 
+    private fun selectModel(current: HostAssistant, req: HostRequest): HostReply {
+        if (current.active != null) return error("BUSY")
+        if (req.revision <= 0 || req.revision - 1 != current.revision) return error("STALE")
+        val grant = req.modelGrant ?: return error("STALE")
+        if (req.modelId.isBlank()) return error("INVALID")
+        return sharing.withModelGrant(req.modelId, grant) {
+            val next = current.copy(modelId = req.modelId, revision = req.revision,
+                reasoningLevel = current.reasoningLevel.takeIf { current.modelId == req.modelId })
+            persistProfile(next)
+            HostReply(true, assistants = listOf(clientView(next)))
+        } ?: error("STALE")
+    }
+
     private fun update(current: HostAssistant, req: HostRequest): HostReply {
         if (current.active != null) return error("BUSY")
         if (!ServerEngine.validPersona(req)) return error("INVALID")
+        if (req.revision != current.revision + 1 || current.modelId != req.modelId) return error("STALE")
         val model = sharing.config.preset(req.modelId)
-        if (current.modelId != req.modelId && model == null) return error("MODEL_UNAVAILABLE")
         if (req.reasoningLevel != null && model == null) return error("MODEL_UNAVAILABLE")
         if (req.reasoningLevel != null && req.reasoningLevel != ReasoningLevel.OFF && model?.supportsReasoning != true) return error("INVALID")
-        if (req.revision != current.revision + 1) return error("STALE")
-        val next = current.copy(name = req.name.trim(), modelId = req.modelId, mode = req.mode, identity = req.identity,
-            soul = req.soul, revision = req.revision,
-            reasoningLevel = req.reasoningLevel ?: current.reasoningLevel.takeIf { current.modelId == req.modelId })
+        val next = current.copy(name = req.name.trim(), mode = req.mode, identity = req.identity,
+            soul = req.soul, revision = req.revision, reasoningLevel = req.reasoningLevel ?: current.reasoningLevel)
         persistProfile(next)
         return HostReply(true, assistants = listOf(clientView(next)))
     }

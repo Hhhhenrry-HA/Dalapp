@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="family_title">Family Connections</string>
+    <string name="family_title">Invited access</string>
     <string name="family_back">Back</string>
     <string name="family_add">Connect another device</string>
     <string name="family_cancel">Cancel</string>
-    <string name="family_intro">Chat on this phone with friends from other devices. Friends and chat history stay on their original devices.</string>
+    <string name="family_intro">Use this page only for invitations. Friends from your paired computers and servers appear directly in Messages.</string>
     <string name="family_empty">No connections yet. Create an invitation in Device Management on the phone you use to manage your devices, then paste it here.</string>
     <string name="family_loading">Loading saved connections…</string>
     <string name="family_load_failed">Could not load saved connections. Please try again.</string>

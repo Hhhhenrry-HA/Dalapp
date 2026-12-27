@@ -49,6 +49,16 @@ class HostedActionReconciliationTest {
         assertEquals(ACCEPTED, reconcileHostedAction(stop, assistant.copy(active = otherRun), null, missing = false))
     }
 
+    @Test fun modelSelectionRequiresTheSameFriendRevisionAndModelAfterALostReceipt() {
+        val select = assistant.selectModelRequest("other", HostModelGrant("service", 4))
+        val saved = assistant.copy(modelId = select.modelId, revision = select.revision)
+        assertEquals(ACCEPTED, reconcileHostedAction(select, saved, null, missing = false))
+        for (other in listOf(saved.copy(id = "different"), saved.copy(modelId = assistant.modelId),
+            saved.copy(revision = assistant.revision), saved.copy(revision = saved.revision + 1))) {
+            assertEquals(CHECKED_MISSING, reconcileHostedAction(select, other, null, missing = false))
+        }
+    }
+
     @Test fun snapshotOnlyActionsConfirmExactStateButNeverInferDeletion() {
         val update = request("update").copy(name = assistant.name, modelId = assistant.modelId, revision = assistant.revision + 1)
         val updated = assistant.copy(revision = update.revision)

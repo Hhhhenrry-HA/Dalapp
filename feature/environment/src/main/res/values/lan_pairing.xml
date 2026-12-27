@@ -3,7 +3,6 @@
     <string name="devices_add_device">添加设备</string>
     <string name="devices_scan_pc">扫码连接电脑</string>
     <string name="devices_pc_section">Windows 电脑</string>
-    <string name="devices_choose_backend">选择已连接的电脑，或给 SSH 服务器安装 Dalapp 后端。添加好友的内容会保留。</string>
     <string name="devices_camera_missing">这台手机没有可用的后置相机。</string>
     <string name="devices_camera_failed">暂时无法打开相机。请关闭正在使用相机的应用，再试一次。</string>
     <string name="devices_camera_reason">允许使用相机，才能扫描电脑上的 Dalapp 配对二维码。画面只在手机上识别。</string>
@@ -16,9 +15,6 @@
     <string name="devices_qr_target">连接地址：%1$s:%2$d</string>
     <string name="devices_qr_fingerprint">电脑身份指纹：%1$s</string>
     <string name="devices_qr_name">设备名称</string>
-    <string name="devices_qr_no_services">请先在手机上添加至少一个可用模型，再回来扫码连接。</string>
-    <string name="devices_qr_service_scope">连接后，以上模型服务的地址、模型列表和使用密钥会保存在这台电脑，供住在这里的好友使用。以后新增或修改的服务也会自动同步；可在模型服务详情中按设备关闭。主人档案、共享记忆、技能和工具需另外授权。</string>
-    <string name="devices_qr_services_changed">手机上的模型服务已变更。请重新核对上面的服务后再连接。</string>
     <string name="devices_qr_confirm">确认连接</string>
     <string name="devices_qr_connecting">正在核对电脑身份并连接…</string>
     <string name="devices_qr_checking">正在核对原配对结果…</string>

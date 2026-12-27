@@ -40,7 +40,7 @@ internal class PhoneAccess(
             val live = residents()
             val valid = grant.assistants.filterKeys { bindings.getValue(it) == live[it] }
             if (request.action != "list" && owner !in valid) return HostReply(false, "NOT_FOUND")
-            PhoneLease(grant.copy(assistants = valid), bindings[owner]) { block ->
+            PhoneLease(grant.id, valid, bindings[owner], grant) { block ->
                 gate.withLock {
                     if (closed || directory.whileCurrent(grant) { true } == null) denied
                     else {
@@ -60,4 +60,7 @@ internal class PhoneAccess(
 
 /** Only short decisions and the original question transaction go through this gate. Never hold it
  * while awaiting a stream, preparing compression, waiting for the user, or running tools. */
-internal class PhoneLease(val grant: ClientGrant, val resident: String?, val admit: suspend (suspend () -> HostReply) -> HostReply)
+internal class PhoneLease(
+    val client: String, val assistants: Map<String, ClientRights>, val resident: String?,
+    val invitation: ClientGrant?, val admit: suspend (suspend () -> HostReply) -> HostReply,
+)

@@ -543,9 +543,10 @@ class AssistantStorageTest {
         val session = ChatSession(repo, SettingsState(repo, backgroundScope), GenerationState(), backgroundScope)
         session.selectConversation(shown)
 
-        val fresh = session.observePresetScope(null).first { it.effectivePreset != null }
+        val fresh = session.observePresetScope(null).first { it.profiles.isNotEmpty() }
         assertNull(fresh.storedPresetId)
-        assertEquals(first.id, fresh.effectivePreset?.id)
+        assertNull(fresh.effectivePreset)
+        assertNull(repo.getConversation(repo.createAssistant("No default"))?.presetId)
 
         session.selectPreset(second, target)
         assertNull(repo.preferences.current().defaultPresetId)
@@ -553,7 +554,7 @@ class AssistantStorageTest {
         assertEquals(second.id, repo.getConversation(target)?.presetId)
         assertEquals(second.reasoningLevel, repo.getConversation(target)?.reasoningLevel)
         assertEquals(second.id, session.observePresetScope(target).first { it.storedPresetId == second.id }.effectivePreset?.id)
-        assertEquals(first.id, session.observePresetScope(null).first { it.effectivePreset != null }.effectivePreset?.id)
+        assertNull(session.observePresetScope(null).first { it.profiles.isNotEmpty() }.effectivePreset)
 
         session.selectPreset(first)
         assertEquals(first.id, repo.preferences.current().defaultPresetId)
@@ -568,6 +569,36 @@ class AssistantStorageTest {
         }
         assertNull(changed.effectivePreset)
         assertEquals(first.id, session.observePresetScope(null).first { it.storedPresetId == first.id }.effectivePreset?.id)
+    }
+
+    @Test fun chatSelectionPreservesDraftAndRejectsStaleOwnerProviderAndRunningTurn() = runTest {
+        val repo = newRepository()
+        val owner = repo.ensureAssistant()
+        val draft = LocalDraft(owner, "not sent", emptyList())
+        repo.saveDraft(draft)
+        val profile = ProviderProfile(name = "Choices", models = listOf(
+            ProviderModel(id = "first", modelId = "one"), ProviderModel(id = "second", modelId = "two")))
+        repo.saveProviderProfile(profile)
+        val (first, second) = repo.getProviderProfiles().single().toPresets()
+        val before = checkNotNull(repo.getConversation(owner))
+        assertNull(before.resolvePreset(listOf(first, second), null))
+        assertNull(before.resolvePreset(listOf(first, second), "missing"))
+        assertNull(before.resolvePreset(listOf(first, first), first.id))
+        assertNull(before.resolvePreset(listOf(first.copy(model = " ")), first.id))
+        assertFalse(repo.selectAssistantModel(before, second.copy(providerProfileId = "wrong")))
+        assertTrue(repo.selectAssistantModel(before, second))
+        val selected = checkNotNull(repo.getConversation(owner))
+        assertTrue(selected.updatedAt > before.updatedAt)
+        assertEquals(before.copy(presetId = second.id, reasoningLevel = second.reasoningLevel, updatedAt = selected.updatedAt), selected)
+        assertFalse(repo.selectAssistantModel(before, first))
+        assertEquals(draft, repo.loadDrafts().single())
+        assertTrue(repo.getMessages(owner).isEmpty())
+        repo.saveQuestion(owner, question("Now send"), second.id)
+        assertFalse(repo.selectAssistantModel(checkNotNull(repo.getConversation(owner)), first))
+        repo.completeRun(owner)
+        repo.saveProviderProfile(profile.copy(baseUrl = "https://changed.invalid"))
+        assertFalse(repo.selectAssistantModel(checkNotNull(repo.getConversation(owner)), first))
+        assertEquals(second.id, repo.getConversation(owner)?.presetId)
     }
 
     @Test fun restoredHandoffsCannotReinsertContentAfterSendOrCrossOwners() = runTest {

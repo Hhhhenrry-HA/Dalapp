@@ -55,7 +55,7 @@ internal class PhoneRegistry(private var state: PhoneRegistrations, private val 
 
     companion object {
         /** Atomic replacement must report failure before an in-memory grant becomes effective. */
-        fun open(directory: File, seal: (String) -> String = SecretCipher::encrypt,
+        @Synchronized fun open(directory: File, seal: (String) -> String = SecretCipher::encrypt,
                  unseal: (String) -> String = SecretCipher::decrypt): PhoneRegistry {
             val file = File(directory, "phone-family")
             val staging = File(directory, "phone-family.new")

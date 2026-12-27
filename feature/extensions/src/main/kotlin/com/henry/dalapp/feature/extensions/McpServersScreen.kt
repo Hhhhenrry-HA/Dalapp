@@ -130,6 +130,10 @@ fun McpServersScreen(
                         installing = McpSource.Npm("${item.pkg}@latest", item.args, previous = item)
                     })
                 }
+                if (servers.isNotEmpty()) item {
+                    Text(androidx.compose.ui.res.stringResource(R.string.mcp_enabled_scope),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 items(servers, key = { "http:${it.id}" }) { server ->
                     val tools = discoveredTools[server.id].orEmpty()
                     val isLoading = loadingServerId == server.id
@@ -239,7 +243,7 @@ fun McpServersScreen(
         AlertDialog(
             onDismissRequest = { deletingServer = null },
             title = { Text("删除 MCP 服务？") },
-            text = { Text("删除「${server.name}」后无法恢复。") },
+            text = { Text(androidx.compose.ui.res.stringResource(R.string.mcp_delete_scope, server.name)) },
             confirmButton = {
                 TextButton(
                     onClick = {

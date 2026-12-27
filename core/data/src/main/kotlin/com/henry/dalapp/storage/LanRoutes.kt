@@ -87,11 +87,13 @@ internal class RoutedLanConnection(
      * The host expects a public ping first on every connection; the pin proves it is the same host.
      */
     private suspend fun comeHome(relayedConnection: DalappRpcConnection) {
-        val home = try { direct() } catch (e: IOException) { return }
+        // A failed probe keeps the relay preferred again, so later requests do not each wait on it;
+        // the fleet's home-network check clears the preference after the next confirmed sighting.
+        val home = try { direct() } catch (e: IOException) { chosen(true); return }
         try {
             home.rpc(kotlinx.serialization.json.buildJsonObject { put("action", kotlinx.serialization.json.JsonPrimitive("ping")) }, 30_000L)
         } catch (e: CancellationException) { home.close(); throw e }
-        catch (e: IOException) { home.close(); return }
+        catch (e: IOException) { home.close(); chosen(true); return }
         current = home
         relayed = false
         chosen(false)

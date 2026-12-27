@@ -45,6 +45,7 @@ import com.henry.dalapp.host.HostContext
 import com.henry.dalapp.storage.AppSettings
 import com.henry.dalapp.host.HOST_CONTEXT_ACTION
 import com.henry.dalapp.host.HOST_COMPACT_ACTION
+import com.henry.dalapp.host.HOST_SELECT_MODEL
 import com.henry.dalapp.host.effectiveReasoning
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostHandoffRef
@@ -57,6 +58,7 @@ import com.henry.dalapp.host.HostedMessage
 import com.henry.dalapp.host.HostedResolution
 import com.henry.dalapp.host.isTerminalHostedRun
 import com.henry.dalapp.host.reconcileHostedAction
+import com.henry.dalapp.host.selectModelRequest
 import com.henry.dalapp.storage.Delegation
 import com.henry.dalapp.storage.DelegationReceipt
 import com.henry.dalapp.storage.DelegationStatus
@@ -171,15 +173,13 @@ private data class HostedTranscript(val rows: List<AgentMessage>, val attachment
 
 private enum class HostedDialog { MODEL, TASKS, DELETE, RELEASE }
 private enum class HostedCommand(val wire: String) {
-    CONTINUE(HostHistoryActions.CONTINUE),
+    CONTINUE(HostHistoryActions.CONTINUE), SELECT_MODEL(HOST_SELECT_MODEL),
     COMPACT(HOST_COMPACT_ACTION), RESUBMIT(HostHistoryActions.RESUBMIT), REGENERATE(HostHistoryActions.REGENERATE), REMOVE(HostHistoryActions.DELETE),
     CLEAR(HostHistoryActions.CLEAR), CANCEL("cancelContinuations"), SEND("send"), APPROVE("approve"), STOP("stop"), UPDATE("update"), DELETE("delete");
 
     val hasHistoryReceipt get() = this == REMOVE || this == CLEAR
 }
 
-private data class HostedPersona(val name: String, val identity: String, val soul: String)
-private fun HostAssistant.persona() = HostedPersona(name, identity, soul)
 private data class HostedPending(
     val command: HostedCommand, val req: HostRequest, val stopping: Boolean = false, val releasable: Boolean = false,
     val onAccepted: (() -> Unit)? = null,
@@ -574,7 +574,7 @@ private class HostedSession(
         val ids = attachments.map { it.id }
         val run = retryUpload?.takeIf { it.first == ids }?.second ?: UUID.randomUUID().toString()
         val req = rpc(HostedCommand.SEND.wire).copy(runId = run, text = draft,
-            modelId = assistant.modelId, mode = assistant.mode, modelGrant = model.grant,
+            modelId = assistant.modelId, mode = assistant.mode, modelGrant = model.grant, revision = assistant.revision,
             history = HostHistoryRequest(epoch = epoch))
         submit(HostedCommand.SEND, req) {
             it.active == null && it.modelId == assistant.modelId && it.mode == assistant.mode &&
@@ -594,31 +594,36 @@ private class HostedSession(
         it.active?.let { current -> current.id == run.id && current.groupId.isEmpty() } == true
     }
 
-    fun choose(modelId: String) {
-        val assistant = this.assistant ?: return
-        if (!manageable || currentModel(modelId) == null) return
-        if (assistant.modelId == modelId) { close(); return }
-        update(assistant, assistant.persona(), modelId, assistant.mode)
+    fun choose(expected: HostAssistant, model: HostedModel) {
+        if (!manageable) return
+        if (assistant != expected || currentModel(model.id) != model) {
+            actionIssue = R.string.hosted_chat_changed
+            refresh()
+            return
+        }
+        if (expected.modelId == model.id) { close(); return }
+        val request = expected.selectModelRequest(model.id, model.grant).copy(serverId = key.serverId)
+        submit(HostedCommand.SELECT_MODEL, request) { it == expected && it.active == null }
     }
 
     /** The chat header permission button: ask before writes and commands, or run them directly. Same switch as a phone chat. */
     fun setMode(mode: ApprovalMode) {
         val assistant = this.assistant ?: return
         if (!manageable || assistant.mode == mode) return
-        update(assistant, assistant.persona(), assistant.modelId, mode)
+        update(assistant, mode = mode)
     }
 
     fun setReasoning(level: ReasoningLevel) {
         val a = assistant ?: return
-        if (manageable && currentModel(a.modelId)?.supportsReasoning == true) update(a, a.persona(), a.modelId, a.mode, level)
+        if (manageable && currentModel(a.modelId)?.supportsReasoning == true) update(a, reasoning = level)
     }
 
-    private fun update(assistant: HostAssistant, persona: HostedPersona, modelId: String, mode: ApprovalMode,
-        reasoning: ReasoningLevel? = assistant.reasoningLevel.takeIf { modelId == assistant.modelId }) {
+    private fun update(assistant: HostAssistant, mode: ApprovalMode = assistant.mode,
+        reasoning: ReasoningLevel? = assistant.reasoningLevel) {
         submit(HostedCommand.UPDATE, rpc(HostedCommand.UPDATE.wire).copy(
-            name = persona.name.trim(), identity = persona.identity, soul = persona.soul, modelId = modelId,
+            name = assistant.name, identity = assistant.identity, soul = assistant.soul, modelId = assistant.modelId,
             mode = mode, revision = assistant.revision + 1, reasoningLevel = reasoning,
-        )) { it == assistant && it.active == null && (it.modelId == modelId || currentModel(modelId) != null) }
+        )) { it == assistant && it.active == null }
     }
 
     var translating by mutableStateOf<String?>(null)
@@ -804,7 +809,7 @@ private class HostedSession(
                         val run = checkNotNull(reply.run?.takeIf { it.id == req.runId })
                         if (!run.isTerminalHostedRun) pending = item.copy(stopping = true)
                     }
-                    HostedCommand.UPDATE -> {
+                    HostedCommand.SELECT_MODEL, HostedCommand.UPDATE -> {
                         val updated = reply.assistants.single { it.id == key.assistantId }
                         check(reconcileHostedAction(req, updated, exact = null, missing = false) == HostedResolution.ACCEPTED)
                         accept(item)
@@ -894,7 +899,7 @@ private class HostedSession(
                 item.onAccepted?.invoke()
             }
             HostedCommand.SEND -> outbox.resolve(item.req.runId, true)
-            HostedCommand.UPDATE -> { closeAfterUpdate(); rosterNeeded = true }
+            HostedCommand.SELECT_MODEL, HostedCommand.UPDATE -> { closeAfterUpdate(); rosterNeeded = true }
             else -> Unit
         }
     }
@@ -982,7 +987,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
     val draftCommitted = rememberDraftCommitted(snap.rows, visibleDraft?.row?.id)
     val draft = visibleDraft.takeUnless { draftCommitted }
     val run = assistant?.active
-    val model = models.firstOrNull { it.id == assistant?.modelId }
+    val model = models.singleOrNull { it.id == assistant?.modelId }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val approvalId = run?.takeIf { it.groupId.isEmpty() && it.status == APPROVAL && session.verified }?.approvalId?.takeIf(String::isNotBlank)
@@ -1096,7 +1101,7 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                     onProfile = onProfile?.let { action -> { leaveEditing(); action() } },
                     settings = ChatQuickSettings(
                         model = model?.name,
-                        onModel = { leaveEditing(); contextOpen = true },
+                        onModel = openModel,
                         approvalMode = approvalMode,
                         onApproval = if (session.manageable) session::setMode else null,
                         leaveEditing = leaveEditing,
@@ -1120,7 +1125,8 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                     Box(Modifier.fillMaxSize().padding(DalappSpacing.Page), contentAlignment = Alignment.Center) {
                         if (session.connectionIssue == null && !session.deleted) {
                             if (assistant == null) GeneratingIndicator(stringResource(R.string.hosted_chat_loading))
-                            else Text(stringResource(R.string.hosted_chat_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            else Text(stringResource(if (model == null) R.string.chat_welcome_model_cost
+                                else R.string.hosted_chat_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 } else {
@@ -1161,9 +1167,11 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                         ChatNotice(stringResource(R.string.hosted_chat_approval_stale), false)
                     }
                 }
-                if (!device.needsUpgrade && assistant != null && model == null && run == null && session.verified) {
-                    if (issue != R.string.hosted_chat_model_missing) ChatNotice(stringResource(R.string.hosted_chat_model_missing), false)
-                    openModel?.let { open -> TextButton(onClick = open) { Text(stringResource(R.string.composer_choose_model)) } }
+                if (openModel != null && assistant != null) {
+                    if (model == null && assistant.modelId.isNotEmpty() && issue != R.string.hosted_chat_model_missing) {
+                        ChatNotice(stringResource(R.string.hosted_chat_model_missing), false)
+                    }
+                    ChatModelButton(model?.let { modelLabel(it.name, it.service) }, openModel)
                 }
                 if (approvalId == null && session.pending?.stopping != true) {
                     pages.visibleTaskPlan(run, session.verified)?.let { TaskPlanBar(it) }
@@ -1428,13 +1436,18 @@ private fun HostedDialogs(session: HostedSession, device: HostDevice, models: Li
                     if (session.pending != null || session.working) HostedPendingNotice(session)
                     if (models.isEmpty()) Text(stringResource(R.string.hosted_chat_models_empty))
                     else if (assistant?.active != null && session.verified) Text(stringResource(DesignR.string.status_busy_named, assistant.name))
-                    else if (models.any { it.id != assistant?.modelId }) Text(stringResource(R.string.hosted_schedule_grant_change))
+                    else {
+                        Text(stringResource(R.string.chat_welcome_model_cost))
+                        if (!assistant?.modelId.isNullOrEmpty() && models.any { it.id != assistant?.modelId }) {
+                            Text(stringResource(R.string.hosted_schedule_grant_change))
+                        }
+                    }
                     for (model in models) {
                         val selected = model.id == assistant?.modelId
                         ListItem(headlineContent = { Text(model.name) }, supportingContent = { Text(model.service) },
                             leadingContent = { RadioButton(selected = selected, onClick = null, enabled = session.manageable) },
                             modifier = Modifier.selectable(selected, enabled = session.manageable, role = Role.RadioButton,
-                                onClick = { session.choose(model.id) }))
+                                onClick = { assistant?.let { session.choose(it, model) } }))
                     }
                 }
             },

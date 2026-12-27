@@ -92,6 +92,7 @@ fun ImageGenerationScreen(
                     return@item
                 }
                 SectionCard("绘图服务", "提示词和使用的参考图会发送给所选服务。各渠道密钥与参数独立保存。") {
+                    Text(androidx.compose.ui.res.stringResource(R.string.settings_channel_sync), style = MaterialTheme.typography.bodySmall)
                     ProviderChoices(ImageGenProvider.entries, img.provider, { it.labelZh }) { target ->
                         setup.dismissResult()
                         setup.closeModels()

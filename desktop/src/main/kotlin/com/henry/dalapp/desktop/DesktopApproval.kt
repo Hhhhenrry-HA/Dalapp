@@ -71,8 +71,49 @@ internal class DesktopApproval(private val run: HostRun, private val home: Deskt
         return out.component()
     }
 
+    /** The short invitation never substitutes for reviewing the actual request and its prepared target. */
+    fun card(ink: Ink, device: String, review: (decline: Boolean) -> Unit): JComponent {
+        val args = call.argumentsJson.fields()
+        val preview = run.preview.fields()
+        val target = args?.let { fileApprovalPreview(call.name, it, preview) }?.changes?.firstOrNull()?.path
+            ?: call.workspace?.name ?: run.taskTitle.ifBlank { action }
+        val info = button(target) { review(false) }.apply {
+            horizontalAlignment = SwingConstants.LEFT; font = face(14, true); iconTextGap = 8
+            border = BorderFactory.createEmptyBorder(3, 1, 3, 1)
+            icon = LineIcon(if (call.name == ToolNames.SHELL) Glyph.TERM else Glyph.FILE, 17)
+            describe("查看完整请求 · $target")
+        }
+        val actions = row(button("拒绝") { review(true) }, button("查看并确认") { review(false) }.apply {
+            putClientProperty("tone", "accent"); radius = 17
+            border = BorderFactory.createEmptyBorder(7, 15, 7, 15)
+        })
+        val destination = panel().apply {
+            add(info); add(label("$device · $action", 13, muted = true).apply {
+                border = BorderFactory.createEmptyBorder(2, 25, 2, 0)
+            }, java.awt.BorderLayout.SOUTH)
+        }
+        return object : JPanel(null) {
+            init {
+                isOpaque = false; add(destination); add(actions)
+                border = BorderFactory.createMatteBorder(1, 0, 0, 0, ink.line)
+            }
+            override fun getPreferredSize() = Dimension(1, if (width in 1..399) 112 else 86)
+            override fun setBounds(x: Int, y: Int, width: Int, height: Int) {
+                val wraps = (this.width in 1..399) != (width in 1..399)
+                super.setBounds(x, y, width, height)
+                if (wraps) parent?.revalidate()
+            }
+            override fun doLayout() {
+                val narrow = width < 400
+                val w = actions.preferredSize.width
+                destination.setBounds(6, 12, (width - if (narrow) 12 else w + 20).coerceAtLeast(1), 52)
+                actions.setBounds(width - w, if (narrow) 65 else 20, w, 38)
+            }
+        }
+    }
+
     /** Null when the user postpones. A decline carries the optional note for the assistant. */
-    fun review(parent: JComponent, owner: String, ink: Ink): ApprovalDecision? {
+    fun review(parent: JComponent, owner: String, ink: Ink, decline: Boolean): ApprovalDecision? {
         fun page(value: String) = scroll(JTextArea(value).apply {
             isEditable = false; lineWrap = true; wrapStyleWord = true; font = face(); caretPosition = 0
             border = BorderFactory.createEmptyBorder(10, 12, 10, 12)
@@ -99,12 +140,20 @@ internal class DesktopApproval(private val run: HostRun, private val home: Deskt
                 add(scroll(note))
             }, java.awt.BorderLayout.SOUTH)
         }
-        val choices = arrayOf("允许一次", "拒绝", "稍后")
-        return when (JOptionPane.showOptionDialog(parent, request, "${home.device} · $action", JOptionPane.DEFAULT_OPTION,
-            JOptionPane.PLAIN_MESSAGE, null, choices, choices.last())) {
-            0 -> ApprovalDecision(true)
-            1 -> ApprovalDecision(false, ApprovalDecision.cleanNote(note.text).orEmpty())
-            else -> null
+        val sheet = DesktopSheet(parent, "${home.device} · $action", ink, parent.width.coerceIn(460, 808))
+        var result: ApprovalDecision? = null
+        fun answer(approved: Boolean) {
+            result = if (approved) ApprovalDecision(true) else ApprovalDecision(false, ApprovalDecision.cleanNote(note.text).orEmpty())
+            sheet.close()
         }
+        sheet.add(request, (SwingUtilities.getWindowAncestor(parent).height - 220).coerceIn(240, 530))
+        sheet.gap()
+        val actions = panel(java.awt.FlowLayout(java.awt.FlowLayout.RIGHT, 6, 0))
+        actions.add(button("稍后") { sheet.close() })
+        actions.add(button("拒绝") { answer(false) }.apply { if (decline) putClientProperty("tone", "accent"); radius = 17 })
+        if (!decline) actions.add(button("允许一次") { answer(true) }.apply { putClientProperty("tone", "accent"); radius = 17 })
+        sheet.add(actions, 38)
+        sheet.show(if (decline) note else null)
+        return result
     }
 }

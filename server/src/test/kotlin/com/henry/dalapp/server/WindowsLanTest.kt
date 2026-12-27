@@ -28,11 +28,11 @@ class WindowsLanTest {
     private val model = ProviderModel(id = "model", modelId = "test")
     private val provider = ProviderProfile(id = "provider", name = "Fixture", apiKey = "dummy", models = listOf(model))
 
-    private suspend fun host(root: Path, block: suspend (ServerEngine) -> Unit) {
+    private suspend fun host(root: Path, selected: () -> String? = { address }, block: suspend (ServerEngine) -> Unit) {
         val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         ServerStore(root).use { store ->
             val enumerated = CompletableDeferred<Unit>()
-            val lan = WindowsLan(root, { enumerated.complete(Unit); mapOf(address to loopback) }, { now })
+            val lan = WindowsLan(root, { enumerated.complete(Unit); selected()?.let { it to loopback } }, { now })
             val engine = ServerEngine(store, scope, object : LlmAdapter {
                 override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit) = error("No model calls")
                 override suspend fun fetchModels(preset: ModelPreset) = emptyList<String>()
@@ -112,6 +112,54 @@ class WindowsLanTest {
                 assertEquals(assistant, client.send(request.copy(action = "list")).assistants.single().id)
             }
             assertEquals(assistant, restarted.request(HostRequest("list", invite.serverId), HostPeer.LOCAL_WINDOWS_USER).assistants.single().id)
+        }
+    }
+
+    @Test(timeout = 40_000) fun `losing the selected address retires the code before a new one can be issued`() = runBlocking {
+        assumeTrue(windowsHost)
+        val root = privateDirectory(folder.root.toPath().toRealPath().resolve("switch"))
+        val selected = java.util.concurrent.atomic.AtomicReference<String?>(address)
+        host(root, selected::get) { engine ->
+            val old = engine.issue()
+            val next = "10.0.0.35"
+            selected.set(next)
+            // Simulate a request on an already accepted connection, before the next window poll.
+            assertEquals("PAIR_CODE", engine.request(old.pair(token), HostPeer.LAN_PHONE).error)
+            val stale = engine.page(address)
+            assertEquals(listOf(next), stale.addresses)
+            assertNull(stale.invite)
+            val replacement = LanInvite.parse(checkNotNull(engine.page(next).invite))
+            assertEquals(next, replacement.address)
+            assertEquals(old.fingerprint, replacement.fingerprint)
+            assertNotEquals(old.code, replacement.code)
+            selected.set(null)
+            assertTrue(engine.page().addresses.isEmpty())
+            selected.set(address)
+            assertNull(engine.page().invite)
+            val restored = engine.issue()
+            assertEquals("PAIR_CODE", exchange(restored, replacement.pair(token)).error)
+            assertTrue(exchange(restored, restored.pair(token)).ok)
+        }
+    }
+
+    @Test(timeout = 40_000) fun `unpair retires the live manager and waits for a fresh local scan without restarting`() = runBlocking {
+        assumeTrue(windowsHost)
+        val root = privateDirectory(folder.root.toPath().toRealPath().resolve("unpair"))
+        host(root) { engine ->
+            val original = engine.issue()
+            phone(original).use { client ->
+                assertEquals(engine.serverId, client.send(HostRequest("ping")).serverId)
+                assertTrue(client.send(original.pair(token)).ok)
+                assertTrue(client.send(HostRequest(HOST_UNPAIR, engine.serverId, token)).ok)
+                assertEquals("AUTH", client.send(HostRequest("list", engine.serverId, token)).error)
+            }
+            val waiting = engine.page()
+            assertFalse(waiting.paired)
+            assertNull(waiting.invite)
+            val fresh = engine.issue()
+            assertEquals("PAIR_CODE", exchange(fresh, original.pair(token)).error)
+            assertTrue(exchange(fresh, fresh.pair(UUID.randomUUID().toString())).ok)
+            assertTrue(engine.page().paired)
         }
     }
 

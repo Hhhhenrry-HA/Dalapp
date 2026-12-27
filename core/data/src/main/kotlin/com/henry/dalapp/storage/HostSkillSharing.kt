@@ -10,3 +10,5 @@ fun hostSkillKey(id: String) = "$SKILL_GRANT_PREFIX$id"
 fun hostSkillId(key: String): String? = key.takeIf { it.startsWith(SKILL_GRANT_PREFIX) }?.removePrefix(SKILL_GRANT_PREFIX)
 internal fun hostSkillPayload(skill: SkillDocument) = HostWire.json.encodeToString(skill)
 fun hostSkillDigest(skill: SkillDocument) = contentDigest(hostSkillPayload(skill))
+
+internal fun Pairing.blocksSkillReplacement(id: String) = !unified && extensions[hostSkillKey(id)]?.shared == true

@@ -32,6 +32,8 @@ import com.henry.dalapp.agent.SkillDocument
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostProject
 import com.henry.dalapp.host.HOST_COMPACTION_POLICY
+import com.henry.dalapp.host.HOST_DEFAULT_MODEL
+import com.henry.dalapp.host.HostDefaultModel
 import com.henry.dalapp.host.HostCompaction
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.host.HostRun
@@ -60,7 +62,8 @@ private const val CLIENT_LOGIN_SCHEMA = 12
 private const val SCHEMA = 13
 private const val GROUP_COMPACTION_ANCHOR = "group-compaction-anchor:"
 internal const val GLOBAL_POLICY = "global"
-private fun isVaultRecord(kind: String) = kind == "sync" || kind == "mcp" || kind == "service" || kind == HOST_COMPACTION_POLICY
+private fun isVaultRecord(kind: String) = kind == "sync" || kind == "mcp" || kind == "service" ||
+    kind == HOST_COMPACTION_POLICY || kind == HOST_DEFAULT_MODEL
 
 private const val VAULT_CHECK = "provider vault ready"
 private const val APPLICATION_ID = 0x44414c50 // DALP
@@ -76,6 +79,7 @@ internal data class ServerConfig(
     val mcps: Map<String, Revision<McpServerConfig>>,
     val services: Map<String, Revision<HostService>>,
     val policy: Revision<HostCompaction>,
+    val defaultModel: Revision<HostDefaultModel>,
 ) {
     override fun toString() = "ServerConfig($serverId)"
 
@@ -398,7 +402,8 @@ internal class ServerStore(val root: Path) : AutoCloseable {
         val token = row.getString("token").let { if (it.isEmpty()) "" else vault.open(providerVaultAad("pair", serverId), it) }
         ServerConfig(row.getString("id"), token, row.getString("user"), row.getLong("user_revision"),
             revisions("sync"), revisions("skill"), revisions("mcp"), revisions("service"),
-            revisions<HostCompaction>(HOST_COMPACTION_POLICY)[GLOBAL_POLICY] ?: Revision(0, null))
+            revisions<HostCompaction>(HOST_COMPACTION_POLICY)[GLOBAL_POLICY] ?: Revision(0, null),
+            revisions<HostDefaultModel>(HOST_DEFAULT_MODEL)[GLOBAL_POLICY] ?: Revision(0, null))
     }.single().also { check(validUuid(it.serverId) && (it.token.isEmpty() || validUuid(it.token))) }
 
     private inline fun <reified T : Any> revisions(kind: String) = db.query(
@@ -421,6 +426,15 @@ internal class ServerStore(val root: Path) : AutoCloseable {
         vault.checkKeyFile()
         db.change("UPDATE device SET token=? WHERE singleton=1 AND token=''", vault.seal(providerVaultAad("pair", serverId), token))
     }
+    /** Preserve the computer's assistants, conversations and local project permissions. A new
+     * pairing starts its own revision space and cannot inherit a phone assistant's file access. */
+    fun unpair() = transaction {
+        update("DELETE FROM sharing")
+        update("UPDATE projects SET revision=revision+1 WHERE id IN (SELECT project FROM project_phone_grants)")
+        update("DELETE FROM project_phone_grants")
+        change("UPDATE device SET token='',user='',user_revision=0 WHERE singleton=1 AND token<>''")
+    }
+
     @Synchronized fun user(text: String, revision: Long) = db.change(
         "UPDATE device SET user=?,user_revision=? WHERE singleton=1 AND user_revision<?", text, revision, revision)
 

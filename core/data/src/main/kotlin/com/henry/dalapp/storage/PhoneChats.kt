@@ -73,6 +73,9 @@ internal class PhoneChats(private val repo: DalappRepository, private val turns:
             val id = owner.resolvePreset(presets, settings.defaultPresetId)?.id ?: return null
             return presets.singleOrNull { it.id == id }?.takeIf { it.model.isNotBlank() }
         }
+        val selectable get() = presets.groupBy { it.id }.values.mapNotNull { matches ->
+            matches.singleOrNull()?.takeIf { it.id.isNotBlank() && it.model.isNotBlank() }
+        }
         fun display(preset: ModelPreset): DesktopModel {
             val summary = settings.summaryPreset(preset, profiles)
             val key = contentDigest(incarnation + HostWire.json.encodeToString(preset) + HostWire.json.encodeToString(summary) +
@@ -87,30 +90,36 @@ internal class PhoneChats(private val repo: DalappRepository, private val turns:
         return HostAssistant(record.id, record.title, model, record.approvalMode, active = run, revision = record.updatedAt)
     }
 
-    private suspend fun roster(grant: ClientGrant, request: HostRequest): HostReply {
+    private suspend fun roster(grant: PhoneLease, request: HostRequest): HostReply {
         val chat = catalog()
-        val allowed = repo.observeConversations().first().filter { it.id in grant.assistants }.sortedBy { it.id }
+        val allowed = repo.observeConversations().first().filter { it.isAssistant && it.id in grant.assistants }.sortedBy { it.id }
         val previews = if (allowed.isEmpty()) emptyMap() else repo.observeChatPreviews().first()
         val owners = allowed.map { owner ->
-            val run = turns.live(owner.id, grant.id, false).first()?.run
+            val run = turns.live(owner.id, grant.client, false).first()?.run
             val preview = previews[owner.id]?.takeIf { it.kind == PreviewKind.TEXT }?.let {
                 ChatPreview(contentDigest(it.id), it.createdAt, it.text, it.kind, incoming = 0)
             }
             view(owner, grant.assistants.getValue(owner.id), run, chat).copy(preview = preview)
         }
-        val models = allowed.filter { grant.assistants.getValue(it.id).send }.mapNotNull { chat.selected(it) }
+        val models = if (grant.invitation == null) chat.selectable.map { preset ->
+            val provider = chat.profiles.singleOrNull { it.id == preset.providerProfileId }
+            chat.display(preset).copy(provider = provider?.effectiveName().orEmpty())
+        } else allowed.filter { grant.assistants.getValue(it.id).send }.mapNotNull { chat.selected(it) }
             .distinctBy { it.id }.map { chat.display(it) }
         val token = contentDigest(HostWire.json.encodeToString(owners))
         return HostReply(true, assistants = if (token == request.changeToken) emptyList() else owners,
             desktopServices = DesktopServices(models, null, null, emptyList(), 0, 0), changeToken = token,
-            clientGrant = grant.copy(assistants = grant.assistants.filterKeys { id -> owners.any { it.id == id } }))
+            clientGrant = grant.invitation?.copy(assistants = grant.assistants.filterKeys { id -> owners.any { it.id == id } }))
     }
 
-    private suspend fun chat(grant: ClientGrant, request: HostRequest, history: PhoneHistory): HostReply {
+    private suspend fun chat(grant: PhoneLease, request: HostRequest, history: PhoneHistory): HostReply {
         val owner = request.assistantId
         val rights = grant.assistants.getValue(owner)
-        val snapshots = combine(repo.observeMessages(owner).map { phoneRows(it) }, turns.live(owner, grant.id, rights.approve)) { rows, progress ->
-            val record = repo.getConversation(owner)?.takeIf { it.isAssistant } ?: return@combine HostReply(false, "NOT_FOUND")
+        val profile = repo.observeConversations().map { friends -> friends.singleOrNull { it.isAssistant && it.id == owner } }
+            .distinctUntilChanged()
+        val snapshots = combine(repo.observeMessages(owner).map { phoneRows(it) }, turns.live(owner, grant.client, rights.approve),
+            profile) { rows, progress, record ->
+            if (record == null) return@combine HostReply(false, "NOT_FOUND")
             history.page(request, view(record, rights, progress?.run), rows, progress?.draft)
         }
         val wait = request.waitMillis
@@ -124,17 +133,38 @@ internal class PhoneChats(private val repo: DalappRepository, private val turns:
         } ?: latest ?: snapshots.first()
     }
 
+    suspend fun select(lease: PhoneLease, request: HostRequest, generation: com.henry.dalapp.session.GenerationState): HostReply {
+        if (lease.invitation != null || request.action != HOST_SELECT_MODEL) return HostReply(false, "FORBIDDEN")
+        val id = request.assistantId
+        val release = generation.tryAcquireChatOperation(id) ?: return HostReply(false, "BUSY")
+        try {
+            val owner = repo.getConversation(id)?.takeIf { it.isAssistant } ?: return HostReply(false, "NOT_FOUND")
+            val catalog = catalog()
+            val preset = catalog.selectable.singleOrNull { it.id == request.modelId } ?: return HostReply(false, "MODEL_UNAVAILABLE")
+            if (owner.updatedAt + 1 != request.revision || catalog.display(preset).grant != request.modelGrant)
+                return HostReply(false, "STALE")
+            return lease.admit {
+                if (!repo.selectAssistantModel(owner, preset)) return@admit HostReply(false, "STALE")
+                val saved = repo.getConversation(id)?.takeIf {
+                    it.isAssistant && it.id == owner.id && it.updatedAt > owner.updatedAt && it.presetId == preset.id
+                }
+                    ?: return@admit HostReply(false, "STALE")
+                HostReply(true, assistants = listOf(view(saved, lease.assistants.getValue(id), null, catalog)))
+            }
+        } finally { release() }
+    }
+
     suspend fun request(lease: PhoneLease, request: HostRequest): HostReply {
-        val grant = lease.grant
+        val grant = lease
         if (request.action == "list") return roster(grant, request)
         val owner = request.assistantId
         val history = histories.computeIfAbsent(owner) { PhoneHistory() }
         if (request.action == "chat") return chat(grant, request, history)
         if (request.runId.length != 36 || runCatching { UUID.fromString(request.runId).toString() }.getOrNull() != request.runId)
             return HostReply(false, "INVALID")
-        if (request.action == "stop" || request.action == "approve") return lease.admit { turns.control(grant.id, request) }
+        if (request.action == "stop" || request.action == "approve") return lease.admit { turns.control(grant.client, request) }
         if (request.action != "send" && request.action != "run") return HostReply(false, "FORBIDDEN")
-        val id = phoneQuestionId(grant.id, owner, request.runId)
+        val id = phoneQuestionId(grant.client, owner, request.runId)
         val question = repo.phoneReceipt(owner, id)
         if (question != null) {
             if (request.action == "send" && question != request.text.trim()) return HostReply(false, "STALE")
@@ -142,7 +172,7 @@ internal class PhoneChats(private val repo: DalappRepository, private val turns:
             return HostReply(true, run = HostRun(request.runId, "ACCEPTED"))
         }
         if (request.action == "run") {
-            val live = turns.live(owner, grant.id, false).first()?.run?.takeIf { it.id == request.runId }
+            val live = turns.live(owner, grant.client, false).first()?.run?.takeIf { it.id == request.runId }
             return if (live == null) HostReply(false, "NOT_FOUND") else HostReply(true, run = live)
         }
         if (request.text.isBlank() || request.text.length > HostWire.MAX_CHAT_CHARS || request.attachments.isNotEmpty())
@@ -153,7 +183,7 @@ internal class PhoneChats(private val repo: DalappRepository, private val turns:
         if (request.modelId != preset.id || request.modelGrant != chat.display(preset).grant || request.compaction != null ||
             request.mode != assistant.approvalMode || request.revision != assistant.updatedAt ||
             request.history?.epoch != history.observe(phoneRows(repo.getMessages(owner)))) return HostReply(false, "STALE")
-        val incoming = PhoneQuestion(PhoneOrigin(grant.id, request.runId), assistant, chat.settings, chat.profiles, preset,
+        val incoming = PhoneQuestion(PhoneOrigin(grant.client, request.runId), assistant, chat.settings, chat.profiles, preset,
             AgentMessage(id = id, role = MessageRole.USER, content = request.text.trim()), lease, repo)
         return turns.send(incoming)
     }

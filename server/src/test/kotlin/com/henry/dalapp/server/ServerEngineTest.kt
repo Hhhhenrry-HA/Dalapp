@@ -16,6 +16,9 @@ import com.henry.dalapp.host.HostPhoneEdit
 import com.henry.dalapp.host.PhoneProposal
 import com.henry.dalapp.host.phoneProposal
 import com.henry.dalapp.host.HostModelGrant
+import com.henry.dalapp.host.HostDefaultModel
+import com.henry.dalapp.host.HOST_DEFAULT_MODEL
+import com.henry.dalapp.host.selectModelRequest
 import com.henry.dalapp.host.HostCompaction
 import com.henry.dalapp.host.HOST_COMPACTION_POLICY
 import com.henry.dalapp.host.LOCAL_SHUTDOWN
@@ -101,6 +104,76 @@ class ServerEngineTest {
         assertEquals(1, calls.get())
     }
 
+    @Test fun `name only creation uses only a confirmed default and never rebinds on retry`() = runTest {
+        val store = open()
+        val adapter = fake { error("No model call during setup") }
+        val engine = ServerEngine(store, backgroundScope, adapter)
+        val base = setup(engine).copy(modelGrant = null)
+        val create = base.copy(action = "create", assistantId = uuid(), name = "Friend")
+        val unbound = engine.request(create).assistants.single()
+        assertTrue(unbound.modelId.isEmpty())
+        assertTrue(engine.request(create.copy(action = "chat")).messages.isEmpty())
+        assertEquals("MODEL_UNAVAILABLE", engine.request(create.copy(action = "send", runId = uuid(), text = "not sent")).error)
+        val other = model.copy(id = "other", modelId = "other-model")
+        val models = base.copy(action = "sync", itemId = provider.id, revision = 2,
+            provider = provider.copy(models = listOf(model, other)))
+        assertTrue(engine.request(models).ok)
+        val choice = HostDefaultModel(other.id, HostModelGrant(provider.id, 2))
+        val sync = base.copy(action = HOST_DEFAULT_MODEL, revision = 1, defaultModel = choice)
+        assertEquals("AUTH", engine.request(sync.copy(token = ""), HostPeer.LOCAL_WINDOWS_USER).error)
+        assertEquals("INVALID", engine.request(sync.copy(defaultModel = choice.copy(grant = null))).error)
+        assertTrue(engine.request(sync).ok)
+        assertTrue(engine.request(sync).ok)
+        assertEquals("STALE", engine.request(sync.copy(defaultModel = HostDefaultModel())).error)
+        assertEquals(unbound, engine.request(create).assistants.single())
+        val reopened = ServerEngine(store, backgroundScope, adapter)
+        val localCreate = create.copy(token = "", assistantId = uuid())
+        val chosen = reopened.request(localCreate, HostPeer.LOCAL_WINDOWS_USER).assistants.single()
+        assertEquals(other.id, chosen.modelId)
+        val ambiguous = provider.copy(id = "different", models = listOf(other))
+        val duplicate = models.copy(itemId = ambiguous.id, provider = ambiguous, revision = 1)
+        assertTrue(reopened.request(duplicate).ok)
+        assertTrue(reopened.request(create.copy(assistantId = uuid())).assistants.single().modelId.isEmpty())
+        assertTrue(reopened.request(duplicate.copy(provider = null, revision = 2)).ok)
+        assertTrue(reopened.request(models.copy(revision = 3)).ok)
+        assertTrue(reopened.request(create.copy(assistantId = uuid())).assistants.single().modelId.isEmpty())
+        assertEquals(chosen, reopened.request(localCreate, HostPeer.LOCAL_WINDOWS_USER).assistants.single())
+        assertTrue(reopened.request(sync.copy(revision = 2, defaultModel = HostDefaultModel())).ok)
+        assertEquals(HostDefaultModel(), store.config().defaultModel.item)
+        assertTrue(store.activeRuns().isEmpty())
+    }
+
+    @Test fun `phone and local window select one friend model with exact revision and current grant without sending`() = runTest {
+        val store = open()
+        val engine = ServerEngine(store, backgroundScope, fake { error("No model call on selection") })
+        val phone = setup(engine).copy(modelGrant = null)
+        val other = model.copy(id = "other", modelId = "other-model")
+        assertTrue(engine.request(phone.copy(action = "sync", itemId = provider.id, revision = 2,
+            provider = provider.copy(models = listOf(model, other)))).ok)
+        val create = phone.copy(action = "create", assistantId = uuid(), name = "Private", mode = ApprovalMode.AUTO,
+            identity = "identity", soul = "soul")
+        val owner = engine.request(create).assistants.single()
+        val grant = HostModelGrant(provider.id, 2)
+        val select = owner.selectModelRequest(other.id, grant).copy(serverId = engine.serverId)
+        suspend fun local(request: HostRequest) = engine.request(request, HostPeer.LOCAL_WINDOWS_USER)
+        assertEquals("AUTH", local(select.copy(serverId = uuid())).error)
+        assertEquals("STALE", local(select.copy(modelGrant = null)).error)
+        assertEquals("STALE", local(select.copy(modelGrant = grant.copy(revision = 1))).error)
+        assertEquals("STALE", local(select.copy(revision = select.revision + 1)).error)
+        assertEquals("STALE", engine.request(create.copy(action = "update", revision = 1, modelId = other.id)).error)
+        val selected = local(select).assistants.single()
+        assertEquals(owner.copy(modelId = other.id, revision = 1), selected)
+        val chat = phone.copy(action = "chat", assistantId = owner.id)
+        assertEquals(selected, engine.request(chat).assistants.single())
+        assertEquals("STALE", engine.request(select.copy(token = token, modelId = model.id)).error)
+        val back = selected.selectModelRequest(model.id, grant).copy(serverId = engine.serverId, token = token)
+        assertEquals(owner.copy(modelId = model.id, revision = 2), engine.request(back).assistants.single())
+        val fromWindow = local(chat.copy(token = ""))
+        assertEquals(model.id, fromWindow.assistants.single().modelId)
+        assertTrue(fromWindow.messages.isEmpty())
+        assertTrue(store.activeRuns().isEmpty())
+    }
+
     @Test fun `desktop weekly report upload decision delivery and phone revision use one private transcript`() = runTest {
         val store = open()
         val bytes = "source record".encodeToByteArray()
@@ -147,7 +220,9 @@ class ServerEngineTest {
         assertEquals("BUSY", engine.request(mobile.copy(runId = uuid())).error)
         val chat = base.copy(action = "chat")
         val decision = first.copy(action = "approve", text = "", approvalId = pending.approvalId, approved = true)
-        assertEquals(pending.approvalId, local(chat).assistants.single().active?.approvalId)
+        val waiting = local(chat).assistants.single()
+        assertEquals(pending.approvalId, waiting.active?.approvalId)
+        assertEquals("BUSY", local(waiting.selectModelRequest(target.id, target.grant).copy(serverId = engine.serverId)).error)
         assertTrue(local(decision).ok)
         assertEquals("STALE", engine.request(decision.copy(token = token, approved = false)).error)
         awaitRun(engine, mobile, "SUCCEEDED")

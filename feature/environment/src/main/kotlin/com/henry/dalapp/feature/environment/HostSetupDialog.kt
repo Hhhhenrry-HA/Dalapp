@@ -28,7 +28,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.env.BackendInstallStep
 import com.henry.dalapp.env.DalappHostBlocker
 import com.henry.dalapp.env.DalappHostInspection
@@ -55,7 +54,6 @@ fun HostSetupDialog(
     onChooseAnotherServer: (() -> Unit)? = null,
 ) {
     val devices by fleet.devices.collectAsStateWithLifecycle()
-    val profiles by fleet.profiles.collectAsStateWithLifecycle()
     val storageFailed by fleet.storageFailed.collectAsStateWithLifecycle()
     val storageReady by fleet.storageReady.collectAsStateWithLifecycle()
     if (!storageReady) {
@@ -85,7 +83,6 @@ fun HostSetupDialog(
                 fleet = fleet,
                 sshConfig = config,
                 device = device,
-                profiles = profiles,
                 onDismiss = onDismiss,
                 onCreateHosted = onCreateHosted,
                 onOpenProviders = onOpenProviders,
@@ -97,13 +94,11 @@ fun HostSetupDialog(
             else -> EnrollmentDialog(
                 fleet = fleet,
                 config = config,
-                profiles = profiles,
                 paired = device?.paired == true,
                 onStarted = { setupStarted = true },
                 onInspected = { if (it.ready) mustInspect = false },
                 onDismiss = onDismiss,
                 onCreateHosted = onCreateHosted,
-                onOpenProviders = onOpenProviders,
                 onManage = { managing = true; setupStarted = false },
                 assistance = assistance,
                 onEditConnection = onEditConnection,
@@ -117,13 +112,11 @@ fun HostSetupDialog(
 private fun EnrollmentDialog(
     fleet: HostFleet,
     config: SshEnvironmentConfig,
-    profiles: List<ProviderProfile>,
     paired: Boolean,
     onStarted: () -> Unit,
     onInspected: (DalappHostInspection) -> Unit,
     onDismiss: () -> Unit,
     onCreateHosted: (String) -> Unit,
-    onOpenProviders: () -> Unit,
     onManage: () -> Unit,
     assistance: HostSetupAssistance?,
     onEditConnection: (() -> Unit)?,
@@ -143,11 +136,11 @@ private fun EnrollmentDialog(
     var confirmFix by remember { mutableStateOf(false) }
     var stuck by remember { mutableStateOf<HostPreparationStuck?>(null) }
     var choosingAssistant by remember { mutableStateOf(false) }
-    val usableProfiles = profiles.filter { it.models.isNotEmpty() }
     val result = inspection
     val device = devices[config.id]
     val needsRecovery = result?.blockers?.contains(DalappHostBlocker.DEPLOYMENT_PENDING) == true
-    val ready = enrollmentReturned && device?.paired == true && device.online && device.models(profiles).isNotEmpty()
+    val ready = enrollmentReturned && device?.hasCurrentRoster == true && device.unified && device.removal == null &&
+        !device.needsUpgrade && !device.pendingConfig && !device.syncFailed && !device.memorySyncFailed
     val incompatible = device?.paired == true && device.needsUpgrade && (enrollmentReturned || result?.running == true)
     val insufficientSpace = result != null && !result.installed &&
         hasInsufficientInstallSpace(result.availableBytes, neededBytes)
@@ -181,7 +174,10 @@ private fun EnrollmentDialog(
             } catch (_: HostAlreadyPaired) {
                 notice = R.string.host_already_paired
             } catch (_: Exception) {
-                notice = onFailure
+                if (busy == R.string.host_syncing && fleet.devices.value[config.id]?.paired == true) {
+                    // Pairing is committed. A failed delivery resumes from management, never by reinstalling.
+                    enrollmentReturned = true
+                } else notice = onFailure
             } finally {
                 busy = null
             }
@@ -261,7 +257,7 @@ private fun EnrollmentDialog(
                     incompatible -> HostMessage(R.string.host_setup_needs_upgrade)
                     enrollmentReturned -> HostMessage(R.string.host_setup_waiting_sync)
                     result != null -> {
-                        HostInspectionSummary(result)
+                        if (!canEnroll) HostInspectionSummary(result)
                         if (insufficientSpace) HostMessage(R.string.host_space_insufficient, error = true)
                         if (needsDifferentServer(result.blockers) && onChooseAnotherServer != null) {
                             HostDialogButton(R.string.host_choose_other_server, onChooseAnotherServer, enabled = busy == null)
@@ -283,11 +279,13 @@ private fun EnrollmentDialog(
                         if (result.installed && !result.running) HostMessage(R.string.host_installed_not_running, error = true)
                         if (canEnroll) {
                             HostMessage(if (result.installed) R.string.host_pair_scope else R.string.host_install_scope)
-                            if (usableProfiles.isEmpty()) {
-                                HostMessage(R.string.host_services_empty)
-                                HostDialogButton(R.string.host_open_providers, onOpenProviders, enabled = busy == null)
-                            } else {
-                                HostMessage(R.string.host_install_key_destination, profiles.filter { device?.grants?.get(it.id)?.shared != false }.joinToString("、") { it.effectiveName() })
+                            when {
+                                device?.removal != null -> HostMessage(R.string.host_removing)
+                                device?.paired == true && !device.unified -> {
+                                    HostMessage(R.string.host_unify_scope, config.name)
+                                    HostMessage(R.string.host_unified_scope)
+                                }
+                                device?.paired != true -> HostMessage(R.string.host_unified_scope)
                             }
                         }
                     }
@@ -314,7 +312,7 @@ private fun EnrollmentDialog(
                     enrollmentReturned -> HostDialogButton(R.string.host_manage, onManage)
                     needsRecovery -> HostDialogButton(R.string.host_recover, { confirmRecovery = true })
                     !canEnroll || notice != null -> HostDialogButton(R.string.host_check_again, { inspect(fingerprint) })
-                    usableProfiles.isNotEmpty() && result != null -> HostDialogButton(
+                    result != null -> HostDialogButton(
                         if (result.installed) R.string.host_confirm_pair else R.string.host_confirm_install,
                         {
                             run(R.string.host_enrolling, R.string.host_enroll_failed) {

@@ -88,7 +88,7 @@
     <string name="tool_update_profile">修改资料与人设</string>
     <string name="tool_profile_confirm">请核对每项修改。保存后，新设定从下一轮起会随对话发给所选模型。</string>
     <string name="tool_profile_save_changes">保存更改</string>
-    <string name="tool_profile_shared">“我的资料”由手机上的好友共用，也会同步到你已授权的设备。</string>
+    <string name="tool_profile_shared">“我的资料”由好友共用，也会同步到已开启自动同步的设备。</string>
     <string name="tool_profile_before">修改前</string>
     <string name="tool_profile_after">修改后</string>
     <string name="tool_profile_empty">未填写</string>

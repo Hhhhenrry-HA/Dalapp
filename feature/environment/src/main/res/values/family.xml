@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="family_title">家庭互联</string>
+    <string name="family_title">受邀访问</string>
     <string name="family_back">返回</string>
     <string name="family_add">连接其他设备</string>
     <string name="family_cancel">取消</string>
-    <string name="family_intro">在这台手机上和其他设备的好友聊天。好友和聊天记录仍留在原设备上。</string>
+    <string name="family_intro">这里只接收其他设备的邀请。自己的电脑和服务器配对后，好友会直接出现在消息列表。</string>
     <string name="family_empty">还没有连接。请在管理手机的设备管理里创建邀请，再到这里粘贴。</string>
     <string name="family_loading">正在读取保存的连接…</string>
     <string name="family_load_failed">没能读取保存的连接，请重试。</string>

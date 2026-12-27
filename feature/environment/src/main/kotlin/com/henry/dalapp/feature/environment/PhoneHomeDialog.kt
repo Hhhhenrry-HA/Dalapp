@@ -1,15 +1,21 @@
 package com.henry.dalapp.feature.environment
 
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.Inet4Address
 
 @Composable
 internal fun PhoneHomeDialog(viewModel: PhoneHomeViewModel, onDismiss: () -> Unit) {
@@ -23,57 +29,81 @@ internal fun PhoneHomeDialog(viewModel: PhoneHomeViewModel, onDismiss: () -> Uni
     val label = stringResource(R.string.phone_home_title)
     if (directory) {
         ClientReviewDialog(label, assistants, endpoint, hasCurrentRoster = true, files = false,
-            networkAvailable = true, onDismiss = { directory = false }, manage = home::manage)
+            networkAvailable = endpoint != null, onDismiss = { directory = false }, manage = home::manage)
         return
     }
-    var lookup by remember(endpoint) { mutableIntStateOf(0) }
-    var addresses by remember(endpoint) { mutableStateOf<List<String>?>(null) }
-    var selected by remember(endpoint) { mutableStateOf<String?>(null) }
-    var lookupFailed by remember(endpoint) { mutableStateOf(false) }
-    LaunchedEffect(lookup) {
-        if (lookup == 0) return@LaunchedEffect
-        addresses = null
-        lookupFailed = false
-        try { addresses = home.addresses() }
-        catch (e: CancellationException) { throw e }
-        catch (_: Exception) { lookupFailed = true }
-    }
+    val context = LocalContext.current
+    var opening by remember(endpoint) { mutableStateOf(false) }
+    var lookupError by remember(endpoint) { mutableStateOf<Int?>(null) }
+    val pending = busy || opening
     AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = { if (!pending) onDismiss() },
         title = { Text(label) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (error || lookupFailed) HostMessage(R.string.phone_home_operation_failed, error = true)
-                val active = endpoint
-                if (active == null) {
-                    if (failed) HostMessage(R.string.phone_home_failed, error = true)
-                    HostMessage(R.string.phone_home_default_closed)
-                    HostMessage(R.string.phone_home_privacy)
-                    if (lookup > 0) {
-                        if (addresses == null && !lookupFailed) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        if (addresses?.isEmpty() == true) HostMessage(R.string.phone_home_no_address)
-                        if (!addresses.isNullOrEmpty()) HostMessage(R.string.phone_home_enable_notice)
-                        addresses.orEmpty().forEach { address ->
-                            TextButton(onClick = { selected = address }, enabled = !busy && selected == null) { Text(address) }
-                        }
+                HostMessage(R.string.phone_home_purpose)
+                if (pending) LinearProgressIndicator(Modifier.fillMaxWidth())
+                else {
+                    val issue = lookupError ?: when {
+                        error -> R.string.phone_home_operation_failed
+                        failed -> R.string.phone_home_failed
+                        else -> null
                     }
-                    HostDialogButton(if (lookup == 0) R.string.phone_home_enable else R.string.phone_home_find_addresses,
-                        { lookup++ }, enabled = !busy && selected == null)
-                } else {
-                    HostMessage(R.string.phone_home_running, active.address)
-                    HostMessage(R.string.phone_home_privacy)
-                    HostDialogButton(R.string.phone_home_stop, viewModel::close, enabled = !busy, danger = true)
+                    if (issue != null) HostMessage(issue, error = true)
                 }
-                HostDialogButton(R.string.host_clients, { directory = true }, enabled = !busy && selected == null)
+                if (endpoint == null) {
+                    HostMessage(R.string.phone_home_enable_notice)
+                    HostDialogButton(R.string.phone_home_enable, {
+                        lookupError = null
+                        opening = true
+                    }, enabled = !pending)
+                } else {
+                    HostMessage(R.string.phone_home_running, stringResource(R.string.host_clients),
+                        stringResource(R.string.host_client_new_invite))
+                    HostDialogButton(R.string.phone_home_stop, viewModel::close, enabled = !pending, danger = true)
+                }
+                HostMessage(R.string.phone_home_privacy)
+                // Existing grants remain revocable even when the listener is off.
+                HostDialogButton(R.string.host_clients, { directory = true }, enabled = !pending)
             }
         },
-        confirmButton = { HostDialogButton(R.string.host_close, onDismiss, enabled = !busy) },
+        confirmButton = { HostDialogButton(R.string.host_close, onDismiss, enabled = !pending) },
     )
-    selected?.let { address ->
-        if (deviceNetworkReady(address, lanDevice = true) { selected = null }) LaunchedEffect(address) {
-            selected = null
-            viewModel.open(address)
+    if (opening && deviceNetworkReady(stringResource(R.string.phone_home_network), lanDevice = true) { opening = false }) {
+        LaunchedEffect(home) {
+            // Resolve after the permission dialog: the user may have changed networks in Settings.
+            try {
+                val address = withContext(Dispatchers.IO) {
+                    val network = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
+                    network.invitationAddress(home.addresses())
+                }
+                if (address == null) lookupError = R.string.phone_home_no_address else viewModel.open(address)
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { lookupError = R.string.phone_home_operation_failed }
+            finally { opening = false }
         }
     }
+}
+
+// One explicit start, not a subscription: a later network change must never reopen a closed listener.
+@Suppress("DEPRECATION") // allNetworks includes local-only Wi-Fi when cellular or a VPN is the default.
+private fun ConnectivityManager.invitationAddress(available: List<String>): String? {
+    val primary = activeNetwork
+    return allNetworks.mapNotNull { network ->
+        val caps = getNetworkCapabilities(network) ?: return@mapNotNull null
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+            !(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
+            return@mapNotNull null
+        }
+        val link = getLinkProperties(network) ?: return@mapNotNull null
+        val address = link.linkAddresses.firstNotNullOfOrNull { local ->
+            (local.address as? Inet4Address)?.hostAddress?.takeIf { it in available }
+        } ?: return@mapNotNull null
+        val priority = when {
+            network == primary -> 0
+            link.routes.any { it.isDefaultRoute && it.destination.address is Inet4Address } -> 1
+            else -> 2 // No gateway or Internet validation is required for a local invitation.
+        }
+        priority to address
+    }.minByOrNull { it.first }?.second
 }

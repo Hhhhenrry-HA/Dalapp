@@ -18,7 +18,11 @@ internal object WindowsImageSmoke {
         check(windowsHost)
         val image = Path.of(args[0]).toRealPath()
         val launch = image.resolve("runtime/bin/javaw.exe")
-        val top = Files.createTempDirectory("dalapp-独立 验证-").toRealPath()
+        // The java launcher passes -D values through the ANSI code page. Keep a non-ASCII name with a space
+        // that this code page can carry (an installed host reads its paths from Windows, not its command line).
+        val ansi = java.nio.charset.Charset.forName(System.getProperty("sun.jnu.encoding")).newEncoder()
+        val prefix = "dalapp-" + (listOf("独立 验证", "vérifié isolé").firstOrNull(ansi::canEncode) ?: "isolated check") + "-"
+        val top = Files.createTempDirectory(prefix).toRealPath()
         val profile = Files.createDirectory(top.resolve("profile"))
         val data = WindowsEndpoint.dataPath(profile)
         val rpc = WindowsLocalHost(data)
@@ -83,7 +87,7 @@ internal object WindowsImageSmoke {
             } finally { stop(restarted) }
             println("Isolated image: bundled javaw, authenticated local IPC, duplicate writer refusal, restart, identity and update shutdown OK")
         } finally {
-            check(top.parent == Path.of(System.getProperty("java.io.tmpdir")).toRealPath() && top.fileName.toString().startsWith("dalapp-独立 验证-"))
+            check(top.parent == Path.of(System.getProperty("java.io.tmpdir")).toRealPath() && top.fileName.toString().startsWith(prefix))
             // On Windows a terminated process can signal just before the last mapped DLL is freed.
             val deadline = System.nanoTime() + SECONDS.toNanos(5)
             while (true) {

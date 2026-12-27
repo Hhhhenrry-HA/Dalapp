@@ -1133,7 +1133,8 @@ class ServerEngineTest {
         val before = engine.request(chat)
         val watch = chat.copy(after = before.lastSequence, changeToken = before.changeToken, waitMillis = HostWire.MAX_WAIT_MILLIS)
         withContext(Dispatchers.Default) {
-            withTimeout(5_000) {
+            // Runs a real shell command: a cold Windows runner needs seconds to start PowerShell.
+            withTimeout(60_000) {
                 val openRead = async(start = CoroutineStart.UNDISPATCHED) { engine.request(watch) }
                 assertFalse(openRead.isCompleted)
                 val decision = send.copy(action = "approve", text = "", approvalId = approval.approvalId, approved = true)

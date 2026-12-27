@@ -101,9 +101,10 @@ class WindowsShellTest {
         try {
             val tools = createWindowsCommandTools(WindowsShell(root), session).associateBy { it.definition.name }
             val args = buildJsonObject {
-                put("command", "${startChild()}\n[Console]::Write(('X' * 100000))\n[Console]::Error.Write(('Y' * 100000))\nStart-Sleep -Seconds 30")
-                put("timeout_ms", 5_000)
-                put("wait_ms", 10_000)
+                put("command", "${startChild()}\n[Console]::Write(('X' * 100000))\n[Console]::Error.Write(('Y' * 100000))\nStart-Sleep -Seconds 120")
+                // A cold runner needs seconds just to start Windows PowerShell before the first write.
+                put("timeout_ms", 20_000)
+                put("wait_ms", 40_000)
             }
             val result = tools.getValue(ToolNames.SHELL).execute(args).contentJson.body()
             assertEquals(result.toString(), JsonPrimitive("timed_out"), result["state"])
@@ -119,7 +120,7 @@ class WindowsShellTest {
 
     @Test fun `cancellation stops the child before the prepared command returns`() = runBlocking {
         val root = workspace()
-        val command = WindowsShell(root).prepareCommand("${startChild()}\nStart-Sleep -Seconds 30")
+        val command = WindowsShell(root).prepareCommand("${startChild()}\nStart-Sleep -Seconds 120")
         val running = launch { command.execute() }
         val pid = try { childPid(root) } finally { running.cancelAndJoin() }
         assertTrue(running.isCancelled)
@@ -133,7 +134,8 @@ class WindowsShellTest {
         try {
             val tools = createWindowsCommandTools(WindowsShell(root), session).associateBy { it.definition.name }
             val unrelated = tools.getValue(ToolNames.SHELL).execute(buildJsonObject {
-                put("command", "[Console]::Write('separate'); Start-Sleep -Seconds 30")
+                put("command", "[Console]::Write('separate'); Start-Sleep -Seconds 600")
+                put("timeout_ms", 600_000)
                 put("working_dir", "separate")
                 put("wait_ms", 0)
             }).contentJson.body().getValue("command_id")
@@ -164,14 +166,14 @@ class WindowsShellTest {
     private fun String.body() = Json.parseToJsonElement(this).jsonObject
 
     private fun isAlive(pid: Long): Boolean = ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
-    private suspend fun childPid(directory: Path): Long = withTimeout(8_000) {
+    private suspend fun childPid(directory: Path): Long = withTimeout(60_000) {
         val marker = directory.resolve("child-pid")
         while (!Files.exists(marker) || Files.size(marker) == 0L) delay(10)
         Files.readString(marker).trim().toLong()
     }
 
     private fun startChild(): String {
-        val sleep = Base64.getEncoder().encodeToString("Start-Sleep -Seconds 30".toByteArray(Charsets.UTF_16LE))
+        val sleep = Base64.getEncoder().encodeToString("Start-Sleep -Seconds 120".toByteArray(Charsets.UTF_16LE))
         return """
             ${'$'}exe = Join-Path ${'$'}PSHOME 'powershell.exe'
             ${'$'}child = Start-Process -FilePath ${'$'}exe -ArgumentList '-NoProfile -NonInteractive -EncodedCommand $sleep' -WindowStyle Hidden -PassThru

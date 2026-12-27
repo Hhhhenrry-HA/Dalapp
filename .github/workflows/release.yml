@@ -207,8 +207,18 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # The default TEMP is an 8.3 alias (RUNNER~1), which Dalapp rejects as an aliased path.
+      - name: Use a long temporary path
+        shell: pwsh
+        run: |
+          "TEMP=$env:RUNNER_TEMP", "TMP=$env:RUNNER_TEMP" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
       - name: Run Windows host and window tests
-        run: ./gradlew.bat :server:test :desktop:test --continue --stacktrace
+        shell: pwsh
+        run: |
+          . .github/scripts/windows-user-owner.ps1
+          ./gradlew.bat :server:test :desktop:test --continue --stacktrace
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Build and verify installer
         env:
@@ -216,6 +226,7 @@ jobs:
           TAG_NAME: ${{ needs.version.outputs.tag_name }}
         shell: pwsh
         run: |
+          . .github/scripts/windows-user-owner.ps1
           ./gradlew.bat :server:windowsInstallerTest "-PwindowsRuntimeHome=$env:RUNTIME_HOME" --stacktrace
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force dist | Out-Null

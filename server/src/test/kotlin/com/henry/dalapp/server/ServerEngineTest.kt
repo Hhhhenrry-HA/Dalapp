@@ -1141,7 +1141,9 @@ class ServerEngineTest {
                 assertEquals("RUNNING", engine.request(decision).run?.status)
                 val resumed = openRead.await()
                 assertEquals("RUNNING", resumed.assistants.single().active?.status)
-                val result = if (resumed.messages.isEmpty()) engine.request(watch.copy(changeToken = resumed.changeToken)) else resumed
+                // Live output may wake the chat again before the receipt lands; it must arrive before the next answer.
+                var result = resumed
+                while (result.messages.none { it.role == MessageRole.TOOL }) result = engine.request(watch.copy(changeToken = result.changeToken))
                 val receipt = result.messages.single { it.role == MessageRole.TOOL }
                 assertTrue(receipt.content.contains("approval_probe"))
                 assertEquals("STALE", engine.request(decision).error)

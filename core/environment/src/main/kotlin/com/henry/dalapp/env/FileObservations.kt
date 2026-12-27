@@ -85,7 +85,7 @@ internal class RunFiles(val space: FileSpace) {
     }
     private val partial = mutableMapOf<String, Coverage>()
 
-    suspend fun query(name: String, args: JsonObject): JsonObject {
+    suspend fun query(name: String, args: JsonObject, gitIgnore: Boolean = false): JsonObject {
         val explicit = name == ToolNames.READ || name == ToolNames.LS
         val metadata = mutableMapOf<String, FileEntry>()
         val hashes = mutableMapOf<String, String>()
@@ -97,7 +97,7 @@ internal class RunFiles(val space: FileSpace) {
                 for (item in entries) metadata[item.path] = item
             }
         }
-        val data = lookup(name, args, access) { entry, bytes, text ->
+        val data = lookup(name, args, access, gitIgnore) { entry, bytes, text ->
             val digest = bytes.fingerprint()
             if (explicit) {
                 readVersion = FileVersion(entry, digest)

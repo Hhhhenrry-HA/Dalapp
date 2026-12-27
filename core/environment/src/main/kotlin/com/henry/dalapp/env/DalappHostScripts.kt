@@ -285,5 +285,35 @@ internal object DalappHostScripts {
         systemctl --user daemon-reload
     """.trimIndent())
 
+    /**
+     * One line per relayed device in the login's ordinary authorized_keys, found by its marker.
+     * The key may only listen on its own VPS loopback port: no shell, PTY, agent or outbound forward.
+     */
+    fun authorizeRelay(serverId: String, publicKey: String, listenPort: Int): String {
+        require(UUID_PATTERN.matches(serverId) && ClientLoginKey.validPublicKey(publicKey) && listenPort in RelayRoute.RELAY_PORTS)
+        val line = "restrict,port-forwarding,permitlisten=\"127.0.0.1:$listenPort\",permitopen=\"127.0.0.1:1\"," +
+            "command=\"/bin/false\" ssh-ed25519 $publicKey dalapp-relay-$serverId"
+        return script(relayKeys(serverId) + "\nprintf '%s\\n' ${quote(line)} >> \"§tmp\"\nfinish_keys")
+    }
+
+    fun revokeRelay(serverId: String): String {
+        require(UUID_PATTERN.matches(serverId))
+        return script(relayKeys(serverId) + "\nfinish_keys")
+    }
+
+    private fun relayKeys(serverId: String) = """
+        umask 077
+        dir="§HOME/.ssh"
+        file="§dir/authorized_keys"
+        [ ! -L "§dir" ] && [ ! -L "§file" ] || exit 72
+        mkdir -p "§dir" && chmod 700 "§dir" || exit 72
+        [ -e "§file" ] || : > "§file" || exit 72
+        [ -f "§file" ] || exit 72
+        tmp="§file.dalapp.§§"
+        grep -v ' dalapp-relay-$serverId§' "§file" > "§tmp"
+        [ §? -le 1 ] || { rm -f -- "§tmp"; exit 72; }
+        finish_keys() { chmod 600 "§tmp" && mv -f -- "§tmp" "§file" || { rm -f -- "§tmp"; exit 72; }; }
+    """.trimIndent()
+
     private val UUID_PATTERN = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 }

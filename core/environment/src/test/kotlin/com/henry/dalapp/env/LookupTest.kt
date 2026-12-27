@@ -186,6 +186,36 @@ class LookupTest {
     }
 
     @Test
+    fun projectFolderSearchesSkipGitAndIgnoredPathsButOtherWorkspacesDoNot() = runTest {
+        val root = temp.newFolder("repo")
+        fun write(path: String, text: String = "x") = File(root, path).apply { parentFile.mkdirs() }.writeText(text)
+        write(".gitignore", "build/\n*.log\n!keep.log\n")
+        write(".git/HEAD")
+        write("build/out.txt")
+        write("app/build/gen.txt")
+        write("app/src/Main.kt")
+        write("app/.gitignore", "/local.txt\n")
+        write("app/local.txt")
+        write("local.txt")
+        write("debug.log")
+        write("keep.log")
+        val status = EnvironmentStatus("repo", "repo", EnvironmentKind.PROJECT_WORKSPACE, root.absolutePath, true)
+        suspend fun glob(workspace: WorkspacePort, vararg fields: Pair<String, Any>): JsonObject {
+            val tool = workspace.createTools().single { it.definition.name == ToolNames.GLOB }
+            return Json.parseToJsonElement(tool.execute(args("pattern" to "**", *fields)).contentJson).jsonObject
+        }
+
+        val project = glob(LocalDirectoryWorkspace(root, status))
+        assertEquals(listOf(".gitignore", "app/.gitignore", "app/src/Main.kt", "keep.log", "local.txt"), project.paths())
+        assertTrue(project.bool("searchComplete"))
+        // An explicitly chosen root is searched even when ignored; rules from above it still apply below it.
+        assertEquals(listOf("build/out.txt"), glob(LocalDirectoryWorkspace(root, status), "path" to "build").paths())
+        assertEquals(listOf("app/.gitignore", "app/src/Main.kt"), glob(LocalDirectoryWorkspace(root, status), "path" to "app").paths())
+        // The assistant's own workspace keeps searching everything.
+        assertEquals(10, glob(LocalDirectoryWorkspace(root)).num("total"))
+    }
+
+    @Test
     fun cancellationPropagatesInsteadOfBecomingASkippedFile() = runTest {
         val fs = object : FileAccess by Files(files = mapOf("cancelled.txt" to byteArrayOf())) {
             override suspend fun read(path: String, expectedSize: Long?): ByteArray = throw CancellationException("cancel lookup")

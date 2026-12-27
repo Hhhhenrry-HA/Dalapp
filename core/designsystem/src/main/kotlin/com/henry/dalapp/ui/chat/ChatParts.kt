@@ -143,6 +143,7 @@ fun ToolApprovalCard(
     onApprove: () -> Unit,
     onDecline: () -> Unit,
     modifier: Modifier = Modifier.padding(horizontal = 16.dp),
+    evidence: (@Composable () -> Unit)? = null,
 ) {
     Surface(
         modifier = modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -157,12 +158,17 @@ fun ToolApprovalCard(
                 Text(text = title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.padding(top = 8.dp))
-            Text(
+            if (detail.isNotBlank()) Text(
                 text = detail,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                 modifier = Modifier.heightIn(max = 80.dp).verticalScroll(rememberScrollState()),
             )
+            if (evidence != null) {
+                // The exact change under review, such as an old/new file comparison.
+                Spacer(Modifier.padding(top = 8.dp))
+                evidence()
+            }
             Spacer(Modifier.padding(top = 10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(onClick = onDecline, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("拒绝") }

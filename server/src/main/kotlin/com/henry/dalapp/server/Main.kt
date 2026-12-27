@@ -13,21 +13,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.OutputStream
-import java.net.StandardProtocolFamily.UNIX
-import java.net.UnixDomainSocketAddress
-import java.nio.channels.Channels
-import java.nio.channels.FileChannel
-import java.nio.channels.ServerSocketChannel
-import java.nio.channels.SocketChannel
-import java.nio.file.Files
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.nio.file.Path
-import java.nio.file.StandardOpenOption.CREATE
-import java.nio.file.StandardOpenOption.WRITE
 import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
-
-private const val SOCKET_FILE = "api.sock"
 
 fun main(args: Array<String>) {
     val command = args.singleOrNull()
@@ -40,32 +28,31 @@ fun main(args: Array<String>) {
         System.err.println("Dalapp worker failed.")
     }
     try {
-        check(System.getProperty("os.name") == "Linux")
-        val data = Path.of(System.getProperty("user.home"), ".local", "share", "dalapp-server", "data")
-        serve(privateDirectory(data))
+        serve(serverPlatform.endpoint)
     } catch (failure: Exception) {
         System.err.println("Dalapp server could not start or continue (${failure.javaClass.simpleName}).")
         exitProcess(1)
     }
+    // Only a requested shutdown returns. Library threads must not keep the installed files open.
+    exitProcess(0)
 }
 
-private fun serve(root: Path) {
-    val lockFile = serverLock(root)
-    FileChannel.open(lockFile, setOf(CREATE, WRITE, NOFOLLOW_LINKS), mode("rw-------")).use { file ->
-        restrict(lockFile, "rw-------")
-        val lock = checkNotNull(file.tryLock()) { "Another server is already running" }
-        lock.use {
-            val socket = root.resolve(SOCKET_FILE)
-            ServerStore(root).use { store ->
-                removeSocket(socket)
+private fun serve(endpoint: ServerEndpoint) {
+    val root = endpoint.dataDirectory()
+    endpoint.withLock(root) {
+        ServerStore(root).use { store ->
+            endpoint.prepareLocalListener(root).use { binding ->
                 val safeErrors = CoroutineExceptionHandler { _, _ -> System.err.println("Dalapp background operation failed.") }
                 val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() + safeErrors)
                 val slots = Semaphore(40)
+                val phones = endpoint.phones(root)
+                val stopping = AtomicBoolean()
                 try {
-                    val engine = ServerEngine(store, scope, DirectLlmClient())
-                    ServerSocketChannel.open(UNIX).use { server ->
-                        server.bind(UnixDomainSocketAddress.of(socket))
-                        restrict(socket, "rw-------")
+                    val logins = if (endpoint === LinuxEndpoint) LinuxClientLogins(root.parent) else null
+                    val engine = ServerEngine(store, scope, DirectLlmClient(), phones = phones, logins = logins,
+                        onShutdown = { stopping.set(true) })
+                    phones?.start(scope, engine)
+                    binding.listen { accept ->
                         scope.launch {
                             while (isActive) {
                                 try { engine.runDue(System.currentTimeMillis()) }
@@ -75,7 +62,7 @@ private fun serve(root: Path) {
                             }
                         }
                         while (true) {
-                            val client = server.accept()
+                            val client = try { accept() } catch (e: java.io.IOException) { if (stopping.get()) break else throw e }
                             if (!slots.tryAcquire()) {
                                 client.close()
                                 continue
@@ -84,39 +71,39 @@ private fun serve(root: Path) {
                                 try { serveRequest(client, engine) }
                                 catch (_: java.io.IOException) { /* A disconnect cannot cancel an accepted run. */ }
                             }.invokeOnCompletion {
-                                try { client.close() } finally { slots.release() }
+                                // Close the listener only after the shutdown reply has been written.
+                                try { client.close() } finally { slots.release(); if (stopping.get()) binding.close() }
                             }
                         }
                     }
                 } finally {
-                    runBlocking { scope.coroutineContext[Job]?.cancelAndJoin() }
-                    removeSocket(socket)
+                    try { phones?.close() } finally { runBlocking { scope.coroutineContext[Job]?.cancelAndJoin() } }
                 }
             }
         }
     }
 }
 
-/** Never unlink an unrelated file at the reserved socket path, including during startup recovery. */
-private fun removeSocket(socket: Path) {
-    if (Files.notExists(socket, NOFOLLOW_LINKS)) return
-    val mode = Files.getAttribute(socket, "unix:mode", NOFOLLOW_LINKS) as Int
-    check((mode and 0xf000) == 0xc000) { "Unexpected object at Dalapp socket path" }
-    Files.delete(socket)
-}
-
-private suspend fun serveRequest(socket: SocketChannel, engine: ServerEngine) {
+private suspend fun serveRequest(connection: ServerConnection, engine: ServerEngine) {
+    val unix = connection.peer == HostPeer.PAIRED_DEVICE
+    val limit = if (unix) MAX_REQUEST_BYTES + CLIENT_HEADER_BYTES else MAX_REQUEST_BYTES
     val line = withTimeoutOrNull(15_000) {
-        runInterruptible { readDalappFrame(Channels.newInputStream(socket), MAX_REQUEST_BYTES)?.toByteArray() }
+        runInterruptible { readDalappFrame(connection.input, limit)?.toByteArray() }
     }
-    val reply = if (line == null) ServerEngine.error("INVALID") else dispatch(engine, line)
-    withTimeoutOrNull(30_000) { runInterruptible { respond(Channels.newOutputStream(socket), reply) } }
+    val reply = when {
+        line == null -> ServerEngine.error("INVALID")
+        unix -> dispatchUnix(engine, line)
+        else -> dispatch(engine, line, connection.peer)
+    }
+    withTimeoutOrNull(30_000) { runInterruptible { respond(connection.output, reply) } }
 }
 
-internal suspend fun dispatch(engine: ServerEngine, line: ByteArray): HostReply {
+internal suspend fun dispatch(engine: ServerEngine, line: ByteArray, peer: HostPeer = HostPeer.PAIRED_DEVICE,
+    expectPing: Boolean? = null, authenticated: () -> Unit = {}): HostReply {
     val request = try {
         val raw = HostWire.json.parseToJsonElement(line.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
             ?: return ServerEngine.error("INVALID")
+        if (expectPing != null && (raw["action"] == JsonPrimitive("ping")) != expectPing) return ServerEngine.error("INVALID")
         if (raw["action"] != JsonPrimitive("ping") && raw["version"] != JsonPrimitive(HostWire.VERSION)) {
             return ServerEngine.error("UNSUPPORTED")
         }
@@ -140,11 +127,17 @@ internal suspend fun dispatch(engine: ServerEngine, line: ByteArray): HostReply 
     } catch (_: java.nio.charset.CharacterCodingException) {
         return ServerEngine.error("INVALID")
     }
-    return try { engine.request(request) } catch (cancel: CancellationException) { throw cancel }
+    return try {
+        engine.request(request, peer).also { reply ->
+            // Receiving a public nonce or registering an unconfirmed key does not grant idle time.
+            if (reply.ok && request.action != "ping" && request.action != com.henry.dalapp.host.ClientActions.JOIN &&
+                request.action != com.henry.dalapp.host.ClientActions.CHALLENGE) authenticated()
+        }
+    } catch (cancel: CancellationException) { throw cancel }
     catch (_: Exception) { ServerEngine.error("INTERNAL") }
 }
 
-private fun respond(output: OutputStream, reply: HostReply) {
+internal fun respond(output: OutputStream, reply: HostReply) {
     val encoded = HostWire.json.encodeToString(reply).encodeToByteArray()
     output.line(if (encoded.size <= MAX_REPLY_BYTES) encoded
         else HostWire.json.encodeToString(ServerEngine.error("RESPONSE_TOO_LARGE")).encodeToByteArray())

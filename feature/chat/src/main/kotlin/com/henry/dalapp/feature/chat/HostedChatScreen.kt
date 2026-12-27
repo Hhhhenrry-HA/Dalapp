@@ -37,6 +37,7 @@ import com.henry.dalapp.agent.ApprovalMode
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.storage.HostedModel
 import com.henry.dalapp.storage.summaryModel
+import com.henry.dalapp.env.LanIdentityChanged
 import com.henry.dalapp.host.HostHistoryRequest
 import com.henry.dalapp.host.HostHistoryActions
 import com.henry.dalapp.host.HostCompaction
@@ -50,7 +51,12 @@ import com.henry.dalapp.host.HostHandoffRef
 import com.henry.dalapp.host.isHandoffImage
 import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
+import com.henry.dalapp.host.HostedChatPages
 import com.henry.dalapp.host.HostedId
+import com.henry.dalapp.host.HostedMessage
+import com.henry.dalapp.host.HostedResolution
+import com.henry.dalapp.host.isTerminalHostedRun
+import com.henry.dalapp.host.reconcileHostedAction
 import com.henry.dalapp.storage.Delegation
 import com.henry.dalapp.storage.DelegationReceipt
 import com.henry.dalapp.storage.DelegationStatus
@@ -75,7 +81,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
 private const val APPROVAL = "APPROVAL"
-private val finishedStatuses = setOf("SUCCEEDED", "FAILED", "STOPPED", "INTERRUPTED")
 
 @Composable
 fun HostedChatScreen(
@@ -136,7 +141,8 @@ fun HostedChatScreen(
     }
     val settingsSummary = compactionSettingsSummary(compactionSettings, profiles)
     val media: ChatMediaLoader = remember(session) { session::mediaFile }
-    CompositionLocalProvider(LocalHostedMedia provides media) {
+    val commandTail: CommandTailLoader = remember(session) { session::commandTail }
+    CompositionLocalProvider(LocalHostedMedia provides media, LocalCommandTail provides commandTail) {
         FriendPhotoHost(target.key, listOfNotNull(device.friendPhotoTarget(target)), fleet = fleet) {
             HostedContent(session, device, models, onBack, onOpenProviders, onSearch, onOpenRecipient, speech, onWorkspace,
                 onSkills, onSpeech, systemDraft, onSystemDraftConsumed, unreadElsewhere, onReadThrough, onProfile,
@@ -335,6 +341,15 @@ private class HostedSession(
         return fleet.mediaFile(key.sshId, key.serverId, key.assistantId, attachment).also { check(!deleted) }
     }
 
+    /** Live output of the active turn's command behind [callId]. Null once the turn has ended or the host is unreachable. */
+    suspend fun commandTail(callId: String): com.henry.dalapp.env.CommandTail? {
+        val run = assistant?.active?.takeIf { !deleted && it.groupId.isEmpty() } ?: return null
+        return try {
+            rpc(com.henry.dalapp.host.HOST_COMMAND_TAIL).copy(runId = run.id, itemId = callId).exchange().commandTail
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { null }
+    }
+
     suspend fun download(file: com.henry.dalapp.host.HostFileRequest) = try {
         checkNotNull(rpc("download").copy(download = file).exchange().file)
     } catch (e: HostFailure) {
@@ -365,7 +380,7 @@ private class HostedSession(
                 catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     if (!currentRead(generation)) return
-                    disconnected((e as? HostFailure)?.code?.let(::readIssue) ?: R.string.hosted_chat_offline)
+                    disconnected(e.hostedConnectionIssue())
                     delay(backoff)
                     backoff = (backoff * 2).coerceAtMost(30_000L)
                     continue
@@ -428,7 +443,7 @@ private class HostedSession(
                 if (tracked != null && confirmed.active?.id != tracked.req.runId) {
                     val terminal = lookup(tracked.req.runId)
                     if (!currentRead(generation)) return
-                    if (terminal.run?.status in finishedStatuses || terminal.missing) {
+                    if (terminal.run?.isTerminalHostedRun == true || terminal.missing) {
                         trackedRun = null
                         finishedOperation = terminal.run?.takeIf {
                             tracked.command == HostedCommand.COMPACT || next.retainsFailedRegeneration(tracked.req, it)
@@ -452,7 +467,7 @@ private class HostedSession(
                     continue
                 }
                 if (code == "NOT_FOUND") { markDeleted(); return }
-                disconnected(code?.let(::readIssue) ?: R.string.hosted_chat_offline)
+                disconnected(e.hostedConnectionIssue())
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(30_000L)
             }
@@ -478,26 +493,12 @@ private class HostedSession(
     }
 
     private suspend fun reconcile(item: HostedPending, outcome: Lookup?, assistant: HostAssistant) {
-        val exactRun = outcome?.run
-        val current = assistant.active?.takeIf { it.id == item.req.runId }
-        val resolved = when (item.command) {
-            HostedCommand.CANCEL -> assistant.pendingContinuations == 0
-            HostedCommand.REMOVE, HostedCommand.CLEAR -> outcome?.removed == true
-            HostedCommand.COMPACT, HostedCommand.CONTINUE, HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.SEND -> exactRun != null || current != null
-            HostedCommand.APPROVE -> current == null || (current.status != APPROVAL || current.approvalId != item.req.approvalId)
-            HostedCommand.STOP -> current == null || exactRun?.let { it.status in finishedStatuses } == true
-            HostedCommand.UPDATE -> matches(assistant, item.req)
-            HostedCommand.DELETE -> false // Absence is confirmed by NOT_FOUND on chat, not by a cached roster.
-        }
-        if (resolved) accept(item)
-        else {
-            val checked = when (item.command) {
-                HostedCommand.REMOVE, HostedCommand.CLEAR -> outcome?.missing == true
-                HostedCommand.COMPACT, HostedCommand.CONTINUE, HostedCommand.RESUBMIT, HostedCommand.REGENERATE, HostedCommand.SEND -> outcome?.missing == true
-                HostedCommand.APPROVE, HostedCommand.STOP -> exactRun != null || outcome?.missing == true
-                HostedCommand.CANCEL, HostedCommand.UPDATE, HostedCommand.DELETE -> true
-            }
-            pending = item.copy(releasable = checked && !item.stopping)
+        val resolution = if (outcome?.removed == true) HostedResolution.ACCEPTED
+            else reconcileHostedAction(item.req, assistant, outcome?.run, missing = outcome?.missing == true)
+        when (resolution) {
+            HostedResolution.ACCEPTED -> accept(item)
+            HostedResolution.CHECKED_MISSING -> pending = item.copy(releasable = !item.stopping)
+            HostedResolution.UNKNOWN -> pending = item.copy(releasable = false)
         }
     }
 
@@ -506,7 +507,8 @@ private class HostedSession(
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             if (currentRead(generation)) connectionIssue =
-                if (e is HostFailure && e.code == "AUTH") R.string.hosted_chat_auth else R.string.hosted_chat_list_stale
+                if (e is LanIdentityChanged || e is HostFailure && e.code == "AUTH") R.string.hosted_chat_auth
+                else R.string.hosted_chat_list_stale
         }
         if (currentRead(generation)) rosterNeeded = false
     }
@@ -580,10 +582,10 @@ private class HostedSession(
         }
     }
 
-    fun approve(run: HostRun, allowed: Boolean) {
+    fun approve(run: HostRun, allowed: Boolean, note: String = "") {
         if (run.groupId.isNotEmpty() || run.status != APPROVAL || run.approvalId.isBlank()) return
         submit(HostedCommand.APPROVE, rpc(HostedCommand.APPROVE.wire).copy(
-            runId = run.id, approvalId = run.approvalId, approved = allowed,
+            runId = run.id, approvalId = run.approvalId, approved = allowed, text = note,
         )) { it.active?.let { next -> next.groupId.isEmpty() && next.id == run.id && next.status == APPROVAL &&
             next.approvalId == run.approvalId } == true }
     }
@@ -800,10 +802,11 @@ private class HostedSession(
                     }
                     HostedCommand.STOP -> {
                         val run = checkNotNull(reply.run?.takeIf { it.id == req.runId })
-                        if (run.status !in finishedStatuses) pending = item.copy(stopping = true)
+                        if (!run.isTerminalHostedRun) pending = item.copy(stopping = true)
                     }
                     HostedCommand.UPDATE -> {
-                        check(matches(reply.assistants.single { it.id == key.assistantId }, req))
+                        val updated = reply.assistants.single { it.id == key.assistantId }
+                        check(reconcileHostedAction(req, updated, exact = null, missing = false) == HostedResolution.ACCEPTED)
                         accept(item)
                     }
                     HostedCommand.REMOVE, HostedCommand.CLEAR -> {
@@ -918,8 +921,11 @@ private class HostedSession(
     }
 }
 
-private fun matches(assistant: HostAssistant, req: HostRequest) = assistant.revision == req.revision && assistant.name == req.name &&
-    assistant.identity == req.identity && assistant.soul == req.soul && assistant.modelId == req.modelId && assistant.mode == req.mode && assistant.reasoningLevel == req.reasoningLevel
+private fun Exception.hostedConnectionIssue() = when (this) {
+    is LanIdentityChanged -> R.string.hosted_chat_auth
+    is HostFailure -> readIssue(code)
+    else -> R.string.hosted_chat_offline
+}
 
 private fun readIssue(code: String) = when (code) {
     "AUTH" -> R.string.hosted_chat_auth
@@ -1148,7 +1154,9 @@ private fun HostedContent(session: HostedSession, device: HostDevice, models: Li
                         ).joinToString("\n")
                         ToolApprovalInlineCard(approvalKey = run.approvalId, call = call, preview = run.preview.toolJson(),
                             hostedTarget = target, compact = true, onOpenDetails = { focus.clearFocus(); keyboard?.hide() },
-                            onApprove = { session.approve(run, true) }, onDecline = { session.approve(run, false) })
+                            onApprove = { session.approve(run, true) }, onDecline = { session.approve(run, false) },
+                            onDeclineNote = { note: String -> session.approve(run, false, note) }
+                                .takeIf { call.name != com.henry.dalapp.agent.SEND_EXPRESSION })
                     } else if (session.pending == null && !session.working && !session.approvalInFlight) {
                         ChatNotice(stringResource(R.string.hosted_chat_approval_stale), false)
                     }

@@ -97,31 +97,73 @@ internal fun ByteArray.fileText(): String {
     }
 }
 
-internal class LocalFiles(rootDir: Path, private val kind: EnvironmentKind = EnvironmentKind.LOCAL_WORKSPACE) : FileBackend {
+class UnsafeWorkspaceEntry : IOException("Unsupported filesystem entry")
+
+/** A hosted work product must not also name a file outside the workspace. Unknown counts are unsafe. */
+fun interface WorkspaceFileLinks {
+    fun prepareRoot(root: Path) { Files.createDirectories(root) }
+    fun isSingleLink(path: Path): Boolean
+    fun checkName(part: String) {}
+    fun attributes(path: Path): BasicFileAttributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    /** Hold the parent chain for the whole operation, not just the preflight check. */
+    fun <T> withDirectory(path: Path, use: () -> T): T = use()
+    fun <T> withFile(path: Path, use: () -> T): T = use()
+    /** Like [withFile], but [use] may write the same file; the name still cannot be replaced. */
+    fun <T> withWritableFile(path: Path, use: () -> T): T = withFile(path, use)
+    fun moveNew(source: Path, destination: Path, directory: Boolean, local: Boolean, verify: () -> Unit) {
+        if (directory || local) {
+            // Android's private roots have a single writer under FileSpace.exclusive.
+            if (!Files.notExists(destination, NOFOLLOW_LINKS)) throw java.nio.file.FileAlreadyExistsException(destination.toString())
+            Files.move(source, destination, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        } else {
+            Files.createLink(destination, source)
+            Files.delete(source)
+        }
+    }
+
+    companion object {
+        val Unix = WorkspaceFileLinks { path ->
+            (Files.getAttribute(path, "unix:nlink", NOFOLLOW_LINKS) as? Number)?.toLong() == 1L
+        }
+    }
+}
+
+internal class LocalFiles(
+    rootDir: Path,
+    private val kind: EnvironmentKind = EnvironmentKind.LOCAL_WORKSPACE,
+    private val links: WorkspaceFileLinks = WorkspaceFileLinks.Unix,
+) : FileBackend {
     private val root: Path
     private val rootKey: Any?
     init {
         require(!Files.isSymbolicLink(rootDir)) { "Workspace root cannot be a link" }
-        Files.createDirectories(rootDir)
-        root = rootDir.toRealPath()
-        rootKey = Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
+        links.prepareRoot(rootDir)
+        val prepared = links.withDirectory(rootDir.toAbsolutePath()) {
+            val path = rootDir.toRealPath()
+            path to links.attributes(path).fileKey()
+        }
+        root = prepared.first
+        rootKey = prepared.second
     }
 
-    private fun resolve(path: String): Path {
-        val attrs = Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-        if (!attrs.isDirectory || attrs.fileKey() != rootKey) throw SecurityException("Workspace root changed")
+    private fun <T> at(path: String, block: (Path) -> T): T {
         var target = root
         for (part in path.split('/')) {
             if (part.isEmpty() && path.isEmpty()) break
             if (part == ".." || part == "." || part.isEmpty() || '\\' in part) throw SecurityException("Invalid path: $path")
+            links.checkName(part)
             target = target.resolve(part)
             if (!target.startsWith(root) || Files.isSymbolicLink(target)) throw SecurityException("Unsafe path: $path")
         }
-        return target
+        return links.withDirectory(if (target == root) root else target.parent) {
+            val attrs = links.attributes(root)
+            if (!attrs.isDirectory || attrs.fileKey() != rootKey) throw SecurityException("Workspace root changed")
+            block(target)
+        }
     }
 
     private fun entry(path: String, target: Path): FileEntry {
-        val attr = Files.readAttributes(target, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        val attr = links.attributes(target)
         val mode = if (Files.getFileAttributeView(target, PosixFileAttributeView::class.java, NOFOLLOW_LINKS) != null)
             Files.getPosixFilePermissions(target, NOFOLLOW_LINKS).fold(0) { bits, permission -> bits or (1 shl permission.ordinal) } else 0
         return FileEntry(path, attr.isDirectory, attr.size(), attr.lastModifiedTime().toString(),
@@ -129,17 +171,24 @@ internal class LocalFiles(rootDir: Path, private val kind: EnvironmentKind = Env
     }
 
     override suspend fun stat(path: String): FileEntry? = try {
-        entry(path, resolve(path)).also { require(!it.blocked) { "Unsupported file: $path" } }
+        at(path) { entry(path, it) }.also { require(!it.blocked) { "Unsupported file: $path" } }
     } catch (_: NoSuchFileException) { null }
 
-    override suspend fun list(path: String): List<FileEntry> = Files.newDirectoryStream(resolve(path)).use { children ->
-        children.map { child -> entry(root.relativize(child).joinToString("/"), child) }
+    override suspend fun list(path: String): List<FileEntry> = at(path) { dir ->
+        links.withDirectory(dir) {
+            Files.newDirectoryStream(dir).use { children ->
+                children.map { child ->
+                    val name = root.relativize(child).joinToString("/")
+                    try { entry(name, child) }
+                    catch (_: UnsafeWorkspaceEntry) { FileEntry(name, false, 0L, blocked = true) }
+                }
+            }
+        }
     }
 
     internal fun checkProductSource(path: String) {
         if (kind != EnvironmentKind.SERVER_WORKSPACE) return
-        val links = Files.getAttribute(resolve(path), "unix:nlink", NOFOLLOW_LINKS) as? Number
-        if (links?.toLong() != 1L) throw SecurityException("Expected a single workspace file.")
+        if (!at(path, links::isSingleLink)) throw SecurityException("Expected a single workspace file.")
     }
 
     override suspend fun read(path: String, expectedSize: Long?): ByteArray =
@@ -148,50 +197,89 @@ internal class LocalFiles(rootDir: Path, private val kind: EnvironmentKind = Env
     internal suspend fun readDelivery(path: String, size: Long): ByteArray =
         readLocal(path, size, WorkspacePath.MAX_DELIVERY_BYTES)
 
+    private fun <T> readFile(path: String, block: (FileEntry, InputStream) -> T): T = at(path) { file ->
+        links.withFile(file) {
+            val attr = entry(path, file)
+            require(!attr.directory && !attr.blocked) { "Not a regular file: $path" }
+            Files.newInputStream(file, NOFOLLOW_LINKS).use { block(attr, it) }
+        }
+    }
+
     private suspend fun readLocal(path: String, expectedSize: Long?, limit: Long): ByteArray = kotlinx.coroutines.runInterruptible {
-        val file = resolve(path)
-        val attr = entry(path, file)
-        require(!attr.directory && !attr.blocked) { "Not a regular file: $path" }
-        checkReadSnapshot(attr.size, expectedSize, limit)
-        Files.newInputStream(file, NOFOLLOW_LINKS).use { input ->
+        readFile(path) { attr, input ->
+            checkReadSnapshot(attr.size, expectedSize, limit)
             if (expectedSize == null) input.readFileBytes() else input.readExactBytes(expectedSize.toInt())
         }
     }
 
     override suspend fun digest(path: String): String = kotlinx.coroutines.runInterruptible {
-        val file = resolve(path)
-        val attr = entry(path, file)
-        require(!attr.directory && !attr.blocked) { "Not a regular file: $path" }
-        Files.newInputStream(file, NOFOLLOW_LINKS).use { it.fingerprint() }
+        readFile(path) { _, input -> input.fingerprint() }
     }
 
-    override suspend fun mkdir(path: String) { Files.createDirectory(resolve(path)) }
-    override suspend fun put(path: String, bytes: ByteArray) { Files.write(resolve(path), bytes, CREATE_NEW) }
-    override suspend fun rename(from: String, to: String) {
-        val source = resolve(from)
-        val destination = resolve(to)
-        val directory = entry(from, source).directory
-        if (directory || kind == EnvironmentKind.LOCAL_WORKSPACE) {
-            // Android's private roots have a single writer under FileSpace.exclusive. Hard links
-            // aren't required there. ATOMIC_MOVE can replace a target, so require confirmed absence
-            // under that same lock. Never fall back to a copy across filesystems.
-            if (!Files.notExists(destination, NOFOLLOW_LINKS)) throw java.nio.file.FileAlreadyExistsException(to)
-            Files.move(source, destination, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-        } else {
-            // Server files can have writers outside the space lock. Keep exclusive publication.
-            Files.createLink(destination, source)
-            Files.delete(source)
+    override suspend fun mkdir(path: String) { at(path) { Files.createDirectory(it) } }
+    override suspend fun put(path: String, bytes: ByteArray) { at(path) { Files.write(it, bytes, CREATE_NEW) } }
+
+    /** One bounded slice of a regular file, with the entry it was read from. */
+    internal suspend fun readRange(path: String, offset: Long, length: Int): Pair<FileEntry, ByteArray> =
+        kotlinx.coroutines.runInterruptible {
+            readFile(path) { attr, input ->
+                checkReadSize(attr.size)
+                require(offset in 0..attr.size && length >= 0) { "Invalid range: $path" }
+                var skipped = 0L
+                while (skipped < offset) {
+                    val count = input.skip(offset - skipped)
+                    if (count <= 0) throw IOException("File size changed during lookup")
+                    skipped += count
+                }
+                val bytes = ByteArray(minOf(length.toLong(), attr.size - offset).toInt())
+                var filled = 0
+                while (filled < bytes.size) {
+                    val count = input.read(bytes, filled, bytes.size - filled)
+                    if (count < 0) throw IOException("File size changed during lookup")
+                    filled += count
+                }
+                attr to bytes
+            }
         }
+
+    /** Continues a file this backend created with [put]. The current size must equal [offset]. */
+    internal suspend fun append(path: String, offset: Long, bytes: ByteArray) = at(path) { file ->
+        links.withWritableFile(file) {
+            val attr = entry(path, file)
+            require(!attr.directory && !attr.blocked) { "Not a regular file: $path" }
+            if (attr.size != offset) throw WorkspaceConflict(listOf(path))
+            checkReadSize(offset + bytes.size)
+            Files.write(file, bytes, java.nio.file.StandardOpenOption.APPEND, NOFOLLOW_LINKS)
+        }
+        Unit
     }
-    override suspend fun remove(path: String, directory: Boolean) {
-        val file = resolve(path)
+    override suspend fun rename(from: String, to: String) = moveChecked(from, to, null, emptyMap())
+    internal fun moveChecked(from: String, to: String, version: FileVersion?, observed: Map<String, FileVersion>) =
+        at(from) { source ->
+            at(to) { destination ->
+                links.moveNew(source, destination, entry(from, source).directory, kind == EnvironmentKind.LOCAL_WORKSPACE) {
+                    for (parent in listOf(from.parent(), to.parent()).distinct()) {
+                        val expected = observed[parent] ?: continue
+                        if (!expected.matches(FileVersion(entry(parent, root.resolve(parent))))) throw WorkspaceConflict(listOf(parent))
+                    }
+                    if (version != null) {
+                        val item = entry(from, source)
+                        if (item != version.entry || version.digest != null &&
+                            Files.newInputStream(source, NOFOLLOW_LINKS).use { it.fingerprint() } != version.digest)
+                            throw WorkspaceConflict(listOf(from))
+                    }
+                }
+            }
+        }
+    override suspend fun remove(path: String, directory: Boolean) = at(path) { file ->
         check(entry(path, file).directory == directory)
         Files.delete(file)
     }
     override suspend fun copyMode(from: String, to: String) {
-        val source = resolve(from)
-        if (Files.getFileAttributeView(source, PosixFileAttributeView::class.java, NOFOLLOW_LINKS) != null) {
-            Files.setPosixFilePermissions(resolve(to), Files.getPosixFilePermissions(source, NOFOLLOW_LINKS))
+        at(from) { source ->
+            if (Files.getFileAttributeView(source, PosixFileAttributeView::class.java, NOFOLLOW_LINKS) != null) {
+                at(to) { target -> Files.setPosixFilePermissions(target, Files.getPosixFilePermissions(source, NOFOLLOW_LINKS)) }
+            }
         }
     }
 }
@@ -312,7 +400,8 @@ class FileSpace internal constructor(
         fun markdown(
             root: File,
             kind: EnvironmentKind = EnvironmentKind.LOCAL_WORKSPACE,
+            links: WorkspaceFileLinks = WorkspaceFileLinks.Unix,
             updateIndex: suspend (Map<String, String?>) -> Unit,
-        ): FileSpace = FileSpace(LocalFiles(root.toPath(), kind), updateIndex = updateIndex)
+        ): FileSpace = FileSpace(LocalFiles(root.toPath(), kind, links), updateIndex = updateIndex)
     }
 }

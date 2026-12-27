@@ -128,6 +128,8 @@
     <string name="tool_complete">已完成</string>
     <string name="tool_failed">失败</string>
     <string name="tool_rejected">已拒绝</string>
+    <string name="tool_decline_note">拒绝时告诉助手原因（可选）</string>
+    <string name="tool_detail_user_note">你的说明</string>
     <string name="tool_stopped">已停止</string>
     <string name="tool_unconfirmed">未确认</string>
     <string name="tool_rounds">%1$d 轮工具调用</string>

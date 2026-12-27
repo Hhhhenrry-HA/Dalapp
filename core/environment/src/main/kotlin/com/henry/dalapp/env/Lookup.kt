@@ -14,9 +14,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
-internal suspend fun lookup(name: String, args: JsonObject, fs: FileAccess,
+/**
+ * [gitIgnore]: a project folder's searches skip `.git` and what its `.gitignore` files ignore.
+ * The search root itself is always searched, even when ignored.
+ */
+internal suspend fun lookup(name: String, args: JsonObject, fs: FileAccess, gitIgnore: Boolean = false,
                             onText: (FileEntry, ByteArray, String) -> Unit = { _, _, _ -> }): JsonObject =
-    Lookup(fs, args, onText).execute(name)
+    Lookup(fs, args, gitIgnore, onText).execute(name)
 
 private class LookupFailure(val code: String, message: String) : IllegalArgumentException(message)
 
@@ -40,7 +44,7 @@ private data class LookupSkip(val path: String, val reason: String, val cause: S
     }
 }
 
-private class Lookup(private val fs: FileAccess, private val args: JsonObject,
+private class Lookup(private val fs: FileAccess, private val args: JsonObject, private val gitIgnore: Boolean,
                      private val onText: (FileEntry, ByteArray, String) -> Unit) {
     private fun str(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
     private val errors = ArrayList<LookupSkip>()
@@ -184,17 +188,26 @@ private class Lookup(private val fs: FileAccess, private val args: JsonObject,
     }
 
     private suspend fun files(target: FileEntry): List<FileEntry> {
-        val pending = ArrayDeque<FileEntry>()
+        // Each pending entry carries the ignore files of its ancestors, shallowest first.
+        val pending = ArrayDeque<Pair<FileEntry, List<GitIgnoreFile>>>()
         val result = ArrayList<FileEntry>()
-        pending.addLast(target)
+        pending.addLast(target to if (gitIgnore && target.directory) ancestorIgnores(target.path) else emptyList())
         while (pending.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
-            val file = pending.removeLast()
+            val (file, ignores) = pending.removeLast()
             when {
                 file.blocked -> skip(file.path, "unsupported_path")
                 !file.directory -> result.add(file)
                 else -> try {
-                    fs.list(file.path).forEach { pending.addLast(it) }
+                    val children = fs.list(file.path)
+                    if (!gitIgnore) children.forEach { pending.addLast(it to ignores) } else {
+                        val inner = ignores + listOfNotNull(children.firstOrNull { it.path == child(file.path, GITIGNORE) }
+                            ?.let { ignoreFile(file.path, it) })
+                        for (entry in children) {
+                            if (entry.directory && entry.path.substringAfterLast('/') == ".git") continue
+                            if (!inner.ignores(entry.path, entry.directory)) pending.addLast(entry to inner)
+                        }
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -205,6 +218,41 @@ private class Lookup(private val fs: FileAccess, private val args: JsonObject,
         }
         return result.sortedWith(compareBy(lookupPathOrder) { it.path })
     }
+
+    /** Rules above the search root still apply below it, as in git. */
+    private suspend fun ancestorIgnores(root: String): List<GitIgnoreFile> {
+        if (root.isEmpty()) return emptyList()
+        val parents = root.split('/').dropLast(1).runningReduce { parent, part -> "$parent/$part" }
+        return (listOf("") + parents).mapNotNull { directory ->
+            val path = child(directory, GITIGNORE)
+            val entry = try {
+                fs.stat(path)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                skip(path, "read_failed", e.message)
+                null
+            }
+            entry?.let { ignoreFile(directory, it) }
+        }
+    }
+
+    /** Git does not follow a linked `.gitignore`. An unreadable one is reported, and its rules are not applied. */
+    private suspend fun ignoreFile(directory: String, entry: FileEntry): GitIgnoreFile? {
+        if (entry.directory || entry.blocked) return null
+        return try {
+            GitIgnoreFile(directory, fs.read(entry.path, entry.size).decodeToString())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            skip(entry.path, "read_failed", e.message)
+            null
+        }
+    }
+
+    private fun child(directory: String, name: String) = if (directory.isEmpty()) name else "$directory/$name"
 
     private suspend fun search(grep: Boolean): JsonObject {
         val pattern = str("pattern")
@@ -332,6 +380,7 @@ private class Lookup(private val fs: FileAccess, private val args: JsonObject,
 }
 
 private val lookupPathOrder = String.CASE_INSENSITIVE_ORDER.thenComparing(Comparator.naturalOrder<String>())
+private const val GITIGNORE = ".gitignore"
 
 private fun entryItem(entry: FileEntry) = buildJsonObject {
     put("name", entry.path.substringAfterLast('/'))

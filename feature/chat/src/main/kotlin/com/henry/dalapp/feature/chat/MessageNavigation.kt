@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ToolTimeline
 import androidx.compose.foundation.lazy.LazyListState
 import com.henry.dalapp.ui.components.JumpToLatest
 import com.henry.dalapp.ui.components.jumpToTranscriptEnd

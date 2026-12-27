@@ -1,6 +1,7 @@
-package com.henry.dalapp.feature.chat
+package com.henry.dalapp.host
 
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.DELEGATE_TASK_TOOL
 import com.henry.dalapp.agent.isDelegationEvent
 import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.DeliveryPrelude
@@ -14,7 +15,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-internal val AgentMessage.interruptsReply: Boolean get() =
+// Phone and desktop pair tool calls with receipts through this one projection.
+val AgentMessage.interruptsReply: Boolean get() =
     role == MessageRole.NOTICE || role == MessageRole.CHECKPOINT && compaction?.applied != true
 
 /** Only the reading view groups consecutive steps. Each receipt still belongs to its own assistant batch. */
@@ -79,11 +81,6 @@ private class CommittedTimeline(history: List<AgentMessage>, privateChat: Boolea
     val rowsHash by lazy { rows.hashCode() }
 }
 
-private val AgentMessage.isAssistantWithoutBody: Boolean get() = role == MessageRole.ASSISTANT && content.isBlank() &&
-    translation.isNullOrBlank() && attachments.isEmpty() && expression == null && !isError
-
-internal val AgentMessage.isToolOnly: Boolean get() = toolCalls.isNotEmpty() && isAssistantWithoutBody
-
 private val AgentMessage.groupsWithTools: Boolean get() =
     isToolOnly && toolCalls.none { it.name == DELEGATE_TASK_TOOL }
 
@@ -98,12 +95,12 @@ private class DraftRows(private val base: CommittedTimeline, private val draft: 
 
 /** Ephemeral call IDs are meaningful only in their originating assistant batch. */
 data class ActiveToolCalls(val batchId: String, val callIds: Set<String>) {
-    internal fun without(callId: String): ActiveToolCalls? =
+    fun without(callId: String): ActiveToolCalls? =
         (callIds - callId).takeIf { it.isNotEmpty() }?.let { copy(callIds = it) }
 }
 
 /** A draft has no receipts. An isolated preview must not extend a committed tool group. */
-internal class ToolTimeline private constructor(
+class ToolTimeline private constructor(
     private val base: CommittedTimeline,
     private val draft: AgentMessage?,
     isolateDraft: Boolean = false,
@@ -201,7 +198,7 @@ private fun AgentMessage.outcome() = when (toolStatus) {
     else -> toolStatus!!
 }
 
-internal data class ToolStep(
+data class ToolStep(
     val batch: AgentMessage,
     val call: ToolCall?,
     val receipt: AgentMessage?,
@@ -223,16 +220,24 @@ internal data class ToolStep(
         val failures = result.objectCount("failures") ?: return null
         return PartialWebFetch(pages, failures)
     }
+
+    /** A command step whose live output a reader may follow: running now, or answered while its command kept running. */
+    fun followsCommand(): Boolean {
+        if (name != com.henry.dalapp.env.ToolNames.SHELL && name != com.henry.dalapp.env.SHELL_OUTPUT) return false
+        val content = receipt?.content ?: return status == ToolOutcomeStatus.RUNNING
+        val result = try { Json.parseToJsonElement(content) as? JsonObject } catch (_: IllegalArgumentException) { null }
+        return result?.get("state") == JsonPrimitive("running")
+    }
 }
 
-internal data class PartialWebFetch(val succeeded: Int, val failed: Int)
+data class PartialWebFetch(val succeeded: Int, val failed: Int)
 
 private fun JsonObject.objectCount(key: String): Int? =
     (this[key] as? JsonArray)?.takeIf { it.isNotEmpty() && it.all { item -> item is JsonObject } }?.size
 
-internal class ToolActivity(val steps: List<ToolStep>, val rounds: Int) {
+class ToolActivity(val steps: List<ToolStep>, val rounds: Int) {
     val hostedMedia by lazy {
-        steps.flatMap { it.receipt?.attachments.orEmpty() }.filter { it.isHostedMedia }.distinctBy { it.id }
+        steps.flatMap { it.receipt?.attachments.orEmpty() }.filter { it.hostedAttachmentExtension() != null }.distinctBy { it.id }
     }
 
     // Wall time includes model turns between batches and time spent waiting for approval.

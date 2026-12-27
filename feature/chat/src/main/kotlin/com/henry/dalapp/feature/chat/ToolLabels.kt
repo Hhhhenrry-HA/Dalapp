@@ -1,5 +1,8 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ToolStep
+import com.henry.dalapp.host.PartialWebFetch
+import com.henry.dalapp.host.ToolActivity
 import com.henry.dalapp.designsystem.R as DesignR
 import com.henry.dalapp.feature.chat.browser.label
 
@@ -10,6 +13,8 @@ import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.SKILL_READ_TOOL_NAME
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.UpdateProfileTool
+import com.henry.dalapp.env.FileChange
+import com.henry.dalapp.env.FileEffect
 import com.henry.dalapp.env.MEMORY_SCOPE
 import com.henry.dalapp.env.SHARED_SCOPE
 import com.henry.dalapp.env.ToolNames
@@ -235,50 +240,11 @@ internal fun officeEditReview(request: JsonObject): String {
     return sections.joinToString("\n\n").ifBlank { request.toString() }
 }
 
-internal enum class FileEffect { CREATE, UPDATE, DELETE, MOVE, WRITE }
-internal data class FileChange(val effect: FileEffect, val path: String, val destination: String? = null)
-internal data class FileApprovalPreview(val changes: List<FileChange>, val mayOverwrite: Boolean)
-
-internal fun JsonObject.patchChanges(): List<FileChange> = objects("changes").mapNotNull { change ->
-    val path = change.text("path") ?: return@mapNotNull null
-    when (change.text("action")) {
-        "add" -> FileChange(FileEffect.CREATE, path)
-        "update" -> FileChange(FileEffect.UPDATE, path)
-        "delete" -> FileChange(FileEffect.DELETE, path)
-        "move" -> FileChange(FileEffect.MOVE, change.text("fromPath") ?: return@mapNotNull null, change.text("toPath"))
-        else -> null
-    }
-}
-
-internal fun fileApprovalPreview(name: String, args: JsonObject, preview: JsonObject? = null): FileApprovalPreview? {
-    fun field(key: String) = preview?.text(key) ?: args.text(key)
-    fun change(effect: FileEffect) = listOfNotNull(field("path")?.let { FileChange(effect, it) })
-    val changes = when (name) {
-        ToolNames.WRITE -> change(if (preview?.flag("created") == true) FileEffect.CREATE else FileEffect.WRITE)
-        ToolNames.DELETE -> change(FileEffect.DELETE)
-        ToolNames.MOVE -> listOfNotNull(field("fromPath")?.let { FileChange(FileEffect.MOVE, it, field("toPath")) })
-        ToolNames.APPLY_PATCH -> preview?.takeIf { "changes" in it }?.patchChanges() ?: args.objects("files").flatMap { file ->
-            val path = file.text("path") ?: return@flatMap emptyList()
-            val destination = file.text("moveTo")
-            buildList {
-                if (file.flag("delete")) add(FileChange(FileEffect.DELETE, path))
-                if (file.text("content") != null) add(FileChange(FileEffect.CREATE, path))
-                if (destination != null) add(FileChange(FileEffect.MOVE, path, destination))
-                if (file.objects("edits").isNotEmpty()) add(FileChange(FileEffect.UPDATE, destination ?: path))
-            }
-        }
-        else -> return null
-    }
-    val overwrite = preview?.get("overwritten")?.let { it == JsonPrimitive(true) }
-        ?: (name == ToolNames.WRITE || (name == ToolNames.MOVE && args.flag("overwrite")))
-    return FileApprovalPreview(changes, overwrite)
-}
-
 @Composable
-internal fun FileChange.label(): String = if (effect == FileEffect.MOVE && destination != null) {
-    stringResource(R.string.tool_file_move_path, path, destination)
-} else {
-    stringResource(when (effect) {
+internal fun FileChange.label(): String {
+    val target = destination
+    if (effect == FileEffect.MOVE && target != null) return stringResource(R.string.tool_file_move_path, path, target)
+    return stringResource(when (effect) {
         FileEffect.CREATE -> R.string.tool_file_create_path
         FileEffect.UPDATE -> R.string.tool_file_update_path
         FileEffect.DELETE -> R.string.tool_file_delete_path

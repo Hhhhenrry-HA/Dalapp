@@ -35,14 +35,18 @@ internal class ServerReservation(
     val dispatch: () -> HostReply,
 )
 
-/** A turn may delegate only to an idle assistant in this process. No phone addresses or credentials. */
+/** A turn may delegate to an idle assistant in this process, or to one a family delegation link offers.
+ * No phone addresses or credentials. */
 internal class ServerHandoffs(
     private val sender: HostAssistant,
     private val lanes: Map<String, AssistantLane>,
     private val store: ServerStore,
     private val sharing: ServerSharing,
+    private val links: ServerFamilyLinks,
 ) {
-    private data class Target(val assistant: HostAssistant, val grant: com.henry.dalapp.host.HostModelGrant?)
+    private sealed interface Target
+    private data class Local(val assistant: HostAssistant, val grant: com.henry.dalapp.host.HostModelGrant?) : Target
+    private data class Remote(val target: RemoteTarget) : Target
     private var pending: ServerReservation? = null
 
     fun tools() = delegationTools<Target>(
@@ -50,18 +54,34 @@ internal class ServerHandoffs(
         assistants = { id ->
             val config = sharing.config
             val peers = if (id == null) lanes.values else listOfNotNull(lanes[id])
-            peers.mapNotNull { it.view }.sortedBy { it.id }.map { peer ->
+            val local = peers.mapNotNull { it.view }.sortedBy { it.id }.map { peer ->
                 val grant = config.grant(peer.modelId)
                 val availability = AssistantAvailability.observed(AssistantWork.fromLiveRun(peer.active?.status),
                     AssistantConnection.LOCAL, grant != null)
-                DelegationTarget(peer.id, peer.name, peer.mode, Target(peer, grant), availability)
+                DelegationTarget<Target>(peer.id, peer.name, peer.mode, Local(peer, grant), availability)
             }
+            // An id that is not unique across this host and its links is never offered.
+            val remote = if (id != null && id in lanes) emptyList<DelegationTarget<Target>>() else links.targets()
+                .groupBy { it.target.id }.values.mapNotNull { it.singleOrNull() }
+                .filter { it.target.id !in lanes && (id == null || it.target.id == id) }
+                .sortedBy { it.target.id }.map { item ->
+                    DelegationTarget<Target>(item.target.id, "${item.target.name}（${item.link.link.name}）",
+                        item.target.mode, Remote(item), item.availability)
+                }
+            local + remote
         },
         find = { store.handoff(sender.id, it) },
+        linkedHosts = true,
         accept = { item, target, task ->
             check(pending == null)
-            pending = target.stamp.grant?.let { grant ->
-                lanes[item.targetId]?.reserve(target.stamp.assistant, grant, item, sender.name, task)
+            pending = when (val stamp = target.stamp) {
+                is Local -> stamp.grant?.let { grant ->
+                    lanes[item.targetId]?.reserve(stamp.assistant, grant, item, sender.name, task)
+                }
+                // The target admits or refuses after the receipt commits; a refusal comes back as the result.
+                is Remote -> ServerReservation(item, release = {}) {
+                    links.dispatch(sender.id, sender.name, item, stamp.target.link, task)
+                }
             }
             pending != null
         },
@@ -107,6 +127,8 @@ private data class HandoffAdmission(
         DelegationDevice.PHONE -> lane == ref.targetId && source.assistantId == ref.phoneOwnerId &&
             source.imageReceiptDigest == ref.digest
         DelegationDevice.SERVER -> lane == source.assistantId && ref.phoneOwnerId == null && peerReceipt == ref.receiptId
+        // A linked host reads its own run only through the link's signed status request.
+        DelegationDevice.HOST -> false
     }
 }
 
@@ -134,6 +156,7 @@ private fun Connection.handoffAdmission(target: String, id: String): HandoffAdmi
             if (!receipt.isHandoffReceipt(id, target)) return@query null
             receipt.id
         }
+        DelegationDevice.HOST -> return@query null
     }
     HandoffAdmission(run, row.getInt(2) != 0, source, receiptId)
 }.singleOrNull()

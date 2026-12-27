@@ -35,8 +35,7 @@ class ServerServicesTest {
                 assertTrue(generated.all { it.requiresApproval(ApprovalMode.ASK) && !it.requiresApproval(ApprovalMode.AUTO) })
             }
             val delegated = main.copy(issuer = "delegated")
-            val workspace = com.henry.dalapp.env.AssistantToolWorkspace.FilesOnly(
-                com.henry.dalapp.env.LocalDirectoryWorkspace(root.newFolder()))
+            val workspace = com.henry.dalapp.env.TurnWorkspaces(com.henry.dalapp.env.LocalDirectoryWorkspace(root.newFolder()), com.henry.dalapp.env.LOCAL_WORKSPACE_ID, emptyList())
             fun offered(channel: Boolean, supportsTools: Boolean = true) = com.henry.dalapp.env.assembleAssistantTools(
                 ModelPreset(name = "Fixture", supportsTools = supportsTools), workspace,
                 serviceTools = { tools(media, delegated) },

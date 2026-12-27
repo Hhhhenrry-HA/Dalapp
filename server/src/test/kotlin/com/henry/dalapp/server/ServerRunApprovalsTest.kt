@@ -54,7 +54,7 @@ class ServerRunApprovalsTest {
             val corrupt = external.copy(photo = external.photo!!.copy(data = Base64.getEncoder().encodeToString(ByteArray(png.size))))
             assertNull(waiting.validate(listOf(corrupt, blank)))
             waiting.accept(checkNotNull(waiting.validate(listOf(external, blank))))
-            true
+            com.henry.dalapp.agent.ApprovalDecision(true)
         }
         assertTrue(state.requestPreparedApproval(call, definition, preview(listOf(SELF_SUBJECT, sameHost.id, otherHost.id, phone.id))))
         assertTrue(runCatching { state.readGuest(otherHost.copy(name = "Imposter")) }.exceptionOrNull() is ExpressionProblem)

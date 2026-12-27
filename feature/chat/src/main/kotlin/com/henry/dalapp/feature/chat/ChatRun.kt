@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ActiveToolCalls
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ModelPreset
 import com.henry.dalapp.agent.ToolCall
@@ -33,7 +34,8 @@ data class AssistantActivity(
 
 /** Each prompt has its own identity, even if the provider reuses the same tool-call ID. */
 class PendingApproval internal constructor(val call: ToolCall, val preview: JsonObject?) {
-    internal val decision = CompletableDeferred<Boolean>()
+    internal val decision = CompletableDeferred<com.henry.dalapp.agent.ApprovalDecision>()
+    internal val id = java.util.UUID.randomUUID().toString()
     internal var rememberBrowserSite = false
 }
 
@@ -47,7 +49,10 @@ internal class ChatRun(
     private val fromName: String? = null,
     val continuation: DelegationContinuation? = null,
     val effects: com.henry.dalapp.agent.TurnEffects = com.henry.dalapp.agent.TurnEffects(),
+    val ordinary: Boolean = false,
+    val origin: com.henry.dalapp.storage.PhoneOrigin? = null,
 ) {
+    val committed = MutableStateFlow(origin == null)
     val delegatedEntry = delegation?.let { com.henry.dalapp.env.AssistantEntry.Delegated(it.receiptId.isNotBlank()) }
     val runId = scheduled?.runId ?: java.util.UUID.randomUUID().toString()
     val assistantId = if (scheduled == null) id else checkNotNull(scheduled.plan.spec.assistantId)
@@ -59,33 +64,36 @@ internal class ChatRun(
     val retry = MutableStateFlow<ChatRetry?>(null)
     val tools = MutableStateFlow<ActiveToolCalls?>(null)
     private val approval = MutableStateFlow<PendingApproval?>(null)
+    val pending: kotlinx.coroutines.flow.StateFlow<PendingApproval?> get() = approval
     val awaitingApproval get() = approval.value != null
 
-    suspend fun awaitApproval(call: ToolCall, preview: JsonObject?, alerts: TaskAlerts): Boolean {
+    suspend fun awaitApproval(call: ToolCall, preview: JsonObject?, alerts: TaskAlerts): com.henry.dalapp.agent.ApprovalDecision {
         currentCoroutineContext().ensureActive()
         check(approval.value == null)
         val request = PendingApproval(call, preview)
-        val requestId = "$runId:${java.util.UUID.randomUUID()}"
+        val requestId = "$runId:${request.id}"
         // Withdraw on the decision itself, before the waiting coroutine resumes and updates storage.
         request.decision.invokeOnCompletion { alerts.localApprovalResolved(id, requestId) }
         return try {
             alerts.localApprovalRequested(id, requestId)
             approval.value = request
-            val approved = request.decision.await()
-            if (approved && request.rememberBrowserSite) {
+            val decision = request.decision.await()
+            if (decision.approved && request.rememberBrowserSite) {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
                     com.henry.dalapp.feature.chat.browser.rememberBrowserSite(assistantId, call, checkNotNull(preview))
                 }
             }
-            approved
+            decision
         } finally {
             approval.compareAndSet(request, null)
             request.decision.cancel()
         }
     }
 
-    fun resolveApproval(request: PendingApproval, approved: Boolean) {
-        if (approval.compareAndSet(request, null)) request.decision.complete(approved)
+    /** [note] is the user's optional words with a decline; callers validate it with [com.henry.dalapp.agent.ApprovalDecision.validNote]. */
+    fun resolveApproval(request: PendingApproval, approved: Boolean, note: String = ""): Boolean {
+        val decision = com.henry.dalapp.agent.ApprovalDecision(approved, note)
+        return approval.compareAndSet(request, null) && request.decision.complete(decision)
     }
 
     val compacting = MutableStateFlow(false)

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="diff_title">改动对照</string>
+    <string name="diff_show_more">展开其余 %1$d 行</string>
+    <string name="diff_collapse">收起</string>
+    <string name="diff_gap_old_excerpt">原内容只记录了开头几行。</string>
+    <string name="diff_gap_old_not_recorded">没有记录被替换的原内容。</string>
+    <string name="diff_gap_previous_content">原文件内容不在此显示。</string>
+    <string name="diff_gap_rows_capped">改动过长，只显示前 %1$d 行。</string>
+    <string name="diff_gap_row_clipped">过长的行已截断。</string>
+</resources>

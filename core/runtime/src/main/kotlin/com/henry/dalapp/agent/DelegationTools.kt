@@ -94,11 +94,15 @@ private fun receipt(item: DelegationHandoff, dispatch: Boolean = false) = ToolEx
     if (item.detail.isNotBlank()) put("detail", item.detail)
 }.toString())
 
-/** The callbacks bind to a single owner. The model never supplies a caller or a permission mode. */
+/**
+ * The callbacks bind to a single owner. The model never supplies a caller or a permission mode.
+ * [linkedHosts]: some targets live on another host reached through a delegation link and return text only.
+ */
 fun <T> delegationTools(
     owner: String,
     assistants: suspend (targetId: String?) -> List<DelegationTarget<T>>,
     find: suspend (String) -> DelegationHandoff?,
+    linkedHosts: Boolean = false,
     accept: suspend (DelegationHandoff, DelegationTarget<T>, String) -> Boolean,
 ): List<AgentTool> {
     suspend fun others(targetId: String? = null) = assistants(targetId).filter { it.id != owner }
@@ -132,6 +136,7 @@ fun <T> delegationTools(
             "Assign one independent part of the request to another assistant so you can continue while they work. Their separate task session receives your name, title and task; include necessary context, constraints and the deliverable. " +
                 "They work with their own memory, tools and approvals, and cannot see your conversation. A queued receipt gives ok, id, targetId, targetName, title, status and $RESUME_ON_COMPLETION, not a result. " +
                 "For artwork, describe the image in the task. If the recipient can generate images, the user can open the returned originals on the handoff card. " +
+                (if (linkedHosts) "An assistant whose name ends with another host's name in brackets works on that host and returns text only. " else "") +
                 "Send independent handoffs together and finish this turn without polling. A failure returns ok=false and error; duplicate_handoff means this dispatch was already attempted.",
             schema("targetId" to "Assistant id from $LIST_ASSISTANTS_TOOL.", "title" to "Short activity label on one line, up to $MAX_TITLE characters.",
                 "task" to "Self-contained instruction, up to $MAX_TASK characters. Share only what the task requires.", delegation = true), readOnly = false)

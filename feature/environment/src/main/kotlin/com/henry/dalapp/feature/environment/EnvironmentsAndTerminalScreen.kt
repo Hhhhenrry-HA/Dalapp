@@ -100,6 +100,7 @@ fun EnvironmentsScreen(
     fleet: HostFleet,
     onCreateHosted: (String) -> Unit,
     onOpenProviders: () -> Unit,
+    phoneHome: PhoneHomeViewModel,
     assistance: HostSetupAssistance? = null,
     selectingBackendForCreation: Boolean = false,
 ) {
@@ -107,6 +108,10 @@ fun EnvironmentsScreen(
     val hostStorageFailed by fleet.storageFailed.collectAsStateWithLifecycle()
     val hostStorageReady by fleet.storageReady.collectAsStateWithLifecycle()
     var managingHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    var managingPhoneHome by remember { mutableStateOf(false) }
+    var addingDevice by remember { mutableStateOf(false) }
+    var scanningComputer by remember { mutableStateOf(false) }
+    val computers = hostDevices.values.filter { it.isLan }.sortedWith(compareBy({ it.name }, { it.sshId }))
     var editingSsh by remember { mutableStateOf<SshEnvironmentConfig?>(null) }
     // Keep the baseline at dialog open: a deleted row must not be mistaken for a new server.
     var editingExisting by remember { mutableStateOf(false) }
@@ -156,7 +161,8 @@ fun EnvironmentsScreen(
         EnvironmentChoices(
             localAssistants = localAssistants,
             dsh = dsh,
-            onAddServer = ::addServer,
+            onAddDevice = { addingDevice = true },
+            onOpenPhoneHome = { managingPhoneHome = true },
             onOpenLocalTerminal = { onOpenTerminal(it, null) },
             onOpenLocalFiles = { onOpenFiles(it, null) },
             modifier = Modifier.dalappPageWidth().fillMaxSize().padding(padding),
@@ -165,8 +171,26 @@ fun EnvironmentsScreen(
                 Text(stringResource(R.string.host_storage_failed), color = MaterialTheme.colorScheme.error)
             }
             if (selectingBackendForCreation) item("choose_backend_server") {
-                Text(stringResource(R.string.host_choose_server_for_install), style = MaterialTheme.typography.bodyMedium)
+                Text(stringResource(R.string.devices_choose_backend), style = MaterialTheme.typography.bodyMedium)
             }
+            if (computers.isNotEmpty()) item("lan_devices") { DeviceSectionTitle(stringResource(R.string.devices_pc_section)) }
+            items(computers, key = { "lan:${it.sshId}" }) { computer ->
+                Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(computer.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        HostMessage(when {
+                            !computer.paired -> R.string.devices_qr_receipt
+                            computer.outdated -> R.string.devices_pc_version
+                            computer.online -> R.string.host_connected
+                            else -> R.string.host_not_connected
+                        })
+                        HostDialogButton(if (computer.paired) R.string.host_manage else R.string.devices_qr_resume,
+                            onClick = { managingHostId = computer.sshId })
+                    }
+                }
+            }
+            item("ssh_devices") { DeviceSectionTitle(stringResource(R.string.devices_ssh)) }
             if (sshEnvironments.isEmpty()) item("no_ssh_devices") {
                 Text(stringResource(R.string.devices_ssh_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -280,6 +304,54 @@ fun EnvironmentsScreen(
 
                     }
                 }
+            }
+        }
+    }
+
+    if (managingPhoneHome) PhoneHomeDialog(phoneHome) { managingPhoneHome = false }
+
+    if (addingDevice) {
+        AlertDialog(
+            onDismissRequest = { addingDevice = false },
+            title = { Text(stringResource(R.string.devices_add_device)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { addingDevice = false; scanningComputer = true },
+                        enabled = hostStorageReady && !hostStorageFailed, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.devices_scan_pc))
+                    }
+                    OutlinedButton(onClick = { addingDevice = false; addServer() }, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.devices_add_ssh))
+                    }
+                    if (!hostStorageReady) HostProgress(R.string.host_storage_loading)
+                    else if (hostStorageFailed) HostMessage(R.string.host_storage_failed, error = true)
+                }
+            },
+            confirmButton = { HostDialogButton(R.string.devices_cancel, { addingDevice = false }) },
+        )
+    }
+
+    if (scanningComputer) {
+        LanPairingDialog(fleet, onDismiss = { scanningComputer = false }, onPaired = { id ->
+            scanningComputer = false
+            managingHostId = id
+        }, onOpenProviders = { scanningComputer = false; onOpenProviders() })
+    }
+
+    hostDevices[managingHostId]?.takeIf { it.isLan }?.let { device ->
+        key(device.sshId) {
+            val close = { managingHostId = null }
+            if (device.paired) {
+                val address = device.lanAddress
+                if (address != null && deviceNetworkReady(address, lanDevice = true, onCancel = close)) {
+                    val profiles by fleet.profiles.collectAsStateWithLifecycle()
+                    HostManagementDialog(fleet, device, profiles, onDismiss = close,
+                        onCreateHosted = { id -> close(); onCreateHosted(id) }, onOpenProviders = onOpenProviders,
+                        phoneAssistants = assistance?.phoneAssistants.orEmpty())
+                }
+            } else {
+                LanPairingDialog(fleet, initialPending = device, onDismiss = close, onPaired = { managingHostId = it },
+                    onOpenProviders = { close(); onOpenProviders() })
             }
         }
     }

@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="family_title">Family Connections</string>
+    <string name="family_back">Back</string>
+    <string name="family_add">Connect another device</string>
+    <string name="family_cancel">Cancel</string>
+    <string name="family_intro">Chat on this phone with friends from other devices. Friends and chat history stay on their original devices.</string>
+    <string name="family_empty">No connections yet. Create an invitation in Device Management on the phone you use to manage your devices, then paste it here.</string>
+    <string name="family_loading">Loading saved connections…</string>
+    <string name="family_load_failed">Could not load saved connections. Please try again.</string>
+    <string name="family_retry">Try again</string>
+    <string name="family_paste_help">Use only invitations from the phone you use to manage your devices. Copy the full invitation, then paste it here.</string>
+    <string name="family_paste">Paste invitation</string>
+    <string name="family_clipboard_empty">No invitation was found on the clipboard. Copy the full invitation from your managing phone.</string>
+    <string name="family_invite_invalid">This invitation is not valid. Copy the full invitation again from your managing phone.</string>
+    <string name="family_target">Connect to: %1$s</string>
+    <string name="family_target_lan">Check the address and port before continuing. This phone will try to send the request, so keep both devices on the same local network.</string>
+    <string name="family_target_remote">Check the address and port before continuing. This prepares a request for you to send to your managing phone.</string>
+    <string name="family_label">Other device’s nickname</string>
+    <string name="family_label_hint">Shown only on this phone, for example “Home computer.”</string>
+    <string name="family_name">Name for this phone</string>
+    <string name="family_name_hint">This is the name shown on your managing phone when you request access.</string>
+    <string name="family_name_invalid">Use 1–64 characters, without line breaks or invisible characters.</string>
+    <string name="family_add_confirm">Confirm and continue</string>
+    <string name="family_adding">Preparing your connection…</string>
+    <string name="family_add_failed">Could not finish adding this device. Check your device list first. If it is not listed, check the invitation on your managing phone before trying again.</string>
+    <string name="family_check_code">Verification code</string>
+    <string name="family_recheck">Check again</string>
+    <string name="family_permission_needed">This phone does not yet have access to the local network. Tap “Check again” to continue.</string>
+    <string name="family_watch_failed">Could not check this connection. Tap “Check again” to retry.</string>
+    <string name="family_saved">Connection saved. Tap “Check again” to check its status.</string>
+    <string name="family_connecting">Checking the connection…</string>
+    <string name="family_waiting_lan">Waiting for approval. Find the request on your managing phone and compare every group of the code below before approving it.</string>
+    <string name="family_waiting_remote">Copy the request, paste it on the invitation screen of your managing phone, and compare every group of the code below. After approval, return here and tap “Check again.”</string>
+    <string name="family_waiting_remote_no_application">Not confirmed yet. If approved on your managing phone, tap “Check again.” If you never sent the request and can no longer copy it, remove this connection and get a new invitation.</string>
+    <string name="family_unconfirmed_lan">Not confirmed yet. Check the request on your managing phone. If the invitation has expired, remove this connection and get a new one.</string>
+    <string name="family_online">Connected</string>
+    <string name="family_offline">Cannot reach the original device. Check the network and make sure the device is on.</string>
+    <string name="family_check_access">Could not verify access for this phone. Check the approval and the other device’s connection settings on your managing phone, then tap “Check again.”</string>
+    <string name="family_identity_changed">This device does not match the invitation, so the connection was stopped. Verify the device on your managing phone. If the device was replaced, get a new invitation.</string>
+    <string name="family_denied">The request was declined or access has ended. To reconnect, get a new invitation from your managing phone.</string>
+    <string name="family_application_copy">Copy request</string>
+    <string name="family_application_copied">Request copied. Paste it on the invitation screen of your managing phone, then compare the codes.</string>
+    <string name="family_application_copy_failed">Could not copy the request. Please try again.</string>
+    <string name="family_application_unavailable">There is no request to copy right now. Check on your managing phone first.</string>
+    <string name="family_friends">Friends you can access</string>
+    <string name="family_no_friends">No friends are available yet. Check this phone’s access on your managing phone.</string>
+    <string name="family_friend_marker">%1$s · %2$s</string>
+    <string name="family_open_unavailable">Cannot open this friend right now. Check the connection and your access.</string>
+    <string name="family_remove">Remove from this phone</string>
+    <string name="family_remove_note">Remove the connection to “%1$s” (%2$s) from this phone? This will not delete chats or stop tasks on the original device. To revoke access, use your managing phone.</string>
+    <string name="family_remove_failed">Could not remove this connection. Please try again.</string>
+
+    <!-- English for the existing, shared local-network permission prompt. -->
+    <string name="devices_lan_title">Allow access to devices on the local network?</string>
+    <string name="devices_lan_reason">To connect to %1$s, allow Nearby devices access. The connection will continue after you grant access.</string>
+    <string name="devices_lan_denied">Dalapp cannot reach %1$s yet. Allow Nearby devices in the app’s permissions, then return to continue.</string>
+    <string name="devices_lan_continue">Continue</string>
+    <string name="devices_lan_settings">Open app settings</string>
+    <string name="devices_cancel">Cancel</string>
+</resources>

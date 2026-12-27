@@ -106,6 +106,16 @@ interface AppGraph : ViewModelGraph {
             true
         }.shareIn(scope, SharingStarted.Eagerly, replay = 1))
 
+    @Provides @SingleIn(AppScope::class)
+    fun phoneHome(app: Application, scope: CoroutineScope, repo: DalappRepository,
+                  chat: com.henry.dalapp.feature.chat.LocalChat): com.henry.dalapp.storage.PhoneHome =
+        com.henry.dalapp.storage.PhoneHomeService(app, scope, repo, chat.phoneTurns)
+
+    @Provides @SingleIn(AppScope::class)
+    fun familyAccess(app: Application, scope: CoroutineScope): com.henry.dalapp.storage.FamilyAccess =
+        com.henry.dalapp.storage.FamilyAccess(app, scope)
+
+    val family: com.henry.dalapp.storage.FamilyAccess
     val storage: DalappRepository
     val localChat: com.henry.dalapp.feature.chat.LocalChat
     val executionEnvironments: ExecutionEnvironments
@@ -137,8 +147,9 @@ interface AppGraph : ViewModelGraph {
         ChatSession(repo, settings, generation, scope)
 
     @Provides @SingleIn(AppScope::class)
-    fun executionEnvironments(repo: DalappRepository, scope: CoroutineScope): ExecutionEnvironments =
-        ExecutionEnvironments(repo, scope)
+    fun executionEnvironments(repo: DalappRepository, scope: CoroutineScope,
+                              fleet: com.henry.dalapp.storage.HostFleet): ExecutionEnvironments =
+        ExecutionEnvironments(repo, scope, fleet)
 
     @Provides @SingleIn(AppScope::class) fun skillCatalog(repo: DalappRepository): SkillCatalog = SkillCatalog(repo)
 

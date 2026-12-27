@@ -2,7 +2,7 @@
     <string name="host_location">好友住在哪？</string>
     <string name="host_location_fixed">创建后不能更换住处。</string>
     <string name="host_vps_device">VPS · %1$s</string>
-    <string name="host_vps_loading">正在读取已配对的服务器…</string>
+    <string name="host_devices_loading">正在读取已配对的设备…</string>
     <string name="host_setup_select">让好友住在 VPS 上，需要先在服务器安装 Dalapp 后端，并同步至少一个模型服务。</string>
     <string name="host_phone">此手机</string>
     <string name="host_offline">暂时联系不上，请检查设备连接</string>

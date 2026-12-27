@@ -64,6 +64,7 @@
 ## 设备通信（2026-12-22）
 
 - `MainActivity` 只提供前台生命周期，`HostFleet` 按配对设备协调条件名单、共享记忆版本与配置同步。`DalappConnectionPool` 独立处理发现通道，沿用相同绑定下的 SSH 登录和逐通道身份验证。`GroupChat` 按设备合并后台群交付，`RemoteGroup` 串行化同群同设备的前缀协商。见[决策 155](DECISIONS.md#155-按设备发现变化与交付群历史2026-12-22)。
+- **换地址与出门连接。** Windows 宿主在每个已绑定的私网地址上以同一端口应答 UDP 寻址探测（[`LanBeacon`](../../core/environment/src/main/kotlin/com/henry/dalapp/env/LanBeacon.kt)）。回复只是地址线索：新地址必须出示配对时固定的证书才被采用。管理手机在宿主离线时由 `HostFleet` 寻址并改存地址；使用端在 `FamilySession` 内只在本次运行里换用新地址。出门时 `RoutedLanConnection` 在首个公开 ping 前选路：先直连，不通再经 [`RelayTunnel`](../../core/environment/src/main/kotlin/com/henry/dalapp/env/SshRelay.kt) 走所选 VPS 的本机回环端口，Windows 侧由 [`WindowsRelay`](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsRelay.kt) 保持一条受限 SSH 反向转发。两条路都终止于同一固定证书的 TLS，VPS 只转发密文；已写出的请求不换路重发，空闲时探到家里网络就回到直连。见[决策 220](DECISIONS.md#220-换地址重新寻址与经-vps-中继2026-12-27)。
 
 ## 项目群聊（2026-12-21）
 
@@ -85,6 +86,18 @@
 - 手机端仅复用与当前设备、指纹、配置、配对和服务器身份相符的短时 SSH 会话。聊天订阅、下载与日志读取、控制请求[共用登录但分通道](DECISIONS.md#124-同一配对共用-ssh-登录2026-12-21)，安装管理独占。首次读取最近一页，可向前翻阅；按提交序号补齐断线缺口，草稿和审批只看追平后的最新状态。最长 12 秒的长轮询不是通知推送。过大的单条消息用提示占位，不改变服务器原文。
 - `DalappSshHost` 经核对主机指纹的 SSH 检查环境、校验归档后安装、升级、卸载（保留数据）和恢复部署，正式部署不使用 sudo、不开放新的公网端口。手机端 `HostFleet` 管理配对，配对令牌不进便携备份；[模型服务默认同步](DECISIONS.md#121-配对后持续同步模型服务2026-12-21)，用户资料、技能和 MCP [按设备逐项单向同步](DECISIONS.md#88-按设备单向同步配置2026-12-19)，撤权在设备回执前不算生效。模型只从已确认、摘要匹配且编号无歧义的服务中选择。
 
+### 使用端授权
+
+- 按[决策 #215](DECISIONS.md#215-一部管理手机与独立使用端2026-12-26)，[ClientDirectory](../../core/host/src/main/kotlin/com/henry/dalapp/host/ClientDirectory.kt) 由每台宿主持有。仅原配对能发邀请、确认范围和撤销。两分钟内只接收一个申请，重新生成或重启作废；[ClientIdentity](../../core/host/src/main/kotlin/com/henry/dalapp/host/ClientIdentity.kt) 用独立的 P-256 密钥签署完整请求和一次性随机数，验证宿主身份的加密通道仍然必需。没有新增公网监听，也不把 SSH 登录授权当作使用端凭据。
+- [ServerStore](../../server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt) 升级到 schema 11 时，先核对原配对可解密，保留 `device` 原记录。`client_grants` 以[宿主密钥封存](../../server/src/main/kotlin/com/henry/dalapp/server/ServerClientRegistry.kt)已确认的客户端资料；撤销提交后只保留编号与公钥摘要。`client_runs` 在普通发送接单的同一事务保存发起端，随原运行删除。没有新增对话、任务或工作区副本。临时上传按助手、运行和客户端隔离，成功后清除，未完成按原限额和到期机制回收。
+- HostWire 28 的使用端请求先经过[独立白名单](../../core/host/src/main/kotlin/com/henry/dalapp/host/ClientChat.kt)，再进入原 [AssistantLane](../../server/src/main/kotlin/com/henry/dalapp/server/AssistantLane.kt)。进入助手运行槽后复核权限，撤销与写入准入串行；读取及订阅等待不占授权锁，回复前再核对。名单、可用模型、请求状态、私聊页与审批按[显示字段](../../server/src/main/kotlin/com/henry/dalapp/server/ServerClientChat.kt)重新构造，不发送整份配置、人格、原始工具输出或记忆。仅接受私聊已交付成品的凭据，不能用工作区路径或任务、群、委托的编号取件。接入界面和网络范围见[当前交接](STATUS.md#当前交接)。
+
+- 手机按[决策 #217](DECISIONS.md#217-手机本地好友沿用原私聊接单2026-12-26)由 [PhoneHomeService](../../core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneHome.kt) 持有一次开启的[局域网监听](../../core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneLan.kt)，仅绑定选中的私网 IPv4，地址消失即关闭。证书密钥在 AndroidKeyStore，沿用 [Android TLS 签名要求](https://developer.android.com/reference/kotlin/android/security/keystore/KeyGenParameterSpec.Builder?authuser=00)。[PhoneRegistry](../../core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneRegistry.kt) 在不备份目录原子替换加密的本机编号、使用端公钥、按好友的权限及存储绑定，撤销只留编号和公钥摘要。没有把网络管理凭据或手机端口发给 VPS；关闭期间仍可在本机查看、撤销。
+- [PhoneAccess](../../core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneAccess.kt) 在接单、批准、停止及返回结果前重查同一次授权。网络只收使用端操作。[PhoneChats](../../core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneChats.kt) 限定模型显示与[原私聊分页](../../core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneHistory.kt)，按原库顺序保留隐藏位置，重写或重开后旧游标失效。由 [LocalPhoneTurns](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalPhoneTurns.kt) 接到 [LocalChat](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalChat.kt) 原前台运行槽与同一张审批卡；保存时再次核对好友、模型、压缩配置和原历史末尾，不让使用端指定数据库主键。
+- [独立邀请](../../core/host/src/main/kotlin/com/henry/dalapp/host/FamilyInvite.kt)与管理配对码分开。客户端的 [FamilySession](../../core/host/src/main/kotlin/com/henry/dalapp/host/FamilySession.kt) 通过原局域网 TLS 入口核对证书，逐连接核对版本、设备编号后才发申请或签名请求。名单响应还要与本机保存的客户端编号、公钥指纹一致。订阅和普通操作分连接，失去连接不代发写入。
+- [WindowsClientKeys](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsClientKeys.kt) 在宿主 `data` 同级的 `client-keys` 目录，用当前用户 ACL 和 DPAPI 封存每台宿主的独立密钥、固定端点、客户端编号和本机备注。待确认记录核对成功后原子更名；旧窗口不能覆盖另一份登记或删除新授权。移除只删本机的指定密钥，撤权仍在管理手机上做。不保存邀请码、管理令牌、SSH 身份、聊天缓存和草稿。
+- [DesktopHome](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/DesktopHome.kt) 各自维护名单游标和本次授权范围。[消息窗口](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/Messages.kt)按设备会话与原助手编号路由，姓名、地址、显示标记仅用于查找。失联保留当前窗口里的草稿，恢复后先核对原运行。名单失去权限、设备身份变化或本机移除时，停止相应订阅，清掉该端的会话、审批、草稿和预览；其余设备不受影响。
+
 ### 全局压缩策略
 
 - [决策 #188](DECISIONS.md#188-所有助手共用压缩设置2026-12-24)：手机只保存一份 `AppSettings.autoCompactPercent` 和 `compactionPresetId`。[CompactionPolicy](../../core/data/src/main/kotlin/com/henry/dalapp/storage/CompactionPolicy.kt)负责本机模型解析和配对投影。聊天模型决定预算及保护范围，压缩模型只负责写摘要。关闭自动压缩不绕过输入上限。
@@ -94,10 +107,18 @@
 ### 服务器上的权限、任务和交付
 
 - [权限边界](DECISIONS.md#120-服务器助手的命令跟随输入框下的权限开关2026-12-20)：命令、写文件和委托都只看助手的权限模式，审批走共用的 `AgentRunner`。`ServerShell` 只执行非交互命令，以守护进程的服务账户身份从该助手工作区启动，清空守护进程环境变量；不做命令隔离，可联网和访问该账户的文件。批准后若工作目录被替换则拒绝执行；停止、超时会结束整个进程树。
+- [项目文件夹](DECISIONS.md#218-宿主项目文件夹按好友授权2026-12-27)：`ServerProjects` 持有宿主上登记的真实文件夹（`projects`、`project_grants`，schema 13），管理手机经 `HostFleet.manageProjects`、Windows 本机经设置页按版本号改动；使用端不可管理。`ServerTurn` 与手机共用 `TurnWorkspaces`：`local` 是助手自己的工作区（成品只从这里交付），每个已授权项目是一个 `PROJECT_WORKSPACE` 目标，首次调用才打开，文件工具与 `ServerCommands.shell` 以该文件夹为根。每次调用和审批后派发前都重查授权、登记路径和真实路径，撤权或退役立即生效。移除登记只删记录。
+  - [管理手机好友](DECISIONS.md#219-管理手机好友经配对使用宿主项目文件夹2026-12-27)：授权存于 `project_phone_grants`，随名单回复下发到 `HostDevice.projects`。手机 `HostFleet.projectTargets` 为每个授权项目生成 `RemoteTarget`，内部是 `RemoteProjectWorkspace`（`FileSpace` + 远端文件后端 + 命令端口），经 `projectCall` 在 `PROJECT` 连接通道上传单个原语。宿主 `ServerProjects.call` 每次按配对身份与名单重查，文件原语交 `ProjectFileHost`，命令交 `ProjectCommands`（本次运行内的命令表，按项目与好友绑定）。
 - `ServerTasks` 在守护进程中约每 5 秒检查到期项。助手忙时等空闲，错过多次只领取一次；领取后从本次时间算下一次。每位助手最多 32 个计划，列表显示最近 30 次运行，单次日志可向前翻页。主对话显示执行状态、本次审批和独立的最近任务回执；按回执编号查看日志，不把日志拼入主对话。暂停不停止已领取的工作，模型、服务授权或操作权限改变后，待执行计划须重新确认。没有服务器任务通知推送。操作路径见[移动交互](MOBILE_UX.md#功能入口与返回)。
 - `ServerDownloads` 只在助手空闲时按成功的工作区文件回执与结果序号取件；任务日志还要匹配该助手的任务运行。普通写入链接指向当前文件；明确交付的成品逐块核对回执摘要，同名替换不能充当原件。见[工作文件与执行环境](#工作文件与执行环境)。
 - `HostFleet.dispatch` 在手机提交委托回执后才发送，`ServerHandoffs` 只允许同一服务内的助手互相委托。`HostHandoffRef` 绑定原回执、接手方与运行；手机发起时在接手问题中记录引用摘要，VPS 发起时查发起方已提交的回执。`handoff` 按原引用查状态和可交付图片，下载的每个分块复核同一范围。普通附件下载不能取受托日志里的文件。重启和断线只核对原运行，不重新派单。
 - 手机发起的跨设备委托在原卡保存图片描述，下载校验完成后才将本机副本关联到卡片。接手方从已确认的设备名单中移除时，只保留已收到的副本；便携备份不携带远端取件权。同 VPS 委托的手机缓存按配对与回执隔离，读缓存也重新确认授权。
+
+### 宿主之间的委托链接
+
+- 按[决策 #221](DECISIONS.md#221-宿主之间的委托链接2026-12-27)，管理手机用两边各自的配对设置链接（[HostFamilyLinksDialog](../../feature/environment/src/main/kotlin/com/henry/dalapp/feature/environment/HostFamilyLinksDialog.kt) → `HostFleet.createFamilyLink`）：发起宿主 `familyLinkPrepare` 生成 P-256 签名钥与 Ed25519 登录钥，只交出公钥；接手宿主 `familyLinkGrant` 把它登记为 `ClientGrant.delegation` 的独立授权（无聊天权限，指纹绑定宿主编号、链接编号、公钥和 SSH 登录）；发起宿主 `familyLinkInstall` 保存路线。保存失败时手机撤回刚发的授权。路线三选一：家庭网络内的固定证书 TLS、VPS 回环上 Windows 的出门连接端口、对方 VPS 的受限客户端登录（[FamilyLink](../../core/host/src/main/kotlin/com/henry/dalapp/host/FamilyLink.kt)）。
+- 接手宿主：[ClientChat](../../core/host/src/main/kotlin/com/henry/dalapp/host/ClientChat.kt) 对链接只放行 `familyLinkTargets`、`familyLinkDelegate`、`familyLinkStatus` 三种完整信封；每次都走 challenge 签名，`AssistantLane.linkRequest` 在运行槽内经 `whileCurrent` 复核授权。接单按 `(链接, 运行编号)` 幂等：同编号、同正文与来源只回报已有运行，内容不同则拒绝。`link_runs` 与原运行同事务写入并随运行删除。接手方用自己当前的模型、审批模式、工作区和独立委托日志，来源为 `DelegationDevice.HOST`，`AssistantEntry.Delegated` 不提供委托工具，因此不能再转交；不收附件，不回传图片，状态只回文字结果，运行中不带审批预览。
+- 发起宿主：`ServerHandoffs` 在本机助手之后列出各链接当前的可接手好友（编号与本机或其他链接冲突的不列出），预留时不占对方运行槽。`ServerFamilyLinks.dispatch` 在发起方回执提交后写 `remote_handoffs` 并在本进程内用同一运行编号重试投递；对方拒绝即记为失败。守护进程每轮 `runDue` 至多 10 秒一次只查状态，终态在同一事务写入回执的 `returned` 并删除该行，于是只追加一次 NOTICE，`delegation_status` 与卡片读同一份状态。重启后不重发，只查询；对方确认没有这个运行或已撤权则记为中断。移除链接时把未完成的委托记为中断并删除封存的密钥记录（[ServerFamilyLinkStore](../../server/src/main/kotlin/com/henry/dalapp/server/ServerFamilyLinkStore.kt)，宿主密钥 AES-GCM 封存）。
 
 ## 本机助手与委托（2026-12-19）
 
@@ -185,3 +206,13 @@
 | `:dsh-client` | DSH 插件管理所需的 RPC 回复解析 |
 
 2026-12-12 已完成从单一大 ViewModel、枚举导航和 `agent-core` 到按功能划分、Navigation 3、Metro 及核心模块拆分；历史依据见[决策 #13–#15](DECISIONS.md)。当前本机消息搜索仍使用 `LIKE`，历史未分页，未采用 Paging 3、Coil 3 或 Baseline Profile；这些不是已交付能力。
+
+## Windows 目标结构
+
+以下是[Windows 专项](BLUEPRINT.md#windows-专项)的实现边界。依据见[决策 #204](DECISIONS.md#204-windows-是又一台-vps2026-12-26)，施工与验收见 [Windows 设计](WINDOWS_DESIGN.md)，实测范围与缺口见[当前交接](STATUS.md#当前交接)。
+
+- **宿主**：Windows 运行与 VPS 相同的[服务器宿主](#dalapp-服务器上的助手2026-12-19)，不另写宿主、Agent 循环、存储或审批。现有 `:server` 在[启动时](../../server/src/main/kotlin/com/henry/dalapp/server/Main.kt#L29-L48)选定一组 [ServerPlatform](../../server/src/main/kotlin/com/henry/dalapp/server/ServerPlatform.kt) 实现。平台负责系统操作；进程锁内仍由同一个 `ServerStore`、`ServerEngine` 和调度循环处理请求。配置、助手身份和请求不能切换平台。当前已接入 Linux 和 64 位 Windows；系统操作见[系统层清单](WINDOWS_DESIGN.md#需要替换的系统层)。[本机命名管道](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsEndpoint.kt)提供的来源身份独立于请求正文，权限由[宿主入口](../../server/src/main/kotlin/com/henry/dalapp/server/ServerEngine.kt)限制，窗口不取得手机令牌。
+- **配置与共享记忆**：与 VPS 相同，由手机[逐项下发](DECISIONS.md#88-按设备单向同步配置2026-12-19)、按授权[双向同步](DECISIONS.md#112-按设备双向同步共享记忆2026-12-20)。Windows 保存最后收到的版本，手机离线时照常运行，不另存一套配置。
+- **分发**：[按用户安装和登录自启](DECISIONS.md#212-windows-分发和登录启动2026-12-26)。运行环境与客户端跟随程序，不在用户数据目录安装。[桌面入口](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/Desktop.kt)通过 [WindowsLocalHost](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsLocalHost.kt) 核验管道并连接，不打开宿主数据库。
+- **手机接入**：[HostFleet](../../core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt) 分开连接方式与宿主操作。VPS 使用现有 SSH 桥，Windows 使用[局域网 TLS 连接](../../core/environment/src/main/kotlin/com/henry/dalapp/env/DalappLanHost.kt)；两者传递同一套 `HostWire` 请求和回复，复用宿主认证、配置同步和助手分派。[首次登记](../../server/src/main/kotlin/com/henry/dalapp/server/ServerSharing.kt)由传输来源决定准入；登记顺序和信任边界见[决策 #213](DECISIONS.md#213-局域网登记与本机配对页2026-12-26)。
+- **桌面窗口**：[消息页](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/Messages.kt)使用 Kotlin/JVM 与 Swing，按[使用端授权](#使用端授权)和原助手编号持有[当前窗口的对话](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/Conversation.kt)。手机和桌面共用 `:core:host` 的[分页与游标](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostedChatPages.kt)、[待定操作核对](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostedActionReconciliation.kt)及 `:core:environment` 的[文件变更预览](../../core/environment/src/main/kotlin/com/henry/dalapp/env/FileApprovalPreview.kt)。[文件传输](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/DesktopFiles.kt)沿用宿主附件与取件协议，下载核对完整摘要后才交给[只读预览](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/DesktopPreview.kt)。窗口状态、身份和交付边界见[决策 #214](DECISIONS.md#214-桌面私聊沿用宿主回执2026-12-26)。

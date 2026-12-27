@@ -1,6 +1,8 @@
 package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.host.ClientDirectory
+import com.henry.dalapp.host.ClientGrant
 import com.henry.dalapp.host.HostModelGrant
 import com.henry.dalapp.host.HostCompaction
 import com.henry.dalapp.host.HostPortraitActions
@@ -43,6 +45,7 @@ internal class AssistantLane(
     private val turn: ServerTurn,
     private val lanes: Map<String, AssistantLane>,
     private val portraitStages: ServerPortraitStages,
+    private val links: ServerFamilyLinks,
 ) {
     private val id = profile.id
     private val mutex = Mutex()
@@ -79,10 +82,12 @@ internal class AssistantLane(
     }
     private var stopRequested = false
     private var groupFiles: ServerGroupAttachments? = null
-    private class PendingApproval(val owner: ServerRunApprovals, val answer: CompletableDeferred<Boolean>)
+    private class PendingApproval(val owner: ServerRunApprovals, val answer: CompletableDeferred<ApprovalDecision>)
     private var pending: PendingApproval? = null
     @Volatile private var draft: AgentMessage? = null
     private var toolActivity: com.henry.dalapp.host.HostToolActivity? = null
+    /** The executing turn's commands, readable without the lane lock. Cleared before the session closes. */
+    @Volatile private var commands: com.henry.dalapp.env.CommandSession? = null
     private var planReceipt: AgentMessage? = null
     // Protected by the lane mutex. This contains only validated, outstanding calls from a
     // regeneration journal; it is not a streaming draft and is never passed to finishRun.
@@ -131,6 +136,7 @@ internal class AssistantLane(
         if (req.action == HOST_CONTEXT_ACTION || req.action == com.henry.dalapp.host.HOST_GROUP_CONTEXT) return context(req)
         if (req.action == "chat" || req.action == "delegationLog") return chat(req)
         if (req.action == "groupRun") return groupRun(req)
+        if (req.action == com.henry.dalapp.host.HOST_COMMAND_TAIL) return commandTail(req)
         return mutex.withLock {
             val current = currentView() ?: return error("NOT_FOUND")
             when (req.action) {
@@ -143,19 +149,8 @@ internal class AssistantLane(
                 com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_WORKSPACE_WRITE ->
                     if (current.active != null && req.workspace?.op != com.henry.dalapp.host.WorkspaceAction.IMPORT_STATUS) error("BUSY")
                     else store.workspace(id, req)
-                "upload" -> {
-                    if (store.runState(id, req.runId) != null || store.groupKey(id, req.runId) != null) return error("STALE")
-                    val upload = req.upload ?: return error("INVALID")
-                    val receipt = store.uploads.receive(id, req.runId, upload) ?: return error("INVALID_UPLOAD")
-                    HostReply(true, upload = receipt)
-                }
-                "download" -> {
-                    val file = req.download ?: return error("INVALID")
-                    if (file.attachmentId != null) {
-                        val chunk = store.generatedMediaChunk(id, file) ?: return error("FILE_UNAVAILABLE")
-                        HostReply(true, file = chunk)
-                    } else if (current.active != null) error("BUSY") else store.download(id, file)
-                }
+                "upload" -> upload(req)
+                "download" -> download(current, req)
                 "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask", com.henry.dalapp.host.RUN_TASK_NOW ->
                     tasks.request(current, req, System.currentTimeMillis())
                 "handoff" -> store.handoffReply(id, req)
@@ -183,32 +178,135 @@ internal class AssistantLane(
                 "approve" -> approve(current, req)
                 com.henry.dalapp.host.HOST_GROUP_ATTACHMENT -> if (stopRequested || job?.isActive != true) error("STALE")
                     else groupFiles?.answer(req) ?: error("STALE")
-                "run", "stop" -> {
-                    val active = current.active?.takeIf { it.id == req.runId }
-                    val run = active ?: store.runState(id, req.runId) ?: run {
-                        if (req.action != "stop" || !validUuid(req.groupId) || !validUuid(req.runId)) return error("NOT_FOUND")
-                        // Both stop and groupSend hold this lane's mutex. Persist the fence before acknowledging,
-                        // so an earlier request still waiting to enter the lane cannot start later or after reboot.
-                        store.fenceGroupSend(id, req.runId)
-                        return HostReply(true, run = HostRun(req.runId, STOPPED, groupId = req.groupId))
-                    }
-                    if (run.groupId != req.groupId || run.isGroup && req.action == "run") return error("NOT_FOUND")
-                    if (req.action == "stop") {
-                        resumes.remove(req.runId)
-                        continuationsChanged()
-                        if (active != null) {
-                            stopRequested = true
-                            toolActivity = null
-                            regenerationTools = null
-                            transcriptChanged()
-                            job?.cancel()
-                        }
-                    }
-                    HostReply(true, run = if (req.action == "stop" && active == null) store.withRecoverableMedia(id, run) else run)
-                }
+                "run", "stop" -> runAction(current, req)
                 else -> error("UNSUPPORTED")
             }
         }
+    }
+
+    /** Polled while a command step is open; never takes the lane lock, so it cannot queue behind a long write.
+     * Owner devices only: usage clients never see command receipts, so they get no live output either. */
+    private suspend fun commandTail(req: HostRequest): HostReply {
+        if (req.itemId.isBlank() || req.itemId.length > 256) return error("INVALID")
+        if (view?.active?.id != req.runId) return error("NOT_FOUND")
+        val tail = commands?.tail(req.itemId) ?: return error("NOT_FOUND")
+        return HostReply(true, commandTail = tail)
+    }
+
+    private fun runAction(current: HostAssistant, req: HostRequest, privateOnly: Boolean = false): HostReply {
+        val active = current.active?.takeIf { it.id == req.runId }
+        val run = active ?: store.runState(id, req.runId) ?: run {
+            if (privateOnly || req.action != "stop" || !validUuid(req.groupId) || !validUuid(req.runId)) return error("NOT_FOUND")
+            // The lane fences a delayed groupSend before acknowledging the stop, including across reboot.
+            store.fenceGroupSend(id, req.runId)
+            return HostReply(true, run = HostRun(req.runId, STOPPED, groupId = req.groupId))
+        }
+        if (privateOnly && !run.isOrdinaryPrivateReply || run.groupId != req.groupId || run.isGroup && req.action == "run") return error("NOT_FOUND")
+        if (req.action == "stop") {
+            resumes.remove(req.runId)
+            continuationsChanged()
+            if (active != null) {
+                stopRequested = true
+                toolActivity = null
+                regenerationTools = null
+                transcriptChanged()
+                job?.cancel()
+            }
+        }
+        return HostReply(true, run = if (req.action == "stop" && active == null) store.withRecoverableMedia(id, run) else run)
+    }
+
+    /** A connection is not a lease. Wait for the lane first, then order admission with revocation.
+     * A long poll or a read-only transfer does not hold the directory monitor. */
+    suspend fun clientRequest(req: HostRequest, clients: ClientDirectory, grant: ClientGrant): HostReply {
+        val rights = grant.assistants.getValue(id)
+        if (req.action == "chat") return chat(req, rights)
+        return mutex.withLock {
+            val current = currentView() ?: return error("NOT_FOUND")
+            val result = if (req.action == "download") {
+                if (!store.clientDelivery(id, checkNotNull(req.download))) return error("FILE_UNAVAILABLE")
+                download(current, req)
+            } else clients.whileCurrent(grant) {
+                when (req.action) {
+                    "send" -> send(current, req, grant)
+                    "upload" -> upload(req, grant.id)
+                    "approve" -> if (current.active?.allowsClientDecision() == true) approve(current, req) else error("STALE")
+                    "run", "stop" -> runAction(current, req, privateOnly = true)
+                    else -> error("FORBIDDEN")
+                }
+            } ?: return error("AUTH")
+            store.clientReply(id, result, rights)
+        }
+    }
+
+    /** A family delegation link may hand this assistant one task per run id and read only that run's
+     * status. The recipient uses its own current model, approval mode, workspace and history. */
+    suspend fun linkRequest(req: HostRequest, clients: ClientDirectory, grant: ClientGrant): HostReply = mutex.withLock {
+        val current = currentView() ?: return error("NOT_FOUND")
+        clients.whileCurrent(grant) {
+            when (req.action) {
+                com.henry.dalapp.host.FamilyLinkActions.DELEGATE -> linkDelegate(current, req, grant.id)
+                com.henry.dalapp.host.FamilyLinkActions.STATUS -> {
+                    val run = current.active?.takeIf { it.id == req.runId } ?: store.runState(id, req.runId)
+                    if (run == null || store.linkRunClient(id, req.runId) != grant.id) error("NOT_FOUND")
+                    else HostReply(true, run = run.linkResult())
+                }
+                else -> error("FORBIDDEN")
+            }
+        } ?: error("AUTH")
+    }
+
+    /** Removing a link stops the task it handed over here, as an owner stop would; its result has no reader left. */
+    suspend fun stopLinkRun(client: String) {
+        mutex.withLock {
+            val current = currentView() ?: return
+            val active = current.active ?: return
+            if (store.linkRunClient(id, active.id) != client) return
+            runAction(current, HostRequest("stop", runId = active.id, groupId = active.groupId))
+        }
+    }
+
+    /** Same run id from the same link: report the existing run. Anything else under that id is refused. */
+    private fun linkDelegate(current: HostAssistant, req: HostRequest, client: String): HostReply {
+        val source = req.delegationSource ?: return error("INVALID")
+        val title = req.delegationTitle
+        if (!validUuid(req.runId) || req.text.isBlank() || req.text.length > MAX_LINK_TASK_CHARS ||
+            title.isBlank() || title.length > 100 || title.any(Char::isISOControl)) return error("INVALID")
+        if (source.device != DelegationDevice.HOST || source.delegationId != req.runId || source.imageReceiptDigest != null ||
+            !validUuid(source.assistantId) || !ResidentProfile.validName(source.assistantName) ||
+            source.assistantName != source.assistantName.trim()) return error("INVALID")
+        if (store.groupKey(id, req.runId) != null || store.hasHistoryOperation(id, req.runId)) return error("INVALID")
+        if (store.linkRunOwner(client, req.runId)?.let { it != id } == true) return error("INVALID")
+        store.run(id, req.runId)?.let { previous ->
+            if (store.linkRunClient(id, req.runId) != client || previous.question.role != MessageRole.USER ||
+                previous.question.content != req.text || previous.question.delegationSource != source ||
+                previous.state.issuer != source.assistantName || previous.state.delegationTitle != title) return error("INVALID")
+            return HostReply(true, run = (current.active?.takeIf { it.id == req.runId } ?: previous.state).linkResult())
+        }
+        if (current.active != null) return error("BUSY")
+        val reply = start(current, HostRun(req.runId, RUNNING, delegationTitle = title), req.text,
+            sharing.config.grant(current.modelId), source = source, linkClient = client)
+        return if (reply.ok) reply.copy(run = reply.run?.linkResult()) else reply
+    }
+
+    /** Only status and the returned text leave this host; never an approval preview or a tool call. */
+    private fun HostRun.linkResult() = HostRun(id, status,
+        if (status == RUNNING || status == APPROVAL) "" else detail.take(MAX_DELEGATION_DETAIL))
+
+    private fun upload(req: HostRequest, client: String? = null): HostReply {
+        if (store.runState(id, req.runId) != null || store.groupKey(id, req.runId) != null) return error("STALE")
+        val upload = req.upload ?: return error("INVALID")
+        val receipt = store.uploads.receive(id, req.runId, upload, client) ?: return error("INVALID_UPLOAD")
+        return HostReply(true, upload = receipt)
+    }
+
+    private fun download(current: HostAssistant, req: HostRequest): HostReply {
+        val file = req.download ?: return error("INVALID")
+        if (file.attachmentId != null) {
+            val chunk = store.generatedMediaChunk(id, file) ?: return error("FILE_UNAVAILABLE")
+            return HostReply(true, file = chunk)
+        }
+        return if (current.active != null) error("BUSY") else store.download(id, file)
     }
 
     private fun cancelContinuations(): Boolean {
@@ -245,7 +343,7 @@ internal class AssistantLane(
         return HostReply(true)
     }
 
-    private suspend fun chat(req: HostRequest): HostReply {
+    private suspend fun chat(req: HostRequest, client: com.henry.dalapp.host.ClientRights? = null): HostReply {
         val after = req.after
         val before = req.before
         if (after != null && before != null || req.waitMillis !in 0..HostWire.MAX_WAIT_MILLIS ||
@@ -284,7 +382,7 @@ internal class AssistantLane(
                 planReceipt = planReceipt.takeIf { liveChat },
                 toolActivity = toolActivity?.takeIf { activity ->
                     liveChat && active?.status == RUNNING && active.id == activity.runId && activity.runningCallIds.isNotEmpty()
-                })
+                }).let { if (client == null) it else store.clientReply(id, it, client) }
         }
     }
 
@@ -388,7 +486,7 @@ internal class AssistantLane(
             GroupTurn.idle(thread, HostedId(req.serverId, id).key, remote = true, delivery = req.groupDelivery ?: DeliverResponseConfig())
         }
         val value = try {
-            val handoffs = ServerHandoffs(assistant, lanes, store, sharing)
+            val handoffs = ServerHandoffs(assistant, lanes, store, sharing, links)
             if (group == null) turn.context(assistant, config, model, store.history(id, ""), handoffs, req.userGrant)
             else turn.groupContext(assistant, config, model, group, handoffs, req.userGrant)
         } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
@@ -478,7 +576,7 @@ internal class AssistantLane(
         val summaryGrant = checkNotNull(config.grant(summaryId))
         try {
             mutex.withLock { currentCoroutineContext().ensureActive() }
-            marker = turn.compact(profile, config, preset, run, history, ServerHandoffs(profile, lanes, store, sharing), group, userGrant)
+            marker = turn.compact(profile, config, preset, run, history, ServerHandoffs(profile, lanes, store, sharing, links), group, userGrant)
             status = SUCCEEDED
             detail = when {
                 marker == null -> "已保留最近一轮，暂时没有更早的内容可压缩。"
@@ -522,7 +620,8 @@ internal class AssistantLane(
         }
     }
 
-    private fun send(current: HostAssistant, req: HostRequest): HostReply {
+    private fun send(current: HostAssistant, req: HostRequest, access: ClientGrant? = null): HostReply {
+        val client = access?.id
         if (!validUuid(req.runId) || req.text.isBlank() && req.attachments.isEmpty() || req.text.length > com.henry.dalapp.host.HostWire.MAX_CHAT_CHARS) return error("INVALID")
         val source = req.delegationSource
         if (source != null && req.attachments.isNotEmpty()) return error("INVALID")
@@ -533,7 +632,7 @@ internal class AssistantLane(
                 source.assistantName != source.assistantName.trim())) return error("INVALID")
         if (store.groupKey(id, req.runId) != null || store.hasHistoryOperation(id, req.runId)) return error("INVALID")
         store.run(id, req.runId)?.let { previous ->
-            if (previous.state.compacting || previous.question.role != MessageRole.USER || previous.state.taskId.isNotEmpty() || previous.question.content != req.text ||
+            if (store.runClient(id, req.runId) != client || previous.state.compacting || previous.question.role != MessageRole.USER || previous.state.taskId.isNotEmpty() || previous.question.content != req.text ||
                 previous.question.delegationSource != source || previous.state.issuer != source?.assistantName.orEmpty() ||
                 previous.state.delegationTitle != req.delegationTitle ||
                 !store.matchesIncoming(id, req.runId, previous.question, req.attachments)) {
@@ -544,9 +643,10 @@ internal class AssistantLane(
         if (source == null && (req.history?.epoch ?: HISTORY_INITIAL) != store.readHistory { historyEpoch(id) }) return error("STALE")
         if (current.active != null) return error("BUSY")
         if (current.modelId != req.modelId || current.mode != req.mode ||
-            req.revision != 0L && req.revision != current.revision) return error("STALE")
+            (client != null || req.revision != 0L) && req.revision != current.revision) return error("STALE")
         return start(current, HostRun(req.runId, RUNNING, delegationTitle = req.delegationTitle),
-            req.text, req.modelGrant, source = source, incoming = req.attachments, userGrant = req.userGrant, expectedPolicy = req.compaction)
+            req.text, req.modelGrant, source = source, incoming = req.attachments, userGrant = req.userGrant,
+            expectedPolicy = req.compaction, access = access)
     }
 
     private fun groupSend(current: HostAssistant, req: HostRequest): HostReply {
@@ -687,8 +787,14 @@ internal class AssistantLane(
         expected: ServerTurn.Permissions? = null, group: GroupTurn? = null, groupDigest: String? = null,
         incoming: List<com.henry.dalapp.host.HostAttachmentRef> = emptyList(), history: HistoryOperation? = null,
         groupRef: com.henry.dalapp.host.HostGroupRef? = null, userGrant: Long? = null,
-        expectedPolicy: HostCompaction? = null, replyContinuation: ReplyContinuation? = null): HostReply {
-        if (incoming.isNotEmpty() && store.uploads.resolve(id, initial.id, incoming) == null) return error("FILE_UNAVAILABLE")
+        expectedPolicy: HostCompaction? = null, replyContinuation: ReplyContinuation? = null, access: ClientGrant? = null,
+        linkClient: String? = null): HostReply {
+        val client = access?.id
+        // Only the host's authenticated grant can select a constrained turn. This copy goes to
+        // the normal private journal and runner, but registers no tools or MCP sessions.
+        val textOnly = access?.assistants?.getValue(id)?.textOnly == true
+        if (textOnly && incoming.isNotEmpty()) return error("FORBIDDEN")
+        if (incoming.isNotEmpty() && store.uploads.resolve(id, initial.id, incoming, client) == null) return error("FILE_UNAVAILABLE")
         check(continuation == null || task == null && source == null)
         check((group != null) == initial.isGroup && (groupDigest != null) == initial.isGroup)
         check(group == null || task == null && source == null && sender == null && continuation == null)
@@ -698,23 +804,24 @@ internal class AssistantLane(
             source != null -> store.nextDelegationStart(id, System.currentTimeMillis())
             else -> initial.startedAt
         })
-        val failure = sharing.admit(id, current.modelId, grant, expectedPolicy) { config, model ->
+        val failure = sharing.admit(id, current.modelId, grant, expectedPolicy, requirePolicyMatch = client != null) { config, model ->
             scope.ensureActive()
             val permissions = turn.permissions(config)
             check(expected == null || expected == permissions)
             val questionToStore = if (continuation == null && task == null && source == null && history == null)
                 store.withConversationNotice(id, config.serverId, question, group) else question
-            if (group == null) store.begin(id, questionToStore, run, task, sender, incoming, history, replyContinuation)
+            if (group == null) store.begin(id, questionToStore, run, task, sender, incoming, history, replyContinuation, client, linkClient)
             else store.beginGroup(id, questionToStore, run, group.input.thread.events.last().id, checkNotNull(groupDigest),
                 incoming, checkNotNull(groupRef), prelude = group.prelude(model))
             // Cleanup failure never turns a committed send into a failure. The bounded sweep will retry.
-            if (incoming.isNotEmpty()) runCatching { store.uploads.discard(id, run.id) }
+            if (incoming.isNotEmpty()) runCatching { store.uploads.discard(id, run.id, client) }
             groupFiles = group?.let { ServerGroupAttachments(id, run, it.input, store.uploads, mutex, ::transcriptChanged) }
             stopRequested = false
             publish(current.copy(active = run))
             // Enter try/finally now, even if stop/revoke arrives before the worker is dispatched.
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                execute(current, config, current.applyReasoning(model), checkNotNull(grant), run, origin, permissions, group,
+                val selected = if (textOnly) model.copy(supportsTools = false) else model
+                execute(current, config, current.applyReasoning(selected), checkNotNull(grant), run, origin, permissions, group,
                     scheduled = task?.let { com.henry.dalapp.tasks.ScheduledExecution(it.spec(id), it.baseline, model) },
                     regenerating = history?.let { it.action == HostHistoryActions.REGENERATE || it.action == HostHistoryActions.RESUBMIT ||
                          it.action == HostHistoryActions.CONTINUE && it.variant.isNotEmpty() } == true,
@@ -730,6 +837,9 @@ internal class AssistantLane(
         if (stopRequested || job?.isActive != true || run.status != APPROVAL || run.id != req.runId ||
             run.groupId != req.groupId || run.approvalId != req.approvalId) return error("STALE")
         if (req.guestPortraits.isNotEmpty() && run.approvalCall?.name != SEND_EXPRESSION) return error("INVALID")
+        // A decline may carry one note for the model, delivered in the same decision. Scene consent has no receipt to carry it.
+        if (req.text.isNotEmpty() && (req.approved || run.approvalCall?.name == SEND_EXPRESSION ||
+                !ApprovalDecision.validNote(req.text))) return error("INVALID")
         val guests = if (req.approved) approval.owner.validate(req.guestPortraits) else null
         val proposal = if (req.approved) run.phoneProposal() else null
         val edit = req.phoneEdit
@@ -747,18 +857,18 @@ internal class AssistantLane(
         }
         when {
             edit?.saved == false -> approval.answer.completeExceptionally(ApprovalSaveFailed())
-            !req.approved -> approval.answer.complete(false)
+            !req.approved -> approval.answer.complete(ApprovalDecision(false, req.text))
             guests == null -> approval.answer.completeExceptionally(ExpressionProblem(ExpressionProblem.PORTRAIT))
             else -> {
                 approval.owner.accept(guests)
-                approval.answer.complete(true)
+                approval.answer.complete(ApprovalDecision(true))
             }
         }
         return HostReply(true, run = next, revision = edit?.revision ?: 0L)
     }
 
-    private suspend fun awaitApproval(owner: ServerRunApprovals, call: ToolCall, preview: String): Boolean {
-        val answer = CompletableDeferred<Boolean>()
+    private suspend fun awaitApproval(owner: ServerRunApprovals, call: ToolCall, preview: String): ApprovalDecision {
+        val answer = CompletableDeferred<ApprovalDecision>()
         mutex.withLock {
             currentCoroutineContext().ensureActive()
             val current = checkNotNull(view)
@@ -779,7 +889,7 @@ internal class AssistantLane(
         userGrant: Long?, groupRef: com.henry.dalapp.host.HostGroupRef?, scheduled: com.henry.dalapp.tasks.ScheduledExecution?,
         replyContinuation: ReplyContinuation?) {
         var taskBaseline: String? = null
-        val handoffs = ServerHandoffs(profile, lanes, store, sharing)
+        val handoffs = ServerHandoffs(profile, lanes, store, sharing, links)
         val approvals = ServerRunApprovals(HostedId(config.serverId, id), group?.input?.thread?.profile?.members,
             group?.addressedByOwner == true, { guests ->
                 groupRef != null && view?.active?.id == admitted.id && store.groupGuestsCurrent(id, groupRef, guests)
@@ -816,6 +926,7 @@ internal class AssistantLane(
                 replaceProfile = { before, next -> savePersona(admitted.id, before, next) },
                 effects = effects, followingUp = admitted.id != origin, replyContinuation = replyContinuation,
                 onModelTurn = { enteredModelTurn = true },
+                onCommands = { commands = it },
                 onInterruptedReply = { partial ->
                     check(interruptedReply == null && partial.expression != null && partial.validExpression() && partial.attachments.isNotEmpty())
                     interruptedReply = partial

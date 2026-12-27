@@ -29,10 +29,7 @@ import okhttp3.Request
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
-const val APP_REPO_OWNER = "Hhhhenrry-HA"
-const val APP_REPO_NAME = "Dalapp"
-private const val LATEST_RELEASE_API_URL =
-    "https://api.github.com/repos/$APP_REPO_OWNER/$APP_REPO_NAME/releases/latest"
+private const val LATEST_RELEASE_API_URL = com.henry.dalapp.host.DalappRelease.LATEST_API
 
 sealed interface UpdateCheckState {
     data object Idle : UpdateCheckState

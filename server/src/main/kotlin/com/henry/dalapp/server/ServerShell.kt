@@ -21,8 +21,9 @@ import java.util.logging.Level
 import java.util.logging.Logger
 
 /** One non-interactive command as the daemon's Linux account, starting in the assistant's workspace.
- * The caller owns approval; whether a command may run is decided by the assistant's approval mode. */
-internal class ServerShell(private val root: Path) : ShellExecutionPort {
+ * The caller owns approval; whether a command may run is decided by the assistant's approval mode.
+ * [toolDirs] are a project's registered tool folders; the assistant's own workspace has none. */
+internal class ServerShell(private val root: Path, private val toolDirs: List<Path> = emptyList()) : ShellExecutionPort {
     override suspend fun openInteractiveTerminal(cols: Int, rows: Int): InteractiveTerminalSession =
         throw UnsupportedOperationException("Server shell has no interactive terminal")
 
@@ -40,7 +41,7 @@ internal class ServerShell(private val root: Path) : ShellExecutionPort {
                 withContext(Dispatchers.IO) {
                     // An approval names a directory; never run it in one swapped in afterwards.
                     check(approved == listOf(snapshot(root), snapshot(directory))) { "Working directory changed" }
-                    launchCommand(directory, command, timeoutMs, capture)
+                    launchCommand(directory, command, timeoutMs, capture, toolDirs)
                 }
             }
         }
@@ -69,7 +70,17 @@ private val supervisor = """
     IFS= read -r unused
 """.trimIndent()
 
-private suspend fun launchCommand(directory: Path, command: String, timeoutMs: Long, capture: CommandCapture): ShellExecResult {
+/** Pure: the daemon's own variables (pairing, service settings) are not the command's environment. */
+internal fun linuxEnvironment(home: String, toolDirs: List<Path>, javaHome: Path?): Map<String, String> = buildMap {
+    put("HOME", home)
+    put("PATH", commandSearchPath(toolDirs, ACCOUNT_PATH.split(':'), ':'))
+    put("LANG", "C.UTF-8")
+    javaHome?.let { put("JAVA_HOME", it.toString()) }
+}
+
+private suspend fun launchCommand(
+    directory: Path, command: String, timeoutMs: Long, capture: CommandCapture, toolDirs: List<Path>,
+): ShellExecResult {
     val setsid = systemExecutable("setsid")
     val kill = systemExecutable("kill")
     val status = Files.createTempFile("dalapp-exit-", ".status")
@@ -77,11 +88,8 @@ private suspend fun launchCommand(directory: Path, command: String, timeoutMs: L
         currentCoroutineContext().ensureActive()
         val process = ProcessBuilder(setsid, SHELL, "-c", supervisor, "dalapp-command", command, status.toString())
             .directory(directory.toFile()).apply {
-                // The daemon's own variables (pairing, service settings) are not the command's environment.
                 environment().clear()
-                environment()["HOME"] = System.getProperty("user.home")
-                environment()["PATH"] = ACCOUNT_PATH
-                environment()["LANG"] = "C.UTF-8"
+                environment().putAll(linuxEnvironment(System.getProperty("user.home"), toolDirs, commandJavaHome(toolDirs, "java")))
             }.start()
         val pid = process.pid()
         // Don't let the supervisor execute the command until setsid has isolated this exact child.

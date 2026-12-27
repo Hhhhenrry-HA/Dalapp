@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ToolStep
+import com.henry.dalapp.host.ToolActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll

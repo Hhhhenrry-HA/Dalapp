@@ -38,8 +38,8 @@ internal fun needsLocalNetworkPermission(host: String, sdk: Int): Boolean = sdk 
 
 /** Gate the first connection, not a retry: WebView and SSH both inherit the app's permission. */
 @Composable
-fun deviceNetworkReady(host: String, visible: Boolean = true, onCancel: () -> Unit): Boolean {
-    if (!needsLocalNetworkPermission(host, Build.VERSION.SDK_INT)) return true
+fun deviceNetworkReady(host: String, visible: Boolean = true, lanDevice: Boolean = false, onCancel: () -> Unit): Boolean {
+    if (!needsLocalNetworkPermission(host, Build.VERSION.SDK_INT) && !(lanDevice && Build.VERSION.SDK_INT >= 37)) return true
     val context = LocalContext.current
     val permission = Manifest.permission.ACCESS_LOCAL_NETWORK
     fun allowed() = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED

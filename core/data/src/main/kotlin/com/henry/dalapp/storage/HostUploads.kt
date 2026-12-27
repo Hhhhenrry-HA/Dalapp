@@ -30,6 +30,19 @@ suspend fun HostFleet.uploadAttachments(
     onProgress: (Long, Long) -> Unit = { _, _ -> },
 ): List<HostAttachmentRef> {
     HostedId(serverId, assistantId)
+    return uploadFiles(runId, attachments, onProgress) { input ->
+        val wire = HostRequest("upload", serverId = serverId, assistantId = assistantId, runId = runId, upload = input)
+        try { request(sshId, wire) } catch (_: IOException) {
+            currentCoroutineContext().ensureActive()
+            // A lost acknowledgement can only repeat the same offset and bytes for this run.
+            request(sshId, wire)
+        }
+    }
+}
+
+internal suspend fun uploadFiles(runId: String, attachments: List<MessageAttachment>,
+    onProgress: (Long, Long) -> Unit, transfer: suspend (HostUpload) -> com.henry.dalapp.host.HostReply,
+): List<HostAttachmentRef> {
     require(runId.length == 36 && UUID.fromString(runId).toString() == runId)
     require(attachments.size <= HostUpload.MAX_FILES && attachments.map { it.id }.toSet().size == attachments.size)
     val files = withContext(Dispatchers.IO) {
@@ -69,12 +82,7 @@ suspend fun HostFleet.uploadAttachments(
     onProgress(0, total)
     for ((path, ref) in files) {
         suspend fun exchange(input: HostUpload): HostUploadReceipt {
-            val wire = HostRequest("upload", serverId = serverId, assistantId = assistantId, runId = runId, upload = input)
-            val result = try { request(sshId, wire) } catch (_: IOException) {
-                currentCoroutineContext().ensureActive()
-                // A lost acknowledgement can only repeat the same offset and bytes for this run.
-                request(sshId, wire)
-            }
+            val result = transfer(input)
             if (!result.ok) throw HostFailure(result.error)
             val receipt = result.upload ?: throw HostFailure("INVALID")
             if (receipt.nextOffset !in 0..ref.size || receipt.complete != (receipt.nextOffset == ref.size) ||

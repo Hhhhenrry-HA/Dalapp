@@ -1,9 +1,13 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ToolStep
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ToolCall
 import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.env.FileChange
+import com.henry.dalapp.env.FileEffect
+import com.henry.dalapp.env.fileApprovalPreview
 import com.henry.dalapp.env.ToolNames
 import com.henry.dalapp.env.office.alignOffsetX
 import com.henry.dalapp.env.office.alignOffsetY

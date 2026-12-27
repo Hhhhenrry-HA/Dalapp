@@ -2,14 +2,11 @@ package com.henry.dalapp.server
 
 import com.henry.dalapp.host.*
 import org.junit.Assert.*
-import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
-import java.nio.file.SecureDirectoryStream
-import java.nio.file.attribute.BasicFileAttributes
 import java.util.Base64
 import java.util.UUID
 import java.security.MessageDigest
@@ -20,7 +17,6 @@ class ServerWorkspaceTest {
 
     private fun fixture(): Pair<java.nio.file.Path, ServerWorkspace> {
         val root = folder.newFolder().toPath().toRealPath()
-        assumeTrue(Files.newDirectoryStream(root).use { it is SecureDirectoryStream<*> })
         return root to ServerWorkspace(root, WorkspaceMoveJournal(folder.newFolder().toPath().resolve("move.json")))
     }
 
@@ -28,17 +24,64 @@ class ServerWorkspaceTest {
         val (root, workspace) = fixture()
         val privateDir = folder.newFolder().toPath()
         val privateFile = Files.writeString(privateDir.resolve("private.txt"), "untouched")
-        Files.createSymbolicLink(root.resolve("dir-link"), privateDir)
-        Files.createSymbolicLink(root.resolve("file-link"), privateFile)
-        Files.createLink(root.resolve("hard-link"), privateFile)
-        for (path in listOf("../private.txt", privateFile.toString(), "dir-link/private.txt", "file-link", "hard-link", ".dalapp-txn-hidden")) {
-            assertFalse(workspace.execute(HostWorkspaceRequest(WorkspaceAction.TEXT, path)).ok)
-            assertFalse(workspace.execute(HostWorkspaceRequest(WorkspaceAction.SAVE, path, text = "injected", original = "untouched")).ok)
+        withDirectoryAlias(root.resolve("dir-link"), privateDir) {
+            if (windowsHost) Files.createLink(root.resolve("file-link"), privateFile)
+            else Files.createSymbolicLink(root.resolve("file-link"), privateFile)
+            Files.createLink(root.resolve("hard-link"), privateFile)
+            for (path in listOf("../private.txt", privateFile.toString(), "dir-link/private.txt", "file-link", "hard-link", ".dalapp-txn-hidden")) {
+                assertFalse(workspace.execute(HostWorkspaceRequest(WorkspaceAction.TEXT, path)).ok)
+                assertFalse(workspace.execute(HostWorkspaceRequest(WorkspaceAction.SAVE, path, text = "injected", original = "untouched")).ok)
+            }
+            assertFalse(workspace.execute(HostWorkspaceRequest(WorkspaceAction.MKDIR, "dir-link/outside")).ok)
+            assertFalse(Files.exists(privateDir.resolve("outside")))
+            assertEquals("untouched", Files.readString(privateFile))
+            assertTrue(workspace.execute(HostWorkspaceRequest(WorkspaceAction.LIST)).workspace!!.entries.isEmpty())
         }
-        assertFalse(workspace.execute(HostWorkspaceRequest(WorkspaceAction.MKDIR, "dir-link/outside")).ok)
-        assertFalse(Files.exists(privateDir.resolve("outside")))
-        assertEquals("untouched", Files.readString(privateFile))
-        assertTrue(workspace.execute(HostWorkspaceRequest(WorkspaceAction.LIST)).workspace!!.entries.isEmpty())
+    }
+
+    @Test fun `neither memory indexing nor retirement follows aliases into another home`() {
+        val files = AssistantFiles(folder.newFolder().toPath())
+        val id = UUID.randomUUID().toString()
+        val memory = files.directory(id, "memory")
+        val outside = folder.newFolder().toPath()
+        val secret = Files.writeString(outside.resolve("private.md"), "must remain")
+        Files.writeString(memory.resolve("own.md"), "mine")
+        Files.createLink(memory.resolve("linked.md"), secret)
+        withDirectoryAlias(memory.resolve("nested"), outside) {
+            assertEquals(listOf("own.md"), memoryPaths(memory) { true })
+            files.remove(id)
+            assertFalse(Files.exists(memory))
+            assertEquals("must remain", Files.readString(secret))
+        }
+    }
+
+    @Test fun `interrupted replacement restores the original or recognizes its published successor without overwriting a third writer`() {
+        for (state in listOf("missing", "published", "unrelated")) {
+            val root = folder.newFolder().toPath().toRealPath()
+            val journal = WorkspaceMoveJournal(folder.newFolder().toPath().resolve("move.json"))
+            val original = Files.writeString(root.resolve("work.txt"), "original")
+            val candidate = Files.writeString(root.resolve("new"), "published")
+            val id = UUID.randomUUID().toString()
+            val backup = root.resolve(com.henry.dalapp.model.WorkspacePath.STAGING_PREFIX + id)
+            val links = serverPlatform.workspace.fileLinks
+            val old = links.attributes(original)
+            journal.start(WorkspaceMoveJournal.Entry("work.txt", id, old.fileKey().toString(), old.creationTime().toString(),
+                links.attributes(candidate).fileKey().toString()))
+            Files.move(original, backup)
+            if (state == "published") Files.move(candidate, original)
+            if (state == "unrelated") Files.writeString(original, state)
+            val result = ServerWorkspace(root, journal).execute(HostWorkspaceRequest(WorkspaceAction.LIST))
+            if (state == "unrelated") {
+                assertEquals("WORKSPACE_CHANGED", result.error)
+                assertEquals("original", Files.readString(backup))
+                assertNotNull(journal.read())
+            } else {
+                assertTrue(result.ok)
+                assertNull(journal.read())
+                assertFalse(Files.exists(backup))
+            }
+            assertEquals(if (state == "missing") "original" else state, Files.readString(original))
+        }
     }
 
     @Test fun `create and move never replace files and stale delete keeps replaced content`() {
@@ -72,6 +115,45 @@ class ServerWorkspaceTest {
         assertEquals("notes (2).txt", reply.workspace!!.imported)
         assertEquals(0L, Files.size(root.resolve("notes (2).txt")))
         assertEquals("keep me", Files.readString(root.resolve("notes.txt")))
+    }
+
+    @Test fun `directory sync failure after publication leaves the import unconfirmed`() {
+        val (root, _) = fixture()
+        val journal = WorkspaceMoveJournal(folder.newFolder().toPath().resolve("move.json"))
+        val storage = object : WorkspaceAccess by serverPlatform.workspace {
+            override fun syncDirectory(path: java.nio.file.Path) { throw java.io.IOException() }
+        }
+        val staging = folder.newFolder().toPath().resolve("temporary.part")
+        val reply = ServerWorkspace(root, journal, storage).execute(
+            HostWorkspaceRequest(WorkspaceAction.IMPORT, target = "notes.txt"), staging = staging,
+        )
+        assertEquals("WORKSPACE_IMPORT_UNCONFIRMED", reply.error)
+        assertFalse(Files.exists(staging))
+        assertEquals(listOf("notes.txt"), Files.newDirectoryStream(root).use { files -> files.map { it.fileName.toString() } })
+    }
+
+    @Test fun `failure writing final import receipt returns only a confirmed outcome or the original intent`() {
+        for (persisted in listOf(false, true)) {
+            val owner = UUID.randomUUID().toString()
+            val run = UUID.randomUUID().toString()
+            val request = HostRequest(HOST_WORKSPACE_WRITE, assistantId = owner, runId = run,
+                workspace = HostWorkspaceRequest(WorkspaceAction.IMPORT, target = "report.txt"))
+            val status = request.copy(action = HOST_WORKSPACE_READ, workspace = HostWorkspaceRequest(WorkspaceAction.IMPORT_STATUS))
+            val expected = if (persisted) WorkspaceImportState.COMPLETE else WorkspaceImportState.UNCONFIRMED
+            val failure = object : PrivateStorage by serverPlatform.storage {
+                override fun writeRecord(path: java.nio.file.Path, staging: java.nio.file.Path, bytes: ByteArray, replace: Boolean) {
+                    if (!replace || persisted) serverPlatform.storage.writeRecord(path, staging, bytes, replace)
+                    if (replace) throw java.io.IOException()
+                }
+            }
+            ServerStore(folder.newFolder().toPath()).use { store ->
+                assertEquals(expected, store.workspace(owner, request, failure).workspace?.importState)
+                assertEquals(expected, store.workspace(owner, status).workspace?.importState)
+                assertEquals(expected, store.workspace(owner, request).workspace?.importState)
+                val root = store.files.directory(owner, "workspace")
+                assertEquals(listOf("report.txt"), Files.newDirectoryStream(root).use { it.map { file -> file.fileName.toString() } })
+            }
+        }
     }
 
     @Test fun `lost final replies replay the same empty and uploaded imports after restart`() {
@@ -137,7 +219,7 @@ class ServerWorkspaceTest {
         val (root, _) = fixture()
         val journal = WorkspaceMoveJournal(folder.newFolder().toPath().resolve("move.json"))
         val original = Files.writeString(root.resolve("before"), "keep content")
-        val attr = Files.readAttributes(original, BasicFileAttributes::class.java)
+        val attr = serverPlatform.workspace.fileLinks.attributes(original)
         journal.start(WorkspaceMoveJournal.Entry("before", "after", attr.fileKey().toString(), attr.creationTime().toString()))
         Files.createLink(root.resolve("after"), original)
         val restarted = ServerWorkspace(root, journal)
@@ -151,7 +233,7 @@ class ServerWorkspaceTest {
         val (root, _) = fixture()
         val journal = WorkspaceMoveJournal(folder.newFolder().toPath().resolve("move.json"))
         val original = Files.writeString(root.resolve("before"), "keep content")
-        val attr = Files.readAttributes(original, BasicFileAttributes::class.java)
+        val attr = serverPlatform.workspace.fileLinks.attributes(original)
         journal.start(WorkspaceMoveJournal.Entry("before", "after", attr.fileKey().toString(), attr.creationTime().toString()))
         val destination = Files.createLink(root.resolve("after"), original)
         Files.delete(original)

@@ -1,11 +1,13 @@
 package com.henry.dalapp.env
 
 import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.CurrentToolCall
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.PreparedTool
 import com.henry.dalapp.agent.ToolExecutionResult
 import com.henry.dalapp.agent.ToolOutcomeStatus
 import com.henry.dalapp.agent.TurnToolWork
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -26,12 +28,23 @@ import java.io.File
 import java.util.UUID
 
 internal const val COMMAND_WAIT_MS = 5_000L
-internal const val COMMAND_MAX_WAIT_MS = 30_000L
+// A wait only suspends this turn; stopping the run cancels it. Builds take minutes, so allow two per poll.
+internal const val COMMAND_MAX_WAIT_MS = 120_000L
 internal const val COMMAND_TIMEOUT_MS = 30_000L
 internal const val COMMAND_MAX_TIMEOUT_MS = 30 * 60 * 1_000L
 private const val MAX_COMMANDS_PER_TURN = 16
 private const val STOPPED_OUTPUT = -1
 private const val OUTPUT_FORMAT = 1
+
+/** Live output of one command for a reader of the chat. Memory only: it ends with the turn and is never stored.
+ * Byte counts cover the whole stream; [exitCode] is known only after a normal exit. */
+@Serializable
+data class CommandTail(
+    val stdout: String, val stderr: String, val stdoutBytes: Long, val stderrBytes: Long,
+    val finished: Boolean, val exitCode: Int? = null,
+) {
+    companion object { const val BYTES = 8 * 1024 }
+}
 
 /** The turn owns every running command, its staged output and its workspace authorization. */
 class CommandSession : Closeable, TurnToolWork {
@@ -86,6 +99,7 @@ class CommandSession : Closeable, TurnToolWork {
 
     internal suspend fun start(target: String, prepared: PreparedCommand, waitMs: Long): RunningCommand? {
         currentCoroutineContext().ensureActive()
+        val call = currentCoroutineContext()[CurrentToolCall]?.call?.wireId()
         val command = synchronized(this) {
             check(!closed)
             if (records.size >= MAX_COMMANDS_PER_TURN) {
@@ -96,6 +110,7 @@ class CommandSession : Closeable, TurnToolWork {
                 oldest.close()
             }
             val record = RunningCommand(UUID.randomUUID().toString(), target, CommandCapture(::spillDirectory))
+            call?.let(record.calls::add)
             record.launch(scope, prepared)
             records[record.id] = record
             record
@@ -111,8 +126,25 @@ class CommandSession : Closeable, TurnToolWork {
         }
     }
 
-    @Synchronized internal fun find(target: String, id: String): CommandRecord? =
-        records[id]?.takeIf { it.target == target }
+    /** Also remembers the calling tool step, so a reader can follow that step's command. */
+    internal suspend fun find(target: String, id: String): CommandRecord? {
+        val call = currentCoroutineContext()[CurrentToolCall]?.call?.wireId()
+        return synchronized(this) {
+            records[id]?.takeIf { it.target == target }?.also { record -> call?.let(record.calls::add) }
+        }
+    }
+
+    /** The latest in-memory output of the command that a tool call of this turn started or addressed. */
+    suspend fun tail(callId: String, limit: Int = CommandTail.BYTES): CommandTail? {
+        val record = synchronized(this) {
+            if (closed) null else records.values.lastOrNull { callId in it.calls }
+        } ?: return null
+        val end = record.end()
+        val finished = end != null
+        return CommandTail(record.capture.output.recent(limit, finished), record.capture.error.recent(limit, finished),
+            record.capture.output.totalBytes(), record.capture.error.totalBytes(), finished,
+            (end as? CommandEnd.Exited)?.result?.takeIf { !it.timedOut && it.exitCode >= 0 }?.exitCode)
+    }
 
     /** Called between model requests by the owner, never while a tool is running. A failed
      * launch has no process output; neither an executing nor an uncertain command can park. */
@@ -204,6 +236,8 @@ internal class StopCommand : CancellationException()
 internal sealed class CommandRecord(val id: String, val target: String, val capture: CommandCapture) : Closeable {
     // Guarded by the owning session. A running snapshot never acknowledges the final outcome.
     var reported: ToolOutcomeStatus? = null
+    /** Wire IDs of the tool calls that started or addressed this command. Guarded by the owning session. */
+    val calls = mutableSetOf<String>()
     abstract suspend fun end(): CommandEnd?
     fun terminationKnown(end: CommandEnd) = end != CommandEnd.Unconfirmed && capture.stopConfirmed
     override fun close() = capture.close()

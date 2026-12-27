@@ -19,8 +19,9 @@ data class DelegationSource(
     val imageReceiptDigest: String? = null,
 )
 
+/** HOST: another Dalapp host, admitted only through a family delegation link grant. */
 @Serializable
-enum class DelegationDevice { PHONE, SERVER }
+enum class DelegationDevice { PHONE, SERVER, HOST }
 
 fun delegationText(title: String, task: String): String = "$title\n\n$task"
 

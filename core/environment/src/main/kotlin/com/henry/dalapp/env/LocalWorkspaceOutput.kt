@@ -8,10 +8,21 @@ import kotlinx.serialization.json.*
 internal val EnvironmentKind.outputField: String? get() = when (this) {
     EnvironmentKind.LOCAL_WORKSPACE -> "localWorkspaceOutputs"
     EnvironmentKind.SERVER_WORKSPACE -> "serverWorkspaceOutputs"
-    EnvironmentKind.SSH_REMOTE -> null
+    EnvironmentKind.SSH_REMOTE, EnvironmentKind.PROJECT_WORKSPACE -> null
 }
 
 data class WorkspaceOutput(val path: String, val digest: String? = null, val sizeBytes: Long? = null)
+
+/** A display receipt for a remote private-chat reader. Retain byte verification and the file
+ * name, not the host's directory layout or any other fields from the original tool result. */
+fun WorkspaceOutput.displayReceipt(owner: EnvironmentKind): String {
+    val name = path.substringAfterLast('/')
+    return buildJsonObject {
+        put("ok", true); put("scope", WORKSPACE_SCOPE); put("workspace", LOCAL_WORKSPACE_ID)
+        put("path", name); put("digest", requireNotNull(digest)); put("sizeBytes", requireNotNull(sizeBytes))
+        putJsonArray(requireNotNull(owner.outputField)) { add(name) }
+    }.toString()
+}
 
 /** The owner is selected by the host, never by the text of a path. */
 fun localWorkspaceOutputs(receipt: AgentMessage) = workspaceDeliveries(receipt, EnvironmentKind.LOCAL_WORKSPACE).map { it.path }

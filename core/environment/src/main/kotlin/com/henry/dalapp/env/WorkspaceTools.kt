@@ -33,6 +33,8 @@ enum class EnvironmentKind(val labelZh: String) {
     LOCAL_WORKSPACE("本机工作区"),
     SERVER_WORKSPACE("服务器工作区"),
     SSH_REMOTE("远程 SSH"),
+    /** A real folder registered on a Dalapp host. Never the assistant's own workspace. */
+    PROJECT_WORKSPACE("项目工作区"),
 }
 
 data class EnvironmentStatus(
@@ -81,8 +83,9 @@ class LocalDirectoryWorkspace(
         ready = true,
         detail = rootDir.name,
     ),
+    links: WorkspaceFileLinks = WorkspaceFileLinks.Unix,
 ) : WorkspacePort {
-    override val files = FileSpace(LocalFiles(rootDir.toPath(), status.kind))
+    override val files = FileSpace(LocalFiles(rootDir.toPath(), status.kind, links))
 }
 
 private class FileTool(
@@ -122,7 +125,9 @@ private class FileTool(
                     if (mutation == null && name != ToolNames.READ_IMAGE) {
                         files.space.readShared {
                             currentCoroutineContext().ensureActive()
-                            result(scope, files.query(name, arguments))
+                            // A project folder is a real repository: skip what git itself ignores.
+                            val gitIgnore = scope == WORKSPACE_SCOPE && status.kind == EnvironmentKind.PROJECT_WORKSPACE
+                            result(scope, files.query(name, arguments, gitIgnore))
                         }
                     } else files.space.exclusive {
                         currentCoroutineContext().ensureActive()

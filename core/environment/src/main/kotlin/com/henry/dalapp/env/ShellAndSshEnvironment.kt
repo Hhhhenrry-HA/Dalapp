@@ -89,6 +89,7 @@ enum class SshAuthType {
 }
 
 private val assistantHostKeyPattern = Regex("SHA256:[A-Za-z0-9+/]{43}")
+fun isSshHostFingerprint(value: String) = assistantHostKeyPattern.matches(value)
 
 @Serializable
 data class SshEnvironmentConfig(
@@ -108,7 +109,7 @@ data class SshEnvironmentConfig(
     @kotlinx.serialization.Transient val assistantIds: Set<String> = emptySet(),
 ) {
     // Host identity is independent of which assistants may use this device.
-    val hostVerified: Boolean get() = assistantHostKey?.matches(assistantHostKeyPattern) == true
+    val hostVerified: Boolean get() = assistantHostKey?.let(::isSshHostFingerprint) == true
     override fun toString() = "SshEnvironmentConfig($id)"
 
     val assistantAllowed: Boolean

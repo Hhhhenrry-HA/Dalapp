@@ -83,7 +83,7 @@ fun HostSetupDialog(
             !config.hostVerified -> VerifySavedHost(fleet, config, onDismiss)
             !setupStarted && (managing || device?.paired == true) && device != null -> HostManagementDialog(
                 fleet = fleet,
-                config = config,
+                sshConfig = config,
                 device = device,
                 profiles = profiles,
                 onDismiss = onDismiss,
@@ -92,6 +92,7 @@ fun HostSetupDialog(
                 mustInspect = mustInspect,
                 onRequireInspection = { mustInspect = true },
                 onRepair = { managing = true; setupStarted = true },
+                phoneAssistants = assistance?.phoneAssistants.orEmpty(),
             )
             else -> EnrollmentDialog(
                 fleet = fleet,
@@ -399,9 +400,14 @@ private fun blockerMessage(blocker: DalappHostBlocker): Int = when (blocker) {
 
 @Composable
 internal fun HostDialogContent(config: SshEnvironmentConfig, content: @Composable () -> Unit) {
+    HostDialogContent(config.name, stringResource(R.string.host_account, config.username, config.host, config.port), content)
+}
+
+@Composable
+internal fun HostDialogContent(name: String, subtitle: String?, content: @Composable () -> Unit) {
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(config.name, style = MaterialTheme.typography.titleMedium)
-        Text(stringResource(R.string.host_account, config.username, config.host, config.port))
+        Text(name, style = MaterialTheme.typography.titleMedium)
+        if (subtitle != null) Text(subtitle)
         content()
     }
 }

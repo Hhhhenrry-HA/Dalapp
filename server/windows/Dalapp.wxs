@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?define HostArgs='-cp "[DalappFolder]lib\*" $(var.Main) serve' ?>
+  <Package Name="Dalapp" Manufacturer="Dalapp" Version="$(var.Version)" Language="2052" Codepage="936"
+           UpgradeCode="90EFD634-E8BF-47F6-8DEF-B706F6E86235" Scope="perUser" InstallerVersion="500">
+    <MajorUpgrade DowngradeErrorMessage="此电脑已安装更新版本的 Dalapp。" Schedule="afterInstallInitialize" />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="DalappFolder" Name="Dalapp" />
+      </Directory>
+    </StandardDirectory>
+    <!-- The MSI owns only the application image and its startup shortcut. The host's data and
+         credentials are outside this directory and are never components of an upgrade/removal. -->
+    <StandardDirectory Id="StartupFolder">
+      <Component Id="Login" Guid="*">
+        <Shortcut Id="StartHost" Name="Dalapp" Target="[DalappFolder]runtime\bin\javaw.exe"
+                  WorkingDirectory="DalappFolder" Arguments="$(var.HostArgs)" Description="登录后运行 Dalapp" />
+        <RegistryValue Root="HKCU" Key="Software\Dalapp" Name="Login" Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="Desktop" Guid="*">
+        <Shortcut Id="OpenWindow" Name="Dalapp" Target="[DalappFolder]runtime\bin\javaw.exe"
+                  WorkingDirectory="DalappFolder" Arguments="-cp &quot;[DalappFolder]lib\*&quot; $(var.Desktop) $(var.Main)" />
+        <RegistryValue Root="HKCU" Key="Software\Dalapp" Name="Desktop" Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Feature Id="Dalapp" Title="Dalapp" Level="1">
+      <ComponentRef Id="Desktop" />
+      <ComponentRef Id="Login" />
+      <Files Directory="DalappFolder" Include="$(var.Image)\**" />
+    </Feature>
+    <CustomAction Id="StartHostNow" Directory="DalappFolder" Execute="immediate" Return="asyncNoWait" Impersonate="yes"
+                  ExeCommand="&quot;[DalappFolder]runtime\bin\javaw.exe&quot; $(var.HostArgs)" />
+    <InstallExecuteSequence>
+      <Custom Action="StartHostNow" After="InstallFinalize" Condition="NOT Installed AND NOT REMOVE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

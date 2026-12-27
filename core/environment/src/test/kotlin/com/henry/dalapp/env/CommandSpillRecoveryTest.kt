@@ -28,7 +28,8 @@ class CommandSpillRecoveryTest {
             // On systems that disallow it, closing this writer before moving is not part of the scenario.
             try {
                 Files.move(spill, spill.resolveSibling("moved"))
-            } catch (failure: java.nio.file.AccessDeniedException) {
+            } catch (failure: java.nio.file.FileSystemException) {
+                // Windows reports a sharing violation, not access denied, for an open file.
                 org.junit.Assume.assumeNoException(failure)
             }
             val head = stream.page(0, 6, finished = true)

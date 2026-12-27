@@ -75,6 +75,38 @@ class AgentRunnerContractTest {
         assertEquals("Done", produced.last().content)
     }
 
+    @Test fun declineNoteReachesTheModelOnlyThroughTheSkippedReceipt() = runTest {
+        val tool = object : AgentTool {
+            override val definition = ToolDefinition("write", "write", buildJsonObject { put("type", JsonPrimitive("object")) }, readOnly = false)
+            override suspend fun execute(arguments: JsonObject): ToolExecutionResult = error("Declined tool ran")
+        }
+        var round = 0
+        val adapter = object : LlmAdapter {
+            override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
+                val log = RequestLogEntry(provider = request.preset.provider, model = request.preset.model, url = "mock", statusCode = 200)
+                return if (++round == 1) LlmChatResult("", toolCalls = listOf(ToolCall("c1", "write", "{}")), requestLog = log)
+                else LlmChatResult("Done", requestLog = log)
+            }
+            override suspend fun fetchModels(preset: ModelPreset): List<String> = emptyList()
+        }
+        val produced = AgentRunner(adapter).run(ModelPreset(name = "Test", model = "m"), "sys",
+            listOf(AgentMessage(role = MessageRole.USER, content = "go")), ToolRegistry(listOf(tool)), ApprovalMode.ASK,
+            object : ApprovalRequester {
+                override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean = error("Boolean path used")
+                override suspend fun requestDecision(call: ToolCall, tool: ToolDefinition, preview: JsonObject?) =
+                    ApprovalDecision(false, "写到 b.txt\n别动 a.txt")
+            })
+        val receipt = produced.single { it.role == MessageRole.TOOL }
+        assertEquals(ToolOutcomeStatus.SKIPPED, receipt.toolStatus)
+        val body = kotlinx.serialization.json.Json.parseToJsonElement(receipt.content) as JsonObject
+        assertEquals(JsonPrimitive("写到 b.txt\n别动 a.txt"), body["userNote"])
+
+        assertEquals("a b", ApprovalDecision.cleanNote("  a\tb \n"))
+        assertEquals(null, ApprovalDecision.cleanNote("x".repeat(ApprovalDecision.MAX_NOTE_CHARS + 1)))
+        assertEquals(false, ApprovalDecision.validNote("a\u0007b"))
+        assertEquals(false, runCatching { ApprovalDecision(true, "note") }.isSuccess)
+    }
+
     @Test fun failedPreparationSkipsApprovalAndConfirmedPlanIsNotRebuilt() = runTest {
         val effects = mutableListOf<String>()
         val tool = object : AgentTool {

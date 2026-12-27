@@ -1,5 +1,10 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ToolStep
+import com.henry.dalapp.env.FileChange
+import com.henry.dalapp.env.FileEffect
+import com.henry.dalapp.env.fileApprovalPreview
+import com.henry.dalapp.env.patchChanges
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,10 +26,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import com.henry.dalapp.env.CommandTail
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -80,6 +89,7 @@ private val fieldLabels = mapOf(
     "stdout" to R.string.tool_detail_output,
     "stderr" to R.string.tool_detail_error,
     "matches" to R.string.tool_detail_matches,
+    "userNote" to R.string.tool_detail_user_note,
 )
 
 private fun JsonElement.readable(): String = when {
@@ -98,7 +108,14 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
     val action = toolAction(step.name, place.memory)
     val recordedPlan = remember(step.receipt) { step.receipt?.let(com.henry.dalapp.agent.TaskPlanTool::fromReceipt) }
     var raw by remember(step.call?.id, step.receipt?.id) { mutableStateOf(false) }
+    // A successful receipt carries the recorded old excerpts; otherwise only the request is compared.
+    val diffs = remember(step.name, step.call, step.receipt) {
+        if (step.name != ToolNames.WRITE && step.name != ToolNames.APPLY_PATCH) emptyList()
+        else com.henry.dalapp.env.fileDiffs(step.name, step.call?.argumentsJson.toolJson(),
+            step.receipt?.content.toolJson()?.takeIf { "changes" in it || "created" in it })
+    }
     val sheet = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
+    val live = rememberCommandTail(step)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
         Column(Modifier.padding(horizontal = 20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -141,7 +158,17 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
                     item { SelectionContainer { TaskPlanDetails(recordedPlan, Modifier.fillMaxWidth()) } }
                 } else {
                     step.call?.let {
-                        item { DetailSection(stringResource(R.string.tool_arguments), it.argumentsJson, raw, web, step.name, result = false) }
+                        item {
+                            DetailSection(stringResource(R.string.tool_arguments), it.argumentsJson, raw, web, step.name, result = false,
+                                textShownAsDiff = !raw && diffs.isNotEmpty())
+                        }
+                    }
+                    if (!raw && diffs.isNotEmpty()) item {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(stringResource(R.string.diff_title), style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary)
+                            for (diff in diffs) FileDiffSection(diff)
+                        }
                     }
                     step.receipt?.let {
                         if (!raw && step.name in setOf(ToolNames.READ_IMAGE, ToolNames.READ_OFFICE) && it.attachments.isNotEmpty()) {
@@ -149,8 +176,49 @@ internal fun ToolStepDetails(step: ToolStep, onDismiss: () -> Unit) {
                         }
                         item { DetailSection(stringResource(R.string.tool_result), it.content, raw, web, step.name, result = true) }
                     }
+                    if (!raw && live != null) item { LiveCommandOutput(live) }
                 }
             }
+        }
+    }
+}
+
+/** Reads the running turn's latest output for one call wire ID. Provided only by a hosted chat on its owner phone. */
+internal typealias CommandTailLoader = suspend (callId: String) -> CommandTail?
+internal val LocalCommandTail = staticCompositionLocalOf<CommandTailLoader?> { null }
+
+/** Polls while the sheet is open and the step's command may still run. A failed poll keeps the last output;
+ * the receipt stays the record, this view is never stored. */
+@Composable
+private fun rememberCommandTail(step: ToolStep): CommandTail? {
+    val loader = LocalCommandTail.current
+    val call = step.call?.wireId()?.takeIf { loader != null && step.followsCommand() }
+    var tail by remember(call) { mutableStateOf<CommandTail?>(null) }
+    LaunchedEffect(loader, call) {
+        if (loader == null || call == null) return@LaunchedEffect
+        while (true) {
+            loader(call)?.let { tail = it }
+            if (tail?.finished == true) break
+            delay(1_000)
+        }
+    }
+    return tail
+}
+
+@Composable
+private fun LiveCommandOutput(tail: CommandTail) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(if (tail.finished) stringResource(R.string.command_live_finished) else stringResource(R.string.command_live, CommandTail.BYTES / 1024),
+            style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+        tail.exitCode?.let { Text("${stringResource(R.string.tool_shell_exit_code)} $it", style = MaterialTheme.typography.bodySmall) }
+        Text(stringResource(R.string.command_live_bytes, stringResource(R.string.tool_detail_output), tail.stdoutBytes),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        SelectionContainer { Text(tail.stdout.ifEmpty { stringResource(R.string.tool_none) },
+            style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace) }
+        if (tail.stderrBytes > 0) {
+            Text(stringResource(R.string.command_live_bytes, stringResource(R.string.tool_detail_error), tail.stderrBytes),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            SelectionContainer { Text(tail.stderr, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace) }
         }
     }
 }
@@ -207,8 +275,9 @@ internal fun shellRequestText(args: JsonObject, preview: JsonObject? = null): St
     return rows.joinToString("\n\n")
 }
 
+/** [includeText] false: written text and edits are drawn as a [FileDiffSection] instead. */
 @Composable
-internal fun fileRequestText(name: String, args: JsonObject, includePaths: Boolean = true): String? {
+internal fun fileRequestText(name: String, args: JsonObject, includePaths: Boolean = true, includeText: Boolean = true): String? {
     if (!isFileTool(name) && !isProductTool(name)) return null
     val rows = mutableListOf<String>()
     if (name == ToolNames.EDIT_OFFICE) {
@@ -227,6 +296,7 @@ internal fun fileRequestText(name: String, args: JsonObject, includePaths: Boole
     }
     args.text("pattern")?.let { rows += stringResource(R.string.tool_file_query, it) }
     args.text("include")?.takeIf(String::isNotBlank)?.let { rows += stringResource(R.string.tool_file_include, it) }
+    if (!includeText) return rows.joinToString("\n\n")
     args.text("content")?.let { content ->
         rows += stringResource(R.string.tool_file_new_text, content.ifEmpty { stringResource(R.string.tool_file_empty_text) })
     }
@@ -436,7 +506,8 @@ private fun fileResultText(name: String, fields: JsonObject): String {
 }
 
 @Composable
-private fun DetailSection(label: String, text: String, raw: Boolean, web: Boolean, name: String, result: Boolean) {
+private fun DetailSection(label: String, text: String, raw: Boolean, web: Boolean, name: String, result: Boolean,
+                          textShownAsDiff: Boolean = false) {
     val file = isFileTool(name) || isProductTool(name)
     val shell = isCommandTool(name)
     val fields = remember(text, raw, file, shell) {
@@ -447,7 +518,7 @@ private fun DetailSection(label: String, text: String, raw: Boolean, web: Boolea
         !result && name == com.henry.dalapp.agent.UpdateProfileTool.TOOL_NAME -> profileChangesText(fields).ifEmpty { text }
         result && fields.text("error") == "tool_work_pending" -> stringResource(R.string.command_delivery_pending)
         file && result -> fileResultText(name, fields)
-        file -> fileRequestText(name, fields).orEmpty()
+        file -> fileRequestText(name, fields, includeText = !textShownAsDiff).orEmpty()
         name == ToolNames.SHELL && !result -> shellRequestText(fields).ifEmpty { text }
         shell && fields["approved"] == JsonPrimitive(false) -> stringResource(R.string.tool_rejected)
         else -> readableFields(fields, web, shell = shell)

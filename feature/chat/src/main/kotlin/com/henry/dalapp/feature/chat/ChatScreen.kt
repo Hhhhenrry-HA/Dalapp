@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.env.fileApprovalPreview
 import com.henry.dalapp.storage.compactionPolicy
 import com.henry.dalapp.storage.summaryPreset
 
@@ -100,6 +101,7 @@ import com.henry.dalapp.agent.HistoryProjector
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.UpdateProfileTool
+import com.henry.dalapp.host.isToolOnly
 import com.henry.dalapp.ui.markdown.MarkdownText
 import android.content.Intent
 import androidx.activity.compose.BackHandler
@@ -147,7 +149,8 @@ fun ChatScreen(
     onSelectPreset: (ModelPreset) -> Unit,
     onSetReasoningLevel: (ReasoningLevel) -> Unit,
     onSetApprovalMode: (ApprovalMode) -> Unit,
-    onResolveApproval: (PendingApproval, Boolean) -> Unit,
+    /** Approved or declined; a decline may carry the user's note for the assistant. */
+    onResolveApproval: (PendingApproval, Boolean, String) -> Unit,
     onCompactContext: (ChatUiState) -> Unit,
     onOpenCompactionSettings: () -> Unit,
     onRepeat: (questionId: String, expectedTail: String, editedText: String?, resume: Boolean,
@@ -488,12 +491,14 @@ fun ChatScreen(
                             },
                             compact = compactHeight, autoShow = BrowserHost.shown(browserChat) == null,
                             onOpenDetails = leaveEditing,
-                            onApprove = { leaveEditing(); onResolveApproval(approval, true) },
-                            onDecline = { leaveEditing(); onResolveApproval(approval, false) },
+                            onApprove = { leaveEditing(); onResolveApproval(approval, true, "") },
+                            onDecline = { leaveEditing(); onResolveApproval(approval, false, "") },
+                            onDeclineNote = { note: String -> leaveEditing(); onResolveApproval(approval, false, note) }
+                                .takeIf { approval.call.name != com.henry.dalapp.agent.SEND_EXPRESSION },
                             onRememberSite = {
                                 leaveEditing()
                                 approval.rememberBrowserSite = true
-                                onResolveApproval(approval, true)
+                                onResolveApproval(approval, true, "")
                             },
                         )
                     } }
@@ -921,6 +926,8 @@ internal fun ToolApprovalInlineCard(
     autoShow: Boolean = true,
     groupMembers: List<com.henry.dalapp.agent.GroupMember> = emptyList(),
     speakerId: String? = null,
+    /** When set, the review dialog offers an optional note that goes to the assistant with a decline. */
+    onDeclineNote: ((String) -> Unit)? = null,
 ) {
     if (call.name == com.henry.dalapp.agent.SEND_EXPRESSION) {
         key(approvalKey) {
@@ -946,6 +953,7 @@ internal fun ToolApprovalInlineCard(
     }
     val delegation = (preview ?: args)?.takeIf { call.name == DELEGATE_TASK_TOOL }
     val file = remember(call, args, preview) { args?.let { fileApprovalPreview(call.name, it, preview) } }
+    val diffs = rememberFileDiffs(call.name, args, preview)
     val shell = call.name == ToolNames.SHELL
     val title = when {
         proposal != null -> stringResource(if (proposal.enabled) R.string.skill_confirm_update else R.string.skill_confirm_new, proposal.name)
@@ -1028,8 +1036,9 @@ internal fun ToolApprovalInlineCard(
                 preview?.text("mode") == null && call.name == ToolNames.DELETE ->
                     lines += stringResource(R.string.tool_file_delete_warning)
             }
-            for (change in file.changes) lines += change.label()
-            lines.joinToString("\n").ifBlank { stringResource(R.string.tool_file_request_review) }
+            // A change drawn as a comparison carries its own path heading.
+            for (change in file.changes) if (diffs.none { it.change == change }) lines += change.label()
+            lines.joinToString("\n").ifBlank { if (diffs.isEmpty()) stringResource(R.string.tool_file_request_review) else "" }
         }
         shell && args != null -> shellRequestText(args, preview)
         else -> call.argumentsJson
@@ -1042,11 +1051,19 @@ internal fun ToolApprovalInlineCard(
     val reviewInDialog = workRequest || browser != null || delegation != null || proposal != null || profile != null || remoteReview || call.name == com.henry.dalapp.tasks.SCHEDULE_TASK
     var showDetails by remember(approvalKey) { mutableStateOf(autoShow && reviewInDialog) }
     var rawRequest by remember(approvalKey, showDetails) { mutableStateOf(false) }
+    var declineNote by remember(approvalKey) { mutableStateOf("") }
     if (compact || reviewInDialog) {
         ApprovalReviewButton(title, requester) { onOpenDetails(); showDetails = true }
     } else {
         Column(Modifier.fillMaxWidth()) {
-            ToolApprovalCard(title, detail, onApprove, onDecline, modifier = Modifier)
+            ToolApprovalCard(title, detail, onApprove, onDecline, modifier = Modifier, evidence = if (diffs.isEmpty()) null else {
+                {
+                    Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (diff in diffs) FileDiffSection(diff)
+                    }
+                }
+            })
             if (hasFullRequest) TextButton(onClick = { onOpenDetails(); showDetails = true }) {
                 Text(stringResource(R.string.tool_file_full_request))
             }
@@ -1063,20 +1080,32 @@ internal fun ToolApprovalInlineCard(
                             Text(stringResource(if (rawRequest) R.string.tool_formatted else R.string.tool_raw))
                         }
                     }
-                    SelectionContainer {
+                    // Shrinks for the note field below instead of pushing it out of the dialog.
+                    SelectionContainer(Modifier.weight(1f, fill = false)) {
                         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             if (requester != null) Text(requester, style = MaterialTheme.typography.titleSmall)
                             if (remoteReview && workspaceLabel != null) Text(workspaceLabel, fontWeight = FontWeight.SemiBold)
                             if (rawRequest) Text(call.argumentsJson)
                             else {
-                                Text(detail)
+                                if (detail.isNotBlank()) Text(detail)
                                 profile?.forEach { change -> ProfileChangeReview(change) }
-                                if (file != null && args != null) {
+                                if (diffs.isNotEmpty()) {
+                                    for (diff in diffs) FileDiffSection(diff)
+                                } else if (file != null && args != null) {
                                     fileRequestText(call.name, args, includePaths = false)
                                         ?.takeIf { it.isNotBlank() }?.let { Text(it) }
                                 }
                             }
                         }
+                    }
+                    if (onDeclineNote != null) {
+                        OutlinedTextField(
+                            value = declineNote,
+                            onValueChange = { declineNote = it.take(com.henry.dalapp.agent.ApprovalDecision.MAX_NOTE_CHARS) },
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                            label = { Text(stringResource(R.string.tool_decline_note)) },
+                            maxLines = 4,
+                        )
                     }
                 }
             },
@@ -1092,7 +1121,11 @@ internal fun ToolApprovalInlineCard(
                     }
                 }
             },
-            dismissButton = { TextButton(onClick = { showDetails = false; onDecline() }) { Text("拒绝") } },
+            dismissButton = { TextButton(onClick = {
+                showDetails = false
+                val note = com.henry.dalapp.agent.ApprovalDecision.cleanNote(declineNote).orEmpty()
+                if (onDeclineNote != null) onDeclineNote(note) else onDecline()
+            }) { Text("拒绝") } },
         )
     }
 }

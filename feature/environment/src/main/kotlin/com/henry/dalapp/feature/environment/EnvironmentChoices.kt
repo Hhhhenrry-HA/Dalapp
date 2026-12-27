@@ -41,7 +41,8 @@ data class DshWebEntry(val action: String, val open: () -> Unit)
 internal fun EnvironmentChoices(
     localAssistants: Map<String, String>,
     dsh: DshWebEntry,
-    onAddServer: () -> Unit,
+    onAddDevice: () -> Unit,
+    onOpenPhoneHome: () -> Unit,
     onOpenLocalTerminal: (String) -> Unit,
     onOpenLocalFiles: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -52,7 +53,18 @@ internal fun EnvironmentChoices(
         contentPadding = PaddingValues(DalappSpacing.Page),
         verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
     ) {
+        item("add_device") {
+            FilledTonalButton(onClick = onAddDevice) {
+                Icon(Icons.Rounded.Add, null, Modifier.padding(end = 6.dp).size(18.dp))
+                Text(stringResource(R.string.devices_add_device))
+            }
+        }
         item("local_devices") { DeviceSectionTitle(stringResource(R.string.devices_local)) }
+        item("phone_home") {
+            TextButton(onClick = onOpenPhoneHome) {
+                Text(stringResource(R.string.phone_home_title))
+            }
+        }
         if (localAssistants.isEmpty()) item("no_local_assistants") {
             Text(stringResource(R.string.devices_local_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -71,16 +83,6 @@ internal fun EnvironmentChoices(
                 }
             }
         }
-        item("ssh_devices") {
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                itemVerticalAlignment = Alignment.CenterVertically) {
-                DeviceSectionTitle(stringResource(R.string.devices_ssh))
-                TextButton(onClick = onAddServer) {
-                    Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
-                    Text(stringResource(R.string.devices_add_ssh))
-                }
-            }
-        }
         servers()
         item("dsh_web") {
             DeviceSectionTitle(stringResource(R.string.devices_dsh))
@@ -93,7 +95,7 @@ internal fun EnvironmentChoices(
 }
 
 @Composable
-private fun DeviceSectionTitle(title: String) {
+internal fun DeviceSectionTitle(title: String) {
     Text(title, modifier = Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
 }
 

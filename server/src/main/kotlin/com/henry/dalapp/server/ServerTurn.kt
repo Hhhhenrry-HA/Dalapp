@@ -2,12 +2,12 @@ package com.henry.dalapp.server
 
 import com.henry.dalapp.agent.*
 import com.henry.dalapp.env.AssistantEntry
-import com.henry.dalapp.env.AssistantToolWorkspace
 import com.henry.dalapp.env.CommandSession
 import com.henry.dalapp.env.EnvironmentKind
 import com.henry.dalapp.env.EnvironmentStatus
 import com.henry.dalapp.env.LOCAL_WORKSPACE_ID
 import com.henry.dalapp.env.LocalDirectoryWorkspace
+import com.henry.dalapp.env.TurnWorkspaces
 import com.henry.dalapp.env.assembleAssistantTools
 import com.henry.dalapp.env.isFileStagingPath
 import com.henry.dalapp.host.HostAssistant
@@ -20,8 +20,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
-import java.nio.file.Files
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 
 /** The model/tool boundary. The caller owns admission, durability, approvals and cancellation. */
@@ -29,8 +27,9 @@ internal class ServerTurn(
     private val store: ServerStore,
     private val adapter: LlmAdapter,
     private val mcp: ServerMcp,
-    val commands: ServerCommandFactory,
+    private val commands: ServerCommands,
     private val replica: ServerReplica,
+    private val projects: ServerProjects,
 ) {
     private val services = ServerServices()
 
@@ -61,6 +60,7 @@ internal class ServerTurn(
         replaceProfile: suspend (ResidentProfile, ResidentProfile) -> Boolean,
         effects: TurnEffects, followingUp: Boolean, replyContinuation: ReplyContinuation?,
         onModelTurn: () -> Unit, onInterruptedReply: suspend (AgentMessage) -> Unit,
+        onCommands: (CommandSession?) -> Unit = {},
         commit: suspend (AgentMessage, Set<String>) -> Unit,
     ): List<AgentMessage> {
         val id = assistant.id
@@ -74,7 +74,7 @@ internal class ServerTurn(
         return withInput(assistant, config, model, run, history, handoffs, cancelContinuations, group,
             executing = true, regeneration = regeneration != null, followingUp = followingUp, currentAttachments = question.attachments,
             groupFiles = groupFiles, schedules = schedules, scheduled = scheduled, guests = approvals as? GuestPortraits,
-            replaceProfile = replaceProfile, userGrant = userGrant) { input, registry, images ->
+            replaceProfile = replaceProfile, userGrant = userGrant, onCommands = onCommands) { input, registry, images ->
             val mediaAdapter = adapter.withGeneratedImages(store, id, run.id.takeIf { run.isGroup }.orEmpty())
             val compression = compaction(mediaAdapter, config, model)
             onModelTurn()
@@ -156,6 +156,7 @@ internal class ServerTurn(
         userGrant: Long? = null, groupFiles: ServerGroupAttachments? = null, schedules: ServerScheduleAccess? = null,
         guests: GuestPortraits? = null, scheduled: ScheduledExecution? = null,
         replaceProfile: suspend (ResidentProfile, ResidentProfile) -> Boolean = { _, _ -> error("No active turn") },
+        onCommands: (CommandSession?) -> Unit = {},
         use: suspend (LlmChatRequest, ToolRegistry, MutableList<MessageAttachment>) -> T,
     ): T {
         val id = assistant.id
@@ -167,7 +168,7 @@ internal class ServerTurn(
         val kind = EnvironmentKind.SERVER_WORKSPACE
         val workspacePort = LocalDirectoryWorkspace(workspace.toFile(), EnvironmentStatus(
             LOCAL_WORKSPACE_ID, kind.labelZh, kind, workspace.toString(), true,
-        ))
+        ), links = serverPlatform.workspace.fileLinks)
         val profile = ResidentProfile(assistant.name, assistant.identity, assistant.soul, config.user, assistant.expression)
         val entry = when {
             group != null -> AssistantEntry.Group(group)
@@ -182,19 +183,24 @@ internal class ServerTurn(
         val sessions = mutableListOf<ServerMcpSession>()
         val commandSession = CommandSession()
         try {
+            // Only an executing turn exposes live command output; readers lose it before the session closes.
+            if (executing) onCommands(commandSession)
             val mcpTools = mcp.tools(model, executing, config.mcps, sessions)
             val images = history.flatMapTo(mutableListOf()) { it.referenceImages(group != null) }
             val snapshots = if (model.canReadWorkspaceImages) ServerImageSnapshot(store, id, run.id) else null
+            val ownShell = commands.shell.open(workspace, emptyList())
+            val routed = TurnWorkspaces(workspacePort, LOCAL_WORKSPACE_ID, projects.targets(id), commandSession,
+                ownShell, commands.shellNote)
             val registry = assembleAssistantTools(
                 preset = model,
-                workspace = AssistantToolWorkspace.FilesOnly(workspacePort, commandSession),
+                workspace = routed,
                 images = snapshots,
                 preview = snapshots?.let(::ServerSlidePreview),
                 memory = personalMemory,
                 shared = shared?.files,
                 readSkill = readSkill,
                 assistantTools = { buildList {
-                    addAll(commands.tools(workspace, commandSession))
+                    add(commands.runtimeTool(ownShell, commandSession))
                     addAll(entry.conversationTools(
                         store.conversationHistory(id, config.serverId),
                         UpdateProfileTool(profile, canEditUser = config.userRevision > 0 && userGrant == config.userRevision, replace = replaceProfile),
@@ -218,7 +224,8 @@ internal class ServerTurn(
             }
             val definitions = registry.definitions()
             val base = DalappPrompts.buildSystemPrompt(profile, memoryDirectory(memory), supportsTools = model.supportsTools,
-                home = DalappPrompts.Home.Server(sharedPending = shared?.pending == true), sharedDirectory = shared?.directory,
+                workspaceSummary = routed.description,
+                home = serverPlatform.home(sharedPending = shared?.pending == true), sharedDirectory = shared?.directory,
                 tools = definitions, handoff = (entry as? AssistantEntry.Delegated)?.drawing(model, profile, definitions),
                 skillCatalog = if (model.supportsTools) SkillActivationProjector.buildCatalogPrompt(skills.values.toList()) else "")
 
@@ -226,6 +233,7 @@ internal class ServerTurn(
             val input = LlmChatRequest(model, prompt, history, definitions, run.journal.ifEmpty { id })
             return use(input, registry, images)
         } finally {
+            if (executing) onCommands(null)
             try {
                 commandSession.close()
                 withContext(NonCancellable) { commandSession.awaitClosed() }
@@ -237,13 +245,16 @@ internal class ServerTurn(
 }
 
 private fun memoryDirectory(root: Path): MemoryDirectory {
-    val files = Files.walk(root).use { paths ->
-        paths.filter { Files.isRegularFile(it, NOFOLLOW_LINKS) && it.fileName.toString().endsWith(".md", ignoreCase = true) }
-            .map { root.relativize(it).joinToString("/") }.filter { !isFileStagingPath(it) }.toList()
-    }
+    val files = checkNotNull(memoryPaths(root) { it.endsWith(".md", ignoreCase = true) && !isFileStagingPath(it) })
     return MemoryDirectory.from(files) { path ->
-        Files.newInputStream(root.resolve(path), NOFOLLOW_LINKS).use { input ->
-            MemoryDescription.parse(input.readNBytes(4 * MemoryDescription.headerLimit).decodeToString())
+        val parts = path.split('/')
+        serverPlatform.workspace.atDirectory(root, parts.dropLast(1)) { directory ->
+            val leaf = Path.of(parts.last())
+            directory.checked(leaf)
+            directory.openReadChannel(leaf).use { channel ->
+                val header = java.nio.channels.Channels.newInputStream(channel).readNBytes(4 * MemoryDescription.headerLimit)
+                MemoryDescription.parse(header.decodeToString())
+            }
         }
     }
 }

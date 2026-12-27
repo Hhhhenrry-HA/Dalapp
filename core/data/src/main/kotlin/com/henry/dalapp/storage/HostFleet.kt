@@ -42,7 +42,15 @@ internal data class Pairing(
     val memory: ServiceGrant? = null,
     val services: Map<HostServiceKind, ServiceGrant> = emptyMap(),
     val compaction: ServiceGrant? = null,
+    // LAN rows deliberately do not contain the invite code or QR payload. The token is
+    // reserved before the first pair request so an unknown receipt can be recovered.
+    val lanPort: Int? = null,
+    /** LAN hosts only: reach the host through this paired VPS when the home network is out of reach. */
+    val relay: PairingRelay? = null,
 ) {
+    val isLan: Boolean get() = lanPort != null
+    val lanAddress: String? get() = endpoint.takeIf { isLan }
+
     internal fun desired(profiles: Map<String, ProviderProfile>, userText: String, values: Map<String, String>,
         policy: HostCompaction): Pairing {
         val next = grants.syncProviders(profiles)
@@ -56,6 +64,24 @@ internal data class Pairing(
         extensions.values.any { it.pending } || services.values.any { it.pending }
 
     override fun toString() = "Pairing($sshId)"
+}
+
+internal fun selectLanPairing(rows: Collection<Pairing>, invite: LanInvite, name: String, newId: String): Pairing {
+    val matches = rows.filter { it.serverId == invite.serverId }
+    check(matches.size <= 1)
+    val existing = matches.singleOrNull()
+    if (existing != null && (existing.paired || !existing.isLan)) throw HostAlreadyPaired(existing.name)
+    if (existing != null && (existing.lanAddress != invite.address || existing.lanPort != invite.port ||
+            existing.key != invite.fingerprint)) throw LanIdentityChanged()
+    return existing ?: Pairing(
+        sshId = newId,
+        endpoint = invite.address,
+        key = invite.fingerprint,
+        serverId = invite.serverId,
+        token = UUID.randomUUID().toString(),
+        name = name,
+        lanPort = invite.port,
+    )
 }
 
 data class HostedModel(
@@ -90,7 +116,17 @@ data class HostDevice(
     val connectionChecked: Boolean = online,
     val rosterConfirmed: Boolean = online,
     val compaction: ServiceGrant? = null,
+    val lanAddress: String? = null,
+    val familyEndpoint: FamilyEndpoint? = null,
+    /** Last reported by the host's roster. Only in memory; the host checks every call itself. */
+    val projects: List<HostProject> = emptyList(),
+    /** The paired VPS this LAN host can be reached through, if the owner set one up. */
+    val relayVpsId: String? = null,
+    /** In memory: the latest connection went through the VPS relay. */
+    val relayed: Boolean = false,
 ) {
+    val isLan: Boolean get() = lanAddress != null
+
     fun compactionPolicy(settings: AppSettings, profiles: List<ProviderProfile>) =
         settings.compactionPolicy.forDevice(profiles, grants)
 
@@ -138,6 +174,39 @@ internal fun SshEnvironmentConfig.dalappBinding() = contentDigest(HostWire.json.
     copy(name = "", remoteRootDir = "", updatedAt = 0L, assistantHostKey = null, assistantIds = emptySet()),
 ))
 
+internal fun Pairing.vpsClientEndpoint(config: SshEnvironmentConfig): FamilyEndpoint? {
+    if (!paired || isLan || sshId != config.id || key != config.assistantHostKey || endpoint != config.dalappBinding()) return null
+    return try { FamilyEndpoint(config.host.trim(), config.port, serverId, key, config.username.trim()) }
+    catch (_: IllegalArgumentException) { null }
+}
+
+/** Build only the three VPS mutations that need a current, verified login list. */
+internal fun vpsClientMutation(
+    endpoint: FamilyEndpoint, directory: ClientDirectoryView, action: String, grant: ClientGrant?, application: String,
+): HostRequest {
+    val binding = requireNotNull(endpoint.vpsBinding)
+    if (directory.vpsAccess != VpsAccess.READY) throw HostFailure("VPS_NOT_READY")
+    return when (action) {
+        ClientActions.VPS_INVITE -> HostRequest(action, endpoint.serverId, itemId = binding)
+        ClientActions.VPS_APPLY -> {
+            val offer = directory.invitation
+            if (directory.secondsRemaining <= 0 || directory.vpsBinding != binding || offer == null) throw HostFailure("STALE")
+            val parsed = try { VpsApplication.parse(application) }
+            catch (_: IllegalArgumentException) { throw HostFailure("VPS_APPLICATION_INVALID") }
+            if (!parsed.matches(endpoint, offer)) throw HostFailure("VPS_APPLICATION_MISMATCH")
+            HostRequest(action, endpoint.serverId, text = application)
+        }
+        ClientActions.CONFIRM -> {
+            requireNotNull(grant)
+            if (directory.secondsRemaining <= 0 || directory.vpsBinding != binding ||
+                directory.applicant != ClientApplicant(grant.id, grant.name, grant.fingerprint)) throw HostFailure("STALE")
+            require(grant.assistants.isNotEmpty() && grant.assistants.values.all { it.validFor(viaSsh = true) })
+            HostRequest(action, endpoint.serverId, itemId = binding, clientGrant = grant)
+        }
+        else -> error("Not a VPS access mutation")
+    }
+}
+
 internal fun decodeDalappReply(raw: JsonObject): HostReply {
     if (raw["version"] != JsonPrimitive(HostWire.VERSION)) throw IOException("Incompatible Dalapp server protocol")
     return try { HostWire.json.decodeFromJsonElement<HostReply>(raw) }
@@ -155,12 +224,12 @@ private fun HostReply.checkedFor(req: HostRequest): HostReply {
 }
 
 /** Verify the service before a newly opened transport receives a pairing token or a configuration. */
-private class PairedTransport(private val connection: DalappSshHost.RpcConnection) : java.io.Closeable {
+private class PairedTransport(private val connection: DalappRpcConnection) : java.io.Closeable {
     private val start = Mutex()
     var verified = false
         private set
 
-    suspend fun verified(serverId: String, admit: suspend (suspend () -> Unit) -> Unit): DalappSshHost.RpcConnection {
+    suspend fun verified(serverId: String, admit: suspend (suspend () -> Unit) -> Unit): DalappRpcConnection {
         start.withLock {
             if (!verified) {
                 val raw = connection.rpc(buildJsonObject { put("action", "ping") }, 30_000L, admit)
@@ -183,6 +252,8 @@ private class PairedTransport(private val connection: DalappSshHost.RpcConnectio
 }
 
 private fun Pairing.binding() = DalappConnectionPool.Binding(sshId, endpoint, key, serverId, token)
+
+private fun Pairing.lanHost() = DalappLanHost(checkNotNull(lanAddress), checkNotNull(lanPort), key)
 
 internal fun pairingFileAbsent(file: File): Boolean {
     fun absent(path: File): Boolean = try {
@@ -225,6 +296,9 @@ class HostFleet(
     private val storage = AtomicFile(pairingFile)
     private val disk = Mutex()
     private val connections = DalappConnectionPool<PairedTransport>(scope)
+    private val tunnels = RelayTunnels(scope)
+    /** LAN hosts last reached through the relay. Cleared once the home network answers again. */
+    private val awayFromHome = ConcurrentHashMap.newKeySet<String>()
     private val lanes = ConcurrentHashMap<String, Mutex>()
     private val saved = MutableStateFlow<Map<String, Pairing>>(emptyMap())
     private val live = MutableStateFlow<Map<String, HostDevice>>(emptyMap())
@@ -239,6 +313,9 @@ class HostFleet(
         true
     }.shareIn(scope, SharingStarted.Eagerly, replay = 1)
     val servers = sshConfigs.stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val vpsClientEndpoints = combine(saved, servers) { rows, configs ->
+        configs.mapNotNull { config -> rows[config.id]?.vpsClientEndpoint(config)?.let { config.id to it } }.toMap()
+    }.stateIn(scope, SharingStarted.WhileSubscribed(), emptyMap())
     val storageFailed = MutableStateFlow(false)
     private val initialized = MutableStateFlow(false)
     val storageReady = initialized.asStateFlow()
@@ -272,7 +349,10 @@ class HostFleet(
 
     private val sshBindings = sshConfigs.map { configs -> configs.associate { it.id to it.dalappBinding() } }
         .distinctUntilChanged()
-        .onEach { bindings -> connections.invalidate { bindings[it.sshId] != it.endpoint } }
+        .onEach { bindings ->
+            connections.invalidate { saved.value[it.sshId]?.isLan != true && bindings[it.sshId] != it.endpoint }
+            tunnels.close() // A changed VPS login must not keep carrying relayed connections.
+        }
         .shareIn(scope, SharingStarted.Eagerly, replay = 1)
 
     private val visible = MutableStateFlow(false)
@@ -342,7 +422,10 @@ class HostFleet(
         previous?.memorySyncFailed == true, extensions, memory, previous?.outdated == true, services,
         previous?.serviceFailures.orEmpty().filterKeys { previous?.services?.get(it) == services[it] },
         connectionChecked = previous?.connectionChecked == true, rosterConfirmed = previous?.rosterConfirmed == true,
-        compaction = compaction)
+        previous?.compaction ?: compaction, lanAddress = lanAddress,
+        familyEndpoint = if (paired && isLan) FamilyEndpoint(checkNotNull(lanAddress), checkNotNull(lanPort), serverId, key) else null,
+        projects = previous?.takeIf { it.serverId == serverId && paired }?.projects.orEmpty(),
+        relayVpsId = relay?.vpsId, relayed = relay != null && previous?.relayed == true)
 
     private fun storePairings(rows: List<Pairing>) {
         try {
@@ -404,7 +487,7 @@ class HostFleet(
 
     private suspend fun exchange(row: Pairing, req: HostRequest, lane: DalappConnectionPool.Lane = DalappConnectionPool.Lane.RPC): HostReply {
         checkPairing(row)
-        val config = currentConfig(row)
+        val config = if (row.isLan) null else currentConfig(row)
         val binding = row.binding()
         val wire = HostWire.json.encodeToJsonElement(req).jsonObject
         val readOnly = lane == DalappConnectionPool.Lane.CHAT || lane == DalappConnectionPool.Lane.DOWNLOAD ||
@@ -413,7 +496,9 @@ class HostFleet(
         suspend fun send(admit: suspend (suspend () -> Unit) -> Unit): HostReply = connections.use(binding, lane,
             open = { sibling ->
                 checkPairing(row)
-                sibling?.openSibling() ?: PairedTransport(DalappSshHost(config, row.key).openRpc())
+                sibling?.openSibling() ?: PairedTransport(
+                    if (row.isLan) lanRoute(row)
+                    else DalappSshHost(checkNotNull(config), row.key).openRpc())
             }) { transport, checkCurrent ->
             val startChecked: suspend (suspend () -> Unit) -> Unit = { start ->
                 admit {
@@ -433,18 +518,24 @@ class HostFleet(
             }
             if (readOnly) {
                 // The long poll holds no repo lease. A device edit can proceed, and its old result cannot escape.
-                repo.useHostConnection(currentConfig(row)) { checkPairing(row); checkCurrent() }
+                if (row.isLan) { checkPairing(row); checkCurrent() }
+                else repo.useHostConnection(currentConfig(row)) { checkPairing(row); checkCurrent() }
             }
             decodeDalappReply(raw).also { reply ->
                 if (reply.ok) check(reply.serverId == row.serverId)
                 else if (reply.error == "AUTH") throw HostFailure(reply.error)
             }
         }
-        suspend fun attempt() = if (readOnly) send { start -> repo.useHostConnection(config) { start() } }
+        suspend fun attempt() = if (readOnly) {
+            if (config == null) send { start -> start() }
+            else send { start -> repo.useHostConnection(config) { start() } }
+        } else {
+            if (config == null) send { it() }
             else repo.useHostConnection(config) { send { it() } }
+        }
         val reply = try {
             try { attempt() } catch (e: IOException) {
-                if (!reused || e is SshHostChanged || !canReopenHostChannel(req.action)) throw e
+                if (!reused || e is SshHostChanged || e is LanIdentityChanged || !canReopenHostChannel(req.action)) throw e
                 currentCoroutineContext().ensureActive()
                 checkPairing(row)
                 attempt()
@@ -556,6 +647,48 @@ class HostFleet(
         syncLocked(config.id)
     }
 
+    /** Verify the pin and host ID before reserving a slot. Persist the token before the first
+     * code-bearing frame; the same authenticated lane carries both the ping and that frame. */
+    suspend fun enrollLan(invite: LanInvite, name: String): String {
+        loaded.await()
+        require(name.isNotBlank() && repo.getProviderProfiles().any { it.models.isNotEmpty() })
+        val id = saved.value.values.singleOrNull { it.isLan && it.serverId == invite.serverId }?.sshId
+            ?: UUID.randomUUID().toString()
+        serial(id) {
+            val next = selectLanPairing(saved.value.values, invite, name, id)
+            if (next.sshId != id) throw HostAlreadyPaired(next.name)
+            pairLan(next, invite.pair(next.token)) {
+                disk.withLock {
+                    val current = saved.value[id]
+                    if (current == null) {
+                        saved.value.values.firstOrNull { it.serverId == invite.serverId }?.let { throw HostAlreadyPaired(it.name) }
+                        writePairing(next)
+                    } else check(current == next)
+                }
+            }
+            syncLocked(id)
+        }
+        return id
+    }
+
+    /** A lost receipt is reconciled only with the existing credential, never a replacement code. */
+    suspend fun resumeLan(id: String) = serial(id) {
+        val row = saved.value.getValue(id)
+        require(row.isLan)
+        if (!row.paired) pairLan(row, HostRequest("pair", row.serverId, row.token))
+        syncLocked(id)
+    }
+
+    private suspend fun pairLan(row: Pairing, request: HostRequest, reserve: suspend () -> Unit = {}) {
+        check(row.isLan && !row.paired)
+        PairedTransport(row.lanHost().openRpc()).use { transport ->
+            val connection = transport.verified(row.serverId) { start -> start() }
+            reserve()
+            decodeDalappReply(connection.rpc(HostWire.json.encodeToJsonElement(request).jsonObject)).checkedFor(request)
+        }
+        persist(row.copy(paired = true))
+    }
+
     suspend fun upgrade(id: String) = serial(id) {
         connections.exclusive(id) {
             markOffline(id)
@@ -569,6 +702,8 @@ class HostFleet(
     suspend fun uninstall(id: String) = serial(id) {
         val row = saved.value.getValue(id)
         check((row.grants.values + row.extensions.values + row.services.values + listOfNotNull(row.user, row.memory)).none { it.shared || it.pending })
+        // A computer relaying through this server would keep its key line here with no way left to remove it.
+        check(saved.value.values.none { it.relay?.vpsId == id })
         connections.exclusive(id) {
             markOffline(id)
             val config = currentConfig(row)
@@ -641,6 +776,288 @@ class HostFleet(
         persist(row.copy(services = row.services + (kind to grant)))
         syncLocked(id)
     }
+
+    /** An open sheet belongs to the reviewed home, not just to a reusable SSH configuration id. */
+    suspend fun manageClient(device: HostDevice, action: String, itemId: String = "",
+        clientGrant: ClientGrant? = null, vpsEndpoint: FamilyEndpoint? = null, application: String = "",
+    ): ClientDirectoryView = serial(device.sshId) {
+        require(action in ClientActions.management || !device.isLan && action in ClientActions.vpsManagement)
+        val row = saved.value.getValue(device.sshId)
+        check(device.paired && row.paired && device.serverId == row.serverId && device.isLan == row.isLan)
+        if (action == ClientActions.INVITE) check(row.isLan && device.familyEndpoint == row.view().familyEndpoint)
+        if (clientGrant != null) check(clientGrant.assistants.keys.all(device::confirmsAssistant))
+        suspend fun send(request: HostRequest) = exchange(row, request).clientDirectory ?: throw HostFailure("INVALID")
+        if (!row.isLan && (action in ClientActions.vpsManagement || action == ClientActions.CONFIRM)) {
+            val endpoint = checkNotNull(row.vpsClientEndpoint(currentConfig(row)))
+            check(endpoint == vpsEndpoint)
+            val current = send(HostRequest(ClientActions.DIRECTORY, row.serverId, row.token))
+            send(vpsClientMutation(endpoint, current, action, clientGrant, application).copy(token = row.token))
+        } else send(HostRequest(action, row.serverId, row.token, itemId = itemId, clientGrant = clientGrant))
+    }
+
+    private fun managedRow(device: HostDevice): Pairing = saved.value.getValue(device.sshId).also {
+        check(device.paired && it.paired && device.serverId == it.serverId)
+    }
+
+    /** Delegation links [device] holds toward other homes. */
+    suspend fun familyLinks(device: HostDevice): List<FamilyLink> = serial(device.sshId) {
+        val row = managedRow(device)
+        exchange(row, HostRequest(FamilyLinkActions.LIST, row.serverId, row.token)).requireOk().familyLinks ?: throw HostFailure("INVALID")
+    }
+
+    /**
+     * How [issuer] reaches [target], from what this phone has paired; null when it knows no route.
+     * A VPS target is reached through its restricted client login; a Windows target directly on the
+     * home network, or through its relay when the issuer is the VPS that carries that relay.
+     */
+    suspend fun familyLinkRoute(issuer: HostDevice, target: HostDevice): FamilyLinkRoute? {
+        if (issuer.sshId == target.sshId) return null
+        val from = managedRow(issuer)
+        val to = managedRow(target)
+        return try {
+            when {
+                !to.isLan -> to.vpsClientEndpoint(currentConfig(to))?.let {
+                    FamilyLinkRoute(to.serverId, it.address, it.port, it.fingerprint, it.sshUser)
+                }
+                !from.isLan -> to.relay?.takeIf { it.vpsId == from.sshId }?.let {
+                    FamilyLinkRoute(to.serverId, "127.0.0.1", it.listenPort, to.key)
+                }
+                else -> FamilyLinkRoute(to.serverId, checkNotNull(to.lanAddress), checkNotNull(to.lanPort), to.key)
+            }
+        } catch (_: IllegalArgumentException) { null }
+    }
+
+    /**
+     * Sets a link up end to end over this phone's own pairings: the issuer makes the keys, the target
+     * grants exactly those keys to [assistants] for delegation only, then the issuer saves the route.
+     * If saving fails after the grant, the grant is revoked again before the failure is reported.
+     * The target lists the grant under [issuerName]; the issuer's assistants see [targetName].
+     */
+    suspend fun createFamilyLink(issuer: HostDevice, target: HostDevice, issuerName: String, targetName: String,
+        assistants: Set<String>): List<FamilyLink> {
+        require(assistants.isNotEmpty() && validClientName(issuerName) && validClientName(targetName))
+        check(assistants.all(target::confirmsAssistant))
+        val route = familyLinkRoute(issuer, target) ?: throw HostFailure("NO_ROUTE")
+        val offer = serial(issuer.sshId) {
+            val row = managedRow(issuer)
+            exchange(row, HostRequest(FamilyLinkActions.PREPARE, row.serverId, row.token)).requireOk().familyLinkOffer
+                ?: throw HostFailure("INVALID")
+        }
+        val grant = ClientGrant(offer.id, issuerName, offer.fingerprint(route), assistants.associateWith { ClientRights() }, delegation = true)
+        serial(target.sshId) {
+            val row = managedRow(target)
+            exchange(row, HostRequest(FamilyLinkActions.GRANT, row.serverId, row.token, text = offer.publicKey,
+                clientGrant = grant, clientLogin = offer.login(route))).requireOk()
+        }
+        return try {
+            serial(issuer.sshId) {
+                val row = managedRow(issuer)
+                exchange(row, HostRequest(FamilyLinkActions.INSTALL, row.serverId, row.token,
+                    familyLink = FamilyLink(offer.id, targetName, route, grant.fingerprint))).requireOk().familyLinks
+                    ?: throw HostFailure("INVALID")
+            }
+        } catch (failure: Exception) {
+            try { revokeFamilyGrant(target, offer.id) } catch (e: Exception) { failure.addSuppressed(e) }
+            throw failure
+        }
+    }
+
+    /**
+     * The target's revocation is what stops the link, so it goes first. With [revokeTarget] false
+     * (the target cannot be reached) only the issuer forgets the link; the grant stays listed on
+     * the target, where the owner can remove it from its login list.
+     */
+    suspend fun removeFamilyLink(issuer: HostDevice, link: FamilyLink, revokeTarget: Boolean): List<FamilyLink> {
+        if (revokeTarget) {
+            val target = live.value.values.singleOrNull { it.paired && it.serverId == link.route.serverId }
+                ?: throw HostFailure("NOT_PAIRED")
+            revokeFamilyGrant(target, link.id)
+        }
+        return serial(issuer.sshId) {
+            val row = managedRow(issuer)
+            exchange(row, HostRequest(FamilyLinkActions.REMOVE, row.serverId, row.token, itemId = link.id)).requireOk().familyLinks
+                ?: throw HostFailure("INVALID")
+        }
+    }
+
+    private suspend fun revokeFamilyGrant(target: HostDevice, id: String) = serial(target.sshId) {
+        val row = managedRow(target)
+        val reply = exchange(row, HostRequest(ClientActions.REVOKE, row.serverId, row.token, itemId = id))
+        if (!reply.ok && reply.error != "NOT_FOUND") throw HostFailure(reply.error)
+    }
+
+    /** Project workspaces registered on a paired home. [project] is null only for listing. */
+    suspend fun manageProjects(device: HostDevice, action: String, project: HostProject? = null): List<HostProject> = serial(device.sshId) {
+        require(action in HostProjectActions.all && (action == HostProjectActions.LIST) == (project == null))
+        val row = saved.value.getValue(device.sshId)
+        check(device.paired && row.paired && device.serverId == row.serverId)
+        if (project != null && action == HostProjectActions.SAVE) {
+            check(project.assistants.all(device::confirmsAssistant))
+            check(project.phoneAssistants.all(repo.phoneResidents()::containsKey))
+        }
+        val projects = exchange(row, HostRequest(action, row.serverId, row.token, project = project)).projects ?: throw HostFailure("INVALID")
+        live.update { hosts -> hosts[row.sshId]?.let { hosts + (row.sshId to it.copy(projects = projects)) } ?: hosts }
+        projects
+    }
+
+    private val relocations = ConcurrentHashMap<String, Long>()
+
+    /**
+     * Home-network upkeep for a paired LAN host that is offline or only reached through the relay.
+     * First the saved address: if it answers with the pinned certificate, new connections go direct
+     * again. Otherwise the host may have a new address; only the address changes, the new one must
+     * present the pinned certificate, and the next check still verifies the device. Operations
+     * already sent are reconciled as before, never replayed.
+     */
+    private suspend fun relocateLan(id: String) {
+        val row = saved.value[id]?.takeIf { it.paired && it.isLan } ?: return
+        val device = live.value[id] ?: return
+        val relayed = device.online && device.relayed
+        if (!relayed && (device.online || !device.connectionChecked)) return
+        val now = System.nanoTime()
+        if (relocations[id]?.let { now - it < 30_000_000_000L } == true) return
+        relocations[id] = now
+        val port = checkNotNull(row.lanPort)
+        val current = checkNotNull(row.lanAddress)
+        if (relayed && DalappLanHost(current, port, row.key).presentsPin()) {
+            awayFromHome.remove(id)
+            return
+        }
+        val address = confirmLanAddress(findLanDevice(row.serverId, port), current, port, row.key) ?: return
+        serial(id) {
+            if (saved.value[id] !== row) return@serial
+            persist(row.copy(endpoint = address))
+            connections.invalidate { it == row.binding() }
+            awayFromHome.remove(id)
+            relocations.remove(id)
+        }
+    }
+
+    private fun lanRoute(row: Pairing): DalappRpcConnection = RoutedLanConnection(
+        direct = row.lanHost()::openRpc,
+        relay = row.relay?.let { relay -> suspend { relayConnection(row, relay) } },
+        preferRelay = { row.sshId in awayFromHome },
+        chosen = { relayed ->
+            if (relayed) awayFromHome.add(row.sshId) else awayFromHome.remove(row.sshId)
+            live.update { hosts -> hosts[row.sshId]?.let { hosts + (row.sshId to it.copy(relayed = relayed)) } ?: hosts }
+        })
+
+    /** Only through a VPS that is still paired with the same login and host key. */
+    private suspend fun relayConnection(row: Pairing, relay: PairingRelay): DalappRpcConnection {
+        val vps = saved.value[relay.vpsId]?.takeIf { it.paired && !it.isLan } ?: throw IOException("Relay VPS is not paired")
+        val config = servers.value.singleOrNull { it.id == vps.sshId }
+            ?.takeIf { it.dalappBinding() == vps.endpoint && it.assistantHostKey == vps.key }
+            ?: throw IOException("Relay VPS login changed")
+        return tunnels.connect(config, relay.listenPort, row.key)
+    }
+
+    /**
+     * The owner manages both devices, so this phone sets the relay up end to end: the Windows host
+     * shows its relay key, the VPS lets only that key listen on one loopback port, then the host
+     * starts publishing. [vpsId] null turns the relay off and removes the key from the VPS.
+     */
+    suspend fun setRelay(id: String, vpsId: String?) = serial(id) {
+        val row = saved.value.getValue(id)
+        check(row.paired && row.isLan)
+        requireDirect(row)
+        val previous = row.relay
+        if (vpsId == null) {
+            exchange(row, HostRequest(HostRelayActions.CLEAR, row.serverId, row.token)).requireOk()
+            persist(row.copy(relay = null))
+            tunnels.close(previous?.vpsId)
+            awayFromHome.remove(id)
+            previous?.let { revokeRelayKey(it.vpsId, row.serverId) }
+            return@serial
+        }
+        val vps = saved.value.getValue(vpsId)
+        check(vps.paired && !vps.isLan)
+        val config = currentConfig(vps)
+        val status = checkNotNull(exchange(row, HostRequest(HostRelayActions.STATUS, row.serverId, row.token)).requireOk().relay)
+        val port = RelayRoute.portFor(row.serverId)
+        DalappSshHost(config, vps.key).authorizeRelay(row.serverId, status.publicKey, port)
+        val route = RelayRoute(config.host.trim(), config.port, config.username.trim(), checkNotNull(config.assistantHostKey), port)
+        try {
+            exchange(row, HostRequest(HostRelayActions.SET, row.serverId, row.token, relay = route)).requireOk()
+        } catch (e: HostFailure) {
+            // Definitely refused: a newly added server keeps no line for it. An unknown outcome keeps the line,
+            // since the host may already publish there; the dialog then shows the host's own route.
+            if (previous?.vpsId != vpsId) withContext(NonCancellable) { revokeRelayKey(vpsId, row.serverId) }
+            throw e
+        }
+        persist(row.copy(relay = PairingRelay(vpsId, port)))
+        if (previous != null && previous.vpsId != vpsId) {
+            tunnels.close(previous.vpsId)
+            revokeRelayKey(previous.vpsId, row.serverId)
+        }
+    }
+
+    /**
+     * Changing the relay restarts the host's publisher, which would cut a relayed request before its
+     * reply and leave both sides half changed. The owner changes it on the home network only.
+     */
+    private suspend fun requireDirect(row: Pairing) {
+        if (row.sshId in awayFromHome || !DalappLanHost(checkNotNull(row.lanAddress), checkNotNull(row.lanPort), row.key).presentsPin())
+            throw HostFailure("RELAYED")
+        connections.invalidate { it == row.binding() }
+    }
+
+    /**
+     * Best effort. The host deletes its relay key when the relay is turned off, so a line left on an
+     * unreachable server matches no key; switching servers keeps the key, but the host no longer publishes there.
+     */
+    private suspend fun revokeRelayKey(vpsId: String, serverId: String) {
+        val vps = saved.value[vpsId]?.takeIf { it.paired && !it.isLan } ?: return
+        try { DalappSshHost(currentConfig(vps), vps.key).revokeRelay(serverId) }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) {}
+    }
+
+    /** The host's own view of its relay: whether it is currently published on the VPS. */
+    suspend fun relayStatus(id: String): HostRelayStatus? {
+        val row = saved.value.getValue(id)
+        if (!row.paired || !row.isLan) return null
+        return exchange(row, HostRequest(HostRelayActions.STATUS, row.serverId, row.token)).requireOk().relay
+    }
+
+    private fun HostReply.requireOk() = also { if (!ok) throw HostFailure(error) }
+
+    private val projectLocks = ConcurrentHashMap<String, Mutex>()
+
+    /**
+     * Host projects granted to [assistantId] on this phone, as last reported. Lazy: nothing connects
+     * until a tool uses one, and the host checks the grant on every call.
+     */
+    fun projectTargets(assistantId: String): List<RemoteTarget> = live.value.values
+        .filter { it.paired }
+        .flatMap { device -> device.projects.filter { assistantId in it.phoneAssistants }.map { device to it } }
+        .map { (device, project) ->
+            val name = "${device.name} · ${project.name}"
+            fun granted() = live.value[device.sshId]?.let { now ->
+                now.paired && now.serverId == device.serverId &&
+                    now.projects.any { it.id == project.id && it.path == project.path && assistantId in it.phoneAssistants }
+            } == true
+            RemoteTarget(project.id, name, "项目 · ${device.name} · ${project.path}", EnvironmentKind.PROJECT_WORKSPACE,
+                current = { granted() }) {
+                if (!granted()) return@RemoteTarget null
+                val status = EnvironmentStatus(project.id, name, EnvironmentKind.PROJECT_WORKSPACE, project.path, ready = true,
+                    detail = device.name)
+                val workspace = RemoteProjectWorkspace(status, { call -> projectCall(device.sshId, device.serverId, assistantId, call) },
+                    projectLocks.computeIfAbsent("${device.serverId}/${project.id}") { Mutex() })
+                WorkspaceEndpoint(workspace, workspace)
+            }
+        }
+
+    /** Not serialized with device management: a command poll must not hold up other requests. */
+    private suspend fun projectCall(sshId: String, serverId: String, assistantId: String, call: ProjectCall): ProjectResult =
+        withContext(Dispatchers.IO) {
+            loaded.await()
+            check(!storageFailed.value)
+            val row = saved.value[sshId]?.takeIf { it.paired && it.serverId == serverId } ?: throw ProjectRejected("NOT_FOUND")
+            val request = HostRequest(HostProjectActions.CALL, row.serverId, row.token, assistantId = assistantId, projectCall = call)
+            val reply = try { exchange(row, request, DalappConnectionPool.Lane.PROJECT) }
+                catch (refused: HostFailure) { throw ProjectRejected(refused.code) }
+            reply.projectResult ?: throw IOException("Invalid Dalapp server reply")
+        }
 
     suspend fun shareMemory(id: String, allow: Boolean) = serial(id) {
         val row = saved.value.getValue(id)
@@ -757,7 +1174,7 @@ class HostFleet(
         visible.value = true
         try {
             val jobs = mutableMapOf<String, Job>()
-            saved.map { rows -> rows.filterValues { it.paired }.keys }.distinctUntilChanged().collect { ids ->
+            saved.map { rows -> rows.filterValues { it.paired || it.isLan }.keys }.distinctUntilChanged().collect { ids ->
                 for (removed in jobs.keys - ids) jobs.remove(removed)?.cancel()
                 for (id in ids) jobs.getOrPut(id) {
                     launch(Dispatchers.IO) {
@@ -766,7 +1183,11 @@ class HostFleet(
                             try {
                                 val previous = discovery[id]
                                 if (previous == null) serial(id) {
-                                    if (discovery[id] == null) syncLocked(id)
+                                    val row = saved.value.getValue(id)
+                                    if (row.isLan && !row.paired) {
+                                        pairLan(row, HostRequest("pair", row.serverId, row.token))
+                                        syncLocked(id)
+                                    } else if (discovery[id] == null) syncLocked(id)
                                 } else {
                                     val recovered = resumed || devices.value[id]?.online == false
                                     if (!previous.justChecked() || recovered && previous.retry.due(true)) {
@@ -775,6 +1196,8 @@ class HostFleet(
                                 }
                             } catch (e: CancellationException) { throw e }
                             catch (_: Exception) { /* Failed checks leave the affected work pending. */ }
+                            try { relocateLan(id) } catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { /* The saved address stays; the next round tries again. */ }
                             if (devices.value[id] == null) break
                             resumed = devices.awaitDiscovery(id)
                         }
@@ -869,6 +1292,9 @@ class HostFleet(
         val id = source.sshId
         val current = live.value.getValue(id)
         if (!current.rosterConfirmed || current.assistants != list.assistants) publishRoster(source, list)
+        else if (current.projects != list.projects.orEmpty()) live.update { hosts ->
+            hosts[id]?.let { hosts + (id to it.copy(projects = list.projects.orEmpty())) } ?: hosts
+        }
         val retry = previous?.retry ?: ConfigRetry()
         val memory = source.memory
         if (previous != null && memory != null && !memory.shared && memory.pending) {
@@ -981,10 +1407,13 @@ class HostFleet(
         rejection?.let { throw it }
     }
 
+    private suspend fun <T> withCurrentConnection(row: Pairing, block: suspend () -> T): T =
+        if (row.isLan) block() else repo.useHostConnection(currentConfig(row), block)
+
     private suspend fun publishRoster(source: Pairing, list: HostReply) {
         var row = source
         val id = source.sshId
-        repo.useHostConnection(currentConfig(row)) {
+        withCurrentConnection(row) {
             checkPairing(row)
             val roster = list.assistants.map(HostAssistant::forOfflineRoster)
             val ids = roster.mapTo(hashSetOf()) { it.id }
@@ -995,7 +1424,8 @@ class HostFleet(
             }
             if (roster != row.roster) { row = row.copy(roster = roster); persist(row) }
             live.update { hosts ->
-                hosts + (id to row.view(hosts[id]).copy(assistants = list.assistants, rosterConfirmed = true))
+                hosts + (id to row.view(hosts[id]).copy(assistants = list.assistants, rosterConfirmed = true,
+                    projects = list.projects.orEmpty()))
             }
         }
     }
@@ -1032,7 +1462,8 @@ class HostFleet(
         val binding = row.binding()
         val route = listOfNotNull(id, serverId, assistantId, binding.endpoint, binding.key, binding.token, handoff?.digest).joinToString("\u0000")
         require(handoff == null || handoff.phoneOwnerId == null && attachment.isHandoffImage())
-        suspend fun verifyPairing() = repo.useHostConnection(currentConfig(row)) { checkPairing(row) }
+        suspend fun verifyPairing() = if (row.isLan) checkPairing(row)
+            else repo.useHostConnection(currentConfig(row)) { checkPairing(row) }
         verifyPairing()
         suspend fun verifyLease() {
             verifyPairing()
@@ -1132,7 +1563,8 @@ class HostFleet(
         }
         return if (edit) serial(route.sshId) { transfer() } else withContext(Dispatchers.IO) {
             val result = transfer()
-            repo.useHostConnection(currentConfig(route)) { checkPairing(route) }
+            if (route.isLan) checkPairing(route)
+            else repo.useHostConnection(currentConfig(route)) { checkPairing(route) }
             result
         }
     }

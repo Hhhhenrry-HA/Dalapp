@@ -17,7 +17,8 @@ class ServerHandoffMediaTest {
     private fun id() = UUID.randomUUID().toString()
 
     @Test fun onlyCommittedProductsOfTheBoundRunSurviveReconnectUntilEitherJournalIsRemoved() = runBlocking {
-        for (device in DelegationDevice.entries) {
+        // A HOST admission never returns media; FamilyLinkTest covers it.
+        for (device in listOf(DelegationDevice.PHONE, DelegationDevice.SERVER)) {
             val root = files.newFolder().toPath()
             val sender = id()
             val artist = id()

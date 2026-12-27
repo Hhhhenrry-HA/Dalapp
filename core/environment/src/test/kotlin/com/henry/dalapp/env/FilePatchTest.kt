@@ -144,6 +144,23 @@ class FilePatchTest {
     }
 
     @Test
+    fun rangeEditsRecordTheReplacedLinesInOriginalCoordinatesWithinTheExcerptBound() {
+        val changed = apply("one\ntwo\nthree\nfour\nfive\n", range(4, 5, "FOUR"), insert(2, "new"))
+        val replaced = PatchPreview.parse(changed.results[0].jsonObject.string("oldPreview"))!!
+        assertEquals(listOf(PatchPreview.Row(4, "four"), PatchPreview.Row(5, "five")), replaced.rows)
+        assertFalse(replaced.truncated)
+        assertNull(changed.results[1].jsonObject["oldPreview"]) // An insertion replaces nothing.
+
+        val long = (1..20).joinToString("\n") { "line $it " + "x".repeat(60) }
+        val bounded = apply(long, range(2, 19, "short")).results[0].jsonObject.string("oldPreview")
+        assertTrue(bounded.length <= 240)
+        val excerpt = PatchPreview.parse(bounded)!!
+        assertTrue(excerpt.truncated)
+        assertEquals(2, excerpt.rows.first().line)
+        assertTrue(excerpt.rows.size < 18)
+    }
+
+    @Test
     fun lineEditsHonorMixedEndingsAndLogicalEof() {
         assertEquals("", apply("x", range(1, 1, "")).content)
         assertEquals("x", apply("", insert(1, "x")).content)

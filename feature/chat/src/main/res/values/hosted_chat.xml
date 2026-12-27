@@ -1,6 +1,6 @@
 <resources>
-    <string name="hosted_chat_title">VPS 好友</string>
-    <string name="hosted_chat_pair">请先在设备页连接这台服务器。</string>
+    <string name="hosted_chat_title">设备好友</string>
+    <string name="hosted_chat_pair">请先在设备管理中连接这台设备。</string>
     <string name="hosted_chat_storage">无法读取设备连接，请到设备页检查。</string>
     <string name="hosted_chat_drawer">打开好友列表</string>
     <string name="hosted_chat_menu">管理好友</string>
@@ -8,10 +8,10 @@
     <string name="hosted_chat_earlier">查看更早的消息</string>
     <string name="hosted_chat_loading_earlier">正在加载更早的消息…</string>
     <string name="hosted_chat_earlier_failed">没能加载更早的消息，请重试。</string>
-    <string name="hosted_chat_loading">正在查看服务器上的对话…</string>
-    <string name="hosted_chat_offline">暂时联系不上服务器。好友可能仍在工作，重连后会继续查看。</string>
-    <string name="hosted_chat_auth">服务器连接已失效，请到设备页重新连接。</string>
-    <string name="hosted_chat_unsupported">手机与服务器版本不兼容，请检查手机应用是否有更新。</string>
+    <string name="hosted_chat_loading">正在查看设备上的对话…</string>
+    <string name="hosted_chat_offline">暂时联系不上这台设备。好友可能仍在工作，重连后会继续查看。</string>
+    <string name="hosted_chat_auth">无法确认原设备的身份，已停止连接。请到设备管理中核对。</string>
+    <string name="hosted_chat_unsupported">手机与对方设备的 Dalapp 版本不兼容，请检查更新。</string>
     <string name="hosted_chat_list_stale">对话已刷新，设备配置还未核对。</string>
     <string name="hosted_chat_changed">服务器上的状态已变化，请查看最新状态后再操作。</string>
     <string name="hosted_chat_invalid">服务器没有接受这些内容，请检查内容后再试。</string>
@@ -29,7 +29,7 @@
     <string name="hosted_chat_release_detail">目前还无法确定原操作的结果，它仍可能稍后生效。结束核对不会撤销或重发原操作。请先查看对话，再决定是否继续操作。</string>
     <string name="hosted_chat_approval_stale">等待核对这次审批</string>
     <string name="hosted_chat_attachment">附件保存在服务器，暂不能在手机上打开。</string>
-    <string name="hosted_permission_confirm_text">这位好友可直接在服务器上执行命令、修改文件和委托其他好友，包括定时任务和收到的委托。命令以服务器登录账户的权限运行。</string>
+    <string name="hosted_permission_confirm_text">这位好友可直接在所在设备上执行命令、修改文件和委托其他好友，包括定时任务和收到的委托。命令以该设备上 Dalapp 的运行账户权限执行。</string>
     <string name="hosted_schedule_grant_change">更换模型或权限模式会暂停待执行的计划。请在「定时任务」里重新确认后恢复。</string>
     <string name="hosted_chat_delete">删除好友</string>
     <string name="hosted_chat_tasks">定时任务</string>
@@ -43,6 +43,8 @@
     <string name="hosted_upgrade_unknown">升级结果还不确定，请先在设备管理中检查并收尾，不要重复升级。</string>
     <string name="hosted_host_changed">服务器指纹已变化，请在设备管理中核对身份。</string>
     <string name="hosted_sync_failed">未能确认服务器已同步。请检查连接；如果刚才正在升级，请先到设备管理检查安装状态。</string>
+    <string name="hosted_update_on_pc">请在「%1$s」上更新 Dalapp，再连接并同步。</string>
+    <string name="hosted_lan_sync_failed">未能确认电脑已同步。请确认电脑上的 Dalapp 正在运行，并检查局域网连接。</string>
     <string name="hosted_sync_retry">重新连接并同步</string>
     <string name="hosted_service_disabled">%1$s 已关闭同步：%2$s</string>
     <string name="hosted_service_pending">%1$s 待同步：%2$s</string>

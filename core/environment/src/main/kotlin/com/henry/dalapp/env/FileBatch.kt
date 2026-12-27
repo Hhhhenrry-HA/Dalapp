@@ -257,6 +257,13 @@ private class FileTransaction(private val fs: FileBackend) {
         }
     }
 
+    private val current = mutableMapOf<String, FileVersion>()
+
+    private suspend fun moveChecked(from: String, to: String, version: FileVersion) {
+        if (fs is LocalFiles) fs.moveChecked(from, to, version, current)
+        else fs.rename(from, to)
+    }
+
     private suspend fun rename(from: String, to: String, version: FileVersion): FileVersion {
         val published = version.copy(entry = checkNotNull(version.entry).copy(path = to))
         val restore: suspend () -> Unit = {
@@ -264,10 +271,10 @@ private class FileTransaction(private val fs: FileBackend) {
             // Never move that edit into staging where cleanup would silently discard it.
             if (fs.stat(from) != null) throw WorkspaceConflict(listOf(from))
             verifyVersion(to, published)
-            if (!tryPublish(to, from)) fs.rename(to, from)
+            if (!tryPublish(to, from)) moveChecked(to, from, published)
         }
         try {
-            fs.rename(from, to)
+            moveChecked(from, to, version)
         } catch (failure: Throwable) {
             if (fs is SftpFiles && failure is Exception) {
                 if (failure is SftpRenameUnconfirmed) unconfirmedSftpMutation = true
@@ -299,7 +306,8 @@ private class FileTransaction(private val fs: FileBackend) {
     }
 
     suspend fun apply(steps: List<FileStep>, parents: Set<String>, expected: Map<String, FileVersion>) {
-        val current = expected.toMutableMap()
+        current.putAll(expected)
+        if (fs is LocalFiles) current[dir] = FileVersion(checkNotNull(fs.stat(dir)))
         suspend fun guardParent(path: String) {
             val parent = path.parent()
             val version = current.getValue(parent)

@@ -29,10 +29,12 @@ internal class ServerSharing(private val store: ServerStore) {
     private data class Lease(val model: ModelPreset, val job: Job, val summaryId: String?)
     private val leases = mutableMapOf<String, Lease>()
 
-    fun authenticate(req: HostRequest): Boolean {
+    fun authenticate(req: HostRequest, admitFirst: () -> Boolean): Boolean {
         if (req.serverId != config.serverId || !validUuid(req.token)) return false
         if (req.action == "pair" && config.token.isEmpty()) synchronized(this) {
             if (config.token.isEmpty()) {
+                // Never ask for another code when checking a lost receipt for the committed token.
+                if (!admitFirst()) return false
                 store.pair(req.token)
                 config = config.copy(token = req.token)
             }
@@ -43,13 +45,13 @@ internal class ServerSharing(private val store: ServerStore) {
     enum class Compression { NONE, AUTO, MANUAL }
 
     @Synchronized fun admit(owner: String, modelId: String, grant: com.henry.dalapp.host.HostModelGrant?,
-        expectedPolicy: HostCompaction? = null, compression: Compression = Compression.AUTO,
+        expectedPolicy: HostCompaction? = null, compression: Compression = Compression.AUTO, requirePolicyMatch: Boolean = false,
         launch: (ServerConfig, ModelPreset) -> Job): HostReply? {
         if (leases.size >= 32 || owner in leases) return error("BUSY")
         val model = config.preset(modelId) ?: return error("MODEL_UNAVAILABLE")
         if (grant == null || config.grant(modelId) != grant) return error("STALE")
         if (compression == Compression.MANUAL && expectedPolicy == null) return error("COMPACTION_STALE")
-        if (expectedPolicy != null && expectedPolicy != config.policy.item) return error("COMPACTION_STALE")
+        if ((requirePolicyMatch || expectedPolicy != null) && expectedPolicy != config.policy.item) return error("COMPACTION_STALE")
         val summary = when (compression) {
             Compression.NONE -> null
             Compression.AUTO -> if (config.compaction.percent == com.henry.dalapp.agent.ContextBudget.OFF) null else config.summaryPreset(model)

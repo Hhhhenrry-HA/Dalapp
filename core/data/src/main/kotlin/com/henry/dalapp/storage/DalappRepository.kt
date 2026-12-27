@@ -230,6 +230,8 @@ class DalappRepository internal constructor(
     fun observeConversations(): Flow<List<ConversationSummary>> =
         assistants.observeConversations().map { list -> list.map { it.toSummary(isAssistant = true) } }
 
+    internal suspend fun phoneResidents(): Map<String, String> = assistants.all().associate { it.conversationId to it.memoryKey }
+
     /** Canonical phone-owned private chats only; groups and VPS rosters have separate owners. */
     fun observeChatPreviews(): Flow<Map<String, com.henry.dalapp.agent.ChatPreview>> = db.localChatPreviews()
 
@@ -483,6 +485,9 @@ class DalappRepository internal constructor(
     suspend fun getConversation(id: String): ConversationSummary? =
         assistants.conversation(id)?.let { it.conversation.toSummary(it.isAssistant) }
 
+    internal suspend fun phoneReceipt(owner: String, id: String): String? =
+        convDao.liveUserMessage(owner, id)?.takeIf { it.delegationSourceJson == null }?.content
+
     suspend fun getMessages(conversationId: String): List<AgentMessage> =
         decodeHistory(convDao.getMessages(conversationId))
 
@@ -611,6 +616,23 @@ class DalappRepository internal constructor(
         checkpoint: PendingSummary? = null,
         fromComposer: Boolean = true,
     ): String = writeMutex.withLock {
+        saveQuestionLocked(conversationId, question, presetId, checkpoint, fromComposer)
+    }
+
+    /** A grant checked before preparing a summary cannot admit a later replacement provider or a
+     * different resident under the same id. Check at the original journal's write boundary. */
+    internal suspend fun savePhoneQuestion(incoming: PhoneQuestion, resident: String, enriched: AgentMessage,
+                                           tail: String?, checkpoint: PendingSummary?): Boolean = writeMutex.withLock {
+        val id = incoming.owner.id
+        val current = getConversation(id) ?: return@withLock false
+        if (assistants.find(id)?.memoryKey != resident || convDao.historyTailId(id) != tail ||
+            !incoming.current(current, preferences.settings.first(), readProfiles(includeSecrets = true))) return@withLock false
+        saveQuestionLocked(id, enriched, incoming.preset.id, checkpoint, fromComposer = false)
+        true
+    }
+
+    private suspend fun saveQuestionLocked(conversationId: String, question: AgentMessage, presetId: String,
+                                           checkpoint: PendingSummary?, fromComposer: Boolean): String {
         require(question.role == MessageRole.USER && question.delegationSource == null)
         db.withTransaction {
             check(assistants.find(conversationId) != null) { "No such assistant" }
@@ -629,7 +651,7 @@ class DalappRepository internal constructor(
             local.start(InflightRow(conversationId))
         }
         if (fromComposer) withContext(NonCancellable + Dispatchers.IO) { attachmentCleanup.drainAfterCommit() }
-        conversationId
+        return conversationId
     }
 
     suspend fun receivedDelegations(owner: String): List<ConversationEntity> =

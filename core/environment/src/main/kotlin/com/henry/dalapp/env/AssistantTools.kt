@@ -25,11 +25,6 @@ import com.henry.dalapp.agent.createDeliverResponseTools
 import com.henry.dalapp.agent.createReadSkillTool
 import com.henry.dalapp.agent.replyTools
 
-sealed interface AssistantToolWorkspace {
-    data class Routed(val turn: TurnWorkspaces) : AssistantToolWorkspace
-    data class FilesOnly(val workspace: WorkspacePort, val commands: CommandSession? = null) : AssistantToolWorkspace
-}
-
 /** The origin is established at admission. A history item cannot turn a job into an owner request. */
 sealed interface AssistantEntry {
     data object Private : AssistantEntry
@@ -92,7 +87,7 @@ fun AssistantEntry.conversationTools(
  */
 fun assembleAssistantTools(
     preset: ModelPreset,
-    workspace: AssistantToolWorkspace,
+    workspace: TurnWorkspaces,
     memory: FileSpace? = null,
     images: ImageSnapshot? = null,
     readSkill: ((String) -> SkillDocument?)? = null,
@@ -112,19 +107,8 @@ fun assembleAssistantTools(
     val imageSnapshot = images.takeIf { preset.canReadWorkspaceImages }
     return ToolRegistry(buildList {
         val renderer = preview.takeIf { preset.canReadWorkspaceImages }
-        when (workspace) {
-            is AssistantToolWorkspace.Routed -> {
-                addAll(workspace.turn.createTools(memory, imageSnapshot, shared))
-                if (entry.workProducts) addAll(workspace.turn.homeTools(turnAttachmentTool, renderer, groupFile))
-            }
-            is AssistantToolWorkspace.FilesOnly -> {
-                val run = RunFiles(workspace.workspace.files)
-                addAll(workspace.workspace.toolsForRun(run, memory, imageSnapshot, shared, workspace.commands))
-                if (entry.workProducts) addAll(WorkProductTools(
-                    workspace.workspace, workspace.commands, turnAttachmentTool, renderer, run, groupFile,
-                ).tools())
-            }
-        }
+        addAll(workspace.createTools(memory, imageSnapshot, shared))
+        if (entry.workProducts) addAll(workspace.homeTools(turnAttachmentTool, renderer, groupFile))
         if (readSkill != null) add(createReadSkillTool(readSkill))
         addAll(assistantTools())
         when {

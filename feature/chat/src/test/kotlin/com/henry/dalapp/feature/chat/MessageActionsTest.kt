@@ -5,6 +5,7 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
 import com.henry.dalapp.agent.ReplyRecovery
 import com.henry.dalapp.agent.ToolCall
+import com.henry.dalapp.host.isChatIssue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull

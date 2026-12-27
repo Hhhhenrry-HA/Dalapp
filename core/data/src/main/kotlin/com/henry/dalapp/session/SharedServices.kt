@@ -104,6 +104,7 @@ class SettingsState(repo: DalappRepository, scope: CoroutineScope) {
 class ExecutionEnvironments(
     private val repo: DalappRepository,
     scope: CoroutineScope,
+    private val fleet: com.henry.dalapp.storage.HostFleet,
 ) {
     val sshEnvironments: StateFlow<List<SshEnvironmentConfig>> =
         repo.observeSshEnvironments().stateIn(scope, SharingStarted.Eagerly, emptyList())
@@ -113,12 +114,12 @@ class ExecutionEnvironments(
         return WorkspaceEndpoint(workspace, LocalShellPort(java.io.File(workspace.status.rootPath), workspace.status.name))
     }
 
-    fun forTurn(assistantId: String) =
-        AssistantWorkspaces(repo, repo.workspaceFor(assistantId), assistantId, null, sshEnvironments.value)
+    fun forTurn(assistantId: String) = AssistantWorkspaces(repo, repo.workspaceFor(assistantId), assistantId, null,
+        sshEnvironments.value, fleet.projectTargets(assistantId))
 
     // A background turn is admitted against storage, not an asynchronously updated UI projection.
-    suspend fun forStoredTurn(assistantId: String, targetId: String? = null) =
-        AssistantWorkspaces(repo, repo.workspaceFor(assistantId), assistantId, targetId, repo.observeSshEnvironments().first())
+    suspend fun forStoredTurn(assistantId: String, targetId: String? = null) = AssistantWorkspaces(repo,
+        repo.workspaceFor(assistantId), assistantId, targetId, repo.observeSshEnvironments().first(), fleet.projectTargets(assistantId))
 }
 
 /** 技能目录（文件系统里的 SKILL.md）。 */

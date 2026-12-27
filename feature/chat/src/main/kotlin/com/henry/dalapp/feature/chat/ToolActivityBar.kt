@@ -1,5 +1,9 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ToolTimeline
+import com.henry.dalapp.host.ActiveToolCalls
+import com.henry.dalapp.host.ToolActivity
+import com.henry.dalapp.host.ToolStep
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
@@ -51,6 +55,7 @@ import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.DeliveryPrelude
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.host.isToolOnly
 import com.henry.dalapp.ui.chat.ThoughtCard
 import com.henry.dalapp.ui.components.DalappSpacing
 

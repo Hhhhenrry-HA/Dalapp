@@ -84,7 +84,7 @@ fun HostedWorkspaceScreen(
             dismissButton = { TextButton(onClick = { stopChecking = false }) { Text(stringResource(R.string.hosted_workspace_keep_checking)) } },
         )
         val notice = when {
-            device.outdated -> stringResource(R.string.hosted_workspace_upgrade)
+            device.outdated -> stringResource(if (device.isLan) R.string.devices_pc_version else R.string.hosted_workspace_upgrade)
             refreshing -> stringResource(R.string.hosted_workspace_refreshing)
             !device.online -> stringResource(R.string.hosted_workspace_offline)
             assistant?.active != null -> stringResource(R.string.hosted_workspace_busy)

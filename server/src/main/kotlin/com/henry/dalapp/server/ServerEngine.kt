@@ -3,6 +3,9 @@ package com.henry.dalapp.server
 import com.henry.dalapp.agent.LlmAdapter
 import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.agent.ResidentProfile
+import com.henry.dalapp.host.ClientActions
+import com.henry.dalapp.host.ClientDirectory
+import com.henry.dalapp.host.permits
 import com.henry.dalapp.host.HostAssistant
 import com.henry.dalapp.host.HostPortraitActions
 import com.henry.dalapp.host.HostReply
@@ -21,13 +24,22 @@ internal class ServerEngine(
     private val scope: CoroutineScope,
     adapter: LlmAdapter,
     mcpFactory: ServerMcpFactory = TlsServerMcpFactory,
-    shell: ServerCommandFactory = LinuxCommands,
+    shell: ServerCommandFactory? = null,
+    private val phones: PhoneListener? = null,
+    logins: com.henry.dalapp.host.VpsLogins? = null,
+    private val onShutdown: () -> Unit = {},
 ) {
     private val sharing = ServerSharing(store)
+    private val clients = ClientDirectory(sharing.config.serverId, store.clientRegistry(), logins)
+    val serverId get() = sharing.config.serverId
+    val paired get() = sharing.config.token.isNotEmpty()
     private val subscriptions = java.util.concurrent.Semaphore(32)
     private val replica = ServerReplica(store, sharing::revokeMemory)
-    private val turn = ServerTurn(store, adapter, ServerMcp(mcpFactory) { sharing.config.mcps }, shell, replica)
+    private val commands = shell?.let(serverPlatform.commands::withShell) ?: serverPlatform.commands
+    private val projects = ServerProjects(store, scope, commands)
+    private val turn = ServerTurn(store, adapter, ServerMcp(mcpFactory) { sharing.config.mcps }, commands, replica, projects)
     private val portraitStages = ServerPortraitStages()
+    private val links = ServerFamilyLinks({ sharing.config.serverId }, store.familyLinkStore(), scope)
     private val assistants = ConcurrentHashMap<String, AssistantLane>()
 
     init {
@@ -45,10 +57,11 @@ internal class ServerEngine(
         store.uploads.sweepIfDue()
     }
 
-    private fun lane(profile: HostAssistant) = AssistantLane(profile, store, scope, sharing, turn, assistants, portraitStages)
+    private fun lane(profile: HostAssistant) = AssistantLane(profile, store, scope, sharing, turn, assistants, portraitStages, links)
 
     suspend fun runDue(now: Long) {
         portraitStages.expire()
+        links.reconcile()
         try { store.uploads.sweepIfDue() }
         catch (e: java.io.IOException) { System.err.println("Upload cleanup failed (${e.javaClass.simpleName}).") }
         try { store.sweepGroupReplica(now) }
@@ -65,8 +78,27 @@ internal class ServerEngine(
         }
     }
 
-    suspend fun request(req: HostRequest): HostReply {
+    suspend fun request(req: HostRequest, peer: HostPeer = HostPeer.PAIRED_DEVICE): HostReply {
         if (req.version != HostWire.VERSION) return error("UNSUPPORTED")
+        // A forced SSH bridge is not the account owner's RPC channel. Even a valid pairing token,
+        // a fresh unpaired database or a stolen invitation must not cross this boundary.
+        if (peer is HostPeer.SshClient) {
+            if (!paired || peer.home != serverId || req.token.isNotEmpty()) return error("AUTH")
+            if (req == HostRequest("ping")) return HostReply(true, serverId = serverId, restrictedClient = peer.client)
+            if (req.serverId != serverId || req.action == ClientActions.JOIN) return error("AUTH")
+            val client = if (req.action == ClientActions.CHALLENGE) req.itemId else req.proof?.id
+            if (client != peer.client) return error("AUTH")
+            return clientRequest(req, viaSsh = true)
+        }
+        // A signed frame must never fall through to the pairing path, even if it carries a token.
+        if (req.proof != null || req.action == ClientActions.CHALLENGE || req.action == ClientActions.JOIN) {
+            if (peer == HostPeer.LOCAL_WINDOWS_USER || peer == HostPeer.LAN_PHONE && phones == null || !paired) return error("AUTH")
+            return clientRequest(req)
+        }
+        val linkGrant = req.action == com.henry.dalapp.host.FamilyLinkActions.GRANT
+        if (req.clientLogin != null && !linkGrant || req.action in ClientActions.vpsManagement && peer != HostPeer.PAIRED_DEVICE) return error("AUTH")
+        if (req.clientGrant != null && req.action != ClientActions.CONFIRM && !linkGrant || linkGrant && req.clientGrant == null) return error("INVALID")
+        if ((req.action == com.henry.dalapp.host.FamilyLinkActions.INSTALL) != (req.familyLink != null)) return error("INVALID")
         if (req.delegationSource?.imageReceiptDigest != null || req.delegationSource != null && req.action != "send") return error("INVALID")
         if (req.handoff != null && req.action !in setOf("send", "handoff")) return error("INVALID")
         if (req.phoneEdit != null && (req.action != "approve" || !req.approved)) return error("INVALID")
@@ -79,10 +111,50 @@ internal class ServerEngine(
         if (privateMemoryAction != (req.privateMemory != null) || privateMemoryAction && req.memory != null) return error("INVALID")
         if ((req.action == HostPortraitActions.SAVE) != (req.persona != null) ||
             (req.action in setOf(HostPortraitActions.READ, HostPortraitActions.STAGE)) != (req.portrait != null)) return error("INVALID")
+        if (req.project != null && req.action != com.henry.dalapp.host.HostProjectActions.SAVE &&
+            req.action != com.henry.dalapp.host.HostProjectActions.REMOVE) return error("INVALID")
+        if ((req.action == com.henry.dalapp.host.HostProjectActions.CALL) != (req.projectCall != null)) return error("INVALID")
+        if ((req.action == com.henry.dalapp.host.HostRelayActions.SET) != (req.relay != null)) return error("INVALID")
         if (req.action == "ping") return info()
-        if (!sharing.authenticate(req)) return error("AUTH")
+        when (peer) {
+            is HostPeer.SshClient -> return error("AUTH")
+            HostPeer.PAIRED_DEVICE -> if (!sharing.authenticate(req) { true }) return error("AUTH")
+            HostPeer.LAN_PHONE -> {
+                val listener = phones ?: return error("AUTH")
+                if (!sharing.authenticate(req) { listener.consume(req.text) }) {
+                    return error(if (req.action == "pair" && req.serverId == serverId && !paired) "PAIR_CODE" else "AUTH")
+                }
+            }
+            HostPeer.LOCAL_WINDOWS_USER -> {
+                if (req.serverId != serverId || req.token.isNotEmpty() || req.groupId.isNotEmpty() ||
+                    req.phoneEdit != null || req.delegationSource != null || req.handoff != null) return error("AUTH")
+                if (req.action == com.henry.dalapp.host.LOCAL_PAIRING && phones != null) {
+                    // Leaving the QR page for usage-only mode retires only that window's visible
+                    // offer. A refreshed offer in another window and any live pairing are untouched.
+                    if (req.itemId.isNotEmpty()) {
+                        if (req.text.isNotEmpty()) return error("INVALID")
+                        phones.consume(req.itemId)
+                    }
+                    return info().copy(localPairing = phones.pairing(req.text))
+                }
+                if (req.action == com.henry.dalapp.host.LOCAL_SHUTDOWN) {
+                    // The process stops after this reply is written. Unfinished runs read as interrupted on restart.
+                    onShutdown()
+                    return HostReply(true, serverId = serverId)
+                }
+                if (req.action !in desktopActions) return error("AUTH")
+            }
+        }
         val reply = when (req.action) {
+            in ClientActions.management, in ClientActions.vpsManagement, com.henry.dalapp.host.FamilyLinkActions.GRANT ->
+                clients.manage(req) { assistants.values.mapNotNull { it.view?.id }.toSet() }.also { reply ->
+                    if (req.action == ClientActions.REVOKE && reply.ok) assistants.values.forEach { it.stopLinkRun(req.itemId) }
+                }
+            in com.henry.dalapp.host.FamilyLinkActions.issuerManagement -> links.manage(req)
             "pair" -> info()
+            in com.henry.dalapp.host.HostProjectActions.all -> projects.request(req)
+            com.henry.dalapp.host.HostProjectActions.CALL -> projects.call(req)
+            in com.henry.dalapp.host.HostRelayActions.all -> phones?.relay(req)?.copy(serverId = serverId) ?: error("UNSUPPORTED")
             "memoryPull", "memoryPush", "memoryAck" -> replica.request(req)
             "sync", "user", "skill", "mcp", "service", com.henry.dalapp.host.HOST_COMPACTION_POLICY -> sharing.sync(req)
             "list" -> {
@@ -96,15 +168,21 @@ internal class ServerEngine(
                 // Token and payload must describe the same sanitized snapshot, including real removals.
                 val token = contentDigest(HostWire.json.encodeToString(roster))
                 info().copy(assistants = if (req.changeToken == token) emptyList() else roster,
-                    changeToken = token, revision = replica.version)
+                    changeToken = token, revision = replica.version,
+                    desktopServices = if (peer == HostPeer.LOCAL_WINDOWS_USER) sharing.config.desktopView() else null,
+                    // The phone learns its project grants here, so building a turn never connects.
+                    projects = if (peer == HostPeer.LOCAL_WINDOWS_USER) null else store.projects())
             }
-            "create" -> create(req)
+            "create" -> if (peer == HostPeer.LOCAL_WINDOWS_USER) {
+                val grant = req.modelGrant ?: return error("STALE")
+                sharing.withModelGrant(req.modelId, grant) { create(req) } ?: error("STALE")
+            } else create(req)
             in com.henry.dalapp.host.HostHistoryActions.all -> assistants[req.assistantId]?.request(req) ?: error("NOT_FOUND")
             com.henry.dalapp.host.HOST_CONTEXT_ACTION, com.henry.dalapp.host.HOST_COMPACT_ACTION,
             com.henry.dalapp.host.HOST_GROUP_CONTEXT, com.henry.dalapp.host.HOST_GROUP_COMPACT,
             com.henry.dalapp.host.HOST_GROUP_REPLICA_BEGIN, com.henry.dalapp.host.HOST_GROUP_REPLICA_PAGE,
             com.henry.dalapp.host.HOST_GROUP_REPLICA_COMMIT, com.henry.dalapp.host.HOST_GROUP_ATTACHMENT,
-            com.henry.dalapp.host.HOST_TRANSLATE_ACTION,
+            com.henry.dalapp.host.HOST_TRANSLATE_ACTION, com.henry.dalapp.host.HOST_COMMAND_TAIL,
             "tasks", "taskLog", "schedule", "pauseTask", "resumeTask", "deleteTask", com.henry.dalapp.host.RUN_TASK_NOW,
             "chat", "download", "upload", "handoff", "run", "update", "delete", "send", "approve", "stop",
             com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_WORKSPACE_WRITE,
@@ -143,7 +221,35 @@ internal class ServerEngine(
         return if (reply.ok) reply.copy(serverId = sharing.config.serverId) else reply
     }
 
+    private suspend fun clientRequest(req: HostRequest, viaSsh: Boolean = false): HostReply {
+        if (req.action == ClientActions.JOIN) return clients.join(req)
+        if (req.action == ClientActions.CHALLENGE) return clients.challenge(req, viaSsh)
+        val grant = clients.authenticate(req, viaSsh) ?: return error("AUTH")
+        if (!grant.permits(req)) return error("FORBIDDEN")
+        val result = when {
+            grant.delegation && req.action == com.henry.dalapp.host.FamilyLinkActions.TARGETS ->
+                clients.whileCurrent(grant) { HostReply(true, familyTargets = linkTargets(grant)) } ?: error("AUTH")
+            grant.delegation -> assistants[req.assistantId]?.linkRequest(req, clients, grant) ?: error("NOT_FOUND")
+            req.action == "list" -> store.clientRoster(req, grant, assistants, sharing.config)
+            else -> {
+                val lane = assistants[req.assistantId] ?: return error("NOT_FOUND")
+                val polling = req.action == "chat" && req.waitMillis > 0
+                if (polling && !subscriptions.tryAcquire()) return error("BUSY")
+                try { lane.clientRequest(req, clients, grant) } finally { if (polling) subscriptions.release() }
+            }
+        }
+        // In particular, data read before a revocation may not return from a suspended subscription.
+        return clients.whileCurrent(grant) { if (result.ok) result.copy(serverId = serverId) else result } ?: error("AUTH")
+    }
+
     private fun info() = HostReply(true, serverId = sharing.config.serverId, protocols = ProviderType.entries.map { it.name })
+
+    /** Only the granted assistants that still exist, with no persona, preview or history. */
+    private fun linkTargets(grant: com.henry.dalapp.host.ClientGrant) = grant.assistants.keys.sorted().mapNotNull { id ->
+        val current = assistants[id]?.view ?: return@mapNotNull null
+        com.henry.dalapp.host.FamilyLinkTarget(current.id, current.name, current.mode, current.active?.status,
+            sharing.config.preset(current.modelId) != null)
+    }
 
     private fun create(req: HostRequest): HostReply {
         val id = req.assistantId.ifEmpty { UUID.randomUUID().toString() }
@@ -160,6 +266,13 @@ internal class ServerEngine(
     }
 
     companion object {
+        private val desktopActions = setOf(
+            "list", "create", "chat", "run", "send", "approve", "stop", "upload", "download",
+            "tasks", "taskLog", "delegationLog", "delegationRuns", "cancelContinuations",
+            com.henry.dalapp.host.HOST_CONTEXT_ACTION, com.henry.dalapp.host.HOST_COMPACT_ACTION,
+            com.henry.dalapp.host.HOST_WORKSPACE_READ, com.henry.dalapp.host.HOST_WORKSPACE_WRITE,
+            com.henry.dalapp.host.HOST_COMMAND_TAIL,
+        ) + com.henry.dalapp.host.HostProjectActions.all
         internal const val RUNNING = "RUNNING"
         internal const val APPROVAL = "APPROVAL"
         internal const val SUCCEEDED = "SUCCEEDED"

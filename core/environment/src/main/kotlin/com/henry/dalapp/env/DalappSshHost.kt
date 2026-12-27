@@ -72,13 +72,24 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
 
     suspend fun ping(): JsonObject = connect { ping(it) }
 
+    /** Lets a paired Windows host publish itself on this VPS's loopback [listenPort] with [publicKey]. */
+    suspend fun authorizeRelay(serverId: String, publicKey: String, listenPort: Int): Unit = connect { host ->
+        host.dalappExec(DalappHostScripts.authorizeRelay(serverId, publicKey, listenPort), null, 30_000)
+        Unit
+    }
+
+    suspend fun revokeRelay(serverId: String): Unit = connect { host ->
+        host.dalappExec(DalappHostScripts.revokeRelay(serverId), null, 30_000)
+        Unit
+    }
+
     fun openRpc(): RpcConnection {
         val host = workspace()
         return RpcConnection(host::openDalappBridge, host::retireDalappConnection)
     }
 
     // One pinned SSH login; each lane owns its exec channel and verifies its own server handshake.
-    class RpcConnection private constructor(private val session: SharedSession) : java.io.Closeable {
+    class RpcConnection private constructor(private val session: SharedSession) : DalappRpcConnection {
         internal constructor(open: () -> DalappBridge, retire: () -> Unit) : this(SharedSession(open, retire))
 
         private class SharedSession(val open: () -> DalappBridge, val retire: () -> Unit) {
@@ -97,16 +108,13 @@ class DalappSshHost(private val config: SshEnvironmentConfig, private val expect
             }
         }
 
-        fun openSibling(): RpcConnection? = if (session.retain()) RpcConnection(session) else null
+        override fun openSibling(): RpcConnection? = if (session.retain()) RpcConnection(session) else null
 
         private val exchange = Mutex()
         private val bridge = java.util.concurrent.atomic.AtomicReference<DalappBridge?>()
         private val closed = java.util.concurrent.atomic.AtomicBoolean()
 
-        suspend fun rpc(request: JsonObject, responseTimeoutMs: Long = 120_000L): JsonObject =
-            rpc(request, responseTimeoutMs) { connect -> connect() }
-
-        suspend fun rpc(
+        override suspend fun rpc(
             request: JsonObject,
             responseTimeoutMs: Long,
             admit: suspend (suspend () -> Unit) -> Unit,

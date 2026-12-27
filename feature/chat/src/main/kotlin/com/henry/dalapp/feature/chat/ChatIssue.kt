@@ -28,7 +28,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageRole
-import com.henry.dalapp.agent.isDelegationEvent
+import com.henry.dalapp.host.isChatIssue
 import com.henry.dalapp.ui.components.DalappIconButton
 
 /** One dismissal per conversation, independent of the record used for recovery. */
@@ -41,12 +41,6 @@ internal class ChatIssueDismissals(
         (latest.requiresReview || recoverable || (fresh ?: (latest.createdAt >= startedAt))) && dismissed[owner] != latest.id
 
     fun dismiss(owner: Any, latest: AgentMessage) { dismissed[owner] = latest.id }
-}
-
-internal fun AgentMessage.isChatIssue(): Boolean = when (role) {
-    MessageRole.NOTICE -> (isError || requiresReview) && !isDelegationEvent
-    MessageRole.CHECKPOINT -> compaction?.error != null
-    else -> false
 }
 
 internal data class VisibleChatIssue(val issue: AgentMessage? = null, val error: String? = null, val recoveryLabel: Int? = null)

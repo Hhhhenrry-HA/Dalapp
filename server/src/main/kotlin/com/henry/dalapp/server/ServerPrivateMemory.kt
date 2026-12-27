@@ -8,8 +8,32 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import java.nio.file.Files
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+
+/** Both the model's summary and the phone editor must stay inside the same private memory tree. */
+internal fun memoryPaths(root: Path, limit: Int = Int.MAX_VALUE, checkActive: () -> Unit = {},
+                        include: (String) -> Boolean): List<String>? {
+    val result = ArrayList<String>()
+    val pending = ArrayDeque<List<String>>()
+    pending.add(emptyList())
+    var visited = 1 // Root was part of the original walk budget.
+    while (pending.isNotEmpty()) {
+        val parts = pending.removeLast()
+        val complete = serverPlatform.workspace.atDirectory(root, parts) { directory ->
+            for (leaf in directory) {
+                checkActive()
+                if (++visited > limit) return@atDirectory false
+                val entry = try { directory.checked(leaf) } catch (_: java.io.IOException) { continue }
+                val child = parts + leaf.toString()
+                if (entry.isDirectory) pending.add(child)
+                else child.joinToString("/").takeIf(include)?.let(result::add)
+            }
+            true
+        }
+        if (!complete) return null
+    }
+    return result
+}
 
 /** An authenticated lane supplies the only owner. This editor has no access to workspace or shared replica roots. */
 internal suspend fun AssistantFiles.privateMemory(assistant: HostAssistant, req: HostRequest): HostReply {
@@ -41,20 +65,10 @@ internal suspend fun AssistantFiles.privateMemory(assistant: HostAssistant, req:
             when (input.operation) {
                 HostPrivateMemoryOperation.LIST -> {
                     val after = input.afterPath
-                    val paths = Files.walk(root).use { entries ->
-                        val found = ArrayList<String>()
-                        val iterator = entries.iterator()
-                        var visited = 0
-                        while (iterator.hasNext()) {
-                            currentCoroutineContext().ensureActive()
-                            val file = iterator.next()
-                            if (++visited > 8192) return@withContext error("MEMORY_LIMIT")
-                            if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) continue
-                            val path = root.relativize(file).joinToString("/")
-                            if (hostedMemoryPath(path) && (after == null || path > after)) found.add(path)
-                        }
-                        found.sorted()
-                    }
+                    val context = currentCoroutineContext()
+                    val paths = memoryPaths(root, 8192, { context.ensureActive() }) { path ->
+                        hostedMemoryPath(path) && (after == null || path > after)
+                    }?.sorted() ?: return@withContext error("MEMORY_LIMIT")
                     val batch = paths.take(24)
                     val query = input.query.trim()
                     val results = buildList {

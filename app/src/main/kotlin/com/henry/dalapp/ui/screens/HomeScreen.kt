@@ -78,6 +78,8 @@ internal fun HomeScreen(
                             DropdownMenu(expanded = show, onDismissRequest = { show = false }, shape = MaterialTheme.shapes.large) {
                                 DropdownMenuItem(text = { Text(stringResource(R.string.home_new_friend)) },
                                     leadingIcon = { Icon(Icons.Rounded.PersonAdd, null) }, onClick = { show = false; onAdd() })
+                                DropdownMenuItem(text = { Text(stringResource(com.henry.dalapp.feature.environment.R.string.family_title)) },
+                                    leadingIcon = { Icon(Icons.Rounded.Devices, null) }, onClick = { show = false; onNavigate(Route.Family) })
                                 DropdownMenuItem(text = { Text(stringResource(R.string.home_create_group)) },
                                     leadingIcon = { Icon(Icons.Rounded.GroupAdd, null) }, onClick = { show = false; onGroup() })
                             }
@@ -197,6 +199,7 @@ private fun MeList(list: LazyListState, inbox: Inbox, compactionSummary: Compact
         item {
             PreferenceBlock {
                 LinkRow(Icons.Rounded.Devices, R.string.assistant_drawer_devices) { onNavigate(Route.Environments) }
+                LinkRow(Icons.Rounded.Hub, com.henry.dalapp.feature.environment.R.string.family_title) { onNavigate(Route.Family) }
                 LinkRow(Icons.Rounded.Web, R.string.home_dsh, onClick = onDsh)
                 NetworkHomeEntry { onNavigate(Route.Network) }
             }

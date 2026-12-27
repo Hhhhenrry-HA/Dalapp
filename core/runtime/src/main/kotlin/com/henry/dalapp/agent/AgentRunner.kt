@@ -184,10 +184,32 @@ object ApprovalLimits {
     }.toString()
 }
 
+/** One decision on one approval. A decline may carry the user's words for the model; an approval never does. */
+data class ApprovalDecision(val approved: Boolean, val note: String = "") {
+    init { require(validNote(note) && (!approved || note.isEmpty())) }
+
+    companion object {
+        const val MAX_NOTE_CHARS = 500
+        fun validNote(note: String) = note.length <= MAX_NOTE_CHARS && note == note.trim() &&
+            note.none { it.isISOControl() && it != '\n' }
+        /** What a client sends for typed text: other control characters become spaces. Null if still too long. */
+        fun cleanNote(raw: String): String? =
+            raw.map { if (it.isISOControl() && it != '\n') ' ' else it }.joinToString("").trim().takeIf(::validNote)
+    }
+}
+
 interface ApprovalRequester {
     suspend fun requestApproval(call: ToolCall, tool: ToolDefinition): Boolean
     suspend fun requestPreparedApproval(call: ToolCall, tool: ToolDefinition, preview: JsonObject): Boolean =
         requestApproval(call, tool)
+    /** The runner asks through this; a requester that can collect a decline note overrides it. */
+    suspend fun requestDecision(call: ToolCall, tool: ToolDefinition, preview: JsonObject?): ApprovalDecision =
+        ApprovalDecision(if (preview != null) requestPreparedApproval(call, tool, preview) else requestApproval(call, tool))
+}
+
+/** The tool call whose execution is running in this coroutine, for work that outlives a single receipt. */
+class CurrentToolCall(val call: ToolCall) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<CurrentToolCall>
 }
 
 sealed interface AgentRunEvent {
@@ -688,13 +710,12 @@ class AgentRunner(
             if (call.name == toolRegistry.group?.replyToolName && !ApprovalLimits.fits(call, checkNotNull(execute.preview).toString())) {
                 return toolResultMessage(call, ToolOutcomeStatus.FAILED, ApprovalLimits.oversizedReceipt)
             }
-            val approved = try {
-                execute.preview?.let { approvalRequester.requestPreparedApproval(call, tool.definition, it) }
-                    ?: approvalRequester.requestApproval(call, tool.definition)
+            val decision = try {
+                approvalRequester.requestDecision(call, tool.definition, execute.preview)
             } catch (_: ApprovalSaveFailed) {
                 return failure("The phone could not save the approved change. Check the current profile or skill before retrying.")
             }
-            if (!approved) {
+            if (!decision.approved) {
                 return toolResultMessage(
                     call = call,
                     status = ToolOutcomeStatus.SKIPPED,
@@ -703,6 +724,7 @@ class AgentRunner(
                         put("ok", JsonPrimitive(false))
                         put("approved", JsonPrimitive(false))
                         put("message", JsonPrimitive("User declined tool execution."))
+                        if (decision.note.isNotEmpty()) put("userNote", JsonPrimitive(decision.note))
                     }.toString(),
                 )
             }
@@ -715,7 +737,9 @@ class AgentRunner(
             val res = when {
                 call.name == IMAGE_GENERATE_TOOL_NAME || call.name == GENERATE_SPEECH_TOOL ->
                     withContext(MediaDispatch { effects.started(call) }) { execute() }
-                tool.definition.readOnly || tool.turnWork != null || call.name == DELEGATE_TASK_TOOL -> execute()
+                // Turn work (commands) settles through its own session, so it may name the call it serves.
+                tool.turnWork != null -> withContext(CurrentToolCall(call)) { execute() }
+                tool.definition.readOnly || call.name == DELEGATE_TASK_TOOL -> execute()
                 else -> execute.dispatch { effects.started(call) }
             }
             toolResultMessage(call = call, status = res.status, contentJson = res.contentJson, attachments = res.attachments)

@@ -35,6 +35,7 @@ import com.henry.dalapp.host.HostHistoryRequest
 import com.henry.dalapp.host.HostHistoryVersion
 import com.henry.dalapp.host.HostReply
 import com.henry.dalapp.host.HostRequest
+import com.henry.dalapp.host.HostedMessage
 import kotlinx.coroutines.CancellationException
 
 @Composable

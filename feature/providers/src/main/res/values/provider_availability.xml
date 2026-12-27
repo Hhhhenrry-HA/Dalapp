@@ -1,10 +1,10 @@
 <resources>
     <string name="provider_host_availability">可以在哪里使用</string>
     <string name="provider_host_phone">这部手机</string>
-    <string name="provider_host_local">在手机上编辑服务。保存后，地址、协议、模型和密钥会自动同步到已配对的服务器，手动关闭的除外。</string>
-    <string name="provider_host_no_devices">还没有配对的服务器。可从工作区里的 SSH 服务器进入 Dalapp 安装和配对。</string>
-    <string name="provider_host_storage_loading">正在读取服务器授权记录…</string>
-    <string name="provider_host_storage_failed">无法读取服务器授权记录。为保护现有授权，目前不能更改共享或删除服务。</string>
+    <string name="provider_host_local">在手机上编辑服务。保存后，地址、协议、模型和密钥会自动同步到已配对的设备，手动关闭的除外。</string>
+    <string name="provider_host_no_devices">还没有配对的设备。可到「我 → 设备管理」添加设备。</string>
+    <string name="provider_host_storage_loading">正在读取设备授权记录…</string>
+    <string name="provider_host_storage_failed">无法读取设备授权记录。为保护现有授权，目前不能更改共享或删除服务。</string>
     <string name="provider_host_save_note">请先保存更改，再开启新设备。已开启的设备会在保存后同步最新配置；关闭共享不需要先保存。</string>
     <string name="provider_host_not_shared">未共享</string>
     <string name="provider_host_synced">已同步</string>
@@ -32,10 +32,13 @@
     <string name="provider_host_device_label">%1$s（%2$s@%3$s:%4$d）</string>
     <string name="provider_host_delete_phone">这部手机会失去这些模型。依赖它们的好友和任务也会受到影响；请为需要继续使用的好友重新选择模型。</string>
     <string name="provider_host_uses_current_model">这项服务包含手机当前选择的模型。</string>
-    <string name="provider_host_affected_devices">受影响的服务器</string>
+    <string name="provider_host_affected_devices">受影响的设备</string>
     <string name="provider_host_affected_assistant">好友：%1$s</string>
     <string name="provider_host_affected_task">好友：%1$s（有当前任务）</string>
     <string name="provider_host_impact_uncertain">这里列出最近已知的好友和当前任务。设备未连通时，其他仍依赖此服务的任务可能未显示。移除确认后，请为受影响的好友重新选择模型。</string>
-    <string name="provider_host_remove_offline">设备离线时，移除会等待服务器确认；它可能仍能用旧密钥。可在设备管理跟踪移除状态。</string>
+    <string name="provider_host_remove_offline">设备离线时，移除会等待重新连接并收到确认；它可能仍能用旧密钥。可在设备管理跟踪移除状态。</string>
     <string name="provider_host_revoke_key">如需立即停用旧密钥，请到模型服务商撤销；这也会影响其他使用该密钥的设备。</string>
+    <string name="provider_host_update_on_pc">请在电脑上更新 Dalapp</string>
+    <string name="provider_host_lan_label">%1$s（%2$s）</string>
+    <string name="provider_host_lan_identity_changed">无法确认是原来的电脑，已停止同步。请检查原电脑的 Dalapp 和局域网连接。</string>
 </resources>

@@ -32,10 +32,12 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.env.DalappHostOperationUnconfirmed
+import com.henry.dalapp.env.LanIdentityChanged
 import com.henry.dalapp.env.SshEnvironmentConfig
 import com.henry.dalapp.env.SshHostChanged
 import com.henry.dalapp.host.providerDigest
 import com.henry.dalapp.storage.HostDevice
+import com.henry.dalapp.storage.HostFailure
 import com.henry.dalapp.storage.HostFleet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -78,15 +80,18 @@ private fun ProviderAvailabilityDialog(fleet: HostFleet, profile: ProviderProfil
         failure = null
         scope.launch {
             try {
-                val current = fleet.devices.value[request.id]
-                check(current?.paired == true)
+                val current = checkNotNull(fleet.devices.value[request.id])
+                check(current.paired)
                 when (request.change) {
                     ProviderDeviceChange.ENABLE -> {
                         check(fleet.profiles.value.firstOrNull { it.id == profile.id } == profile)
                         fleet.share(request.id, profile.id, true)
                     }
                     ProviderDeviceChange.DISABLE -> fleet.share(request.id, profile.id, false)
-                    ProviderDeviceChange.UPGRADE -> fleet.upgrade(request.id)
+                    ProviderDeviceChange.UPGRADE -> {
+                        check(!current.isLan && fleet.servers.value.any { it.id == current.sshId })
+                        fleet.upgrade(request.id)
+                    }
                     ProviderDeviceChange.RETRY -> fleet.refresh(request.id)
                 }
             } catch (e: CancellationException) {
@@ -95,10 +100,14 @@ private fun ProviderAvailabilityDialog(fleet: HostFleet, profile: ProviderProfil
                 failure = request.id to R.string.provider_host_fingerprint_changed
             } catch (_: DalappHostOperationUnconfirmed) {
                 failure = request.id to R.string.provider_host_upgrade_unconfirmed
-            } catch (_: Exception) {
-                failure = request.id to (if (request.change == ProviderDeviceChange.UPGRADE) {
-                    R.string.provider_host_upgrade_failed
-                } else R.string.provider_host_sync_failed)
+            } catch (e: Exception) {
+                val identityChanged = e is LanIdentityChanged ||
+                    e is HostFailure && e.code == "AUTH" && fleet.devices.value[request.id]?.isLan == true
+                failure = request.id to when {
+                    identityChanged -> R.string.provider_host_lan_identity_changed
+                    request.change == ProviderDeviceChange.UPGRADE -> R.string.provider_host_upgrade_failed
+                    else -> R.string.provider_host_sync_failed
+                }
             } finally {
                 working = null
             }
@@ -133,7 +142,7 @@ private fun ProviderAvailabilityDialog(fleet: HostFleet, profile: ProviderProfil
                             val progress = working?.takeIf { it.id == device.sshId }
                             val status = when {
                                 progress != null -> progress.change.progress
-                                needsUpgrade -> R.string.provider_host_needs_upgrade
+                                needsUpgrade -> if (device.isLan) R.string.provider_host_update_on_pc else R.string.provider_host_needs_upgrade
                                 grant == null -> R.string.provider_host_not_shared
                                 !shared && grant.pending -> R.string.provider_host_pending_removal
                                 !shared -> R.string.provider_host_removed
@@ -164,7 +173,7 @@ private fun ProviderAvailabilityDialog(fleet: HostFleet, profile: ProviderProfil
                                 if (progress != null) LinearProgressIndicator(Modifier.fillMaxWidth())
                                 val rowError = failure?.takeIf { it.first == device.sshId }?.second
                                 if (rowError != null) ProviderStatus(rowError, error = true)
-                                if (needsUpgrade) {
+                                if (needsUpgrade && !device.isLan && device.sshId in serverById) {
                                     TextButton(
                                         onClick = { confirmation = ProviderDeviceRequest(device.sshId, ProviderDeviceChange.UPGRADE) },
                                         enabled = working == null && rowError != R.string.provider_host_upgrade_unconfirmed &&
@@ -269,6 +278,11 @@ internal fun ProviderRevocationImpact(
 }
 
 @Composable
-private fun providerDeviceLabel(device: HostDevice, config: SshEnvironmentConfig?): String =
-    if (config == null) device.name
-    else stringResource(R.string.provider_host_device_label, config.name, config.username, config.host, config.port)
+private fun providerDeviceLabel(device: HostDevice, config: SshEnvironmentConfig?): String {
+    val address = device.lanAddress
+    return when {
+        address != null -> stringResource(R.string.provider_host_lan_label, device.name, address)
+        config != null -> stringResource(R.string.provider_host_device_label, config.name, config.username, config.host, config.port)
+        else -> device.name
+    }
+}

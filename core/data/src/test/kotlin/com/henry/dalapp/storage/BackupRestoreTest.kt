@@ -370,13 +370,13 @@ class BackupRestoreTest {
         val allowed = manual.copy(id = "home", name = "Home", assistantHostKey = "SHA256:${"A".repeat(43)}", assistantIds = setOf(owner))
         db.services.sshEnvironmentDao().upsert(allowed.toEntity())
         val phone = LocalDirectoryWorkspace(memoryRoot)
-        AssistantWorkspaces(repo, phone, other, allowed.id, listOf(allowed, manual)).use { turn ->
+        AssistantWorkspaces(repo, phone, other, allowed.id, listOf(allowed, manual), emptyList()).use { turn ->
             assertFalse(turn.selectedStatus.ready)
             val catalog = Json.parseToJsonElement(turn.tools.description).jsonObject
             assertEquals(listOf(JsonPrimitive("local")), catalog.getValue("workspaces").jsonArray.map { it.jsonObject["workspace"] })
         }
         for (selected in listOf(manual.id, "missing")) {
-            AssistantWorkspaces(repo, phone, owner, selected, listOf(allowed, manual)).use { turn ->
+            AssistantWorkspaces(repo, phone, owner, selected, listOf(allowed, manual), emptyList()).use { turn ->
                 assertFalse(turn.selectedStatus.ready)
                 val catalog = Json.parseToJsonElement(turn.tools.description).jsonObject
                 assertEquals(JsonNull, catalog["defaultWorkspace"])

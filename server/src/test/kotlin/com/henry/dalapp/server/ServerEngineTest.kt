@@ -18,6 +18,7 @@ import com.henry.dalapp.host.phoneProposal
 import com.henry.dalapp.host.HostModelGrant
 import com.henry.dalapp.host.HostCompaction
 import com.henry.dalapp.host.HOST_COMPACTION_POLICY
+import com.henry.dalapp.host.LOCAL_SHUTDOWN
 import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostTask
 import com.henry.dalapp.tasks.TaskRepeat
@@ -52,6 +53,125 @@ class ServerEngineTest {
     private fun open(root: java.nio.file.Path = folder.newFolder().toPath()) = ServerStore(root).also(openedStores::add)
 
     @org.junit.After fun closeStores() = openedStores.forEach { it.close() }
+
+    @Test fun `only the local window can stop the host for an upgrade`() = runTest {
+        val stops = java.util.concurrent.atomic.AtomicInteger()
+        val engine = ServerEngine(open(), backgroundScope, fake { response(it, "Done") }, onShutdown = { stops.incrementAndGet() })
+        val serverId = engine.request(HostRequest("ping")).serverId
+        val phone = setup(engine)
+        val stop = HostRequest(LOCAL_SHUTDOWN, serverId)
+        assertFalse(engine.request(phone.copy(action = LOCAL_SHUTDOWN)).ok)
+        assertEquals("AUTH", engine.request(stop.copy(serverId = uuid()), HostPeer.LOCAL_WINDOWS_USER).error)
+        assertEquals(0, stops.get())
+        assertTrue(engine.request(stop, HostPeer.LOCAL_WINDOWS_USER).ok)
+        assertEquals(1, stops.get())
+    }
+
+    @Test fun `local window joins the same chat but cannot register a phone or replace its grants`() = runTest {
+        val store = open()
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(store, worker, fake { calls.incrementAndGet(); response(it, "Done") })
+        suspend fun local(request: HostRequest) = dispatch(engine, HostWire.json.encodeToString(request).encodeToByteArray(),
+            HostPeer.LOCAL_WINDOWS_USER)
+        val serverId = engine.request(HostRequest("ping")).serverId
+        val roster = HostRequest("list", serverId)
+        assertTrue(local(roster).ok)
+        assertEquals("AUTH", local(roster.copy(action = "pair", token = uuid())).error)
+        assertTrue(store.config().token.isEmpty())
+        assertEquals("AUTH", local(roster.copy(serverId = uuid())).error)
+        val forged = HostWire.json.encodeToString(roster).dropLast(1) + ",\"peer\":\"LOCAL_WINDOWS_USER\"}"
+        assertFalse(dispatch(engine, forged.encodeToByteArray()).ok)
+        val phone = setup(engine)
+        assertEquals("AUTH", local(phone.copy(action = "list")).error)
+        for (action in listOf("sync", "user", "skill", "mcp", "service", "memoryPull", "memoryAck", HOST_COMPACTION_POLICY)) {
+            assertEquals(action, "AUTH", local(roster.copy(action = action, revision = 2, itemId = provider.id)).error)
+        }
+        assertEquals(1L, store.config().providers.getValue(provider.id).revision)
+        val create = phone.copy(action = "create", assistantId = uuid(), name = "Local", modelId = model.id)
+        assertTrue(engine.request(create).ok)
+        val run = create.copy(action = "send", runId = uuid(), text = "One request")
+        assertTrue(local(run.copy(token = "")).ok)
+        assertTrue(engine.request(run).ok)
+        awaitRun(engine, run, "SUCCEEDED")
+        val chat = create.copy(action = "chat", after = 0)
+        val messages = engine.request(chat).messages
+        assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), messages.map { it.role })
+        assertEquals(messages, local(chat.copy(token = "")).messages)
+        assertEquals(1, calls.get())
+    }
+
+    @Test fun `desktop weekly report upload decision delivery and phone revision use one private transcript`() = runTest {
+        val store = open()
+        val bytes = "source record".encodeToByteArray()
+        val calls = java.util.concurrent.CopyOnWriteArrayList<LlmChatRequest>()
+        val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
+        val engine = ServerEngine(store, worker, fake { request ->
+            calls.add(request)
+            val q = request.messages.last { it.role == MessageRole.USER }
+            val result = if (q.content == "first") "full report" else "short"
+            when (request.messages.last().toolName) {
+                ToolNames.WRITE -> response(request, "", listOf(ToolCall(uuid(), ToolNames.PRESENT, """{"path":"week.md"}""")))
+                ToolNames.PRESENT -> response(request, result)
+                else -> response(request, "", listOf(ToolCall(uuid(), ToolNames.WRITE, """{"path":"week.md","content":"$result"}""")))
+            }
+        })
+        val phone = setup(engine)
+        val id = uuid()
+        val base = HostRequest("list", engine.serverId, assistantId = id)
+        suspend fun local(request: HostRequest) = dispatch(engine, HostWire.json.encodeToString(request).encodeToByteArray(), HostPeer.LOCAL_WINDOWS_USER)
+        val roster = local(base)
+        val services = checkNotNull(roster.desktopServices)
+        val target = services.models.single()
+        assertEquals(phone.modelGrant, target.grant)
+        assertFalse(HostWire.json.encodeToString(roster).contains(provider.apiKey))
+        assertFalse(HostWire.json.encodeToString(roster).contains(token))
+        assertNull(engine.request(phone.copy(action = "list")).desktopServices)
+        val create = base.copy(action = "create", modelId = target.id, name = "小林", modelGrant = target.grant)
+        assertEquals("STALE", local(create.copy(modelGrant = null)).error)
+        assertEquals("STALE", local(create.copy(modelGrant = target.grant.copy(revision = target.grant.revision + 1))).error)
+        assertTrue(local(base).assistants.isEmpty())
+        assertTrue(local(create).ok)
+        val first = base.copy(action = "send", runId = uuid(), modelId = target.id, modelGrant = target.grant,
+            text = "first", compaction = services.compaction)
+        val ref = com.henry.dalapp.host.HostAttachmentRef(uuid(), "record.txt", "text/plain", bytes.size.toLong(),
+            bytes.inputStream().use(::uploadDigest))
+        val part = first.copy(action = "upload", upload = com.henry.dalapp.host.HostUpload(ref, 0, java.util.Base64.getEncoder().encodeToString(bytes)))
+        assertTrue(local(part).upload?.complete == true)
+        val send = first.copy(attachments = listOf(ref))
+        val mobile = first.copy(token = token)
+        val twin = async(Dispatchers.IO) { engine.request(send.copy(token = token)) }
+        assertTrue(local(send).ok)
+        assertTrue(twin.await().ok)
+        val pending = awaitRun(engine, mobile, "APPROVAL")
+        assertEquals("BUSY", engine.request(mobile.copy(runId = uuid())).error)
+        val chat = base.copy(action = "chat")
+        val decision = first.copy(action = "approve", text = "", approvalId = pending.approvalId, approved = true)
+        assertEquals(pending.approvalId, local(chat).assistants.single().active?.approvalId)
+        assertTrue(local(decision).ok)
+        assertEquals("STALE", engine.request(decision.copy(token = token, approved = false)).error)
+        awaitRun(engine, mobile, "SUCCEEDED")
+        assertArrayEquals(bytes, calls.first().messages.last { it.role == MessageRole.USER }.attachments.single().contentSource?.invoke())
+        suspend fun readDelivery(): String {
+            val page = local(chat)
+            assertEquals(page.messages, engine.request(chat.copy(token = token)).messages)
+            val receipt = page.messages.last { it.toolName == ToolNames.PRESENT }
+            val output = java.io.ByteArrayOutputStream()
+            HostFileRequest(receipt.id, 0).copyTo(output) { spec -> checkNotNull(local(base.copy(action = "download", download = spec)).file) }
+            return output.toString(Charsets.UTF_8)
+        }
+        assertEquals("full report", readDelivery())
+        val followUp = mobile.copy(runId = uuid(), text = "revise")
+        assertTrue(engine.request(followUp).ok)
+        val next = awaitRun(engine, followUp, "APPROVAL")
+        assertEquals("STALE", local(decision).error)
+        assertTrue(engine.request(followUp.copy(action = "approve", text = "", approved = true, approvalId = next.approvalId)).ok)
+        awaitRun(engine, followUp, "SUCCEEDED")
+        assertEquals("short", readDelivery())
+        assertEquals(listOf("first", "revise"), local(chat).messages.filter { it.role == MessageRole.USER }.map { it.content })
+        assertTrue(calls.last().messages.any { it.role == MessageRole.ASSISTANT && it.content == "full report" })
+        assertEquals(6, calls.size)
+    }
 
     @Test fun `sync versions survive reopen, stale retry cannot restore a revoked service`() = runTest {
         val store = open()
@@ -219,7 +339,7 @@ class ServerEngineTest {
         assertTrue(aApproval.approvalId.isNotEmpty())
         assertEquals("STALE", engine.request(ra.copy(action = "approve", approvalId = bApproval.approvalId, approved = true)).error)
         assertTrue(engine.request(rb.copy(action = "stop")).ok)
-        assertTrue(engine.request(ra.copy(action = "approve", approvalId = aApproval.approvalId, approved = true)).ok)
+        assertTrue(engine.request(ra.copy(action = "approve", text = "", approvalId = aApproval.approvalId, approved = true)).ok)
         val result = awaitRun(engine, ra, "SUCCEEDED")
         assertEquals("Finished research", result.detail)
         assertEquals(result, engine.request(delegated(ra)).run)
@@ -439,7 +559,7 @@ class ServerEngineTest {
             val send = owner.copy(action = "send", runId = uuid(), text = "Call")
             assertTrue(engine.request(send).ok)
             val run = awaitRun(engine, send, "APPROVAL")
-            return send.copy(action = "approve", approved = true, approvalId = run.approvalId)
+            return send.copy(action = "approve", text = "", approved = true, approvalId = run.approvalId)
         }
         for ((index, grant) in grants.withIndex()) {
             val old = pending()
@@ -596,12 +716,12 @@ class ServerEngineTest {
                 override fun close() = Unit
             }
         }
-        val workspace = ServerCommandFactory { root ->
+        val workspace = ServerCommandFactory { root, toolDirs ->
             if (modelStarted.isCompleted) {
                 contextStarted.complete(Unit)
                 check(finishContext.await(5, java.util.concurrent.TimeUnit.SECONDS))
             }
-            LinuxCommands.open(root)
+            serverPlatform.commands.shell.open(root, toolDirs)
         }
         val adapter = object : LlmAdapter {
             override suspend fun streamChat(request: LlmChatRequest, onDraft: (StreamDraft) -> Unit): LlmChatResult {
@@ -993,14 +1113,16 @@ class ServerEngineTest {
     }
 
     @Test fun `approval wakes the open chat and publishes shell output before the next model answer`() = runTest {
-        org.junit.Assume.assumeTrue(System.getProperty("os.name") == "Linux")
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
         val finish = CompletableDeferred<Unit>()
         val engine = ServerEngine(open(), worker, fake { request ->
             if (request.messages.last().role == MessageRole.TOOL) {
                 finish.await()
                 response(request, "Done")
-            } else response(request, "", listOf(ToolCall("probe", ToolNames.SHELL, """{"command":"printf approval_probe"}""")))
+            } else {
+                val command = if (windowsHost) "Write-Output approval_probe" else "printf approval_probe"
+                response(request, "", listOf(ToolCall("probe", ToolNames.SHELL, """{"command":"$command"}""")))
+            }
         })
         val create = setup(engine).copy(action = "create", assistantId = uuid(), name = "Assistant", modelId = model.id)
         assertTrue(engine.request(create).ok)
@@ -1014,7 +1136,7 @@ class ServerEngineTest {
             withTimeout(5_000) {
                 val openRead = async(start = CoroutineStart.UNDISPATCHED) { engine.request(watch) }
                 assertFalse(openRead.isCompleted)
-                val decision = send.copy(action = "approve", approvalId = approval.approvalId, approved = true)
+                val decision = send.copy(action = "approve", text = "", approvalId = approval.approvalId, approved = true)
                 assertEquals("RUNNING", engine.request(decision).run?.status)
                 val resumed = openRead.await()
                 assertEquals("RUNNING", resumed.assistants.single().active?.status)
@@ -1067,7 +1189,7 @@ class ServerEngineTest {
         val release = CompletableDeferred<Unit>()
         val stopped = CompletableDeferred<Unit>()
         val launches = java.util.concurrent.atomic.AtomicInteger()
-        val shell = ServerCommandFactory {
+        val shell = ServerCommandFactory { _, _ ->
             object : ShellExecutionPort {
                 override suspend fun prepareCommand(command: String, relativeWorkingDir: String, timeoutMs: Long) =
                     PreparedCommand.capturing(".") { capture ->
@@ -1248,7 +1370,7 @@ class ServerEngineTest {
         val writingReply = CompletableDeferred<Unit>()
         val releaseReply = CompletableDeferred<Unit>()
         val call = ToolCall("probe", ToolNames.SHELL, """{"command":"git status","wait_ms":30000}""", providerId = "wire-probe")
-        val shell = ServerCommandFactory {
+        val shell = ServerCommandFactory { _, _ ->
             object : ShellExecutionPort {
                 override suspend fun prepareCommand(command: String, relativeWorkingDir: String, timeoutMs: Long) = PreparedCommand(".") {
                     entered.complete(Unit)
@@ -1338,7 +1460,7 @@ class ServerEngineTest {
         val store = open()
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
         val executions = java.util.concurrent.CopyOnWriteArrayList<String>()
-        val factory = ServerCommandFactory { _ ->
+        val factory = ServerCommandFactory { _, _ ->
             object : ShellExecutionPort {
                 override suspend fun prepareCommand(command: String, relativeWorkingDir: String, timeoutMs: Long) = PreparedCommand(".") {
                     executions.add(command)
@@ -1371,7 +1493,6 @@ class ServerEngineTest {
     }
 
     @Test fun `a file is fetched only by its owners output receipt and never via an alias`() = runTest {
-        org.junit.Assume.assumeTrue(System.getProperty("os.name") == "Linux")
         val store = open()
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
         val engine = ServerEngine(store, worker, fake { request ->
@@ -1396,15 +1517,18 @@ class ServerEngineTest {
         val report = store.files.directory(a.assistantId, "workspace").resolve("report.txt")
         val other = Files.writeString(store.files.directory(b.assistantId, "memory").resolve("report.md"), "private")
         Files.delete(report)
-        Files.createSymbolicLink(report, other)
-        assertEquals("FILE_UNAVAILABLE", engine.request(fetch).error)
-        Files.delete(report)
+        if (windowsHost) {
+            withDirectoryAlias(report, other.parent) { assertEquals("FILE_UNAVAILABLE", engine.request(fetch).error) }
+        } else {
+            Files.createSymbolicLink(report, other)
+            assertEquals("FILE_UNAVAILABLE", engine.request(fetch).error)
+            Files.delete(report)
+        }
         Files.createLink(report, other)
         assertEquals("FILE_UNAVAILABLE", engine.request(fetch).error)
     }
 
     @Test fun `present binds a binary deliverable to the bytes checked by the assistant`() = runTest {
-        org.junit.Assume.assumeTrue(System.getProperty("os.name") == "Linux")
         val store = open()
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
         val engine = ServerEngine(store, worker, fake { request ->
@@ -1478,7 +1602,7 @@ class ServerEngineTest {
         val file = HostFileRequest(receipt.id, 0, taskRunId = run.id)
         val fetch = a.copy(action = "download", download = file)
         assertEquals("FILE_UNAVAILABLE", engine.request(fetch.copy(download = file.copy(taskRunId = ""))).error)
-        if (System.getProperty("os.name") == "Linux") assertTrue(engine.request(fetch).ok)
+        assertTrue(engine.request(fetch).ok)
         assertTrue(engine.request(remove).ok)
         assertEquals("NOT_FOUND", engine.request(log).error)
         assertEquals("FILE_UNAVAILABLE", engine.request(fetch).error)
@@ -2027,7 +2151,7 @@ class ServerEngineTest {
             val proposal = (run.phoneProposal() as PhoneProposal.Skill).proposal
             assertEquals(id, proposal.id)
             assertEquals(id == shared.id, proposal.document.enabled)
-            val approve = send.copy(action = "approve", approvalId = run.approvalId, approved = true)
+            val approve = send.copy(action = "approve", text = "", approvalId = run.approvalId, approved = true)
             assertEquals("INVALID", engine.request(approve).error)
             val document = proposal.document.copy(updatedAt = 123L)
             val receipt = if (proposal.updating) HostPhoneEdit(true, 2, document) else HostPhoneEdit(true)
@@ -2060,7 +2184,7 @@ class ServerEngineTest {
             val send = assistant.copy(action = "send", text = "edit", runId = uuid(), userGrant = 1)
             assertTrue(engine.request(send).ok)
             val pending = awaitRun(engine, send, "APPROVAL")
-            assertTrue(engine.request(send.copy(action = "approve", approvalId = pending.approvalId, approved = accept,
+            assertTrue(engine.request(send.copy(action = "approve", text = "", approvalId = pending.approvalId, approved = accept,
                 phoneEdit = if (accept) HostPhoneEdit(false) else null)).ok)
             awaitRun(engine, send, "SUCCEEDED")
             val result = store.history(assistant.assistantId).last { it.role == MessageRole.TOOL }
@@ -2073,14 +2197,12 @@ class ServerEngineTest {
     }
 
     @Test fun `a group file reply downloads the presented version only through its original run`() = runTest {
-        val canVerifyLinks = "unix" in folder.root.toPath().fileSystem.supportedFileAttributeViews()
         val store = open()
         val worker = CoroutineScope(Dispatchers.IO + SupervisorJob(backgroundScope.coroutineContext[Job]))
         val engine = ServerEngine(store, worker, fake { request ->
             if (request.messages.last().role == MessageRole.TOOL) {
-                val result = request.messages.last()
-                assertEquals(if (canVerifyLinks) ToolOutcomeStatus.SUCCEEDED else ToolOutcomeStatus.FAILED, result.toolStatus)
-                response(request, if (canVerifyLinks) "" else "Unavailable")
+                assertEquals(ToolOutcomeStatus.SUCCEEDED, request.messages.last().toolStatus)
+                response(request, "")
             } else response(request, "", listOf(ToolCall("present", ToolNames.PRESENT, """{"path":"drafts/report.bin"}""")))
         })
         val assistant = setup(engine).copy(action = "create", assistantId = uuid(), name = "Author", modelId = model.id,
@@ -2092,13 +2214,6 @@ class ServerEngineTest {
         val (send, input) = groupRequest(engine, assistant)
         assertTrue(engine.request(send).ok)
         val done = awaitRun(engine, send, "SUCCEEDED")
-        if (!canVerifyLinks) {
-            assertTrue(checkNotNull(done.groupOutput).attachments.isEmpty())
-            val receipt = store.groupWork(assistant.assistantId, send.groupId, "").single().records.single { it.role == MessageRole.TOOL }
-            assertEquals(ToolOutcomeStatus.FAILED, receipt.toolStatus)
-            assertTrue(receipt.attachments.isEmpty())
-            return@runTest
-        }
         val file = checkNotNull(done.groupOutput).attachments.single()
         assertEquals("report.bin", file.name)
         assertEquals("", file.localPath)
@@ -2591,7 +2706,6 @@ class ServerEngineTest {
         val b = uuid()
         for (id in listOf(a, b)) assertTrue(engine.request(base.copy(action = "create", assistantId = id, modelId = model.id, name = id.take(8))).ok)
         val root = store.files.directory(a, "workspace")
-        org.junit.Assume.assumeTrue(Files.newDirectoryStream(root).use { it is java.nio.file.SecureDirectoryStream<*> })
         val command = com.henry.dalapp.host.HostWorkspaceRequest(com.henry.dalapp.host.WorkspaceAction.SAVE, "note.txt", text = "a only")
         val write = base.copy(action = com.henry.dalapp.host.HOST_WORKSPACE_WRITE, assistantId = a, workspace = command)
         val read = write.copy(action = com.henry.dalapp.host.HOST_WORKSPACE_READ,

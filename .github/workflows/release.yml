@@ -21,33 +21,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  release:
+  version:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-
+    outputs:
+      tag_name: ${{ steps.version.outputs.tag_name }}
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
     steps:
-      - name: Check signing secrets
-        env:
-          KEY_BASE64: ${{ secrets.KEY_BASE64 }}
-          SIGNING_CONFIG: ${{ secrets.SIGNING_CONFIG }}
-        run: |
-          if [ -z "$KEY_BASE64" ] || [ -z "$SIGNING_CONFIG" ]; then
-            echo "::error::缺少签名 Secrets（KEY_BASE64 或 SIGNING_CONFIG）。请在仓库 Settings -> Secrets and variables -> Actions 中配置后重试。"
-            exit 1
-          fi
-
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.26.x'
-          cache: false
-      - name: Prepare server isolation tests
-        run: bash .github/scripts/prepare-server-isolation-tests.sh
 
       - name: Resolve build version
         id: version
@@ -76,10 +61,44 @@ jobs:
           TAG_NAME="v${VERSION_NAME}"
           VERSION_CODE=$((MAJOR * 1000000 + MINOR * 1000 + NEXT_PATCH))
 
-          echo "ORG_GRADLE_PROJECT_releaseVersionName=${VERSION_NAME}" >> "$GITHUB_ENV"
-          echo "ORG_GRADLE_PROJECT_releaseVersionCode=${VERSION_CODE}" >> "$GITHUB_ENV"
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: ${TAG_NAME} (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE})"
+
+          if [ ! -f "docs/releases/${TAG_NAME}.md" ]; then
+            echo "::error::缺少发布说明 docs/releases/${TAG_NAME}.md"
+            exit 1
+          fi
+
+  release:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ORG_GRADLE_PROJECT_releaseVersionName: ${{ needs.version.outputs.version_name }}
+      ORG_GRADLE_PROJECT_releaseVersionCode: ${{ needs.version.outputs.version_code }}
+
+    steps:
+      - name: Check signing secrets
+        env:
+          KEY_BASE64: ${{ secrets.KEY_BASE64 }}
+          SIGNING_CONFIG: ${{ secrets.SIGNING_CONFIG }}
+        run: |
+          if [ -z "$KEY_BASE64" ] || [ -z "$SIGNING_CONFIG" ]; then
+            echo "::error::缺少签名 Secrets（KEY_BASE64 或 SIGNING_CONFIG）。请在仓库 Settings -> Secrets and variables -> Actions 中配置后重试。"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Prepare server isolation tests
+        run: bash .github/scripts/prepare-server-isolation-tests.sh
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -122,7 +141,7 @@ jobs:
 
       - name: Assemble signed Release APK
         env:
-          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+          TAG_NAME: ${{ needs.version.outputs.tag_name }}
         run: |
           ./gradlew :app:assembleRelease --stacktrace
           mkdir -p dist
@@ -142,18 +161,108 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dalapp-${{ steps.version.outputs.tag_name }}
-          path: dist/dalapp-${{ steps.version.outputs.tag_name }}.apk
+          name: dalapp-${{ needs.version.outputs.tag_name }}
+          path: dist/dalapp-${{ needs.version.outputs.tag_name }}.apk
           retention-days: 30
+
+  # The shared host's Windows behaviour is tested on Windows, then packaged with a clean
+  # Temurin 21 JRE (never the build JDK) and checked file by file against the tested image.
+  windows:
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      ORG_GRADLE_PROJECT_releaseVersionName: ${{ needs.version.outputs.version_name }}
+      ORG_GRADLE_PROJECT_releaseVersionCode: ${{ needs.version.outputs.version_code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+
+      - name: Set up bundled Java 21 runtime
+        id: runtime
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          java-package: jre
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up WiX 5
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Windows host and window tests
+        run: ./gradlew.bat :server:test :desktop:test --continue --stacktrace
+
+      - name: Build and verify installer
+        env:
+          RUNTIME_HOME: ${{ steps.runtime.outputs.path }}
+          TAG_NAME: ${{ needs.version.outputs.tag_name }}
+        shell: pwsh
+        run: |
+          ./gradlew.bat :server:windowsInstallerTest "-PwindowsRuntimeHome=$env:RUNTIME_HOME" --stacktrace
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item server/build/distributions/Dalapp-x64.msi "dist/dalapp-$env:TAG_NAME-windows-x64.msi"
+          Get-ChildItem dist
+
+      - name: Upload Windows test reports including skips
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-reports
+          path: |
+            **/build/test-results/**/TEST-*.xml
+            **/build/reports/tests/**
+          retention-days: 7
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dalapp-${{ needs.version.outputs.tag_name }}-windows
+          path: dist/dalapp-${{ needs.version.outputs.tag_name }}-windows-x64.msi
+          retention-days: 30
+
+  publish:
+    needs: [version, release, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dalapp-${{ needs.version.outputs.tag_name }}*
+          path: dist
+          merge-multiple: true
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.tag_name }}
-          name: ${{ steps.version.outputs.tag_name }}
+          tag_name: ${{ needs.version.outputs.tag_name }}
+          name: ${{ needs.version.outputs.tag_name }}
           draft: false
           prerelease: false
           make_latest: true
-          body_path: docs/releases/${{ steps.version.outputs.tag_name }}.md
+          body_path: docs/releases/${{ needs.version.outputs.tag_name }}.md
           fail_on_unmatched_files: true
-          files: dist/dalapp-*.apk
+          files: |
+            dist/dalapp-*.apk
+            dist/dalapp-*-windows-x64.msi

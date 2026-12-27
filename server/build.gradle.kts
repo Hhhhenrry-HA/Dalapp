@@ -1,3 +1,4 @@
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -54,10 +55,85 @@ tasks.test {
     systemProperty("dalapp.test.archive", serverArchive.get().asFile.absolutePath)
 }
 
+// Win32 bindings are compiled with the shared host but not shipped in the Linux SSH distribution.
+val windowsRuntime = configurations.create("windowsRuntime")
+val windowsClient = configurations.create("windowsClient") { isTransitive = false }
+val desktopMain = "com.henry.dalapp.desktop.DesktopKt"
+configurations.compileOnly { extendsFrom(windowsRuntime) }
+configurations.testImplementation { extendsFrom(windowsRuntime) }
+
 dependencies {
+    windowsRuntime(libs.jna)
+    windowsRuntime(libs.bouncycastle.bcpkix) { exclude(group = "org.bouncycastle", module = "bcprov-jdk18on") }
+    // bcprov already ships via :core:environment. Do not package a second copy.
+    compileOnly(libs.bouncycastle.bcprov)
+    windowsClient(project(":desktop"))
+    windowsClient(libs.zxing.core)
     implementation(project(":core:host"))
     runtimeOnly(libs.sqlite.jdbc)
     implementation(libs.okhttp) // DirectLlmClient exposes OkHttpClient in its constructor.
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+}
+
+// Only the Windows installer consumes this layout. Never infer a redistributable JRE from the
+// developer's active JDK (which may also contain private configuration or trust stores).
+val windowsImage = tasks.register<Sync>("windowsImage") {
+    val runtimeHome = providers.gradleProperty("windowsRuntimeHome")
+    group = "distribution"
+    description = "Assemble the Windows host and a supplied clean Windows x64 Java 21 runtime."
+    into(layout.buildDirectory.dir("windows/image"))
+    duplicatesStrategy = DuplicatesStrategy.FAIL
+    into("lib") { from(tasks.jar, configurations.runtimeClasspath, windowsRuntime, windowsClient) }
+    from(runtimeHome) {
+        into("runtime")
+        include("bin/**", "conf/**", "lib/**", "legal/**", "release", "LICENSE*", "NOTICE*")
+    }
+    doFirst {
+        val jre = File(runtimeHome.orNull ?: error("Set -PwindowsRuntimeHome to a clean Windows Java 21 image"))
+        require(jre.isAbsolute && jre.resolve("bin/javaw.exe").isFile && jre.resolve("bin/server/jvm.dll").isFile &&
+            jre.resolve("lib/modules").isFile && jre.resolve("legal/java.base/LICENSE").isFile)
+        val properties = Properties().apply { jre.resolve("release").inputStream().use(::load) }
+        require(properties.getProperty("OS_NAME")?.trim('"') == "Windows" &&
+            properties.getProperty("OS_ARCH")?.trim('"') in setOf("amd64", "x86_64") &&
+            properties.getProperty("JAVA_VERSION")?.trim('"')?.substringBefore('.') == "21")
+    }
+}
+
+tasks.register<JavaExec>("windowsImageTest") {
+    group = "verification"
+    description = "Exercise the bundled Windows host without installing it or using the real profile."
+    dependsOn(windowsImage, tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("com.henry.dalapp.server.WindowsImageSmoke")
+    args(layout.buildDirectory.dir("windows/image").get().asFile.absolutePath, application.mainClass.get())
+}
+
+tasks.register<Exec>("windowsInstaller") {
+    group = "distribution"
+    description = "Build the per-user Windows MSI with WiX 5."
+    val image = layout.buildDirectory.dir("windows/image")
+    val source = layout.projectDirectory.file("windows/Dalapp.wxs")
+    val output = layout.buildDirectory.file("distributions/Dalapp-x64.msi")
+    val release = providers.gradleProperty("releaseVersionName").orElse("0.0.0").get()
+    val compiler = providers.gradleProperty("windowsWix").orElse("wix").get()
+    inputs.files(windowsImage, source)
+    inputs.property("release", release)
+    inputs.property("wix", compiler)
+    outputs.file(output)
+    inputs.property("desktop", desktopMain)
+    inputs.property("host", application.mainClass)
+    commandLine(compiler, "build", "-arch", "x64", "-d", "Version=$release", "-d", "Image=${image.get().asFile}",
+        "-d", "Main=${application.mainClass.get()}", "-d", "Desktop=$desktopMain", "-pdbtype", "none", source.asFile, "-o", output.get().asFile)
+}
+
+tasks.register<Exec>("windowsInstallerTest") {
+    group = "verification"
+    description = "Verify MSI contents, user-scoped login and first launch without installing."
+    dependsOn("windowsInstaller", "windowsImageTest")
+    commandLine("powershell.exe", "-NoProfile", "-NonInteractive", "-File", layout.projectDirectory.file("windows/VerifyInstaller.ps1").asFile,
+        "-Package", layout.buildDirectory.file("distributions/Dalapp-x64.msi").get().asFile,
+        "-Image", layout.buildDirectory.dir("windows/image").get().asFile,
+        "-MainClass", application.mainClass.get(), "-DesktopClass", desktopMain,
+        "-Wix", providers.gradleProperty("windowsWix").orElse("wix").get())
 }

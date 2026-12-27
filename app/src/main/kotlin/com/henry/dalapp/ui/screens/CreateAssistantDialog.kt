@@ -77,13 +77,13 @@ internal fun CreateAssistantDialog(
                     for (device in paired) {
                         FilterChip(selected = device.sshId == hostId, enabled = !submitted && !unknown,
                             onClick = { hostId = device.sshId },
-                            label = { Text(stringResource(R.string.host_vps_device, device.name)) })
+                            label = { Text(if (device.isLan) device.name else stringResource(R.string.host_vps_device, device.name)) })
                     }
                 }
                 Text(stringResource(R.string.host_location_fixed), style = MaterialTheme.typography.bodySmall)
                 val hint = when {
                     storageFailed -> R.string.host_storage_issue
-                    !ready -> R.string.host_vps_loading
+                    !ready -> R.string.host_devices_loading
                     hostId == null -> null
                     host?.outdated == true -> null
                     host?.online != true -> R.string.host_offline
@@ -93,7 +93,7 @@ internal fun CreateAssistantDialog(
                 if (hint != null) Text(stringResource(hint), style = MaterialTheme.typography.bodySmall)
                 if (ready && !storageFailed) {
                     TextButton(onClick = onInstallBackend, enabled = !submitted && !unknown) {
-                        Text(stringResource(com.henry.dalapp.feature.environment.R.string.host_setup))
+                        Text(stringResource(com.henry.dalapp.feature.environment.R.string.devices_title))
                     }
                 }
                 if (host != null) com.henry.dalapp.feature.chat.HostedModelActions(fleet, host, !submitted)

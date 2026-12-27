@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ToolTimeline
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -40,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.host.isToolOnly
 import com.henry.dalapp.storage.ReplyVersion
 import com.henry.dalapp.ui.chat.ThoughtCard
 import com.henry.dalapp.ui.markdown.MarkdownText

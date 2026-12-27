@@ -22,4 +22,7 @@
     <string name="command_stream">输出类型</string>
     <string name="command_limit">读取字节上限</string>
     <string name="command_wait_label">等待时间（毫秒）</string>
+    <string name="command_live">实时输出 · 最近 %1$d KB</string>
+    <string name="command_live_finished">命令已结束 · 最新输出</string>
+    <string name="command_live_bytes">%1$s · 共 %2$d 字节</string>
 </resources>

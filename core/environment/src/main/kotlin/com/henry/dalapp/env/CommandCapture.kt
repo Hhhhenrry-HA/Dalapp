@@ -141,6 +141,21 @@ internal class CommandStream(
         return CommandPreview(text, total, omitted, stored)
     }
 
+    /** The latest [limit] bytes held in memory; never reads the spill file. A running stream
+     * withholds an incomplete trailing character. */
+    @Synchronized fun recent(limit: Int, finished: Boolean): String {
+        val headCount = minOf(total, head.size.toLong()).toInt()
+        val ending = tailBytes()
+        val contiguous = total == headCount + ending.size.toLong()
+        val retained = if (contiguous) head.copyOf(headCount) + ending else ending
+        val window = retained.copyOfRange(maxOf(0, retained.size - limit), retained.size)
+        val start = if (contiguous && window.size == retained.size) 0 else utf8Start(window)
+        val end = if (finished) window.size else maxOf(start, utf8End(window, window.size))
+        return window.decodeToString(start, end)
+    }
+
+    @Synchronized fun totalBytes(): Long = total
+
     @Synchronized fun page(offset: Long, limit: Int, finished: Boolean): CommandPage {
         if (offset >= total) return CommandPage("", offset, offset, total, 0)
         val headEnd = minOf(total, head.size.toLong())

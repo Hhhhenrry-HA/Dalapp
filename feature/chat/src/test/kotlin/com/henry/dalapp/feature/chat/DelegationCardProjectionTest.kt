@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ToolTimeline
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AgentRunEvent
 import com.henry.dalapp.agent.TASK_PLAN_TOOL_NAME
@@ -71,7 +72,7 @@ class DelegationCardProjectionTest {
         run.resolveApproval(oldCard, false)
         // No yield: the waiting coroutine has not resumed to update the task or delegation yet.
         assertEquals(requested, resolved)
-        assertEquals(false, first.await())
+        assertEquals(false, first.await().approved)
         val next = ask()
         run.resolveApproval(oldCard, true)
         assertEquals(1, resolved.size)

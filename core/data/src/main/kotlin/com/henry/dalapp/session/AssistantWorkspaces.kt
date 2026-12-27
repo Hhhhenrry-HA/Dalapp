@@ -29,6 +29,8 @@ class AssistantWorkspaces internal constructor(
     private val assistantId: String,
     selectedId: String?,
     configurations: List<SshEnvironmentConfig>,
+    /** Granted folders on paired hosts. Each target owns its own lazy connection and grant check. */
+    projects: List<RemoteTarget>,
 ) : Closeable {
     private val connections = mutableMapOf<String, SshRemoteWorkspace>()
     private var closed = false
@@ -43,7 +45,7 @@ class AssistantWorkspaces internal constructor(
             val root = config.remoteRootDir.ifBlank { "~" }
             val label = "SSH · ${config.name} · ${config.username}@${config.host}:${config.port} · $root"
             RemoteTarget(config.id, config.name, label) { open(config) }
-        },
+        } + projects,
         commandSession,
     )
 

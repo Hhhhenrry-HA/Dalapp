@@ -338,6 +338,41 @@ class CommandSessionTest {
         }
     }
 
+    @Test fun `live tail follows the step that started or read a command and ends with the turn`() = runBlocking {
+        val proceed = CompletableDeferred<Unit>()
+        val shell = fake { capture ->
+            capture.stdout.write(("x".repeat(CommandTail.BYTES) + "-now界").encodeToByteArray())
+            capture.stderr.write("warn".encodeToByteArray())
+            capture.started()
+            proceed.await()
+            capture.stdout.write("-done".encodeToByteArray())
+        }
+        val session = CommandSession()
+        val tools = createCommandTools(shell, session, "a").associateBy { it.definition.name }
+        val started = kotlinx.coroutines.withContext(CurrentToolCall(ToolCall("local", ToolNames.SHELL, "{}", providerId = "start"))) {
+            withTimeout(5_000) { tools.getValue(ToolNames.SHELL).execute(args("""{"command":"report","wait_ms":0}""")) }
+        }.body()
+        val id = started.getValue("command_id").jsonPrimitive.content
+        assertNull(session.tail("local"))
+        val running = checkNotNull(session.tail("start"))
+        assertFalse(running.finished)
+        assertNull(running.exitCode)
+        assertTrue(running.stdout.endsWith("-now界"))
+        assertTrue(running.stdout.encodeToByteArray().size <= CommandTail.BYTES)
+        assertEquals(CommandTail.BYTES + "-now界".encodeToByteArray().size.toLong(), running.stdoutBytes)
+        assertEquals("warn", running.stderr)
+        proceed.complete(Unit)
+        kotlinx.coroutines.withContext(CurrentToolCall(ToolCall("read", SHELL_OUTPUT, "{}"))) {
+            tools.getValue(SHELL_OUTPUT).execute(args("""{"command_id":"$id","wait_ms":5000}"""))
+        }
+        val done = checkNotNull(session.tail("read"))
+        assertTrue(done.finished)
+        assertEquals(0, done.exitCode)
+        assertTrue(done.stdout.endsWith("-now界-done"))
+        session.close()
+        assertNull(session.tail("start"))
+    }
+
     private fun fake(run: suspend (CommandCapture) -> Unit) = object : ShellExecutionPort {
         override suspend fun prepareCommand(command: String, relativeWorkingDir: String, timeoutMs: Long) =
             PreparedCommand.capturing(".") { capture -> run(capture); capture.result(0) }

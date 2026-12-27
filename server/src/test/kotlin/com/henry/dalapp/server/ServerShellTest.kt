@@ -116,7 +116,7 @@ class ServerShellTest {
         val root = workspace()
         val session = com.henry.dalapp.env.CommandSession()
         try {
-            val tools = LinuxCommands.tools(root, session).associateBy { it.definition.name }
+            val tools = serverPlatform.commands.run { ownTools(shell.open(root, emptyList()), session) }.associateBy { it.definition.name }
             val shell = tools.getValue(com.henry.dalapp.env.ToolNames.SHELL)
             val start = shell.execute(buildJsonObject {
                 put("command", "printf x >> launches; printf first; while [ ! -e continue ]; do sleep .02; done; printf last")

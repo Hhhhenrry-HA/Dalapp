@@ -1,0 +1,4796 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+    />
+    <title>Dalapp · Windows 交互样稿</title>
+    <style>
+      :root {
+        color-scheme: light;
+        /* Warm neutrals from Dalapp's SLATE_BLUE palette. Accent never tints a surface. */
+        --ink: #2b2622;
+        --sub: #5b534b;
+        --dim: #756d64;
+        --paper: #fffdf9;
+        --list: #faf7f2;
+        --card: var(--paper);
+        --soft: #3828160a;
+        --line: #36241316;
+        --edge: #36241328;
+        --selection: #38281610;
+        --panel: #ffffff80;
+        --field: var(--paper);
+        --frost: #f8f6f1eb;
+        --glass-edge: #ffffff80;
+        --rim: #00000025;
+        --lift: 0 2px 6px #402c1a08;
+        --on-accent: var(--paper);
+        --amber: #86571d;
+        --danger: #ac454d;
+        --success: #426250;
+        --accent: var(--day);
+        --accent2: color-mix(in srgb, var(--accent), var(--paper) 14%);
+        --focus: color-mix(in srgb, var(--accent) 56%, transparent);
+        --reading: 'Georgia', 'Noto Serif SC', 'Songti SC', 'SimSun', serif;
+        --text-size: clamp(16px, 1vw, 18px);
+        --measure: clamp(760px, 44vw, 884px);
+        --ease: cubic-bezier(0.16, 1, 0.3, 1);
+        --gutter: clamp(20px, 2.25vw, 40px);
+        --listW: clamp(248px, 19vw, 318px);
+        --head: 44px;
+        --caption: 38px;
+        --title: 58px;
+        --glide: 0s;
+        --shadow: 0 10px 36px #2b241a14, 0 2px 6px #2b241a0a;
+        font:
+          14px/1.5 'Segoe UI Variable Text',
+          'Segoe UI Variable',
+          'Segoe UI',
+          'Microsoft YaHei UI',
+          'Microsoft YaHei',
+          sans-serif;
+        color: var(--ink);
+        background: var(--paper);
+        -webkit-font-smoothing: antialiased;
+      }
+      :root {
+        --day: var(--ink);
+        --night: var(--ink);
+      }
+      [data-accent='sea'] {
+        --day: #286f71;
+        --night: #91c7c9;
+      }
+      [data-accent='iris'] {
+        --day: #685a96;
+        --night: #c2b5ea;
+      }
+      [data-accent='lake'] {
+        --day: #285ea8;
+        --night: #a8c1e3;
+      }
+      [data-accent='plum'] {
+        --day: #9c2774;
+        --night: #ff9dda;
+      }
+      [data-accent='jade'] {
+        --day: #167448;
+        --night: #7ce0ac;
+      }
+      [data-accent='rose'] {
+        --day: #985267;
+        --night: #edabb9;
+      }
+      :root[data-theme='night'] {
+        color-scheme: dark;
+        --ink: #ddd7ce;
+        --sub: #b8b0a5;
+        --dim: #aaa295;
+        --paper: #1c1a17;
+        --list: #211f1c;
+        --card: #25221f;
+        --soft: #ffebd70b;
+        --line: #ffebd718;
+        --edge: #ffebd72a;
+        --selection: #ffebd714;
+        --panel: #ffffff0a;
+        --field: var(--card);
+        --frost: #201e1bef;
+        --glass-edge: #ffffff10;
+        --rim: #00000075;
+        --lift: 0 1px 2px #00000021;
+        --shadow: 0 10px 26px #00000038;
+        --accent: var(--night);
+        --amber: #e6be88;
+        --danger: #ef9da3;
+        --success: #95d3b0;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body,
+      h1,
+      h2,
+      h3,
+      h4,
+      p,
+      dl,
+      dd,
+      figure,
+      ul,
+      pre {
+        margin: 0;
+      }
+      body {
+        height: 100dvh;
+        overflow: hidden;
+      }
+      button,
+      select,
+      input,
+      textarea {
+        color: inherit;
+        font: inherit;
+      }
+      button {
+        background: none;
+        border: 0;
+        cursor: default;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        white-space: nowrap;
+        padding: 0;
+        border-radius: 8px;
+        transition:
+          background-color 0.14s,
+          color 0.14s,
+          box-shadow 0.14s;
+      }
+      button:not(:disabled):hover {
+        background-color: var(--soft);
+      }
+      button:not(:disabled):active {
+        filter: brightness(0.95);
+      }
+      button:disabled {
+        cursor: default;
+        color: var(--dim);
+      }
+      button:focus-visible,
+      summary:focus-visible,
+      [tabindex]:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+      input,
+      textarea {
+        outline: none;
+        border: none;
+        min-width: 0;
+        background: transparent;
+      }
+      input::placeholder,
+      textarea::placeholder {
+        color: var(--dim);
+      }
+      svg {
+        display: block;
+        flex: none;
+      }
+      svg.i {
+        width: var(--s, 18px);
+        height: var(--s, 18px);
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 1.55;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        vertical-align: middle;
+      }
+      strong,
+      h1,
+      h2,
+      h3,
+      h4,
+      b {
+        font-weight: 600;
+      }
+      small {
+        font-size: 12px;
+      }
+      button {
+        user-select: none;
+      }
+      button svg {
+        pointer-events: none;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .fill {
+        flex: 1;
+        min-width: 0;
+      }
+      .end {
+        margin-left: auto;
+      }
+      .sub {
+        color: var(--sub);
+      }
+      .ellipsis {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .stack {
+        display: grid;
+        gap: 10px;
+        min-width: 0;
+      }
+      .ico {
+        height: 32px;
+        width: 32px;
+        flex-shrink: 0;
+        color: var(--sub);
+      }
+      .button {
+        min-height: 33px;
+        padding: 6px 15px;
+        border-radius: 20px;
+        font-size: 13px;
+        line-height: 20px;
+        background: var(--soft);
+      }
+      .button:not(:disabled):hover {
+        background: var(--edge);
+      }
+      .primary {
+        background: var(--accent);
+        color: var(--on-accent);
+      }
+      .button.primary:not(:disabled):hover {
+        background: var(--accent2);
+      }
+      .link {
+        font-size: 13px;
+        color: var(--accent);
+        padding: 5px 6px;
+        gap: 4px;
+      }
+      .tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 12px;
+        color: var(--sub);
+        white-space: nowrap;
+      }
+
+      .scroll {
+        overflow: auto;
+        min-height: 0;
+        scrollbar-width: thin;
+        scrollbar-color: #99aaa756 transparent;
+        overscroll-behavior: contain;
+      }
+      .scroll:hover {
+        scrollbar-color: #93a5a17d transparent;
+      }
+      .avatar {
+        display: inline-block;
+        vertical-align: middle;
+        filter: saturate(0.54);
+        width: var(--size, 44px);
+        height: var(--size, 44px);
+        border-radius: 50%;
+        overflow: hidden;
+        flex: none;
+      }
+      .avatar svg {
+        width: 100%;
+        height: 100%;
+      }
+      /* The desktop owns window placement; app views never enter browser fullscreen. */
+      body {
+        --task: 48px;
+        --side: clamp(0px, calc((100vw - 1120px) / 3), 5vw);
+        --top: clamp(10px, calc(10vh - 52px), 64px);
+        background: var(--list);
+        isolation: isolate;
+      }
+      #wall {
+        position: absolute;
+        inset: 0;
+        z-index: -1;
+        background: linear-gradient(
+          152deg,
+          #eae4d8 16%,
+          #d6cab6 43%,
+          #a5977e 43.2%,
+          #ded3c1 61%,
+          #c8b99f 61.2%,
+          #efe9de 90%
+        );
+      }
+      [data-theme='night'] #wall {
+        filter: brightness(0.34) saturate(0.6);
+      }
+      /* In the expanded preview, show just the product. Restoring exposes the desktop controls. */
+      body:has(#app.maximized:not([hidden])) #taskbar {
+        display: none;
+      }
+      body:has(#app.maximized:not([hidden])) #desktop {
+        height: 100%;
+      }
+      #desktop {
+        height: calc(100% - var(--task));
+        position: relative;
+        overflow: hidden;
+      }
+      #app {
+        display: flex;
+        flex-direction: column;
+        position: absolute;
+        inset: var(--top) var(--side);
+        min-width: 0;
+        background: var(--list);
+        border-radius: 8px;
+        box-shadow:
+          inset 0 1px 0 var(--glass-edge),
+          0 0 0 1px var(--rim),
+          0 4px 12px #00000018,
+          0 20px 54px #02153540;
+        overflow: hidden;
+      }
+      #app.ready {
+        --glide: 360ms cubic-bezier(0.22, 0.74, 0.18, 1);
+      }
+      #app.maximized {
+        inset: 0;
+        border-radius: 0;
+        box-shadow: none;
+        translate: none !important;
+      }
+      /* Dragging and caption controls belong to the window, never to the chat toolbar. */
+      #bar {
+        height: var(--caption);
+        flex: none;
+        display: flex;
+        align-items: center;
+        padding-left: 17px;
+        gap: 8px;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--sub);
+        background: var(--list);
+        user-select: none;
+        touch-action: none;
+      }
+      #bar .mark {
+        width: 17px;
+        height: 17px;
+      }
+      #conversation,
+      .prefPage {
+        background: var(--paper);
+        border-top-left-radius: 15px;
+        overflow: clip;
+      }
+      #conversation {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        flex: 1;
+      }
+      #friend {
+        flex: none;
+        height: var(--title);
+        gap: 0;
+        padding: 0 20px 0 17px;
+      }
+      #friend .listToggle {
+        width: 0;
+        opacity: 0;
+        overflow: hidden;
+        visibility: hidden;
+        transition:
+          width var(--glide),
+          opacity 0.18s,
+          visibility var(--glide);
+      }
+      #friend [data-do='more'] {
+        margin-left: 14px;
+      }
+      .person {
+        min-width: 0;
+        font-size: 16px;
+        gap: 7px;
+        padding: 5px 6px;
+      }
+      .person .i {
+        color: var(--dim);
+      }
+      .person small {
+        font-weight: 400;
+        color: var(--dim);
+      }
+      .modes {
+        --slot: 38px;
+        display: flex;
+        align-items: center;
+        flex: none;
+        position: relative;
+      }
+      .modes::before {
+        content: '';
+        position: absolute;
+        width: calc(var(--slot) - 4px);
+        height: 30px;
+        left: 2px;
+        border-radius: 9px;
+        background: var(--selection);
+        transform: translateX(calc(var(--position, 0) * var(--slot)));
+        transition: transform var(--glide);
+        pointer-events: none;
+      }
+      #app[data-mode='split'] .modes {
+        --position: 1;
+      }
+      #app[data-mode='work'] .modes {
+        --position: 2;
+      }
+      .modes button {
+        width: var(--slot);
+        height: 34px;
+        color: var(--dim);
+      }
+      .modes button[aria-pressed='true'] {
+        color: var(--ink);
+        background: none;
+      }
+      .modes button:active .i {
+        scale: 0.93;
+      }
+      .modes .i {
+        transition: scale 0.16s var(--ease);
+      }
+      .window {
+        margin-left: auto;
+        height: 100%;
+        gap: 0;
+      }
+      .window button {
+        border-radius: 0;
+        width: 46px;
+        height: 100%;
+        color: var(--sub);
+      }
+      .window .i {
+        stroke-width: 1.5;
+        stroke-linecap: butt;
+      }
+      .window button:not(:disabled):hover {
+        background: var(--selection);
+      }
+      .window .close:not(:disabled):hover {
+        background: #c42b1c;
+        color: white;
+      }
+      #taskbar {
+        height: var(--task);
+        display: grid;
+        grid-template-columns: 1fr auto 1fr;
+        align-items: center;
+        background: var(--frost);
+        backdrop-filter: blur(36px) saturate(1.35);
+        border-top: 1px solid var(--glass-edge);
+        padding-inline: 12px;
+        user-select: none;
+      }
+      #taskbar button {
+        height: calc(var(--task) - 8px);
+        min-width: 38px;
+        position: relative;
+        border: 1px solid transparent;
+      }
+      #taskbar button:hover,
+      #taskbar .running {
+        background: var(--panel);
+        border-color: var(--glass-edge);
+        box-shadow: var(--lift);
+      }
+      #taskbar .running:after {
+        content: '';
+        position: absolute;
+        bottom: 0;
+        height: 3px;
+        width: 16px;
+        border-radius: 2px;
+        background: var(--accent);
+      }
+      #taskbar .minimized:after {
+        width: 7px;
+        background: var(--dim);
+      }
+      #taskbar .mark {
+        width: 25px;
+        height: 25px;
+      }
+      .taskApps {
+        gap: 5px;
+      }
+      .taskApps button {
+        width: 40px;
+      }
+      .sampleTools {
+        gap: 1px;
+        justify-self: start;
+        font-size: 12px;
+      }
+      .sampleTools button {
+        padding-inline: 9px;
+      }
+      .systemArea {
+        justify-self: end;
+        gap: 14px;
+        font-size: 12px;
+      }
+      #clock {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        line-height: 16px;
+      }
+      #launch {
+        position: absolute;
+        inset: auto 0 12px;
+        margin: auto;
+        width: min(340px, 95%);
+        padding: 14px;
+        box-shadow: var(--shadow);
+        background: var(--frost);
+        backdrop-filter: blur(35px);
+        border: 1px solid var(--glass-edge);
+        border-radius: 8px;
+        z-index: 15;
+      }
+      #launch .mark {
+        width: 24px;
+        height: 24px;
+      }
+      #launch .row {
+        padding: 5px 8px 12px;
+        font-weight: 600;
+      }
+      #tray {
+        position: absolute;
+        right: 14px;
+        bottom: 14px;
+        display: grid;
+        gap: 9px;
+        max-width: calc(100% - 28px);
+      }
+      #tray .noticeCard {
+        background: var(--frost);
+        backdrop-filter: blur(30px);
+      }
+      #tray .button {
+        justify-self: end;
+        background: var(--frost);
+        backdrop-filter: blur(24px);
+        border-color: var(--glass-edge);
+      }
+      @media (max-width: 1120px) {
+        body {
+          --top: 0px;
+        }
+        #app {
+          border-radius: 0;
+          box-shadow: none;
+        }
+      }
+      @media (max-width: 800px) {
+        .systemArea .statusIcons,
+        .sampleTools span {
+          display: none;
+        }
+        #taskbar {
+          padding-inline: 6px;
+        }
+        .taskApps {
+          gap: 1px;
+        }
+      }
+      @media (max-width: 550px) {
+        body {
+          --task: 42px;
+        }
+        #taskbar {
+          grid-template-columns: auto 1fr auto;
+        }
+        .taskApps {
+          justify-self: center;
+        }
+        .taskApps [data-do='start'],
+        .taskApps [data-do='files-shortcut'] {
+          display: none;
+        }
+        #taskbar .sampleTools button {
+          min-width: 32px;
+          padding-inline: 5px;
+        }
+        .systemArea {
+          gap: 4px;
+        }
+        #clock {
+          font-size: 11px;
+          line-height: 14px;
+        }
+      }
+      #body {
+        display: flex;
+        flex: 1;
+        min-height: 0;
+        position: relative;
+      }
+      #left {
+        width: var(--listW);
+        position: relative;
+        z-index: 6;
+        transition:
+          margin-left var(--glide),
+          translate var(--glide),
+          visibility var(--glide);
+        flex: none;
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        background: var(--list);
+      }
+      #rail {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 4px 16px 12px;
+      }
+      .nav {
+        font-size: 14px;
+        position: relative;
+        min-height: 34px;
+        padding: 0 7px;
+        color: var(--dim);
+      }
+      .nav.active {
+        font-weight: 600;
+        color: var(--ink);
+      }
+      .nav.active:after {
+        content: '';
+        position: absolute;
+        bottom: 0;
+        height: 2px;
+        border-radius: 4px;
+        width: 16px;
+        background: var(--accent);
+      }
+      .nav .alert,
+      .badge {
+        height: 6px;
+        width: 6px;
+        border-radius: 50%;
+        background: var(--accent);
+        flex: none;
+      }
+      .nav .alert {
+        position: absolute;
+        right: 0;
+        top: 6px;
+      }
+      .findbar {
+        height: var(--title);
+        padding: 0 13px 0 16px;
+        flex: none;
+      }
+      #finder:placeholder-shown + #endSearch {
+        display: none;
+      }
+      #finder::-webkit-search-cancel-button {
+        display: none;
+      }
+      .find,
+      .field input {
+        padding: 0 11px;
+        gap: 8px;
+        height: 35px;
+        color: var(--sub);
+        border-radius: 10px;
+        background: var(--soft);
+      }
+      .find:focus-within,
+      .field input:focus {
+        box-shadow: 0 0 0 1px var(--edge);
+        background: var(--paper);
+      }
+      .find input {
+        font-size: 13px;
+        width: 100%;
+        color: var(--ink);
+        padding: 0;
+      }
+      .find .ico {
+        width: 23px;
+        height: 24px;
+      }
+      #listFoot {
+        margin: auto 14px 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 13px 0;
+      }
+      .self {
+        padding: 5px 8px;
+        gap: 11px;
+        font-size: 14px;
+      }
+
+      .list-heading {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--sub);
+        padding: 6px 13px 9px;
+        letter-spacing: 0.4px;
+      }
+      .list-heading:not(:first-child) {
+        margin-top: 14px;
+      }
+      #roster {
+        padding: 0 10px 12px;
+        flex: 1;
+      }
+      .contact {
+        width: 100%;
+        justify-content: flex-start;
+        text-align: left;
+        gap: 11px;
+        border-radius: 11px;
+        padding: 10px 12px;
+        min-height: 62px;
+        margin-bottom: 2px;
+      }
+      .contact.active,
+      .contact.active:not(:disabled):hover {
+        background: var(--selection);
+      }
+      .contact .lines {
+        min-width: 0;
+        flex: 1;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 3px;
+      }
+      .contact .row {
+        gap: 6px;
+      }
+      .contact b {
+        font-size: 14px;
+        line-height: 20px;
+        font-weight: 500;
+      }
+      .contact.active b,
+      .contact:has(.badge) b {
+        font-weight: 600;
+      }
+      .contact time,
+      .contact .i {
+        font-size: 11.5px;
+        color: var(--dim);
+        font-variant-numeric: tabular-nums;
+      }
+      .snippet {
+        color: var(--dim);
+        font-size: 12.5px;
+        line-height: 18px;
+      }
+      .deviceIcon {
+        width: 34px;
+        height: 34px;
+        flex: none;
+        display: grid;
+        place-items: center;
+        color: var(--sub);
+      }
+      :root[data-density='compact'] .contact {
+        padding-block: 6px;
+        min-height: 50px;
+      }
+      :root[data-density='compact'] .contact .lines {
+        gap: 0;
+      }
+      .offline {
+        color: var(--danger);
+      }
+      .tiny {
+        color: var(--dim);
+        font-size: 12px;
+      }
+      .listHint {
+        font-size: 12px;
+        line-height: 1.8;
+        color: var(--sub);
+        margin: 16px;
+      }
+      .noMatch {
+        padding: 30px 12px;
+        text-align: center;
+        color: var(--sub);
+        font-size: 13px;
+      }
+      #desk {
+        min-width: 0;
+        display: flex;
+        flex: 1;
+        position: relative;
+        min-height: 0;
+        overflow: clip;
+      }
+      #thread,
+      #work {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+        position: relative;
+      }
+      #thread {
+        flex: 1;
+      }
+      #work {
+        flex: none;
+        --span: var(--pane, 47%);
+        width: var(--span);
+        margin-right: 0;
+        transition:
+          width var(--glide),
+          margin-right var(--glide),
+          visibility var(--glide);
+        container-type: inline-size;
+        border-left: 1px solid var(--line);
+        background: var(--paper);
+      }
+      #splitter {
+        position: absolute;
+        z-index: 2;
+        width: 9px;
+        left: -5px;
+        top: 0;
+        height: 100%;
+        cursor: col-resize;
+        touch-action: none;
+      }
+      #splitter:hover:after,
+      #splitter:focus-visible:after,
+      .dragging #splitter:after {
+        content: '';
+        position: absolute;
+        left: 4px;
+        width: 2px;
+        inset-block: 0;
+        background: var(--focus);
+      }
+      .dragging {
+        cursor: col-resize;
+        user-select: none;
+      }
+      /* Park the preview beyond the edge at reading width, not squeezed to zero. */
+      #app[data-mode='chat'] #work {
+        margin-right: calc(-1 * var(--span));
+        visibility: hidden;
+      }
+      #app[data-mode='work'] #work {
+        --span: var(--pane, 64%);
+      }
+      .dragging #work {
+        transition: none;
+      }
+      .heading {
+        display: flex;
+        align-items: center;
+        flex: none;
+        height: var(--head);
+        gap: 8px;
+      }
+      .light {
+        width: 6px;
+        height: 6px;
+        display: inline-block;
+        background: var(--success);
+        border-radius: 50%;
+        flex-shrink: 0;
+      }
+      .light.off {
+        background: var(--dim);
+      }
+      .bubble {
+        font-size: var(--text-size);
+        line-height: 1.78;
+        overflow-wrap: anywhere;
+        min-width: 0;
+        white-space: pre-wrap;
+      }
+      .bubble b {
+        font-variant-numeric: tabular-nums;
+      }
+      .bubble:empty {
+        display: none;
+      }
+      :root[data-font='serif'] .bubble {
+        font-family: var(--reading);
+      }
+      :root[data-size='small'] {
+        --text-size: 13px;
+      }
+      :root[data-size='large'] {
+        --text-size: 18px;
+      }
+      .threadWidth {
+        width: min(100%, calc(var(--measure) + 2 * var(--gutter)));
+        margin-inline: auto;
+        padding-inline: var(--gutter);
+      }
+      /* Only the scroll origin is reversed. Keep the log in reading order, with zero at the newest reply. */
+      #feed {
+        display: flex;
+        flex-direction: column-reverse;
+        flex: 1;
+        overflow-anchor: none;
+        scroll-padding: 18px;
+      }
+      /* Balance short exchanges in the available space. A longer log grows from the top. */
+      #messages {
+        flex: none;
+        display: flex;
+        flex-direction: column;
+        min-height: 100%;
+        justify-content: center;
+        gap: clamp(25px, 3.8vh, 44px);
+        padding-block: clamp(24px, 4.2vh, 54px) 30px;
+      }
+      .me {
+        max-width: 88%;
+        align-self: flex-end;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 4px;
+        border-radius: 21px 21px 6px 21px;
+        background: var(--selection);
+        padding: 11px 19px;
+      }
+      .me .bubble {
+        max-width: 100%;
+        text-wrap: pretty;
+      }
+      .them {
+        min-width: 0;
+        padding-inline: 6px;
+      }
+      .them .bubble {
+        line-height: 1.9;
+        text-wrap: pretty;
+      }
+      .them .bubble p + p {
+        margin-top: 10px;
+      }
+      .fileChip {
+        min-width: 0;
+        max-width: 100%;
+        gap: 7px;
+        color: var(--sub);
+        font-size: 13px;
+        min-height: 29px;
+      }
+      .fileChip:hover .ellipsis {
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+      .me .fileChip {
+        order: -1;
+      }
+      .trace {
+        font-size: 13px;
+        color: var(--dim);
+        gap: 6px;
+        line-height: 22px;
+        margin-bottom: 13px;
+      }
+      .trace.open .arrow {
+        transform: rotate(90deg);
+      }
+      .log {
+        padding: 0 12px;
+        border-left: 1px solid var(--edge);
+        color: var(--sub);
+        font-size: 13px;
+        margin: 0 0 14px 6px;
+        display: grid;
+        justify-items: start;
+        gap: 4px;
+      }
+      /* A request stays part of the answer. Only the single-use permission is a filled control. */
+      .approval {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        margin-top: 23px;
+        border-top: 1px solid var(--line);
+        padding-top: 19px;
+        flex-wrap: wrap;
+      }
+      .approval:focus-visible {
+        outline: none;
+      }
+      .approval:focus-visible #permission {
+        color: var(--ink);
+        font-weight: 600;
+      }
+      .destination {
+        min-width: 0;
+        flex: 1 1 235px;
+      }
+      .destination .fileChip {
+        font-size: 14px;
+        color: var(--ink);
+        font-weight: 550;
+        gap: 8px;
+      }
+      .destination .fileChip .i:last-child {
+        color: var(--dim);
+      }
+      .destination p {
+        margin: 2px 0 0 25px;
+        overflow-wrap: anywhere;
+        font-size: 13px;
+        line-height: 1.65;
+        color: var(--sub);
+      }
+      .approval .actions {
+        gap: 7px;
+        margin: 0 0 0 auto;
+      }
+      .approval .button:not(.primary) {
+        background: none;
+        color: var(--sub);
+      }
+      .approval .button:not(.primary):hover {
+        background: var(--soft);
+      }
+      .answer {
+        margin-top: 15px;
+        display: flex;
+        gap: 9px 16px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .note {
+        font-size: 13px;
+        line-height: 1.7;
+        color: var(--sub);
+      }
+      .emptyThread {
+        margin: auto;
+        text-align: center;
+        color: var(--sub);
+        padding: 46px 10px;
+      }
+      .emptyThread .avatar {
+        margin-bottom: 11px;
+      }
+      .emptyThread b {
+        display: block;
+        color: var(--ink);
+        font-size: 20px;
+        margin-bottom: 7px;
+      }
+      /* Composer */
+      #dock {
+        padding-block: 8px clamp(18px, 3.8vh, 56px);
+        flex-shrink: 0;
+      }
+      .editor {
+        padding: 12px 10px 10px;
+        cursor: text;
+        background: var(--card);
+        border: 1px solid var(--edge);
+        border-radius: 19px;
+        box-shadow:
+          0 2px 10px #36251008,
+          0 1px 2px #36251006;
+        transition:
+          border-color 0.18s,
+          box-shadow 0.18s;
+      }
+      .editor:focus-within {
+        border-color: color-mix(in srgb, var(--ink) 29%, transparent);
+        box-shadow: 0 3px 13px #3625100c;
+      }
+      .editor textarea {
+        padding: 0 6px;
+        display: block;
+        resize: none;
+        field-sizing: content;
+        width: 100%;
+        font-size: clamp(15px, 1vw, 17px);
+        line-height: 1.6;
+        min-height: clamp(32px, 4vh, 44px);
+        max-height: 110px;
+        scrollbar-width: thin;
+      }
+      .composerBar {
+        margin-top: 6px;
+        gap: 7px;
+        --control: 30px;
+      }
+      .composerBar button {
+        width: var(--control);
+        height: var(--control);
+        border-radius: 50%;
+        color: var(--ink);
+        transition:
+          scale 0.18s var(--ease),
+          background-color 0.15s;
+      }
+      .composerBar button:active:not(:disabled) {
+        scale: 0.92;
+      }
+      .composerBar .attach {
+        color: var(--sub);
+      }
+      .composerBar .round {
+        background: var(--selection);
+      }
+      .composerBar .round:hover {
+        background: var(--edge);
+      }
+      .composerBar .usage {
+        margin-left: auto;
+      }
+      .usageTrack {
+        stroke: var(--edge);
+      }
+      .composerBar .send {
+        color: var(--paper);
+        background: var(--ink);
+      }
+      .composerBar .send:not(:disabled):hover {
+        background: var(--sub);
+      }
+      .composerBar .send .i {
+        stroke-width: 1.9;
+      }
+      #attachment:empty {
+        display: none;
+      }
+      #attachment {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        color: var(--sub);
+        font-size: 12px;
+        margin-bottom: 7px;
+      }
+      #attachment .ico {
+        width: 22px;
+        height: 22px;
+      }
+      .offline-info {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 13px;
+        color: var(--amber);
+        background: var(--soft);
+        border-radius: 4px;
+        padding: 12px 14px;
+      }
+      /* Work surfaces */
+
+      #worktabs {
+        padding: 0 12px 0 16px;
+        gap: 2px;
+      }
+      #worktabs .tabs {
+        display: flex;
+        gap: clamp(15px, 1.6vw, 27px);
+        height: 100%;
+        padding-left: 4px;
+      }
+      #worktabs .tab {
+        font-size: 13.5px;
+        color: var(--sub);
+        border-radius: 0;
+        position: relative;
+        gap: 6px;
+      }
+      #worktabs .tab:hover {
+        color: var(--accent);
+        background: none;
+      }
+      #worktabs .tab.on {
+        font-weight: 600;
+        color: var(--ink);
+      }
+
+      #worktabs .tab.on:after {
+        content: '';
+        position: absolute;
+        bottom: 3px;
+        left: calc(50% - 8px);
+        width: 16px;
+        height: 2px;
+        border-radius: 2px;
+        background: var(--accent);
+      }
+
+      #worktabs .row {
+        gap: 2px;
+      }
+      @container (max-width:440px) {
+        #worktabs .tab .i {
+          display: none;
+        }
+        #worktabs .tabs {
+          gap: 15px;
+        }
+      }
+      #artifact {
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        min-height: 0;
+        container-type: inline-size;
+      }
+      .docbar {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 12.5px;
+        color: var(--sub);
+        padding: 5px 3.6%;
+        flex: none;
+        min-height: 41px;
+      }
+      .docbar .ico {
+        height: 27px;
+        width: 27px;
+      }
+      .docpad {
+        flex: 1;
+        padding: 0 3.6% 15px;
+      }
+      .sheet {
+        max-width: 845px;
+        margin: auto;
+        overflow: hidden;
+      }
+
+      .sourcebar {
+        font-size: 12px;
+        color: var(--sub);
+        padding: 3px 3.6%;
+        border-top: 1px solid var(--line);
+        gap: 6px;
+        flex: none;
+        background: var(--paper);
+        line-height: 1.5;
+      }
+      .sourcebar .end {
+        flex-shrink: 0;
+      }
+      .panelPage {
+        flex: 1;
+        padding: 18px 20px 22px;
+      }
+      .panelPage p {
+        color: var(--sub);
+        font-size: 13px;
+        line-height: 1.8;
+      }
+      .entry {
+        display: flex;
+        justify-content: flex-start;
+        width: 100%;
+        text-align: left;
+        gap: 10px;
+        padding: 10px 8px;
+        min-width: 0;
+      }
+      .entry small {
+        display: block;
+        color: var(--sub);
+        white-space: normal;
+        margin-top: 2px;
+      }
+      .entry b {
+        font-size: 13.5px;
+      }
+      .entry > .i {
+        color: var(--sub);
+      }
+      .dataTable {
+        width: 100%;
+        border-collapse: collapse;
+        font-variant-numeric: tabular-nums;
+        font-size: 13px;
+        line-height: 1.6;
+      }
+      .dataTable td,
+      .dataTable th {
+        text-align: right;
+        padding: 11px 10px;
+        border-bottom: 1px solid var(--line);
+      }
+      .dataTable tr:last-child td {
+        border: 0;
+      }
+      .dataTable td:first-child,
+      .dataTable th:first-child {
+        text-align: left;
+      }
+      .dataTable th {
+        font-weight: 500;
+        color: var(--sub);
+        background: var(--soft);
+      }
+      .diff {
+        margin-block: 18px;
+        border-top: 1px solid var(--line);
+        border-bottom: 1px solid var(--line);
+        padding: 15px 0;
+      }
+      .diff .before,
+      .diff .after,
+      .diff h4 {
+        font-size: 14px;
+        display: flex;
+        gap: 12px;
+        align-items: baseline;
+        line-height: 1.8;
+      }
+      .diff h4 {
+        margin-bottom: 7px;
+        font-weight: 500;
+      }
+      .diff .before {
+        color: var(--sub);
+      }
+      .diff .before span {
+        text-decoration: line-through;
+        text-decoration-color: var(--dim);
+      }
+      .diff .before b {
+        color: var(--danger);
+      }
+      .diff .after b {
+        color: var(--success);
+      }
+      .logbook {
+        padding: 20px;
+        flex: 1;
+        color: var(--ink);
+        font:
+          13px/1.95 Consolas,
+          'Microsoft YaHei UI',
+          monospace;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .logbook em {
+        color: var(--accent);
+        font-weight: 600;
+        font-style: normal;
+      }
+      .logbook .pale {
+        color: var(--sub);
+      }
+      .plainDoc {
+        padding: 32px 28px;
+        line-height: 1.95;
+        min-height: 290px;
+      }
+      .plainDoc h2 {
+        font-size: 21px;
+        margin: 8px 0 20px;
+      }
+      .plainDoc h3 {
+        margin-top: 20px;
+      }
+      .plainDoc p {
+        margin: 10px 0;
+        color: var(--sub);
+      }
+      .plainDoc li {
+        margin: 7px 0;
+      }
+      .blank {
+        margin: auto;
+        text-align: center;
+        display: grid;
+        justify-items: center;
+        padding: 34px 18px;
+        gap: 10px;
+        color: var(--sub);
+      }
+      .blank .iconBox {
+        display: grid;
+        place-items: center;
+        width: 60px;
+        height: 60px;
+        color: var(--accent);
+      }
+      .blank h3 {
+        font-size: 16px;
+        color: var(--ink);
+      }
+      .blank p {
+        max-width: 320px;
+        font-size: 13px;
+        line-height: 1.8;
+      }
+      /* Secondary controls */
+      dialog {
+        padding: 0;
+        border: 1px solid var(--line);
+        color: var(--ink);
+        width: min(416px, 94vw);
+        border-radius: 18px;
+        box-shadow: var(--shadow);
+        background: var(--card);
+        max-height: 90dvh;
+        overflow: auto;
+      }
+      dialog::backdrop {
+        background: #0000004d;
+      }
+
+      .dialogHead {
+        padding: 18px 20px 0 24px;
+        justify-content: space-between;
+      }
+      .dialogHead h2 {
+        font-size: 17px;
+      }
+      .dialogBody {
+        padding: 17px 24px 24px;
+        line-height: 1.72;
+      }
+      .dialogBody p {
+        font-size: 13px;
+        color: var(--sub);
+      }
+      .dialogBody h4 {
+        font-size: 14px;
+        margin: 6px 0;
+      }
+      .dialogBody .actions {
+        justify-content: flex-end;
+        margin-top: 22px;
+        flex-wrap: wrap;
+      }
+      .profile {
+        gap: 15px;
+        margin-bottom: 16px;
+      }
+      .profile b {
+        font-size: 20px;
+      }
+      .infoGrid {
+        margin: 15px 0;
+        display: grid;
+        gap: 12px;
+        font-size: 13px;
+      }
+      .infoGrid div {
+        display: flex;
+        gap: 16px;
+      }
+      .infoGrid dt {
+        flex: 0 0 80px;
+        color: var(--sub);
+      }
+      .infoGrid dd {
+        overflow-wrap: anywhere;
+        text-align: right;
+        flex: 1;
+      }
+      .field {
+        display: grid;
+        gap: 7px;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      .field input {
+        font-weight: 400;
+        padding: 7px 12px;
+        width: 100%;
+      }
+
+      .field input:focus {
+        outline: 0;
+      }
+
+      .choice {
+        display: flex;
+        gap: 10px;
+        margin: 8px 0 16px;
+        flex-wrap: wrap;
+      }
+      .choice button {
+        padding: 3px;
+        border: 2px solid transparent;
+        border-radius: 50%;
+      }
+      .choice button.chosen {
+        border-color: var(--accent);
+      }
+      .sep {
+        height: 1px;
+        background: var(--line);
+        margin: 16px 0;
+      }
+      .menuRow {
+        display: flex;
+        width: 100%;
+        text-align: left;
+        font-size: 13.5px;
+        justify-content: flex-start;
+        padding: 10px 8px;
+        gap: 10px;
+        white-space: normal;
+      }
+      .menuRow .i:first-child {
+        color: var(--accent);
+      }
+      .menuRow .end {
+        color: var(--sub);
+      }
+      .menuRow b {
+        display: block;
+      }
+      .menuRow small {
+        display: block;
+        color: var(--sub);
+      }
+      .menuRow.active {
+        background: var(--soft);
+      }
+      #toast {
+        background: var(--card);
+        color: var(--ink);
+        border-radius: 16px;
+        border: 1px solid var(--edge);
+        font-size: 13px;
+        position: absolute;
+        top: calc(var(--caption) + var(--title) + 4px);
+        right: 16px;
+        box-shadow: var(--shadow);
+        pointer-events: none;
+        opacity: 0;
+        padding: 12px 16px;
+        z-index: 10;
+        transition: opacity 0.14s;
+        max-width: calc(100% - 32px);
+        width: max-content;
+      }
+      #toast.show {
+        opacity: 1;
+      }
+      #veil {
+        display: none;
+      }
+      /* The list stays at its full width, sliding over the thread in drawer mode. */
+      #app[data-collapsed] #left {
+        margin-left: calc(-1 * var(--listW));
+        visibility: hidden;
+      }
+      #app[data-collapsed] #friend .listToggle {
+        visibility: visible;
+        opacity: 1;
+        width: 36px;
+      }
+      #app[data-drawer='1'] #left {
+        translate: 100% 0;
+        visibility: visible;
+        /* Ctrl+K can focus the field immediately, even before the first frame. */
+        transition-property: margin-left, translate;
+        box-shadow: 8px 0 20px #2b26220b;
+      }
+      #app[data-drawer='1'] #veil {
+        display: block;
+        position: absolute;
+        inset: 0;
+        background: #18120a23;
+        z-index: 5;
+        border-radius: 0;
+      }
+      @media (max-width: 1100px) {
+        #app[data-mode='work'] #work {
+          --span: var(--pane, 56%);
+        }
+      }
+      @media (max-width: 850px) {
+        .modes [data-id='split'],
+        #splitter {
+          display: none;
+        }
+        #app[data-mode='work'] .modes {
+          --position: 1;
+        }
+        #thread {
+          flex: none;
+          width: 100%;
+          transition: margin-left var(--glide);
+        }
+        #app[data-mode='work'] #thread {
+          margin-left: -100%;
+          visibility: hidden;
+          transition:
+            margin-left var(--glide),
+            visibility var(--glide);
+        }
+        #app #desk #work {
+          --span: 100%;
+          margin-right: 0;
+          border: 0;
+        }
+        .window button {
+          width: 38px;
+        }
+      }
+      @media (max-width: 690px) {
+        :root {
+          --gutter: 16px;
+          --title: 48px;
+          --listW: min(300px, 91vw);
+        }
+        #friend {
+          padding: 0 10px 0 6px;
+        }
+        #friend [data-do='more'] {
+          margin-left: 6px;
+        }
+        .modes {
+          --slot: 34px;
+        }
+        .them {
+          padding-inline: 2px;
+        }
+        .me {
+          max-width: 95%;
+          padding: 9px 15px;
+        }
+      }
+      @media (max-width: 440px) {
+        .person small:not(.offline) {
+          display: none;
+        }
+
+        .person {
+          padding-inline: 2px;
+          gap: 3px;
+        }
+
+        .editor {
+          padding: 10px 9px 9px;
+        }
+      }
+      @media (max-width: 380px) {
+        .person small {
+          display: none;
+        }
+      }
+      @media (min-width: 1680px) and (min-height: 900px) {
+        :root {
+          --title: 64px;
+          --caption: 40px;
+          --head: 50px;
+        }
+        .person {
+          font-size: 18px;
+        }
+
+        #rail {
+          padding: 2px 19px 19px;
+        }
+        #roster {
+          padding-inline: 13px;
+        }
+        .contact {
+          gap: 13px;
+          padding-block: 13px;
+        }
+        .contact .avatar {
+          width: 39px;
+          height: 39px;
+        }
+        .contact .lines {
+          gap: 5px;
+        }
+        .contact b,
+        .destination .fileChip {
+          font-size: 16px;
+        }
+        .contact time {
+          font-size: 13px;
+        }
+        .snippet,
+        .destination p,
+        .trace,
+        .fileChip,
+        .approval .button {
+          font-size: 14px;
+        }
+        .nav,
+        .self,
+        .prefLink,
+        .prefRow b,
+        #worktabs .tab {
+          font-size: 15px;
+        }
+        .me {
+          padding: 14px 21px;
+        }
+        .approval {
+          padding-top: 23px;
+          margin-top: 28px;
+        }
+        .approval .button {
+          padding: 8px 20px;
+        }
+        .composerBar {
+          --control: 32px;
+          gap: 8px;
+        }
+      }
+      @media (max-height: 750px) {
+        :root {
+          --caption: 32px;
+          --title: 46px;
+        }
+        #messages {
+          padding-block: 18px 16px;
+          gap: 22px;
+        }
+        .approval {
+          margin-top: 16px;
+          padding-top: 12px;
+          gap: 9px;
+        }
+        .editor textarea {
+          min-height: 27px;
+        }
+        #dock {
+          padding-bottom: 12px;
+        }
+      }
+      @media (max-width: 380px) and (max-height: 640px) {
+        #messages {
+          gap: 17px;
+          padding-block: 10px;
+        }
+        .them .bubble {
+          line-height: 1.7;
+        }
+        .trace {
+          margin-bottom: 8px;
+        }
+        .approval {
+          margin-top: 13px;
+          padding-top: 10px;
+        }
+      }
+      /* Only the content area changes; keep the conversation and its scroll positions. */
+      #app:has(#prefs:not([hidden])) :is(#left, #conversation, #veil) {
+        display: none;
+      }
+      #prefs {
+        display: grid;
+        flex: 1;
+        min-width: 0;
+        min-height: 0;
+        overflow: hidden;
+        grid-template-columns: var(--listW) minmax(0, 1fr);
+        grid-template-rows: var(--title) minmax(0, 1fr);
+        --inset: clamp(26px, 4vw, 66px);
+      }
+      .prefNav,
+      .prefPage {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+      }
+      .prefNav {
+        background: var(--list);
+        padding-top: 7px;
+      }
+      .prefBrand {
+        grid-area: 1/1;
+        font-size: 17px;
+        padding-left: 13px;
+        font-weight: 600;
+      }
+      .prefNav {
+        grid-area: 2/1;
+      }
+      .prefPage {
+        grid-area: 1/2/3/3;
+      }
+      .prefHeading {
+        display: flex;
+        align-items: center;
+        min-height: 78px;
+        flex-shrink: 0;
+        padding-inline: var(--inset);
+      }
+      .prefHeading h2 {
+        font-size: 24px;
+        line-height: 1.35;
+        outline: none;
+      }
+      .prefPage .prefHeading,
+      #prefContents {
+        width: 100%;
+        max-width: calc(730px + 2 * var(--inset));
+        margin-inline: auto;
+      }
+      #prefFilter {
+        margin: 0 14px 15px;
+        flex: none;
+      }
+      #prefFilter .i {
+        order: 2;
+      }
+      #prefList {
+        padding: 0 10px 8px;
+        flex: 1;
+      }
+      #prefList .list-heading {
+        font-size: 12px;
+        font-weight: 500;
+        padding: 7px 12px 7px;
+      }
+      .prefLink {
+        width: 100%;
+        justify-content: flex-start;
+        height: 38px;
+        gap: 13px;
+        padding: 0 12px;
+        border-radius: 9px;
+        margin-bottom: 3px;
+        font-size: 14px;
+        position: relative;
+      }
+      .prefLink[aria-current='page'],
+      .prefLink[aria-current='page']:hover {
+        background: var(--selection);
+      }
+      .prefLink[aria-current='page'] .i {
+        color: var(--accent);
+      }
+      #prefContents {
+        padding: 0 var(--inset) 28px;
+        scroll-padding: 12px;
+      }
+      .prefBlock + .prefBlock,
+      .prefNote + .prefBlock {
+        margin-top: 24px;
+      }
+      .prefBlock h3 {
+        font-size: 13px;
+        margin-bottom: 6px;
+        color: var(--dim);
+        font-weight: 500;
+      }
+      .prefIntro {
+        line-height: 1.7;
+        font-size: 13px;
+        color: var(--sub);
+        margin-bottom: 14px;
+      }
+      .prefGroup > * + * {
+        border-top: 1px solid var(--line);
+        border-radius: 0;
+      }
+      .prefRow {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        min-height: 61px;
+        padding: 13px 0;
+      }
+      .prefRow:has(select[name='accent']) .combo:before {
+        content: '';
+        pointer-events: none;
+        position: absolute;
+        right: 5.1em;
+        top: 11px;
+        height: 10px;
+        width: 10px;
+        border-radius: 50%;
+        background: var(--accent);
+      }
+      .prefRow > span:has(> b) {
+        flex: 1;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .prefRow > .i:first-child {
+        margin-inline: 2px;
+        color: var(--ink);
+      }
+      .prefRow b,
+      .optionCopy b {
+        font-weight: 500;
+        font-size: 14px;
+      }
+      .prefRow small,
+      .optionCopy small {
+        display: block;
+        color: var(--sub);
+        font-size: 12.5px;
+        line-height: 1.65;
+        margin-top: 2px;
+      }
+      .prefRow .button,
+      .prefRow .link {
+        flex: none;
+      }
+      label.prefRow:has(:disabled) {
+        opacity: 0.6;
+      }
+      .prefRow kbd {
+        font:
+          13px 'Segoe UI',
+          sans-serif;
+        color: var(--sub);
+        white-space: nowrap;
+      }
+      .prefNote {
+        display: flex;
+        font-size: 12.5px;
+        align-items: flex-start;
+        gap: 8px;
+        color: var(--sub);
+        line-height: 1.7;
+        padding: 13px 1px 0;
+      }
+      .prefNote .i {
+        color: var(--accent);
+        margin-top: 2px;
+      }
+      .choices {
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 12px 0 4px;
+      }
+      .viewChoice {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-height: 28px;
+      }
+      .prefPage label {
+        position: relative;
+      }
+      .prefPage input[type='radio'] {
+        position: absolute;
+        opacity: 0;
+        width: 1px;
+        height: 1px;
+        margin: 0;
+      }
+      .prefPage label:has(:focus-visible),
+      .combo select:focus-visible {
+        outline: 2px solid var(--ink);
+        outline-offset: 2px;
+      }
+      .optionMark {
+        order: -1;
+        flex: none;
+        width: 18px;
+        height: 18px;
+        border: 1px solid var(--sub);
+        border-radius: 50%;
+        background: var(--field);
+      }
+      input:checked ~ * .optionMark,
+      input:checked ~ .optionMark {
+        border: 5px solid var(--accent);
+        background: var(--on-accent);
+      }
+      .combo {
+        position: relative;
+        flex: none;
+      }
+      .combo select {
+        height: 33px;
+        min-width: 120px;
+        text-align: right;
+        appearance: none;
+        padding: 0 28px 0 10px;
+        border: none;
+        background: transparent;
+        border-radius: 8px;
+      }
+      .combo option {
+        background: var(--card);
+        color: var(--ink);
+      }
+      .combo select:hover {
+        background: var(--soft);
+      }
+      .combo .i {
+        pointer-events: none;
+        position: absolute;
+        right: 5px;
+        top: 9px;
+      }
+      .switch {
+        appearance: none;
+        box-sizing: border-box;
+        margin: 0;
+        padding: 3px;
+        width: 40px;
+        height: 20px;
+        border: 1px solid var(--sub);
+        border-radius: 10px;
+        background: var(--soft);
+        flex: none;
+        transition: background 0.12s;
+      }
+      .switch:checked {
+        background: var(--accent);
+        border-color: var(--accent);
+      }
+      .switch:before {
+        content: '';
+        display: block;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: var(--sub);
+        transition: transform 0.16s var(--ease);
+      }
+      .switch:checked:before {
+        transform: translateX(20px);
+        background: var(--on-accent);
+      }
+      .previewLine {
+        padding: 17px 0;
+        gap: 12px;
+        color: var(--sub);
+        border-top: 1px solid var(--line);
+      }
+      .previewLine .bubble {
+        line-height: 1.65;
+      }
+      .modelOption {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        min-height: 56px;
+      }
+      .modelOption:has(:checked) b {
+        color: var(--accent);
+        font-weight: 600;
+      }
+      .modelOption:hover b {
+        color: var(--accent);
+      }
+      .peopleSummary {
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 9px 0 0;
+      }
+      .member {
+        display: flex;
+        max-width: 100%;
+        gap: 6px;
+        align-items: center;
+        padding: 4px 12px 4px 0;
+        font-size: 12.5px;
+      }
+      .member .avatar {
+        border-radius: 50%;
+      }
+      .handoff .row {
+        gap: 12px;
+        min-height: 72px;
+        font-size: 14px;
+        padding: 10px 0;
+        overflow-wrap: anywhere;
+      }
+      .handoff .row + .row {
+        border-top: 1px dashed var(--edge);
+      }
+      .handoff small {
+        color: var(--sub);
+        display: block;
+        margin-top: 2px;
+        font-size: 12px;
+      }
+      #dialogBody .handoff {
+        margin-bottom: 15px;
+      }
+      .prefGroup .menuRow {
+        padding: 13px 0;
+        gap: 12px;
+      }
+      .prefGroup .menuRow small {
+        overflow-wrap: anywhere;
+        white-space: normal;
+      }
+
+      .noticeCard {
+        display: flex;
+        text-align: left;
+        align-items: center;
+        gap: 13px;
+        width: min(370px, 100%);
+        margin: auto;
+        padding: 15px 17px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--card);
+        box-shadow: var(--shadow);
+        white-space: normal;
+      }
+      .noticeCard .mark {
+        width: 35px;
+        height: 35px;
+      }
+      .noticeCard small {
+        display: block;
+        margin-top: 2px;
+        color: var(--sub);
+      }
+      .noticeCard .i {
+        color: var(--sub);
+      }
+      .noticePad .noticeCard {
+        background: none;
+        box-shadow: none;
+        border: 0;
+        padding: 10px 0;
+        margin: 0;
+      }
+      #prefBack {
+        display: none;
+      }
+      .prefHeading .crumb {
+        padding-block: 6px;
+        font-size: 18px;
+        color: var(--sub);
+        font-weight: 600;
+      }
+      .profile .deviceIcon {
+        height: 49px;
+        width: 49px;
+        border-radius: 8px;
+      }
+      .profile .fill p {
+        margin-top: 2px;
+      }
+      .profile .light {
+        margin-right: 5px;
+      }
+      .profileStrip {
+        padding: 12px 0;
+        margin-bottom: 12px;
+        gap: 10px;
+      }
+      .profileStrip small {
+        color: var(--sub);
+        display: block;
+      }
+      .profileStrip .i {
+        color: var(--accent);
+      }
+      .profileStrip b {
+        font-size: 13.5px;
+      }
+      .resourcePath {
+        display: grid;
+        gap: 10px;
+        padding: 10px 0;
+        margin: 16px 0;
+      }
+      .resourcePath .i {
+        color: var(--accent);
+      }
+      .resourcePath .row {
+        font-size: 13px;
+        gap: 10px;
+      }
+      .resourcePath .row + .row {
+        padding-top: 10px;
+        border-top: 1px solid var(--line);
+      }
+      .resourcePath .tiny {
+        color: var(--sub);
+      }
+      .menuRow .fill {
+        overflow-wrap: anywhere;
+      }
+      #dialogBody {
+        overflow-wrap: anywhere;
+      }
+      @media (max-height: 760px) {
+        .prefHeading {
+          min-height: 60px;
+        }
+        .prefBlock + .prefBlock,
+        .prefNote + .prefBlock {
+          margin-top: 18px;
+        }
+        .prefRow {
+          min-height: 54px;
+          padding-block: 10px;
+        }
+      }
+      @media (max-width: 900px) {
+        #prefs {
+          --inset: 22px;
+        }
+        .prefRow {
+          gap: 10px;
+        }
+      }
+      @media (max-width: 760px) {
+        #prefs {
+          grid-template-columns: minmax(0, 1fr);
+          --inset: 20px;
+        }
+        .prefPage {
+          grid-area: 2/1;
+        }
+        #prefs .prefNav {
+          background: var(--paper);
+        }
+        #prefs .prefNav,
+        #prefs .prefPage {
+          width: 100%;
+        }
+        #prefs[data-level='list'] .prefPage,
+        #prefs[data-level='page'] .prefNav {
+          display: none;
+        }
+        #prefBack {
+          display: inline-flex;
+        }
+        #prefList {
+          padding-inline: 17px;
+        }
+        .prefLink {
+          height: 45px;
+        }
+        .prefLink:after {
+          content: '';
+          display: block;
+          margin-left: auto;
+          border: solid var(--dim);
+          border-width: 1.5px 1.5px 0 0;
+          width: 6px;
+          height: 6px;
+          transform: rotate(45deg);
+        }
+        .prefHeading {
+          padding-inline: 13px;
+          min-height: 64px;
+        }
+        .prefHeading h2 {
+          font-size: 18px;
+        }
+      }
+      @media (max-width: 520px) {
+        #prefs {
+          --inset: 17px;
+        }
+        .prefRow {
+          gap: 9px;
+        }
+        .prefRow > .i:first-child {
+          display: none;
+        }
+        .choices {
+          gap: 18px;
+        }
+        .viewChoice {
+          gap: 6px;
+          font-size: 13px;
+        }
+        .combo select {
+          min-width: 100px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          transition: none !important;
+        }
+      }
+    </style>
+    <style id="reportCSS">
+      /* The report is also a self-contained, optional offline export. */
+      .report {
+        container-type: inline-size;
+        color: #1d4138;
+        font-family:
+          'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+        font-variant-numeric: tabular-nums;
+        background: #fff;
+        line-height: 1.5;
+        overflow: hidden;
+      }
+      .report * {
+        box-sizing: border-box;
+      }
+      .report svg {
+        display: block;
+      }
+      .report .cover {
+        display: grid;
+        position: relative;
+        isolation: isolate;
+        aspect-ratio: 2.62;
+        background: #fbf2dc;
+        align-items: center;
+        overflow: hidden;
+      }
+      .cover .art {
+        position: absolute;
+        width: 100%;
+        height: 100%;
+        inset: 0;
+        z-index: -1;
+      }
+      .cover .copy {
+        padding: 0 0 4cqw 6.8cqw;
+      }
+      .report h1,
+      .report h3,
+      .report p {
+        margin: 0;
+      }
+      .cover .cafe {
+        display: flex;
+        align-items: center;
+        gap: 1.25cqw;
+        font-size: clamp(11px, 2.78cqw, 21px);
+        font-weight: 600;
+        letter-spacing: 0.16em;
+      }
+      .cover .cafe svg {
+        width: 4.8cqw;
+        height: 4.8cqw;
+      }
+      .cover h1 {
+        line-height: 1.35;
+        letter-spacing: 0.035em;
+        font-size: clamp(21px, 6.7cqw, 55px);
+        margin: 1.9cqw 0 1.7cqw;
+        font-weight: 750;
+        color: #163e32;
+      }
+      .cover .date {
+        font-size: clamp(10px, 2.65cqw, 20px);
+        letter-spacing: 0.06em;
+        color: #527064;
+        font-weight: 500;
+      }
+      .report .inside {
+        padding: 5.5cqw 6.5cqw 5.5cqw;
+      }
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        margin-bottom: 6.1cqw;
+      }
+      .stats > div {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 1.35cqw;
+      }
+      .stats > div + div {
+        border-left: 1px solid #e7ebe6;
+        padding-left: 5.2cqw;
+      }
+      .stats > div:last-child {
+        padding-left: 5cqw;
+      }
+      .stats .label {
+        color: #687871;
+        font-size: clamp(10px, 2.75cqw, 18px);
+        white-space: nowrap;
+      }
+      .stats .num {
+        font-size: clamp(21px, 6.2cqw, 42px);
+        letter-spacing: -0.045em;
+        line-height: 1.12;
+        font-weight: 650;
+        color: #193e33;
+        white-space: nowrap;
+      }
+      .stats .unit {
+        font-size: clamp(11px, 2.6cqw, 19px);
+        font-weight: 500;
+        letter-spacing: 0;
+        margin-left: 1.1cqw;
+      }
+      .report h3 {
+        font-size: clamp(13px, 3.5cqw, 24px);
+        font-weight: 650;
+        letter-spacing: 0.025em;
+        color: #1b4237;
+      }
+      .plotTitle,
+      .report .legend,
+      .report .legend span {
+        display: flex;
+        align-items: center;
+      }
+      .plotTitle {
+        justify-content: space-between;
+      }
+      .report .legend {
+        gap: 3cqw;
+        color: #6d7c76;
+        font-size: clamp(10px, 2.6cqw, 17px);
+      }
+      .report .legend span {
+        gap: 1.3cqw;
+      }
+      .report .legend span:before {
+        content: '';
+        width: 2cqw;
+        height: 2cqw;
+        border-radius: 0.45cqw;
+        background: #a0cab8;
+      }
+      .report .legend span:last-child:before {
+        background: #20745c;
+      }
+      .plot {
+        position: relative;
+        display: grid;
+        grid-template-columns: repeat(7, 1fr);
+        height: 31cqw;
+        margin: 5.4cqw 0 10cqw;
+        align-items: end;
+        border-bottom: 1px solid #dce6de;
+        background: repeating-linear-gradient(
+          to top,
+          transparent,
+          transparent calc(25% - 1px),
+          #edf1ed calc(25% - 1px),
+          #edf1ed 25%
+        );
+      }
+      .column {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        flex-direction: column;
+        height: 100%;
+        position: relative;
+      }
+      .column b {
+        font-size: clamp(10px, 2.9cqw, 19px);
+        color: #365449;
+        font-weight: 600;
+        line-height: 1;
+        margin-bottom: 1.55cqw;
+      }
+      .column i {
+        background: #a0cab8;
+        width: 57%;
+        border-radius: 1.25cqw 1.25cqw 0 0;
+        height: var(--v);
+        flex: none;
+      }
+      .column:nth-child(n + 6) i {
+        background: #20745c;
+      }
+      .column:nth-child(n + 6) b {
+        color: #146044;
+      }
+      .column em {
+        font-style: normal;
+        font-size: clamp(10px, 2.55cqw, 16px);
+        color: #6c7b74;
+        position: absolute;
+        bottom: -5.7cqw;
+        white-space: nowrap;
+      }
+      .column:hover i {
+        background: #dd9652;
+      }
+      .advice {
+        background: #f1f6f0;
+        border-radius: 2.1cqw;
+        padding: 3.7cqw 4cqw;
+        margin-top: 4.5cqw;
+      }
+      .advice h3 {
+        display: flex;
+        align-items: center;
+        gap: 1.4cqw;
+        font-size: clamp(12px, 3.12cqw, 21px);
+      }
+      .advice svg {
+        height: 3.8cqw;
+        width: 3.8cqw;
+        color: #307258;
+      }
+      .advice p {
+        font-size: clamp(11px, 2.95cqw, 19px);
+        color: #406055;
+        line-height: 1.78;
+        margin-top: 1.3cqw;
+      }
+      .advice b {
+        font-weight: 650;
+        color: #164e3c;
+      }
+      .report .foot {
+        border-top: 1px solid #e7ede8;
+        margin-top: 4.8cqw;
+        padding-top: 3.2cqw;
+        display: flex;
+        justify-content: space-between;
+        font-size: clamp(9px, 2.25cqw, 15px);
+        color: #7f8c85;
+        letter-spacing: 0.04em;
+      }
+    </style>
+    <style>
+      /* Only the reading surface changes; the downloaded report uses reportCSS alone. */
+      .docbar .readMode {
+        display: none;
+        flex-shrink: 0;
+        padding: 4px 6px;
+        gap: 4px;
+        font-size: 12px;
+      }
+      [data-theme='night'] .docbar .readMode {
+        display: inline-flex;
+      }
+      [data-reading='true'] .toNight,
+      [data-reading='false'] .toOriginal {
+        display: none;
+      }
+      [data-reading='true'] .report {
+        background: #272e3b;
+        color: #eee7d9;
+      }
+      [data-reading='true'] .report #sky stop:first-child {
+        stop-color: #202b45;
+      }
+      [data-reading='true'] .report #sky stop:last-child {
+        stop-color: #545979;
+      }
+      [data-reading='true'] .report .sun {
+        fill: #ffe4af;
+      }
+      [data-reading='true'] .report .clouds {
+        fill: #d9dbf5;
+        opacity: 0.21;
+      }
+      [data-reading='true'] .report .birds {
+        stroke: #eae3cd;
+      }
+      [data-reading='true'] .report .land {
+        filter: brightness(0.68) hue-rotate(44deg);
+      }
+      [data-reading='true'] .report .cover .copy :is(h1, .date),
+      [data-reading='true'] .report .cafe {
+        color: #fff1d3;
+      }
+      [data-reading='true'] .report :is(.label, .legend, .foot, .column em) {
+        color: #b6bfc6;
+      }
+      [data-reading='true'] .report :is(.num, h3, .column b) {
+        color: #e8e6df;
+      }
+      [data-reading='true'] .report :is(.foot, .stats > div, .plot) {
+        border-color: #ffffff1c;
+      }
+      [data-reading='true'] .report .plot {
+        background: repeating-linear-gradient(
+          to top,
+          transparent,
+          transparent calc(25% - 1px),
+          #ffffff12 calc(25% - 1px),
+          #ffffff12 25%
+        );
+      }
+      [data-reading='true'] .report .column i,
+      [data-reading='true'] .report .legend span:before {
+        background: #608f8b;
+      }
+      [data-reading='true'] .report .column:nth-child(n + 6) i,
+      [data-reading='true'] .report .legend span:last-child:before {
+        background: #a4d9c0;
+      }
+      [data-reading='true'] .report .column:hover i {
+        background: #f0bd83;
+      }
+      [data-reading='true'] .report .advice {
+        background: #303e46;
+      }
+      [data-reading='true'] .report .advice p {
+        color: #cad8d5;
+      }
+      [data-reading='true'] .report .advice svg {
+        color: #a4d9c0;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="wall" aria-hidden="true"></div>
+    <div id="desktop">
+      <div id="app" class="maximized" data-mode="chat">
+        <header id="bar" aria-label="窗口标题栏"></header>
+        <div id="body">
+          <button id="veil" data-do="hide-list" aria-label="收起列表"></button>
+          <aside id="left" aria-label="会话列表">
+            <div class="row findbar" id="findbar">
+              <div class="row fill find">
+                <span id="searchIcon"></span
+                ><input id="finder" type="search" autocomplete="off" aria-label="搜索" /><span
+                  id="endSearch"
+                ></span>
+              </div>
+              <button
+                type="button"
+                id="addFriend"
+                class="ico"
+                data-do="create"
+                title="添加本机好友"
+                aria-label="添加本机好友"
+              ></button>
+            </div>
+            <nav id="rail" aria-label="主导航"></nav>
+            <div id="roster" class="scroll"></div>
+            <div id="listFoot"></div>
+          </aside>
+          <main id="conversation">
+            <header class="row" id="friend"></header>
+            <div id="desk">
+              <section id="thread" aria-label="私聊">
+                <div id="feed" class="scroll">
+                  <div id="messages" class="threadWidth" role="log" aria-label="聊天记录"></div>
+                </div>
+                <div id="dock" class="threadWidth">
+                  <div id="offline" hidden></div>
+                  <div id="compose">
+                    <div class="editor">
+                      <div id="attachment"></div>
+                      <textarea
+                        id="text"
+                        rows="1"
+                        maxlength="1500"
+                        aria-label="输入消息"
+                        autocomplete="off"
+                      ></textarea>
+                      <div class="row composerBar" id="composerBar"></div>
+                    </div>
+                  </div>
+                </div>
+              </section>
+              <aside id="work" aria-label="工作现场">
+                <div
+                  id="splitter"
+                  role="separator"
+                  aria-label="拖动或用方向键调整工作现场宽度"
+                  aria-orientation="vertical"
+                  tabindex="0"
+                  title="拖动调整宽度，双击还原"
+                ></div>
+                <header class="heading" id="worktabs"></header>
+                <div id="artifact"></div>
+                <footer id="path" class="row sourcebar"></footer>
+              </aside>
+            </div>
+          </main>
+          <section id="prefs" aria-label="设置" hidden>
+            <header class="prefBrand row" id="prefTitle"></header>
+            <aside class="prefNav">
+              <label class="find row" id="prefFilter"
+                ><input
+                  type="search"
+                  id="prefSearch"
+                  autocomplete="off"
+                  placeholder="搜索设置"
+                  aria-label="搜索设置"
+              /></label>
+              <nav id="prefList" class="scroll" aria-label="设置分类"></nav>
+            </aside>
+            <section class="prefPage" aria-labelledby="prefHeading">
+              <header class="prefHeading row">
+                <button
+                  type="button"
+                  class="crumb"
+                  id="prefBack"
+                  data-do="pref-back"
+                  aria-label="返回设置列表"
+                ></button>
+                <h2 id="prefHeading" tabindex="-1"></h2>
+              </header>
+              <div id="prefContents" class="scroll"></div>
+            </section>
+          </section>
+        </div>
+        <div id="toast" role="status"></div>
+      </div>
+      <section id="tray" hidden aria-label="已收起"></section>
+      <nav id="launch" aria-label="开始" hidden></nav>
+    </div>
+    <footer id="taskbar">
+      <div class="row sampleTools" id="sampleTools"></div>
+      <nav class="taskApps row" id="taskApps" aria-label="任务栏"></nav>
+      <div class="row systemArea">
+        <div class="statusIcons row" id="statusIcons"></div>
+        <time id="clock"></time>
+      </div>
+    </footer>
+    <dialog id="dialog" aria-labelledby="dialogTitle">
+      <div class="dialogHead row">
+        <h2 id="dialogTitle"></h2>
+        <button class="ico" id="dismiss" data-do="dismiss" aria-label="关闭"></button>
+      </div>
+      <div class="dialogBody" id="dialogBody"></div>
+    </dialog>
+    <script>
+      'use strict';
+      const $ = (id) => document.getElementById(id);
+      const h = (value) =>
+        String(value).replace(
+          /[&<>"']/g,
+          (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+        );
+      // Small line icons and portraits are drawn here, so the sample works from a single file.
+      const icons = {
+        sun: 'M16.5 12a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM12 2v2m0 16v2M2 12h2m16 0h2M4.8 4.8l1.5 1.5m11.4 11.4 1.5 1.5m0-14.4-1.5 1.5M6.3 17.7l-1.5 1.5',
+        moon: 'M21 14a9.2 9.2 0 0 1-11-11A9.25 9.25 0 1 0 21 14ZM18 2v6m-3-3h6',
+        palette:
+          'M21.5 11.2c0 2.9-1.7 4.4-4.6 4.1l-2.4-.3c-1.2-.1-2 .8-1.4 2l.8 1.7C15 21 13 22 10.6 21.6 5.5 21 2 17 2 12a9.7 9.7 0 0 1 19.5-.8ZM7 10h.4M9.9 6.9h.4m4.1.4h.4m2.2 3.4h.4',
+        bell: 'M5.5 10a6.5 6.5 0 0 1 13 0v2.3c0 1.8 1.3 3.1 1.9 4.4.3.6-.3 1.1-.9 1.1h-15c-.7 0-1.1-.5-.9-1.1.6-1.3 1.9-2.6 1.9-4.4ZM10 20.4a2.4 2.4 0 0 0 4 0M12 2v1.3',
+        lock: 'M5 10h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1ZM7.5 10V7a4.5 4.5 0 0 1 9 0v3M12 14v3',
+        pin: 'm14 3 7 7-3 1-4 4-.5 4.5-9-9L9 10l4-4 1-3ZM9 15l-6 6',
+        keyboard:
+          'M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2ZM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15.5h8',
+        back: 'M14 5 7 12l7 7',
+        goBack: 'M20 12H4m7-7-7 7 7 7',
+        wifi: 'M2 9Q12 0 22 9M5 12Q12 6 19 12M8 15Q12 11 16 15M11.5 18h1',
+        volume: 'M3 9h4l5-4v14l-5-4H3zM15 9q4 3 0 6M18 6q7 6 0 12',
+        battery: 'M2 7h17v10H2ZM22 10v4M5 10v4m3-4v4m3-4v4m3-4v4',
+        font: 'M3 8V4h18v4M12 4v16M8 20h8',
+        textSize: 'M2 19 8 5l6 14m-9-5h6m4 5 4-9 4 9m-6-3h4',
+        lines: 'M4 5h16M4 12h16M4 19h16',
+        right: 'm9 5 7 7-7 7',
+        down: 'm5 9 7 7 7-7',
+        up: 'M12 20V4m-7 7 7-7 7 7',
+        plus: 'M12 5v14M5 12h14',
+        bolt: 'M13.8 2 4.5 13h6.1L9.4 22l10.1-12h-6.8z',
+        model:
+          'M12 7.5 16 9.75v4.5l-4 2.25-4-2.25v-4.5zM8 9.75V6a4 4 0 0 1 7.55-1.82M12 7.5l3.25-1.88A4 4 0 0 1 20.6 11M16 9.75l3.25 1.87A4 4 0 0 1 17.28 19M16 14.25V18a4 4 0 0 1-7.55 1.82M12 16.5l-3.25 1.88A4 4 0 0 1 3.4 13M8 14.25l-3.25-1.87A4 4 0 0 1 6.72 5',
+        out: 'M6 18 18 6M6 6h12v12',
+        table: 'M3 5h18v14H3zM3 10h18m-18 4.5h18M9 10v9',
+        side: 'M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1zM9 4v16',
+        close: 'm5 5 14 14M19 5 5 19',
+        min: 'M4 12h16',
+        max: 'M5 5h14v14H5z',
+        restore: 'M9 8V4h11v11h-4M4 8h12v12H4z',
+        reset: 'M3 4v6h6M3.5 10a8.5 8.5 0 1 1 2 8',
+        info: 'M12 11v5m0-9v.1M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0',
+        chat: 'M20.8 11.3a8.7 8.7 0 0 1-9.1 8.5c-1.5 0-2.8-.2-4.1-.8l-4.7 1.5L4.2 16A8 8 0 0 1 3 11.3a8.7 8.7 0 0 1 9-8.5 8.7 8.7 0 0 1 8.8 8.5ZM7.9 11.5h.2m3.8 0h.2m3.8 0h.2',
+        people:
+          'M13 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM2 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1m.5-15a3.5 3.5 0 0 1 0 6.8M18 14a5 5 0 0 1 4 5v1',
+        tasks:
+          'M9 4H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-3M9 3h6v4H9zM8 14l3 3 5-6',
+        devices:
+          'M11 17H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v1M6 20h5m-2-3v3m7-10h5q1 0 1 1v9q0 1-1 1h-5q-1 0-1-1v-9q0-1 1-1ZM18 18h1',
+        pc: 'M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm7 13v3m-5 0h10',
+        phone: 'M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm3 17h2',
+        cloud: 'M6.5 19a5 5 0 0 1-.8-9.9A6.5 6.5 0 0 1 18.4 10a4.5 4.5 0 0 1-.7 9Z',
+        settings:
+          'm10 2-.6 2.5-2.1 1.2-2.5-.6L2.6 9l1.8 1.8v2.4L2.6 15l2.2 3.9 2.5-.6 2.1 1.2L10 22h4l.6-2.5 2.1-1.2 2.5.6 2.2-3.9-1.8-1.8v-2.4L21.4 9l-2.2-3.9-2.5.6-2.1-1.2L14 2Zm5.4 10a3.4 3.4 0 1 1-6.8 0 3.4 3.4 0 1 1 6.8 0',
+        search: 'M17.6 10.4a7.3 7.3 0 1 1-14.6 0 7.3 7.3 0 0 1 14.6 0ZM16 16l5.6 5.6',
+        split:
+          'M4.5 4h15A1.5 1.5 0 0 1 21 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5v-13A1.5 1.5 0 0 1 4.5 4ZM12 4v16',
+        work: 'M4.5 4h15A1.5 1.5 0 0 1 21 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5v-13A1.5 1.5 0 0 1 4.5 4ZM8 4v16m4-11h5m-5 4h3',
+        file: 'M6 2h8l5 5v13q0 2-2 2H6q-2 0-2-2V4q0-2 2-2ZM14 2v6h5M8 12h7m-7 4h5',
+        folder: 'M3 6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2ZM3 10h18',
+        diff: 'M4 3h16q1 0 1 1v16q0 1-1 1H4q-1 0-1-1V4q0-1 1-1Zm4 6h8m-4-3v6m-4 4h8',
+        term: 'M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Zm2.5 4.5L10 12l-3.5 3.5m6.5 0h4.5',
+        expand: 'M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5',
+        more: 'M5 12a.75.75 0 1 0 .01 0M12 12a.75.75 0 1 0 .01 0M19 12a.75.75 0 1 0 .01 0',
+        save: 'M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4',
+        clip: 'm20.5 10.5-9.3 9.3a5.6 5.6 0 0 1-7.9-7.9L12.5 3a4 4 0 0 1 5.6 5.7l-9.3 9.1a2 2 0 0 1-2.8-2.9l8.8-8.7',
+        check: 'm4 12 5 5L20 6',
+        done: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM8 12l3 3 5-6',
+        shield:
+          'M12 2c2 1.6 5 2.8 8 3v6c0 4.7-3.1 8.6-8 11-4.9-2.4-8-6.3-8-11V5c3-.2 6-1.4 8-3Zm-4 9.5 3 3 5-6',
+        spark: 'm10 3 2.5 7 6.5 2.5-6.5 2.5-2.5 7-2.5-7L1 12.5 7.5 10ZM19.5 2v5m-2.5-2.5h5',
+        eye: 'M2 12Q6 5 12 5t10 7q-4 7-10 7T2 12Zm13.4 0a3.4 3.4 0 1 1-6.8 0 3.4 3.4 0 1 1 6.8 0',
+        arrow: 'M5 12h14m-6-6 6 6-6 6',
+        bulb: 'M8 16v-1c-5-3-4-12 4-12s9 9 4 12v1ZM9 20h6',
+        clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Zm-9-5v5l3 2',
+        userplus: 'M13 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM2 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1m3-13v6m-3-3h6',
+        leaf: 'M4 18C0 9 10 5 20 4c1 10-5 18-14 14m-3 3L15 9',
+        cup: 'M3 9h14v5a7 7 0 0 1-14 0V9Zm14 0h2a3 3 0 0 1 0 6h-2M7 6Q5 4 7 2m5 4q-2-2 0-4',
+      };
+      function icon(name, size = 18, cls = '') {
+        return `<svg class="i ${cls}" style="--s:${size}px" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[name]}"/></svg>`;
+      }
+      function action(verb, content, cls = '', label = '', id = '', extra = '') {
+        return `<button type="button" data-do="${verb}" data-id="${h(id)}" class="${cls}" ${label ? `title="${h(label)}" aria-label="${h(label)}"` : ''} ${extra}>${content}</button>`;
+      }
+      const tool = (verb, glyph, label, id = '', size = 18, cls = '') =>
+        action(verb, icon(glyph, size), 'ico ' + cls, label, id);
+      const mark = `<svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="15" fill="#172129"/><g fill="#6d7f8e"><circle cx="25" cy="52" r="5"/><circle cx="40" cy="52" r="5"/></g><g fill="#fffbf2"><ellipse cx="22.5" cy="18" rx="4.8" ry="10.5"/><ellipse cx="41.5" cy="18" rx="4.8" ry="10.5"/><ellipse cx="32" cy="34.5" rx="15.5" ry="19.5"/></g><g fill="#354959"><ellipse cx="27" cy="28.5" rx="1.5" ry="2"/><ellipse cx="37" cy="28.5" rx="1.5" ry="2"/></g><g fill="#f4acb3"><ellipse cx="24.5" cy="34" rx="2.8" ry="1.5"/><ellipse cx="39.5" cy="34" rx="2.8" ry="1.5"/></g></svg>`;
+      function avatar(who, size = 44) {
+        const eyes = `<g fill="#282e30"><ellipse cx="32" cy="42" rx="1.6" ry="2.3"/><ellipse cx="49" cy="42" rx="1.6" ry="2.3"/></g><path d="M38 50q3 2.5 6-1" stroke="#8c4c35" stroke-width="1.5" fill="none" stroke-linecap="round"/><g fill="#ed9982" opacity=".68"><ellipse cx="28" cy="47" rx="3.6" ry="2"/><ellipse cx="53" cy="47" rx="3.6" ry="2"/></g>`;
+        const glasses = `<g fill="none" stroke="#303536" stroke-width="1.9"><circle cx="31.5" cy="42" r="7.1"/><circle cx="49.5" cy="42" r="7.1"/><path d="M38.6 41h3.8m-18 0-5-2m37 2 5-2"/></g>`;
+        const people = {
+          lin: ['#cce8df', '#273a35', '#277e69'],
+          chen: ['#d9e3f4', '#394052', '#475e80'],
+          ya: ['#f7dfcc', '#50302a', '#c16545'],
+          yu: ['#e7def9', '#38314b', '#8b76be'],
+        };
+        let shapes = '';
+        if (people[who]) {
+          const [bg, hair, shirt] = people[who];
+          const girl = who === 'ya' || who === 'yu';
+          shapes = `<rect width="80" height="80" fill="${bg}"/><circle cx="62" cy="14" r="12" fill="white" opacity=".22"/>${girl ? `<path fill="${hair}" d="M18 35Q18 9 40 10q23 0 23 27l5 29Q38 80 10 64Z"/>` : ''}${who === 'ya' ? `<circle cx="54" cy="14" r="12" fill="${hair}"/><path d="M44 17q8-9 17 0" fill="none" stroke="#da9466" stroke-width="4"/>` : ''}<path fill="${shirt}" d="M10 80q4-21 30-21t30 21"/><path fill="#fffaf2" d="m34 59 6 3 6-3 7 3-7 9-6-6-6 6-7-9Z"/><path fill="#edb491" d="M34 54h12v8l-6 4-6-4Z"/><g fill="#ffcfaa"><ellipse cx="21" cy="42" rx="4.5" ry="6"/><ellipse cx="59" cy="42" rx="4.5" ry="6"/><rect x="21" y="18" width="38" height="41" rx="18"/></g>`;
+          if (who === 'lin')
+            shapes += `<path d="M20 42Q11 31 19 23l-5-1 11-7-2-5 12 2Q50 3 57 15l6-1-2 5q9 9-1 24l-4-12-4-5q-8 8-21 9l5-6-12 5-1 8Z" fill="${hair}"/><path d="M24 23q6-5 13-6m6-1 6 1" fill="none" stroke="#496459" stroke-width="2" stroke-linecap="round"/>`;
+          if (who === 'chen')
+            shapes += `<path d="M20 41Q7 11 39 11q18-1 21 10 7 10 0 20l-4-8-4-8q-10 7-28 6Z" fill="${hair}"/><path d="M23 27q6-9 15-10" fill="none" stroke="#8e9ab1" stroke-width="3" stroke-linecap="round"/><path d="M23 48q5 6 10 4l3-5h9l3 5q5 3 10-5-5 15-18 15-12 0-17-14" fill="${hair}"/>`;
+          if (girl)
+            shapes += `<path fill="${hair}" d="M20 52Q8 16 39 12q32 1 21 41l-4-18q-7-3-11-11-5 8-21 11Z"/><g fill="#fff9ce"><circle cx="20" cy="48" r="2"/><circle cx="60" cy="48" r="2"/></g>${who === 'yu' ? '<path d="M20 23q6-9 19-9" stroke="#cda5ff" stroke-width="5" fill="none"/>' : '<path d="M52 22l6 7" stroke="#ffc759" stroke-width="3" stroke-linecap="round"/>'}`;
+          shapes += eyes + (!girl ? glasses : '');
+        } else if (who === 'bai')
+          shapes = `<rect width="80" height="80" fill="#bcdff3"/><path fill="#fffaf2" d="M22 32Q11 0 26 7q8 3 9 18l10-1Q48 3 56 6q10 4 1 25C77 46 64 70 42 70S1 51 22 32Z"/><g fill="#f4bdba"><ellipse cx="26" cy="19" rx="3.3" ry="9" transform="rotate(-14 26 19)"/><ellipse cx="54" cy="18" rx="3.3" ry="9" transform="rotate(11 54 18)"/></g>${eyes}<path d="M20 62q20 7 40 0l-2 10H22Z" fill="#538db7"/>`;
+        else if (who === 'cat')
+          shapes = `<rect width="80" height="80" fill="#f3dfa8"/><path d="M16 38 19 12l16 11h12l15-11 2 25Q76 71 40 71T16 38" fill="#e39851"/><path d="m31 52 9-19 9 19Q66 62 43 69q-24-1-12-17" fill="#fff3de"/>${eyes}<path d="m36 48 4 4 4-4M24 49 8 46m48 3 16-3M26 54 9 56m46-2 16 2" fill="none" stroke="#734a30" stroke-width="1.7"/>`;
+        else
+          shapes = `<rect width="80" height="80" fill="#b3d5e5"/><circle cx="53" cy="25" r="11" fill="#fff0cf"/><path d="M0 51 19 33 28 42 38 27 63 52 80 40V80H0Z" fill="#618ba3"/><path d="m28 42 10-15 11 11-9-4-2 5-4-1Z" fill="#f5fbfe"/><path d="m0 54 22-9 28 16 30-12v31H0Z" fill="#315867"/><path d="M0 68q50 0 80-11v23H0Z" fill="#e0ebdf"/><path fill="#1e4245" d="M5 70 14 38l8 32m-6 4 10-26 8 26m28-5 8-31 8 31"/>`;
+        return `<span class="avatar" style="--size:${size}px"><svg viewBox="0 0 80 80" aria-hidden="true">${shapes}</svg></span>`;
+      }
+      const week = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+      const cups = [84, 96, 108, 116, 128, 168, 196],
+        previous = 800;
+      const total = cups.reduce((a, b) => a + b, 0),
+        weekend = cups[5] + cups[6];
+      const ratio = ((100 * weekend) / total).toFixed(1),
+        growth = Math.round(100 * (total / previous - 1));
+      const advice = `周末日均 ${weekend / 2} 杯，比工作日多约 ${Math.round(weekend / 2 - (total - weekend) / 5)} 杯。建议先在周日多排一人，记录排队时间，再决定是否固定加班次。`;
+      const shortAdvice = '周日先多排一人，观察等候时间，下周再决定是否固定排班。';
+      const cover = `<svg class="art" viewBox="0 0 600 230" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+<defs>
+ <linearGradient id="sky" x2="0.84" y2="0.75"><stop stop-color="#fff4dd"/><stop offset="1" stop-color="#f7ebca"/></linearGradient>
+ <linearGradient id="hill" x2="0.8" y2="1"><stop stop-color="#94b599"/><stop offset="1" stop-color="#698f79"/></linearGradient>
+ <g id="pine" fill="currentColor"><path d="M0 0-8 17h4l-9 15h5l-10 17h36L8 32h5L4 17h4ZM-1 46h2v11h-2Z"/></g>
+ <g id="bush"><path d="M-4 1q-8-26-31-29 7 21 31 29m4 0q-5-39-23-43Q-25-24 0 1m2-5q-6-34 6-46Q22-36 2-4m5 4Q16-27 31-30 32-11 7 0Z" fill="currentColor"/><path d="M5-9 8-40M-3-7-19-33M10-4 26-24" fill="none" stroke="#f3dd9b" stroke-width="1.4" opacity=".58"/></g>
+</defs>
+<rect width="600" height="230" fill="url(#sky)"/><circle class="sun" cx="448" cy="65" r="41" fill="#f1aa58"/>
+<path class="clouds" d="M314 46q8-9 15-6 9-18 28-10 7 2 11 9 12-3 17 7Zm176 11q9-11 20-8 10-16 27-13 14 3 18 12 11-6 23 8Z" fill="#fffaf0"/>
+<path class="birds" d="M362 76q5-4 12 2 4-7 12-7m-53 19q4-3 8 1 3-5 9-5m33-30q3-3 8 0 1-3 5-4" stroke="#4e6757" fill="none" stroke-width="2.6" stroke-linecap="round"/>
+<g class="land">
+<path d="M230 199q36-39 77-61 55-26 93-49 25-11 63 2 50 16 90-16l55-22v151Z" fill="#b8c9a4"/>
+<path d="M150 228q93-67 180-77t115-29l156-39v147Z" fill="url(#hill)"/>
+<path d="M-20 210q95-27 190-8 128 34 202-15 112-57 225-67l30 126H0Z" fill="#789a75"/>
+<path d="M-20 204q53 6 86 1 61-8 146 3 54 4 104-9 77-17 132-52 67-40 164-31v137H-5Z" fill="#426f56"/>
+<g color="#6d9079"><use href="#pine" transform="translate(322 110) scale(.85)"/><use href="#pine" transform="translate(348 93) scale(1.25)"/><use href="#pine" transform="translate(369 106) scale(.94)"/><use href="#pine" transform="translate(562 71) scale(1.55)"/></g>
+<g color="#345c4b"><use href="#pine" transform="translate(307 143) scale(.98)"/><use href="#pine" transform="translate(331 128) scale(1.45)"/><use href="#pine" transform="translate(585 46) scale(2.28)"/><use href="#pine" transform="translate(548 91) scale(1.65)"/></g>
+<path d="M166 240q126-56 208-48t241-9v70H166Z" fill="#253f36"/>
+<path d="M300 235q64-27 126-31t182-13v50Z" fill="#d5cba2"/>
+</g>
+<!-- A hillside coffee stand, drawn for this report -->
+<path d="M373 103 505 94 548 108v97l-43 7-132-9Z" fill="#bd7a46"/><path d="M373 103 505 94v117l-132-8Z" fill="#f7dfa6"/>
+<path d="M502 100h46v30l-46 9Z" fill="#a9653e"/><path d="M381 131h76v48h-76Zm85 0h30v77h-30Z" fill="#285747"/>
+<path fill="#f7bb71" d="M386 136h66v37h-66Zm85 0h20v42h-20Z"/><path d="M414 134v41m-31-30h72m14 0h25" stroke="#376655" stroke-width="4"/>
+<path stroke="#885432" stroke-width="2" d="M398 135v10m40-10v10"/><path fill="#99603b" d="M391 147q7-11 14 0Zm40 0q7-11 14 0Z"/>
+<path fill="#fff5bb" d="M391 148h14q-7 12-14 0m40 0h14q-7 12-14 0"/>
+<path fill="#235445" d="M365 100 388 81h124l40 17-3 8H365Z"/>
+<path fill="#3f7358" d="m358 121 14-21h132l18 21v6H358Z"/>
+<path d="M379 100h13l-7 21h-16Zm26 0h13l-2 21h-16Zm27 0h13l2 21h-16Zm26 0h13l7 21h-16Zm26 0h13l12 21h-16Z" fill="#fff0cc"/>
+<path d="M358 120h164v6q-7 12-15 0-8 12-16 0-8 12-16 0-8 12-16 0-8 12-16 0-8 12-16 0-8 12-16 0-8 12-16 0-8 12-16 0-8 12-21-1Z" fill="#2c604c"/>
+<path d="M369 120h16v6q-8 12-16 0Zm31 0h16v6q-8 12-16 0Zm31 0h16v6q-8 12-16 0Zm31 0h16v6q-8 12-16 0Zm31 0h16v6q-8 12-16 0Z" fill="#fff0cc"/>
+<path d="M373 177h90v6h-90Zm132 29-3 5-34-1-7-6Z" fill="#915332"/>
+<path d="M515 130h24v66l-24 3Z" fill="#284b38"/><path d="M518 133h18v43l-18 2Z" fill="#fcbb66"/><path d="M527 133v44m-10-31h20" stroke="#335a46" stroke-width="3"/>
+<rect x="406" y="76" width="70" height="24" rx="4" fill="#f9eed1" stroke="#214839" stroke-width="3"/><text x="441" y="92.5" fill="#285541" text-anchor="middle" font-family="Georgia,serif" font-weight="bold" font-size="13.7" letter-spacing="2">CAFE</text>
+<path d="M425 177q-5-10 2-13-3-14 2-14 4 0 4 10h5q0-10 3-10 5 0 3 14 6 5 1 13" fill="#fff6db" stroke="#815838" stroke-width="1.2"/><circle cx="431" cy="168" r="1.2" fill="#16382f"/><circle cx="439" cy="168" r="1.2" fill="#16382f"/>
+<path d="M392 167h11v10h-11Z" fill="#fff6da"/><path d="M402 168q8 2 1 6" stroke="#fff7dd" stroke-width="2" fill="none"/>
+<path d="M358 205h6l4-16h15l5 16h5l-6-32h-23Z" fill="#ca8350"/><path fill="#274c40" d="M367 176h16l3 20h-22Z"/><path stroke="#f6e8bc" stroke-width="1.5" d="M370 181h11m-11 4h8m-10 4h12"/>
+<g color="#5c8a57"><use href="#bush" transform="translate(405 202) scale(.55)"/><use href="#bush" transform="translate(552 202) scale(1.24)"/></g>
+<g color="#1b4d3b"><use href="#bush" transform="translate(290 228) scale(1.28)"/><use href="#bush" transform="translate(589 228) scale(1.53)"/><use href="#bush" transform="translate(337 219) scale(.85)"/></g>
+<path fill="#386b4a" d="M-5 224q48-25 101-12t89 10q64-22 105 1 32-21 92 7h-390Z"/>
+<path d="M565 229q-60-4-70-24-8 6-34 5-16 0-33 20Z" fill="#f9dfa0"/>
+<g fill="#ffe2a0"><circle cx="320" cy="208" r="3"/><circle cx="332" cy="202" r="2.8"/><circle cx="357" cy="214" r="3.6"/><circle cx="578" cy="194" r="3"/><circle cx="566" cy="188" r="3"/><circle cx="271" cy="206" r="3"/></g>
+</svg>`;
+      function report(short) {
+        const numbers = [
+          ['总出杯量', total, '杯'],
+          ['较上周', '+' + growth, '%'],
+          ['周末占比', ratio, '%'],
+        ];
+        return `<article class="report"><div class="cover">${cover}<div class="copy"><div class="cafe">${icon('cup')}山 隅 咖 啡</div><h1>门店经营周报</h1><p class="date">2026.12.14 — 12.20</p></div></div>
+ <div class="inside"><div class="stats">${numbers.map(([key, num, unit]) => `<div><span class="label">${key}</span><strong class="num">${num}<span class="unit">${unit}</span></strong></div>`).join('')}</div>
+ <div class="plotTitle"><h3>每日出杯量</h3><div class="legend"><span>工作日</span><span>周末</span></div></div>
+ <div class="plot">${cups.map((v, i) => `<div class="column" title="${week[i]} · ${v} 杯"><b>${v}</b><i style="--v:${v / 2.36}%"></i><em>${week[i]}</em></div>`).join('')}</div>
+ <div class="advice"><h3>${icon('bulb')}排班建议</h3><p>${short ? shortAdvice : advice}</p></div><div class="foot"><span>山隅咖啡　/　门店运营</span><span>第 51 周　·　示例数据</span></div></div></article>`;
+      }
+      // Only the explicit download action exports a copy. Approval itself never touches disk.
+      function exportReport() {
+        if (current.id !== 'lin' || current.stage !== 'saved') return;
+        const standalone = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>山隅咖啡 · 门店经营周报</title><style>${$('reportCSS').textContent}body{margin:0 auto;max-width:650px}svg.i{fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}</style>${report(current.short)}</html>`;
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([standalone], { type: 'text/html;charset=utf-8' }));
+        a.download = files.report;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      }
+      // Data for the review. No accounts, credentials, actual files or RPCs.
+      const devices = {
+        win: ['pc', '这台电脑', 'Windows 11'],
+        phone: ['phone', '我的手机', 'Android'],
+        vps: ['cloud', '云服务器', 'Linux VPS'],
+      };
+      const files = {
+        source: '山隅咖啡 · 出杯记录.csv',
+        report: '山隅咖啡 · 经营周报.html',
+        photos: '旅行照片清单.txt',
+        server: '备份记录.txt',
+        design: '冬季菜单.md',
+        reading: '冬日书单.md',
+        list: '周末采购单.txt',
+      };
+      const notes = {
+        photos: [
+          '冬日旅行 · 照片清单',
+          '杭州 · 12 月 17 日｜灵隐路 18 张，北山街 24 张。',
+          '苏州 · 12 月 18 日｜平江路 32 张，网师园 12 张。',
+          '总计 86 张。现有照片只读，清单另存不影响原图。',
+        ],
+        server: [
+          '每日备份',
+          '02:00　开始备份站点与数据库。',
+          '02:04　完成本地归档，共 1.8 GB。',
+          '02:06　完成校验，副本保留 7 天。',
+        ],
+        design: [
+          '冬日限定 · 热饮',
+          '桂花燕麦拿铁　¥ 28',
+          '黑糖生姜可可　¥ 26',
+          '栗子美式　¥ 24',
+          '12 月 26 日起供应，每日下午两点试饮。',
+        ],
+        reading: [
+          '冬日书单',
+          '《冬牧场》 · 李娟',
+          '《树上的男爵》 · 伊塔洛·卡尔维诺',
+          '《日日是好日》 · 森下典子',
+        ],
+        list: [
+          '周末采购单',
+          '面包粉 500 克、黄油 200 克',
+          '鸡蛋 6 枚、全脂牛奶 1 升',
+          '新鲜迷迭香、海盐、黑胡椒',
+        ],
+      };
+      const models = ['DeepSeek V3.2', 'GPT-5', 'Gemini 3 Pro'];
+      const defaults = () => ({
+        theme: 'system',
+        accent: 'ink',
+        font: 'system',
+        size: 'normal',
+        density: 'normal',
+        sendKey: 'enter',
+        reminders: true,
+        showDetails: false,
+        close: 'ask',
+        defaultModel: 0,
+        steps: false,
+        nightReading: true,
+        previews: true,
+        confirmAttachments: true,
+        openWide: false,
+      });
+      let prefs = defaults();
+      const systemNight = matchMedia('(prefers-color-scheme: dark)');
+      const night = () => prefs.theme === 'night' || (prefs.theme === 'system' && systemNight.matches);
+      const modelOf = (p) => models[p.model ?? prefs.defaultModel];
+      const sendKey = () => (prefs.sendKey === 'enter' ? 'Enter' : 'Ctrl + Enter');
+      const lineKey = () => (prefs.sendKey === 'enter' ? 'Shift + Enter' : 'Enter');
+      function applyAppearance() {
+        const { accent, font, size, density } = prefs;
+        Object.assign(document.documentElement.dataset, {
+          theme: night() ? 'night' : 'day',
+          reading: night() && prefs.nightReading,
+          accent,
+          font,
+          size,
+          density,
+        });
+      }
+      systemNight.addEventListener('change', () => {
+        if (prefs.theme === 'system') {
+          applyAppearance();
+        }
+      });
+      const tabs = [
+        ['doc', 'eye', '预览'],
+        ['files', 'folder', '文件'],
+        ['changes', 'diff', '变更'],
+        ['terminal', 'term', '终端'],
+      ];
+      const views = [
+        ['chat', '聊天'],
+        ['split', '并排'],
+        ['work', '工作'],
+      ];
+      const sections = [
+        ['chat', '消息'],
+        ['people', '好友'],
+        ['tasks', '任务'],
+        ['devices', '设备'],
+      ];
+      const replies = {
+        summary: `<p>建议<b>周日多排一个人</b>，周六照常。</p><p>上周卖了 ${total} 杯，比前一周多 ${growth}%。周日最忙，卖了 ${cups[6]} 杯，比周六多 ${cups[6] - cups[5]} 杯。先试一周，看看高峰时的排队时间能缩短多少。</p>`,
+        offer: '清单按城市和日期排好了，杭州 42 张，苏州 44 张。原图没动。',
+        denied: '未保存，草稿已保留。',
+        init: '这份样稿只演示几段对话，不会发送你的内容。',
+      };
+      function seed() {
+        const initial = [
+          ['lin', '小林', 'win', 'report', '16:42', '经营周报', '做份周报，周末要加人吗？', replies.summary],
+          [
+            'bai',
+            '小白',
+            'phone',
+            'photos',
+            '16:18',
+            '整理旅行照片',
+            '把我电脑上的旅行照片按城市列个清单，别动原图。',
+            replies.offer,
+          ],
+          [
+            'ya',
+            '小雅',
+            'win',
+            'design',
+            '15:26',
+            '冬季菜单',
+            '冬季饮品菜单有想法了吗？',
+            '三款热饮已经选好。我想用桂花燕麦拿铁做主打，黑糖生姜可可留给不喝咖啡的客人。',
+          ],
+          [
+            'chen',
+            '老陈',
+            'vps',
+            'server',
+            '14:35',
+            '每日备份',
+            '昨晚的备份正常吗？',
+            '昨晚备份完成了，共 1.8 GB，校验通过。今天的副本也会保留七天。',
+          ],
+          [
+            'yu',
+            '阿雨',
+            'win',
+            'reading',
+            '昨天',
+            '整理冬日书单',
+            '这个冬天想看点轻松的，推荐几本书吧。',
+            '书单整理好了，先从《冬牧场》开始吧。很适合在暖气旁慢慢读。',
+          ],
+          [
+            'cat',
+            '橘子',
+            'phone',
+            'list',
+            '周三',
+            '周末采购单',
+            '周末做面包还需要买什么？',
+            '黄油、牛奶和面包粉都写进清单了，还加了一点迷迭香。',
+          ],
+        ];
+        return initial.map(([id, name, home, doc, time, job, question, answer], index) => ({
+          id,
+          name,
+          art: id,
+          home,
+          doc,
+          time,
+          job,
+          question,
+          answer,
+          unread: index === 2,
+          stage: index < 2 ? 'pending' : 'done',
+
+          model: home === 'win' ? null : 0,
+          pinned: id === 'lin',
+          short: false,
+          draft: '',
+          messages: [],
+          tab: 'doc',
+          file: doc,
+          attach: '',
+          scroll: 0,
+          workTop: 0,
+          edits: 0,
+        }));
+      }
+      let people = seed(),
+        current = people[0],
+        section = 'chat',
+        mode = 'chat',
+        drawer = false,
+        toastTimer,
+        drag = false,
+        offline = new Set(),
+        pickArt = 'yu';
+      const visit = { id: 'bai', folder: '旅行照片' };
+      const channel = (p = current) => (p.id === visit.id ? 'win' : p.home);
+      const destinationFolder = (p) => (p.id === visit.id ? visit.folder : '桌面');
+      const destinationPath = (p) => devices[channel(p)][1] + ' / ' + destinationFolder(p);
+      const isAway = (p = current) => offline.has(p.home);
+      const isWaiting = (p) => p.stage === 'pending';
+      const stateLabel = (p) =>
+        isWaiting(p)
+          ? '等你确认'
+          : p.stage === 'declined'
+            ? '未保存'
+            : p.stage === 'saved'
+              ? '已保存'
+              : '已完成';
+      function notify(text) {
+        clearTimeout(toastTimer);
+        $('toast').textContent = text;
+        $('toast').classList.add('show');
+        toastTimer = setTimeout(() => $('toast').classList.remove('show'), 2300);
+      }
+      function labelOf(file) {
+        return file === 'source'
+          ? '原始表格'
+          : file === 'report'
+            ? '周报'
+            : file === 'server'
+              ? '备份记录'
+              : '文档';
+      }
+
+      const fileIcon = (file) => icon(file === 'source' ? 'table' : 'file', 17);
+      function chip(file, desc, cls = 'fileChip') {
+        const link = cls === 'fileChip';
+        const content = link
+          ? `<span class="ellipsis">${files[file]}</span>`
+          : `<div class="fill"><b class="ellipsis">${files[file]}</b><small>${desc}</small></div>`;
+        return action(
+          'file',
+          fileIcon(file) + content + icon(link ? 'out' : 'right', 14),
+          cls,
+          '预览 ' + files[file] + (desc ? ' · ' + desc : ''),
+          file,
+        );
+      }
+      const pendingCount = () => people.filter(isWaiting).length;
+
+      const inSettings = () => !$('prefs').hidden;
+      const canFloat = matchMedia('(min-width:1121px)');
+
+      function titleBar() {
+        const max = $('app').classList.contains('maximized');
+        const controls = `<div class="window row">${tool('minimize', 'min', '最小化', '', 16)}${tool('maximize', max ? 'restore' : 'max', max ? '向下还原' : '最大化', '', 16)}${tool('quit', 'close', '关闭', '', 16, 'close')}</div>`;
+        $('bar').innerHTML = mark + 'Dalapp' + controls;
+      }
+
+      function initToolbars() {
+        $('prefTitle').innerHTML = tool('close-prefs', 'goBack', '返回对话') + '设置';
+        $('searchIcon').innerHTML = icon('search', 16);
+        $('addFriend').innerHTML = icon('plus', 20);
+        $('finder').title = '搜索 · Ctrl+K';
+        $('endSearch').innerHTML = tool('end-search', 'close', '清空搜索', '', 15);
+        const modes = views
+          .map(([id, label], i) => action('mode', icon(id, 19), '', label + '视图 · Alt+' + (i + 1), id))
+          .join('');
+        $('friend').innerHTML =
+          tool('list', 'side', '查看会话', '', 19, 'listToggle') +
+          '<button class="person" type="button" data-do="profile" id="person"></button>' +
+          `<div class="modes end" role="group" aria-label="切换布局">${modes}</div>` +
+          tool('more', 'more', '更多操作', '', 20);
+      }
+      function renderLayout() {
+        $('app').dataset.mode = mode;
+        $('app').toggleAttribute('data-collapsed', needsDrawer());
+        for (const btn of $('friend').querySelectorAll('[data-do="mode"]'))
+          btn.setAttribute('aria-pressed', btn.dataset.id === mode);
+      }
+      function renderPerson() {
+        const local = current.home === 'win';
+        const device = isAway()
+          ? '<small class="offline">离线</small>'
+          : local
+            ? ''
+            : `<small>${devices[current.home][1]}</small>`;
+
+        const profile = $('person');
+        profile.innerHTML = `<b class="ellipsis">${h(current.name)}</b>` + device + icon('down', 14);
+        profile.title = current.name + ' · ' + devices[current.home][1] + ' · 好友资料';
+        profile.setAttribute('aria-label', profile.title);
+      }
+      function desktopControls() {
+        const launchIcon =
+          '<svg aria-hidden="true" viewBox="0 0 24 24" width="23" height="23"><path fill="#087cde" d="M1 1h10v10H1zM13 1h10v10H13zM1 13h10v10H1zM13 13h10v10H13z"/></svg>';
+        const folderIcon =
+          '<svg aria-hidden="true" viewBox="0 0 28 28" width="27" height="27"><path fill="#df9a12" d="M1 6Q1 4 3 4H11L14 7H25Q27 7 27 9V23H1Z"/><path fill="#fff0bc" d="M2 9H26V21H2Z"/><path fill="#ffcd43" d="M1 10H12L15 8H26Q27 8 27 10V22Q27 24 25 24H3Q1 24 1 22Z"/><path fill="#ffb22e" d="M1 15H27V22Q27 24 25 24H3Q1 24 1 22Z"/><rect x="8" y="19" width="12" height="3" rx="1" fill="#1773cf"/></svg>';
+        $('sampleTools').innerHTML =
+          action('demo', icon('info', 16) + '<span>交互样稿</span>', '', '样稿说明与快捷键') +
+          action('reset', icon('reset', 15) + '<span>重置</span>', '', '重置样稿');
+        $('taskApps').innerHTML =
+          action('start', launchIcon, '', '开始', '', 'aria-expanded="false" aria-controls="launch"') +
+          tool('find-shortcut', 'search', '搜索消息 · Ctrl+K', '', 22) +
+          action('files-shortcut', folderIcon, '', '当前对话的文件') +
+          action('task-app', mark, 'running', 'Dalapp') +
+          tool('settings', 'settings', 'Dalapp 设置 · Ctrl+,', '', 23);
+        $('statusIcons').innerHTML = icon('wifi', 17) + icon('volume', 17) + icon('battery', 19);
+        $('launch').innerHTML =
+          `<div class="row">${mark}Dalapp</div>` +
+          menu('restore', 'chat', '回到窗口') +
+          menu('section', 'tasks', '查看任务', 'tasks') +
+          menu('files-shortcut', 'folder', '当前对话的文件') +
+          menu('create', 'userplus', '添加好友') +
+          menu('settings', 'settings', '设置');
+        function tick() {
+          const now = new Date();
+          $('clock').innerHTML =
+            now.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) +
+            '<br>' +
+            now.toLocaleDateString('zh-CN');
+          setTimeout(tick, 60000 - now.getSeconds() * 1000 - now.getMilliseconds());
+        }
+        tick();
+      }
+      function launchMenu(show) {
+        $('launch').hidden = !show;
+        $('taskApps').querySelector('[data-do="start"]').setAttribute('aria-expanded', show);
+        if (show) $('launch').querySelector('button').focus();
+      }
+      function maximize() {
+        remember();
+        $('app').classList.toggle('maximized');
+        titleBar();
+        if (!inSettings()) restoreConversation();
+      }
+      let origin;
+      const caption = $('bar');
+      caption.addEventListener('dblclick', (e) => {
+        if (!e.target.closest('button')) maximize();
+      });
+      caption.addEventListener('pointerdown', (e) => {
+        if (
+          !e.isPrimary ||
+          e.target.closest('button') ||
+          e.button !== 0 ||
+          !canFloat.matches ||
+          $('app').classList.contains('maximized')
+        )
+          return;
+        const rect = $('app').getBoundingClientRect();
+        origin = { x: e.clientX - rect.x, y: e.clientY - rect.y };
+        caption.setPointerCapture(e.pointerId);
+      });
+      caption.addEventListener('pointermove', (e) => {
+        if (!origin || !caption.hasPointerCapture(e.pointerId)) return;
+        const win = $('app');
+        const surface = $('desktop');
+        const x = Math.max(0, Math.min(e.clientX - origin.x, surface.clientWidth - win.offsetWidth));
+        const y = Math.max(0, Math.min(e.clientY - origin.y, surface.clientHeight - win.offsetHeight));
+        win.style.translate = `${x - win.offsetLeft}px ${y - win.offsetTop}px`;
+      });
+      caption.addEventListener('lostpointercapture', () => (origin = null));
+
+      function navigation() {
+        $('rail').innerHTML = sections
+          .map(([id, label]) =>
+            action(
+              'section',
+              label + (id === 'tasks' && pendingCount() ? '<i class="alert"></i>' : ''),
+              'nav ' + (section === id ? 'active' : ''),
+              label,
+              id,
+              `aria-pressed="${section === id}"`,
+            ),
+          )
+          .join('');
+        $('finder').placeholder = '搜索' + sections.find((row) => row[0] === section)[1];
+        $('listFoot').innerHTML =
+          action('me', avatar('me', 27) + '我的资料', 'self') +
+          tool('settings', 'settings', '设置 · Ctrl+,', '', 19);
+        $('app').dataset.drawer = drawer ? '1' : '0';
+      }
+      function roster() {
+        const query = $('finder').value.toLowerCase().trim();
+        let content = '';
+        const match = (value) => value.toLowerCase().includes(query);
+        const heading = (name) => (name ? `<div class="list-heading">${name}</div>` : '');
+        function contact(p) {
+          const latest = p.messages.at(-1);
+          const state = stateLabel(p);
+          const side =
+            section === 'people'
+              ? devices[p.home][1]
+              : section === 'tasks'
+                ? isWaiting(p)
+                  ? ''
+                  : state
+                : latest
+                  ? '刚刚'
+                  : p.time;
+          let preview = p.answer || '开始聊天';
+          if (section === 'people') preview = devices[p.home][2] + ' · ' + (p.job || '本机好友');
+          else if (p.draft) preview = '[草稿] ' + h(p.draft);
+          else if (isWaiting(p)) preview = isAway(p) ? '离线 · ' + p.job : latest ? h(latest.text) : p.job;
+          else if (p.stage === 'saved' || p.stage === 'declined') preview = state + ' · ' + files[p.doc];
+          else if (latest) preview = h(latest.text);
+          if (section === 'chat' && !prefs.previews)
+            preview = isWaiting(p) ? (isAway(p) ? '连接后核对' : '等你确认') : '';
+          const selected = p === current && section !== 'devices';
+          return action(
+            'select',
+            `${avatar(p.art, 34)}<span class="lines"><span class="row"><b class="ellipsis">${section === 'tasks' ? p.job : h(p.name)}</b>${section === 'chat' && p.pinned ? icon('pin', 12) : ''}${p.unread ? '<i class="badge" aria-label="未读"></i>' : ''}<time class="end">${side}</time></span>${preview ? `<span class="snippet ellipsis">${section === 'tasks' ? h(p.name) + ' · ' + devices[p.home][1] : preview}</span>` : ''}</span>`,
+            'contact ' + (selected ? 'active' : ''),
+            '',
+            p.id,
+          );
+        }
+        function group(label, filter) {
+          const members = people.filter(
+            (p) =>
+              filter(p) &&
+              match(
+                [
+                  p.name,
+                  p.job,
+                  p.answer,
+                  p.question,
+                  devices[p.home][1],
+                  p.draft,
+                  ...p.messages.map((m) => m.text),
+                ].join(' '),
+              ),
+          );
+          if (members.length) content += heading(label) + members.map(contact).join('');
+        }
+        if (section === 'chat') {
+          group('', (p) => p.pinned);
+          group('', (p) => !p.pinned);
+        } else if (section === 'people') {
+          group('本机好友', (p) => p.home === 'win');
+          group('其他设备上的好友', (p) => p.home !== 'win');
+        } else if (section === 'tasks') {
+          group('待确认', isWaiting);
+          group('已处理', (p) => p.job && !isWaiting(p));
+        } else {
+          for (const [id, [ico, name, os]] of Object.entries(devices)) {
+            const list = people
+              .filter((p) => p.home === id)
+              .map((p) => h(p.name))
+              .join('、');
+            if (!match(name + os + list)) continue;
+            if (!content) content += heading('我的设备');
+            content += action(
+              'device',
+              `<span class="deviceIcon">${icon(ico, 23)}</span><span class="lines"><span class="row"><b class="fill ellipsis">${name}</b><time>${id === 'win' ? '本机' : offline.has(id) ? '离线' : '已连接'}</time></span><span class="snippet ellipsis">${list}</span></span>`,
+              'contact',
+              '',
+              id,
+            );
+          }
+        }
+        $('roster').innerHTML = content || '<p class="noMatch">没有找到相关内容</p>';
+      }
+
+      function bubble(mine, body) {
+        return `<div class="${mine ? 'me' : 'them'}" aria-label="${mine ? '我' : h(current.name)}">${body}</div>`;
+      }
+      function words(text) {
+        return `<div class="bubble">${text}</div>`;
+      }
+      function receipt() {
+        const p = current,
+          local = p.id === 'lin';
+        if (!p.doc) return '';
+        if (!['lin', 'bai'].includes(p.id))
+          return `<div class="answer">${chip(p.doc, '查看预览 · ' + devices[p.home][1])}</div>`;
+        const where = destinationPath(p);
+        if (isAway() && p.stage !== 'saved')
+          return `<div class="answer"><span class="note">${isWaiting(p) ? '这项申请尚未确认。请重新连接后核对状态。' : replies.denied}</span></div>`;
+
+        if (isWaiting(p)) {
+          const request = local
+            ? `在${devices.win[1]}的${destinationFolder(p)}新建这份周报？`
+            : `允许${h(p.name)}从手机把清单存到${devices.win[1]}的「${destinationFolder(p)}」？`;
+          return `<section class="approval" tabindex="-1" aria-labelledby="permission"><div class="destination">${chip(p.doc, '草稿')}<p id="permission">${request}</p></div><div class="row actions">${action('decline', '拒绝', 'button')}${action('approve', '允许一次', 'button primary', '', '', 'aria-describedby="permission"')}</div></section>`;
+        }
+        if (p.stage === 'declined')
+          return `<div class="answer">${chip(p.doc, '草稿')}<span class="note">${replies.denied}</span>${action('request', icon('reset', 15) + '重新请求保存', 'link')}</div>`;
+        return `<div class="answer"><span class="tag">${icon('done', 14)}已模拟保存 · ${where}</span>${chip(p.doc, '查看成品 · 原件未改动')}${local ? action('download', icon('save', 15) + '下载副本', 'link', '另存为可以离线打开的 HTML 文件') : ''}</div>`;
+      }
+      function trace() {
+        const p = current;
+        const expanded = p.logOpen ?? prefs.steps;
+        const log =
+          p.id === 'lin'
+            ? [
+                '读取出杯记录，核对 7 天的数据',
+                '计算日均出杯量和周末占比',
+                '生成单页周报，检查图表和排班建议',
+              ]
+            : ['核对这台电脑的只读授权', '按日期和城市分组，生成草稿'];
+        return (
+          action(
+            'trace',
+            icon('tasks', 15) +
+              (p.id === 'lin' ? '已核对出杯记录' : '已整理照片目录') +
+              icon('right', 13, 'arrow'),
+            'trace ' + (expanded ? 'open' : ''),
+            '',
+            '',
+            'aria-expanded="' + expanded + '"',
+          ) +
+          (expanded
+            ? `<div class="log">${log.map((s, i) => `<span>${i + 1}. ${s}</span>`).join('')}${action('tab', '查看执行记录', 'link', '', 'terminal')}</div>`
+            : '')
+        );
+      }
+      function transcript(scroll = 'keep') {
+        const p = current;
+        const old = $('feed').scrollTop;
+        const atStart = p.id === 'lin';
+        let items = '';
+        if (p.job) {
+          items += bubble(
+            true,
+            words(h(p.question)) + (atStart ? chip('source', 'CSV 表格 · 7 天记录') : ''),
+          );
+          items += bubble(
+            false,
+            (['lin', 'bai'].includes(p.id) ? trace() : '') +
+              words(p.answer) +
+              (p.messages.length ? '' : receipt()),
+          );
+        } else if (!p.messages.length) {
+          items += `<div class="emptyThread">${avatar(p.art, 68)}<b>${h(p.name)}</b>新朋友住在这台电脑上，先聊两句吧。</div>`;
+        }
+        for (const [i, m] of p.messages.entries())
+          items += bubble(
+            m.mine,
+            words(h(m.text)) +
+              (m.att ? chip(m.att, '示例附件') : '') +
+              (i === p.messages.length - 1 ? receipt() : ''),
+          );
+        $('messages').innerHTML = items;
+        $('feed').scrollTop = scroll === 'keep' ? old : scroll === 'restore' ? p.scroll : 0;
+      }
+      function updateSend() {
+        $('send').disabled = !($('text').value.trim() || current.attach);
+      }
+
+      // Both the ring and its details show a local example, not a model or billing request.
+      function sampleUsage(p) {
+        return Math.min(100, (p.job ? 24 : 0) + p.messages.length);
+      }
+      function usageRing(percent) {
+        return `<svg class="i" style="--s:21px;stroke-width:2" aria-hidden="true" viewBox="0 0 24 24"><circle class="usageTrack" cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="10" pathLength="100" stroke-dasharray="${percent} 100" transform="rotate(-90 12 12)" ${percent ? '' : 'stroke="none"'}/></svg>`;
+      }
+      function showUsage() {
+        const p = current;
+        const percent = sampleUsage(p);
+        modal(
+          '上下文用量',
+          `<div class="row">${usageRing(percent)}<b>${percent}%</b><span class="sub">${h(p.name)} · ${devices[p.home][1]}</span></div>` +
+            info([
+              ['聊天模型', modelOf(p)],
+              ['对话轮数', (p.job ? 1 : 0) + p.messages.length / 2],
+            ]) +
+            '<p>这是当前私聊的示例用量，不代表实际计费。</p>',
+        );
+      }
+      function compose() {
+        const p = current;
+        $('offline').hidden = !isAway();
+        $('compose').hidden = isAway();
+        if (isAway())
+          $('offline').innerHTML =
+            `<div class="offline-info">${devices[p.home][1]}未连接。当前只显示已有记录。${action('connect', '重新连接', 'button', '', p.home)}</div>`;
+        else $('offline').replaceChildren();
+        $('attachment').innerHTML = p.attach
+          ? icon('file', 15) + files[p.attach] + tool('remove', 'close', '取消附件', '', 14)
+          : '';
+        $('text').value = p.draft;
+
+        const percent = sampleUsage(p);
+        $('composerBar').innerHTML =
+          tool('attach', 'plus', '添加示例附件', '', 20, 'attach') +
+          tool('access', 'bolt', '权限与工作位置', '', 19, 'round') +
+          action('usage', usageRing(percent), 'usage', `上下文用量 · ${percent}%（示例）`) +
+          tool('models', 'model', `${modelOf(p)} · 为${p.name}选择模型`, '', 20, 'round') +
+          action('send', icon('up', 18), 'send', `发送 · ${sendKey()}，${lineKey()} 换行`, '', 'id="send"');
+        updateSend();
+      }
+      function sourceTable() {
+        return `<div class="sheet"><table class="dataTable"><thead><tr><th>日期</th><th>星期</th><th>出杯量</th></tr></thead><tbody>${cups.map((v, i) => `<tr><td>2026-12-${14 + i}</td><td>${week[i]}</td><td>${v}</td></tr>`).join('')}<tr><td>合计</td><td>本周</td><td>${total}</td></tr><tr><td>对比</td><td>上周</td><td>${previous}</td></tr></tbody></table></div>`;
+      }
+      function activePath() {
+        const p = current;
+        if (p.file === 'source') return '这台电脑 / 小林的工作区 / 附件';
+        if (p.stage === 'saved') return destinationPath(p);
+        return `${devices[p.home][1]} / ${h(p.name)}的工作区`;
+      }
+      function preview() {
+        const p = current,
+          source = p.file === 'source',
+          draft = ['pending', 'declined'].includes(p.stage);
+        const label = source ? '只读' : draft ? '草稿' : p.stage === 'saved' ? '已保存' : '成品';
+        const contents = source
+          ? sourceTable()
+          : p.file === 'report'
+            ? `<div class="sheet">${report(p.short)}</div>`
+            : `<div class="sheet plainDoc"><span class="tag gray">${labelOf(p.file)}</span>${notes[p.file].map((s, i) => (i === 0 ? `<h2>${s}</h2>` : `<p>${s}</p>`)).join('')}</div>`;
+        const reading =
+          p.file === 'report'
+            ? action(
+                'reading',
+                '<span class="toOriginal">查看原色</span><span class="toNight">夜间阅读</span>',
+                'link readMode',
+                '切换周报预览配色，不会更改文件',
+              )
+            : '';
+        return `<div class="docbar">${icon('file', 15)}<span class="ellipsis">${files[p.file]}</span><span class="tag">${label}</span><span class="fill"></span>${reading}${source ? action('file', icon('back', 13) + '周报', 'link', '', 'report') : p.stage === 'saved' && p.id === 'lin' ? tool('download', 'save', '下载示例周报') : ''}</div><div class="docpad scroll" id="workScroll">${contents}</div>`;
+      }
+
+      function filePanel() {
+        const p = current;
+        const original = p.id === 'lin' ? chip('source', '原始附件 · 只读', 'entry') : '';
+        const location =
+          p.stage === 'saved'
+            ? destinationPath(p)
+            : `${devices[p.home][1]} · ${p.stage === 'done' ? '工作区' : '草稿'}`;
+        return `<div class="panelPage scroll" id="workScroll">${original}${chip(p.doc, location, 'entry')}</div>`;
+      }
+      function changePanel() {
+        const p = current,
+          lin = p.id === 'lin';
+        const saved = p.stage === 'saved' || p.stage === 'done';
+        const summary =
+          p.stage === 'declined'
+            ? '已拒绝，草稿保留在工作区。'
+            : saved
+              ? '新增了一份文件，原件未变。'
+              : `将在${destinationPath(p)}新建文件，原件不变。`;
+        const before =
+          lin && p.edits
+            ? `<div class="before"><b>−</b><span>${p.short ? advice : shortAdvice}</span></div>`
+            : '';
+        const after = lin ? (p.short ? shortAdvice : advice) : notes[p.doc][1];
+        const review = isWaiting(p) && !isAway() ? action('review', '回到审批', 'link') : '';
+        return `<div class="panelPage scroll" id="workScroll"><p>${summary}</p><div class="diff"><h4>${chip(p.doc, labelOf(p.doc))}</h4>${before}<div class="after"><b>+</b><span>${after}</span></div></div>${review}</div>`;
+      }
+      function terminalPanel() {
+        const p = current;
+        const lines =
+          p.id === 'lin'
+            ? [
+                `<em>PS</em>  小林的工作区 › 只读核对`,
+                'Import-Csv -LiteralPath "' + files.source + '" | Measure-Object -Property 出杯量 -Sum',
+                '',
+                `Count : ${cups.length}`,
+                `Sum   : ${total}`,
+                '',
+                `<em>✓</em> 周报预览已生成${p.edits ? ' · 修改 ' + p.edits + ' 次' : ''}`,
+              ]
+            : p.id === 'bai'
+              ? [
+                  '<em>手机 → 这台电脑</em>　只读',
+                  '旅行照片 / 目录清点',
+                  '杭州：42 张',
+                  '苏州：44 张',
+                  '<em>✓</em> 原图无修改',
+                ]
+              : p.id === 'chen'
+                ? notes.server.slice(1)
+                : ['这次没有运行命令。'];
+        return `<pre id="workScroll" class="logbook scroll"><span class="pale">${h(p.name)} · ${devices[channel()][1]}　/　示例记录</span>\n\n${lines.join('\n')}\n\n<span class="pale">${stateLabel(p)}　·　没有执行真实命令</span></pre>`;
+      }
+      function workHeader() {
+        const p = current;
+        const tiny = innerWidth <= 850;
+        $('worktabs').innerHTML =
+          `<nav class="tabs" aria-label="查看工作">${tabs.map(([key, ic, label]) => action('tab', icon(ic, 16) + label, 'tab ' + (p.tab === key ? 'on' : ''), '', key, `aria-pressed="${p.tab === key}"`)).join('')}</nav><div class="row end">${tiny ? '' : tool('mode', mode === 'work' ? 'split' : 'expand', mode === 'work' ? '恢复并排' : '放大工作现场', mode === 'work' ? 'split' : 'work', 17)}${tool('mode', 'close', '回到聊天', 'chat', 19)}</div>`;
+      }
+      function artifact() {
+        workHeader();
+        const p = current;
+        const tiny = innerWidth <= 850;
+        const builder = { doc: preview, files: filePanel, changes: changePanel, terminal: terminalPanel };
+        $('artifact').innerHTML = p.doc
+          ? builder[p.tab]()
+          : `<div class="blank"><span class="iconBox">${icon('folder', 30)}</span><h3>这里还没有工作记录</h3><p>可以回到私聊认识这位新朋友，或找小林看看咖啡店的经营周报。</p>${action('select', '找小林', 'button', '', 'lin')}</div>`;
+        $('path').innerHTML =
+          icon(devices[p.file === 'source' || p.stage === 'saved' ? 'win' : p.home][0], 14) +
+          `<span class="ellipsis">${p.tab === 'doc' ? activePath() : h(p.name) + ' · ' + devices[p.home][1]}</span>` +
+          (isAway()
+            ? '<span class="end offline">离线记录</span>'
+            : tiny
+              ? action('review', '回到聊天', 'link end')
+              : p.tab === 'doc' && p.file === 'report'
+                ? action('file', '查看原表', 'link end', '', 'source')
+                : '');
+        if ($('workScroll')) $('workScroll').scrollTop = p.workTop;
+      }
+      function remember() {
+        const feed = $('feed');
+        if (feed.offsetHeight && !(mode === 'work' && innerWidth <= 850)) current.scroll = feed.scrollTop;
+        if (mode !== 'chat' && $('workScroll')?.offsetHeight) current.workTop = $('workScroll').scrollTop;
+      }
+      function paint(scroll = 'restore') {
+        renderLayout();
+        renderPerson();
+        navigation();
+        roster();
+
+        compose();
+        transcript(scroll);
+        artifact();
+      }
+
+      // Keep the feed, the input selection and the open document mounted during the glide.
+      function setView(next) {
+        const target = innerWidth <= 850 && next === 'split' ? 'work' : next;
+        if (target === mode) return;
+        remember();
+        mode = target;
+        hideList();
+        $('desk').style.removeProperty('--pane');
+        renderLayout();
+        workHeader();
+        if (!inSettings()) restoreConversation();
+      }
+      function openTab(key, file) {
+        const alreadyOpen =
+          mode === 'split' && key === 'doc' && current.tab === 'doc' && file === current.file;
+        current.tab = key;
+        if (file) current.file = file;
+        if (file && prefs.openWide && mode !== 'work') setView('work');
+        else if (mode === 'chat' || alreadyOpen) setView(alreadyOpen ? 'work' : 'split');
+        current.workTop = 0;
+        artifact();
+      }
+
+      function endSearch(focus = true) {
+        $('finder').value = '';
+        if (focus) $('finder').focus({ preventScroll: true });
+        roster();
+      }
+      function hideList() {
+        drawer = false;
+        $('app').dataset.drawer = '0';
+        if ($('finder').value) endSearch(false);
+      }
+      const needsDrawer = () =>
+        mode === 'work' || (innerWidth <= 1100 && mode !== 'chat') || innerWidth <= 690;
+      function chooseSection(id, search = false) {
+        section = id;
+        $('finder').value = '';
+        drawer = needsDrawer();
+        navigation();
+        roster();
+        if (search) $('finder').focus({ preventScroll: true });
+      }
+      function selectPerson(id) {
+        clearTimeout(toastTimer);
+        $('toast').classList.remove('show');
+        remember();
+        const next = people.find((p) => p.id === id);
+        next.unread = false;
+        current = next;
+        if (innerWidth <= 850) mode = 'chat';
+        hideList();
+        paint();
+        if (section === 'tasks') $('feed').scrollTop = 0;
+      }
+      function decision(stage) {
+        const p = current;
+        if (!isWaiting(p) || isAway()) return;
+        remember();
+        p.stage = stage;
+        p.file = p.doc;
+        p.tab = 'doc';
+        p.workTop = 0;
+        paint('bottom');
+      }
+      function reopen() {
+        if (current.stage !== 'declined' || isAway()) return;
+        current.stage = 'pending';
+        current.tab = 'doc';
+        current.file = current.doc;
+        current.workTop = 0;
+        paint('bottom');
+      }
+      function send(confirmed = false) {
+        const p = current;
+        const typed = p.draft.trim();
+        const att = p.attach;
+        if (isAway() || (!typed && !att)) return;
+        if (att && prefs.confirmAttachments && !confirmed) {
+          modal(
+            '把附件发给这位好友？',
+            attachmentSummary(p, att, !!typed) +
+              `<p>这是离线演示。不会上传文件，也不会开放附件所在的目录。</p><div class="row actions">${action('dismiss', '返回修改', 'button')}${action('confirm-send', '模拟发送', 'button primary')}</div>`,
+          );
+          return;
+        }
+        let text = typed === '你好' ? '你好，我在。' : replies.init;
+        if (att) text = '已收到这份示例附件。原件不会被改动。';
+
+        // A typed edit can still update the sample draft without changing a saved copy.
+        const edit =
+          !att &&
+          p.id === 'lin' &&
+          p.stage !== 'saved' &&
+          /^(?:请|帮我)?(?:把)?(?:周报里?的?)?(?:排班)?(?:建议)?(?:(改短|精简)|展开|写详细)(?:一点)?[。！!]?$/u.exec(
+            typed,
+          );
+        if (edit) {
+          p.short = Boolean(edit[1]);
+          p.edits++;
+          text = p.short ? '改成一句了：「' + shortAdvice + '」' : '补上了周末和工作日的对比，数字都没改。';
+          p.file = 'report';
+          p.tab = 'doc';
+        }
+        p.messages.push({ mine: true, text: typed, att }, { mine: false, text });
+        p.draft = '';
+        p.attach = '';
+        people.splice(people.indexOf(p), 1);
+        people.unshift(p);
+        p.workTop = 0;
+        paint('bottom');
+        if (edit && $('workScroll')) {
+          $('workScroll').scrollTop = $('workScroll').scrollHeight;
+          p.workTop = $('workScroll').scrollTop;
+        }
+      }
+      function modal(title, content) {
+        $('dialogTitle').textContent = title;
+        $('dialogBody').innerHTML = content;
+        if (!$('dialog').open) $('dialog').showModal();
+      }
+      function closeModal() {
+        $('dialog').close();
+      }
+      const menu = (cmd, glyph, label, id = '', desc = '') =>
+        action(
+          cmd,
+          `${icon(glyph, 18)}<span class="fill">${label}${desc ? `<small>${desc}</small>` : ''}</span>${icon('right', 16, 'end')}`,
+          'menuRow',
+          '',
+          id,
+        );
+      const info = (entries) =>
+        `<dl class="infoGrid">${entries.map(([a, b]) => `<div><dt>${a}</dt><dd>${b}</dd></div>`).join('')}</dl>`;
+      function instructions() {
+        modal(
+          'Dalapp · Windows 交互样稿',
+          `<p>这里是一组离线示例。你的输入只留在当前页面，刷新后恢复原状。没有连接模型、手机或服务器。</p><div class="sep"></div><div class="stack"><div><h4>01　跟小林一起看周报</h4><p>点文件名查看周报或原始表格，再决定是否保存。允许和拒绝都只改变样稿；想带走示例周报，可在允许后单独下载。</p></div><div><h4>02　选一种顺手的布局</h4><p>切换聊天、并排、工作，或者拖动中间的分隔线。窄窗口一次显示聊天或工作。</p></div><div><h4>03　换一位好友</h4><p>小林住在电脑上。小白住在手机上，也能请求在这台电脑新建一份清单。</p></div></div><div class="sep"></div>${info(
+            [
+              ['搜索', 'Ctrl + K'],
+              ['切换布局', 'Alt + 1 / 2 / 3'],
+              ['打开设置', 'Ctrl + ,'],
+              ['发送消息', sendKey()],
+              ['输入换行', lineKey()],
+            ],
+          )}<div class="row actions">${action('dismiss', '回到样稿', 'button')}${action('select', '去找小林', 'button primary', '', 'lin')}</div>`,
+        );
+      }
+      function myProfile() {
+        modal(
+          '我的资料',
+          `<div class="row profile">${avatar('me', 54)}<div class="fill"><b>我</b><p>这台电脑 · ${devices.win[2]}</p></div></div>` +
+            menu('settings', 'palette', '外观与聊天文字', 'appearance') +
+            menu('settings', 'lock', '数据与隐私', 'privacy') +
+            menu('device', 'pc', '这台电脑', 'win') +
+            `<div class="sep"></div><p>每位好友的私聊和记忆相互独立。</p>`,
+        );
+      }
+      function accessSummary(p) {
+        const visiting = p.id === visit.id;
+        const resource =
+          visiting || p.id === 'lin' ? destinationPath(p) : devices[p.home][1] + ' / 自己的工作区';
+        const scope = visiting
+          ? '只读目录'
+          : p.id === 'lin'
+            ? isWaiting(p)
+              ? '新建待确认'
+              : p.stage === 'saved'
+                ? '单次许可已用完'
+                : '未授权'
+            : '私有';
+        const row = (glyph, name, desc) =>
+          `<div class="row">${icon(glyph, 16)}<span class="fill">${name}</span><span class="tiny">${desc}</span></div>`;
+        return `<div class="resourcePath">${row(devices[p.home][0], '私聊、记忆与工作区', devices[p.home][1])}${row('folder', resource, scope)}${row('term', '执行命令', visiting ? '未授权' : '未授权自动执行')}</div>`;
+      }
+      function profile(access = false) {
+        const p = current;
+        const visiting = p.id === visit.id;
+        const identity = `<div class="row profile">${avatar(p.art, 54)}<div class="fill"><b class="ellipsis" style="display:block">${h(p.name)}</b><p><i class="light ${isAway() ? 'off' : ''}"></i>${devices[p.home][1]} · ${isAway() ? '离线' : devices[p.home][2]}</p></div></div>`;
+        if (access) {
+          const note = visiting
+            ? '小白只能读取获准的目录。每次另存清单都要单独确认，不会改动照片，也不会借用小林的权限。'
+            : p.id === 'lin'
+              ? '小林只处理附件副本。每次另存周报都要单独确认，不能顺便读取桌面上的其他文件。'
+              : '这位好友只在自己的工作区处理文件。设备连接不会自动开放目录。';
+          modal(
+            '权限与工作位置',
+            identity +
+              accessSummary(p) +
+              `<p>${note}</p><div class="row actions">${action('device', '查看目标设备', 'button', '', channel())}${isWaiting(p) && !isAway() ? action('review', '回到审批', 'button primary') : action('dismiss', '知道了', 'button primary')}</div>`,
+          );
+          return;
+        }
+        modal(
+          '好友资料',
+          identity +
+            `<div class="row profileStrip">${icon('lock', 19)}<div class="fill"><b>私聊、记忆和工作区</b><small>只属于这位好友，保存在${devices[p.home][1]}。</small></div></div>` +
+            menu(
+              'models',
+              'spark',
+              '聊天模型',
+              '',
+              modelOf(p) + ' · ' + (p.model == null ? '跟随本机默认' : '单独指定'),
+            ) +
+            menu(
+              'access',
+              'shield',
+              '权限与工作位置',
+              '',
+              visiting ? destinationPath(p) : devices[p.home][1],
+            ) +
+            menu('device', devices[p.home][0], '所在设备', p.home, devices[p.home][1]) +
+            `<div class="sep"></div>` +
+            menu('pin', 'pin', p.pinned ? '取消置顶' : '置顶到消息列表'),
+        );
+      }
+      function showDevice(id) {
+        const [ic, name, os] = devices[id];
+        const away = offline.has(id);
+        const members = people.filter((p) => p.home === id);
+        const visitor = people.find((p) => p.id === visit.id);
+        const visitors =
+          id === 'win'
+            ? `<div class="sep"></div><h4>来访授权</h4>${action('select', avatar(visitor.art, 32) + `<span class="fill">${h(visitor.name)} · ${devices[visitor.home][1]}${isAway(visitor) ? '（离线）' : ''}<small>${visit.folder} · 只读目录</small></span>` + icon('right', 15), 'menuRow', '查看小白的对话', visitor.id)}<p>写入仍需单次确认，不能在电脑上执行命令。</p>`
+            : '';
+        modal(
+          '设备详情',
+          `<div class="row profile"><span class="deviceIcon">${icon(ic, 26)}</span><div class="fill"><b>${name}</b><p>${os} · ${id === 'win' ? '本机' : away ? '离线' : '已连接'}</p></div></div>` +
+            (id === 'win' ? visitors : '<p>断开后仍能看已有记录。重新连接不会重发消息或代替你确认。</p>') +
+            `<div class="sep"></div><h4>住在这里的好友</h4>${members.map((p) => action('select', avatar(p.art, 32) + `<span class="fill ellipsis">${h(p.name)}</span>` + icon('right', 15), 'menuRow', '', p.id)).join('')}<div class="row actions">${action('dismiss', '返回', 'button')}${id === 'win' ? action('create', '添加本机好友', 'button primary') : action(away ? 'connect' : 'disconnect', away ? '重新连接' : '模拟断开', 'button primary', '', id)}</div>`,
+        );
+      }
+      // Global preferences belong to this preview window. Assistant overrides stay on the assistant.
+      const prefPages = {
+        appearance: [
+          '桌面',
+          'palette',
+          '外观',
+          '主题 深色 浅色 系统默认 标准 跟随系统 强调色 字体 字号 文字 颜色 列表 间距 密度 紧凑 宋体',
+          appearancePage,
+        ],
+        chat: ['桌面', 'keyboard', '聊天与快捷键', '输入 发送 按键 换行 消息 Enter Ctrl 搜索', chatPage],
+        alerts: ['桌面', 'bell', '通知与托盘', '提醒 任务 通知内容 详情 关闭窗口 后台', alertsPage],
+        models: ['助手与工作', 'spark', '模型服务', '默认 模型 选择 服务 ' + models.join(' '), modelsPage],
+        attachments: [
+          '助手与工作',
+          'clip',
+          '附件与预览',
+          '图片 文档 发送 确认 文件 预览 夜间 阅读 周报 原色 放大',
+          attachmentsPage,
+        ],
+        workspace: [
+          '助手与工作',
+          'split',
+          '工作现场',
+          '布局 视图 并排 文件 分栏 步骤 执行 终端',
+          workspacePage,
+        ],
+        tools: [
+          '这台电脑',
+          'shield',
+          '工具与授权',
+          '文件 目录 位置 来访 设备 权限 PowerShell 命令 读写 审批 保存',
+          toolsPage,
+        ],
+        privacy: ['这台电脑', 'lock', '数据与隐私', '消息 预览 摘要 存储 记忆 工作区 本机好友', privacyPage],
+      };
+      let prefPage = 'appearance';
+      const prefBlock = (title, body) => `<section class="prefBlock"><h3>${title}</h3>${body}</section>`;
+      const prefGroup = (...rows) => `<div class="prefGroup">${rows.join('')}</div>`;
+      const prefCopy = (label, detail) =>
+        `<span><b>${label}</b>${detail ? `<small>${detail}</small>` : ''}</span>`;
+
+      const controlIcons = {
+        theme: 'moon',
+        accent: 'palette',
+        density: 'lines',
+        font: 'font',
+        size: 'textSize',
+        sendKey: 'keyboard',
+        reminders: 'bell',
+        showDetails: 'eye',
+        close: 'work',
+        confirmAttachments: 'clip',
+        openWide: 'expand',
+        nightReading: 'moon',
+        steps: 'tasks',
+        previews: 'chat',
+      };
+      const prefRow = (label, detail, control, key = '') =>
+        `<div class="prefRow">${controlIcons[key] ? icon(controlIcons[key], 20) : ''}${prefCopy(label, detail)}${control}</div>`;
+      const prefNote = (text, glyph = 'info') =>
+        `<p class="prefNote">${icon(glyph, 16)}<span>${text}</span></p>`;
+      const prefSwitch = (key, label, detail, enabled = true) =>
+        `<label class="prefRow">${icon(controlIcons[key], 20)}${prefCopy(label, detail)}<input class="switch" type="checkbox" role="switch" name="${key}" aria-label="${label}" ${prefs[key] ? 'checked' : ''} ${enabled ? '' : 'disabled'}></label>`;
+      const radio = (name, value, label) =>
+        `<input type="radio" name="${name}" value="${value}" aria-label="${label}" ${(name === 'mode' ? mode : prefs[name]) === value ? 'checked' : ''}>`;
+      const optionMark = '<span class="optionMark" aria-hidden="true"></span>';
+      const dropdown = (key, label, options, detail = '') =>
+        prefRow(
+          label,
+          detail,
+          `<span class="combo"><select name="${key}" aria-label="${label}">${options.map(([id, name]) => `<option value="${id}" ${id === prefs[key] ? 'selected' : ''}>${name}</option>`).join('')}</select>${icon('down', 15)}</span>`,
+          key,
+        );
+      function appearancePage() {
+        const tones = [
+          ['ink', '墨色'],
+          ['lake', '蓝色'],
+          ['sea', '青色'],
+          ['jade', '绿色'],
+          ['iris', '紫色'],
+          ['plum', '洋红'],
+          ['rose', '玫红'],
+        ];
+        const themes = [
+          ['day', '浅色'],
+          ['night', '深色'],
+          ['system', '跟随系统'],
+        ];
+        return (
+          prefBlock(
+            '界面',
+            prefGroup(
+              dropdown('theme', '应用主题', themes),
+              dropdown('accent', '强调色', tones),
+              dropdown('density', '消息列表间距', [
+                ['compact', '紧凑'],
+                ['normal', '标准'],
+              ]),
+            ),
+          ) +
+          prefBlock(
+            '聊天文字',
+            prefGroup(
+              dropdown('font', '字体', [
+                ['system', '系统默认'],
+                ['serif', '宋体'],
+              ]),
+              dropdown('size', '字号', [
+                ['small', '小'],
+                ['normal', '标准'],
+                ['large', '大'],
+              ]),
+            ) +
+              `<div class="row previewLine">${icon('eye', 18)}${words('周日多排一个人，先试一周看看。')}</div>`,
+          )
+        );
+      }
+      function chatPage() {
+        const keys = [
+          ['搜索消息', 'Ctrl + K'],
+          ['打开设置', 'Ctrl + ,'],
+          innerWidth <= 850 ? ['聊天 / 工作', 'Alt + 1 / 3'] : ['聊天 / 并排 / 工作', 'Alt + 1 / 2 / 3'],
+          ['收起弹窗', 'Esc'],
+        ];
+        return (
+          prefBlock(
+            '输入消息',
+            prefGroup(
+              dropdown(
+                'sendKey',
+                '发送按键',
+                [
+                  ['enter', 'Enter'],
+                  ['ctrl', 'Ctrl + Enter'],
+                ],
+                `用 ${lineKey()} 换行。`,
+              ),
+            ),
+          ) +
+          prefBlock(
+            '常用快捷键',
+            prefGroup(...keys.map(([title, key]) => prefRow(title, '', `<kbd>${key}</kbd>`))),
+          ) +
+          (innerWidth > 850 ? prefNote('拖动聊天和工作现场之间的分隔线调整宽度，双击还原。', 'bulb') : '')
+        );
+      }
+      function reminder(example = false) {
+        const target = people.find((p) => isWaiting(p) && !isAway(p));
+        if (!prefs.reminders)
+          return example ? '<p class="noMatch">提醒已关闭，待确认的操作仍会留在「任务」里。</p>' : '';
+        if (!target) return example ? '<p class="noMatch">当前没有可处理的申请。</p>' : '';
+        const title = prefs.showDetails ? h(target.name) + ' 等你确认' : 'Dalapp';
+        const detail = prefs.showDetails ? '请求保存 · ' + files[target.doc] : '有一项操作需要你确认。';
+        const content = `${mark}<span class="fill"><b>${title}</b><small>${detail}</small></span>`;
+        return example
+          ? `<div class="noticeCard">${content}</div>`
+          : action(
+              'review-request',
+              content + icon('right', 16),
+              'noticeCard',
+              '打开待确认的对话',
+              target.id,
+            );
+      }
+      function alertsPage() {
+        return (
+          prefBlock(
+            '任务提醒',
+            prefGroup(
+              prefSwitch('reminders', '收起后提醒我', '有操作需要你确认时，在模拟托盘里显示提醒。'),
+              prefSwitch('showDetails', '在提醒中显示详情', '包括好友和文件名。', prefs.reminders),
+            ),
+          ) +
+          prefBlock('提醒预览', `<div class="noticePad">${reminder(true)}</div>`) +
+          prefBlock(
+            '窗口行为',
+            prefGroup(
+              dropdown(
+                'close',
+                '点击关闭按钮时',
+                [
+                  ['ask', '先询问'],
+                  ['tray', '收起到托盘'],
+                ],
+                '收起不会批准操作或停止任务。',
+              ),
+              prefRow(
+                '体验收起与恢复',
+                '只在样稿内模拟，不会更改 Windows 设置。',
+                action('tray', '试一试', 'button'),
+              ),
+            ),
+          )
+        );
+      }
+      const memberList = (members, fixed = false) =>
+        `<span class="row peopleSummary">${members.map((p) => `<span class="member">${avatar(p.art, 23)}<span class="ellipsis">${h(p.name)}${fixed ? ' · ' + modelOf(p) : ''}</span></span>`).join('')}</span>`;
+      function modelsPage() {
+        const local = people.filter((p) => p.home === 'win');
+        const following = local.filter((p) => p.model == null);
+        const fixed = local.filter((p) => p.model != null);
+        return (
+          prefBlock(
+            '本机默认模型',
+            `<p class="prefIntro">新建的本机好友默认使用它。已经单独选过模型的好友不变。</p>` +
+              `<div role="radiogroup" aria-label="本机默认模型">${prefGroup(...models.map((name, i) => `<label class="modelOption">${radio('defaultModel', i, name)}<span class="optionCopy fill"><b>${name}</b></span>${optionMark}</label>`))}</div>`,
+          ) +
+          prefBlock(
+            '跟随本机默认 · ' + following.length,
+            following.length ? memberList(following) : '<p class="sub">目前没有跟随默认的好友。</p>',
+          ) +
+          (fixed.length ? prefBlock('单独指定 · ' + fixed.length, memberList(fixed, true)) : '') +
+          prefNote(
+            '想只改一位好友？点发送按钮左边的模型图标。手机和服务器上的好友只用各自设备可用的服务。',
+            'people',
+          ) +
+          prefNote('这里是离线示例，不需要密钥，也不会把聊天和附件发送给任何服务。', 'lock')
+        );
+      }
+      function attachmentSummary(p, file, withText) {
+        return `<div class="handoff">
+          <div class="row">${fileIcon(file)}<span class="fill">${prefCopy(files[file], withText ? '这份附件和输入框里的文字' : '仅这份附件')}</span></div>
+          <div class="row">${avatar(p.art, 32)}<span class="fill">${prefCopy(h(p.name) + ' · ' + devices[p.home][1], '聊天模型：' + modelOf(p))}</span></div>
+        </div>`;
+      }
+      function attachmentsPage() {
+        const p = current;
+        const file = p.attach || (p.id === 'lin' ? 'source' : p.doc);
+        const sample = file
+          ? prefBlock(
+              p.attach ? '待发附件' : '发送前预览',
+              attachmentSummary(p, file, !!p.attach && !!p.draft.trim()) +
+                prefNote('样稿不会上传文件。要走一遍发送流程，点聊天输入框左下角的加号。', 'clip'),
+            )
+          : '';
+        return (
+          prefBlock(
+            '发给好友',
+            prefGroup(
+              prefSwitch(
+                'confirmAttachments',
+                '发送前核对附件',
+                '先看收件人、所在设备和聊天模型，确认后再发送。',
+              ),
+            ),
+          ) +
+          (prefs.confirmAttachments ? sample : '') +
+          prefBlock(
+            '打开文件',
+            prefGroup(
+              prefSwitch(
+                'openWide',
+                '点文件时放大预览',
+                '桌面宽窗口直接进入「工作」视图，留出更多阅读空间。',
+              ),
+              prefSwitch('nightReading', '夜间阅读', '深色主题下调暗周报预览，下载的文件保留原色。'),
+            ),
+          )
+        );
+      }
+      function toolsPage() {
+        const requests = people.filter((p) => channel(p) === 'win' && isWaiting(p));
+        const waiting = requests.length
+          ? requests.map((p) => {
+              const state = isAway(p) ? '离线 · 连接后再核对' : '请求新建文件';
+              return action(
+                'review-request',
+                `${avatar(p.art, 36)}<span class="fill">${h(p.name)} · ${devices[p.home][1]}<small>${state} · ${destinationFolder(p)} / ${files[p.doc]}</small></span>${icon('right', 16)}`,
+                'menuRow',
+                '',
+                p.id,
+              );
+            })
+          : [
+              '<div class="prefRow">' +
+                prefCopy('没有需要确认的操作', '已处理的申请可以在「任务」中查看。') +
+                '</div>',
+            ];
+        return (
+          prefBlock(
+            '电脑上的文件与命令',
+            prefGroup(
+              prefRow('本机好友', '每位好友只使用自己的工作区和收到的附件副本。', icon('folder')),
+              prefRow(
+                '来访授权',
+                '核对哪位好友可以读取这台电脑的哪个目录。',
+                action('device', '查看授权' + icon('right', 14), 'link', '', 'win'),
+              ),
+              prefRow('PowerShell', '读目录不代表可以执行命令。可在好友资料中查看它的权限。', icon('term')),
+            ),
+          ) +
+          prefBlock('待确认 · ' + requests.length, prefGroup(...waiting)) +
+          (requests.length
+            ? prefNote('点一项回到原对话核对。允许一次只针对那份文件，不会把整个目录交给好友。', 'shield')
+            : '')
+        );
+      }
+      function workspacePage() {
+        const options = innerWidth <= 850 ? views.filter(([id]) => id !== 'split') : views;
+        const labels = {
+          chat: '点对话里的文件名即可打开预览。',
+          split: '左边聊天，右边核对文件和修改。',
+          work:
+            innerWidth <= 850
+              ? '单独查看文件，关闭预览即可回到聊天。'
+              : '收起好友列表，把更多空间留给工作现场。',
+        };
+        return (
+          prefBlock(
+            '当前布局',
+            `<div class="choices" role="radiogroup" aria-label="当前布局">${options.map(([value, label]) => `<label class="viewChoice">${radio('mode', value, label)}${optionMark}${label}</label>`).join('')}</div>` +
+              prefNote(labels[mode], mode),
+          ) +
+          prefBlock(
+            '查看工作',
+            prefGroup(
+              prefSwitch('steps', '展开执行步骤', '在回复里直接看到每一步，也可以单独收起。'),
+              innerWidth <= 850
+                ? prefRow('窄窗口', '放宽窗口后可以并排查看聊天和文件。', icon('split', 18))
+                : prefRow(
+                    '分栏宽度',
+                    $('desk').style.getPropertyValue('--pane') ? '已手动调整。' : '正在使用默认比例。',
+                    action(
+                      'reset-pane',
+                      '恢复默认',
+                      'button',
+                      '',
+                      '',
+                      $('desk').style.getPropertyValue('--pane') ? '' : 'disabled',
+                    ),
+                  ),
+            ),
+          ) +
+          prefNote('预览、文件、变更和终端跟随当前好友。切换视图不会改变工作位置或授予操作权限。', 'shield')
+        );
+      }
+      function privacyPage() {
+        const local = people.filter((p) => p.home === 'win');
+        return (
+          prefBlock(
+            '消息列表',
+            prefGroup(prefSwitch('previews', '显示消息摘要', '关闭后隐藏正文和草稿，仍然显示待确认状态。')),
+          ) +
+          prefBlock(
+            '保存在这台电脑',
+            prefGroup(
+              prefRow(
+                '本机好友 · ' + local.length,
+                '每位好友的私聊、记忆和工作区各自独立。' + memberList(local),
+                '',
+              ),
+              prefRow(
+                '其他设备上的好友',
+                '私聊、记忆和工作区仍在各自的设备上。',
+                action('pref-page', '工具与授权' + icon('right', 14), 'link', '', 'tools'),
+              ),
+            ),
+          ) +
+          prefNote('登录这台电脑不会搬走好友的文件，也不会让好友之间共享记忆。', 'lock')
+        );
+      }
+      function renderPrefList() {
+        const query = $('prefSearch').value.trim().toLowerCase();
+        let previous = '',
+          body = '';
+        for (const [id, [group, glyph, label, keywords]] of Object.entries(prefPages)) {
+          if (!`${group} ${label} ${keywords}`.toLowerCase().includes(query)) continue;
+          if (group !== previous) body += `<div class="list-heading">${group}</div>`;
+          previous = group;
+          body += action(
+            'pref-page',
+            icon(glyph, 18) + label,
+            'prefLink',
+            '',
+            id,
+            id === prefPage ? 'aria-current="page"' : '',
+          );
+        }
+        $('prefList').innerHTML =
+          body || '<p class="noMatch">没有匹配的设置</p>' + action('clear-prefs-search', '清空搜索', 'link');
+      }
+      function renderPrefPage(preserve = false) {
+        const contents = $('prefContents');
+        const top = preserve ? contents.scrollTop : 0;
+        const focus =
+          preserve && contents.contains(document.activeElement) ? document.activeElement.name : null;
+        const [, , label, , render] = prefPages[prefPage];
+        $('prefHeading').textContent = label;
+        contents.innerHTML = render();
+        contents.scrollTop = top;
+        if (focus)
+          contents
+            .querySelector(
+              `input[name="${focus}"]:checked, input[type="checkbox"][name="${focus}"],select[name="${focus}"]`,
+            )
+            ?.focus({ preventScroll: true });
+      }
+
+      let previousFocus;
+      function showSettings(id) {
+        if (!inSettings()) {
+          previousFocus = document.activeElement;
+          remember();
+          hideList();
+          $('prefs').hidden = false;
+        }
+        if (id) prefPage = id;
+        $('prefSearch').value = '';
+        $('prefs').dataset.level = id ? 'page' : 'list';
+        renderPrefList();
+        renderPrefPage();
+        if (innerWidth <= 760 && id) $('prefHeading').focus();
+        else $('prefList').querySelector('[aria-current]')?.focus();
+      }
+      function restoreConversation() {
+        if ($('workScroll')) $('workScroll').scrollTop = current.workTop;
+        $('feed').scrollTop = current.scroll;
+      }
+      function closeSettings() {
+        $('prefs').hidden = true;
+        restoreConversation();
+        if (
+          previousFocus?.checkVisibility({ visibilityProperty: true }) &&
+          previousFocus !== document.body &&
+          !(needsDrawer() && $('left').contains(previousFocus))
+        )
+          previousFocus.focus({ preventScroll: true });
+        else
+          (!needsDrawer()
+            ? $('listFoot').querySelector('[data-do="settings"]')
+            : $('friend').querySelector('.person')
+          ).focus({ preventScroll: true });
+      }
+      function selectPrefPage(id) {
+        prefPage = id;
+        $('prefs').dataset.level = 'page';
+        $('prefSearch').value = '';
+        renderPrefList();
+        renderPrefPage();
+        if (innerWidth <= 760) $('prefHeading').focus();
+        else $('prefList').querySelector('[aria-current]').focus({ preventScroll: true });
+      }
+      $('prefFilter').insertAdjacentHTML('afterbegin', icon('search', 16));
+
+      $('prefBack').innerHTML = '设置' + icon('right', 16);
+
+      $('prefSearch').addEventListener('input', renderPrefList);
+      $('prefContents').addEventListener('change', ({ target }) => {
+        const { name, value, type } = target;
+        if (name === 'mode') setView(value);
+        else {
+          prefs[name] =
+            type === 'checkbox' ? target.checked : name === 'defaultModel' ? Number(value) : value;
+          if (prefPage === 'appearance') {
+            applyAppearance();
+          }
+          if (name === 'steps') {
+            for (const p of people) delete p.logOpen;
+            transcript();
+          }
+          if (name === 'nightReading') applyAppearance();
+          if (name === 'previews') roster();
+          if (['sendKey', 'defaultModel'].includes(name)) compose();
+        }
+        if (
+          ['sendKey', 'reminders', 'showDetails', 'defaultModel', 'mode', 'confirmAttachments'].includes(name)
+        )
+          renderPrefPage(true);
+      });
+      function newFriend() {
+        pickArt = 'yu';
+        modal(
+          '添加本机好友',
+          `<p>在这台 Windows 电脑上新建一位助手。新好友有自己的私聊、记忆和工作区。</p><div class="choice">${['yu', 'lin', 'bai', 'chen', 'ya', 'cat'].map((art, i) => action('portrait', avatar(art, 40), i === 0 ? 'chosen' : '', '头像 ' + (i + 1), art)).join('')}</div><label class="field">好友名字<input id="nickname" maxlength="16" autocomplete="off" placeholder="想怎么称呼这位新朋友？"></label><small id="nameHint" class="offline"></small><div class="row actions">${action('dismiss', '取消', 'button')}${action('confirm-create', '创建并聊天', 'button primary')}</div>`,
+        );
+        $('nickname').focus();
+      }
+      function addFriend() {
+        const name = $('nickname').value.trim();
+        if (!name) {
+          $('nameHint').textContent = '先给好友取个名字吧。';
+          $('nickname').focus();
+          return;
+        }
+        const person = {
+          id: 'new' + people.length,
+          name,
+          art: pickArt,
+          home: 'win',
+          doc: '',
+          time: '刚刚',
+          job: '',
+          answer: '',
+          stage: 'done',
+          model: null,
+          pinned: false,
+          draft: '',
+          messages: [],
+          tab: 'doc',
+          file: '',
+          attach: '',
+          scroll: 0,
+          workTop: 0,
+        };
+        people.unshift(person);
+        closeModal();
+        section = 'chat';
+        selectPerson(person.id);
+        setView('chat');
+        $('text').focus();
+      }
+
+      function minimize(toTray = false) {
+        clearTimeout(toastTimer);
+        $('toast').classList.remove('show');
+        remember();
+        $('app').hidden = true;
+        $('taskApps').querySelector('.running').classList.add('minimized');
+        $('tray').hidden = false;
+        $('tray').innerHTML =
+          (toTray ? reminder() : '') + action('restore', icon('restore', 15) + '重新打开 Dalapp', 'button');
+      }
+      function showTray() {
+        minimize(true);
+      }
+      function restore() {
+        $('app').hidden = false;
+        $('tray').hidden = true;
+        $('taskApps').querySelector('.running').classList.remove('minimized');
+        if (!inSettings()) restoreConversation();
+      }
+      function chooseModels() {
+        const p = current;
+        const name = h(p.name);
+        if (isAway()) {
+          modal(
+            '聊天模型',
+            `<p>${devices[p.home][1]}未连接，暂时不能为${name}换模型。</p><div class="row actions">${action('dismiss', '取消', 'button')}${action('connect', '重新连接', 'button primary', '', p.home)}</div>`,
+          );
+          return;
+        }
+        const option = (label, value, glyph, desc = '') =>
+          action(
+            'model',
+            icon(glyph) +
+              `<span class="fill">${label}${desc ? `<small>${desc}</small>` : ''}</span>` +
+              (p.model === value ? icon('check') : ''),
+            'menuRow ' + (p.model === value ? 'active' : ''),
+            '',
+            value ?? 'follow',
+          );
+        const follow = p.home === 'win' ? option('跟随本机默认', null, 'pc', models[prefs.defaultModel]) : '';
+        modal(
+          '聊天模型',
+          `<p>只为${name}选择，不改变其他好友或本机默认值。</p><div class="sep"></div>${follow}${models.map((label, i) => option(label, i, 'spark')).join('')}<div class="sep"></div>` +
+            (p.home === 'win'
+              ? menu('settings', 'settings', '管理本机默认模型', 'models')
+              : `<p>只显示${devices[p.home][1]}可用的示例模型。</p>`),
+        );
+      }
+      function attachmentPicker() {
+        modal(
+          '添加示例附件',
+          `<p>样稿只使用当前私聊里的示例，不读取电脑文件。</p><div class="sep"></div>${current.doc ? (current.id === 'lin' ? chip('source', '只读', 'entry') : '') + chip(current.doc, labelOf(current.doc), 'entry') : '<p>还没有示例附件。找小林试试出杯记录吧。</p>' + menu('select', 'chat', '找小林', 'lin')}`,
+        );
+        for (const btn of $('dialogBody').querySelectorAll('[data-do="file"]')) btn.dataset.do = 'pick';
+      }
+      function reset() {
+        modal(
+          '重置交互样稿？',
+          `<p>清除本页的设置、新对话和新好友，恢复到小林等你确认周报的场景。已下载的副本不受影响。</p><div class="row actions">${action('dismiss', '取消', 'button')}${action('restart', '重置样稿', 'button primary')}</div>`,
+        );
+      }
+      function restart() {
+        $('app').classList.add('maximized');
+        titleBar();
+        $('app').style.removeProperty('translate');
+        prefs = defaults();
+        applyAppearance();
+        prefPage = 'appearance';
+        people = seed();
+        current = people[0];
+        offline.clear();
+        section = 'chat';
+        mode = 'chat';
+        hideList();
+        $('desk').style.removeProperty('--pane');
+        $('roster').scrollTop = 0;
+        paint();
+        notify('已恢复示例对话');
+      }
+      function connect(id, online) {
+        remember();
+        if (online) offline.delete(id);
+        else offline.add(id);
+        hideList();
+        paint();
+        notify(devices[id][1] + (online ? '已重新连接，没有重发操作' : '已模拟断开'));
+      }
+      const actions = {
+        demo: instructions,
+        settings: showSettings,
+        me: myProfile,
+        pin: () => {
+          current.pinned = !current.pinned;
+          roster();
+          notify(current.pinned ? '已置顶到消息列表' : '已取消置顶');
+        },
+        reading: () => {
+          prefs.nightReading = !prefs.nightReading;
+          applyAppearance();
+        },
+        start: () => launchMenu($('launch').hidden),
+        'task-app': () => ($('app').hidden ? restore() : minimize()),
+        'find-shortcut': () => chooseSection('chat', true),
+        'files-shortcut': () => openTab('files'),
+        minimize: () => minimize(),
+        maximize,
+        'pref-page': selectPrefPage,
+        'pref-back': () => {
+          $('prefs').dataset.level = 'list';
+          $('prefList').querySelector('[aria-current]')?.focus();
+        },
+        'close-prefs': closeSettings,
+        'clear-prefs-search': () => {
+          $('prefSearch').value = '';
+          renderPrefList();
+          $('prefSearch').focus();
+        },
+        'reset-pane': () => {
+          $('desk').style.removeProperty('--pane');
+          renderPrefPage(true);
+        },
+        'review-request': (id) => {
+          section = 'chat';
+          selectPerson(id);
+          actions.review();
+        },
+        reset,
+        restart,
+
+        mode: setView,
+        section: chooseSection,
+        select: selectPerson,
+        list: () => (drawer ? hideList() : chooseSection('chat')),
+        'end-search': () => endSearch(),
+        'hide-list': hideList,
+        dismiss: closeModal,
+        profile: () => profile(),
+        access: () => profile(true),
+        device: showDevice,
+        disconnect: (id) => connect(id, false),
+        connect: (id) => connect(id, true),
+        more: () =>
+          modal(
+            '对话选项',
+            menu('profile', 'people', '好友资料') +
+              menu('access', 'shield', '权限与工作位置') +
+              menu('tab', 'folder', '对话文件', 'files') +
+              menu('models', 'model', '为这位好友选择模型') +
+              menu('section', 'tasks', '查看所有任务', 'tasks') +
+              menu('settings', 'settings', '桌面设置') +
+              menu('tray', 'min', '收起到托盘'),
+          ),
+        usage: showUsage,
+        models: chooseModels,
+        model: (id) => {
+          if (isAway()) return;
+          current.model = id === 'follow' ? null : Number(id);
+          compose();
+          notify(
+            current.name + (current.model == null ? '已跟随本机默认模型' : '将使用 ' + modelOf(current)),
+          );
+        },
+        tab: (key) => openTab(key),
+        file: (id) => openTab('doc', id),
+        review: () => {
+          if (innerWidth <= 850) setView('chat');
+          $('feed').scrollTop = 0;
+          const approval = $('messages').querySelector('.approval');
+          (approval || $('text')).focus({ preventScroll: true });
+        },
+        trace: () => {
+          current.logOpen = !(current.logOpen ?? prefs.steps);
+          transcript('keep');
+        },
+        approve: () => decision('saved'),
+        decline: () => decision('declined'),
+        request: reopen,
+        download: exportReport,
+        attach: attachmentPicker,
+        pick: (id) => {
+          current.attach = id;
+          compose();
+          $('text').focus();
+        },
+        remove: () => {
+          current.attach = '';
+          compose();
+        },
+        send: () => send(),
+        'confirm-send': () => send(true),
+        create: newFriend,
+        'confirm-create': addFriend,
+        portrait: (id) => {
+          pickArt = id;
+          for (const item of document.querySelectorAll('.choice button'))
+            item.classList.toggle('chosen', item.dataset.id === id);
+        },
+        tray: showTray,
+        restore,
+        quit: () =>
+          prefs.close === 'tray'
+            ? showTray()
+            : modal(
+                '关闭窗口？',
+                `<p>收起后，住在这台电脑上的助手仍可继续工作。待审批的操作会等你回来。</p><div class="row actions">${action('dismiss', '取消', 'button')}${action('tray', '收起到托盘', 'button primary')}</div>`,
+              ),
+      };
+      document.addEventListener('click', (event) => {
+        const btn = event.target.closest('button[data-do]');
+        if (!btn || btn.disabled) return;
+        const { do: cmd, id } = btn.dataset;
+        if ($('dialog').open && !['portrait', 'confirm-create'].includes(cmd)) closeModal();
+        if (cmd !== 'start' && !$('launch').hidden) launchMenu(false);
+        if (
+          $('app').hidden &&
+          [
+            'select',
+            'review-request',
+            'settings',
+            'section',
+            'create',
+            'restart',
+            'find-shortcut',
+            'files-shortcut',
+          ].includes(cmd)
+        )
+          restore();
+        if (
+          inSettings() &&
+          [
+            'select',
+            'create',
+            'restart',
+            'review-request',
+            'section',
+            'find-shortcut',
+            'files-shortcut',
+          ].includes(cmd)
+        )
+          closeSettings();
+        actions[cmd](id);
+      });
+      document.addEventListener('pointerdown', (e) => {
+        if (!$('launch').hidden && !e.target.closest('#launch,[data-do="start"]')) launchMenu(false);
+      });
+      $('dialog').addEventListener('click', (e) => {
+        const panel = $('dialog');
+        if (e.target !== panel) return;
+        const box = panel.getBoundingClientRect();
+        if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)
+          panel.close();
+      });
+      $('compose').addEventListener('click', ({ target }) => {
+        if (target.matches('.editor, .composerBar')) $('text').focus();
+      });
+      $('text').addEventListener('input', (e) => {
+        current.draft = e.target.value;
+        updateSend();
+        roster();
+      });
+      $('finder').addEventListener('input', roster);
+      document.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (!$('launch').hidden) {
+          if (e.key === 'Escape') {
+            launchMenu(false);
+            $('taskApps').querySelector('[data-do="start"]').focus();
+          }
+          return;
+        }
+        if ($('app').hidden) return;
+        if ($('dialog').open) {
+          if (e.key === 'Enter' && e.target.id === 'nickname') addFriend();
+          return;
+        }
+        if (inSettings()) {
+          if (e.key === 'Enter' && e.target === $('prefSearch')) {
+            e.preventDefault();
+            $('prefList').querySelector('.prefLink')?.click();
+          }
+          if (e.key === 'Escape' || (e.altKey && e.key === 'ArrowLeft')) {
+            e.preventDefault();
+            if ($('prefSearch').value) {
+              $('prefSearch').value = '';
+              renderPrefList();
+            } else if (innerWidth <= 760 && $('prefs').dataset.level === 'page') actions['pref-back']();
+            else closeSettings();
+          }
+          if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+            e.preventDefault();
+            if (innerWidth <= 760) actions['pref-back']();
+            $('prefSearch').focus();
+          }
+          return;
+        }
+        if (e.ctrlKey && e.key === ',') {
+          e.preventDefault();
+          showSettings();
+          return;
+        }
+        if (e.key === 'Escape') {
+          if ($('finder').value) {
+            actions['end-search']();
+            return;
+          }
+          hideList();
+          return;
+        }
+        if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          chooseSection('chat', true);
+        }
+        if (e.altKey && ['1', '2', '3'].includes(e.key)) {
+          e.preventDefault();
+          setView(views[Number(e.key) - 1][0]);
+        }
+        if (e.key === 'Enter' && !e.shiftKey) {
+          if (e.target.id === 'text' && (prefs.sendKey === 'enter' || e.ctrlKey)) {
+            e.preventDefault();
+            send();
+          }
+          if (e.target.id === 'finder') $('roster').querySelector('button')?.click();
+        }
+      });
+      function resizePane(x) {
+        const { width } = $('desk').getBoundingClientRect();
+        const w = Math.round(Math.max(342, Math.min(x, width - 385)));
+        $('desk').style.setProperty('--pane', (w / width) * 100 + '%');
+        $('splitter').setAttribute('aria-valuenow', Math.round((w / width) * 100));
+      }
+      const split = $('splitter');
+      split.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        drag = true;
+        split.setPointerCapture(e.pointerId);
+        document.body.classList.add('dragging');
+      });
+      split.addEventListener('pointermove', (e) => {
+        if (drag) resizePane($('desk').getBoundingClientRect().right - e.clientX);
+      });
+      split.addEventListener('lostpointercapture', () => {
+        drag = false;
+        document.body.classList.remove('dragging');
+      });
+      split.addEventListener('dblclick', () => $('desk').style.removeProperty('--pane'));
+      split.addEventListener('keydown', (e) => {
+        if (['ArrowLeft', 'ArrowRight'].includes(e.key)) {
+          e.preventDefault();
+          resizePane($('work').clientWidth + (e.key === 'ArrowLeft' ? 24 : -24));
+        }
+      });
+      desktopControls();
+      titleBar();
+      initToolbars();
+      window.addEventListener('resize', () => {
+        $('app').style.removeProperty('translate');
+        if (innerWidth <= 850 && mode === 'split') setView('chat');
+        if (drawer && !needsDrawer()) hideList();
+        renderLayout();
+        if ($('desk').style.getPropertyValue('--pane') && $('work').offsetWidth)
+          resizePane($('work').offsetWidth);
+        if (mode !== 'chat' && $('workScroll')?.offsetHeight) current.workTop = $('workScroll').scrollTop;
+        if (inSettings() && ['workspace', 'chat'].includes(prefPage)) renderPrefPage(true);
+        artifact();
+      });
+      $('dismiss').innerHTML = icon('close');
+      applyAppearance();
+      paint();
+      $('app').classList.add('ready');
+    </script>
+  </body>
+</html>

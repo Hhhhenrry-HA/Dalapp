@@ -1,5 +1,6 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ActiveToolCalls
 import com.henry.dalapp.designsystem.R as DesignR
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,6 +41,10 @@ import com.henry.dalapp.agent.AssistantWork
 import com.henry.dalapp.agent.DelegationBlock
 import com.henry.dalapp.agent.DelegationTarget
 import com.henry.dalapp.host.HostedId
+import com.henry.dalapp.host.HostReply
+import com.henry.dalapp.storage.PhoneQuestion
+import com.henry.dalapp.storage.PhoneTurns
+import kotlinx.coroutines.CompletableDeferred
 import com.henry.dalapp.agent.ApprovalRequester
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.ContextCompactor
@@ -81,7 +86,6 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.henry.dalapp.agent.WebToolsClient
 import com.henry.dalapp.env.EnvironmentStatus
-import com.henry.dalapp.env.AssistantToolWorkspace
 import com.henry.dalapp.env.assembleAssistantTools
 import com.henry.dalapp.session.ChatSession
 import com.henry.dalapp.session.resolvePreset
@@ -629,8 +633,8 @@ class LocalChat(
         }
     }
 
-    fun resolveApproval(owner: String, request: PendingApproval, approved: Boolean) {
-        runs.value[owner]?.resolveApproval(request, approved)
+    fun resolveApproval(owner: String, request: PendingApproval, approved: Boolean, note: String = "") {
+        runs.value[owner]?.resolveApproval(request, approved, note)
     }
 
     fun clearError() {
@@ -675,10 +679,27 @@ class LocalChat(
         return saved.await()
     }
 
+    val phoneTurns: PhoneTurns = LocalPhoneTurns(runs, ::phoneQuestion)
+
+    /** Off-screen submission never changes the visible selection, sends editor attachments, or
+     * clears a phone draft. Only the job owning the existing generation slot can acknowledge it. */
+    private suspend fun phoneQuestion(incoming: PhoneQuestion): HostReply {
+        val owner = incoming.owner.id
+        if (restored.value != true || busy(owner)) return HostReply(false, "BUSY")
+        val receipt = CompletableDeferred<HostReply>()
+        val job = sendQuestion(ChatDraft(owner), incoming.message, phone = PhoneSubmission(incoming, receipt))
+            ?: return HostReply(false, "BUSY")
+        job.invokeOnCompletion { receipt.complete(HostReply(false, "NOT_SAVED")) }
+        return receipt.await()
+    }
+
+    private class PhoneSubmission(val question: PhoneQuestion, val receipt: CompletableDeferred<HostReply>)
+
     private fun sendQuestion(draft: ChatDraft, question: AgentMessage,
-                             quick: kotlinx.coroutines.CompletableDeferred<Boolean>? = null,
-                             stillAuthorized: () -> Boolean = { true }): Job? {
-        return submit(draft, question.content.ifBlank { question.attachments.first().name }, sendingDraft = quick == null) { state, preset, run, env, prelude ->
+                             quick: CompletableDeferred<Boolean>? = null,
+                             stillAuthorized: () -> Boolean = { true }, phone: PhoneSubmission? = null): Job? {
+        return submit(draft, question.content.ifBlank { question.attachments.first().name },
+            sendingDraft = quick == null && phone == null, phone = phone) { state, preset, run, env, prelude ->
             val owner = checkNotNull(draft.owner)
             fun validateQuickAuthorization() {
                 if (quick != null && (owner != activeConvId.value || !stillAuthorized())) throw SelectionChanged()
@@ -694,7 +715,14 @@ class LocalChat(
             validateBeforeSend(state, owner)
             validateQuickAuthorization()
             val checkpoint = marker?.let { DalappRepository.PendingSummary(it, history) }
-            if (quick == null) {
+            if (phone != null) {
+                withContext(NonCancellable) {
+                    val result = phone.question.commit(enriched, history.lastOrNull()?.id, checkpoint)
+                    phone.receipt.complete(result)
+                    if (!result.ok) throw SelectionChanged()
+                    owner
+                }
+            } else if (quick == null) {
                 withContext(NonCancellable) {
                     repo.saveQuestion(owner, enriched, preset.id, checkpoint).also { draft.saved() }
                 }
@@ -749,9 +777,15 @@ class LocalChat(
         topic: String,
         sendingDraft: Boolean = false,
         replacement: RepeatRequest? = null,
+        phone: PhoneSubmission? = null,
         persist: suspend (ChatUiState, ModelPreset, CompactionRun, AssistantWorkspaces, List<AgentMessage>) -> String,
     ): Job? {
-        val state = currentState() ?: return null
+        val state = phone?.question?.let { incoming ->
+            ChatUiState(settings = incoming.settings, currentConversation = incoming.owner,
+                activePreset = incoming.preset, providerProfiles = incoming.profiles,
+                activeReasoningLevel = incoming.owner.reasoningLevel, activeApprovalMode = incoming.owner.approvalMode,
+                workspaceStatus = repo.workspaceStatusFor(incoming.owner))
+        } ?: currentState() ?: return null
         val owner = state.currentConversation?.takeIf { it.isAssistant }?.id ?: return null
         if (owner != draft.owner || draft.saving || draft.imports != 0) return null
         if (busy(owner)) {
@@ -776,14 +810,15 @@ class LocalChat(
             return null
         }
         if (sendingDraft) removals.commitAttachments(draft)
-        if (replacement == null) {
+        if (replacement == null && phone == null) {
             readingPositions.openLatest = owner
         }
-        val turn = ChatRun(owner, topic)
+        // A regeneration is a candidate version, not a published new reply in the original chat.
+        val turn = ChatRun(owner, topic, ordinary = replacement == null, origin = phone?.question?.origin)
         register(turn)
         draft.saving = true
         draft.error = null
-        messages.error.value = null
+        if (phone == null) messages.error.value = null
         return scope.launch {
             turn.job = currentCoroutineContext().job
             var enteredHost = false
@@ -798,11 +833,17 @@ class LocalChat(
                             draft.error = "审批设置已更改，请核对后再发送。"
                             return@run
                         }
+                        if (phone != null) {
+                            val access = phone.question.checkAccess()
+                            if (!access.ok) { phone.receipt.complete(access); return@run }
+                            if (repo.getConversation(owner) != phone.question.owner) throw SelectionChanged()
+                        }
                         val run = compressionRun(state, preset, turn)
                         val delivery = state.settings.deliverResponse
                         val prelude = if (replacement?.resume == true) emptyList() else nextPrelude(owner).forRequest(delivery, preset)
                         val id = persist(state, preset, run, env, prelude)
                         check(id == owner)
+                        turn.committed.value = true
                         val continuation = replacement?.takeIf { it.resume }?.let {
                             repo.beginReplyContinuation(id, it.question, it.tail, it.versionId, it.versionTail) ?: throw StaleReply()
                         }
@@ -997,7 +1038,7 @@ class LocalChat(
             entry = entry,
             taskReport = turn?.scheduled?.report,
             preset = preset,
-            workspace = AssistantToolWorkspace.Routed(env.tools),
+            workspace = env.tools,
             memory = persona.memory.files,
             shared = repo.sharedMemory.files,
             images = snapshots,
@@ -1539,23 +1580,25 @@ class LocalChat(
                     baseHistory
                 }
                 val approver = object : ApprovalRequester {
-                    override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = ask(call, null)
+                    override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = ask(call, null).approved
                     override suspend fun requestPreparedApproval(call: ToolCall, tool: ToolDefinition, preview: JsonObject) =
+                        ask(call, preview).approved
+                    override suspend fun requestDecision(call: ToolCall, tool: ToolDefinition, preview: JsonObject?) =
                         ask(call, preview)
 
-                    private suspend fun ask(call: ToolCall, preview: JsonObject?): Boolean {
+                    private suspend fun ask(call: ToolCall, preview: JsonObject?): com.henry.dalapp.agent.ApprovalDecision {
                         return try {
                             scheduled?.let { repo.taskStore.approval(it.runId, true) }
                             turn.delegation?.let { repo.delegations.approval(it.id, true) }
                             if (scheduled == null) host.update(GenerationProgress(turn.id, GenerationPhase.APPROVAL))
-                            val approved = try {
+                            val decision = try {
                                 turn.awaitApproval(call, preview, alerts)
                             } finally {
                                 if (scheduled == null) host.update(GenerationProgress(turn.id, GenerationPhase.GENERATING))
                             }
                             scheduled?.let { repo.taskStore.approval(it.runId, false) }
                             turn.delegation?.let { repo.delegations.approval(it.id, false) }
-                            approved
+                            decision
                         } catch (e: CancellationException) {
                             // The prepared operation never ran when the user stopped at the approval card.
                             runningTools.value = null

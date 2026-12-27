@@ -1,5 +1,9 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ActiveToolCalls
+import com.henry.dalapp.host.ToolTimeline
+import com.henry.dalapp.host.ToolStep
+import com.henry.dalapp.host.ToolActivity
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.AttachmentKind
 import com.henry.dalapp.agent.MessageAttachment
@@ -14,6 +18,8 @@ import com.henry.dalapp.host.HostRequest
 import com.henry.dalapp.host.HostRun
 import com.henry.dalapp.host.HostToolActivity
 import com.henry.dalapp.host.HostWire
+import com.henry.dalapp.host.HostedChatPages
+import com.henry.dalapp.host.HostedMessage
 import org.junit.Assert.*
 import org.junit.Test
 

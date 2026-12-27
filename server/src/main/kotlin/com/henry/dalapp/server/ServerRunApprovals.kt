@@ -1,5 +1,6 @@
 package com.henry.dalapp.server
 
+import com.henry.dalapp.agent.ApprovalDecision
 import com.henry.dalapp.agent.ApprovalRequester
 import com.henry.dalapp.agent.ExpressionProblem
 import com.henry.dalapp.agent.GroupMember
@@ -23,16 +24,20 @@ internal class ServerRunApprovals(
     private val roster: List<GroupMember>?,
     private val ownerAddressed: Boolean,
     private val currentRoster: (List<GroupMember>) -> Boolean,
-    private val ask: suspend (ServerRunApprovals, ToolCall, String) -> Boolean,
+    private val ask: suspend (ServerRunApprovals, ToolCall, String) -> ApprovalDecision,
 ) : ApprovalRequester, GuestPortraits {
     // Published before the pending decision is completed. Subsequent access is on the waiting run.
     private var prepared: List<GroupMember>? = null
     private var approved: List<GroupMember> = emptyList()
     private var guestInputs = mutableMapOf<GroupMember, PortraitSubject>()
 
-    override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = ask(this, call, "")
+    override suspend fun requestApproval(call: ToolCall, tool: ToolDefinition) = requestDecision(call, tool, null).approved
 
-    override suspend fun requestPreparedApproval(call: ToolCall, tool: ToolDefinition, preview: JsonObject): Boolean {
+    override suspend fun requestPreparedApproval(call: ToolCall, tool: ToolDefinition, preview: JsonObject) =
+        requestDecision(call, tool, preview).approved
+
+    override suspend fun requestDecision(call: ToolCall, tool: ToolDefinition, preview: JsonObject?): ApprovalDecision {
+        if (preview == null) return ask(this, call, "")
         prepared = if (call.name == SEND_EXPRESSION && roster != null) {
             preparedGroupSubjects(preview, speaker, roster) ?: throw ExpressionProblem(ExpressionProblem.PORTRAIT)
         } else null

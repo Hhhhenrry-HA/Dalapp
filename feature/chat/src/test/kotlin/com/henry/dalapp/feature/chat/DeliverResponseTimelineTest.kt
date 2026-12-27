@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.host.ToolTimeline
+import com.henry.dalapp.host.ActiveToolCalls
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.DeliverResponseProtocol
 import com.henry.dalapp.agent.MessageRole

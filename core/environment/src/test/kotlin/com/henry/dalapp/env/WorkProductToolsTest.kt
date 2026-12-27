@@ -18,9 +18,9 @@ class WorkProductToolsTest {
         role = MessageRole.TOOL, toolName = name, toolStatus = status, content = contentJson,
     )
     private fun tools(home: WorkspacePort, attachments: TurnAttachmentTool? = null) = assembleAssistantTools(
-        ModelPreset(name = "agent"), AssistantToolWorkspace.Routed(TurnWorkspaces(home, "remote", listOf(
+        ModelPreset(name = "agent"), TurnWorkspaces(home, "remote", listOf(
             RemoteTarget("remote", "server") { error("Never open SSH for home files") },
-        ))), turnAttachmentTool = attachments, entry = AssistantEntry.Private,
+        )), turnAttachmentTool = attachments, entry = AssistantEntry.Private,
     )
     private suspend fun ToolRegistry.call(name: String, json: String) = checkNotNull(find(name)).execute(args(json))
 
@@ -108,7 +108,7 @@ class WorkProductToolsTest {
         val question = GroupEvent(text = "Edit", mentions = listOf(member.id))
         val group = GroupTurn(GroupInput(GroupThread("group", listOf(profile, question)), member.id, question.id))
         val registry = assembleAssistantTools(ModelPreset(name = "agent"),
-            AssistantToolWorkspace.Routed(TurnWorkspaces(LocalDirectoryWorkspace(root), null, emptyList())),
+            TurnWorkspaces(LocalDirectoryWorkspace(root), null, emptyList()),
             entry = AssistantEntry.Group(group), groupFile = GroupFileSnapshot { name, mime, bytes ->
                 val file = saved.resolve(name).apply { writeBytes(bytes) }
                 MessageAttachment(name = name, mimeType = mime, localPath = file.path, sizeBytes = file.length())
@@ -140,11 +140,27 @@ class WorkProductToolsTest {
         assertArrayEquals(original, File(published.localPath).readBytes())
     }
 
+    @Test fun hostedProductRequiresTheHostsSingleLinkCheck() = runTest {
+        val root = temporary.newFolder()
+        root.resolve("report.txt").writeText("week 1")
+        val status = EnvironmentStatus(LOCAL_WORKSPACE_ID, "server", EnvironmentKind.SERVER_WORKSPACE, root.path, true)
+        suspend fun publish(single: Boolean): AgentMessage {
+            val home = LocalDirectoryWorkspace(root, status, WorkspaceFileLinks { single })
+            val registry = assembleAssistantTools(ModelPreset(name = "server"), TurnWorkspaces(home, LOCAL_WORKSPACE_ID, emptyList()),
+                entry = AssistantEntry.Private)
+            return registry.call(ToolNames.PRESENT, """{"path":"report.txt"}""").receipt(ToolNames.PRESENT)
+        }
+        assertEquals(listOf("report.txt"), serverWorkspaceOutputs(publish(true)))
+        val rejected = publish(false)
+        assertEquals(ToolOutcomeStatus.FAILED, rejected.toolStatus)
+        assertTrue(serverWorkspaceOutputs(rejected).isEmpty())
+    }
+
     @Test fun scriptsMayPublishExistingServerFilesButNotOtherScopesOrLinks() = runTest {
         val root = temporary.newFolder()
         val home = LocalDirectoryWorkspace(root, EnvironmentStatus(LOCAL_WORKSPACE_ID, "server",
             EnvironmentKind.SERVER_WORKSPACE, root.path, true))
-        val registry = assembleAssistantTools(ModelPreset(name = "server"), AssistantToolWorkspace.FilesOnly(home), entry = AssistantEntry.Private)
+        val registry = assembleAssistantTools(ModelPreset(name = "server"), TurnWorkspaces(home, LOCAL_WORKSPACE_ID, emptyList()), entry = AssistantEntry.Private)
         root.resolve("data.bin").writeBytes(byteArrayOf(0, 1, 2))
         val receipt = registry.call(ToolNames.PRESENT, """{"path":"data.bin"}""").receipt(ToolNames.PRESENT)
         if ("unix" !in root.toPath().fileSystem.supportedFileAttributeViews()) {
@@ -227,7 +243,7 @@ class WorkProductToolsTest {
         val image = MessageAttachment("img1", "slide-1-layout.png", "image/png", "local", sizeBytes = 4)
         val registry = assembleAssistantTools(
             ModelPreset(name = "vision", supportsVision = true),
-            AssistantToolWorkspace.FilesOnly(home), entry = AssistantEntry.Private,
+            TurnWorkspaces(home, LOCAL_WORKSPACE_ID, emptyList()), entry = AssistantEntry.Private,
             preview = SlidePreview { SlideSketch(image, listOf("possible_overflow:2", "possible_overflow:2")) },
         )
         val result = registry.call(ToolNames.READ_OFFICE, """{"path":"deck.pptx","page":1,"preview":true}""")

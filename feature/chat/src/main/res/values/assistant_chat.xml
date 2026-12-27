@@ -23,6 +23,7 @@
     <string name="chat_delegation_source">%1$s 发起的委托 · %2$s</string>
     <string name="chat_delegation_phone">本机</string>
     <string name="chat_delegation_server">本服务器</string>
+    <string name="chat_delegation_host">另一台主机</string>
     <string name="chat_message_actions">消息操作</string>
     <string name="chat_search_delegated">好友委托 · %1$s</string>
     <string name="chat_search_self">我 · %1$s</string>

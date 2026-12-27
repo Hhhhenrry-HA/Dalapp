@@ -30,6 +30,7 @@ import com.henry.dalapp.agent.McpServerConfig
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.SkillDocument
 import com.henry.dalapp.host.HostAssistant
+import com.henry.dalapp.host.HostProject
 import com.henry.dalapp.host.HOST_COMPACTION_POLICY
 import com.henry.dalapp.host.HostCompaction
 import com.henry.dalapp.agent.ModelPreset
@@ -53,7 +54,10 @@ private const val MODEL_VAULT_SCHEMA = 6
 private const val EXTENDED_VAULT_SCHEMA = 7
 private const val GENERATED_MEDIA_SCHEMA = 8
 private const val GROUP_REPLICA_SCHEMA = 9
-private const val SCHEMA = 10
+private const val PORTRAIT_SCHEMA = 10
+private const val CLIENT_SCHEMA = 11
+private const val CLIENT_LOGIN_SCHEMA = 12
+private const val SCHEMA = 13
 private const val GROUP_COMPACTION_ANCHOR = "group-compaction-anchor:"
 internal const val GLOBAL_POLICY = "global"
 private fun isVaultRecord(kind: String) = kind == "sync" || kind == "mcp" || kind == "service" || kind == HOST_COMPACTION_POLICY
@@ -107,7 +111,7 @@ internal fun serverLock(root: Path): Path = root.resolve("server.lock").also { f
 }
 
 /** A single writer under the daemon's process lock. No SQL transaction spans a model, SSH or approval wait. */
-internal class ServerStore(root: Path) : AutoCloseable {
+internal class ServerStore(val root: Path) : AutoCloseable {
     val files = AssistantFiles(root)
     val uploads = ServerUploads(root.resolve("incoming-upload"))
     private val file = privateDirectory(root).resolve("server.sqlite")
@@ -127,10 +131,14 @@ internal class ServerStore(root: Path) : AutoCloseable {
         } else {
             check(Files.isRegularFile(file, NOFOLLOW_LINKS) && Files.size(file) > 0 &&
                 Files.notExists(root.resolve("config.json"), NOFOLLOW_LINKS)) { "Unsupported server storage" }
+            serverPlatform.storage.checkDatabaseFile(file)
         }
         for (suffix in listOf("-wal", "-shm", "-journal")) {
             val sidecar = root.resolve("${file.fileName}$suffix")
-            check(Files.notExists(sidecar, NOFOLLOW_LINKS) || Files.isRegularFile(sidecar, NOFOLLOW_LINKS))
+            if (!Files.notExists(sidecar, NOFOLLOW_LINKS)) {
+                check(Files.isRegularFile(sidecar, NOFOLLOW_LINKS))
+                serverPlatform.storage.checkDatabaseFile(sidecar)
+            }
         }
         db = DriverManager.getConnection(url)
         try {
@@ -140,7 +148,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
                     check(it in 3..SCHEMA) { "Unsupported server storage" }
                 }
             }
-            restrict(file, "rw-------")
+            serverPlatform.storage.restrictFile(file)
             check(db.query("PRAGMA journal_mode=WAL") { it.getString(1) }.single().equals("wal", ignoreCase = true))
             db.createStatement().use {
                 it.execute("PRAGMA foreign_keys=ON")
@@ -158,7 +166,10 @@ internal class ServerStore(root: Path) : AutoCloseable {
             if (schema < EXTENDED_VAULT_SCHEMA) migrateAdditionalSecrets()
             if (schema < GENERATED_MEDIA_SCHEMA) migrateGeneratedMedia()
             if (schema < GROUP_REPLICA_SCHEMA) migrateGroupReplica()
-            if (schema < SCHEMA) migratePortraits()
+            if (schema < PORTRAIT_SCHEMA) migratePortraits()
+            if (schema < CLIENT_SCHEMA) installClientRegistry()
+            if (schema < CLIENT_LOGIN_SCHEMA) reserveClientLogins()
+            if (schema < SCHEMA) installProjects()
             transaction { installHistoryStorage() }
             // Make the pre-upgrade WAL inaccessible even if the prior process died after the migration commit.
             check(db.query("PRAGMA wal_checkpoint(TRUNCATE)") { it.getInt(1) }.single() == 0) { "Server checkpoint unavailable" }
@@ -246,8 +257,132 @@ internal class ServerStore(root: Path) : AutoCloseable {
 
     private fun migratePortraits() = transaction {
         installPortraitStorage()
-        createStatement().use { it.execute("PRAGMA user_version=$SCHEMA") }
+        createStatement().use { it.execute("PRAGMA user_version=$PORTRAIT_SCHEMA") }
     }
+
+    // The existing sealed device credential stays the sole management identity. Adding an
+    // independent client must never reset or duplicate that credential, including on upgrade.
+    private fun installClientRegistry() = transaction {
+        createStatement().use { sql ->
+            sql.execute("""CREATE TABLE client_grants(id TEXT PRIMARY KEY NOT NULL, key_hash TEXT NOT NULL UNIQUE,
+                record TEXT) WITHOUT ROWID""")
+            // Verify the original pairing before advancing its storage version. No claim or
+            // outstanding challenge survives this process. Runs keep only their originating id.
+            val token = query("SELECT token FROM device WHERE singleton=1") { it.getString(1) }.single()
+            if (token.isNotEmpty()) check(validUuid(vault.open(providerVaultAad("pair", serverId), token)))
+            sql.execute("""CREATE TABLE client_runs(owner TEXT NOT NULL, id TEXT NOT NULL,
+                client TEXT NOT NULL REFERENCES client_grants(id), PRIMARY KEY(owner,id),
+                FOREIGN KEY(owner,id) REFERENCES runs(owner,id) ON DELETE CASCADE) WITHOUT ROWID""")
+            sql.execute("PRAGMA user_version=$CLIENT_SCHEMA")
+        }
+    }
+
+    // Keep each revoked SSH login retired even if a later application uses a new signing key.
+    // Schema 11 LAN grants have no login. Do not rewrite their ciphertext or the management row.
+    private fun reserveClientLogins() = transaction {
+        createStatement().use { sql ->
+            sql.execute("ALTER TABLE client_grants ADD COLUMN login_hash TEXT")
+            sql.execute("CREATE UNIQUE INDEX client_login_key ON client_grants(login_hash) WHERE login_hash IS NOT NULL")
+        }
+        val records = query("SELECT id,record FROM client_grants WHERE record IS NOT NULL") { it.getString(1) to it.getString(2) }
+        for ((id, sealed) in records) {
+            val body = vault.open(providerVaultAad("client", serverId, id), sealed)
+            val record = HostWire.json.decodeFromString<com.henry.dalapp.host.RegisteredClient>(body)
+            check(record.grant.id == id)
+            val login = record.login ?: continue
+            change("UPDATE client_grants SET login_hash=? WHERE id=?", com.henry.dalapp.host.contentDigest(login.publicKey), id)
+        }
+        createStatement().use { it.execute("PRAGMA user_version=$CLIENT_LOGIN_SCHEMA") }
+    }
+
+    /**
+     * Folders stay where they are. A record names one, and each grant names one live assistant.
+     * tool_dirs: the record's ordered tool folders as a JSON string array, owned by the project row
+     * and deleted with it; the folders themselves are never touched. Commands read it when they start.
+     */
+    private fun installProjects() = transaction {
+        createStatement().use { sql ->
+            sql.execute("""CREATE TABLE projects(id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL,
+                path TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL CHECK(revision>0),
+                tool_dirs TEXT NOT NULL) WITHOUT ROWID""")
+            sql.execute("""CREATE TABLE project_grants(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                owner TEXT NOT NULL REFERENCES assistants(id), PRIMARY KEY(project,owner)) WITHOUT ROWID""")
+            sql.execute("CREATE INDEX project_grant_owner ON project_grants(owner)")
+            // Phone assistants are not rows here; the pairing authenticates them. Re-pairing is a reinstall.
+            sql.execute("""CREATE TABLE project_phone_grants(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                assistant TEXT NOT NULL, PRIMARY KEY(project,assistant)) WITHOUT ROWID""")
+            installFamilyLinks(sql)
+            sql.execute("PRAGMA user_version=$SCHEMA")
+        }
+    }
+
+    /**
+     * Family delegation links, in the same unshipped schema step as projects.
+     * family_links: issuer side, one sealed key record per link; removed with the link.
+     * remote_handoffs: issuer side, a dispatched handoff whose result is still outstanding; the row
+     * is deleted in the transaction that records the result on the receipt, or with its link/owner.
+     * link_runs: target side, the link that admitted a run; the idempotency key is (client, id).
+     */
+    private fun installFamilyLinks(sql: java.sql.Statement) {
+        sql.execute("CREATE TABLE family_links(id TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL) WITHOUT ROWID")
+        sql.execute("""CREATE TABLE remote_handoffs(owner TEXT NOT NULL, id TEXT NOT NULL,
+            link TEXT NOT NULL REFERENCES family_links(id), target TEXT NOT NULL, state TEXT NOT NULL,
+            PRIMARY KEY(owner,id)) WITHOUT ROWID""")
+        sql.execute("CREATE INDEX remote_handoff_link ON remote_handoffs(link)")
+        sql.execute("""CREATE TABLE link_runs(owner TEXT NOT NULL, id TEXT NOT NULL,
+            client TEXT NOT NULL REFERENCES client_grants(id), PRIMARY KEY(owner,id), UNIQUE(client,id),
+            FOREIGN KEY(owner,id) REFERENCES runs(owner,id) ON DELETE CASCADE) WITHOUT ROWID""")
+    }
+
+    @Synchronized fun projects(): List<HostProject> {
+        val grants = db.query("SELECT project,owner FROM project_grants ORDER BY owner") { it.getString(1) to it.getString(2) }
+            .groupBy({ it.first }, { it.second })
+        val phone = db.query("SELECT project,assistant FROM project_phone_grants ORDER BY assistant") { it.getString(1) to it.getString(2) }
+            .groupBy({ it.first }, { it.second })
+        return db.query("SELECT id,name,path,revision,tool_dirs FROM projects ORDER BY name,id") { row ->
+            val id = row.getString(1)
+            HostProject(id, row.getString(2), row.getString(3), grants[id].orEmpty(), phone[id].orEmpty(), row.getLong(4),
+                HostWire.json.decodeFromString<List<String>>(row.getString(5)))
+        }
+    }
+
+    @Synchronized fun project(id: String): HostProject? = projects().singleOrNull { it.id == id }
+
+    /** Returns false if the record changed or disappeared since [expected] was read. */
+    fun saveProject(expected: HostProject?, next: HostProject): Boolean = writeHistory {
+        val live = query("SELECT id FROM assistants WHERE profile IS NOT NULL") { it.getString(1) }.toSet()
+        require(next.assistants.all { it in live })
+        val tools = HostWire.json.encodeToString<List<String>>(next.toolDirs)
+        if (expected == null) {
+            require(next.revision == 1L)
+            change("INSERT INTO projects VALUES (?,?,?,1,?)", next.id, next.name, next.path, tools)
+        } else {
+            require(next.id == expected.id && next.path == expected.path && next.revision == expected.revision + 1)
+            if (update("UPDATE projects SET name=?,revision=?,tool_dirs=? WHERE id=? AND revision=?",
+                    next.name, next.revision, tools, next.id, expected.revision) != 1) return@writeHistory false
+            update("DELETE FROM project_grants WHERE project=?", next.id)
+            update("DELETE FROM project_phone_grants WHERE project=?", next.id)
+        }
+        for (owner in next.assistants) change("INSERT INTO project_grants VALUES (?,?)", next.id, owner)
+        for (assistant in next.phoneAssistants) change("INSERT INTO project_phone_grants VALUES (?,?)", next.id, assistant)
+        true
+    }
+
+    fun removeProject(id: String, revision: Long): Boolean = writeHistory {
+        update("DELETE FROM projects WHERE id=? AND revision=?", id, revision) == 1
+    }
+
+    @Synchronized fun projectGranted(id: String, owner: String, path: String): Boolean = db.query(
+        "SELECT 1 FROM projects JOIN project_grants ON project=id WHERE id=? AND owner=? AND path=?", id, owner, path,
+    ) { true }.isNotEmpty()
+
+    /** The registered folder, only while [assistant] on the paired phone is granted it. */
+    @Synchronized fun phoneProjectPath(id: String, assistant: String): String? = db.query(
+        "SELECT path FROM projects JOIN project_phone_grants ON project=id WHERE id=? AND assistant=?", id, assistant,
+    ) { it.getString(1) }.singleOrNull()
+
+    fun clientRegistry() = ServerClientRegistry(this, vault, serverId)
+    fun familyLinkStore() = ServerFamilyLinkStore(this, vault, serverId)
 
     private fun Connection.sealExisting(kind: String) {
         val rows = query("SELECT id,revision,payload FROM sharing WHERE kind=?", kind) {
@@ -352,11 +487,14 @@ internal class ServerStore(root: Path) : AutoCloseable {
             AND NOT EXISTS(SELECT 1 FROM runs WHERE owner=? AND active=1)""", id, id)
         update("DELETE FROM friend_portrait WHERE owner=?", id)
         update("DELETE FROM tasks WHERE owner=?", id)
+        update("DELETE FROM remote_handoffs WHERE owner=?", id)
         update("DELETE FROM messages WHERE owner=?", id)
         ServerGroupReplica.revokeAll(this, com.henry.dalapp.host.HostedId(serverId, id))
         update("DELETE FROM group_work WHERE owner=?", id)
         update("DELETE FROM chat_history_operation WHERE owner=?", id)
         update("DELETE FROM chat_history_epoch WHERE owner=?", id)
+        update("UPDATE projects SET revision=revision+1 WHERE id IN (SELECT project FROM project_grants WHERE owner=?)", id)
+        update("DELETE FROM project_grants WHERE owner=?", id)
     }
 
     @Synchronized fun activeRuns() = db.query("SELECT owner,state FROM runs WHERE active=1") {
@@ -379,15 +517,32 @@ internal class ServerStore(root: Path) : AutoCloseable {
         "SELECT body FROM messages WHERE owner=? AND id=? AND journal=?", owner, id, journal,
     ) { HostWire.json.decodeFromString<AgentMessage>(it.getString(1)) }.singleOrNull()
 
+    @Synchronized fun runClient(owner: String, id: String): String? = db.query(
+        "SELECT client FROM client_runs WHERE owner=? AND id=?", owner, id,
+    ) { it.getString(1) }.singleOrNull()
+
+    /** Target side: the delegation link that admitted this run, if any. */
+    @Synchronized fun linkRunClient(owner: String, id: String): String? = db.query(
+        "SELECT client FROM link_runs WHERE owner=? AND id=?", owner, id,
+    ) { it.getString(1) }.singleOrNull()
+
+    /** Target side: a link's run id names one assistant's run on this host, never two. */
+    @Synchronized fun linkRunOwner(client: String, id: String): String? = db.query(
+        "SELECT owner FROM link_runs WHERE client=? AND id=?", client, id,
+    ) { it.getString(1) }.singleOrNull()
+
     fun begin(owner: String, question: AgentMessage, run: HostRun, task: HostTask? = null, sender: String? = null,
               incoming: List<HostAttachmentRef> = emptyList(), history: HistoryOperation? = null,
-              continuation: ReplyContinuation? = null) = transaction {
+              continuation: ReplyContinuation? = null, client: String? = null, linkClient: String? = null) = transaction {
         check(run.groupId.isEmpty() && (task?.id ?: "") == run.taskId)
         val source = question.delegationSource
         check(run.issuer == source?.assistantName.orEmpty())
         check(source == null || (task == null && source.delegationId == run.id))
         // Only a reserved peer has a return channel. Never create one from incoming metadata.
         check(sender == source?.takeIf { it.device == com.henry.dalapp.agent.DelegationDevice.SERVER }?.assistantId)
+        // Only an authenticated delegation link admits a HOST source, and it never carries files.
+        check((linkClient != null) == (source?.device == com.henry.dalapp.agent.DelegationDevice.HOST))
+        check(linkClient == null || client == null && incoming.isEmpty())
         if (task != null) {
             val due = checkNotNull(task.dueAt)
             check(run.startedAt >= due)
@@ -421,7 +576,16 @@ internal class ServerStore(root: Path) : AutoCloseable {
             append(owner, question, run.journal)
         }
         change("INSERT INTO runs VALUES (?,?,?,?,1,?)", owner, run.id, question.id, HostWire.json.encodeToString(run), sender)
-        if (history == null) commitIncoming(owner, run.id, question, incoming)
+        if (client != null) {
+            check(history == null && run.isOrdinaryPrivateReply)
+            change("""INSERT INTO client_runs SELECT ?,?,id FROM client_grants
+                WHERE id=? AND record IS NOT NULL""", owner, run.id, client)
+        }
+        if (linkClient != null) {
+            change("""INSERT INTO link_runs SELECT ?,?,id FROM client_grants
+                WHERE id=? AND record IS NOT NULL""", owner, run.id, linkClient)
+        }
+        if (history == null) commitIncoming(owner, run.id, question, incoming, client)
     }
 
     /** A maintenance run uses an existing history row for the FK; it adds no fake question. */
@@ -491,10 +655,10 @@ internal class ServerStore(root: Path) : AutoCloseable {
         commitIncoming(owner, run.id, question, incoming)
     }
 
-    private fun Connection.commitIncoming(owner: String, run: String, message: AgentMessage, refs: List<HostAttachmentRef>) {
+    private fun Connection.commitIncoming(owner: String, run: String, message: AgentMessage, refs: List<HostAttachmentRef>, client: String? = null) {
         if (refs.isEmpty()) return
         require(message.attachments == refs.map { it.attachment() })
-        checkNotNull(uploads.withCompleted(owner, run, refs) { staged ->
+        checkNotNull(uploads.withCompleted(owner, run, refs, client) { staged ->
             for ((file, ref) in staged.zip(refs)) {
                 change("INSERT INTO generated_media(owner,id,run_id,receipt,descriptor,size,digest) VALUES(?,?,?,?,?,?,?)",
                     owner, ref.id, run, message.id, ref.attachment().mediaDescriptor, ref.size, ref.sha256)
@@ -641,7 +805,7 @@ internal class ServerStore(root: Path) : AutoCloseable {
             if (stopped) "委托已停止，接手好友未开始执行。" else "接手好友暂时无法接单，未开始执行。"))
     }
 
-    private fun Connection.returnHandoff(sender: String, run: HostRun) {
+    internal fun Connection.returnHandoff(sender: String, run: HostRun) {
         val result = HostRun(run.id, run.status, run.detail.take(com.henry.dalapp.agent.MAX_DELEGATION_DETAIL))
         val returned = HostWire.json.encodeToJsonElement(HostRun.serializer(), result).jsonObject
         val dated = JsonObject(returned + ("returnedAt" to JsonPrimitive(System.currentTimeMillis())))
@@ -654,9 +818,11 @@ internal class ServerStore(root: Path) : AutoCloseable {
             FROM assistants WHERE id=? AND profile IS NOT NULL""", journal, owner, journal, message.id,
         HostWire.json.encodeToString(message), handoff, owner)
 
+    /** A returned result wins; otherwise the live peer run here, or the last state reported by a linked host. */
     @Synchronized fun handoffState(owner: String, target: String, id: String) = db.query(
-        """SELECT coalesce(returned, (SELECT state FROM runs WHERE sender=? AND owner=? AND id=?))
-            FROM messages WHERE owner=? AND handoff=?""", owner, target, id, owner, id,
+        """SELECT coalesce(returned, (SELECT state FROM runs WHERE sender=? AND owner=? AND id=?),
+                (SELECT state FROM remote_handoffs WHERE owner=? AND id=? AND target=?))
+            FROM messages WHERE owner=? AND handoff=?""", owner, target, id, owner, id, target, owner, id,
     ) { row -> row.getString(1)?.let(::decodePeerState) }.singleOrNull()
 
     @Synchronized fun handoffReceipt(owner: String, id: String) = db.query(
@@ -670,12 +836,14 @@ internal class ServerStore(root: Path) : AutoCloseable {
         }
     }
 
-    /** Only the issuer's committed receipts can enter its transcript. No run means dispatch interrupted. */
+    /** Only the issuer's committed receipts can enter its transcript. No run means dispatch interrupted,
+     * unless a linked host still owes the result. */
     private fun Connection.undeliveredHandoffs(owner: String) = query(
         """SELECT m.body,m.handoff,coalesce(m.returned,r.state) FROM messages m
             LEFT JOIN runs r ON r.sender=m.owner AND r.id=m.handoff
                 AND r.owner=CASE WHEN m.handoff IS NOT NULL THEN json_extract(json_extract(m.body,'$.content'),'$.targetId') END
-            WHERE m.owner=? AND m.journal='' AND m.handoff IS NOT NULL AND (m.returned IS NOT NULL OR r.active IS NOT 1)
+            WHERE m.owner=? AND m.journal='' AND m.handoff IS NOT NULL AND (m.returned IS NOT NULL OR (r.active IS NOT 1
+                AND NOT EXISTS(SELECT 1 FROM remote_handoffs x WHERE x.owner=m.owner AND x.id=m.handoff)))
               AND NOT EXISTS(SELECT 1 FROM messages d WHERE d.owner=m.owner AND d.id=? || m.handoff)
             ORDER BY coalesce(json_extract(m.returned,'$.returnedAt'),json_extract(m.body,'$.createdAt')),m.seq""",
         owner, delegationResultId(""),

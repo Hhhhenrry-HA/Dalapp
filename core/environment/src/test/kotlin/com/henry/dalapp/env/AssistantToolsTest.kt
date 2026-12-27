@@ -1,7 +1,9 @@
 package com.henry.dalapp.env
 
 import com.henry.dalapp.agent.*
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -47,8 +49,7 @@ class AssistantToolsTest {
         val invite = GroupEvent(sender = peer, text = "Check", mentions = listOf(speaker.id))
         val input = GroupInput(GroupThread("room", listOf(profile, invite)), speaker.id, invite.id)
         val files = LocalDirectoryWorkspace(temporary.newFolder())
-        val hosts = listOf(AssistantToolWorkspace.FilesOnly(files),
-            AssistantToolWorkspace.Routed(TurnWorkspaces(files, LOCAL_WORKSPACE_ID, emptyList())))
+        val hosts = listOf(TurnWorkspaces(files, LOCAL_WORKSPACE_ID, emptyList()))
         val preset = ModelPreset(name = "Tools")
         val config = DeliverResponseConfig(enabled = true, workRequirements = "Use metric units.")
         val routeNames = DeliverResponseProtocol.TOOL_NAMES + GROUP_REPLY
@@ -67,8 +68,7 @@ class AssistantToolsTest {
 
     @Test fun bothHostsRequireARealReturnChannelAndOnlyScheduledRunsReportTasks() {
         val files = LocalDirectoryWorkspace(temporary.newFolder())
-        val hosts = listOf(AssistantToolWorkspace.FilesOnly(files),
-            AssistantToolWorkspace.Routed(TurnWorkspaces(files, LOCAL_WORKSPACE_ID, emptyList())))
+        val hosts = listOf(TurnWorkspaces(files, LOCAL_WORKSPACE_ID, emptyList()))
         val report = com.henry.dalapp.tasks.REPORT_TASK
         val public = setOf(IMAGE_GENERATE_TOOL_NAME, GENERATE_SPEECH_TOOL, ToolNames.PRESENT)
         val expected = mapOf(
@@ -96,8 +96,7 @@ class AssistantToolsTest {
         val preset = ModelPreset(name = "agent", model = "mock")
         val image = MessageAttachment(name = "icon.png", mimeType = "image/png", localPath = "icon", kind = AttachmentKind.IMAGE)
         val handoff = AssistantEntry.Delegated(true)
-        val hosts = listOf(AssistantToolWorkspace.FilesOnly(files),
-            AssistantToolWorkspace.Routed(TurnWorkspaces(files, LOCAL_WORKSPACE_ID, emptyList())))
+        val hosts = listOf(TurnWorkspaces(files, LOCAL_WORKSPACE_ID, emptyList()))
         for (host in hosts) for ((entry, product) in listOf(
             handoff to image, handoff to image.copy(awaitingReview = true), handoff to null, AssistantEntry.Private to image,
         )) {
@@ -146,7 +145,7 @@ class AssistantToolsTest {
         val workspace = LocalDirectoryWorkspace(temporary.newFolder())
         val registry = assembleAssistantTools(
             preset = ModelPreset(name = "plain", supportsTools = false),
-            workspace = AssistantToolWorkspace.FilesOnly(workspace),
+            workspace = TurnWorkspaces(workspace, LOCAL_WORKSPACE_ID, emptyList()),
             entry = AssistantEntry.Private, delivery = DeliverResponseConfig(enabled = true),
             assistantTools = { error("Assistant tools must not be loaded") },
             serviceTools = { error("Service tools must not be loaded") },
@@ -155,30 +154,48 @@ class AssistantToolsTest {
         assertTrue(registry.definitions().isEmpty())
     }
 
-    @Test fun filesOnlyAndRoutedShareCoreToolsWithoutGivingTheModelAnAppShell() {
-        val root = temporary.newFolder()
-        val workspace = LocalDirectoryWorkspace(root)
-        val memory = FileSpace.markdown(temporary.newFolder()) {}
-        val preset = ModelPreset(name = "agent")
-        val read: (String) -> com.henry.dalapp.agent.SkillDocument? = { null }
-        val routed = TurnWorkspaces(workspace, LOCAL_WORKSPACE_ID, emptyList())
-        val server = assembleAssistantTools(preset, AssistantToolWorkspace.FilesOnly(workspace), memory, readSkill = read, entry = AssistantEntry.Private)
-        val phone = assembleAssistantTools(preset, AssistantToolWorkspace.Routed(routed), memory, readSkill = read, entry = AssistantEntry.Private)
-        val shared = setOf(ToolNames.READ, ToolNames.WRITE, TASK_PLAN_TOOL_NAME, SKILL_READ_TOOL_NAME)
-        val serverNames = server.definitions().map { it.name }.toSet()
-        val phoneNames = phone.definitions().map { it.name }.toSet()
-        assertTrue(serverNames.containsAll(shared))
-        assertEquals(serverNames, phoneNames)
-        assertFalse(ToolNames.SHELL in phoneNames)
-        val serverRead = server.find(ToolNames.READ)!!.definition.parametersSchema.getValue("properties").jsonObject
-        val phoneRead = phone.find(ToolNames.READ)!!.definition.parametersSchema.getValue("properties").jsonObject
-        assertTrue("scope" in serverRead && "scope" in phoneRead)
-        assertFalse("workspace" in serverRead)
-        assertTrue("workspace" in phoneRead)
+    @Test fun hostAssistantRunsCommandsInItsOwnWorkspaceOrAGrantedProjectUntilTheGrantIsRevoked() = kotlinx.coroutines.test.runTest {
+        val phone = assembleAssistantTools(ModelPreset(name = "agent"),
+            TurnWorkspaces(LocalDirectoryWorkspace(temporary.newFolder()), LOCAL_WORKSPACE_ID, emptyList()), entry = AssistantEntry.Private)
+        assertNull(phone.find(ToolNames.SHELL))
+
+        val ran = mutableListOf<Pair<String, String>>()
+        fun shell(place: String) = object : ShellExecutionPort {
+            override suspend fun prepareCommand(command: String, relativeWorkingDir: String, timeoutMs: Long) =
+                PreparedCommand(relativeWorkingDir.ifEmpty { "." }) { ran += place to command; ShellExecResult(0, place, "") }
+            override suspend fun openInteractiveTerminal(cols: Int, rows: Int) = error("Unexpected terminal")
+        }
+        val ownRoot = temporary.newFolder()
+        val projectRoot = temporary.newFolder().also { it.resolve("README.md").writeText("project") }
+        var granted = true
+        val own = LocalDirectoryWorkspace(ownRoot, EnvironmentStatus(LOCAL_WORKSPACE_ID, "own", EnvironmentKind.SERVER_WORKSPACE, ownRoot.path, true))
+        val project = RemoteTarget("repo", "dalapp", kind = EnvironmentKind.PROJECT_WORKSPACE, current = { granted }) {
+            WorkspaceEndpoint(LocalDirectoryWorkspace(projectRoot,
+                EnvironmentStatus("repo", "dalapp", EnvironmentKind.PROJECT_WORKSPACE, projectRoot.path, true)), shell("project"))
+        }
+        val host = assembleAssistantTools(ModelPreset(name = "agent"),
+            TurnWorkspaces(own, LOCAL_WORKSPACE_ID, listOf(project), ownShell = shell("own")), entry = AssistantEntry.Private)
+        val command = checkNotNull(host.find(ToolNames.SHELL))
+        val targets = command.definition.parametersSchema.getValue("properties").jsonObject.getValue("workspace").jsonObject
+        assertEquals(setOf(LOCAL_WORKSPACE_ID, "repo"), targets.getValue("enum").jsonArray.map { it.jsonPrimitive.content }.toSet())
+        fun call(json: String) = kotlinx.serialization.json.Json.parseToJsonElement(json).jsonObject
+
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, command.execute(call("""{"command":"git status"}""")).status)
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, command.execute(call("""{"command":"git status","workspace":"repo"}""")).status)
+        val read = checkNotNull(host.find(ToolNames.READ)).execute(call("""{"path":"README.md","workspace":"repo"}"""))
+        assertEquals(ToolOutcomeStatus.SUCCEEDED, read.status)
+        assertEquals(listOf("own" to "git status", "project" to "git status"), ran)
+
+        // Approved before revocation, dispatched after: the folder is no longer reachable.
+        val pending = command.prepare(call("""{"command":"git push","workspace":"repo"}"""))
+        granted = false
+        assertEquals(ToolOutcomeStatus.FAILED, pending().status)
+        assertEquals(ToolOutcomeStatus.FAILED, command.execute(call("""{"command":"git log","workspace":"repo"}""")).status)
+        assertEquals(2, ran.size)
     }
 
     @Test fun deliveryNeedsExplicitEnabledConfigAndImagesNeedVisionAndSnapshot() {
-        val workspace = AssistantToolWorkspace.FilesOnly(LocalDirectoryWorkspace(temporary.newFolder()))
+        val workspace = TurnWorkspaces(LocalDirectoryWorkspace(temporary.newFolder()), LOCAL_WORKSPACE_ID, emptyList())
         val snapshot = ImageSnapshot { _, _, _ -> error("Registration must not snapshot a file") }
         fun names(delivery: DeliverResponseConfig?, vision: Boolean, images: ImageSnapshot?) = assembleAssistantTools(
             ModelPreset(name = "agent", supportsVision = vision), workspace, images = images, delivery = delivery, entry = AssistantEntry.Private,

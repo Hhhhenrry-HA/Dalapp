@@ -81,6 +81,40 @@ class ProviderVaultTest {
         }
     }
 
+    @Test fun `a key with unexpected access cannot authorize writes or reopen the vault`() {
+        val root = folder.newFolder().toPath()
+        val path = root.resolve(ProviderVault.KEY_FILE)
+        val restore: () -> Unit
+        val key = ServerStore(root).use { store ->
+            store.share("sync", "a", 1, payload, emptySet())
+            val original = Files.readAllBytes(path)
+            if (windowsHost) {
+                val plain = WindowsUserProtection.unprotect(original)
+                try {
+                    assertEquals(ProviderVault.KEY_BYTES, plain.size)
+                    assertFalse(plain.contentEquals(original))
+                } finally { plain.fill(0) }
+                val view = Files.getFileAttributeView(path, java.nio.file.attribute.AclFileAttributeView::class.java)
+                val before = view.acl
+                assertEquals(view.owner, before.single().principal())
+                // Exercise an extra ACE without exposing the disposable key to any other account.
+                val extra = java.nio.file.attribute.AclEntry.newBuilder(before.single())
+                    .setPermissions(java.nio.file.attribute.AclEntryPermission.READ_DATA).build()
+                view.acl = before + extra
+                restore = { view.acl = before }
+            } else {
+                Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-r-----"))
+                restore = { Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------")) }
+            }
+            assertThrows(ProviderStorageKeyUnavailable::class.java) { store.share("sync", "a", 2, null, emptySet()) }
+            original
+        }
+        assertThrows(ProviderStorageKeyUnavailable::class.java) { ServerStore(root).close() }
+        assertArrayEquals(key, Files.readAllBytes(path))
+        restore()
+        ServerStore(root).use { assertEquals(secret, it.config().providers.getValue("a").item?.apiKey) }
+    }
+
     @Test fun `legacy migration resumes with its staged key preserves revisions and rejects row substitution`() {
         val root = folder.newFolder().toPath()
         val path = root.resolve(ProviderVault.KEY_FILE)
@@ -170,6 +204,14 @@ class ProviderVaultTest {
     }
 
     private fun java.sql.Statement.dropSchema8Tables() {
+        execute("DROP TABLE link_runs")
+        execute("DROP TABLE remote_handoffs")
+        execute("DROP TABLE family_links")
+        execute("DROP TABLE project_phone_grants")
+        execute("DROP TABLE project_grants")
+        execute("DROP TABLE projects")
+        execute("DROP TABLE client_runs")
+        execute("DROP TABLE client_grants")
         execute("DROP TABLE friend_portrait")
         execute("DROP TABLE generated_media_block")
         execute("DROP TABLE generated_media")

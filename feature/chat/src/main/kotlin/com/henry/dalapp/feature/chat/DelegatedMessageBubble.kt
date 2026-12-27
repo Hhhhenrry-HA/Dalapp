@@ -25,6 +25,7 @@ internal fun DelegatedMessageBubble(text: String, source: DelegationSource, onCl
     val device = stringResource(when (source.device) {
         DelegationDevice.PHONE -> R.string.chat_delegation_phone
         DelegationDevice.SERVER -> R.string.chat_delegation_server
+        DelegationDevice.HOST -> R.string.chat_delegation_host
     })
     Surface(
         modifier = Modifier.widthIn(max = 520.dp),

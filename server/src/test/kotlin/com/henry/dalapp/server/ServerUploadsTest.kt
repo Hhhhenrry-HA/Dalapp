@@ -45,6 +45,30 @@ class ServerUploadsTest {
         assertNull(reopened.resolve(owner, run, listOf(ref)))
     }
 
+    @Test fun `Windows upload resume rejects a linked partial and sweep ignores a junction`() {
+        org.junit.Assume.assumeTrue(windowsHost)
+        val root = folder.newFolder().toPath()
+        val outside = folder.newFolder().toPath()
+        val foreign = Files.write(outside.resolve("other"), ByteArray(HostUpload.BYTES) { 9 })
+        val owner = id()
+        val run = id()
+        val ref = ref(ByteArray(HostUpload.BYTES + 1))
+        val uploads = ServerUploads(root)
+        assertNotNull(uploads.receive(owner, run, HostUpload(ref, 0, encode(ByteArray(HostUpload.BYTES)))))
+        val partial = root.resolve(owner).resolve(run).resolve("${ref.id}.part")
+        Files.move(partial, partial.resolveSibling("original"))
+        Files.createLink(partial, foreign)
+        assertNull(uploads.receive(owner, run, HostUpload(ref, HostUpload.BYTES.toLong(), encode(byteArrayOf(0)))))
+        assertArrayEquals(ByteArray(HostUpload.BYTES) { 9 }, Files.readAllBytes(foreign))
+        val child = Files.createDirectory(outside.resolve(id()))
+        val marker = Files.writeString(child.resolve("marker"), "keep")
+        Files.setLastModifiedTime(child, java.nio.file.attribute.FileTime.fromMillis(1))
+        withDirectoryAlias(root.resolve(id()), outside) {
+            ServerUploads(root).sweepIfDue()
+            assertEquals("keep", Files.readString(marker))
+        }
+    }
+
     @Test fun rejectsBadHashAndExpiresCompleteAndIncompleteStagingWhileIdle() {
         var time = 1_000_000L
         val root = folder.newFolder().toPath()

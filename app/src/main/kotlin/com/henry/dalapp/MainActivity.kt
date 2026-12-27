@@ -45,6 +45,7 @@ import com.henry.dalapp.feature.chat.LocalChat
 import com.henry.dalapp.feature.chat.RunningTaskChat
 import com.henry.dalapp.feature.chat.TaskCenterScreen
 import com.henry.dalapp.feature.environment.EnvironmentsViewModel
+import com.henry.dalapp.feature.environment.PhoneHomeViewModel
 import com.henry.dalapp.feature.environment.TerminalViewModel
 import com.henry.dalapp.feature.environment.WorkspaceViewModel
 import com.henry.dalapp.feature.settings.AppSettingsViewModel
@@ -838,11 +839,29 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                entry<Route.Family> {
+                    val access = (application as DalappApplication).graph.family
+                    com.henry.dalapp.feature.environment.FamilyScreen(access, { client, assistant ->
+                        navigate(Route.FamilyChat(client, assistant))
+                    }, back)
+                }
+                entry<Route.FamilyChat> { route ->
+                    val access = (application as DalappApplication).graph.family
+                    val directory by access.state.collectAsStateWithLifecycle()
+                    val device = directory.devices.singleOrNull { it.clientId == route.clientId }
+                    if (device == null) MissingChat(onBack = back)
+                    else if (com.henry.dalapp.feature.environment.deviceNetworkReady(device.endpoint.address,
+                        visible = nav.current == route, lanDevice = device.endpoint.sshUser == null, onCancel = back)) {
+                        com.henry.dalapp.feature.chat.FamilyChatScreen(access, device, route.assistantId, nav.current == route, back)
+                    }
+                }
                 entry<Route.Environments> {
                     val vm: EnvironmentsViewModel = metroViewModel()
+                    val phoneHome: PhoneHomeViewModel = metroViewModel()
                     val sshEnvs by vm.sshEnvironments.collectAsStateWithLifecycle()
                     EnvironmentsScreen(
                         fleet = fleet, onCreateHosted = createHosted,
+                        phoneHome = phoneHome,
                         onOpenProviders = { navigate(Route.Presets()) },
                         localAssistants = phoneAssistants,
                         assistance = assistance,
@@ -963,8 +982,8 @@ private fun LocalChatEntry(
         onSelectPreset = chat::selectPresetForCurrent,
         onSetReasoningLevel = chat::setReasoningLevel,
         onSetApprovalMode = chat::setApprovalMode,
-        onResolveApproval = { request, approved ->
-            state.currentConversation?.let { chat.resolveApproval(it.id, request, approved) }
+        onResolveApproval = { request, approved, note ->
+            state.currentConversation?.let { chat.resolveApproval(it.id, request, approved, note) }
         },
         onCompactContext = chat::compactCurrentConversation,
         onOpenCompactionSettings = { navigate(Route.CompactionSettings) },

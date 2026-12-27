@@ -320,6 +320,8 @@ private fun patchLinePositions(lines: List<PatchLine>, edits: List<JsonObject>, 
             }
             put("previewStartLine", if (replacement.isEmpty()) JsonNull else JsonPrimitive(previewStart))
             put("previewEndLine", if (replacement.isEmpty()) JsonNull else JsonPrimitive(next.size))
+            // The replaced lines exist only in the pre-edit file; numbers are original coordinates.
+            if (!edit.insert) put("oldPreview", linePreview(lines.subList(anchor, end), edit.start.toInt()))
             put("newPreview", linePreview(replacement, previewStart))
         }
     }
@@ -336,8 +338,41 @@ private fun patchLinePositions(lines: List<PatchLine>, edits: List<JsonObject>, 
     }))
 }
 
-private fun linePreview(lines: List<PatchLine>, start: Int): String {
-    val preview = lines.take(PREVIEW_LINES).mapIndexed { i, line -> "${start + i}: ${line.text.take(PREVIEW_CHARS)}" }
-        .joinToString("\n") + if (lines.size > PREVIEW_LINES) "\n..." else ""
-    return if (preview.length <= PREVIEW_CHARS) preview else preview.take(PREVIEW_CHARS - 3) + "..."
+private fun linePreview(lines: List<PatchLine>, start: Int): String =
+    PatchPreview.format(lines.map(PatchLine::text), start)
+
+/** Bounded, numbered excerpt of the lines an edit replaced (oldPreview) or wrote (newPreview).
+ * Clients read it back through [parse]; the wire format lives only here. */
+object PatchPreview {
+    private const val MORE = "..."
+    private val row = Regex("([0-9]+): (.*)")
+
+    data class Row(val line: Int, val text: String)
+    data class Excerpt(val rows: List<Row>, val truncated: Boolean)
+
+    internal fun format(lines: List<String>, start: Int): String {
+        val preview = lines.take(PREVIEW_LINES).mapIndexed { i, line -> "${start + i}: ${line.take(PREVIEW_CHARS)}" }
+            .joinToString("\n") + if (lines.size > PREVIEW_LINES) "\n$MORE" else ""
+        return if (preview.length <= PREVIEW_CHARS) preview else preview.take(PREVIEW_CHARS - MORE.length) + MORE
+    }
+
+    /** Null when [text] is not this format. A clipped tail is reported as truncated, never as file text. */
+    fun parse(text: String): Excerpt? {
+        if (text.isEmpty()) return Excerpt(emptyList(), false)
+        val clipped = text.length == PREVIEW_CHARS && text.endsWith(MORE)
+        val parts = (if (clipped) text.dropLast(MORE.length) else text).split('\n')
+        val rows = mutableListOf<Row>()
+        var truncated = clipped
+        for ((i, line) in parts.withIndex()) {
+            val match = row.matchEntire(line)
+            when {
+                match != null -> rows += Row(match.groupValues[1].toIntOrNull() ?: return null, match.groupValues[2])
+                line == MORE && i == parts.lastIndex && rows.isNotEmpty() -> truncated = true
+                // The character cap can cut the last row inside its line number.
+                clipped && i == parts.lastIndex && rows.isNotEmpty() -> Unit
+                else -> return null
+            }
+        }
+        return Excerpt(rows, truncated)
+    }
 }

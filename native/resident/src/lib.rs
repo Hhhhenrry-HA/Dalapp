@@ -1,0 +1,416 @@
+//! One resident per home. Clients submit intents and read facts; they never
+//! supply execution backends, credentials, destinations, or dispatch callbacks.
+#![forbid(unsafe_code)]
+
+mod api;
+mod approvals;
+mod connect;
+pub use connect::{
+    Auth, Connection, Dispatch, Http, HttpBody, HttpRequest, Saved, Setting, configure,
+    discover_models,
+};
+mod forward;
+pub use forward::FORWARD_LIMIT;
+mod pump;
+mod stream;
+mod tools;
+mod zones;
+pub use api::{Code, Envelope, Intent, PROTOCOL, Response};
+use approvals::Inbox;
+use dalapp_kernel::{
+    Credential, Error, Home, Result, Target,
+    channels::Zones,
+    chat::{ChatModel, Selection},
+    resources::{FileVersion, ResourceHost, Resources},
+};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, TrySendError, sync_channel},
+    },
+    thread::{Builder, JoinHandle},
+};
+pub use stream::{Protocol, Upload};
+pub use tools::{RetrievalDoc, SavedTool, ToolBinding, ToolConfig, ToolHost};
+pub use zones::{FixedZones, TzifZones};
+
+/// A trusted platform installs an adapter for ONE administratively registered
+/// service revision. Opening the home never changes or reactivates its settings.
+type Model = Arc<dyn ChatModel + Send + Sync>;
+struct Binding {
+    revision: i64,
+    open: Box<dyn Fn(Arc<AtomicBool>) -> Model + Send + Sync>,
+    vision: Option<String>,
+    preset_vision: bool,
+}
+const OFFICE: &str = "local_office";
+const MEDIA: &str = "local_media";
+struct Unavailable;
+impl ResourceHost for Unavailable {}
+
+/// Why a registered service revision cannot be used right now. `State` is the
+/// owner's next step; the fault is the locatable reason within that step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fault {
+    /// Registered, but this host holds no connection for it.
+    Unconfigured,
+    /// The saved connection belongs to another revision of the service.
+    Outdated,
+    /// The saved connection cannot be read or is malformed.
+    Unreadable,
+    /// The provider refused the saved credential.
+    Rejected,
+    /// The provider could not be reached or refused for capacity, before any effect.
+    Unreachable,
+    /// This platform build has no transport for the configured address.
+    NoTransport,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// Set up a connection for this service.
+    Unconfigured,
+    /// Fix or replace the saved connection; new requests are refused meanwhile.
+    Invalid,
+    /// Nothing to change; a later request may succeed.
+    Unavailable,
+}
+impl Fault {
+    pub fn state(self) -> State {
+        match self {
+            Self::Unconfigured => State::Unconfigured,
+            Self::Outdated | Self::Unreadable | Self::Rejected => State::Invalid,
+            Self::Unreachable | Self::NoTransport => State::Unavailable,
+        }
+    }
+}
+
+/// Per-process service health. Startup assembly records why a revision was not
+/// installed; installed transports report runtime refusals and recoveries.
+/// Never persisted: every start re-derives it from the home and the host's store.
+#[derive(Clone, Default)]
+pub struct Health(Arc<Mutex<BTreeMap<String, (i64, Fault)>>>);
+impl Health {
+    pub fn report(&self, service: &str, revision: i64, fault: Option<Fault>) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(service).is_some_and(|(r, _)| *r > revision) {
+            return;
+        }
+        match fault {
+            Some(fault) => {
+                map.insert(service.into(), (revision, fault));
+            }
+            // A success clears a transient fault only; a rejected credential
+            // stays until the owner saves a new revision.
+            None => {
+                if map
+                    .get(service)
+                    .is_some_and(|(r, f)| *r == revision && f.state() == State::Unavailable)
+                {
+                    map.remove(service);
+                }
+            }
+        }
+    }
+    fn fault(&self, service: &str, revision: i64) -> Option<Fault> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(service)
+            .filter(|(r, _)| *r == revision)
+            .map(|(_, f)| *f)
+    }
+}
+
+#[derive(Default)]
+struct Models {
+    models: BTreeMap<String, Arc<Binding>>,
+    health: Health,
+}
+
+pub struct Ports {
+    registry: RwLock<Models>,
+    resources: Box<dyn ResourceHost + Send>,
+    place: Option<String>,
+    zones: Box<dyn Zones + Send + Sync>,
+    retry: Option<Vec<std::time::Duration>>,
+}
+impl Default for Ports {
+    fn default() -> Self {
+        Self {
+            registry: RwLock::default(),
+            resources: Box::new(Unavailable),
+            place: None,
+            zones: Box::new(FixedZones),
+            retry: None,
+        }
+    }
+}
+impl Ports {
+    /// Waits before automatic retries of a model step the service confirmed it
+    /// did not perform. Without this the kernel waits 1, 2 and 4 seconds.
+    pub fn with_retry_delays(mut self, delays: Vec<std::time::Duration>) -> Self {
+        self.retry = Some(delays);
+        self
+    }
+    pub fn with_resources(mut self, resources: impl ResourceHost + Send + 'static) -> Self {
+        self.resources = Box::new(resources);
+        self
+    }
+    /// The zone database for plan calendars, e.g. `TzifZones` over the
+    /// platform's zoneinfo directory. Without it only fixed-offset zones work.
+    pub fn with_zones(mut self, zones: impl Zones + Send + Sync + 'static) -> Self {
+        self.zones = Box::new(zones);
+        self
+    }
+    /// The device this resident runs on, as the model should understand it
+    /// (for example "the owner's Android phone"). The platform host decides it.
+    pub fn with_place(mut self, place: impl Into<String>) -> Self {
+        self.place = Some(place.into());
+        self
+    }
+    pub fn bind(
+        &mut self,
+        service: &str,
+        revision: i64,
+        adapter: impl ChatModel + Send + Sync + 'static,
+        vision: Option<String>,
+    ) -> Result<()> {
+        let adapter: Model = Arc::new(adapter);
+        self.factory(service, revision, vision, move |_| adapter.clone())
+    }
+    fn factory(
+        &mut self,
+        service: &str,
+        revision: i64,
+        vision: Option<String>,
+        open: impl Fn(Arc<AtomicBool>) -> Model + Send + Sync + 'static,
+    ) -> Result<()> {
+        if service.is_empty() || revision < 1 {
+            return Err(Error::Invalid);
+        }
+        let registry = self.registry.get_mut().map_err(|_| Error::Poisoned)?;
+        if registry.models.contains_key(service) {
+            return Err(Error::Conflict);
+        }
+        registry.models.insert(
+            service.into(),
+            Arc::new(Binding {
+                revision,
+                open: Box::new(open),
+                vision,
+                preset_vision: false,
+            }),
+        );
+        Ok(())
+    }
+    fn enable_preset_vision(&mut self, service: &str) {
+        if let Some(binding) = self
+            .registry
+            .get_mut()
+            .expect("exclusive assembly")
+            .models
+            .get_mut(service)
+            .and_then(Arc::get_mut)
+        {
+            binding.preset_vision = true;
+        }
+    }
+    /// The shared handle installed transports use to report runtime health.
+    pub fn health(&self) -> Health {
+        self.registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .health
+            .clone()
+    }
+    /// Startup assembly: this registered revision was deliberately not installed.
+    pub fn refuse(&mut self, service: &str, revision: i64, fault: Fault) {
+        self.health().report(service, revision, Some(fault));
+    }
+}
+impl Models {
+    fn installed(&self) -> Vec<(&str, i64)> {
+        self.models
+            .iter()
+            .filter(|(id, b)| self.usable(id, b.revision))
+            .map(|(id, b)| (id.as_str(), b.revision))
+            .collect()
+    }
+    /// Installed and not known to be misconfigured. A temporarily unreachable
+    /// service stays usable; its next request decides.
+    fn usable(&self, service: &str, revision: i64) -> bool {
+        self.models
+            .get(service)
+            .is_some_and(|b| b.revision == revision)
+            && self
+                .health
+                .fault(service, revision)
+                .is_none_or(|f| f.state() != State::Invalid)
+    }
+    /// What the owner should do about a registered revision, if anything.
+    fn fault(&self, service: &str, revision: i64) -> Option<Fault> {
+        match self.health.fault(service, revision) {
+            Some(fault) => Some(fault),
+            None if self
+                .models
+                .get(service)
+                .is_some_and(|b| b.revision == revision) =>
+            {
+                None
+            }
+            None => Some(Fault::Unconfigured),
+        }
+    }
+}
+
+struct Core {
+    home: Home,
+    owner: Credential,
+    id: String,
+    ports: Ports,
+    inbox: Inbox,
+    live: Mutex<BTreeMap<i64, pump::Live>>,
+    wake: SyncSender<()>,
+    closing: AtomicBool,
+    gate: RwLock<()>,
+}
+impl Core {
+    fn models(&self) -> Result<std::sync::RwLockReadGuard<'_, Models>> {
+        self.ports.registry.read().map_err(|_| Error::Poisoned)
+    }
+
+    fn signal(&self) -> Result<()> {
+        match self.wake.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            Err(TrySendError::Disconnected(())) => Err(Error::Storage),
+        }
+    }
+    fn resources(&self) -> Resources<'_> {
+        Resources::new(&self.home, &self.owner, self)
+    }
+    fn selected(&self, target: &Target) -> Result<Selection> {
+        let chosen = self
+            .home
+            .model_selection(&self.owner, target)?
+            .1
+            .ok_or(Error::Missing)?;
+        let models = self.models()?;
+        if !self
+            .home
+            .services(&self.owner)?
+            .iter()
+            .any(|s| s.id == chosen.service && models.usable(&s.id, s.revision))
+        {
+            return Err(Error::Missing);
+        }
+        Ok(chosen)
+    }
+}
+
+/// Owned by the Android application/service or the background desktop process.
+/// Closing a view has no effect on this object. A stopped resident cannot reopen
+/// itself or automatically replay interrupted work.
+pub struct Resident {
+    core: Arc<Core>,
+    manager: Option<JoinHandle<Result<()>>>,
+}
+impl Resident {
+    pub fn start(home: Home, owner: Credential, ports: Ports) -> Result<Self> {
+        let id = home.identity(&owner)?.to_string();
+        let (wake, rx) = sync_channel(1);
+        let core = Arc::new(Core {
+            home,
+            owner,
+            id,
+            ports,
+            inbox: Inbox::default(),
+            live: Mutex::default(),
+            wake,
+            closing: AtomicBool::new(false),
+            gate: RwLock::new(()),
+        });
+        let worker = core.clone();
+        let manager = Builder::new()
+            .name("dalapp-clock".into())
+            .spawn(move || pump::supervise(worker, rx))?;
+        Ok(Self {
+            core,
+            manager: Some(manager),
+        })
+    }
+    pub fn identity(&self) -> &str {
+        &self.core.id
+    }
+    pub fn stopping(&self) -> &AtomicBool {
+        &self.core.closing
+    }
+    pub fn wake(&self) -> Result<()> {
+        if self.stopping().load(Ordering::Acquire) {
+            return Err(Error::Stale);
+        }
+        self.core.signal()
+    }
+    /// This is the trusted file-picker boundary. The network request surface
+    /// does not expose arbitrary OS paths or project discovery.
+    pub fn prepare_import(
+        &self,
+        target: &Target,
+        project: &str,
+        name: &str,
+        base: Option<&str>,
+    ) -> Result<dalapp_kernel::resources::ImportTarget> {
+        let _gate = self.core.gate.read().map_err(|_| Error::Poisoned)?;
+        if self.stopping().load(Ordering::Acquire) {
+            return Err(Error::Stale);
+        }
+        self.core
+            .resources()
+            .prepare_import(target, project, name, base)
+    }
+    pub fn import(
+        &self,
+        choice: &dalapp_kernel::resources::ImportTarget,
+        bytes: &[u8],
+    ) -> Result<FileVersion> {
+        let _gate = self.core.gate.read().map_err(|_| Error::Poisoned)?;
+        if self.stopping().load(Ordering::Acquire) {
+            return Err(Error::Stale);
+        }
+        self.core.resources().import(choice, bytes)
+    }
+    pub fn readable(&self, new_dir: &Path) -> Result<()> {
+        self.core.home.export_readable(&self.core.owner, new_dir)
+    }
+    pub fn sample(&self, new_dir: &Path) -> Result<dalapp_kernel::portable::Seal> {
+        self.core.home.recovery_sample(&self.core.owner, new_dir)
+    }
+    pub fn request_shutdown(&self) -> Result<()> {
+        let _gate = self.core.gate.write().map_err(|_| Error::Poisoned)?;
+        if !self.core.closing.swap(true, Ordering::AcqRel) {
+            self.core.signal()?;
+        }
+        Ok(())
+    }
+    pub fn close(mut self) -> Result<()> {
+        self.request_shutdown()?;
+        self.manager
+            .take()
+            .ok_or(Error::Stale)?
+            .join()
+            .map_err(|_| Error::Poisoned)?
+    }
+}
+impl Drop for Resident {
+    fn drop(&mut self) {
+        // Do not keep a process-wide writer alive after the last platform
+        // reference goes away. Explicit `close` also reports teardown errors.
+        if let Some(manager) = self.manager.take() {
+            self.core.closing.store(true, Ordering::Release);
+            let _ = self.core.signal();
+            let _ = manager.join();
+        }
+    }
+}

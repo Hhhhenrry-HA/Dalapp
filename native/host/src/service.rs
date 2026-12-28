@@ -1,0 +1,145 @@
+//! Only trusted local launchers choose a data root. A client can prove that it
+//! reached the expected home, but cannot open the writer or change its path.
+use super::{connections, http, local, resources};
+use dalapp_kernel::{Credential, Error, Home, Result};
+use dalapp_resident::{Connection, PROTOCOL, Ports, Resident};
+use serde_json::{Value, json};
+use std::path::Path;
+
+const HOME: &str = "home";
+
+pub fn create(root: &Path) -> Result<String> {
+    let key = local::initialize(root)?;
+    let home = Home::create(&root.join(HOME), &key)?;
+    Ok(home.identity(&key)?.to_owned())
+}
+
+/// Offline, exclusive access for a trusted platform's registration or export.
+/// Never initialize a missing or damaged home on the reopen path.
+pub fn open(root: &Path) -> Result<(Home, Credential)> {
+    let key = local::unlock(root)?;
+    Ok((Home::open(&root.join(HOME), &key)?, key))
+}
+
+/// The platform's view of itself for every start: place and zone database.
+fn platform() -> Ports {
+    #[cfg(windows)]
+    {
+        Ports::default()
+            .with_place("the owner's Windows computer")
+            .with_zones(super::zones::IcuZones)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ports::default()
+            .with_place("the owner's Linux machine")
+            .with_zones(dalapp_resident::TzifZones::new(
+                "/usr/share/zoneinfo".into(),
+            ))
+    }
+}
+
+/// Normal start. Installs every saved connection and host resource binding
+/// (Web, MCP, Retrieval, MediaGen, Commands) for their registered revisions.
+pub fn serve(root: &Path) -> Result<()> {
+    let (home, key) = open(root)?;
+    let http = http::platform();
+    let mut ports = resources::assemble(root, &home, &key, platform(), &http)?;
+    connections::assemble(root, &home, &key, &mut ports, &http)?;
+    launch(root, home, key, ports)
+}
+
+/// Start that additionally routes one registered service to a same-account
+/// local engine. It cannot create or edit a registered service, silently
+/// substitute a model or move a binding to another home. Other services and
+/// configured resources keep their saved connections.
+pub fn serve_local_model(root: &Path, binding: local::model::Binding) -> Result<()> {
+    let (home, key) = open(root)?;
+    if home.identity(&key)? != binding.home {
+        return Err(Error::Denied);
+    }
+    if !home
+        .services(&key)?
+        .iter()
+        .any(|s| s.id == binding.service && s.revision == binding.revision)
+    {
+        return Err(Error::Stale);
+    }
+    let http = http::platform();
+    let mut ports = resources::assemble(root, &home, &key, platform(), &http)?;
+    binding.attach(root, &mut ports)?;
+    connections::assemble(root, &home, &key, &mut ports, &http)?;
+    launch(root, home, key, ports)
+}
+
+/// Add or change a service while the home is stopped (exclusive writer).
+pub fn configure(root: &Path, setting: dalapp_resident::Setting) -> Result<()> {
+    let (home, key) = open(root)?;
+    connections::configure(root, &home, &key, setting)
+}
+
+/// Delete a service while the home is stopped.
+pub fn remove(root: &Path, expected: &str, service: &str, revision: i64) -> Result<()> {
+    let (home, key) = open(root)?;
+    if home.identity(&key)? != expected {
+        return Err(Error::Denied);
+    }
+    connections::remove(root, &home, &key, service, revision)
+}
+
+/// Add or update an external tool or command resource while the home is stopped.
+pub fn configure_resource(
+    root: &Path,
+    setting: resources::ResourceSetting,
+) -> Result<dalapp_kernel::resources::Item> {
+    let (home, key) = open(root)?;
+    resources::configure(root, &home, &key, setting)
+}
+
+/// Delete a resource item and its protected host binding while the home is stopped.
+pub fn remove_resource(root: &Path, expected: &str, id: &str, revision: i64) -> Result<()> {
+    let (home, key) = open(root)?;
+    resources::remove(root, &home, &key, expected, id, revision)
+}
+
+/// Discover models from a configured provider connection using the platform HTTP port.
+pub fn discover_models(connection: &Connection) -> Result<Vec<String>> {
+    let http = http::platform();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    dalapp_resident::discover_models(connection, &*http, cancel)
+}
+
+fn launch(root: &Path, home: Home, key: Credential, ports: Ports) -> Result<()> {
+    let listeners = local::Listeners::bind(root)?;
+    let resident = Resident::start(home, key, ports)?;
+    let served = listeners.serve(&resident);
+    resident.close()?;
+    served
+}
+
+fn control(root: &Path, home: Option<&str>, action: &str) -> Result<Value> {
+    let bytes = json!({"protocol":PROTOCOL,"home":home,"intent":{"action":action}});
+    let reply = local::request(root, bytes.to_string().as_bytes())?;
+    let value: Value = serde_json::from_slice(&reply).map_err(|_| Error::Invalid)?;
+    value.get("ok").cloned().ok_or(Error::Denied)
+}
+
+pub fn identify(root: &Path) -> Result<String> {
+    let reply = control(root, None, "identify")?;
+    if reply["protocol"] != PROTOCOL {
+        return Err(Error::Invalid);
+    }
+    reply["home"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(Error::Invalid)
+}
+
+/// Acknowledgement means stop was accepted, not that the process has exited.
+pub fn shutdown(root: &Path) -> Result<()> {
+    let identity = identify(root)?;
+    if !control(root, Some(&identity), "shutdown")?.is_null() {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}

@@ -1,0 +1,19 @@
+[package]
+name = "dalapp-resident"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["gemini"]
+gemini = ["dalapp-adapters/gemini"]
+
+[dependencies]
+dalapp-adapters = { path = "../adapters" }
+dalapp-kernel = { path = "../kernel" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

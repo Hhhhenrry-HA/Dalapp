@@ -1,0 +1,6 @@
+<resources>
+    <string name="providers_manage_models">管理模型</string>
+    <string name="providers_manage_hint">在这里添加、修改或删除模型。要给好友选模型，打开和这位好友的私聊，点输入框旁的圆环。</string>
+    <string name="providers_manage_next">下一步：管理模型</string>
+    <string name="providers_assistant_using">这位好友正在使用这项服务里的模型。</string>
+</resources>

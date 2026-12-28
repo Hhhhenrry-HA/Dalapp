@@ -1,0 +1,803 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'" />
+<title>Dalapp · Windows 设置与更新样稿</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink: #2b2622; --sub: #5b534b; --dim: #756d64;
+  --paper: #fffdf9; --list: #faf7f2; --card: #f5f1ea; --hover: #3828160a; --press: #38281614; --selected: #38281610;
+  --line: #36241316; --edge: #36241328; --field: #fffdf9; --raise: #fffdf9; --well: #ebe5dc;
+  --accent: #285ea8; --on-accent: #fffdf9; --accent-soft: #285ea814;
+  --danger: #ac454d; --success: #426250; --amber: #86571d;
+  --shadow: 0 10px 36px #2b241a14, 0 2px 6px #2b241a0a; --pop: 0 16px 48px #2b241a24, 0 2px 8px #2b241a10;
+  --scrim: #0000004d;
+  --ease: cubic-bezier(.2,0,0,1); --glide: cubic-bezier(.22,.74,.18,1);
+  font: 14px/1.5 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  color: var(--ink);
+}
+:root[data-theme='night'] {
+  color-scheme: dark;
+  --ink: #ddd7ce; --sub: #b8b0a5; --dim: #aaa295;
+  --paper: #1c1a17; --list: #211f1c; --card: #25221f; --hover: #ffebd70b; --press: #ffebd716; --selected: #ffebd714;
+  --line: #ffebd718; --edge: #ffebd72a; --field: #25221f; --raise: #3d3934; --well: #171513;
+  --accent: #a8c1e3; --on-accent: #1c1a17; --accent-soft: #a8c1e31c;
+  --danger: #ef9da3; --success: #95d3b0; --amber: #e6be88;
+  --shadow: 0 10px 26px #00000038; --pop: 0 16px 48px #00000066;
+  --scrim: #00000080;
+}
+:root[data-accent='ink'] { --accent: var(--ink); --accent-soft: var(--selected); }
+:root[data-accent='sea'] { --accent: #286f71; } :root[data-theme='night'][data-accent='sea'] { --accent: #91c7c9; }
+:root[data-accent='iris'] { --accent: #685a96; } :root[data-theme='night'][data-accent='iris'] { --accent: #c2b5ea; }
+:root[data-accent='jade'] { --accent: #167448; } :root[data-theme='night'][data-accent='jade'] { --accent: #7ce0ac; }
+:root[data-accent='rose'] { --accent: #985267; } :root[data-theme='night'][data-accent='rose'] { --accent: #edabb9; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: #dedad3; display: flex; overflow: hidden; }
+:root[data-theme='night'] body { background: #0d0c0b; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; cursor: default; }
+svg.i { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+:focus { outline: none; }
+:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); outline-offset: 2px; border-radius: 6px; }
+
+/* ---------- Review panel ---------- */
+#review { width: 280px; flex: none; padding: 20px 18px; overflow: auto; font-size: 13px; color: #3a342c; border-right: 1px solid #0001; background: #f0ece6; }
+:root[data-theme='night'] #review { color: #cfc8bd; background: #161412; border-color: #fff1; }
+#review h1 { font-size: 16px; margin: 0 0 4px; }
+#review p { margin: 0 0 12px; line-height: 1.7; opacity: .8; }
+#review fieldset { border: 1px solid #0002; border-radius: 10px; padding: 8px 12px 10px; margin: 0 0 12px; }
+:root[data-theme='night'] #review fieldset { border-color: #fff2; }
+#review legend { padding: 0 4px; font-weight: 600; }
+#review label { display: flex; gap: 7px; align-items: center; padding: 3px 0; }
+#review ol { margin: 0; padding-left: 18px; line-height: 1.8; }
+#review kbd { font: 11px ui-monospace, monospace; border: 1px solid #0003; border-radius: 3px; padding: 0 3px; }
+#stage { flex: 1; display: grid; place-items: center; overflow: hidden; position: relative; }
+#scaler { transform-origin: center; }
+
+/* ---------- Window ---------- */
+#win { position: relative; background: var(--paper); border-radius: 8px; box-shadow: 0 24px 70px #0003, 0 0 0 1px #0002; overflow: hidden; display: flex; flex-direction: column; }
+.titlebar { height: 32px; flex: none; display: flex; align-items: center; justify-content: flex-end; position: absolute; top: 0; right: 0; z-index: 40; }
+.titlebar span { width: 46px; height: 32px; display: grid; place-items: center; color: var(--sub); }
+.titlebar span:hover { background: var(--hover); }
+.titlebar span:last-child:hover { background: #c42b1c; color: #fff; }
+#views { position: relative; flex: 1; overflow: hidden; }
+.view { position: absolute; inset: 0; display: flex; background: var(--paper); will-change: transform; }
+
+/* ---------- Chat view (context only) ---------- */
+.msglist { width: var(--listW); flex: none; background: var(--list); display: flex; flex-direction: column; }
+.brand { height: 58px; display: flex; align-items: center; padding: 0 8px 0 16px; gap: 4px; font-size: 17px; font-weight: 600; flex: none; }
+.brand .grow { flex: 1; }
+.tool { width: 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; color: var(--sub); transition: background-color 90ms var(--ease); }
+.tool:hover { background: var(--hover); color: var(--ink); }
+.tool:active { background: var(--press); }
+.friend { display: flex; gap: 11px; align-items: center; margin: 0 8px; padding: 9px 10px; border-radius: 10px; transition: background-color 90ms var(--ease); }
+.friend:hover { background: var(--hover); }
+.friend.cur { background: var(--selected); }
+.face { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-weight: 600; flex: none; }
+.friend b { font-weight: 500; display: block; }
+.friend small { color: var(--sub); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
+.listfoot { margin-top: auto; padding: 10px; display: flex; gap: 6px; align-items: center; }
+.chip { height: 34px; border-radius: 17px; padding: 0 14px 0 10px; display: inline-flex; align-items: center; gap: 7px; font-weight: 500; transition: background-color 90ms, transform 90ms var(--ease), opacity 200ms; }
+.chip.accent { background: var(--accent); color: var(--on-accent); }
+.chip.accent:hover { background: color-mix(in srgb, var(--accent), var(--paper) 12%); }
+.chip:active { transform: scale(.97); }
+.chip .ring { width: 16px; height: 16px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(1turn); } }
+.chip-enter { animation: chipIn 320ms var(--ease) both; }
+@keyframes chipIn { from { opacity: 0; transform: translateY(8px) scale(.96); } }
+.conv { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.convhead { height: 58px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 150px 0 24px; font-weight: 600; font-size: 15px; }
+.transcript { flex: 1; overflow: auto; padding: 8px 0 20px; }
+.measure { width: min(var(--measure), calc(100% - 2 * var(--gutter))); margin: 0 auto; }
+.bubble { margin-left: auto; width: fit-content; max-width: 76%; background: var(--card); border-radius: 18px 18px 6px 18px; padding: 9px 15px; margin-bottom: 22px; }
+.reply { font: var(--text-size)/1.75 'Georgia', 'Noto Serif SC', 'SimSun', serif; margin: 0 0 18px; }
+.composer { flex: none; padding: 0 0 18px; }
+.box { border: 1px solid var(--edge); border-radius: 18px; background: var(--field); box-shadow: 0 2px 6px #402c1a08; padding: 10px 10px 8px 16px; }
+.box textarea { width: 100%; border: 0; background: none; resize: none; min-height: 26px; outline: none; font-size: 15px; }
+.box .bar { display: flex; align-items: center; gap: 4px; }
+.box .bar .grow { flex: 1; }
+.modelbtn { height: 32px; border-radius: 16px; padding: 0 10px; display: inline-flex; gap: 6px; align-items: center; color: var(--sub); font-size: 13px; transition: background-color 90ms; }
+.modelbtn:hover, .modelbtn[aria-expanded='true'] { background: var(--hover); color: var(--ink); }
+.modelbtn .caret { width: 14px; height: 14px; transition: transform 180ms var(--ease); }
+.modelbtn[aria-expanded='true'] .caret { transform: rotate(180deg); }
+.sendbtn { width: 34px; height: 34px; border-radius: 50%; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; }
+.usage { font-size: 12px; color: var(--sub); padding: 0 6px; }
+.flash { animation: flash 900ms var(--ease); }
+@keyframes flash { 0%, 100% { background: transparent; } 20% { background: var(--accent-soft); } }
+
+/* Model popover */
+#modelPop { position: absolute; z-index: 30; width: 340px; max-height: 440px; background: var(--paper); border: 1px solid var(--edge); border-radius: 14px; box-shadow: var(--pop); display: flex; flex-direction: column; overflow: hidden; transform-origin: var(--ox, 90%) 100%; opacity: 0; transform: scale(.94) translateY(6px); pointer-events: none; transition: opacity 140ms var(--ease), transform 160ms var(--ease); }
+#modelPop.open { opacity: 1; transform: none; pointer-events: auto; transition-duration: 180ms, 220ms; }
+#modelPop .search { margin: 10px; height: 36px; border-radius: 9px; background: var(--card); display: flex; align-items: center; gap: 8px; padding: 0 10px; color: var(--sub); flex: none; }
+#modelPop .search input { flex: 1; border: 0; background: none; outline: none; color: var(--ink); }
+#modelPop .scroll { overflow: auto; padding: 0 6px 8px; }
+#modelPop .grp { font-size: 12px; color: var(--sub); padding: 8px 10px 4px; }
+.opt { display: flex; align-items: center; width: 100%; height: 36px; border-radius: 8px; padding: 0 10px; text-align: left; gap: 8px; }
+.opt:hover, .opt.kb { background: var(--hover); }
+.opt[aria-selected='true'] { font-weight: 600; }
+.opt .ok { margin-left: auto; color: var(--accent); opacity: 0; transform: scale(.6); transition: opacity 150ms, transform 180ms var(--ease); }
+.opt[aria-selected='true'] .ok { opacity: 1; transform: none; }
+#modelPop .foot { border-top: 1px solid var(--line); padding: 9px 16px; font-size: 12px; color: var(--sub); flex: none; }
+
+/* ---------- Settings view ---------- */
+.prefs { display: grid; grid-template-columns: var(--listW) minmax(0, 1fr); width: 100%; }
+.prefnav { background: var(--list); display: flex; flex-direction: column; min-height: 0; }
+.prefnav .brand { gap: 6px; padding-left: 8px; }
+.filter { margin: 0 12px 12px; height: 34px; border-radius: 9px; background: var(--paper); border: 1px solid var(--line); display: flex; align-items: center; gap: 8px; padding: 0 10px; color: var(--sub); flex: none; transition: border-color 120ms; }
+.filter:focus-within { border-color: color-mix(in srgb, var(--accent) 60%, transparent); }
+.filter input { flex: 1; border: 0; background: none; outline: none; color: var(--ink); min-width: 0; }
+.navscroll { overflow: auto; flex: 1; padding: 0 8px 12px; }
+.navgroup { font-size: 12px; color: var(--dim); padding: 12px 10px 4px; }
+.navitem { position: relative; display: flex; align-items: center; gap: 11px; width: 100%; height: 38px; padding: 0 10px; border-radius: 8px; text-align: left; transition: background-color 90ms var(--ease); }
+.navitem:hover { background: var(--hover); }
+.navitem:active { background: var(--press); }
+.navitem[aria-current='page'] { background: var(--selected); font-weight: 500; }
+.navitem .lbl { flex: 1; min-width: 0; }
+.navitem .meta { font-size: 12px; color: var(--sub); }
+.navitem .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 4px; }
+.navitem .chev { display: none; color: var(--dim); }
+#navMark { position: absolute; left: 8px; width: 3px; height: 16px; border-radius: 2px; background: var(--accent); transition: transform 240ms var(--ease), opacity 150ms; pointer-events: none; }
+.prefpage { position: relative; overflow: hidden; min-width: 0; }
+.pagewrap { position: absolute; inset: 0; overflow: auto; will-change: transform, opacity; }
+.inner { max-width: calc(730px + 2 * var(--inset)); margin: 0 auto; padding: 0 var(--inset) 40px; }
+.heading { min-height: 78px; display: flex; align-items: center; gap: 6px; }
+.heading h2 { font-size: 24px; font-weight: 600; margin: 0; }
+.heading .back { display: none; }
+.lede { color: var(--sub); margin: -10px 0 18px; line-height: 1.65; }
+.section { font-size: 13px; font-weight: 500; color: var(--sub); margin: 22px 0 8px; }
+.card { background: var(--card); border-radius: 12px; overflow: hidden; }
+.srow { display: flex; align-items: center; gap: 14px; min-height: 58px; padding: 10px 16px; }
+.srow + .srow { border-top: 1px solid var(--line); }
+.srow .ico { color: var(--sub); }
+.srow .txt { flex: 1; min-width: 0; }
+.srow .txt b { font-weight: 500; display: block; }
+.srow .txt small { display: block; color: var(--sub); font-size: 12.5px; line-height: 1.6; }
+.srow.link { width: 100%; text-align: left; transition: background-color 90ms var(--ease); }
+.srow.link:hover { background: var(--hover); }
+.srow .val { color: var(--sub); font-size: 13px; }
+.btn { height: 32px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--edge); background: var(--paper); display: inline-flex; align-items: center; gap: 6px; transition: background-color 90ms, transform 90ms var(--ease); white-space: nowrap; }
+.btn:hover { background: var(--hover); }
+.btn:active { transform: scale(.98); }
+.btn.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; font-weight: 500; }
+.btn.primary:hover { background: color-mix(in srgb, var(--accent), var(--paper) 12%); }
+.btn.quiet { border-color: transparent; background: none; color: var(--sub); }
+.btn.quiet:hover { background: var(--hover); color: var(--ink); }
+.btn.danger { color: var(--danger); }
+.btn:disabled { opacity: .45; pointer-events: none; }
+.seg { display: inline-flex; background: var(--well); border: 1px solid transparent; border-radius: 9px; padding: 3px; position: relative; }
+.seg button { height: 28px; padding: 0 14px; border-radius: 6px; position: relative; z-index: 1; transition: color 150ms; }
+.seg button[aria-pressed='true'] { font-weight: 500; }
+.seg .mark { position: absolute; top: 3px; bottom: 3px; border-radius: 6px; background: var(--raise); box-shadow: 0 1px 3px #0000001f, 0 0 0 1px var(--line); transition: transform 220ms var(--ease), width 220ms var(--ease); }
+.swatches { display: flex; gap: 8px; }
+.sw { width: 24px; height: 24px; border-radius: 50%; position: relative; transition: transform 120ms var(--ease); }
+.sw:hover { transform: scale(1.08); }
+.sw[aria-pressed='true']::after { content: ''; position: absolute; inset: -4px; border-radius: 50%; border: 2px solid var(--sw); }
+.toggle { width: 40px; height: 20px; border-radius: 10px; border: 1px solid var(--sub); position: relative; flex: none; transition: background-color 150ms var(--ease), border-color 150ms; }
+.toggle::after { content: ''; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--sub); transition: transform 160ms var(--ease), background-color 150ms, width 120ms; }
+[aria-checked='true'] > .toggle { background: var(--accent); border-color: var(--accent); }
+[aria-checked='true'] > .toggle::after { transform: translateX(20px); background: var(--on-accent); }
+.srow:active .toggle::after { width: 15px; }
+.keys { font: 12px 'Segoe UI', sans-serif; color: var(--sub); }
+.keys kbd { font: inherit; border: 1px solid var(--edge); border-bottom-width: 2px; border-radius: 5px; padding: 1px 6px; background: var(--paper); color: var(--ink); }
+.preview { background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; margin-top: 8px; }
+.preview p { margin: 0; font: var(--pv-size, 16px)/1.75 var(--pv-font, 'Georgia', 'Noto Serif SC', 'SimSun', serif); }
+.empty { text-align: center; padding: 34px 20px; color: var(--sub); }
+.empty b { display: block; color: var(--ink); font-size: 15px; font-weight: 500; margin-bottom: 4px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 12px; font-size: 12px; background: var(--paper); border: 1px solid var(--line); }
+.pill.ok::before, .pill.warn::before, .pill.bad::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
+.pill.warn::before { background: var(--amber); }
+.pill.bad::before { background: var(--danger); }
+.friendchk { display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 12px 0 4px; border-radius: 15px; border: 1px solid var(--line); background: var(--paper); margin: 0 6px 6px 0; transition: background-color 120ms, border-color 120ms; }
+.friendchk .face { width: 22px; height: 22px; font-size: 11px; }
+.friendchk[aria-checked='true'] { border-color: color-mix(in srgb, var(--accent) 50%, transparent); background: var(--accent-soft); }
+.friendchk .tick { width: 14px; height: 14px; color: var(--accent); opacity: 0; transform: scale(.5); transition: opacity 120ms, transform 160ms var(--ease); }
+.friendchk[aria-checked='true'] .tick { opacity: 1; transform: none; }
+.path { font: 12px ui-monospace, 'Cascadia Mono', Consolas, monospace; color: var(--sub); word-break: break-all; }
+.toolrow { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.toolrow .path { flex: 1; }
+.proj { padding: 16px; }
+.proj + .proj { border-top: 1px solid var(--line); }
+.proj h4 { margin: 0; font-size: 15px; font-weight: 600; }
+.proj .sub { font-size: 12.5px; color: var(--sub); margin: 12px 0 6px; }
+.proj .acts { display: flex; gap: 6px; margin-top: 10px; }
+.removing { animation: out 220ms var(--ease) forwards; }
+@keyframes out { to { opacity: 0; transform: translateX(16px); } }
+.adding { animation: rise 300ms var(--ease) both; }
+@keyframes rise { from { opacity: 0; transform: translateY(10px); } }
+.svc { display: flex; align-items: baseline; gap: 10px; }
+.svc b { font-weight: 500; }
+.svc .models { color: var(--sub); font-size: 12.5px; }
+.note { font-size: 12.5px; color: var(--sub); line-height: 1.65; margin: 10px 2px 0; }
+.status { font-size: 12.5px; min-height: 20px; margin-top: 8px; color: var(--sub); transition: opacity 200ms; }
+
+/* Update */
+.vercard { background: var(--card); border-radius: 12px; padding: 18px 18px 16px; position: relative; overflow: hidden; }
+.vercard .row1 { display: flex; align-items: center; gap: 14px; }
+.vercard .logo { width: 44px; height: 44px; border-radius: 11px; background: linear-gradient(140deg, #3c4f6d, #8a5a1c); display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 18px; flex: none; }
+.vercard .t { flex: 1; min-width: 0; }
+.vercard .t b { font-size: 15px; font-weight: 600; display: block; }
+.vercard .t small { color: var(--sub); font-size: 12.5px; display: block; }
+.vercard .actions { display: flex; gap: 8px; flex: none; }
+.progress { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin-top: 16px; }
+.progress i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 3px; transition: width 200ms linear; }
+.progress.ind i { width: 30%; animation: ind 1.2s var(--ease) infinite; }
+@keyframes ind { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+.pmeta { display: flex; justify-content: space-between; font-size: 12px; color: var(--sub); margin-top: 6px; font-variant-numeric: tabular-nums; }
+.notes { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.notes h5 { margin: 0 0 6px; font-size: 13px; font-weight: 600; }
+.notes ul { margin: 0; padding-left: 18px; color: var(--sub); line-height: 1.8; font-size: 13px; }
+.swap { animation: swap 260ms var(--ease) both; }
+@keyframes swap { from { opacity: 0; transform: translateY(6px); } }
+.errline { color: var(--danger); }
+
+/* ---------- Dialog ---------- */
+#scrim { position: absolute; inset: 0; background: var(--scrim); z-index: 50; opacity: 0; pointer-events: none; transition: opacity 180ms var(--ease); }
+#scrim.show { opacity: 1; pointer-events: auto; }
+#dialog { position: absolute; left: 50%; top: 50%; z-index: 51; width: min(440px, calc(100% - 32px)); background: var(--paper); border-radius: 14px; box-shadow: var(--pop); padding: 22px 24px 18px; opacity: 0; transform: translate(-50%, -50%) scale(.96); pointer-events: none; transition: opacity 140ms var(--ease), transform 160ms var(--ease); }
+#dialog.show { opacity: 1; transform: translate(-50%, -50%); pointer-events: auto; transition-duration: 200ms, 220ms; }
+#dialog h3 { margin: 0 0 10px; font-size: 17px; font-weight: 600; }
+#dialog .body { color: var(--sub); line-height: 1.7; }
+#dialog .body ul { margin: 8px 0 0; padding-left: 18px; }
+#dialog .acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+#dialog label.f { display: block; font-size: 12.5px; color: var(--sub); margin: 12px 0 4px; }
+#dialog input.f, #dialog textarea.f { width: 100%; border: 1px solid var(--edge); background: var(--field); border-radius: 8px; padding: 7px 10px; outline: none; }
+#dialog textarea.f { height: 64px; resize: none; font: 12px ui-monospace, Consolas, monospace; }
+#dialog .f:focus { border-color: color-mix(in srgb, var(--accent) 60%, transparent); }
+
+/* Inline toast near the composer / page */
+#toast { position: absolute; left: 50%; bottom: 118px; z-index: 60; background: var(--ink); color: var(--paper); padding: 9px 16px; border-radius: 10px; font-size: 13px; transform: translate(-50%, 10px); opacity: 0; transition: opacity 180ms var(--ease), transform 220ms var(--ease); pointer-events: none; white-space: nowrap; }
+#toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* ---------- Narrow window: one column, category → detail pushes ---------- */
+#win.narrow .msglist { width: 100%; }
+#win.narrow .conv { display: none; }
+#win.narrow .prefs { grid-template-columns: 100%; position: relative; }
+#win.narrow .prefnav, #win.narrow .prefpage { grid-area: 1 / 1; }
+#win.narrow .prefnav .brand { font-size: 18px; }
+#win.narrow .brand { padding-right: 146px; }
+#win.narrow .heading { padding-right: 126px; }
+#win.narrow .navitem { height: 46px; }
+#win.narrow .navitem .chev { display: block; margin-left: 6px; }
+#win.narrow .navitem[aria-current='page'] { background: none; font-weight: 400; }
+#win.narrow #navMark { display: none; }
+#win.narrow .heading { min-height: 64px; }
+#win.narrow .heading h2 { font-size: 18px; }
+#win.narrow .heading .back { display: grid; margin-left: -8px; }
+#win.narrow .vercard .row1 { flex-wrap: wrap; }
+#win.narrow .vercard .actions { width: 100%; justify-content: flex-end; }
+</style>
+</head>
+<body>
+<aside id="review">
+  <h1>Windows 设置与更新样稿</h1>
+  <p>可交互样稿，数据均为示例。规则见 DESIGN_SYSTEM.md。</p>
+  <fieldset><legend>窗口</legend>
+    <label><input type="radio" name="size" value="1280x800" checked /> 1280 × 800</label>
+    <label><input type="radio" name="size" value="536x739" /> 536 × 739（窄窗）</label>
+    <label><input type="radio" name="size" value="1920x1080" /> 1920 × 1080</label>
+  </fieldset>
+  <fieldset><legend>模拟更新</legend>
+    <label><input type="radio" name="upd" value="latest" /> 已是最新</label>
+    <label><input type="radio" name="upd" value="found" checked /> 发布了新版本</label>
+    <label><input type="radio" name="upd" value="fail" /> 下载会失败</label>
+  </fieldset>
+  <fieldset><legend>评审工具</legend>
+    <label><input type="checkbox" id="slow" /> 慢放 ×4</label>
+    <label><input type="checkbox" id="reduce" /> 减少动态效果</label>
+  </fieldset>
+  <fieldset><legend>试一试</legend>
+    <ol>
+      <li>左下角「更新到 0.0.37」：确认 → 下载进度 → 准备安装。</li>
+      <li>设置（<kbd>Ctrl</kbd>+<kbd>,</kbd>）→ 版本与更新，看同一份进度；<kbd>Esc</kbd> 原路返回聊天。</li>
+      <li>项目文件夹：勾选好友、登记、移除。</li>
+      <li>受邀访问：连接其他设备。</li>
+      <li>输入区模型按钮：从按钮展开，↑↓ 选，回车确认。</li>
+      <li>切到 536 × 739，看分类 → 详情的横推和返回。</li>
+    </ol>
+  </fieldset>
+</aside>
+<main id="stage"><div id="scaler"><div id="win">
+  <div class="titlebar" aria-hidden="true"><span>—</span><span>☐</span><span>✕</span></div>
+  <div id="views"></div>
+  <div id="modelPop" role="listbox" aria-label="选择模型"></div>
+  <div id="scrim"></div>
+  <div id="dialog" role="dialog" aria-modal="true"></div>
+  <div id="toast" role="status"></div>
+</div></div></main>
+
+<script>
+'use strict';
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const win = $('#win'), views = $('#views');
+const P = {
+  back: '<path d="M14 5l-7 7 7 7"/>', right: '<path d="M9 6l6 6-6 6"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M4.2 7.5l2.1 1.2M17.7 15.3l2.1 1.2M4.2 16.5l2.1-1.2M17.7 8.7l2.1-1.2"/>',
+  palette: '<path d="M12 3a9 9 0 100 18c1.2 0 1.6-.9 1.2-1.8-.5-1-.1-2.2 1.2-2.2H17a4 4 0 004-4c0-5.5-4-10-9-10z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/>',
+  keyboard: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/>', pc: '<rect x="3" y="4.5" width="18" height="12" rx="1.6"/><path d="M8 20h8M12 16.5V20"/>',
+  folder: '<path d="M3.5 7.5a2 2 0 012-2h4l2 2h7a2 2 0 012 2v7.5a2 2 0 01-2 2h-13a2 2 0 01-2-2z"/>', devices: '<rect x="3" y="5" width="13" height="10" rx="1.5"/><path d="M7 19h5"/><rect x="17" y="8" width="4.5" height="11" rx="1.2"/>',
+  update: '<path d="M20 12a8 8 0 11-2.3-5.6M20 4v4.5h-4.5"/>', download: '<path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/>', plus: '<path d="M12 5v14M5 12h14"/>', check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  down: '<path d="M6 9l6 6 6-6"/>', send: '<path d="M5 12h12M12 6l6 6-6 6"/>', clip: '<path d="M16.5 8.5l-6.8 6.8a2 2 0 01-2.8-2.8L14 5.4a3.5 3.5 0 015 5L11.6 18"/>', shield: '<path d="M12 3l7 3v6c0 4.4-3 7.5-7 9-4-1.5-7-4.6-7-9V6z"/>',
+  eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>', tray: '<path d="M4 14h4l1.5 2.5h5L16 14h4M4 14l2-8h12l2 8v5H4z"/>', list: '<path d="M8 7h12M8 12h12M8 17h12M4 7h.01M4 12h.01M4 17h.01"/>',
+  font: '<path d="M5 19L11 5h2l6 14M8 14h8"/>', phone: '<rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/>', server: '<rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="13" width="16" height="7" rx="1.5"/><path d="M8 7.5h.01M8 16.5h.01"/>',
+  link: '<path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1"/>', trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
+};
+const ic = (n, c = '') => `<svg class="i ${c}" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+
+/* ---------- State ---------- */
+const S = {
+  slow: 1, reduce: false, narrow: false,
+  theme: 'paper', accent: 'lake', density: '标准', font: '系统默认', size: '标准', previews: true, send: 'ctrl',
+  model: 'claude-opus-4-6-H',
+  update: { mode: 'found', phase: 'idle', checkedAt: '18:52', percent: 0, latest: false },
+  page: 'appearance', detail: false,
+  friends: [{ id: 'xl', name: '小林', c: '#8a5a1c' }, { id: 'xk', name: '小克', c: '#285ea8' }, { id: 'xm', name: '小满', c: '#685a96' }],
+  projects: [
+    { name: 'dalapp', path: 'D:\\dalapp', who: ['xk'], tools: ['C:\\Program Files\\Git\\cmd', 'D:\\Android\\Android Studio\\jbr\\bin'] },
+    { name: '周报', path: 'D:\\文档\\周报', who: ['xl', 'xk'], tools: [] },
+  ],
+  homes: [{ device: '家里的电脑', state: 'online', friends: 2 }],
+};
+const providers = [
+  ['小克', ['claude-opus-4-5-H', 'claude-opus-4-6-H', 'claude-opus-5-5-H', 'claude-opus-5-6', 'kimi-k3']],
+  ['哈基米', ['gemini-4-carbon', 'gemini-4-neon', 'gemini-helium', 'gemini-4-argon']],
+  ['OpenAI Responses', ['gpt-6-luna', 'gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.3-astra-k']],
+];
+const NEXT = { version: '0.0.37', size: 73.4 };
+const pages = [
+  { group: '桌面', items: [['appearance', 'palette', '外观'], ['chat', 'keyboard', '聊天与快捷键']] },
+  { group: '这台电脑', items: [['device', 'pc', '这台电脑'], ['projects', 'folder', '项目文件夹'], ['invites', 'devices', '受邀访问'], ['version', 'update', '版本与更新']] },
+];
+const keywords = { appearance: '主题 暖白 深色 强调色 字体 字号 间距 列表', chat: '发送 回车 换行 快捷键 预览 托盘', device: '设备 宿主 好友 服务 模型 手机', projects: '文件夹 项目 工作区 授权 Git Java 工具', invites: '连接 邀请 设备 核对码', version: '更新 下载 安装 版本' };
+const ms = (n) => (S.reduce ? Math.min(n, 100) : n) * S.slow;
+
+/* ---------- Window size ---------- */
+function setSize(w, h) {
+  win.style.width = w + 'px'; win.style.height = h + 'px';
+  S.narrow = w <= 760; win.classList.toggle('narrow', S.narrow);
+  win.style.setProperty('--listW', `clamp(248px, ${0.19 * w}px, 318px)`);
+  win.style.setProperty('--measure', `clamp(560px, ${0.44 * w}px, 884px)`);
+  win.style.setProperty('--gutter', `${Math.max(20, Math.min(40, 0.0225 * w))}px`);
+  win.style.setProperty('--text-size', `${Math.max(16, Math.min(18, 0.01 * w))}px`);
+  win.style.setProperty('--inset', w <= 520 ? '17px' : S.narrow ? '20px' : w <= 900 ? '22px' : `${Math.max(26, Math.min(66, w / 25))}px`);
+  fit(); render();
+}
+function fit() {
+  const st = $('#stage'); const w = parseFloat(win.style.width), h = parseFloat(win.style.height);
+  const k = Math.min(1, (st.clientWidth - 40) / w, (st.clientHeight - 40) / h);
+  $('#scaler').style.transform = `scale(${k})`;
+}
+addEventListener('resize', fit);
+
+/* ---------- Views ---------- */
+let stack = []; // 'chat' | 'settings'
+function chatView() {
+  const u = S.update;
+  const chip = u.phase === 'downloading' ? `<button class="chip accent" data-act="open-version"><span class="ring"></span>正在下载 ${u.percent}%</button>`
+    : u.phase === 'preparing' ? `<button class="chip accent" data-act="open-version"><span class="ring"></span>正在准备安装…</button>`
+    : u.found && u.phase !== 'failed' ? `<button class="chip accent chip-enter" data-act="update">${ic('download')}更新到 ${NEXT.version}</button>`
+    : u.phase === 'failed' ? `<button class="chip" data-act="open-version" style="color:var(--danger)">${ic('update')}更新未完成</button>` : '';
+  return `<div class="msglist">
+      <div class="brand"><span class="grow">Dalapp</span><button class="tool" aria-label="搜索">${ic('search')}</button><button class="tool" aria-label="新建">${ic('plus')}</button></div>
+      <div class="friend cur"><span class="face" style="background:#8a5a1c">林</span><span style="min-width:0"><b>小林</b><small>周报已经整理好了，你看看第三段。</small></span></div>
+      <div class="friend"><span class="face" style="background:#285ea8">克</span><span style="min-width:0"><b>小克</b><small>构建通过，等你确认再推送。</small></span></div>
+      <div class="friend"><span class="face" style="background:#685a96">满</span><span style="min-width:0"><b>小满 · 家里的电脑</b><small>好的，明早提醒你。</small></span></div>
+      <div class="listfoot"><button class="tool" data-act="settings" aria-label="设置 (Ctrl+,)" title="设置 Ctrl+,">${ic('gear')}</button><span id="chipSlot">${chip}</span></div>
+    </div>
+    <div class="conv">
+      <div class="convhead"><span class="face" style="width:28px;height:28px;font-size:12px;background:#8a5a1c">林</span>小林</div>
+      <div class="transcript"><div class="measure">
+        <div class="bubble">帮我把这周的周报收个尾，数据用最新的。</div>
+        <p class="reply">好了。第三段的数据按本周汇总更新了：活跃用户 1,284，环比上升 6.2%。结论我挪到了最前面，方便你先看。</p>
+        <p class="reply" style="color:var(--sub)">要不要我顺手把图表也换成新数据？</p>
+      </div></div>
+      <div class="composer"><div class="measure"><div class="box">
+        <textarea rows="1" placeholder="发消息给小林"></textarea>
+        <div class="bar"><button class="tool" aria-label="附件">${ic('clip')}</button><button class="tool" aria-label="权限">${ic('shield')}</button><span class="grow"></span>
+          <span class="usage">28%</span><button class="modelbtn" id="modelBtn" aria-haspopup="listbox" aria-expanded="false" data-act="models"><span id="modelName">${S.model}</span>${ic('down', 'caret')}</button>
+          <button class="sendbtn" aria-label="发送">${ic('send')}</button></div>
+      </div></div></div>
+    </div>`;
+}
+function settingsView() {
+  return `<div class="prefs">
+    <nav class="prefnav">
+      <div class="brand"><button class="tool" data-act="back" aria-label="返回对话 (Esc)" title="返回对话 Esc">${ic('back')}</button>设置</div>
+      <label class="filter">${ic('search')}<input id="filter" placeholder="搜索设置" /></label>
+      <div class="navscroll" id="navlist" style="position:relative"><span id="navMark"></span>${navHtml('')}</div>
+    </nav>
+    <section class="prefpage" id="prefpage"></section>
+  </div>`;
+}
+function navHtml(q) {
+  const hit = (id, title) => !q || title.includes(q) || keywords[id].toLowerCase().includes(q.toLowerCase());
+  const out = pages.map(({ group, items }) => {
+    const rows = items.filter(([id, , t]) => hit(id, t)).map(([id, icon, t]) => `<button class="navitem" data-page="${id}" ${id === S.page ? 'aria-current="page"' : ''}>${ic(icon)}<span class="lbl">${t}</span>${navMeta(id)}${ic('right', 'chev')}</button>`).join('');
+    return rows ? `<div class="navgroup">${group}</div>${rows}` : '';
+  }).join('');
+  return out || '<div class="empty" style="padding:24px 8px"><b>没有找到相关设置</b>换个词试试</div>';
+}
+function navMeta(id) {
+  const u = S.update;
+  if (id === 'version') return u.found && u.phase !== 'failed' ? '<span class="dot" aria-label="有新版本"></span>' : `<span class="meta">${u.phase === 'failed' ? '未完成' : '0.0.36'}</span>`;
+  if (id === 'projects') return `<span class="meta">${S.projects.length}</span>`;
+  if (id === 'invites') return `<span class="meta">${S.homes.length}</span>`;
+  return '';
+}
+function placeNavMark(animate = true) {
+  const list = $('#navlist'); if (!list) return; const cur = $('.navitem[aria-current]', list); const mark = $('#navMark');
+  if (!cur) { mark.style.opacity = 0; return; }
+  if (!animate) mark.style.transition = 'none';
+  mark.style.opacity = 1; mark.style.transform = `translateY(${cur.offsetTop + cur.offsetHeight / 2 - 8}px)`;
+  if (!animate) requestAnimationFrame(() => (mark.style.transition = ''));
+}
+
+/* ---------- Page content ---------- */
+const swatch = (k, c) => `<button class="sw" style="background:${c};--sw:${c}" data-accent="${k}" aria-pressed="${S.accent === k}" aria-label="${k}"></button>`;
+const seg = (key, opts) => `<span class="seg" data-seg="${key}"><span class="mark"></span>${opts.map((o) => `<button data-v="${o}" aria-pressed="${S[key] === o}">${o}</button>`).join('')}</span>`;
+const tog = (key, title, sub) => `<button class="srow link" role="switch" aria-checked="${!!S[key]}" data-toggle="${key}"><span class="txt"><b>${title}</b>${sub ? `<small>${sub}</small>` : ''}</span><span class="toggle"></span></button>`;
+function heading(t) { return `<div class="heading"><button class="tool back" data-act="detail-back" aria-label="返回设置">${ic('back')}</button><h2 tabindex="-1">${t}</h2></div>`; }
+const content = {
+  appearance: () => heading('外观') + `
+    <div class="section">界面</div><div class="card">
+      <div class="srow"><span class="txt"><b>应用主题</b></span>${seg('theme', ['暖白', '深色']).replace(/data-v="暖白" aria-pressed="false"/, S.theme === 'paper' ? 'data-v="暖白" aria-pressed="true"' : 'data-v="暖白" aria-pressed="false"').replace(/data-v="深色" aria-pressed="false"/, S.theme === 'night' ? 'data-v="深色" aria-pressed="true"' : 'data-v="深色" aria-pressed="false"')}</div>
+      <div class="srow"><span class="txt"><b>强调色</b><small>只用于按钮、选中和进度，不铺底色</small></span><span class="swatches">${swatch('ink', 'var(--ink)')}${swatch('lake', '#285ea8')}${swatch('sea', '#286f71')}${swatch('iris', '#685a96')}${swatch('jade', '#167448')}${swatch('rose', '#985267')}</span></div>
+      <div class="srow"><span class="txt"><b>消息列表间距</b></span>${seg('density', ['紧凑', '标准'])}</div>
+    </div>
+    <div class="section">聊天文字</div><div class="card">
+      <div class="srow"><span class="txt"><b>字体</b></span>${seg('font', ['系统默认', '宋体'])}</div>
+      <div class="srow"><span class="txt"><b>字号</b></span>${seg('size', ['小', '标准', '大'])}</div>
+    </div>
+    <div class="preview" id="pv"><p>好了。第三段的数据按本周汇总更新了，结论我挪到了最前面，方便你先看。</p></div>`,
+  chat: () => heading('聊天与快捷键') + `
+    <div class="section">发送</div><div class="card">
+      <div class="srow"><span class="txt"><b>发送消息</b><small>输入法选词时按回车不会发送</small></span>${seg('send', ['Enter', 'Ctrl + Enter']).replace(/aria-pressed="(true|false)"/g, (m, _x, i) => m)}</div>
+    </div>
+    <div class="section">消息列表</div><div class="card">${tog('previews', '显示消息预览', '在好友名字下显示最后一条消息')}</div>
+    <div class="section">快捷键</div><div class="card">
+      ${[['搜索', 'Ctrl', 'K'], ['设置', 'Ctrl', ','], ['返回', 'Esc'], ['聊天 / 并排 / 工作', 'Alt', '1 / 2 / 3']].map(([t, ...k]) => `<div class="srow"><span class="txt"><b>${t}</b></span><span class="keys">${k.map((x) => `<kbd>${x}</kbd>`).join(' + ')}</span></div>`).join('')}
+    </div>
+    <div class="section">窗口</div><div class="card"><div class="srow"><span class="ico">${ic('tray')}</span><span class="txt"><b>关闭窗口时</b><small>好友在后台继续工作，从托盘图标重新打开</small></span><span class="val">收起到托盘</span></div></div>`,
+  device: () => heading('这台电脑') + `
+    <div class="card">
+      <div class="srow"><span class="ico">${ic('pc')}</span><span class="txt"><b>HENRY-PC</b><small>Dalapp 宿主正在运行 · 已运行 3 小时</small></span><span class="pill ok">在线</span></div>
+      <div class="srow"><span class="ico">${ic('phone')}</span><span class="txt"><b>管理手机</b><small>Henry 的手机 · 18:51 同步</small></span></div>
+    </div>
+    <div class="section">住在这台电脑上的好友</div><div class="card">
+      ${S.friends.slice(0, 2).map((f) => `<div class="srow"><span class="face" style="width:30px;height:30px;font-size:13px;background:${f.c}">${f.name[1]}</span><span class="txt"><b>${f.name}</b></span><span class="val">${f.id === 'xk' ? '正在工作' : '空闲'}</span></div>`).join('')}
+    </div>
+    <div class="section">收到的模型服务</div><div class="card">
+      ${providers.map(([p, m]) => `<div class="srow"><span class="txt svc"><b>${p}</b><span class="models">${m.length} 个模型</span></span></div>`).join('')}
+    </div>
+    <p class="note">服务和模型在管理手机「设置 → 模型服务」修改，保存后自动同步到这台电脑。聊天时在输入区选择模型。</p>`,
+  projects: () => heading('项目文件夹') + `
+    <p class="lede">登记这台电脑上已有的文件夹，勾选的好友可以在里面读写文件、运行命令，并按好友自己的审批设置确认。</p>
+    <div style="display:flex;gap:8px;align-items:center"><button class="btn primary" data-act="add-project">${ic('plus')}登记文件夹</button><span class="status" id="projStatus" style="margin:0"></span></div>
+    <div class="card" id="projList" style="margin-top:14px">${projectsHtml()}</div>
+    <p class="note">命令以运行 Dalapp 的 Windows 账户执行，可以访问该账户能访问的其他位置。移除登记不会删除文件夹。管理手机看到的是同一份列表。</p>`,
+  invites: () => heading('受邀访问') + `
+    <p class="lede">接收其他设备的邀请，在这里和住在那台设备上的好友聊天。好友和聊天记录仍留在原设备上。</p>
+    <button class="btn primary" data-act="invite">${ic('link')}连接其他设备</button>
+    <div class="card" id="homeList" style="margin-top:14px">${homesHtml()}</div>
+    <p class="note">自己的电脑不用在这里连接，用管理手机扫码配对即可。</p>`,
+  version: () => heading('版本与更新') + `<div id="verBox">${versionHtml()}</div>
+    <p class="note">每 30 分钟自动检查一次。下载会核对文件大小和签名摘要，不完整的安装包会被丢弃。</p>`,
+};
+function projectsHtml() {
+  if (!S.projects.length) return `<div class="empty"><b>还没有登记项目文件夹</b>登记后，可以让好友在里面写代码、整理文档。</div>`;
+  return S.projects.map((p, i) => `<div class="proj" data-i="${i}">
+    <h4>${esc(p.name)}</h4><div class="path">${esc(p.path)}</div>
+    <div class="sub">可以在这里工作的好友</div>
+    <div>${S.friends.map((f) => `<button class="friendchk" role="checkbox" aria-checked="${p.who.includes(f.id)}" data-proj="${i}" data-friend="${f.id}"><span class="face" style="background:${f.c}">${f.name[1]}</span>${f.name}${ic('check', 'tick')}</button>`).join('')}</div>
+    <div class="sub">命令可用的工具位置 <span style="color:var(--dim)">· Git、Java 等程序装在哪里</span></div>
+    ${p.tools.length ? p.tools.map((t, k) => `<div class="toolrow"><span class="path">${esc(t)}</span><button class="btn quiet" data-act="rm-tool" data-proj="${i}" data-k="${k}" aria-label="移除工具位置">${ic('x')}</button></div>`).join('') : '<div class="path" style="color:var(--dim)">还没有添加</div>'}
+    <div class="acts"><button class="btn" data-act="add-tool" data-proj="${i}">${ic('plus')}添加工具位置</button><button class="btn quiet danger" data-act="rm-project" data-proj="${i}">移除登记</button></div>
+  </div>`).join('');
+}
+function homesHtml() {
+  if (!S.homes.length) return `<div class="empty"><b>还没有连接其他设备</b>拿到管理手机发出的使用端邀请后，在这里连接。</div>`;
+  return S.homes.map((h, i) => `<div class="srow"><span class="ico">${ic(h.state === 'pending' ? 'link' : 'pc')}</span><span class="txt"><b>${esc(h.device)}</b><small>${h.state === 'online' ? `已连接 · ${h.friends} 位好友` : `请在管理手机上核对代码并授权 · 核对码 <b style="display:inline;letter-spacing:.08em">${h.code}</b>`}</small></span>
+    ${h.state === 'online' ? '<span class="pill ok">在线</span>' : '<span class="pill warn">待授权</span>'}<button class="btn quiet" data-act="rm-home" data-i="${i}">从本机移除</button></div>`).join('');
+}
+function versionHtml() {
+  const u = S.update;
+  const card = (title, sub, actions, extra = '') => `<div class="vercard swap"><div class="row1"><span class="logo">D</span><span class="t"><b>${title}</b><small>${sub}</small></span><span class="actions">${actions}</span></div>${extra}</div>`;
+  const notes = `<div class="notes"><h5>0.0.37 更新内容</h5><ul><li>设置重新分组，项目文件夹和受邀访问直接在设置里管理。</li><li>页面进入和返回改为横向推入、原路退出。</li><li>修复窄窗下聊天输入框被遮挡。</li></ul></div>`;
+  switch (u.phase) {
+    case 'checking': return card('正在检查更新…', '当前版本 0.0.36', '', '<div class="progress ind"><i></i></div>');
+    case 'downloading': {
+      const got = (NEXT.size * u.percent / 100).toFixed(1);
+      return card(`正在下载 ${NEXT.version}`, '下载期间好友照常工作', `<button class="btn" data-act="cancel-dl">取消</button>`,
+        `<div class="progress"><i style="width:${u.percent}%"></i></div><div class="pmeta"><span>${got} / ${NEXT.size} MB</span><span>${u.percent}%</span></div>`);
+    }
+    case 'preparing': return card('正在准备安装…', '好友会停下约一分钟，装好后窗口自动重新打开', '', '<div class="progress ind"><i></i></div>');
+    case 'failed': return card('更新没有完成', '<span class="errline">网络中断，安装包没有下载完整。</span>这台电脑上的 Dalapp 照常运行。', `<button class="btn primary" data-act="update">重试</button>`, notes);
+  }
+  if (u.found) return card(`Dalapp ${NEXT.version} 可以更新`, `当前版本 0.0.36 · 安装包 ${NEXT.size} MB`, `<button class="btn primary" data-act="update">${ic('download')}下载并安装</button>`, notes);
+  return card('已是最新版本', `当前版本 0.0.36 · ${u.checkedAt} 检查过`, `<button class="btn" data-act="check">检查更新</button>`);
+}
+
+/* ---------- Render ---------- */
+function render() {
+  views.innerHTML = '';
+  stack.forEach((v, i) => {
+    const el = document.createElement('div'); el.className = 'view'; el.dataset.v = v;
+    el.innerHTML = v === 'chat' ? chatView() : settingsView();
+    if (i < stack.length - 1) el.style.visibility = 'hidden';
+    views.appendChild(el);
+  });
+  if (stack.at(-1) === 'settings') { showPage(S.page, false); applyNarrowSettings(false); }
+}
+function refreshChip() { const slot = $('#chipSlot'); if (!slot) return; const tmp = document.createElement('div'); tmp.innerHTML = chatView(); slot.innerHTML = $('#chipSlot', tmp).innerHTML; }
+function refreshNav() { const nav = $('#navlist'); if (!nav) return; const q = $('#filter').value.trim(); nav.innerHTML = '<span id="navMark"></span>' + navHtml(q); placeNavMark(false); }
+function refreshVersion() { const box = $('#verBox'); if (box) box.innerHTML = versionHtml(); refreshChip(); refreshNav(); }
+
+/* ---------- Motion helpers ---------- */
+const EMPH = 'cubic-bezier(.2,0,0,1)';
+function animate(el, frames, dur, easing = EMPH) {
+  if (!el) return Promise.resolve();
+  if (S.reduce) { frames = [{ opacity: frames[0].opacity ?? 0.001 }, { opacity: frames.at(-1).opacity ?? 1 }]; }
+  return el.animate(frames, { duration: ms(dur), easing, fill: 'none' }).finished.catch(() => {});
+}
+// Parent → child: new view from the right, old view shifts left 25% and dims a little.
+function pushAnim(incoming, outgoing) {
+  const w = incoming.offsetWidth;
+  animate(incoming, [{ transform: `translateX(${w}px)`, boxShadow: '-12px 0 32px #0000' }, { transform: 'translateX(0)', boxShadow: '-12px 0 32px #0000001a' }], 360);
+  return animate(outgoing, [{ transform: 'translateX(0)', filter: 'brightness(1)' }, { transform: `translateX(${-0.25 * w}px)`, filter: 'brightness(.94)' }], 360);
+}
+function popAnim(leaving, revealed) {
+  const w = leaving.offsetWidth;
+  animate(revealed, [{ transform: `translateX(${-0.25 * w}px)`, filter: 'brightness(.94)' }, { transform: 'translateX(0)', filter: 'brightness(1)' }], 300);
+  return animate(leaving, [{ transform: 'translateX(0)' }, { transform: `translateX(${w}px)` }], 300);
+}
+
+/* ---------- Navigation ---------- */
+function openSettings(page) {
+  closePop();
+  if (page) S.page = page;
+  if (stack.at(-1) === 'settings') { showPage(S.page); if (S.narrow) openDetail(); return; }
+  const prev = views.lastElementChild;
+  stack.push('settings');
+  const el = document.createElement('div'); el.className = 'view'; el.dataset.v = 'settings'; el.innerHTML = settingsView(); views.appendChild(el);
+  S.detail = !!page && S.narrow;
+  showPage(S.page, false); applyNarrowSettings(false);
+  pushAnim(el, prev).then(() => { prev.style.visibility = 'hidden'; });
+  requestAnimationFrame(() => placeNavMark(false));
+}
+function back() {
+  if ($('#dialog').classList.contains('show')) return closeDialog();
+  if ($('#modelPop').classList.contains('open')) return closePop(true);
+  if (stack.at(-1) === 'settings') {
+    if (S.narrow && S.detail) return closeDetail();
+    const leaving = views.lastElementChild, revealed = leaving.previousElementSibling;
+    stack.pop(); revealed.style.visibility = '';
+    popAnim(leaving, revealed).then(() => leaving.remove());
+  }
+}
+function showPage(id, animate = true) {
+  const host = $('#prefpage'); if (!host) return;
+  const old = $('.pagewrap', host);
+  const prevIndex = order.indexOf(S.page);
+  S.page = id;
+  $$('.navitem').forEach((b) => (b.dataset.page === id ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')));
+  placeNavMark(animate);
+  const wrap = document.createElement('div'); wrap.className = 'pagewrap'; wrap.innerHTML = `<div class="inner">${content[id]()}</div>`;
+  host.appendChild(wrap);
+  afterPage(wrap);
+  if (old) {
+    if (animate && !S.narrow) {
+      // Peers in the wide layout: short cross-fade with a small lift in the direction of travel.
+      const dir = order.indexOf(id) >= prevIndex ? 1 : -1;
+      old.style.pointerEvents = 'none';
+      animateTo(old, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: `translateY(${-6 * dir}px)` }], 120).then(() => old.remove());
+      animateTo(wrap, [{ opacity: 0, transform: `translateY(${10 * dir}px)` }, { opacity: 1, transform: 'none' }], 220);
+    } else old.remove();
+  }
+}
+const order = pages.flatMap((g) => g.items.map((x) => x[0]));
+function animateTo(el, frames, dur) { return animate(el, frames, dur); }
+function applyNarrowSettings(animateIt = true) {
+  const nav = $('.prefnav'), page = $('#prefpage'); if (!nav) return;
+  if (!S.narrow) { nav.style.visibility = ''; page.style.visibility = ''; return; }
+  nav.style.visibility = S.detail ? 'hidden' : ''; page.style.visibility = S.detail ? '' : 'hidden';
+}
+function openDetail() {
+  if (!S.narrow || S.detail) return;
+  const nav = $('.prefnav'), page = $('#prefpage');
+  S.detail = true; page.style.visibility = ''; page.style.background = 'var(--paper)';
+  pushAnim(page, nav).then(() => { if (S.detail) nav.style.visibility = 'hidden'; });
+  setTimeout(() => $('.heading h2', page)?.focus({ preventScroll: true }), ms(360));
+}
+function closeDetail() {
+  const nav = $('.prefnav'), page = $('#prefpage');
+  S.detail = false; nav.style.visibility = '';
+  popAnim(page, nav).then(() => { if (!S.detail) page.style.visibility = 'hidden'; });
+}
+
+/* ---------- After a page is built: measure segmented marks, preview ---------- */
+function afterPage(root) {
+  $$('.seg', root).forEach(placeSeg);
+  const pv = $('#pv', root); if (pv) applyPreview(pv);
+}
+function placeSeg(seg) {
+  const key = seg.dataset.seg; const cur = key === 'theme' ? (S.theme === 'paper' ? '暖白' : '深色') : key === 'send' ? (S.send === 'ctrl' ? 'Ctrl + Enter' : 'Enter') : S[key];
+  const btn = $$('button', seg).find((b) => b.dataset.v === cur); const mark = $('.mark', seg);
+  $$('button', seg).forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+  requestAnimationFrame(() => { if (!btn) return; mark.style.width = btn.offsetWidth + 'px'; mark.style.transform = `translateX(${btn.offsetLeft - 3}px)`; mark.style.left = '3px'; });
+}
+function applyPreview(pv) {
+  pv.style.setProperty('--pv-size', { 小: '15px', 标准: '16px', 大: '18px' }[S.size]);
+  pv.style.setProperty('--pv-font', S.font === '宋体' ? "'SimSun', 'Songti SC', serif" : "'Georgia', 'Noto Serif SC', 'SimSun', serif");
+}
+
+/* ---------- Update flow ---------- */
+let dlTimer = null;
+function startUpdate() {
+  const busy = S.friends.filter((f) => f.id === 'xk');
+  dialog(`更新到 ${NEXT.version}？`, `<p style="margin:0">下载完成后，这台电脑上的 Dalapp 会停下约一分钟，装好后窗口自动重新打开。</p>
+    ${busy.length ? `<p style="margin:10px 0 0">正在工作的好友会被中断，重新打开后会提示你核对：</p><ul>${busy.map((f) => `<li>${f.name} · 正在运行 dalapp 的构建</li>`).join('')}</ul>` : ''}`,
+    [['稍后', 'quiet', closeDialog], ['下载并安装', 'primary', () => { closeDialog(); download(); }]]);
+}
+function download() {
+  const u = S.update; u.phase = 'downloading'; u.percent = 0; refreshVersion();
+  clearInterval(dlTimer);
+  dlTimer = setInterval(() => {
+    u.percent = Math.min(100, u.percent + 3 + Math.round(Math.random() * 4));
+    if (u.mode === 'fail' && u.percent >= 46) { clearInterval(dlTimer); u.phase = 'failed'; refreshVersion(); toast('更新没有完成，Dalapp 照常运行'); return; }
+    if (u.percent >= 100) { clearInterval(dlTimer); u.phase = 'preparing'; refreshVersion(); setTimeout(() => { u.phase = 'idle'; u.found = false; refreshVersion(); toast('演示：此处窗口关闭，安装完成后自动重新打开 0.0.37'); }, 2600 * S.slow); return; }
+    const bar = $('#verBox .progress i'); const meta = $$('#verBox .pmeta span');
+    if (bar) { bar.style.width = u.percent + '%'; meta[0].textContent = `${(NEXT.size * u.percent / 100).toFixed(1)} / ${NEXT.size} MB`; meta[1].textContent = u.percent + '%'; }
+    const chip = $('#chipSlot .chip'); if (chip) chip.lastChild.textContent = `正在下载 ${u.percent}%`;
+  }, 160 * S.slow);
+}
+function setUpdateMode(mode) {
+  const u = S.update; clearInterval(dlTimer); u.mode = mode; u.phase = 'idle'; u.found = mode !== 'latest'; refreshVersion();
+}
+
+/* ---------- Model popover (opens from its button, closes back into it) ---------- */
+let kbIndex = -1;
+function openPop() {
+  const btn = $('#modelBtn'); const pop = $('#modelPop'); if (!btn) return;
+  const wr = win.getBoundingClientRect(), br = btn.getBoundingClientRect(), box = btn.closest('.box').getBoundingClientRect(); const k = wr.width / win.offsetWidth;
+  const right = (wr.right - br.right) / k, bottom = (wr.bottom - box.top) / k + 8;
+  const width = Math.min(340, win.offsetWidth - 24);
+  pop.style.width = width + 'px'; pop.style.right = Math.max(12, right) + 'px'; pop.style.bottom = bottom + 'px';
+  pop.style.setProperty('--ox', `${width - (br.width / k) / 2}px`);
+  pop.innerHTML = `<label class="search">${ic('search')}<input id="modelQ" placeholder="搜索模型" aria-label="搜索模型" /></label><div class="scroll" id="modelOpts">${optsHtml('')}</div><div class="foot">只更换和小林的私聊模型，下一条消息开始使用。</div>`;
+  pop.classList.add('open'); btn.setAttribute('aria-expanded', 'true');
+  kbIndex = $$('.opt', pop).findIndex((o) => o.dataset.m === S.model);
+  markKb(); setTimeout(() => $('#modelQ').focus(), 30);
+}
+function closePop(refocus) {
+  const pop = $('#modelPop'); if (!pop.classList.contains('open')) return;
+  pop.classList.remove('open'); const btn = $('#modelBtn'); if (btn) { btn.setAttribute('aria-expanded', 'false'); if (refocus) btn.focus(); }
+}
+function optsHtml(q) {
+  const out = providers.map(([p, ms]) => {
+    const hit = ms.filter((m) => !q || m.toLowerCase().includes(q.toLowerCase()) || p.includes(q));
+    return hit.length ? `<div class="grp">${p}</div>` + hit.map((m) => `<button class="opt" role="option" data-m="${m}" data-p="${p}" aria-selected="${m === S.model}">${m}${ic('check', 'ok')}</button>`).join('') : '';
+  }).join('');
+  return out || '<div class="empty" style="padding:20px"><b>没有匹配的模型</b>模型服务在管理手机上添加</div>';
+}
+function markKb() { const opts = $$('#modelOpts .opt'); opts.forEach((o, i) => o.classList.toggle('kb', i === kbIndex)); opts[kbIndex]?.scrollIntoView({ block: 'nearest' }); }
+function chooseModel(opt) {
+  S.model = opt.dataset.m; $$('#modelOpts .opt').forEach((o) => o.setAttribute('aria-selected', String(o === opt)));
+  setTimeout(() => { closePop(true); const name = $('#modelName'); name.textContent = S.model; const b = $('#modelBtn'); b.classList.remove('flash'); void b.offsetWidth; b.classList.add('flash'); }, ms(160));
+}
+
+/* ---------- Dialog & toast ---------- */
+let dialogReturn = null;
+function dialog(title, body, actions) {
+  const d = $('#dialog'); dialogReturn = document.activeElement;
+  d.innerHTML = `<h3>${title}</h3><div class="body">${body}</div><div class="acts">${actions.map(([t, cls], i) => `<button class="btn ${cls}" data-dlg="${i}">${t}</button>`).join('')}</div>`;
+  d._actions = actions.map((a) => a[2]);
+  $('#scrim').classList.add('show'); d.classList.add('show');
+  setTimeout(() => ($('input.f, textarea.f', d) || $$('.acts .btn', d).at(-1)).focus(), 40);
+}
+function closeDialog() { $('#scrim').classList.remove('show'); $('#dialog').classList.remove('show'); dialogReturn?.focus?.(); }
+let toastT; function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2600 * S.slow); }
+
+/* ---------- Events ---------- */
+win.addEventListener('click', (e) => {
+  if (e.target.id === 'scrim') return closeDialog();
+  const t = e.target.closest('button');
+  if (!t) { if (!e.target.closest('#modelPop')) closePop(); return; }
+  if (t.dataset.dlg != null) return $('#dialog')._actions[+t.dataset.dlg]();
+  if (t.dataset.page) { if (t.dataset.page !== S.page || S.narrow) showPage(t.dataset.page, !S.narrow); if (S.narrow) openDetail(); return; }
+  if (t.dataset.m) return chooseModel(t);
+  if (t.closest('.seg')) {
+    const seg = t.closest('.seg'), key = seg.dataset.seg, v = t.dataset.v;
+    if (key === 'theme') { S.theme = v === '深色' ? 'night' : 'paper'; document.documentElement.dataset.theme = S.theme === 'night' ? 'night' : ''; }
+    else if (key === 'send') S.send = v === 'Enter' ? 'enter' : 'ctrl';
+    else S[key] = v;
+    placeSeg(seg); const pv = $('#pv'); if (pv) applyPreview(pv); return;
+  }
+  if (t.dataset.accent) { S.accent = t.dataset.accent; document.documentElement.dataset.accent = S.accent === 'lake' ? '' : S.accent; $$('.sw').forEach((s) => s.setAttribute('aria-pressed', String(s === t))); return; }
+  if (t.dataset.toggle) { S[t.dataset.toggle] = !S[t.dataset.toggle]; t.setAttribute('aria-checked', String(S[t.dataset.toggle])); return; }
+  if (t.dataset.friend) {
+    const p = S.projects[+t.dataset.proj], id = t.dataset.friend; const on = !p.who.includes(id);
+    p.who = on ? [...p.who, id] : p.who.filter((x) => x !== id); t.setAttribute('aria-checked', String(on));
+    const st = $('#projStatus'); st.textContent = '正在保存…'; setTimeout(() => { st.textContent = '已保存，管理手机会看到同样的设置'; setTimeout(() => (st.textContent = ''), 2000 * S.slow); }, 420 * S.slow); return;
+  }
+  switch (t.dataset.act) {
+    case 'settings': return openSettings();
+    case 'back': return back();
+    case 'detail-back': return closeDetail();
+    case 'open-version': return openSettings('version');
+    case 'update': return startUpdate();
+    case 'cancel-dl': clearInterval(dlTimer); S.update.phase = 'idle'; refreshVersion(); return toast('已取消下载');
+    case 'check': S.update.phase = 'checking'; refreshVersion(); setTimeout(() => { S.update.phase = 'idle'; S.update.found = S.update.mode !== 'latest'; S.update.checkedAt = '刚刚'; refreshVersion(); }, 900 * S.slow); return;
+    case 'models': return $('#modelPop').classList.contains('open') ? closePop(true) : openPop();
+    case 'add-project': {
+      dialog('登记文件夹', `<p style="margin:0">实际窗口会打开 Windows 的文件夹选择器。登记时自动填入这台电脑上 Git 和 Java 的位置。</p><label class="f">文件夹</label><input class="f" id="newPath" value="D:\\projects\\blog" />`,
+        [['取消', 'quiet', closeDialog], ['登记', 'primary', () => {
+          const path = $('#newPath').value.trim(); if (!path) return; closeDialog();
+          S.projects.push({ name: path.split('\\').pop(), path, who: [], tools: ['C:\\Program Files\\Git\\cmd'] });
+          $('#projList').innerHTML = projectsHtml(); $('#projList .proj:last-child')?.classList.add('adding'); refreshNav();
+        }]]); return;
+    }
+    case 'add-tool': { const p = S.projects[+t.dataset.proj]; p.tools.push('C:\\Program Files\\nodejs'); $('#projList').innerHTML = projectsHtml(); return; }
+    case 'rm-tool': { const p = S.projects[+t.dataset.proj]; p.tools.splice(+t.dataset.k, 1); $('#projList').innerHTML = projectsHtml(); return; }
+    case 'rm-project': {
+      const i = +t.dataset.proj, p = S.projects[i];
+      dialog(`移除「${esc(p.name)}」？`, '只从列表中移除，文件夹本身和里面的文件不会被删除。好友之后不能再在这里工作。', [['取消', 'quiet', closeDialog], ['移除登记', 'danger', () => {
+        closeDialog(); const node = $(`#projList .proj[data-i="${i}"]`); node.classList.add('removing');
+        setTimeout(() => { S.projects.splice(i, 1); $('#projList').innerHTML = projectsHtml(); refreshNav(); }, ms(220));
+      }]]); return;
+    }
+    case 'invite': {
+      dialog('连接其他设备', `<label class="f" style="margin-top:0">管理手机发出的使用端邀请</label><textarea class="f" id="tok" placeholder="粘贴完整邀请"></textarea>
+        <label class="f">对方设备的备注</label><input class="f" id="dev" value="妈妈的手机" /><p class="note" style="margin-top:12px">只使用你本人创建的邀请。提交后，请核对两端显示的核对码。</p>`,
+        [['取消', 'quiet', closeDialog], ['连接', 'primary', () => {
+          if (!$('#tok').value.trim()) { $('#tok').focus(); $('#tok').style.borderColor = 'var(--danger)'; return; }
+          const device = $('#dev').value.trim() || '新设备'; closeDialog();
+          S.homes.push({ device, state: 'pending', code: '4827 1936' }); $('#homeList').innerHTML = homesHtml(); $('#homeList .srow:last-child').classList.add('adding'); refreshNav();
+        }]]); return;
+    }
+    case 'rm-home': {
+      const i = +t.dataset.i, h = S.homes[i];
+      dialog(`从这台电脑移除「${esc(h.device)}」？`, '移除本机保存的连接和未发送的草稿。原设备上的聊天和正在做的事不受影响；要撤销授权，请在管理手机上操作。', [['取消', 'quiet', closeDialog], ['从本机移除', 'danger', () => {
+        closeDialog(); S.homes.splice(i, 1); $('#homeList').innerHTML = homesHtml(); refreshNav();
+      }]]); return;
+    }
+  }
+});
+win.addEventListener('input', (e) => {
+  if (e.target.id === 'filter') { const q = e.target.value.trim(); $('#navlist').innerHTML = '<span id="navMark"></span>' + navHtml(q); placeNavMark(false); }
+  if (e.target.id === 'modelQ') { $('#modelOpts').innerHTML = optsHtml(e.target.value.trim()); kbIndex = 0; markKb(); }
+});
+document.addEventListener('keydown', (e) => {
+  const pop = $('#modelPop');
+  if (pop.classList.contains('open') && ['ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) {
+    const opts = $$('#modelOpts .opt'); if (!opts.length) return; e.preventDefault();
+    if (e.key === 'Enter') return chooseModel(opts[Math.max(0, kbIndex)]);
+    kbIndex = (kbIndex + (e.key === 'ArrowDown' ? 1 : -1) + opts.length) % opts.length; return markKb();
+  }
+  if (e.key === 'Escape') { e.preventDefault(); return back(); }
+  if (e.ctrlKey && e.key === ',') { e.preventDefault(); return openSettings(); }
+  if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); return back(); }
+});
+win.addEventListener('mouseup', (e) => { if (e.button === 3) back(); });
+
+/* ---------- Review controls ---------- */
+$$('input[name=size]').forEach((r) => r.addEventListener('change', () => { const [w, h] = r.value.split('x').map(Number); S.detail = false; setSize(w, h); }));
+$$('input[name=upd]').forEach((r) => r.addEventListener('change', () => setUpdateMode(r.value)));
+$('#slow').onchange = (e) => { S.slow = e.target.checked ? 4 : 1; document.documentElement.style.setProperty('--slow', S.slow); slowCss(); };
+$('#reduce').onchange = (e) => { S.reduce = e.target.checked; slowCss(); };
+let slowStyle; function slowCss() {
+  slowStyle ??= document.head.appendChild(document.createElement('style'));
+  slowStyle.textContent = (S.reduce ? '#win *, #win *::before, #win *::after { transition-duration: 1ms !important; animation-duration: 1ms !important; } #win .ring, #win .progress.ind i { animation-duration: 1.2s !important; }' : '')
+    + (S.slow > 1 && !S.reduce ? '#win *, #win *::before, #win *::after { transition-duration: .8s !important; animation-duration: 1.2s !important; }' : '');
+}
+
+S.update.found = true;
+stack = ['chat'];
+setSize(1280, 800);
+</script>
+</body>
+</html>

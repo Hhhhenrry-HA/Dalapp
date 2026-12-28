@@ -1,6 +1,6 @@
 # Dalapp Windows 设计与实施计划
 
-2026-12-26 · **设计基线，不是已实现清单。** 开工和交接先看[当前状态](STATUS.md#当前交接)。产品阶段归[蓝图](BLUEPRINT.md#产品路线)，结构边界归[架构](ARCHITECTURE.md#windows-目标结构)，取舍见[决策 #204](DECISIONS.md#204-windows-是又一台-vps2026-12-26)。本页负责用户旅程、施工顺序与验收。
+2026-12-26 · 本页保留 Windows 用户旅程、界面和验收基线。下列 JVM 模块、系统层清单和[五步施工顺序](#施工顺序)记录首版实现，不是下一版的技术选型或施工授权。新设计见[终态架构](ARCHITECTURE.md#终态架构)，改造次序见[全产品施工计划](IMPLEMENTATION_PLAN.md)，产品阶段见[蓝图](BLUEPRINT.md#产品路线)，实际进度见[交接](STATUS.md#当前交接)。
 
 **Windows 就是又一台 VPS，只是系统换成了 Windows。** 电脑上运行的是同一套宿主程序：[ServerEngine](../../server/src/main/kotlin/com/henry/dalapp/server/ServerEngine.kt)、[AssistantLane](../../server/src/main/kotlin/com/henry/dalapp/server/AssistantLane.kt)、[ServerTurn](../../server/src/main/kotlin/com/henry/dalapp/server/ServerTurn.kt)、[ServerStore](../../server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt)。只把和操作系统打交道的那一层换成 Windows 实现。桌面窗口是客户端，和手机连 VPS 走同一套[宿主接口](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostWire.kt)。
 
@@ -45,21 +45,21 @@
 | 凭据保护 | [密钥文件靠 POSIX 权限](../../server/src/main/kotlin/com/henry/dalapp/server/LinuxProviderKey.kt)，[数据库密文格式共用](../../server/src/main/kotlin/com/henry/dalapp/server/ProviderVault.kt) | 用当前用户范围的系统保护机制，读不出时停止运行，不退回明文 |
 | 工作区安全 | [SecureDirectoryStream 与链接计数](../../server/src/main/kotlin/com/henry/dalapp/server/WorkspaceAccess.kt)；[交付前链接检查](../../core/environment/src/main/kotlin/com/henry/dalapp/env/FileSpace.kt#L154-L157) | 识别目录联接、重解析点和硬链接，被替换的对象不能越出工作区 |
 | 进程与本地接口 | [数据目录、单实例锁与 Unix 套接字](../../server/src/main/kotlin/com/henry/dalapp/server/LinuxEndpoint.kt) | 单实例运行；本地接口只允许当前用户连接 |
-| 助手知道自己住在哪 | [平台选择住处](../../server/src/main/kotlin/com/henry/dalapp/server/ServerPlatform.kt)；[只有手机和服务器两种](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/DalappPrompts.kt#L45-L64) | 小林知道自己住在主人的 Windows 电脑上 |
+| 助手知道自己住在哪 | [平台选择住处](../../server/src/main/kotlin/com/henry/dalapp/server/ServerPlatform.kt#L26-L42)；[宿主区分 Linux 与 Windows](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/DalappPrompts.kt#L44-L50) | 小林知道自己住在主人的 Windows 电脑上 |
 | 安装与手机接入 | [手机经 SSH 检查和部署，只支持 Linux](../../core/environment/src/main/kotlin/com/henry/dalapp/env/DalappSshHost.kt#L353)；[打包 Linux 版 RPC 桥](../../server/build.gradle.kts#L24-L46) | 电脑上由用户自行安装，手机按[决策 #205](DECISIONS.md#205-手机扫码连接-windows2026-12-26)扫码直连，沿用[同一套宿主接口](ARCHITECTURE.md#windows-目标结构) |
 
 不复制宿主代码，不在 Windows 上重写 Agent 循环、存储或审批。以后修一个记忆或审批问题只改一处，VPS 和电脑一起生效。
 
 ## 桌面窗口
 
-- **窗口只是客户端。** 窗口对本机宿主发出的请求和手机发给 VPS 的相同：读历史、发送、停止、审批、上传、取件，见 [HostWire](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostWire.kt)。重复发送、断线重连和迟到回复沿用宿主已有的核对，例如[同一运行编号只接单一次](../../server/src/main/kotlin/com/henry/dalapp/server/AssistantLane.kt#L524-L549)。窗口关闭不影响宿主里的工作。
-- **客户端规则只写一份。** 手机和桌面共用 JVM 模块里的分页、回执核对和文件审批规则，边界见[桌面窗口实现](ARCHITECTURE.md#windows-目标结构)。
+- **窗口只是客户端。** 同一位助手的读历史、发送、停止、审批、上传和取件，不因来自桌面而另写业务规则。窗口关闭不影响宿主里的工作。首版示例：[同编号提交时核对原请求](../../server/src/main/kotlin/com/henry/dalapp/server/AssistantLane.kt#L635-L662)。
+- **手机和桌面看到同一结论。** 分页、操作回执与审批对象以宿主为准；当前 JVM 共用代码见[桌面窗口实现](ARCHITECTURE.md#windows-目标结构)。
 - **窗口和手机同时在线**时，并发由宿主现有的分助手准入、运行编号和审批编号处理，与手机连 VPS 时断线重连的核对相同，不另建状态。本机窗口的访问身份见[决策 #210](DECISIONS.md#210-本机窗口使用当前-windows-用户身份2026-12-26)；第二部手机等邀请制客户端归入[跨设备使用](BLUEPRINT.md#产品路线)，按[多客户端提案](MULTI_CLIENT.md)与 VPS 共用。
-- **窗口不改配置。** 设置页只放桌面偏好，并显示这台电脑已收到哪些服务；要修改，到手机上操作。新建助手和手机一样走宿主的创建请求。
+- **窗口不改全局配置。** 模型服务、技能、MCP 等统一由管理手机维护。桌面设置按权限提供本机偏好、项目文件夹、访问与更新；查看已同步服务不等于取得凭据。新建助手走宿主的创建请求。
 
 ## 界面基线
 
-以[已评审样稿](windows-demo.html)为视觉和交互参照，在正式桌面控件中实现。样稿的模拟桌面、任务栏、时钟、重置、联系人、固定答案、示例用量和模拟文件操作都不进入产品。**能力接通才显示入口**，不拿无效按钮凑齐样稿。
+以[已评审样稿](windows-demo.html)为视觉和交互参照。[同版网页](DECISIONS.md#233-windows-与-vps-共用一套网页界面2026-12-27)负责业务界面，窗口、托盘和系统操作交给桌面外壳。样稿的模拟桌面、任务栏、时钟、重置、联系人、固定答案、示例用量和模拟文件操作都不进入产品。**能力接通才显示入口**，不拿无效按钮凑齐样稿。
 
 | 区域 | 必须保留的体验 |
 |---|---|
@@ -74,7 +74,7 @@
 
 ## 施工顺序
 
-下面五步只对应[Windows 落地](BLUEPRINT.md#产品路线)，每一步完成后才开始下一步。首版用周报验收文件、预览与续改；后续用[真实工程任务](BLUEPRINT.md#用-dalapp-开发-dalapp)核对项目授权、变更对比、命令输出与多端接续。两者使用同一位助手、同一个宿主和同一套桌面布局。
+下面五步记录[Windows 首版落地](BLUEPRINT.md#产品路线)时的依赖顺序。下文的模块、运行环境和构建方式按当时实现理解，不作为新一轮施工步骤。下一版仍用周报验收文件、预览与续改，用[真实工程任务](BLUEPRINT.md#用-dalapp-开发-dalapp)核对项目授权、变更对比、命令输出与多端接续。
 
 | 顺序 | 要解决的问题 | 完成证据 |
 |---|---|---|
@@ -123,4 +123,4 @@
 
 以下由主人决定，未定前不写进代码。
 
-**手机长期不在线时的同步。** 家与家之间转交同一份带版本号的配置，随[跨设备使用](BLUEPRINT.md#产品路线)一起设计。共享记忆主库是否搬到常开的家、是否允许多个入口修改配置，另行决定。
+**手机长期不在线时的同步。** 本次仍按[自有设备规则](DECISIONS.md#230-自有设备与受邀访问分开2026-12-27)使用最后确认的配置，手机回来再同步。是否允许家与家直接转交配置、迁移共享记忆主库或开放多个配置写入口，不在本次施工范围内。

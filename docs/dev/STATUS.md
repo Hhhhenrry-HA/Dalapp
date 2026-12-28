@@ -1,8 +1,71 @@
 # 当前状态
 
-最后更新于 2026-12-27
+最后更新于 2026-12-29
 
 ## 当前交接
+
+- **P3 进行中，当前只做 Android。** 按[三端顺序](DECISIONS.md#247-三端串行恢复2026-12-28)，继续[原版接合](P2_P3_REWORK.md#a2-原版接合方案)。[原页面候选](../../native/mobile/README.md#原版应用入口)已编译原导航、主题、聊天和服务管理页；逐助手服务选择与思考档位接本机内核，去掉输入框上方模型栏。见[选模归属](DECISIONS.md#248-每位助手在自己的私聊圆环里选模型2026-12-29)。旧独立面板仅作底层探针。
+- **长聊**：已改[追加后的历史刷新和回复收尾](DECISIONS.md#249-私聊压缩保留历史写入结果与页面刷新分开2026-12-29)。[最终包及修复前后数据](../../native/mobile/EVIDENCE.md#原版应用入口)分开记录 128 轮存储样本与原聊天页连续流式回答、手动压缩。没有复现主人手机的分钟级停顿。首次打开仍读全量，不能按十年长聊或实机通过计。
+- **阶段存档**：主人授权在 `main` 上从 `fa3921d`（0.0.36）做一次本地提交，范围为 `native/` 和本阶段开发文档、演示。原 Android 应用保持不变，`.tmp/` 仅在本机保留，历史复核链接依赖本机材料。未推送、未发布。P3 未过，后续阶段未启动。
+- **下一步（仍是 Android）**：按[三项聊天优化](DECISIONS.md#250-android-优先补齐三项聊天体验2026-12-29)先设计再接通原页与内核；三项均待实现。继续[返工单](P2_P3_REWORK.md#a2-原版接合方案)中的发送、停止、恢复、审批、交付与任务，以及冷打开分页、搜索定位、长历史编辑与摘要边界、助手创建中断与删除清理。A1–A5、32 位 ABI、平台实跑仍有缺口。沿用[隔离边界](DECISIONS.md#240-三端宿主与平台入口只在隔离候选接合2026-12-28)，本次存档不授权后续提交、推送或正式切换。
+
+### 原独立面板纠偏前记录（历史）
+- **候选底层进度**：针对[复核单](../../.tmp/Dalapp-245-review/REVIEW.md)的 R3/R5/R6/R7，已补长聊整句提取与容量提示、计划显式改选、手机服务与工具资料分槽保存、连接与工具取消。先前过滤监听的本机 Rust 回归 209 通过、2 忽略、3 过滤；JVM 三组通过。两项手机主机定向用例覆盖空白设置及长中文周报写入、单独交付、重开、服务更新与计划恢复。最后新增指定模型建计划入口及长聊极限保护，后者定向 6/6；本轮没有重新打 Android 包或做平台验收。W2 为宿主工作执行，桌面壳归 P5，其余继续见[返工单](P2_P3_REWORK.md#p3-返工单)。
+
+### #245 原交付和复核记录（历史）
+
+- **核查结论更正（2026-12-28 晚复核返工中，未提交、未推送）**：**查实了，须退回返工。P2 全项完成的结论不成立，P3 仍有大量代码工作。** 本轮针对 `.tmp/Dalapp-P2-P3-review-20261228/REVIEW.md` 完成了第一批 R1–R8 修复及第二批部分核心/宿主代码补强（隔离候选 `native/` 内实施，现用 Kotlin 主干与 `Cargo.lock` 均未改动），并完成本机离线复测；但 P2 仍有前端工作流未接通项，P3 桌面/移动端产品壳与 Linux/Android 真机验收仍未完成，**不宣称 P2 或 P3 整体完成**。
+  - **第一批复查修复（R1–R8）与修复前后实测对照**：
+    - **R1（发送前置条件去静默旁路）**：`send` 强制携带 `selection` / `policy` / `history`（不再静默跳过）。复放未修改的冻结脚本 `.tmp/Dalapp-P2-P3-review-20261228/main.rs:251` 与 `DeliveryCheck.java:46`（均故意省略 `policy` / `history`），由修复前静默放行变为明确拒收 `{"error":"invalid"}`（`main.rs:277` 因此在旧脚本断言处退出 101，属预期强校验效果）；`StreamingProbe` 与 `lifecycle.rs` 验证错 `policy` / 错 `history` 返回 `stale` 且不派发。
+    - **R2（`Preset` 拒绝未知字段 + `usage`/选模持久化）**：`Preset` 启用 `#[serde(deny_unknown_fields)]`，`Run`/`History` 持续透出 `usage` 与 `service`/`model`。`DeliveryCheck` 传错字段 `max_output_tokens` 由修复前静默丢弃（`wire has max_tokens=77? false`）变为 `configureService` 返回 `invalid`；`StreamingProbe` 实测正确字段 `max_output=77` 进入请求体 `"max_tokens":77` 且 `usage` 跨重启完整保留。
+    - **R3（原始 1024 字节长聊窗口复测）**：`Recheck` Rust 探针实测 `410-y` 由修复前 `request_bytes=896, system_bytes=281, old_rule=false, recent_answer=false` 变为 `request_bytes=799, system_bytes=126, old_rule=true, old_answer=true, recent_answer=true`；`580-y` 无首轮由 `Budget` 失败变为 `request_bytes=896, recent_answer=true`；`580-y` 有首轮不再报 `Budget`（1024 字节上限中 `current_only=808` 仅余 88 字节历史空间，1320 字节窗口下完整保真）；`dalapp-probe --test context` 5/5 通过。
+    - **R4（重复工具提醒不滞留）**：`Recheck` Rust 探针第 4/5 次调用由修复前 `invocation 4: ["c3"], invocation 5: ["c3"]` 修正为 `invocation 4: ["c3"], invocation 5: []`。
+    - **R5（私聊切模不破坏定时计划）**：`Recheck` Rust 探针切模后由修复前 `paused=true, confirm=true, next=None, wake_plans=0, claim=Err(Stale)` 修正为 `paused=false, confirm=false, next=Some(0), wake_plans=1, claim=Ok(Claim { run: 1, fresh: true })`。
+    - **R6（资源配置原子性）**：`configureResource` 改先校验后原子落库/回滚。`DeliveryCheck` 五类资源由修复前 3 类报 `invalid` 却在重开后残留孤立记录变为 5/5 `ok` 且重开一致；`StreamingProbe` 验证非法资源配置原路拒收且重开 0 残留。
+    - **R7（Android JNI 流式首字节及时取消）**：[`native/mobile/src/http.rs`](../../native/mobile/src/http.rs) 与 [`HttpChannel.java`](../../native/mobile/android/src/com/henry/dalapp/mobile/HttpChannel.java) 接入请求级异步取消回调；`StreamingProbe` 验证阻塞于首字节前的 `stop` 在 < 700ms 内调用 `Stream.cancel()` 且 `close()` 及时释放（修复前 `DeliveryCheck cancel` 超过 8.5s 死锁）。
+    - **R8（Android JNI / NDK / Gradle 复验）**：`JvmProbe` 与 `StreamingProbe` 解耦后，[`native/mobile/jvm.ps1`](../../native/mobile/jvm.ps1) 与 [`native/mobile/android.ps1`](../../native/mobile/android.ps1) `-Tests` 在最终代码上复跑均为 `exit=0`（`arm64-v8a` + `x86_64` NDK Release、16 KiB `0x4000` 对齐、18 JNI 导出、Gradle Release 单测与打包校验通过、无 `INTERNET` 权限）。**注意**：仅代表桌面 JVM 与主机 NDK/Gradle 编译单测，不是 Android 模拟器或真机运行验证，也不含 `armeabi-v7a` / `x86`。
+  - **第二批核心与宿主代码补强（已完成项与明确缺口）**：
+    - **K5（Google / Vertex 与 7 类边界状态流转）**：[`native/resident/src/connect.rs`](../../native/resident/src/connect.rs) 补齐 Vertex AI publisher URL 与 `@` 版本模型路径识别（Bearer 走 `/v1`、Google 原生走 `/v1beta`）、HTTP 代理透传、生成参数与 reported `usageMetadata` 持久化；[`native/resident/tests/k5_k9.rs`](../../native/resident/tests/k5_k9.rs) 实测首字节前失败重发、编辑重答与回选旧答复、工具确认后拒答不重跑工具、断流 `Unconfirmed` 阻断发送直至显式核销、主动停止、重启恢复旧答复且零重复派发。
+    - **K6 / W2（原文件直接修改与范围校验）**：[`native/kernel/src/resources/tools.rs`](../../native/kernel/src/resources/tools.rs) 补齐 `history_search` 执行期私聊 `scope=0` 核验、技能确认阅读激活、按项目读写授权（`dalapp-resident --test tools` 6/6）；[`native/host/src/workspace/mod.rs`](../../native/host/src/workspace/mod.rs) 新增 Windows 句柄链固定原文件直接修改 `DirectEdit`（与托管副本 `Import` 严格分离，带 `DirectEditReceipt` 并拒收替换目标与硬链接，`dalapp-host --test workspace` 4/4）。**未完成**：`DirectEdit` 尚未接入实际所有者审批与桌面/移动端客户端流程；Linux 直改代码未在 Linux 上编译或实测。
+    - **K7（视觉预设路由与大文件/私密媒体核对）**：视觉调用改为通过 `Ports::connect` 与 `Preset.vision` 路由；大文件（<= 64 KiB 分块审阅）与私密媒体写入接入哈希绑定专用意图（`ApproveLargeWrite` / `ApprovePrivateMedia`）与 Android [`ReviewPanel.kt`](../../native/mobile/android/src/com/henry/dalapp/mobile/ReviewPanel.kt) 专用核对页（`dalapp-resident --test tools` 与 `android.ps1 -Tests` 通过）。
+    - **K9（群聊与委托所有者控制）**：[`native/resident/src/api.rs`](../../native/resident/src/api.rs) 新增 `DeleteHandoffs` 与 `SetChannelMode`；[`native/resident/tests/k5_k9.rs`](../../native/resident/tests/k5_k9.rs) 验证邀请、静默发帖、`@` 触发配图并单次释出原件、私聊隔离、离群/重加缺席隔离、过时修订拒收、委托+取消跟进、重启不重复派发及上述新增控制。**未完成**：三端完整群聊/委托前端页面交互尚未实现。
+    - **K10（选择性加密备份与隔离导入）**：[`native/kernel/src/portable/backup.rs`](../../native/kernel/src/portable/backup.rs) 与 [`database.rs`](../../native/kernel/src/portable/database.rs) 实现零新增 crate 的口令加密备份与隔离可写导入（PBKDF2-HMAC-SHA256 + ChaCha20 + 常量时间 HMAC-SHA256），导入默认解除所有资源授权并换发新家身份与新所有者凭据；[`native/probe/tests/backup.rs`](../../native/probe/tests/backup.rs) 验证短口令/错口令/1 位篡改失败不落盘、按助手与通道筛选、旧凭据拒收与显式重授权。**未完成**：桌面/移动端备份向导 UI 尚未接线。
+    - **W1**：[`windows-lifecycle.ps1`](../../native/host/package/windows-lifecycle.ps1) 启动轮询改为有界超时，避免无限等待；仍未执行真实安装、自启或注册表写入。
+  - **本机最终代码离线验证汇总（2026-12-28 晚）**：
+    - `cargo fmt --manifest-path native/Cargo.toml --check`：通过（0 差异）。
+    - `cargo clippy --manifest-path native/Cargo.toml --offline --locked --release --all-targets -- -D warnings`：通过（7 个 crate 全目标 0 警告）。
+    - `cargo test --manifest-path native/Cargo.toml --offline --locked --release -- --skip chunked_reply_is_delivered_as_the_original_bytes --skip refused_connection_is_proven_unsent --skip saved_configuration_reaches_requests_after_ordinary_reopen_and_revocation_stops_it`：**206 通过，0 失败，2 忽略**（子进程测试 worker 入口），**3 过滤**（按离线策略显式仅排除 `dalapp-host` 的 3 个本地 `TcpListener::bind("127.0.0.1:0")` 测试；此为过滤后离线集，不等价于含监听测试的全量实跑）。
+    - `native/mobile/jvm.ps1`：`exit=0`（`ModelProbe`、`JvmProbe`、`StreamingProbe` 全通过）。
+    - `native/mobile/android.ps1 -Tests`：`exit=0`（`arm64-v8a` + `x86_64` NDK Release + Gradle Release 单测与未签名 APK 打包校验通过；无真机/模拟器运行）。
+  - **仍未完成项（明确缺口，不宣称达成）**：
+    - **Android 完整产品壳与真机/模拟器验收（A1–A5）**：未在模拟器/真机实跑；未建 `armeabi-v7a`/`x86`；A1 真实代理与系统凭据、A2 完整对话/设置/附件/群聊/委托/备份/工具卡 UI、A3 前台服务保活与 A4 系统边界仍待实现与实机联验。
+    - **Windows 桌面壳、直改工作流与实装验收（W1–W3）**：`DirectEdit` 未接客户端审批流；无 W2 桌面/浏览器壳；未在真实用户环境或干净机执行 `windows-lifecycle.ps1` 安装、登录重启自启与系统边界实测。
+    - **Linux 双架构编译与目标机运行验收（L1–L3）**：Windows 宿主机检查不能替代 Linux 运行证据；未编译/运行 Linux `amd64`/`arm64` ELF、Linux HTTPS/TLS、Linux 原文件直改、systemd 用户服务、SSH 升级/回滚/卸载及受限使用端桥接。
+  - **当时的下一步**：见上方当前交接，后续按原返工单分工。
+
+- **已保留的 P3 隔离候选**：按[决策 #240](DECISIONS.md#240-三端宿主与平台入口只在隔离候选接合2026-12-28)限定实施范围；[P3 分平台结果与复现](../../native/README.md#p3-平台宿主)区分已跑、仅构建和仅源码。现有产品、真实数据与配对不动。
+  - Windows：本机普通用户[独立镜像和真实管道](../../native/host/package/README.md)已跑；不是安装、登录重启或 W02 验收。Android：[独立 Application、Compose 和 JNI](../../native/mobile/README.md) 只接隔离家；[验证边界](../../native/mobile/EVIDENCE.md)。Linux：[供包、升级中断、撤权与保留数据演练](../../native/distribution/README.md)和用户 unit 静态解析，不是宿主启动。
+  - **此前宿主及面板复验**：Windows 收紧[停止进程树的确认条件](../../native/README.md#windows-离线工作区检查)，镜像自检独立排空输出，[两种线程上限](../../native/host/package/README.md#本机复验记录)均通过。Android 已在主机测试中从[听写、手动发送跑到核对、写入和朗读](../../native/mobile/README.md#本机面板旅程)；旧窗口、重名项目、基版变化和晚到选择不能沿用旧批准。
+  - **工作文件**：[拍照、预览和原项目保存](../../native/mobile/README.md#拍照保存到工作文件)已接上。AndroidX 默认还给读权，现只发一次写入地址；取消、无输出、截断、暂停预览或锁屏不沿用旧结果。文件选择与拍照统一在准备和提交时核对可见项目是否重名。[主机沙箱、双 ABI 摘要及未验边界](../../native/mobile/EVIDENCE.md)已按当前源码更新。
+  - **原私聊核对**：已接入[待写网页预览与找回](../../native/mobile/README.md#核对待写网页)。联系人只显示待确认提示，进聊天重读原助手最近工作。预览没有审批控件，返回重查原操作；失焦、换窗口、另一视图停止均销毁预览。验证了同名项目不能沿用旧同意，以及单独批准后原文摘要不变。用的是 Windows JNI、临时 SQLite 和沙箱 WebView，不是 Chromium 绘制或真机验收；[当前包和完整测试证据](../../native/mobile/EVIDENCE.md)。
+  - **私聊交付**：转达工作交回原私聊，主人可分开确认写入与交付，按原回执取件和另存。停止转达、撤回交付与保留项目版本的边界见[决策 #241](DECISIONS.md#241-转达工作统一回原私聊转达方只能提交2026-12-28)。[手机交付与操作核对](../../native/mobile/README.md#转达与私聊交付)已区分用户取消与缺写权限；写入失败提示检查文件，不自动重试。
+  - **此前复验**：[全 Rust 工作区](../../native/README.md#windows-离线工作区检查)、[桌面 JNI、Android 全套主机测试、双架构未签名 APK 和包内检查](../../native/mobile/EVIDENCE.md)均通过。使用临时家、桌面 JNI 和离线样本，Android 系统选择器及输出端由测试替身接手。
+
+- **P2A–P2D 已跑的离线样本**：见 [P2 分项结果、退出路径和未测范围](../../native/README.md#p2-隔离业务内核)、[Windows 离线 Release 记录](../../native/evidence/p2-windows.txt)和[决策 #239](DECISIONS.md#239-隔离业务内核做到-p2d恢复只供核对2026-12-28)。
+  - **此前修正**：撤权或撤回交付后，已确认的工具结果不能再用于下一次发送或替换旧答；未答问题成功改写后保留原问句；任务报过失败，后续写入不能代替修复报告。只读重建同时校验原接收方和原件，不能仅凭摘要匹配接收错误关联。
+  - **核对入口**：看[移除演练](../../native/README.md#只读样本与移除演练)和[跨宿主逐项缺口](../../native/README.md#逐项核对与未测范围)。明文恢复样本需另存可信摘要回执，不能当作正式备份或可接管的家。P2 未使用正式库、实际厂商、付费调用、设备或网络，未修改 Kotlin 产品和前端样稿，未部署、提交或发布。
+  - **参考**：架构资料见[全仓静态审计](ARCHITECTURE_AUDIT.md#关键发现)、[终态技术蓝图](ARCHITECTURE.md#终态架构)与[逐模块处置](ARCHITECTURE_AUDIT.md#逐模块处置)。下方旧版发布准备仅供追溯。
+
+- **此前 P0、P1**：见[验证报告与未测项](P1_RESULTS.md)、[现有 Kotlin 对照](P0_BASELINE.md)、[复现办法](../../native/README.md#复现)和[决策 #238](DECISIONS.md#238-只验证一个可独立工作的家不切换产品2026-12-27)。以下平台结果仅适用于当时的周报切片。
+  - **结果**：同一 Rust 内核在 Windows x64、WSL2 Ubuntu 22.04 x64 和临时 Android 35 x86_64 模拟器跑通自有端周报、仅传话入口撤权后续办、版本取回及五处进程中断。Android arm64 只有构建与包内证据。未在真机、真实 VPS 或两个物理设备之间联验，不据此宣称整包更快或已可切换。
+  - **范围**：新增隔离 Cargo 工作区、测试包、样本与证据。未动原 Kotlin 入口、真实库、配对或界面；未接厂商、请求真实模型、注册系统服务、提交或发布。模拟器和独立 adb 已关，临时 AVD、签名密钥和 WSL 工具根已清理。既有 `.tmp/` 材料与本机定向测试副本不纳入交付。
+
+- **手机与 Windows 前端样稿**：规范见 [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md)，两份可交互样稿：[手机导航与动效](mobile-motion-demo.html)、[Windows 设置与更新](windows-settings-demo.html)。样稿只供体验评审，不决定技术架构。
+  - **手机返回「先居中再退出」的来源**：Navigation 3 `1.2.2` 的默认转场是推入/返回都淡入淡出，跟手返回把离开页缩到 70% 并淡出（从缓存 AAR 字节码读出），未实机录屏确认。样稿可切到「当前版本」对比。改造方案：子页沿原路侧滑，上一页从 -25% 归位；底部面板向下收回，面板内返回只退一层；手势可跟随、取消或反向。按[原返回规则](MOBILE_UX.md#屏幕和手势)保留草稿、阅读位置和离开确认。
+  - **Windows 更新**：窗口其实已有安装入口，只是不常露面。发现新版后左下角出现「更新到 …」，设置页也会多一个同名按钮（[UpdateOffer](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/UpdateOffer.kt#L12-L17)）；已是最新时只剩「检查更新」。样稿改为「版本与更新」卡片：可更新、下载中（MB/百分比、取消）、准备安装、失败重试、已是最新五种状态，导航带新版圆点，确认框列出会被中断的好友。其中更新内容、取消下载、列出忙碌好友在现有 `WindowsRelease`／下载接口中都没有，正式实现时需要补上。
+  - **Windows 外壳选型已定，停止对测**。路线见[决策 #233](DECISIONS.md#233-windows-与-vps-共用一套网页界面2026-12-27) 和 [#234](DECISIONS.md#234-windows-外壳选用-rust-与-tauri-22026-12-27)。正式版仍用 Swing，未开始迁移。两种原型均已加载同一网页，验证了微软拼音输入与 Windows 11 分屏菜单；浏览器批准和撤销仅在本机模拟，未接真实手机和公网 VPS。缺少 WebView2 的 Windows 10 自动补装、系统高 DPI 留待正式版验收。原型与记录留在 `.tmp/shell-spike/` 和 `.tmp/compose-spike/`，不提交。**不恢复两套外壳的对比测试；任何占用主人鼠标、键盘或前台窗口的验证须另行征得同意。**
+  - **样稿验证**：Chromium 实渲染。手机 390×844 走查推入、边缘拖动 50% 后回拉取消、拖过 35% 完成返回、面板分层返回与下拉收起、弹窗；当前版本对比、深色。Windows 在 1280×800、536×739、1920×1080（深色）下走查设置分类、项目授权与移除、受邀连接、更新成功与失败、模型浮层键盘选择及 `Esc` 原路返回。均无脚本错误。未实机、未录屏、未测非 100% 缩放。
+  - **Windows 设置**：主人反馈 v0.0.35 设置把导航、操作和整份服务清单混在一页。对照[手机设置](../../app/src/main/kotlin/com/henry/dalapp/ui/screens/SettingsHubScreen.kt#L61-L95)与[桌面样稿](windows-demo.html#L1812-L1858)，`fa3921d` 已移除旧清单并加入分栏，但[项目文件夹与受邀访问](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/DesktopSettings.kt#L147-L149)仍有中转页。建议先评审 536×739 窄窗和宽窗的设置目录、项目授权及聊天选模型，再统一其余桌面流程。仅核对截图、源码与版本差异，未实机验收。
 
 - **准备正式发布 v0.0.36**。本地 `main` 与 `origin/main` 基线同为 `b168c32`，远端最新标签是 `v0.0.35`；发布版本按工作流规则为 `v0.0.36`。说明见 [v0.0.36 发布说明](../releases/v0.0.36.md)。
   - 内容：自有设备统一配置和原好友/私聊互通；旧配对明确确认同步；邀请设备保持独立授权；好友创建简化、聊天内精确切换模型；自动网络选择与直连/中继；Windows 窗口按已选样稿恢复真实宿主数据；保留 #229 兔子图标。技术决定见 [#229–232](DECISIONS.md#229-windows-窗口与快捷方式共用正式图标2026-12-27)。

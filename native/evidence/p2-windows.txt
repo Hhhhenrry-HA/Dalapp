@@ -1,0 +1,251 @@
+rustc 1.101.0 (4fe83d837 2026-12-22)
+binary: rustc
+commit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25
+commit-date: 2026-12-22
+host: x86_64-pc-windows-msvc
+release: 1.101.0
+LLVM version: 23.1.8
+cargo --version
+cargo 1.101.0 (6b5fa4792 2026-12-16)
+exit 0
+cargo fmt --manifest-path native/Cargo.toml --all --check
+exit 0
+cargo clippy --manifest-path native/Cargo.toml --offline --locked --release --workspace --all-targets -- -D warnings
+exit 0
+cargo test --manifest-path native/Cargo.toml --offline --locked --release --workspace --no-fail-fast
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 2 tests
+test openai::tests::byte_splits_comments_usage_and_cancellation ... ok
+test openai::tests::missing_end_partial_or_non_text_replies_are_not_success ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 10 tests
+test a_second_intent_is_not_a_retry_or_a_rebinding ... ok
+test a_revision_cannot_commit_if_its_approved_base_has_changed ... ok
+test one_instruction_then_revoke_and_continue ... ok
+test opposing_approvals_are_linearized_and_a_retry_never_writes_twice ... ok
+test original_conversation_without_an_external_platform ... ok
+test pointer_only_receipts_or_other_assistants_cannot_claim_a_version ... ok
+test approval_does_not_promote_a_stopped_or_invalidated_copy ... ok
+test refuse_a_second_writer_wrong_key_unknown_database_or_incomplete_root ... ok
+test service_wait_does_not_block_another_lane_or_stop ... ok
+test refusal_resource_revocation_and_file_change_cannot_write ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+
+running 8 tests
+test bytewise_sse_observes_text_and_measured_cumulative_usage_only_after_stop ... ok
+test confirmed_provider_retryable_errors_do_not_become_unknown ... ok
+test malformed_tool_input_is_retryable_format_only_in_a_confirmed_batch ... ok
+test missing_receipt_or_transport_end_is_not_a_confirmed_failure ... ok
+test only_a_confirmed_tool_continuation_permits_an_empty_terminal_answer ... ok
+test preserves_signed_block_order_and_replays_every_result_in_the_next_user_message ... ok
+test usage_never_reports_a_malformed_or_overflowing_input_total ... ok
+test bounds_cumulative_text_without_delivering_over_limit_delta ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 19 tests
+test delegation::receipt_before_dispatch_uses_the_workers_own_model_and_only_the_issuer_can_collect ... ok
+test changing_membership_revokes_inflight_publication_and_rejoining_does_not_restore_history ... ok
+test delegation::followup_waits_for_the_whole_group_and_idle_issuer_then_claims_once ... ok
+test delegation::cancel_wakeup_is_not_withdrawal_and_reauthorization_never_restores_an_old_followup ... ok
+test lost_model_receipt_and_membership_change_during_generation_do_not_publish ... ok
+test delegation::rejection_restart_and_withdrawal_never_launch_or_redispatch_a_delegate ... ok
+test tasks::mode_and_service_revisions_invalidate_old_approval_and_suspended_work_without_widening_permission ... ok
+test opposed_decisions_rebinding_and_peer_mentions_are_bound_to_the_exact_publication ... ok
+test tasks::occurrence_is_atomic_even_when_busy_or_racing_and_manual_does_not_resume_a_pause ... ok
+test tasks::unknown_effect_is_not_a_miss_or_a_safe_cursor_even_after_restart ... ok
+test tasks::only_one_window_can_resume_a_complete_bound_batch_and_verification_is_not_write_permission ... ok
+test tasks::only_a_later_confirmed_report_can_repair_a_failure_or_change_the_event_baseline ... ok
+test tasks::verified_task_cannot_write_products_and_regrant_cannot_reactivate_a_suspended_batch ... ok
+test tasks::writing_after_a_failed_report_requires_an_explicit_repair_result ... ok
+test tools::owner_tool_dispatch_is_once_and_untrusted_or_delegated_models_cannot_redispatch ... ok
+test tools::shared_runner_installs_only_the_scoped_catalog_and_uses_confirmed_report_receipts ... ok
+test typed_mentions_freeze_a_shared_public_prefix_but_never_private_work ... ok
+test tools::receipt_bound_products_without_text_require_the_correct_publication_and_never_rebuy ... ok
+test tools::stopped_products_may_be_recovered_once_without_the_draft_or_replaying_mentions ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.85s
+
+
+running 7 tests
+test history_change_invalidates_continuation_even_if_the_same_question_is_still_last ... ok
+test revision_change_during_dispatch_retires_the_old_answer_but_keeps_its_receipt ... ok
+test manual_continue_recovers_the_exact_paired_step_and_rejects_duplicate_call_ids ... ok
+test full_protocol_format_retry_keeps_paired_tools_and_does_not_repeat_effects ... ok
+test unconfirmed_candidate_cannot_replace_an_answer_or_escape_by_edit_stop_or_restart ... ok
+test revoked_memory_never_reaches_the_next_dispatch_or_a_restored_model_step ... ok
+test stale_cursor_and_stale_compaction_cannot_apply_to_newer_history_or_other_assistants ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+
+
+running 5 tests
+test registered_command_worker ... ignored, worker of the isolated command integration tests
+test rejected_approval_never_starts_a_process ... ok
+test timeout_stops_the_real_child_without_a_command_result ... ok
+test stop_is_confirmed_only_when_the_real_child_exit_is_observed ... ok
+test only_registered_arguments_launch_and_real_exit_codes_are_preserved ... ok
+
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.50s
+
+
+running 9 tests
+test content_stays_plain_text_even_when_it_looks_like_active_markup ... ok
+test image_uses_the_pixel_stream_not_just_the_png_signature ... ok
+test damaged_packages_and_wrong_types_cannot_be_inspected_or_extended ... ok
+test mp4_requires_a_real_video_track_and_in_bounds_avc_samples ... ok
+test media_requires_the_correct_kind_and_preserves_valid_bytes ... ok
+test wave_checks_format_rate_alignment_and_data_length ... ok
+test office_reopens_actual_items_and_appends_without_changing_the_source ... ok
+test invalid_values_limits_and_non_appendable_sources_fail_closed ... ok
+test large_escaped_tables_stay_inspectable_after_reopen ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+running 7 tests
+test bytewise_vertex_stream_separates_public_thought_and_normalizes_final_usage ... ok
+test foreign_history_omits_unverified_thoughts_and_ids_but_preserves_the_result ... ok
+test mismatched_replay_missing_responses_and_invalid_images_cannot_dispatch ... ok
+test incomplete_transports_never_certify_a_batch ... ok
+test native_google_model_catalog_paginates_and_does_not_use_display_names ... ok
+test only_complete_malformed_batches_or_explicit_rejections_are_confirmed_failures ... ok
+test replay_keeps_signed_parts_native_ids_and_same_name_idless_receipts_in_original_slots ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 5 tests
+test oversized_call_fails_before_opening_an_execution_session ... ok
+test discovery_rejects_invalid_full_catalog_and_never_sends_a_call ... ok
+test approved_registry_session_drives_a_complete_chat_tool_round ... ok
+test registry_resolution_stays_behind_grant_and_review ... ok
+test detached_or_malformed_replies_never_confirm_or_resend_a_call ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+
+
+running 9 tests
+test project_bytes_versions_and_memory_survive_but_grants_and_deleted_items_do_not ... ok
+test rebuild_preserves_revocations_and_an_approval_only_in_the_original_home ... ok
+test even_a_matching_checksum_cannot_authorize_unknown_format_rebinding_or_traversal ... ok
+test only_a_successful_edit_archives_the_wording_of_an_unanswered_question ... ok
+test snapshot_during_dispatch_is_unconfirmed_not_a_new_request ... ok
+test reject_missing_sources_damaged_versions_untrusted_roots_and_foreign_content ... ok
+test removing_adapter_and_forwarder_keeps_selected_answer_versions_and_request_tombstones ... ok
+test task_batches_are_evidence_not_cursors_and_deleted_groups_do_not_reappear ... ok
+test two_versions_survive_offline_without_the_live_home_model_or_sample ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+
+
+running 16 tests
+test catalogs_follow_opaque_cursors_without_merging_incomplete_results ... ok
+test cuts_io_cancellation_and_unknown_sends_are_unconfirmed_and_never_resent ... ok
+test contradictory_calls_and_unattributable_or_duplicate_fragments_fail_the_whole_turn ... ok
+test only_confirmed_bad_arguments_allow_a_format_retry ... ok
+test parallel_fragments_keep_their_indices_and_replay_losslessly ... ok
+test refusals_malformed_frames_and_ambiguous_terminals_never_commit ... ok
+test responses_progress_matches_final_content_and_does_not_need_a_chat_done_frame ... ok
+test responses_requires_verified_items_and_preserves_native_output_only_for_its_own_batch ... ok
+test responses_terminal_refusal_identity_and_format_failures_are_distinct ... ok
+test nested_or_wide_argument_trees_are_not_retryable_syntax_errors ... ok
+test split_records_separate_explicit_reasoning_and_keep_the_remote_receipt ... ok
+test swapping_the_adapter_does_not_replace_the_history_or_require_native_state ... ok
+test transport_only_confirms_explicit_no_effect_or_rejection ... ok
+test usage_does_not_conflate_protocols_or_turn_unknown_into_zero ... ok
+test replay_must_be_complete_unambiguous_and_bounded_before_dispatch ... ok
+test event_wire_and_combined_turn_budgets_are_independent ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+running 5 tests
+
+running 1 test
+
+running 1 test
+
+running 1 test
+
+running 1 test
+test lost_external_receipt ... ok
+test file_without_receipt ... ok
+test lost_admission_ack ... ok
+test committed_delivery ... ok
+
+running 1 test
+test stale_approval_after_restart ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+
+running 14 tests
+test a_full_mcp_service_cannot_crowd_out_another_domains_fixed_tools ... ok
+test effects::command_only_accepts_registered_inputs_and_a_forwarder_cannot_start_one ... ok
+
+running 1 test
+test effects::lost_charged_call_is_reconciled_by_its_original_operation_without_resend ... ok
+
+running 1 test
+test approval_binds_version_resource_epoch_and_reviewer_not_model_text ... ok
+test mcp_qualified_routing_discovery_failures_and_fixed_search_channels ... ok
+test effects::process_exit_separates_unapproved_from_sent_operations ... ok
+test effects::a_live_command_fences_the_whole_project_until_termination_is_confirmed ... ok
+test private_shared_and_regranted_entries_do_not_cross_assistants_or_runs ... ok
+test office_sources_are_immutable_and_each_new_document_is_reopened ... ok
+test products::payment_needs_a_live_route_real_review_and_original_versions ... ok
+test products::delegated_route_only_exposes_new_images_and_never_private_tools ... ok
+test products::withdrawing_a_paired_release_cannot_promote_a_replacement_or_send_again ... ok
+test products::real_chat_orders_text_files_and_media_reopens_and_withdraws_mid_download ... ok
+test products::vision_requires_the_selected_model_and_grants_and_never_sends_fake_images ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.27s
+
+
+running 5 tests
+test revocation_during_exchange_records_receipt_without_releasing_hits ... ok
+test tavily_request_and_response_use_the_injected_bytes_once ... ok
+test authorized_discovery_and_local_matches_trace_back_to_original_utf8 ... ok
+test budgets_and_invalid_wire_data_are_not_reported_as_empty_success ... ok
+test unknown_receipts_fence_a_retry ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+exit 0
+cargo build --manifest-path native/Cargo.toml --offline --locked --release -p dalapp-probe --example seed
+exit 0
+cargo run --manifest-path native/Cargo.toml --offline --locked --release -p dalapp-probe --no-default-features --example retire
+{"answered":2,"original_readable":true,"removed":["gemini","forwarding"],"revoked":true}
+exit 0

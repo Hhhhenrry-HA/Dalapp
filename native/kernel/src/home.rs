@@ -1,0 +1,254 @@
+use crate::{Credential, Error, Grant, Phase, Preview, Result, Target, archive, unique};
+use rusqlite::{Connection, OpenFlags, params};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions, TryLockError},
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+};
+
+const APP: i64 = 0x44414C50;
+pub(crate) const SCHEMA: i64 = 6;
+pub(crate) const DB: &str = "home.sqlite";
+
+pub(crate) fn interrupt_runs(db: &Connection) -> Result<()> {
+    crate::resources::recover_operations(db)?;
+    db.execute(
+        "UPDATE runs SET phase=?,object=NULL WHERE phase IN (?,?,?)",
+        params![
+            Phase::Interrupted,
+            Phase::Accepted,
+            Phase::AwaitingApproval,
+            Phase::Writing
+        ],
+    )?;
+    // A tool can finish just before the process exits. A complete receipt is
+    // not an unknown dispatch. Neither drafts nor unpaired batches are replayed.
+    db.execute(
+        "UPDATE chat_operations SET outcome='unknown' WHERE outcome='sent'",
+        [],
+    )?;
+    db.execute(
+        "UPDATE runs SET phase=? WHERE phase IN (?,?)
+        AND EXISTS(SELECT 1 FROM chat_turns WHERE run=runs.id)
+        AND NOT EXISTS(SELECT 1 FROM chat_operations WHERE run=runs.id AND outcome='unknown')",
+        params![Phase::Interrupted, Phase::Requesting, Phase::Stopping],
+    )?;
+    db.execute(
+        "UPDATE runs SET phase=? WHERE phase IN (?,?)",
+        params![Phase::Unconfirmed, Phase::Requesting, Phase::Stopping],
+    )?;
+    Ok(())
+}
+const LOCK: &str = "writer.lock";
+
+pub(crate) struct Inner {
+    pub db: Connection,
+    // No approval survives an execution host restart.
+    pub proposals: HashMap<i64, Preview>,
+    // Only the latest local capacity failure per assistant is needed by the polling view.
+    pub over_budget: HashMap<String, i64>,
+    // The owner reads progress through a separate request from the command
+    // worker. Neither the output window nor a review survives a restart.
+    pub command_tails: HashMap<String, crate::resources::CommandTail>,
+}
+
+pub struct Home {
+    pub(crate) root: PathBuf,
+    pub(crate) id: String,
+    inner: Mutex<Inner>,
+    // Released after the connection, including when the process is killed.
+    _writer: File,
+}
+
+fn lock(root: &Path, new: bool) -> Result<File> {
+    let writer = OpenOptions::new()
+        .create_new(new)
+        .read(true)
+        .write(true)
+        .open(root.join(LOCK))?;
+    writer.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => Error::Locked,
+        TryLockError::Error(e) => Error::Io(e),
+    })?;
+    Ok(writer)
+}
+
+pub(crate) fn install_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("schema.sql"))?;
+    db.execute_batch(include_str!("chat/schema.sql"))?;
+    db.execute_batch(include_str!("resources/schema.sql"))?;
+    db.execute_batch(include_str!("channels/schema.sql"))?;
+    Ok(())
+}
+
+fn connect(path: &Path, new: bool) -> Result<Connection> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    if new {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let db = Connection::open_with_flags(path, flags)?;
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;",
+    )?;
+    Ok(db)
+}
+
+impl Home {
+    pub(crate) fn state(&self) -> Result<MutexGuard<'_, Inner>> {
+        self.inner.lock().map_err(|_| Error::Poisoned)
+    }
+
+    fn assemble(root: PathBuf, id: String, writer: File, db: Connection) -> Self {
+        Self {
+            root,
+            id,
+            _writer: writer,
+            inner: Mutex::new(Inner {
+                db,
+                proposals: HashMap::new(),
+                over_budget: HashMap::new(),
+                command_tails: HashMap::new(),
+            }),
+        }
+    }
+
+    /// The parent is private storage supplied by the host. Never adopt an existing directory.
+    pub fn create(root: &Path, owner: &Credential) -> Result<Self> {
+        fs::create_dir(root)?;
+        let root = root.canonicalize()?;
+        let writer = lock(&root, true)?;
+        fs::create_dir(root.join(archive::SOURCES))?;
+        fs::create_dir(root.join(archive::OBJECTS))?;
+        let mut db = connect(&root.join(DB), true)?;
+        let id = unique()?;
+        let tx = db.transaction()?;
+        tx.pragma_update(None, "application_id", APP)?;
+        tx.pragma_update(None, "user_version", SCHEMA)?;
+        install_schema(&tx)?;
+        // Establish the notification boundary before the first admission.
+        crate::channels::live(&tx)?;
+        tx.execute("INSERT INTO home VALUES (1,?)", [&id])?;
+        tx.execute(
+            "INSERT INTO grants(verifier,scope) VALUES (?,'owner')",
+            [owner.verifier()],
+        )?;
+        tx.commit()?;
+        Ok(Self::assemble(root, id, writer, db))
+    }
+
+    /// Opening never creates files in a foreign directory or fabricates a replacement key.
+    pub fn open(root: &Path, owner: &Credential) -> Result<Self> {
+        archive::require(root, true)?;
+        let root = root.canonicalize()?;
+        for (name, directory) in [
+            (LOCK, false),
+            (DB, false),
+            (archive::SOURCES, true),
+            (archive::OBJECTS, true),
+        ] {
+            archive::require(&root.join(name), directory)?;
+        }
+        let writer = lock(&root, false)?;
+        let file = root.join(DB);
+        // Check SQLite's header before opening it read/write (SQLite may recover a hot journal).
+        let mut header = [0; 100];
+        File::open(&file)?
+            .read_exact(&mut header)
+            .map_err(|_| Error::Storage)?;
+        if &header[..16] != b"SQLite format 3\0"
+            || header[60..64] != (SCHEMA as i32).to_be_bytes()
+            || header[68..72] != (APP as i32).to_be_bytes()
+        {
+            return Err(Error::Storage);
+        }
+        let mut db = connect(&file, false)?;
+        let id: String = db.query_row("SELECT identity FROM home WHERE singleton=1", [], |r| {
+            r.get(0)
+        })?;
+        Grant::owner(&db, owner)?;
+        if db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? != "ok"
+            || db.prepare("PRAGMA foreign_key_check")?.exists([])?
+        {
+            return Err(Error::Storage);
+        }
+        Self::recover(&mut db, &root)?;
+        Ok(Self::assemble(root, id, writer, db))
+    }
+
+    fn recover(db: &mut Connection, root: &Path) -> Result<()> {
+        let tx = db.transaction()?;
+        // Only reclaim files reserved by an interrupted uncommitted write. Unknown files stay put.
+        {
+            let mut stmt = tx.prepare("SELECT object FROM runs WHERE phase=?")?;
+            for row in stmt.query_map([Phase::Writing], |r| r.get::<_, String>(0))? {
+                archive::discard(root, &row?)?;
+            }
+        }
+        interrupt_runs(&tx)?;
+        crate::resources::recover(&tx)?;
+        crate::channels::recover(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Initialize a distinct assistant with its own earlier user messages and one work document.
+    pub fn add_assistant(
+        &self,
+        owner: &Credential,
+        name: &str,
+        history: &[String],
+        document: &str,
+    ) -> Result<Target> {
+        self.insert_assistant(owner, name, history, Some(document))
+    }
+
+    /// A new contact has no model until the owner chooses one in its private chat.
+    pub fn create_assistant(&self, owner: &Credential, name: &str) -> Result<Target> {
+        self.insert_assistant(owner, name, &[], None)
+    }
+
+    fn insert_assistant(
+        &self,
+        owner: &Credential,
+        name: &str,
+        history: &[String],
+        document: Option<&str>,
+    ) -> Result<Target> {
+        let mut state = self.state()?;
+        Grant::owner(&state.db, owner)?;
+        if name.trim().is_empty()
+            || name.len() > 256
+            || name.chars().any(char::is_control)
+            || history.iter().any(|s| s.trim().is_empty())
+        {
+            return Err(Error::Invalid);
+        }
+        let assistant = unique()?;
+        let tx = state.db.transaction()?;
+        tx.execute(
+            "INSERT INTO assistants(id,name,has_source) VALUES (?,?,?)",
+            params![assistant, name, document.is_some()],
+        )?;
+        {
+            let mut insert = tx.prepare("INSERT INTO messages(assistant,content) VALUES (?,?)")?;
+            for line in history {
+                insert.execute(params![assistant, line])?;
+            }
+        }
+        if let Some(document) = document {
+            archive::create(
+                &self.root,
+                archive::SOURCES,
+                &assistant,
+                document.as_bytes(),
+            )?;
+        }
+        tx.commit()?;
+        Ok(Target {
+            home: self.id.clone(),
+            assistant,
+        })
+    }
+}

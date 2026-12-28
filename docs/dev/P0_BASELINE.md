@@ -1,0 +1,57 @@
+# P0 · 现有 Kotlin 定向基线
+
+基线 `fa3921d`；按[第 0 批固定对照](IMPLEMENTATION_PLAN.md#L30-L35)和[跨宿主验收](ASSISTANT_PARITY.md#L49-L61)取证。本页的预期是独立判据；过去的报告、静态阅读、跳过和缺失报告均不算通过。本页不含候选实现或新周报的结果。
+
+## 原测试结果
+
+本次 [Gradle 日志](../../.tmp/p0-kotlin-20261227/tests.log#L152-L158)显示退出成功；以下计数来自这次隔离副本生成的 JUnit XML，而不是 Gradle 任务状态。**VPS 6/6，手机 3/3，合计 9/9；0 失败、0 错误、0 跳过。** 两个重答方法各自循环同一共享样本的三个独立反例／正例，各计一个测试方法。
+
+| 现有测试 | 通过／执行 | 本次 XML 实际列出的覆盖 |
+|---|---:|---|
+| [VPS · ServerChatHistoryTest](../../.tmp/p0-kotlin-20261227/src/server/build/test-results/test/TEST-com.henry.dalapp.server.ServerChatHistoryTest.xml#L2-L4) | 1/1 | SQLite 重答候选晋升与归档 |
+| [VPS · ServerEngineTest](../../.tmp/p0-kotlin-20261227/src/server/build/test-results/test/TEST-com.henry.dalapp.server.ServerEngineTest.xml#L2-L8) | 5/5 | 停止与重连、外部写未知不重发、同私聊周报和续改／冲突审批、二进制分块回执、审批重开不重放 |
+| [手机 · PhoneHomeTest](../../.tmp/p0-kotlin-20261227/src/core/data/build/test-results/testDebugUnitTest/TEST-com.henry.dalapp.storage.PhoneHomeTest.xml#L2-L5) | 2/2 | 准备阶段撤权和停监听不能接单；原回执、原私聊、草稿与配置隔离 |
+| [手机 · ReplyVersionRepositoryTest](../../.tmp/p0-kotlin-20261227/src/core/data/build/test-results/testDebugUnitTest/TEST-com.henry.dalapp.storage.ReplyVersionRepositoryTest.xml#L2-L4) | 1/1 | Room 同一组重答候选晋升与归档 |
+
+### 隔离范围与复现
+
+在新建的 `.tmp/p0-kotlin-20261227/src` 中复制当前受版本管理的源码和仓库 wrapper（Gradle 9.6.0）；从已有缓存复制依赖及完整 wrapper 分发，不复制用户级 Gradle 配置或项目 `local.properties`。`GRADLE_USER_HOME`、Android SDK／用户目录、Java `user.home`／`java.io.tmpdir` 和 Robolectric SDK JAR 均指向新根中的独立副本，设置 `robolectric.offline=true` 与 `robolectric.dependency.dir`。默认 Gradle 单次守护进程仅经本机回环通信；用例直接调用入口，不使用真设备、桌面或外部服务。
+
+```powershell
+$flags = @('--offline','--no-daemon','--no-build-cache','--no-configuration-cache','--no-watch-fs','--max-workers=2','--console=plain',
+  '-Pandroid.builder.sdkDownload=false','-Pkotlin.compiler.execution.strategy=in-process',
+  '-x',':server:distZip','-x',':app:packageProxy','-x',':app:packageServerAssets')
+.\gradlew.bat @flags :server:test `
+  --tests '*ServerChatHistoryTest.onlyASettledReplacementCanDisplaceTheOriginalAnswer' `
+  --tests '*ServerEngineTest.desktop*weekly*' `
+  --tests '*ServerEngineTest.restart*interrupts*a*recorded*approval*' `
+  --tests '*ServerEngineTest.subscription*releases*control*' `
+  --tests '*ServerEngineTest.an*unknown*external*write*' `
+  --tests '*ServerEngineTest.present*binds*a*binary*' `
+  :core:data:testDebugUnitTest `
+  --tests '*PhoneHomeTest.sameHistoryAndReceiptSurviveReopeningWithoutExportingPhoneConfiguration' `
+  --tests '*PhoneHomeTest.revokeOrStopListeningWhilePreparingCannotCommitOrRepeat' `
+  --tests '*ReplyVersionRepositoryTest.stoppingAfterTheFinalRowOrLosingAReceiptNeverPromotesTheCandidate'
+```
+
+[服务器 Gradle](../../server/build.gradle.kts#L58-L63)声明归档是 `test` 的输入；为避免交叉编译／打包，在隔离副本放入已存在的归档，所选测试不读取、不启动它，归档不算本次证据。[应用打包](../../app/build.gradle.kts#L32-L73)和下载不进任务范围。首次 `--dry-run` 的 PowerShell `-P` 参数拆分导致 Gradle 在任务选择处退出（[预检日志](../../.tmp/p0-kotlin-20261227/dry-run.log#L16-L30)）；上面用字符串数组传递原始参数，此预检不计测试结果。
+
+## 行为对照与旧路径
+
+| 对照与来源（均为隔离样本） | 独立期望与可观察结果 | Kotlin 原路径／当前缺口 |
+|---|---|---|
+| 私聊接单与草稿：手机写入客户端仅获指定助手发送权，另有只读客户端和另一位助手。预置 `existing` / `before` 和未发草稿 `phone only`；提交 `continue`，重开授权入口，按原号查询，再重投同号原文／改文。另在准备完成前撤权。见 [PhoneHomeTest:131–173](../../core/data/src/test/kotlin/com/henry/dalapp/storage/PhoneHomeTest.kt#L131-L173)、[PhoneHomeTest:341–359](../../core/data/src/test/kotlin/com/henry/dalapp/storage/PhoneHomeTest.kt#L341-L359)。 | 仅原私聊追加一次且生成计数为 1；原号只证明接单，不能当完成；改文拒绝，草稿不变，无权端不得取回执；准备时撤权不落库、不生成。 | [PhoneChats:42–61](../../core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneChats.kt#L42-L61)、[PhoneChats:157–188](../../core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneChats.kt#L157-L188)和 [DalappRepository:625–655](../../core/data/src/main/kotlin/com/henry/dalapp/storage/DalappRepository.kt#L625-L655)：客户／助手／run 绑定到原私聊问题；入口可读其授权历史，并非只可传话。普通新发送不接附件；原号已有接单时，当前入口仍鉴权，但快速返回分支只比对去首尾空白的正文，不能据此证明附件版本或完整载荷的幂等契约。测试用内存 Room 和入口直调，替换了实际 [LocalChat:685–725](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalChat.kt#L685-L725) 执行衔接，不是 Android 进程重启、真实断线或设备认证证据。 |
+| VPS 私聊：给小林上传 `record.txt`，同号由两个授权入口一起提交；本机身份先批准、手机身份再拒绝；读取 `week.md` 后在手机身份续改。见 [ServerEngineTest:177–249](../../server/src/test/kotlin/com/henry/dalapp/server/ServerEngineTest.kt#L177-L249)。 | 原对话只有初交和续改两条问题；冲突审批第二项 `STALE`；首轮模型输入有原附件字节，续改模型收到先前答复，逐次取件内容应为 `full report`、`short`。 | [AssistantLane:635–661](../../server/src/main/kotlin/com/henry/dalapp/server/AssistantLane.kt#L635-L661)核对同号正文与附件， [AssistantLane:819–850](../../server/src/main/kotlin/com/henry/dalapp/server/AssistantLane.kt#L819-L850)在确认前经 [ServerStore:548–603](../../server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt#L548-L603)落原私聊／运行，再按运行和审批编号决策。测试里的 Windows 身份仅是进程内 RPC；替身按 `first`／`revise` 选内容，未证明读取旧周报约定，也未验证双家同名、同文不同意图、同号更换文件版本、入口撤销后主人续办，或旧批准遇目标修改失效。 |
+| 重答：共享样本在原答后准备相同候选，注入停止、无回执、明确成功，检查正式记录与归档；手机 Room 和 VPS SQLite 各对独立预期。见 [AssistantScenarios:26–40](../../core/runtime/src/parityTest/kotlin/com/henry/dalapp/parity/AssistantScenarios.kt#L26-L40)、[ReplyVersionRepositoryTest:133–158](../../core/data/src/test/kotlin/com/henry/dalapp/storage/ReplyVersionRepositoryTest.kt#L133-L158)、[ServerChatHistoryTest:106–132](../../server/src/test/kotlin/com/henry/dalapp/server/ServerChatHistoryTest.kt#L106-L132)。 | 停止或已发出无确认时旧答仍是正式版本，失败候选留在中断归档；只有明确成功才切换，旧答随即归档。确认外部结果未知时不能凭后续文字替换。 | 两宿主独立落库/归档，见 [DalappRepository:924–968（手机）](../../core/data/src/main/kotlin/com/henry/dalapp/storage/DalappRepository.kt#L924-L968) 与 [ServerStore:767–805（VPS）](../../server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt#L767-L805)。这是聊天版本，不等于按版本留存成品。 |
+| VPS 中断：预置已落库待审批 run 后关库重开；运行时在假模型挂起后停止，分开观察停止通知和实际收尾；另将外部写操作替身设为已发出但未确认。见 [ServerEngineTest:499–522](../../server/src/test/kotlin/com/henry/dalapp/server/ServerEngineTest.kt#L499-L522)、[ServerEngineTest:711–776](../../server/src/test/kotlin/com/henry/dalapp/server/ServerEngineTest.kt#L711-L776)、[ServerEngineTest:1396–1441](../../server/src/test/kotlin/com/henry/dalapp/server/ServerEngineTest.kt#L1396-L1441)。 | 重开按原号为 `INTERRUPTED`，旧审批 `STALE`、模型零重放；停止提示不能冒充收尾，收尾后原号 `STOPPED`、游标仅追已提交记录；未确认外部写不替换原答、不再请求，计数外部写 1、模型 1。 | [AssistantLane:347–384](../../server/src/main/kotlin/com/henry/dalapp/server/AssistantLane.kt#L347-L384)增量投影、[ServerStore:518–527](../../server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt#L518-L527)原号查询与[共用执行](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/AgentRunner.kt#L575-L644)。测试是库重开、进程内订阅和模拟外部回执，不是杀进程后的实际恢复，也不证明重开后外部待核对单独可查、文件写后提交前可回收。 |
+| VPS 取件：按指定助手工作区回执读二进制，拆成 `1 MiB + 5 B`，然后原位置写入同长不同内容。见 [ServerEngineTest:1609–1634](../../server/src/test/kotlin/com/henry/dalapp/server/ServerEngineTest.kt#L1609-L1634)、[HostFile:102](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostFile.kt#L102)。 | 首、尾分块等于预置真实字节；同名同长替换后首、尾都要返回 `FILE_UNAVAILABLE`，不能把新件当旧件。 | [ServerDownloads:11–25](../../server/src/main/kotlin/com/henry/dalapp/server/ServerDownloads.kt#L11-L25)按助手、回执和序号从工作区核对摘要；旧回执能拒绝错误版本，不能从已被覆盖的工作区取回旧成品。 |
+
+第 0 批交叉标准仍是两端各对独立预期，不用旧实现的输出生成答案。P1 两家同名、只有目标家含旧格式和纪要、保原稿、撤除只传话入口后主人可续办、双写入防护与四个中断点，均须用[首批验收](IMPLEMENTATION_PLAN.md#L37-L51)另证，不用这些 Kotlin 测试拼出通过结论。上表原路径是以后替换的接单、读写、收尾与取件边界；本批不删除、不接管原路径。旧实现退出仍按[切换条件](IMPLEMENTATION_PLAN.md#L87-L96)验收，不准通过两套规则或真实数据双写来过渡。
+
+## 测量口径与未测项
+
+本机 Windows x86_64（系统版本 `10.0.26300`，Intel N150／4 逻辑核，约 16 GiB，JBR `21.0.10`）；Kotlin 只运行离线宿主 JVM／手机 Robolectric，不是产品 release 性能样本。候选 Windows x86_64 release 同机、同输入只作探针；同一个功能边界才可以并列。没有等价现版的指标标为未测，不用 JVM 单测时长、Gradle 构建产物、其他系统数据或估计值替代。
+
+- 若建立产品配对测量，先冻结隔离根初始状态、模型替身动作和离线条件，分别记录短对话、长对话（记录实际条数／字节数）、大文件（记录实际字节数和分块）的输入规模；冷启动和常驻分组，不混算。每组先固定重复次数，用同一时间源及采样区间记录每次结果，再报次数、中位数与 P95；失败／超时单列。
+- 首屏从进程启动到首屏实际可操作；首个可用反馈从提交到首条可查询、已提交的接单/进度；停止从发出到同号终态确认，不计停止按钮的即时回包；重连从恢复连接到原游标追平已提交尾部；内存分空闲常驻与相同操作窗口峰值，记实际进程口径；磁盘增量取隔离数据根操作前后实际字节差；Windows 可执行／APK／MSI／内嵌 Linux 包分别记录实际字节，不跨封装层比大小。
+- 本次 Kotlin 未测首屏、首个可用反馈耗时、停止确认耗时、重连追平耗时、常驻／峰值内存、磁盘增量和安装／内嵌包大小。短对话／分块测试只有功能结果；前述 `1 MiB + 5 B` 是测试数据，不是发行包大小或吞吐量。长对话、对应系统启动、Android 实机和桌面界面均未测。

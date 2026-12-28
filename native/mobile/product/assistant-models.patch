@@ -1,0 +1,1370 @@
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/storage/DalappRepository.kt b/core/data/src/main/kotlin/com/henry/dalapp/storage/DalappRepository.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/storage/DalappRepository.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/storage/DalappRepository.kt
+@@ -69,6 +69,7 @@
+     val isAssistant: Boolean,
+     val hostSshId: String? = null,
+     internal val journalHomeKey: String? = null,
++    val modelRevision: Long = 0,
+     internal val hostModelGrant: com.henry.dalapp.host.HostModelGrant? = null,
+ )
+
+@@ -100,6 +101,7 @@
+  * 通过 writeMutex 串行化单会话消息追加/截断/删除，防止流式结束或并发切换时旧快照覆写新数据。
+  */
+ class DalappRepository internal constructor(
++    private val chatModels: PrivateModels,
+     databases: LocalDatabases,
+     private val memoryRepo: AssistantDirectories,
+     skillsRoot: java.io.File,
+@@ -149,6 +151,7 @@
+     companion object {
+         fun create(
+             context: android.content.Context,
++            chatModels: PrivateModels,
+             assistantsRoot: java.io.File,
+             skillsRoot: java.io.File,
+             attachmentsRoot: java.io.File,
+@@ -157,7 +160,7 @@
+             val databases = LocalDatabases.build(context)
+             val memoryRepo = AssistantDirectories(assistantsRoot, databases.main.memoryDao())
+             val prefs = AppPreferencesStore(context)
+-            return DalappRepository(databases, memoryRepo, skillsRoot, prefs, AttachmentStore(attachmentsRoot),
++            return DalappRepository(chatModels, databases, memoryRepo, skillsRoot, prefs, AttachmentStore(attachmentsRoot),
+                 context.noBackupFilesDir.resolve("task-output"), revokeWorkspaceAccess,
+                 onChatHistoryImported = { ChatPresentationStore.get(context).resetAfterRestore(it) })
+         }
+@@ -228,7 +231,9 @@
+     }
+
+     fun observeConversations(): Flow<List<ConversationSummary>> =
+-        assistants.observeConversations().map { list -> list.map { it.toSummary(isAssistant = true) } }
++        kotlinx.coroutines.flow.combine(assistants.observeConversations(), chatModels.changes) { list, _ ->
++            list.map { row -> chatModels.project(row.toSummary(isAssistant = true)) }
++        }
+
+     internal suspend fun phoneResidents(): Map<String, String> = assistants.all().associate { it.conversationId to it.memoryKey }
+
+@@ -288,10 +293,7 @@
+     }
+
+     private suspend fun createAssistantLocked(profile: ResidentProfile): String {
+-        val preset = preferences.settings.first().defaultPresetId?.takeIf { it.isNotBlank() }?.let { id ->
+-            providerDao.findModelById(id)?.takeIf { it.modelId.isNotBlank() }
+-        }
+-        val id = UUID.randomUUID().toString()
++        val id = chatModels.create(profile.name)
+         val row = AssistantRow(id, profile.identity, profile.soul, UUID.randomUUID().toString())
+         val home = memoryRepo.forAssistant(row.memoryKey)
+         withContext(NonCancellable) {
+@@ -300,8 +302,7 @@
+             try {
+                 db.withTransaction {
+                     if (assistants.home() == null) assistants.saveHome(AssistantHomeRow(user = ""))
+-                    convDao.upsert(ConversationEntity(id = id, title = profile.name, presetId = preset?.id,
+-                        reasoningLevel = preset?.reasoningLevel ?: ReasoningLevel.AUTO.name))
++                    convDao.upsert(ConversationEntity(id = id, title = profile.name))
+                     assistants.insert(row)
+                 }
+             } catch (error: Throwable) {
+@@ -444,32 +445,32 @@
+         row
+     }
+
+-    // Room runs queries off Main; decoding the full transcript is separate CPU work.
+-    private suspend fun decodeHistory(rows: List<MessageEntity>): List<AgentMessage> =
+-        withContext(Dispatchers.Default) { rows.map { it.toDomain() } }
++    private val liveHistory = LiveHistory(db)
+
++    fun observeHistory(conversationId: String): Flow<HistoryRead> = liveHistory.observe(conversationId)
++
+     fun observeMessages(conversationId: String): Flow<List<AgentMessage>> =
+-        convDao.observeMessages(conversationId).map(::decodeHistory)
++        observeHistory(conversationId).map { it.messages }
+
++    // Appending to the main transcript does not change any alternate answer.
++    // Deleting a question cascades through the same version tables.
++    private fun versionRows(owner: String, draft: Boolean) =
++        db.invalidationTracker.createFlow("reply_versions", "reply_version_messages").map { versions.get(owner, draft) }
++
+     fun observeReplyVersions(conversationId: String): Flow<Map<String, List<ReplyVersion>>> =
+-        versions.observe(conversationId, draft = false).map { rows -> withContext(Dispatchers.Default) { rows.historyByQuestion() } }
++        versionRows(conversationId, draft = false).map { rows -> withContext(Dispatchers.Default) { rows.historyByQuestion() } }
+
+     fun observeRegenerationDraft(conversationId: String): Flow<RegenerationDraft?> =
+-        versions.observe(conversationId, draft = true).map { rows -> withContext(Dispatchers.Default) { rows.asDraft() } }
++        versionRows(conversationId, draft = true).map { rows -> withContext(Dispatchers.Default) { rows.asDraft() } }
+
+     // Wait for cross-store writes to finish before publishing a configuration to the UI or VPS.
+     fun observeProviderProfiles(): Flow<List<ProviderProfile>> =
+-        providerDao.observeChanges().map { getProviderProfiles() }
++        chatModels.changes.map { chatModels.profiles() }
+
+-    suspend fun getProviderProfiles(): List<ProviderProfile> = writeMutex.withLock { readProfiles(includeSecrets = true) }
++    suspend fun getProviderProfiles(): List<ProviderProfile> = chatModels.profiles()
+
+-    private suspend fun readProfiles(includeSecrets: Boolean): List<ProviderProfile> = services.withTransaction {
+-        val models = providerDao.getModels().groupBy { it.profileId }
+-        providerDao.getProfiles().map { row ->
+-            (if (includeSecrets) row else row.copy(apiKey = ""))
+-                .toDomain(models[row.id].orEmpty().map { it.toDomain() })
+-        }
+-    }
++    private suspend fun readProfiles(includeSecrets: Boolean): List<ProviderProfile> =
++        chatModels.profiles().map { if (includeSecrets) it else it.copy(apiKey = "") }
+
+     fun observeRequestLogs(): Flow<List<RequestLogEntry>> =
+         logDao.observeRecent().map { list -> list.map { it.toDomain() } }
+@@ -486,13 +487,16 @@
+         }
+
+     suspend fun getConversation(id: String): ConversationSummary? =
+-        assistants.conversation(id)?.let { it.conversation.toSummary(it.isAssistant) }
++        assistants.conversation(id)?.let {
++            val row = it.conversation.toSummary(it.isAssistant)
++            if (row.isAssistant) chatModels.project(row) else row
++        }
+
+     internal suspend fun phoneReceipt(owner: String, id: String): String? =
+         convDao.liveUserMessage(owner, id)?.takeIf { it.delegationSourceJson == null }?.content
+
+     suspend fun getMessages(conversationId: String): List<AgentMessage> =
+-        decodeHistory(convDao.getMessages(conversationId))
++        liveHistory.messages(conversationId)
+
+     internal fun observeLocalInboxDrafts(): Flow<Map<String, InboxDraft>> = local.observeInboxDrafts().map { rows ->
+         buildMap {
+@@ -545,7 +549,7 @@
+     class HistoryChanged : Exception()
+
+     private suspend fun appendSummary(id: String, summary: PendingSummary) {
+-        if (convDao.getMessages(id).map { it.id } != summary.sourceIds || local.isRunning(id)) throw HistoryChanged()
++        if (convDao.messageIds(id) != summary.sourceIds || local.isRunning(id)) throw HistoryChanged()
+         convDao.appendToHistory(id, summary.message.toEntity(id, 0))
+     }
+
+@@ -554,7 +558,7 @@
+         require(group == null || group.input.memberId == id)
+         val profiles = readProfiles(includeSecrets = true)
+         val owner = getConversation(id)?.takeIf { it.isAssistant } ?: throw HistoryChanged()
+-        if (owner.presetId != null && owner.presetId != permit.main.id || owner.reasoningLevel != permit.main.reasoningLevel ||
++        if (owner.presetId != permit.main.id || owner.reasoningLevel != permit.main.reasoningLevel ||
+             !permit.authorized(profiles)) throw HistoryChanged()
+         db.withTransaction {
+             if (group == null) appendSummary(id, summary) else groups.appendSummaryLocked(group, summary)
+@@ -569,13 +573,13 @@
+     suspend fun saveRunSummary(id: String, summary: PendingSummary) = writeMutex.withLock {
+         db.withTransaction {
+             if (!local.isRunning(id)) throw HistoryChanged()
+-            val history = convDao.getMessages(id)
++            val source = convDao.messageIds(id)
+             val draft = versions.draft(id)
+-            val ids = if (draft == null) history.map { it.id } else {
+-                val question = history.indexOfLast { it.id == draft.questionId }
++            val ids = if (draft == null) source else {
++                val question = source.lastIndexOf(draft.questionId)
+                 if (question < 0) throw HistoryChanged()
+                 val candidate = versions.messages(draft.id).map { it.decode() }
+-                history.take(question + 1).map { it.id } +
++                source.take(question + 1) +
+                     candidate.drop(if (candidate.versionQuestion() == null) 0 else 1).map { it.id }
+             }
+             if (ids != summary.sourceIds) throw HistoryChanged()
+@@ -584,14 +588,15 @@
+         }
+     }
+
+-    /** Once a previously unconfigured assistant has a conversation, another assistant's
+-     * model selection must not reroute this history. Bind in the question transaction. */
+-    private suspend fun bindAssistantPreset(id: String, presetId: String) {
+-        val row = checkNotNull(convDao.findById(id))
+-        if (row.presetId == null) convDao.upsert(row.copy(presetId = presetId))
+-        else check(row.presetId == presetId) { "Assistant model changed" }
++    /** Check the selected record and the exact service/effort revision displayed by the sender. */
++    private suspend fun requireAssistantPreset(expected: ConversationSummary, presetId: String) {
++        val live = getConversation(expected.id)
++        if (live == null || !live.isAssistant || live.presetId != presetId ||
++            live.modelRevision != expected.modelRevision) throw SelectionChanged()
+     }
+
++    class SelectionChanged : Exception()
++
+     /** Called only inside an idle main-chat write transaction. A result retains its time position. */
+     private suspend fun appendDelegationResults(id: String) {
+         val results = delegations.undeliveredResults(id)
+@@ -613,13 +618,13 @@
+
+     /** Saving a question transfers its files from the editor to history in the same transaction. */
+     suspend fun saveQuestion(
+-        conversationId: String,
++        expected: ConversationSummary,
+         question: AgentMessage,
+         presetId: String,
+         checkpoint: PendingSummary? = null,
+         fromComposer: Boolean = true,
+     ): String = writeMutex.withLock {
+-        saveQuestionLocked(conversationId, question, presetId, checkpoint, fromComposer)
++        saveQuestionLocked(expected, question, presetId, checkpoint, fromComposer)
+     }
+
+     /** A grant checked before preparing a summary cannot admit a later replacement provider or a
+@@ -630,17 +635,18 @@
+         val current = getConversation(id) ?: return@withLock false
+         if (assistants.find(id)?.memoryKey != resident || convDao.historyTailId(id) != tail ||
+             !incoming.current(current, preferences.settings.first(), readProfiles(includeSecrets = true))) return@withLock false
+-        saveQuestionLocked(id, enriched, incoming.preset.id, checkpoint, fromComposer = false)
++        saveQuestionLocked(incoming.owner, enriched, incoming.preset.id, checkpoint, fromComposer = false)
+         true
+     }
+
+-    private suspend fun saveQuestionLocked(conversationId: String, question: AgentMessage, presetId: String,
++    private suspend fun saveQuestionLocked(expected: ConversationSummary, question: AgentMessage, presetId: String,
+                                            checkpoint: PendingSummary?, fromComposer: Boolean): String {
++        val conversationId = expected.id
+         require(question.role == MessageRole.USER && question.delegationSource == null)
+         db.withTransaction {
+             check(assistants.find(conversationId) != null) { "No such assistant" }
+             check(!local.isRunning(conversationId) && versions.draft(conversationId) == null) { "Assistant already running" }
+-            bindAssistantPreset(conversationId, presetId)
++            requireAssistantPreset(expected, presetId)
+             if (checkpoint != null) appendSummary(conversationId, checkpoint)
+             appendDelegationResults(conversationId)
+             convDao.appendToHistory(conversationId, question.toEntity(conversationId, 0))
+@@ -684,7 +690,7 @@
+                 "Assistant or configured execution settings changed"
+             }
+             check(!local.isRunning(id) && versions.draft(id) == null) { "Assistant already running" }
+-            bindAssistantPreset(id, presetId)
++            requireAssistantPreset(expected, presetId)
+             val destination = if (question.delegationSource == null) {
+                 appendDelegationResults(id)
+                 id
+@@ -913,9 +919,11 @@
+                 // A final row alone cannot settle an attempted replacement.
+                 appendVersionMessage(draft.id, reply)
+                 local.checkpoint(id, null, "")
++                null
+             } else {
+                 convDao.appendToHistory(id, reply.toEntity(id, 0))
+                 if (reply.toolCalls.isEmpty()) local.finish(id) else local.checkpoint(id, null, "")
++                liveHistory.replyOrder()
+             }
+         }
+     }
+@@ -941,8 +949,8 @@
+         val edit = candidate.versionQuestion()
+         val updatedSuffix = if (edit == null) candidate else candidate.drop(1)
+         TurnConclusion(updatedSuffix).requireReplacement()
+-        val history = convDao.getMessages(conversationId)
+-        val question = checkNotNull(history.lastOrNull { it.role == MessageRole.USER.name })
++        val history = convDao.latestTurn(conversationId)
++        val question = history.first()
+         check(question.id == draft.questionId)
+         val oldSuffix = history.filter { it.position > question.position }.map { it.toDomain() }
+         val changedText = edit?.content?.takeUnless { it == question.content }
+@@ -1023,22 +1031,19 @@
+         }
+     }
+
+-    /** The caller owns the assistant operation. Recheck the exact friend and service under the same
+-     * write lock as provider edits, restore and local admissions, then change only this chat's binding. */
++    /** The caller reserves this chat. The resident verifies both model and service revisions. */
+     suspend fun selectAssistantModel(expected: ConversationSummary, preset: ModelPreset): Boolean = writeMutex.withLock {
+         if (!expected.isAssistant || preset.id.isBlank() || preset.model.isBlank()) return@withLock false
+-        val available = readProfiles(includeSecrets = true).flatMap { it.toPresets() }.singleOrNull { it.id == preset.id }
+-        if (available != preset) return@withLock false
+-        db.withTransaction {
+-            val row = assistants.conversation(expected.id)?.takeIf { it.isAssistant }?.conversation ?: return@withTransaction false
+-            if (row.toSummary(isAssistant = true) != expected || local.isRunning(expected.id)) return@withTransaction false
+-            convDao.upsert(row.copy(presetId = preset.id,
+-                reasoningLevel = if (row.presetId == preset.id) row.reasoningLevel else preset.reasoningLevel.name,
+-                updatedAt = maxOf(row.updatedAt + 1, System.currentTimeMillis())))
+-            true
+-        }
++        if (getConversation(expected.id) != expected || local.isRunning(expected.id)) return@withLock false
++        chatModels.choose(expected, preset)
++        true
+     }
+
++    suspend fun selectEffort(expected: ConversationSummary, level: ReasoningLevel) = writeMutex.withLock {
++        check(expected.isAssistant && getConversation(expected.id) == expected && !local.isRunning(expected.id))
++        chatModels.think(expected, level)
++    }
++
+     suspend fun updateConversation(
+         id: String,
+         transform: (ConversationSummary) -> ConversationSummary,
+@@ -1058,8 +1063,6 @@
+                 ConversationEntity(
+                     id = next.id,
+                     title = title,
+-                    presetId = next.presetId,
+-                    reasoningLevel = next.reasoningLevel.name,
+                     approvalMode = next.approvalMode.name,
+                     createdAt = existing.createdAt,
+                     updatedAt = System.currentTimeMillis(),
+@@ -1274,20 +1277,6 @@
+         convDao.updateTranslation(messageId, translation)
+     }
+
+-    suspend fun saveProviderProfile(profile: ProviderProfile) = writeMutex.withLock {
+-        val stamped = profile.copy(updatedAt = System.currentTimeMillis())
+-        val modelEntities = stamped.models.mapIndexed { idx, m -> m.toEntity(stamped.id, idx) }
+-        providerDao.saveProfileWithModels(stamped.toEntity(), modelEntities)
+-    }
+-
+-    suspend fun deleteProviderProfile(id: String) = writeMutex.withLock {
+-        providerDao.deleteProfileById(id)
+-    }
+-
+-    suspend fun deleteProviderModel(modelId: String) = writeMutex.withLock {
+-        providerDao.deleteModelById(modelId)
+-    }
+-
+     suspend fun recordRequestLog(entry: RequestLogEntry) {
+         logDao.insert(entry.toEntity())
+         logDao.trimToLatest200()
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/session/SharedServices.kt b/core/data/src/main/kotlin/com/henry/dalapp/session/SharedServices.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/session/SharedServices.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/session/SharedServices.kt
+@@ -211,11 +211,9 @@
+ /** 当前在聊的对话、对话列表、供应商与当前模型。侧栏、聊天、模型预设、设置页共用。 */
+ class ChatSession(
+     private val repo: DalappRepository,
+-    settingsState: SettingsState,
+     private val generation: GenerationState,
+     scope: CoroutineScope,
+ ) {
+-    private val settings = settingsState.settings
+     val activeConversationId = MutableStateFlow<String?>(null)
+
+     // A first real empty result must be distinguishable from the startup placeholder.
+@@ -226,10 +224,10 @@
+     val providerProfiles: StateFlow<List<ProviderProfile>> =
+         repo.observeProviderProfiles().stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+-    val selection: StateFlow<Selection> = combine(settings, conversations, activeConversationId, providerProfiles) { s, convs, id, profiles ->
++    val selection: StateFlow<Selection> = combine(conversations, activeConversationId, providerProfiles) { convs, id, profiles ->
+         val presets = profiles.flatMap { it.toPresets() }
+         val current = convs.firstOrNull { it.id == id }
+-        val preset = current.resolvePreset(presets, s.defaultPresetId)
++        val preset = current.resolvePreset(presets)
+         Selection(
+             currentConversation = current,
+             presets = presets,
+@@ -261,42 +259,10 @@
+         activeConversationId.value = id
+     }
+
+-    data class PresetScope(
+-        val profiles: List<ProviderProfile>,
+-        val storedPresetId: String?,
+-        val effectivePreset: ModelPreset?,
+-    )
+-
+-    /** Model management uses its own explicit scope, never the currently displayed assistant. */
+-    fun observePresetScope(owner: String?): Flow<PresetScope> =
+-        combine(settings, conversations, providerProfiles) { config, roster, profiles ->
+-            val assistant = roster.firstOrNull { it.isAssistant && it.id == owner }
+-            val presets = profiles.flatMap { it.toPresets() }
+-            PresetScope(
+-                profiles = profiles,
+-                storedPresetId = if (owner == null) config.defaultPresetId else assistant?.presetId,
+-                effectivePreset = if (owner == null || assistant != null) assistant.resolvePreset(presets, config.defaultPresetId) else null,
+-            )
+-        }
+-
+-    /** A global choice changes only the default. A phone chat choice changes only that assistant. */
+-    suspend fun selectPreset(preset: ModelPreset, owner: String? = null, expected: ConversationSummary? = null) {
+-        val release = checkNotNull(generation.tryAcquireChatOperation(owner ?: "default-preset"))
++    suspend fun selectPreset(preset: ModelPreset, owner: String, expected: ConversationSummary) {
++        val release = checkNotNull(generation.tryAcquireChatOperation(owner))
+         try {
+-            // Save-and-use is given the editor's profile before storage stamps it. Only that path
+-            // may adopt the saved timestamp, and only for an otherwise identical, unique model.
+-            val choice = if (expected != null) preset else {
+-                val saved = repo.getProviderProfiles().flatMap { it.toPresets() }.single { it.id == preset.id }
+-                check(saved.id.isNotBlank() && saved.model.isNotBlank() && saved == preset.copy(updatedAt = saved.updatedAt))
+-                saved
+-            }
+-            if (owner == null) {
+-                check(expected == null)
+-                repo.preferences.update { it.copy(defaultPresetId = choice.id) }
+-            } else {
+-                val assistant = expected ?: checkNotNull(repo.getConversation(owner))
+-                check(assistant.id == owner && repo.selectAssistantModel(assistant, choice))
+-            }
++            check(owner == expected.id && repo.selectAssistantModel(expected, preset))
+         } finally { release() }
+     }
+ }
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/session/AssistantSelection.kt b/core/data/src/main/kotlin/com/henry/dalapp/session/AssistantSelection.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/session/AssistantSelection.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/session/AssistantSelection.kt
+@@ -7,8 +7,8 @@
+ import kotlinx.coroutines.flow.distinctUntilChanged
+
+ /** A removed explicit model must not silently reroute a private conversation to a different provider. */
+-fun ConversationSummary?.resolvePreset(presets: List<ModelPreset>, defaultId: String?): ModelPreset? {
+-    val id = this?.takeIf { it.isAssistant }?.presetId ?: defaultId ?: return null
++fun ConversationSummary?.resolvePreset(presets: List<ModelPreset>): ModelPreset? {
++    val id = this?.takeIf { it.isAssistant }?.presetId ?: return null
+     return presets.singleOrNull { it.id == id }?.takeIf { it.id.isNotBlank() && it.model.isNotBlank() }
+ }
+
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/storage/HostServiceSync.kt b/core/data/src/main/kotlin/com/henry/dalapp/storage/HostServiceSync.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/storage/HostServiceSync.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/storage/HostServiceSync.kt
+@@ -12,12 +12,11 @@
+ internal data class HostServiceInputs private constructor(
+     private val config: HostService,
+     val policy: com.henry.dalapp.host.HostCompaction,
+-    val defaultPresetId: String?,
+     val unreadable: Set<HostServiceKind>,
+ ) {
+     constructor(app: AppSettings, speech: TtsConfig?) : this(
+         HostService(speech = speech, image = app.imageGen, search = app.webSearch, web = true),
+-        app.compactionPolicy, app.defaultPresetId,
++        app.compactionPolicy,
+         buildSet {
+             if (speech == null) add(HostServiceKind.SPEECH)
+             if (app.imageGenUnavailable) add(HostServiceKind.IMAGE)
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/storage/HostConfiguration.kt b/core/data/src/main/kotlin/com/henry/dalapp/storage/HostConfiguration.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/storage/HostConfiguration.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/storage/HostConfiguration.kt
+@@ -43,7 +43,6 @@
+ }
+
+ private fun ServiceGrant?.desired(digest: String) = this?.change(digest) ?: ServiceGrant(1, digest)
+-private fun HostDefaultModel.digest() = contentDigest(HostWire.json.encodeToString(this))
+
+ /** One ephemeral snapshot for both digest calculation and delivery. No credentials in the journal. */
+ internal class HostConfiguration(
+@@ -55,19 +54,15 @@
+         val services = settings.reconcile(row.services, row.unified)
+         val providers = row.grants.project(profiles, row.unified, digest = ::providerDigest)
+         val policy = settings.policy.forDevice(profiles.values, providers)
+-        val default = settings.defaultPresetId?.takeIf { row.unified }?.let { id ->
+-            profiles.values.desiredModelGrant(id, providers)?.let { HostDefaultModel(id, it) }
+-        } ?: HostDefaultModel()
+         val next = row.copy(
+             grants = providers,
+             compaction = row.compaction.desired(policy.digest()),
+-            defaultModel = if (row.unified) row.defaultModel.desired(default.digest()) else row.defaultModel,
+             user = if (row.unified || row.user?.shared == true) row.user.desired(contentDigest(user)) else row.user,
+             memory = if (row.unified) row.memory.desired(contentDigest("shared")) else row.memory,
+             extensions = row.extensions.project(extensions, row.unified, digest = ::contentDigest),
+             services = services.grants,
+         )
+-        return HostConfigPlan(next, profiles, user, extensions, services.payloads, policy, default)
++        return HostConfigPlan(next, profiles, user, extensions, services.payloads, policy)
+     }
+ }
+
+@@ -78,7 +73,6 @@
+     val extensions: Map<String, String> = emptyMap(),
+     val services: Map<HostServiceKind, String> = emptyMap(),
+     val policy: HostCompaction = HostCompaction(),
+-    val default: HostDefaultModel = HostDefaultModel(),
+ )
+
+ /** Do not read the phone catalogue during cleanup. Even an unreadable credential can be revoked. */
+@@ -91,7 +85,6 @@
+         services = services.mapValues { it.value.change(null) },
+         extensions = extensions.mapValues { it.value.change(null) },
+         compaction = compaction?.change(HostCompaction().digest()),
+-        defaultModel = defaultModel?.change(HostDefaultModel().digest()),
+     )
+     return HostConfigPlan(cleared)
+ }
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneChats.kt b/core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneChats.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneChats.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/storage/PhoneChats.kt
+@@ -49,7 +49,7 @@
+
+     internal fun current(record: ConversationSummary, now: AppSettings, available: List<ProviderProfile>): Boolean =
+         record.copy(updatedAt = owner.updatedAt) == owner && now.compactionPolicy == settings.compactionPolicy &&
+-            record.resolvePreset(available.flatMap { it.toPresets() }, now.defaultPresetId) == preset &&
++            record.resolvePreset(available.flatMap { it.toPresets() }) == preset &&
+             now.summaryPreset(preset, available) == settings.summaryPreset(preset, profiles)
+ }
+
+@@ -70,7 +70,7 @@
+     private inner class Catalog(val settings: AppSettings, val profiles: List<ProviderProfile>) {
+         private val presets = profiles.flatMap { it.toPresets() }
+         fun selected(owner: ConversationSummary): ModelPreset? {
+-            val id = owner.resolvePreset(presets, settings.defaultPresetId)?.id ?: return null
++            val id = owner.resolvePreset(presets)?.id ?: return null
+             return presets.singleOrNull { it.id == id }?.takeIf { it.model.isNotBlank() }
+         }
+         val selectable get() = presets.groupBy { it.id }.values.mapNotNull { matches ->
+@@ -85,9 +85,11 @@
+     }
+     private suspend fun catalog() = Catalog(repo.preferences.settings.first(), repo.getProviderProfiles())
+
+-    private suspend fun view(record: ConversationSummary, rights: ClientRights, run: HostRun?, catalog: Catalog? = null): HostAssistant {
+-        val model = if (rights.send) record.presetId ?: (catalog ?: catalog()).selected(record)?.id.orEmpty() else ""
+-        return HostAssistant(record.id, record.title, model, record.approvalMode, active = run, revision = record.updatedAt)
++    private val ConversationSummary.chatRevision get() = updatedAt + modelRevision
++
++    private fun view(record: ConversationSummary, rights: ClientRights, run: HostRun?): HostAssistant {
++        val model = if (rights.send) record.presetId.orEmpty() else ""
++        return HostAssistant(record.id, record.title, model, record.approvalMode, active = run, revision = record.chatRevision)
+     }
+
+     private suspend fun roster(grant: PhoneLease, request: HostRequest): HostReply {
+@@ -99,7 +101,7 @@
+             val preview = previews[owner.id]?.takeIf { it.kind == PreviewKind.TEXT }?.let {
+                 ChatPreview(contentDigest(it.id), it.createdAt, it.text, it.kind, incoming = 0)
+             }
+-            view(owner, grant.assistants.getValue(owner.id), run, chat).copy(preview = preview)
++            view(owner, grant.assistants.getValue(owner.id), run).copy(preview = preview)
+         }
+         val models = if (grant.invitation == null) chat.selectable.map { preset ->
+             val provider = chat.profiles.singleOrNull { it.id == preset.providerProfileId }
+@@ -141,15 +143,15 @@
+             val owner = repo.getConversation(id)?.takeIf { it.isAssistant } ?: return HostReply(false, "NOT_FOUND")
+             val catalog = catalog()
+             val preset = catalog.selectable.singleOrNull { it.id == request.modelId } ?: return HostReply(false, "MODEL_UNAVAILABLE")
+-            if (owner.updatedAt + 1 != request.revision || catalog.display(preset).grant != request.modelGrant)
++            if (owner.chatRevision + 1 != request.revision || catalog.display(preset).grant != request.modelGrant)
+                 return HostReply(false, "STALE")
+             return lease.admit {
+                 if (!repo.selectAssistantModel(owner, preset)) return@admit HostReply(false, "STALE")
+                 val saved = repo.getConversation(id)?.takeIf {
+-                    it.isAssistant && it.id == owner.id && it.updatedAt > owner.updatedAt && it.presetId == preset.id
++                    it.isAssistant && it.id == owner.id && it.modelRevision > owner.modelRevision && it.presetId == preset.id
+                 }
+                     ?: return@admit HostReply(false, "STALE")
+-                HostReply(true, assistants = listOf(view(saved, lease.assistants.getValue(id), null, catalog)))
++                HostReply(true, assistants = listOf(view(saved, lease.assistants.getValue(id), null)))
+             }
+         } finally { release() }
+     }
+@@ -181,7 +183,7 @@
+         val chat = catalog()
+         val preset = chat.selected(assistant) ?: return HostReply(false, "MODEL_UNAVAILABLE")
+         if (request.modelId != preset.id || request.modelGrant != chat.display(preset).grant || request.compaction != null ||
+-            request.mode != assistant.approvalMode || request.revision != assistant.updatedAt ||
++            request.mode != assistant.approvalMode || request.revision != assistant.chatRevision ||
+             request.history?.epoch != history.observe(phoneRows(repo.getMessages(owner)))) return HostReply(false, "STALE")
+         val incoming = PhoneQuestion(PhoneOrigin(grant.client, request.runId), assistant, chat.settings, chat.profiles, preset,
+             AgentMessage(id = id, role = MessageRole.USER, content = request.text.trim()), lease, repo)
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/storage/AppPreferencesStore.kt b/core/data/src/main/kotlin/com/henry/dalapp/storage/AppPreferencesStore.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/storage/AppPreferencesStore.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/storage/AppPreferencesStore.kt
+@@ -67,7 +67,6 @@
+     val fontScale: Float = 1.0f,
+     val sendOnEnter: Boolean = false,
+     val hapticFeedback: Boolean = true,
+-    val defaultPresetId: String? = null,
+     val lastConversationId: String? = null,
+     val webSearch: WebSearchConfig = WebSearchConfig(),
+     val imageGen: ImageGenConfig = ImageGenConfig(),
+@@ -94,7 +93,6 @@
+         val FONT_SCALE = floatPreferencesKey("font_scale")
+         val SEND_ON_ENTER = booleanPreferencesKey("send_on_enter")
+         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
+-        val DEFAULT_PRESET_ID = stringPreferencesKey("default_preset_id")
+         val LAST_CONVERSATION_ID = stringPreferencesKey("last_conversation_id")
+         val ASSISTANT_SIDEBAR_ORDER = stringPreferencesKey("assistant_sidebar_order")
+         val COMPACT_PERCENT = intPreferencesKey("auto_compact_percent")
+@@ -115,7 +113,6 @@
+             fontScale = (p[Keys.FONT_SCALE] ?: 1.0f).coerceIn(0.85f, 1.3f),
+             sendOnEnter = p[Keys.SEND_ON_ENTER] ?: false,
+             hapticFeedback = p[Keys.HAPTIC_FEEDBACK] ?: true,
+-            defaultPresetId = p[Keys.DEFAULT_PRESET_ID],
+             lastConversationId = p[Keys.LAST_CONVERSATION_ID],
+             assistantSidebarOrder = sidebarOrder(p),
+             webSearch = web ?: WebSearchConfig(),
+@@ -170,7 +167,6 @@
+             p[Keys.FONT_SCALE] = next.fontScale.coerceIn(0.85f, 1.3f)
+             p[Keys.SEND_ON_ENTER] = next.sendOnEnter
+             p[Keys.HAPTIC_FEEDBACK] = next.hapticFeedback
+-            if (next.defaultPresetId != null) p[Keys.DEFAULT_PRESET_ID] = next.defaultPresetId else p.remove(Keys.DEFAULT_PRESET_ID)
+             if (next.lastConversationId != null) p[Keys.LAST_CONVERSATION_ID] = next.lastConversationId else p.remove(Keys.LAST_CONVERSATION_ID)
+             if (next.assistantSidebarOrder != current.assistantSidebarOrder) p.saveSidebarOrder(next.assistantSidebarOrder)
+             p[Keys.COMPACT_PERCENT] = ContextBudget.validThreshold(next.autoCompactPercent)
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt b/core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt
+@@ -49,13 +49,12 @@
+     val relay: PairingRelay? = null,
+     // Pairings created before unified sync have never confirmed the broader scope.
+     val unified: Boolean = false,
+-    val defaultModel: ServiceGrant? = null,
+     val removal: HostRemoval? = null,
+ ) {
+     val isLan: Boolean get() = lanPort != null
+     val lanAddress: String? get() = endpoint.takeIf { isLan }
+
+-    val pendingConfig: Boolean get() = defaultModel?.pending == true || compaction?.pending == true ||
++    val pendingConfig: Boolean get() = compaction?.pending == true ||
+         grants.values.any { it.pending } || user?.pending == true ||
+         extensions.values.any { it.pending } || services.values.any { it.pending }
+
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/storage/HostConfigDelivery.kt b/core/data/src/main/kotlin/com/henry/dalapp/storage/HostConfigDelivery.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/storage/HostConfigDelivery.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/storage/HostConfigDelivery.kt
+@@ -38,13 +38,6 @@
+             saved.copy(grants = saved.grants + (id to it))
+         }
+     }
+-    // Never make a default usable through an older grant or a different provider with the same model ID.
+-    saved.defaultModel?.takeIf { updatePolicy && it.pending }?.let { grant ->
+-        val required = default.grant
+-        if (required == null || saved.grants[required.serviceId]?.applied == required.revision) {
+-            apply(grant, base.copy(action = HOST_DEFAULT_MODEL, defaultModel = default)) { saved.copy(defaultModel = it) }
+-        }
+-    }
+     saved.user?.takeIf { it.pending && it.shared == sending }?.let { grant ->
+         apply(grant, base.copy(action = "user", text = if (sending) user else "")) { saved.copy(user = it) }
+     }
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/storage/DalappDatabase.kt b/core/data/src/main/kotlin/com/henry/dalapp/storage/DalappDatabase.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/storage/DalappDatabase.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/storage/DalappDatabase.kt
+@@ -125,11 +125,14 @@
+     @Query("DELETE FROM conversations WHERE id = :id")
+     suspend fun deleteById(id: String)
+
+-    @Query("SELECT EXISTS(SELECT 1 FROM local_assistants a JOIN messages m ON m.conversationId=a.conversationId)")
+-    fun observePrivatePreviewInvalidation(): Flow<Boolean>
++    // If the first appended batch already started in the previous snapshot, its new
++    // receipt can make an older tool call visible. Re-evaluate that owner as a unit.
++    @Query("""SELECT role FROM messages WHERE conversationId=:owner AND position>=:start
++        AND role IN ('USER','ASSISTANT','CHECKPOINT','TOOL') ORDER BY position LIMIT 1""")
++    suspend fun firstPreviewEvent(owner: String, start: Int): String?
+
+     @Query(LOCAL_PLAIN_HEADS)
+-    suspend fun plainPreviewHeads(): List<LocalPlainPreview>
++    suspend fun plainPreviewHeads(owner: String, start: Int): List<LocalPlainPreview>
+
+     @Query(LOCAL_DELIVERY_PAGE)
+     suspend fun previewDeliveryPage(owner: String, position: Long): List<LocalDeliveryPreview>
+@@ -146,9 +149,12 @@
+     @Query("SELECT substr(CAST(content AS BLOB),:start,:len) FROM messages WHERE id=:id")
+     suspend fun previewContentChunk(id: String, start: Int, len: Int): ByteArray
+
+-    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY position ASC")
+-    fun observeMessages(conversationId: String): Flow<List<MessageEntity>>
++    @Query("SELECT * FROM messages WHERE conversationId=:owner AND position>=:start ORDER BY position")
++    suspend fun messagesSince(owner: String, start: Int): List<MessageEntity>
+
++    @Query("SELECT id FROM messages WHERE conversationId=:owner ORDER BY position")
++    suspend fun messageIds(owner: String): List<String>
++
+     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY position ASC")
+     suspend fun getMessages(conversationId: String): List<MessageEntity>
+
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/storage/ReplyVersions.kt b/core/data/src/main/kotlin/com/henry/dalapp/storage/ReplyVersions.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/storage/ReplyVersions.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/storage/ReplyVersions.kt
+@@ -12,7 +12,6 @@
+ import com.henry.dalapp.agent.AgentMessage
+ import com.henry.dalapp.agent.MessageRole
+ import com.henry.dalapp.agent.isDelegationEvent
+-import kotlinx.coroutines.flow.Flow
+ import kotlinx.serialization.Serializable
+ import kotlinx.serialization.encodeToString
+
+@@ -102,7 +101,7 @@
+ @Dao
+ internal interface ReplyVersionDao {
+     @Query(VERSION_ENTRIES + " AND (v.state = '${ReplyVersionRow.DRAFT}') = :draft" + VERSION_ORDER)
+-    fun observe(conversationId: String, draft: Boolean): Flow<List<ReplyVersionEntry>>
++    suspend fun get(conversationId: String, draft: Boolean): List<ReplyVersionEntry>
+
+     @Query(VERSION_ENTRIES + VERSION_ORDER)
+     suspend fun get(conversationId: String): List<ReplyVersionEntry>
+diff --git a/core/data/src/main/kotlin/com/henry/dalapp/storage/ConversationPreviews.kt b/core/data/src/main/kotlin/com/henry/dalapp/storage/ConversationPreviews.kt
+--- a/core/data/src/main/kotlin/com/henry/dalapp/storage/ConversationPreviews.kt
++++ b/core/data/src/main/kotlin/com/henry/dalapp/storage/ConversationPreviews.kt
+@@ -23,7 +23,9 @@
+ import com.henry.dalapp.host.privateChatToolProduct
+ import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.flow.distinctUntilChanged
+-import kotlinx.coroutines.flow.map
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.flow.flow
++import kotlinx.coroutines.withContext
+ import java.io.ByteArrayOutputStream
+
+ // No JSON1 dependency: the Android SQLite bundled with older supported devices may not have it.
+@@ -35,7 +37,7 @@
+         MAX(CASE WHEN m.role='ASSISTANT' THEN m.position ELSE -1 END) AS incomingPosition,
+         SUM(CASE WHEN m.role='ASSISTANT' THEN 1 ELSE 0 END) AS incoming
+         FROM local_assistants a JOIN messages m ON m.conversationId=a.conversationId
+-        WHERE m.isError=0 AND m.delegationSourceJson IS NULL
++        WHERE m.conversationId=:owner AND m.position>=:start AND m.isError=0 AND m.delegationSourceJson IS NULL
+           AND (m.role='USER' OR (m.role='ASSISTANT' AND m.toolCallsJson='[]'))
+           AND $LOCAL_VISIBLE
+         GROUP BY m.conversationId)
+@@ -53,13 +55,12 @@
+     SELECT m.conversationId AS owner, m.position, m.id, length(CAST(m.toolCallsJson AS BLOB)) AS callsBytes,
+         substr(CAST(m.toolCallsJson AS BLOB),1,$PREVIEW_JSON_CHUNK) AS firstChunk
+     FROM local_assistants a JOIN messages m ON m.conversationId=a.conversationId
+-    WHERE m.role='ASSISTANT' AND m.isError=0 AND m.delegationSourceJson IS NULL
++    WHERE m.conversationId=:owner AND m.position>:position AND m.role='ASSISTANT' AND m.isError=0 AND m.delegationSourceJson IS NULL
+       AND (instr(m.toolCallsJson, '"name":"${DeliverResponseProtocol.DELIVER_RESPONSE_TOOL}"')>0
+            OR instr(m.toolCallsJson, '"name":"$IMAGE_GENERATE_TOOL_NAME"')>0
+            OR instr(m.toolCallsJson, '"name":"$GENERATE_SPEECH_TOOL"')>0
+            OR instr(m.toolCallsJson, '"name":"$PRESENT_TOOL_NAME"')>0)
+-      AND (m.conversationId>:owner OR (m.conversationId=:owner AND m.position>:position))
+-    ORDER BY m.conversationId,m.position LIMIT 32
++    ORDER BY m.position LIMIT 32
+ """
+
+ internal const val LOCAL_DELIVERY_RECEIPTS = """
+@@ -92,14 +93,42 @@
+         toolCallId = toolCallId, toolName = toolName, toolStatus = toolStatus?.let(ToolOutcomeStatus::valueOf))
+ }
+
+-internal fun DalappDatabase.localChatPreviews(): Flow<Map<String, ChatPreview>> =
+-    conversationDao().observePrivatePreviewInvalidation().map {
+-        // Room invalidates writes to the observed tables, including a same-count edit or restore.
+-        withTransaction { conversationDao().readPrivatePreviews() }
+-    }.distinctUntilChanged()
++private data class PreviewCursor(val position: Int, val head: ChatPreview?)
+
+-private suspend fun ConversationDao.readPrivatePreviews(): Map<String, ChatPreview> {
+-    val owners = plainPreviewHeads().associate { row ->
++internal fun DalappDatabase.localChatPreviews(): Flow<Map<String, ChatPreview>> = flow<Map<String, ChatPreview>> {
++    val dao = conversationDao()
++    val updates = ChangedPositions()
++    val seen = mutableMapOf<String, PreviewCursor>()
++    withTransaction { updates.start(openHelper.writableDatabase) }
++    try {
++        invalidationTracker.createFlow("messages", "local_assistants").collect {
++            withTransaction {
++                val writer = openHelper.writableDatabase
++                seen.keys.retainAll(updates.roster(writer))
++                for ((owner, from) in updates.take(writer)) {
++                    val old = seen[owner]
++                    val append = old != null && from > old.position &&
++                        dao.firstPreviewEvent(owner, from) != MessageRole.TOOL.name
++                    val added = dao.readPrivatePreview(owner, if (append) from else 0)
++                    val prior = old?.head.takeIf { append }
++                    val head = when {
++                        prior == null -> added
++                        added == null -> prior
++                        else -> added.copy(incoming = prior.incoming + added.incoming,
++                            lastIncomingId = added.lastIncomingId ?: prior.lastIncomingId)
++                    }
++                    seen[owner] = PreviewCursor(dao.maxPosition(owner), head)
++                }
++            }
++            emit(buildMap { for ((id, cursor) in seen) cursor.head?.let { put(id, it) } })
++        }
++    } finally {
++        withContext(NonCancellable) { withTransaction { updates.close(openHelper.writableDatabase) } }
++    }
++}.distinctUntilChanged()
++
++private suspend fun ConversationDao.readPrivatePreview(owner: String, start: Int): ChatPreview? {
++    val selection = plainPreviewHeads(owner, start).singleOrNull()?.let { row ->
+         val file = if (row.attachmentsBytes > 0) {
+             val json = readPreviewJson(row.attachmentsBytes) { start, len -> previewAttachmentChunk(row.id, start, len) }
+             AgentJson.decodeFromString<List<MessageAttachment>>(json).firstOrNull()
+@@ -109,10 +138,9 @@
+             readPreviewJson(row.contentBytes) { start, len -> previewContentChunk(row.id, start, len) }
+         val body = messagePreview(text, file, layout = layout)
+         val head = body?.let { ChatPreview(row.id, row.createdAt, it.second, it.first, 0) }
+-        row.owner to ChatPreviewSelection(head, row.headPosition, row.incomingPosition, row.incomingId, row.incoming)
+-    }.toMutableMap()
+-    var owner = ""
+-    var position = -1L
++        ChatPreviewSelection(head, row.headPosition, row.incomingPosition, row.incomingId, row.incoming)
++    } ?: ChatPreviewSelection(null, -1, -1, null, 0)
++    var position = start.toLong() - 1
+     while (true) {
+         val page = previewDeliveryPage(owner, position)
+         if (page.isEmpty()) break
+@@ -126,8 +154,7 @@
+             val delivered = deliveredChatPreview(batch, messages)
+             if (delivered != null) {
+                 val (at, text) = delivered
+-                owners.getOrPut(row.owner) { ChatPreviewSelection(null, -1, -1, null, 0) }
+-                    .receive(row.position, row.id, at, com.henry.dalapp.agent.PreviewKind.TEXT, text)
++                selection.receive(row.position, row.id, at, com.henry.dalapp.agent.PreviewKind.TEXT, text)
+             }
+             val receiptsById = batchReceipts.associateBy { it.id }
+             val matched = ToolReceipts(listOf(batch) + messages)[batch.id]
+@@ -144,14 +171,12 @@
+                     readPreviewJson(ref.contentBytes) { start, len -> previewContentChunk(receipt.id, start, len) }
+                 val (kind, text) = privateChatToolProduct(receipt.copy(attachments = files, content = content),
+                     EnvironmentKind.LOCAL_WORKSPACE) ?: continue
+-                owners.getOrPut(row.owner) { ChatPreviewSelection(null, -1, -1, null, 0) }
+-                    .receive(ref.position, receipt.id, receipt.createdAt, kind, text)
++                selection.receive(ref.position, receipt.id, receipt.createdAt, kind, text)
+             }
+         }
+-        owner = page.last().owner
+         position = page.last().position
+     }
+-    return buildMap { for ((id, selection) in owners) selection.preview()?.let { put(id, it) } }
++    return selection.preview()
+ }
+
+ /** Preserve exact serialized bytes without depending on CursorWindow's maximum row size. */
+diff --git a/app/src/main/kotlin/com/henry/dalapp/feature/shell/ShellViewModel.kt b/app/src/main/kotlin/com/henry/dalapp/feature/shell/ShellViewModel.kt
+--- a/app/src/main/kotlin/com/henry/dalapp/feature/shell/ShellViewModel.kt
++++ b/app/src/main/kotlin/com/henry/dalapp/feature/shell/ShellViewModel.kt
+@@ -3,7 +3,6 @@
+ import androidx.lifecycle.ViewModel
+ import androidx.lifecycle.viewModelScope
+ import com.henry.dalapp.agent.McpServerConfig
+-import com.henry.dalapp.agent.ModelPreset
+ import com.henry.dalapp.agent.SkillDocument
+ import com.henry.dalapp.session.ChatSession
+ import com.henry.dalapp.session.McpToolbox
+@@ -29,7 +28,6 @@
+     val settings: AppSettings = AppSettings(),
+     val conversations: List<ConversationSummary> = emptyList(),
+     val rosterLoaded: Boolean = false,
+-    val defaultPreset: ModelPreset? = null,
+     val skills: List<SkillDocument> = emptyList(),
+     val mcpServers: List<McpServerConfig> = emptyList(),
+ )
+@@ -56,14 +54,12 @@
+     val uiState: StateFlow<ShellUiState> = combine(
+         settingsState.settings,
+         session.conversationRoster,
+-        session.observePresetScope(null),
+         combine(skills.skills, mcp.servers, ::Pair),
+-    ) { settings, convs, model, (skillList, servers) ->
++    ) { settings, convs, (skillList, servers) ->
+         ShellUiState(
+             settings = settings,
+             conversations = convs.orEmpty(),
+             rosterLoaded = convs != null,
+-            defaultPreset = model.effectivePreset,
+             skills = skillList,
+             mcpServers = servers,
+         )
+diff --git a/app/src/main/kotlin/com/henry/dalapp/ui/screens/SettingsHubScreen.kt b/app/src/main/kotlin/com/henry/dalapp/ui/screens/SettingsHubScreen.kt
+--- a/app/src/main/kotlin/com/henry/dalapp/ui/screens/SettingsHubScreen.kt
++++ b/app/src/main/kotlin/com/henry/dalapp/ui/screens/SettingsHubScreen.kt
+@@ -60,7 +60,7 @@
+ /** 每个设置页只有一个归属。对话中的快捷入口复用相同路由，返回时回到来处。 */
+ internal val settingsSections = listOf(
+     SettingsSection("模型", listOf(
+-        SettingsEntry(Icons.Rounded.Tune, "模型服务", Route.Presets()) { it.defaultPreset?.name },
++        SettingsEntry(Icons.Rounded.Tune, "模型服务", Route.Presets()),
+     )),
+     SettingsSection("多媒体", listOf(
+         SettingsEntry(Icons.Rounded.Image, "图片生成", Route.ImageGeneration) { state ->
+diff --git a/app/src/main/kotlin/com/henry/dalapp/MainActivity.kt b/app/src/main/kotlin/com/henry/dalapp/MainActivity.kt
+--- a/app/src/main/kotlin/com/henry/dalapp/MainActivity.kt
++++ b/app/src/main/kotlin/com/henry/dalapp/MainActivity.kt
+@@ -616,8 +616,7 @@
+                         controller = graph.taskController,
+                         models = models,
+                         workspaces = workspaces,
+-                        currentModelId = if (taskRoute.assistantId == null) shellState.defaultPreset?.id
+-                            else assistant?.resolvePreset(models, shellState.settings.defaultPresetId)?.id,
++                        currentModelId = assistant?.resolvePreset(models)?.id,
+                         currentApproval = assistant?.approvalMode ?: com.henry.dalapp.agent.ApprovalMode.ASK,
+                         currentAssistantId = assistant?.id,
+                         assistantNames = phoneAssistants,
+@@ -713,9 +712,11 @@
+                         profiles = state.profiles,
+                         activePresetId = state.activePresetId,
+                         onBack = shell::navigateBack,
+-                        onSelectPreset = { preset ->
+-                            vm.selectPreset(preset, route.ownerId)
+-                            if (nav.current == route) shell.navigateBack()
++                        onSelectPreset = route.ownerId?.let { owner ->
++                            { profile, model ->
++                                vm.selectPreset(profile, model, owner, state.selectionRevision)
++                                if (nav.current == route) shell.navigateBack()
++                            }
+                         },
+                         onSaveProfile = vm::saveProfile,
+                         onDeleteProfile = vm::deleteProfile,
+@@ -940,7 +941,7 @@
+
+ /** 本机私聊与只读任务日志共用呈现；只有前者带联系人动作。 */
+ @Composable
+-private fun LocalChatEntry(
++internal fun LocalChatEntry(
+     chat: LocalChat,
+     state: com.henry.dalapp.feature.chat.ChatUiState,
+     navigate: (Route) -> Unit,
+diff --git a/app/src/main/kotlin/com/henry/dalapp/di/AppGraph.kt b/app/src/main/kotlin/com/henry/dalapp/di/AppGraph.kt
+--- a/app/src/main/kotlin/com/henry/dalapp/di/AppGraph.kt
++++ b/app/src/main/kotlin/com/henry/dalapp/di/AppGraph.kt
+@@ -58,8 +58,8 @@
+     @Provides fun contentResolver(app: Application): ContentResolver = app.contentResolver
+
+     @Provides @SingleIn(AppScope::class)
+-    fun repository(app: Application): DalappRepository = DalappRepository.create(
+-        app,
++    fun repository(app: Application, models: com.henry.dalapp.mobile.AssistantModels): DalappRepository = DalappRepository.create(
++        app, models,
+         File(app.filesDir, "assistants"),
+         File(app.filesDir, "skills"),
+         File(app.filesDir, "attachments"),
+@@ -143,8 +143,8 @@
+     fun settingsState(repo: DalappRepository, scope: CoroutineScope): SettingsState = SettingsState(repo, scope)
+
+     @Provides @SingleIn(AppScope::class)
+-    fun chatSession(repo: DalappRepository, settings: SettingsState, generation: GenerationState, scope: CoroutineScope): ChatSession =
+-        ChatSession(repo, settings, generation, scope)
++    fun chatSession(repo: DalappRepository, generation: GenerationState, scope: CoroutineScope): ChatSession =
++        ChatSession(repo, generation, scope)
+
+     @Provides @SingleIn(AppScope::class)
+     fun executionEnvironments(repo: DalappRepository, scope: CoroutineScope,
+diff --git a/feature/providers/src/main/kotlin/com/henry/dalapp/feature/providers/PresetsScreen.kt b/feature/providers/src/main/kotlin/com/henry/dalapp/feature/providers/PresetsScreen.kt
+--- a/feature/providers/src/main/kotlin/com/henry/dalapp/feature/providers/PresetsScreen.kt
++++ b/feature/providers/src/main/kotlin/com/henry/dalapp/feature/providers/PresetsScreen.kt
+@@ -57,7 +57,6 @@
+ import androidx.lifecycle.ViewModel
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import androidx.lifecycle.viewmodel.compose.viewModel
+-import com.henry.dalapp.agent.ModelPreset
+ import com.henry.dalapp.agent.ProviderModel
+ import com.henry.dalapp.agent.ProviderProfile
+ import com.henry.dalapp.storage.HostFleet
+@@ -100,9 +99,9 @@
+     profiles: List<ProviderProfile>,
+     activePresetId: String?,
+     onBack: () -> Unit,
+-    onSelectPreset: suspend (ModelPreset) -> Unit,
++    onSelectPreset: (suspend (ProviderProfile, ProviderModel) -> Unit)?,
+     onSaveProfile: suspend (ProviderProfile) -> Unit,
+-    onDeleteProfile: suspend (String) -> Unit,
++    onDeleteProfile: suspend (ProviderProfile) -> Unit,
+     onFetchModels: suspend (ProviderProfile) -> Result<List<String>>,
+     fleet: HostFleet,
+     ownerId: String? = null,
+@@ -111,7 +110,7 @@
+     val servers by fleet.servers.collectAsStateWithLifecycle()
+     val hostStorageFailed by fleet.storageFailed.collectAsStateWithLifecycle()
+     val hostStorageReady by fleet.storageReady.collectAsStateWithLifecycle()
+-    val editor: ProviderEditorState = viewModel(key = if (ownerId == null) "default-model" else "assistant-model:$ownerId")
++    val editor: ProviderEditorState = viewModel(key = if (ownerId == null) "provider-directory" else "assistant-model:$ownerId")
+     val focus = LocalFocusManager.current
+     val scope = rememberCoroutineScope()
+     var deletingProfile by remember(ownerId) { mutableStateOf<ProviderProfile?>(null) }
+@@ -181,10 +180,9 @@
+             dirty = editor.dirty,
+             onEditConnection = { focus.clearFocus(); editor.showModels = false },
+             onSaveOnly = ::saveDraft,
+-            onSaveAndUse = { profile, model ->
++            onSaveAndUse = if (onSelectPreset == null) null else { profile, model ->
+                 save {
+-                    onSaveProfile(profile)
+-                    onSelectPreset(profile.toPreset(model))
++                    onSelectPreset(profile, model)
+                     leaveEditor()
+                 }
+             },
+@@ -221,7 +219,10 @@
+                     if (profile.models.isEmpty()) ProviderHint(R.string.providers_no_saved_model)
+                     profile.models.forEach { model ->
+                         Surface(
+-                            onClick = { save { onSelectPreset(profile.toPreset(model)) } },
++                            onClick = {
++                                if (onSelectPreset == null) editor.open(profile, showModels = true, saved = true)
++                                else save { onSelectPreset(profile, model) }
++                            },
+                             enabled = !saving,
+                             shape = MaterialTheme.shapes.medium,
+                             color = if (model.id == activePresetId) MaterialTheme.colorScheme.primaryContainer
+@@ -264,7 +265,7 @@
+                         ProviderStatus(R.string.provider_host_storage_failed, error = true)
+                     } else {
+                         ProviderRevocationImpact(target, devices.values, servers)
+-                        if (target.models.any { it.id == activePresetId }) ProviderHint(R.string.provider_host_uses_current_model)
++                        if (target.models.any { it.id == activePresetId }) ProviderHint(R.string.providers_assistant_using)
+                     }
+                 }
+             },
+@@ -274,7 +275,7 @@
+                     onClick = {
+                         if (!fleet.storageReady.value || fleet.storageFailed.value) return@TextButton
+                         deletingProfile = null
+-                        save { onDeleteProfile(target.id) }
++                        save { onDeleteProfile(target) }
+                     },
+                     modifier = Modifier.sizeIn(minHeight = 48.dp),
+                 ) {
+diff --git a/feature/providers/src/main/kotlin/com/henry/dalapp/feature/providers/ProviderDetailScreen.kt b/feature/providers/src/main/kotlin/com/henry/dalapp/feature/providers/ProviderDetailScreen.kt
+--- a/feature/providers/src/main/kotlin/com/henry/dalapp/feature/providers/ProviderDetailScreen.kt
++++ b/feature/providers/src/main/kotlin/com/henry/dalapp/feature/providers/ProviderDetailScreen.kt
+@@ -83,7 +83,7 @@
+     onEditConnection: () -> Unit,
+     onNext: () -> Unit,
+     onSaveOnly: (ProviderProfile) -> Unit,
+-    onSaveAndUse: (ProviderProfile, ProviderModel) -> Unit,
++    onSaveAndUse: ((ProviderProfile, ProviderModel) -> Unit)?,
+     onFetchModels: suspend (ProviderProfile) -> Result<List<String>>,
+ ) {
+     val focus = LocalFocusManager.current
+@@ -179,7 +179,11 @@
+     val canSave = !saving && !fetching && if (isSaved) dirty else draft.models.isNotEmpty()
+     BackHandler(enabled = showModels && !saving, onBack = ::goBack)
+     ProvidersPage(
+-        title = if (showModels) R.string.providers_step_models else R.string.providers_step_connection,
++        title = when {
++            !showModels -> R.string.providers_step_connection
++            onSaveAndUse == null -> R.string.providers_manage_models
++            else -> R.string.providers_step_models
++        },
+         onBack = ::goBack,
+         backEnabled = !saving,
+         saveFailed = saveFailed,
+@@ -199,7 +203,7 @@
+                         verticalArrangement = Arrangement.spacedBy(12.dp),
+                     ) {
+                         SaveStatus(saving, saveFailed)
+-                        ProviderHint(R.string.provider_host_local)
++                        ProviderHint(if (onSaveAndUse == null) R.string.providers_manage_hint else R.string.provider_host_local)
+                         if (showModels) {
+                             fetchNotice?.let { notice -> ProviderStatus(notice, error = notice != R.string.providers_fetch_all_added) }
+                             if (invalidAddress) ProviderStatus(R.string.providers_address_invalid, error = true)
+@@ -215,11 +219,12 @@
+                                 enabled = !saving,
+                                 modifier = providerActionModifier,
+                             ) { Text(stringResource(R.string.providers_edit_connection)) }
+-                            ProviderHint(if (draft.models.isEmpty()) R.string.providers_models_needed else R.string.providers_tap_to_use)
++                            if (draft.models.isEmpty()) ProviderHint(R.string.providers_models_needed)
++                            else if (onSaveAndUse != null) ProviderHint(R.string.providers_tap_to_use)
+                         } else {
+                             ConnectionForm(draft, invalidAddress, enabled = !saving, onChange = ::changeConnection)
+                             Button(onClick = { withValidConnection { onNext() } }, enabled = !saving, modifier = providerActionModifier) {
+-                                Text(stringResource(R.string.providers_continue))
++                                Text(stringResource(if (onSaveAndUse == null) R.string.providers_manage_next else R.string.providers_continue))
+                             }
+                         }
+                     }
+@@ -230,7 +235,7 @@
+                             model = model,
+                             active = model.id == activePresetId,
+                             enabled = !saving && !fetching,
+-                            onUse = { withValidConnection { onSaveAndUse(it, model) } },
++                            onUse = if (onSaveAndUse == null) null else ({ withValidConnection { onSaveAndUse(it, model) } }),
+                             onEdit = { editingModel = model },
+                             onRemove = {
+                                 val before = draft
+@@ -258,7 +263,7 @@
+     model: ProviderModel,
+     active: Boolean,
+     enabled: Boolean,
+-    onUse: () -> Unit,
++    onUse: (() -> Unit)?,
+     onEdit: () -> Unit,
+     onRemove: () -> Unit,
+ ) {
+@@ -274,7 +279,7 @@
+                 ModelTitle(model, active)
+                 ModelCapabilityBadgesRow(model)
+             }
+-            if (!active) {
++            if (onUse != null && !active) {
+                 FilledTonalButton(
+                     onClick = onUse,
+                     enabled = enabled,
+diff --git a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalChat.kt b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalChat.kt
+--- a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalChat.kt
++++ b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalChat.kt
+@@ -104,6 +104,7 @@
+ import com.henry.dalapp.agent.ContinuationIdentity
+ import com.henry.dalapp.storage.ConversationSummary
+ import com.henry.dalapp.storage.DalappRepository
++import com.henry.dalapp.storage.DalappRepository.SelectionChanged
+ import com.henry.dalapp.storage.MessageSearchHit
+ import com.henry.dalapp.storage.LocalDraft
+ import com.henry.dalapp.storage.turnAttachmentTool
+@@ -355,9 +356,13 @@
+         if (id == null) flowOf(null to emptyMap<String, List<ReplyVersion>>())
+         else repo.observeReplyVersions(id).map { id to it }
+     }
++    // An already-saved row may still be in transit to the visible conversation.
++    // It has no job or stop action, and is never used as input to another run.
++    private class Published(val owner: String, val order: Long, val reply: AgentMessage)
++    private val published = MutableStateFlow<Published?>(null)
+     private val messagesFlow = activeConvId.flatMapLatest { id ->
+         if (id == null) flowOf(null to PrivateChatTranscript())
+-        else combine(repo.observeMessages(id).map { PrivateChatTranscript(it) }, repo.observeRegenerationDraft(id)) { history, pending ->
++        else combine(repo.observeHistory(id).map { PrivateChatTranscript(it.messages, readOrder = it.order) }, repo.observeRegenerationDraft(id)) { history, pending ->
+             id to history.showing(pending)
+         }
+     }.stateIn(scope, SharingStarted.Eagerly, null to PrivateChatTranscript())
+@@ -418,8 +423,12 @@
+         if (sel.currentConversation?.id != msgs.first || activeConvId.value != msgs.first) null
+         else DataSlice(s, sel, profiles, msgs.second, rt)
+     }.filterNotNull().combine(restored.filter { it == true }) { data, _ -> data }
+-        .combine(metaFlow) { data, meta ->
++        .combine(combine(metaFlow, published, ::Pair)) { data, (meta, saved) ->
+         val id = data.selection.currentConversation?.id
++        val pending = saved?.takeIf { it.owner == id && data.transcript.readOrder < it.order }
++        if (saved != null && (activeConvId.value != saved.owner || id == saved.owner && pending == null)) {
++            published.compareAndSet(saved, null)
++        }
+         ChatUiState(
+             ready = true,
+             settings = data.settings,
+@@ -434,7 +443,9 @@
+             errorBanner = meta.errorBanner,
+             workspaceStatus = repo.workspaceStatusFor(data.selection.currentConversation),
+             media = MediaUiState(editor(id), meta.speakingId),
+-        ).withRuntime(data.runtime)
++        ).withRuntime(data.runtime).let { state ->
++            if (pending == null || state.streamingMessage != null) state else state.copy(streamingMessage = pending.reply)
++        }
+     }.combine(combine(contextWithUsage, contextInputs, ::Pair)) { state, (reading, current) ->
+         state.copy(contextUsage = reading?.forState(state, current) ?: ContextUsage.Pending)
+     }.combine(versionFlow) { state, (owner, versions) ->
+@@ -612,7 +623,7 @@
+         val convId = state.currentConversation?.takeIf { it.isAssistant }?.id ?: return
+         val release = generation.tryAcquireChatOperation(convId) ?: return replyingNotice(convId)
+         scope.launch {
+-            try { repo.updateConversation(convId) { it.copy(reasoningLevel = level) } }
++            try { repo.selectEffort(checkNotNull(state.currentConversation), level) }
+             catch (e: CancellationException) { throw e }
+             catch (_: Exception) { messages.error("未能保存思考强度，请核对当前设置。") }
+             finally { release() }
+@@ -703,6 +714,7 @@
+         return submit(draft, question.content.ifBlank { question.attachments.first().name },
+             sendingDraft = quick == null && phone == null, phone = phone) { state, preset, run, env, prelude ->
+             val owner = checkNotNull(draft.owner)
++            val expected = checkNotNull(state.currentConversation)
+             fun validateQuickAuthorization() {
+                 if (quick != null && (owner != activeConvId.value || !stillAuthorized())) throw SelectionChanged()
+             }
+@@ -726,12 +738,12 @@
+                 }
+             } else if (quick == null) {
+                 withContext(NonCancellable) {
+-                    repo.saveQuestion(owner, enriched, preset.id, checkpoint).also { draft.saved() }
++                    repo.saveQuestion(expected, enriched, preset.id, checkpoint).also { draft.saved() }
+                 }
+             } else {
+                 // Once committed, report saved even if the original broadcast or panel went away.
+                 withContext(NonCancellable) {
+-                    repo.saveQuestion(owner, enriched, preset.id, checkpoint, fromComposer = false).also { quick.complete(true) }
++                    repo.saveQuestion(expected, enriched, preset.id, checkpoint, fromComposer = false).also { quick.complete(true) }
+                 }
+             }
+         }
+@@ -742,7 +754,6 @@
+         val versionId: String?, val versionTail: String?, val accepted: () -> Unit,
+     )
+
+-    private class SelectionChanged : Exception()
+     private class StaleReply : Exception()
+
+     private suspend fun validateBeforeSend(state: ChatUiState, owner: String) {
+@@ -750,7 +761,7 @@
+         // the newly selected assistant's model, profile or approval state.
+         val latest = repo.getConversation(owner) ?: throw SelectionChanged()
+         val before = state.currentConversation ?: throw SelectionChanged()
+-        if (!latest.isAssistant || latest.approvalMode != state.activeApprovalMode || latest.presetId != before.presetId ||
++        if (!latest.isAssistant || latest.approvalMode != state.activeApprovalMode || latest.modelRevision != before.modelRevision ||
+             latest.reasoningLevel != state.activeReasoningLevel || repo.preferences.settings.first().compactionPolicy != state.settings.compactionPolicy) throw SelectionChanged()
+     }
+
+@@ -1125,7 +1136,7 @@
+                     ?: throw GroupIssue(application.getString(R.string.group_compact_changed))
+                 val profiles = repo.getProviderProfiles()
+                 val settings = repo.preferences.settings.first()
+-                val main = owner.resolvePreset(profiles.flatMap { it.toPresets() }, settings.defaultPresetId)
++                val main = owner.resolvePreset(profiles.flatMap { it.toPresets() })
+                     ?.copy(reasoningLevel = owner.reasoningLevel)
+                 if (confirmed != target || main != request.preset || settings.groupCompaction(request.preset, profiles) != confirmed)
+                     throw GroupIssue(application.getString(R.string.group_compact_changed))
+@@ -1155,7 +1166,7 @@
+         val target = checkNotNull(repo.getConversation(owner)?.takeIf { it.isAssistant && owner !in deleting })
+         val current = repo.preferences.settings.first()
+         val profiles = repo.getProviderProfiles()
+-        val preset = checkNotNull(target.resolvePreset(profiles.flatMap { it.toPresets() }, current.defaultPresetId))
++        val preset = checkNotNull(target.resolvePreset(profiles.flatMap { it.toPresets() }))
+             .copy(reasoningLevel = target.reasoningLevel)
+         check(preset.model.isNotBlank())
+         val work = repo.groups.work(id, owner)
+@@ -1246,9 +1257,9 @@
+         val preset = main.copy(reasoningLevel = state.activeReasoningLevel)
+         val profiles = repo.getProviderProfiles()
+         val owner = repo.getConversation(turn.id) ?: throw SelectionChanged()
+-        val latest = owner.resolvePreset(profiles.flatMap { it.toPresets() }, current.defaultPresetId)
++        val latest = owner.resolvePreset(profiles.flatMap { it.toPresets() })
+             ?.copy(reasoningLevel = owner.reasoningLevel)
+-        if (latest != preset || current.summaryPreset(preset, profiles) != current.summaryPreset(preset, state.providerProfiles))
++        if (owner.modelRevision != state.currentConversation?.modelRevision || latest != preset || current.summaryPreset(preset, profiles) != current.summaryPreset(preset, state.providerProfiles))
+             throw SelectionChanged()
+         return compressionRun(turn, current, preset, profiles)
+     }
+@@ -1295,7 +1306,6 @@
+         if (hosted != null) return remote
+         val conversations = if (id == null) repo.observeConversations().first() else listOfNotNull(repo.getConversation(id))
+         val presets = providers.flatMap { it.toPresets() }
+-        val defaultId = repo.preferences.settings.first().defaultPresetId
+         val local = conversations.filter { it.isAssistant }.map { assistant ->
+             val run = runs.value.values.firstOrNull { it.assistantId == assistant.id }
+             val activity = when {
+@@ -1304,7 +1314,7 @@
+                 else -> AssistantWork.IDLE
+             }
+             val availability = AssistantAvailability.observed(activity, AssistantConnection.LOCAL,
+-                assistant.resolvePreset(presets, defaultId)?.model?.isNotBlank() == true)
++                assistant.resolvePreset(presets)?.model?.isNotBlank() == true)
+             val block = when {
+                 assistant.id in deleting -> DelegationBlock.ASSISTANT_DELETING
+                 run == null && generation.isBusy(assistant.id) -> DelegationBlock.OPERATION_IN_PROGRESS
+@@ -1358,7 +1368,7 @@
+                     val current = repo.preferences.settings.first()
+                     val profiles = repo.getProviderProfiles()
+                     val presets = profiles.flatMap { it.toPresets() }
+-                    val preset = target.resolvePreset(presets, current.defaultPresetId)
++                    val preset = target.resolvePreset(presets)
+                     if (preset == null || preset.model.isBlank()) {
+                         endHandoff(item, DelegationStatus.FAILED, "${item.targetName} 的模型不可用，请先选择模型。")
+                         return@run
+@@ -1462,7 +1472,7 @@
+                         host.run(GenerationProgress(owner)) {
+                             val current = repo.preferences.settings.first()
+                             val profiles = repo.getProviderProfiles()
+-                            val preset = assistant.resolvePreset(profiles.flatMap { it.toPresets() }, current.defaultPresetId)
++                            val preset = assistant.resolvePreset(profiles.flatMap { it.toPresets() })
+                             if (preset == null || preset.model.isBlank()) {
+                                 messages.toast("委托结果已保留；请为发起委托的好友选择模型后手动继续。")
+                                 return@run
+@@ -1683,19 +1693,15 @@
+                                     if (event.message.toolCalls.isEmpty() && !event.message.hasVisibleText() && event.message.attachments.isEmpty()) {
+                                         throw InterruptedReply(CompletionState.INCOMPLETE)
+                                     }
+-                                    // Keep the same keyed row visible until Room delivers the committed reply.
+                                     withContext(NonCancellable) {
+-                                        repo.commitReply(conversationId, event.message)
++                                        val at = repo.commitReply(conversationId, event.message)
+                                         snapshots.receiptStored(event.message.attachments)
+-                                        streamingMessage.value = event.message
+-                                    }
+-                                    // The old answer remains visible until completeRun promotes this draft.
+-                                    if (regenerationHistory == null && uiState.value.currentConversation?.id == conversationId) {
+-                                        combine(activeConvId, uiState) { id, state ->
+-                                            id != conversationId || state.messages.any { it.id == event.message.id }
+-                                        }.first { it }
++                                        if (at != null && turn.delegation == null && scheduled == null &&
++                                            activeConvId.value == conversationId) {
++                                            published.value = Published(conversationId, at, event.message)
++                                        }
++                                        streamingMessage.value = null
+                                     }
+-                                    streamingMessage.value = null
+                                 }
+
+                                 is AgentRunEvent.ToolStarted -> {
+diff --git a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/TaskCenterScreen.kt b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/TaskCenterScreen.kt
+--- a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/TaskCenterScreen.kt
++++ b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/TaskCenterScreen.kt
+@@ -189,7 +189,7 @@
+                 original = original,
+                 models = models,
+                 workspaces = workspaces,
+-                defaultModelId = currentModelId,
++                assistantModelId = currentModelId,
+                 defaultApproval = currentApproval,
+                 currentAssistantId = currentAssistantId,
+                 assistantNames = assistantNames,
+diff --git a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/TaskEditorScreen.kt b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/TaskEditorScreen.kt
+--- a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/TaskEditorScreen.kt
++++ b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/TaskEditorScreen.kt
+@@ -67,7 +67,7 @@
+     original: ScheduledTask?,
+     models: List<ModelPreset>,
+     workspaces: List<SshEnvironmentConfig>,
+-    defaultModelId: String?,
++    assistantModelId: String?,
+     defaultApproval: ApprovalMode,
+     currentAssistantId: String?,
+     assistantNames: Map<String, String>,
+@@ -90,7 +90,7 @@
+     }
+     var repeat by rememberSaveable { mutableStateOf(originalSpec?.timing?.repeat ?: TaskRepeat.ONCE) }
+     var minutes by rememberSaveable { mutableStateOf((originalSpec?.timing?.minutes ?: 60).toString()) }
+-    var modelId by rememberSaveable { mutableStateOf(if (originalSpec == null) defaultModelId else originalSpec.presetId) }
++    var modelId by rememberSaveable { mutableStateOf(if (originalSpec == null) assistantModelId else originalSpec.presetId) }
+     // A null target uses the assistant's workspace on the phone. Keep a revoked target visible.
+     var workspaceId by rememberSaveable { mutableStateOf(originalSpec?.workspaceId) }
+     var confirmWorkspace by rememberSaveable { mutableStateOf(false) }
+@@ -253,6 +253,7 @@
+                         enabled = canEdit,
+                         onChoose = { id ->
+                             if (id != assistantId) {
++                                if (originalSpec == null) modelId = null
+                                 approval = ApprovalMode.ASK
+                                 if (originalSpec?.usesModel == true || workspaceId != null) confirmWorkspace = true
+                             }
+diff --git a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/HostedChatScreen.kt b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/HostedChatScreen.kt
+--- a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/HostedChatScreen.kt
++++ b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/HostedChatScreen.kt
+@@ -1167,11 +1167,9 @@
+                         ChatNotice(stringResource(R.string.hosted_chat_approval_stale), false)
+                     }
+                 }
+-                if (openModel != null && assistant != null) {
+-                    if (model == null && assistant.modelId.isNotEmpty() && issue != R.string.hosted_chat_model_missing) {
+-                        ChatNotice(stringResource(R.string.hosted_chat_model_missing), false)
+-                    }
+-                    ChatModelButton(model?.let { modelLabel(it.name, it.service) }, openModel)
++                if (openModel != null && assistant != null && model == null && assistant.modelId.isNotEmpty() &&
++                    issue != R.string.hosted_chat_model_missing) {
++                    ChatNotice(stringResource(R.string.hosted_chat_model_missing), false)
+                 }
+                 if (approvalId == null && session.pending?.stopping != true) {
+                     pages.visibleTaskPlan(run, session.verified)?.let { TaskPlanBar(it) }
+diff --git a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ContextUsage.kt b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ContextUsage.kt
+--- a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ContextUsage.kt
++++ b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ContextUsage.kt
+@@ -45,6 +45,7 @@
+     val committed: List<AgentMessage> = emptyList(),
+     val visible: List<AgentMessage> = committed,
+     val usage: ConversationUsage = conversationUsage(committed),
++    val readOrder: Long = 0,
+ ) {
+     fun showing(draft: RegenerationDraft?): PrivateChatTranscript {
+         if (draft == null) return this
+diff --git a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatScreen.kt b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatScreen.kt
+--- a/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatScreen.kt
++++ b/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatScreen.kt
+@@ -49,7 +49,6 @@
+ import androidx.compose.material.icons.Icons
+ import androidx.compose.material.icons.rounded.Check
+ import androidx.compose.material.icons.rounded.CheckCircle
+-import androidx.compose.material.icons.rounded.ExpandMore
+ import androidx.compose.material.icons.rounded.Close
+ import androidx.compose.material.icons.rounded.ContentCopy
+ import androidx.compose.material.icons.rounded.Menu
+@@ -526,9 +525,6 @@
+                         else R.string.assistant_scheduled_starting), style = MaterialTheme.typography.bodySmall,
+                         color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp))
+                 }
+-                if (canDelete && !scheduledElsewhere) {
+-                    ChatModelButton(activePreset?.let { modelLabel(it.name, it.providerName) }, openChatModels)
+-                }
+                 }) {
+                 if (isAssistant) ChatComposer(
+                     text = draft.text,
+@@ -1148,19 +1144,7 @@
+
+ private enum class ContextPage { MAIN, CHAT_MODEL, DIRECT_MODEL }
+
+-/** Always show the destination before Send. Selection is independent of the editor and its draft. */
+ @Composable
+-internal fun ChatModelButton(label: String?, choose: () -> Unit) {
+-    TextButton(onClick = choose) {
+-        Text(if (label == null) stringResource(R.string.composer_choose_model)
+-            else stringResource(R.string.chat_menu_model_value, label),
+-            style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+-            modifier = Modifier.weight(1f, fill = false))
+-        Icon(Icons.Rounded.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp))
+-    }
+-}
+-
+-@Composable
+ internal fun ModelPickerSheet(
+     profiles: List<ProviderProfile>,
+     activePreset: ModelPreset?,

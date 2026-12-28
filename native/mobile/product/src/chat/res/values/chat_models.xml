@@ -1,0 +1,5 @@
+<resources>
+    <string name="chat_welcome_start">点圆环，为好友选择模型</string>
+    <string name="chat_model_required">请点输入框旁的圆环，选择聊天模型。</string>
+    <string name="hosted_group_model_missing">这位成员还没有可用的模型。请打开与这位好友的私聊，点输入框旁的圆环选择模型。</string>
+</resources>

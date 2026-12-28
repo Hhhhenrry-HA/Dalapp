@@ -1,0 +1,44 @@
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Paper">
+  <a:themeElements>
+    <a:clrScheme name="Paper">
+      <a:dk1><a:srgbClr val="19293B"/></a:dk1>
+      <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="294562"/></a:dk2>
+      <a:lt2><a:srgbClr val="F0F5FA"/></a:lt2>
+      <a:accent1><a:srgbClr val="085D69"/></a:accent1>
+      <a:accent2><a:srgbClr val="2759A2"/></a:accent2>
+      <a:accent3><a:srgbClr val="94482C"/></a:accent3>
+      <a:accent4><a:srgbClr val="5B4F87"/></a:accent4>
+      <a:accent5><a:srgbClr val="596E37"/></a:accent5>
+      <a:accent6><a:srgbClr val="A96915"/></a:accent6>
+      <a:hlink><a:srgbClr val="1753A6"/></a:hlink>
+      <a:folHlink><a:srgbClr val="6B4680"/></a:folHlink>
+    </a:clrScheme>
+    <a:fontScheme name="Paper">
+      <a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/><a:cs typeface="Arial"/><a:font script="Hans" typeface="Microsoft YaHei"/></a:majorFont>
+      <a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/><a:cs typeface="Arial"/><a:font script="Hans" typeface="Microsoft YaHei"/></a:minorFont>
+    </a:fontScheme>
+    <a:fmtScheme name="Paper">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:solidFill><a:schemeClr val="phClr"><a:tint val="50000"/></a:schemeClr></a:solidFill>
+        <a:solidFill><a:schemeClr val="phClr"><a:shade val="50000"/></a:schemeClr></a:solidFill>
+      </a:fillStyleLst>
+      <a:lnStyleLst>
+        <a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+        <a:ln w="12700"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+        <a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+      </a:lnStyleLst>
+      <a:effectStyleLst>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+      </a:effectStyleLst>
+      <a:bgFillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:solidFill><a:schemeClr val="lt1"/></a:solidFill>
+        <a:solidFill><a:schemeClr val="lt2"/></a:solidFill>
+      </a:bgFillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>

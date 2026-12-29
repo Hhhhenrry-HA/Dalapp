@@ -242,6 +242,8 @@ try {
         if ($descriptors -match '/mobile/(PanelActivity|HomePanel|ServicePanelKt);') { throw 'Probe screen in product candidate' }
         'MainActivity','feature/chat/LocalChat','feature/chat/ChatScreenKt','feature/chat/ContextControlsKt',
         'feature/chat/TaskCenterScreenKt','feature/providers/PresetsScreenKt','feature/providers/ProviderDetailScreenKt',
+        'feature/chat/SendingBubbleKt','feature/chat/WorkPickerKt','feature/chat/WorkToolsKt','feature/chat/RunLog',
+        'storage/DeviceMail','storage/WorkDesk','storage/TurnHandle','agent/AgentControl','agent/AgentRunner',
         'feature/providers/ProvidersViewModel','mobile/AndroidResident','mobile/AssistantModels','mobile/NativeBinding'
     } else {
         $panelClasses = 'ModelBinding','AndroidLinuxPackages','NotificationReply','MobileWakeJob','PanelActivity','PanelReview','ReviewPreview','StaticHtml','StaticPage','ForegroundBrowser','BrowserPanelKt','PrivateReply','SaveLocalDocument','ServicePanelKt','Recovery','PanelReader','PanelDictation','CameraOutputProvider'
@@ -253,7 +255,7 @@ try {
     if ($descriptors -match '/(JvmProbe|ModelProbe|StreamingProbe|LinuxPackageProbe|MobilePlatformTest|PanelJourneyTest|PanelScreenTest|StaticHtmlTest|PanelReaderTest|PanelDictationTest|DisposableOwner|DisposableConnections|OriginalProvidersTest|ProviderJourneyTest|HistoryJourneyTest|PreviewApplication)[;$]') {
         throw 'Test fixture in release DEX'
     }
-    if ($Product) { 'Android DEX: original chat, model selector, providers, tasks and resident present; panel and fixtures absent' }
+    if ($Product) { 'Android DEX: original chat, model selector, providers, tasks, outbox, work threads, agent control and resident present; panel and fixtures absent' }
     else { 'Android DEX: bridges, worker and panel present; JVM fixtures absent' }
 } finally { $actual.Dispose() }
 if ($bundle) { 'APK Linux assets match verified input manifest and both binaries' }

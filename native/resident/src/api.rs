@@ -81,6 +81,20 @@ pub struct Envelope {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Intent {
     Identify {},
+    Outbox {
+        address: String,
+        change: dalapp_kernel::outbox::Change,
+    },
+    Agent {
+        target: Target,
+        address: String,
+        run: String,
+        event: dalapp_kernel::chat::agent::Action,
+    },
+    Jobs {
+        target: Target,
+        command: dalapp_kernel::jobs::Command,
+    },
     Shutdown {},
     Contacts {
         after: Option<String>,
@@ -643,6 +657,14 @@ impl Core {
         let result = match intent {
             Identify {} => return Ok(json!({"home":self.id,"protocol":PROTOCOL})),
             Shutdown {} => return Err(Error::Denied),
+            Outbox { address, change } => return output(h.outbox(k, &address, change)?),
+            Agent {
+                target,
+                address,
+                run,
+                event,
+            } => return h.agent(k, &target, &address, &run, event),
+            Jobs { target, command } => return h.jobs(k, &target, command),
             Contacts { after, limit } => {
                 #[derive(Serialize)]
                 struct Row {

@@ -1,0 +1,18 @@
+<resources>
+    <string name="mail_failed">消息未送达</string>
+    <string name="mail_sending">正在发送</string>
+    <string name="mail_retry">重新发送</string>
+    <string name="mail_discard">移除这条消息</string>
+    <string name="mail_unavailable">发件记录暂时无法更新，请重新打开聊天核对。</string>
+    <string name="mail_local_error">消息未能保存在手机上，请检查存储空间。输入内容已保留。</string>
+    <string name="mail_changed">这条消息的模型或聊天已变更，请核对后重新发送。</string>
+    <string name="mail_busy">请等上条消息确认送达后再试。</string>
+    <string name="mail_offline">手机已保存。连接恢复后，点消息旁的感叹号重新发送。</string>
+    <string name="mail_background_error">无法启动后台任务，请回到应用后重试。</string>
+    <string name="input_steer">发送补充，长按排队</string>
+    <string name="input_queue">等本轮结束后发送</string>
+    <string name="input_queued">已排队</string>
+    <string name="input_arrived">已补充</string>
+    <string name="input_no_image">当前模型不能查看图片，请更换模型或移除图片。</string>
+    <string name="input_late">补充未送达，请核对本轮进度后再发。</string>
+</resources>

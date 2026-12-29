@@ -12,6 +12,7 @@ mod effects;
 pub use effects::{Operation, Outcome};
 pub(crate) use effects::{register_unknown, valid_receipt};
 pub(crate) use runner::{bind_resources, check_resources};
+pub mod agent;
 mod plan;
 mod runner;
 pub use runner::{Progress, Runtime};

@@ -1,0 +1,26 @@
+<resources>
+    <string name="work_title">后台任务</string>
+    <string name="work_here">分身</string>
+    <string name="work_from">%1$s 委托</string>
+    <string name="work_to">交给 %1$s</string>
+    <string name="work_friend">好友</string>
+    <string name="work_running">进行中</string>
+    <string name="work_done">已完成</string>
+    <string name="work_approval">等你确认</string>
+    <string name="work_stopping">正在停止</string>
+    <string name="work_stopped">已停止</string>
+    <string name="work_interrupted">工作中断，请先核对进度。</string>
+    <string name="work_failed">未完成</string>
+    <string name="work_unavailable">未能继续这项工作，请核对助手的模型和权限。</string>
+    <string name="work_empty">助手安排的分身和好友间的委托会出现在这里。</string>
+    <string name="work_open">查看工作对话</string>
+    <string name="work_owner">%1$s · %2$s</string>
+    <string name="work_earlier">以前的委托</string>
+    <string name="work_back">返回聊天</string>
+    <string name="work_loading">正在读取任务…</string>
+    <string name="work_load_error">暂时无法读取这项工作，返回后可重试。</string>
+    <string name="work_remove">删除工作记录</string>
+    <string name="work_remove_confirm">删除「%1$s」的完整工作对话和其中的附件？日常聊天中的消息会保留。</string>
+    <string name="work_cancel">取消</string>
+    <string name="work_assigned">%1$s 安排的工作</string>
+</resources>

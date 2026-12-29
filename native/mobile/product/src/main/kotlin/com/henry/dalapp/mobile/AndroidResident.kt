@@ -29,6 +29,23 @@ class AndroidResident internal constructor(factory: () -> PhoneHome) {
     })
 
     private val home by lazy(factory)
+    val mail = com.henry.dalapp.storage.DeviceMail { address, change ->
+        read {
+            command("outbox") {
+                put("address", address)
+                put("change", change)
+            }.jsonArray
+        }
+    }
+    val engine = com.henry.dalapp.storage.DeviceEngine(mail, com.henry.dalapp.storage.WorkDesk { owner, body ->
+        read { command("jobs") { put("target", target(owner)); put("command", body) } }
+    }, com.henry.dalapp.storage.TurnBridge { owner, address, run, event ->
+        read {
+            command("agent") {
+                put("target", target(owner)); put("address", address); put("run", run); put("event", event)
+            }
+        }
+    })
     private val lock = Mutex()
     internal val changes = MutableStateFlow(0L)
 

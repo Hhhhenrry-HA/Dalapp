@@ -22,7 +22,7 @@ subprojects {
 abstract class CandidateKotlin : Sync() {
     @get:Inject abstract val runner: ExecOperations
 }
-val modules = listOf("core/data", "feature/providers", "feature/chat", "app")
+val modules = listOf("core/runtime", "core/data", "feature/providers", "feature/chat", "app")
 val sourceRoot = candidateRoot.dir("sources")
 val overlay = layout.projectDirectory.file("assistant-models.patch")
 val originalKotlin = tasks.register<CandidateKotlin>("originalKotlin") {
@@ -50,6 +50,7 @@ for (module in modules - "app") {
                     kotlin.directories.apply {
                         clear()
                         add(sourceRoot.dir("$module/src/main/kotlin").asFile.absolutePath)
+                        if (module == "feature/chat") add(rootProject.file("src/chat/kotlin").absolutePath)
                         if (module == "core/data") add(rootProject.file("src/data/kotlin").absolutePath)
                     }
                     if (module == "feature/providers") res.directories.add(rootProject.file("src/providers/res").absolutePath)
@@ -60,6 +61,15 @@ for (module in modules - "app") {
             }
             tasks.named("preBuild") { dependsOn(originalKotlin) }
         }
+    }
+}
+
+project(":core:runtime") {
+    pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
+        extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension> {
+            sourceSets.getByName("main").kotlin.setSrcDirs(listOf(sourceRoot.dir("core/runtime/src/main/kotlin").asFile))
+        }
+        tasks.named("compileKotlin") { dependsOn(originalKotlin) }
     }
 }
 

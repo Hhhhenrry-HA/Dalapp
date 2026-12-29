@@ -30,8 +30,9 @@ class HistoryJourneyTest {
         )
         val secret = ByteArray(32).also { SecureRandom().nextBytes(it) }
         PhoneHome(base.resolve("home"), secret, true, slots, { null }, null).use { home ->
-            val models = AssistantModels(AndroidResident { home }, UiMessages())
-            val repo = DalappRepository.create(app, models, base.resolve("people"), base.resolve("skills"), base.resolve("files"))
+            val bridge = AndroidResident { home }
+            val models = AssistantModels(bridge, UiMessages())
+            val repo = DalappRepository.create(app, models, bridge.engine, base.resolve("people"), base.resolve("skills"), base.resolve("files"))
             val assistant = repo.ensureAssistant()
             val other = repo.createAssistant("邻居")
             val model = ProviderModel(modelId = "test")

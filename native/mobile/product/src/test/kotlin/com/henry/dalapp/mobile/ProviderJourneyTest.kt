@@ -1,6 +1,12 @@
 package com.henry.dalapp.mobile
 
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.storage.ConversationSummary
+import com.henry.dalapp.storage.WorkSignal
+import com.henry.dalapp.storage.WorkThread
+import com.henry.dalapp.storage.Delivery
+import com.henry.dalapp.storage.Letter
+import com.henry.dalapp.storage.MailEvent
 import com.henry.dalapp.feature.providers.ProvidersViewModel
 import com.henry.dalapp.session.GenerationState
 import com.henry.dalapp.session.UiMessages
@@ -65,6 +71,121 @@ data: [DONE]
         ),
         { null }, http,
     )
+
+    // Lost messages and duplicate billable requests: acceptance belongs to one original address and attempt.
+    @Test fun outboxRecoversEveryBubbleAndRefusesLateReceipts() = runBlocking {
+        val first = Letter(AgentMessage(role = MessageRole.USER, content = "按原样再做一份"), "record", 5, ApprovalMode.ASK)
+        val second = first.copy(message = first.message.copy(id = java.util.UUID.randomUUID().toString()))
+        val target = "host:A:B"
+        val pending = home(true).use { opened ->
+            val mail = AndroidResident { opened }.mail
+            val entry = mail.save(target, first)
+            assertEquals(entry, mail.save(target, first))
+            assertTrue(runCatching { mail.save("host:A:C", first) }.exceptionOrNull() is HomeFailure)
+            val sent = mail.move(mail.move(entry, MailEvent.DETACHED), MailEvent.DISPATCH)
+            mail.save(target, second)
+            sent
+        }
+        home(false).use { opened ->
+            val mail = AndroidResident { opened }.mail
+            val records = mail.read(target)
+            assertEquals(listOf(first, second), records.map { it.letter })
+            assertTrue(mail.read("host:A:C").isEmpty())
+            assertEquals(pending, records.first())
+            assertEquals(Delivery.CHECKING, pending.state)
+            assertTrue(runCatching { mail.move(pending, MailEvent.RETRY) }.exceptionOrNull() is HomeFailure)
+            assertTrue(runCatching { mail.remove(pending) }.exceptionOrNull() is HomeFailure)
+            val retry = mail.move(mail.move(pending, MailEvent.FAILED), MailEvent.RETRY)
+            val active = mail.move(retry, MailEvent.DISPATCH)
+            assertTrue(runCatching { mail.move(pending, MailEvent.ACCEPTED) }.exceptionOrNull() is HomeFailure)
+            val accepted = mail.move(active, MailEvent.ACCEPTED)
+            assertTrue(runCatching { mail.move(accepted, MailEvent.RETRY) }.exceptionOrNull() is HomeFailure)
+            mail.remove(accepted)
+            assertEquals(second, mail.read(target).single().letter)
+            mail.retire(target)
+            assertTrue(mail.read(target).isEmpty())
+            assertTrue(calls.isEmpty())
+        }
+    }
+
+    // A stopped or reopened worker must not impersonate another job, replay a charge or lose a commission.
+    @Test fun workersKeepTheirOriginalRequestsAndSeparateLeases() = runBlocking {
+        val model = ProviderModel(modelId = "work")
+        val provider = ProviderProfile(name = "工作", baseUrl = "https://work.invalid", models = listOf(model))
+        fun text(value: String) = AgentMessage(role = MessageRole.USER, content = value)
+        lateinit var a: ConversationSummary
+        lateinit var b: ConversationSummary
+        lateinit var main: WorkThread
+        lateinit var peer: WorkThread
+        val first = text("核对蓝色样品").copy(createdAt = 3L)
+        val pendingFile = folder.newFile("sample.txt").apply { writeText("原稿") }
+        val supplement = Letter(text("见附件").copy(attachments = listOf(
+            MessageAttachment(name = pendingFile.name, mimeType = "text/plain", localPath = pendingFile.path),
+        )), model.id, 1, ApprovalMode.ASK)
+        home(true).use { h ->
+            val bridge = AndroidResident { h }
+            val messages = UiMessages()
+            val models = AssistantModels(bridge, messages)
+            val vm = ProvidersViewModel(models, GenerationState(), messages)
+            vm.saveProfile(provider)
+            suspend fun create(name: String): ConversationSummary {
+                val id = models.create(name)
+                vm.selectPreset(vm.uiState().first().profiles.single(), model, id, 0)
+                return ConversationSummary(id, name, model.id, ReasoningLevel.AUTO, ApprovalMode.ASK,
+                    1, 1, true, modelRevision = h.selection(id).revision)
+            }
+            a = create("甲")
+            b = create("乙")
+            val jobs = bridge.engine.jobs
+            main = jobs.start(a, "颜色", first)
+            val other = jobs.start(a, "尺寸", text("核对尺寸"))
+            peer = jobs.start(b, "核对", text("原封不动的委托\n第二行").copy(
+                delegationSource = DelegationSource("letter", a.id, "甲", DelegationDevice.PHONE)))
+            assertEquals(setOf(main.id, other.id, peer.id), jobs.list(a.id).map { it.id }.toSet())
+            assertEquals(peer, jobs.list(b.id).single())
+            assertTrue(jobs.search(b.id,"蓝色").isEmpty())
+            assertTrue(jobs.search(a.id,"原封").isEmpty())
+            assertEquals(peer.id, jobs.search(b.id,"原封").single().job)
+            assertTrue(runCatching { jobs.read(peer.copy(owner=a.id)) }.isFailure)
+            jobs.edit(main, com.henry.dalapp.storage.LocalDraft(main.id, "下一条", emptyList()), "share-A")
+            bridge.mail.save(main.id, supplement)
+            assertTrue(jobs.list(b.id, pendingOnly = true).isEmpty())
+            jobs.signal(main, WorkSignal.APPROVAL)
+            assertTrue(runCatching { jobs.follow(main, a, text("新请求")) }.isFailure)
+            assertTrue(runCatching { jobs.signal(other.copy(run=main.run), WorkSignal.STOP) }.isFailure)
+            jobs.signal(other, WorkSignal.STOP)
+            jobs.signal(other, WorkSignal.STOPPED)
+            jobs.record(peer, AgentMessage(role=MessageRole.TOOL, content="工具已完成", toolCallId="receipt"))
+            jobs.record(peer, AgentMessage(role=MessageRole.ASSISTANT, content="已经核实"))
+            jobs.signal(peer, WorkSignal.SUCCESS)
+        }
+        home(false).use { h ->
+            val bridge = AndroidResident { h }
+            val jobs = bridge.engine.jobs
+            assertEquals(main.id, jobs.list(a.id, pendingOnly = true).single().id)
+            assertEquals(supplement, bridge.mail.read(main.id).single().letter)
+            assertTrue(jobs.received(main, first.id))
+            assertFalse(jobs.received(main, supplement.message.id))
+            assertTrue(runCatching { jobs.received(main.copy(owner = b.id), first.id) }.isFailure)
+            assertTrue(runCatching { jobs.signal(main, WorkSignal.RESUME) }.isFailure)
+            assertEquals(listOf("原封不动的委托\n第二行", "工具已完成", "已经核实"), jobs.read(peer).map { it.message.content })
+            assertEquals("下一条", jobs.editor(main).text)
+            assertEquals(listOf("share-A"), jobs.editor(main).receipts)
+            val addition = text("换成青色")
+            val renewed = jobs.follow(main, a, addition, fromEditor = true)
+            assertTrue(jobs.editor(renewed).text.isEmpty())
+            assertEquals(listOf(first, addition), jobs.read(renewed, context=true).map { it.message })
+            assertTrue(runCatching { jobs.signal(main, WorkSignal.STOP) }.isFailure)
+            assertTrue(runCatching { jobs.follow(main,a,addition) }.isFailure)
+            jobs.signal(renewed, WorkSignal.SUCCESS)
+            jobs.remove(renewed)
+            assertTrue(bridge.mail.read(main.id).isEmpty())
+            assertTrue(jobs.list(a.id, pendingOnly = true).isEmpty())
+            assertEquals(peer.id, jobs.search(b.id, "原封").single().job)
+            assertTrue(jobs.search(a.id,"蓝色").isEmpty())
+            assertTrue(calls.isEmpty())
+        }
+    }
 
     private suspend fun PhoneHome.ask(who: String, question: String): JsonObject {
         val chat = target(who)

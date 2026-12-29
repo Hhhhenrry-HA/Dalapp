@@ -45,6 +45,8 @@ const LOCK: &str = "writer.lock";
 
 pub(crate) struct Inner {
     pub db: Connection,
+    pub device: Option<Connection>,
+    pub loops: HashMap<String, crate::chat::agent::Loop>,
     // No approval survives an execution host restart.
     pub proposals: HashMap<i64, Preview>,
     // Only the latest local capacity failure per assistant is needed by the polling view.
@@ -107,6 +109,8 @@ impl Home {
             _writer: writer,
             inner: Mutex::new(Inner {
                 db,
+                device: None,
+                loops: HashMap::new(),
                 proposals: HashMap::new(),
                 over_budget: HashMap::new(),
                 command_tails: HashMap::new(),

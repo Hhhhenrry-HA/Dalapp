@@ -5,7 +5,7 @@
 [隔离装配](product/build.gradle.kts)使用 `com.henry.dalapp.localcandidate`，入口为原 MainActivity。仓库根目录离线运行 `native/mobile/android.ps1 -Product -Tests`。编译时只在 `native/mobile/target/product/sources/` 对原 Kotlin 源副本应用[候选差异](product/assistant-models.patch)；原发布工程、签名和应用数据不参与。原页面、导航、设计系统及六个功能模块来自本仓库，不混入 PanelActivity。包内容与离线范围见[证据](EVIDENCE.md#原版应用入口)。
 
 - [服务编辑器](product/src/main/kotlin/com/henry/dalapp/feature/providers/ProvidersViewModel.kt)和原聊天页使用[逐助手选择](product/src/main/kotlin/com/henry/dalapp/mobile/AssistantModels.kt)。原服务目录、选项归属和权限见[决策 #248](../../docs/dev/DECISIONS.md#248-每位助手在自己的私聊圆环里选模型2026-12-29)。圆环和更多菜单指向原私聊，服务管理页不代选。
-- [私聊读取与交接](../../docs/dev/DECISIONS.md#249-私聊压缩保留历史写入结果与页面刷新分开2026-12-29)作用于这个变体的 Room 记录与 LocalChat。原页面发送、压缩仍用 Kotlin 执行链，内核发送另有 JNI 旅程；二者尚未贯通。不得据此计作全部 A2。
+- [发件](product/src/data/kotlin/com/henry/dalapp/storage/DeviceMail.kt)、[后台工作](product/src/data/kotlin/com/henry/dalapp/storage/WorkDesk.kt)与[轮次控制](product/src/data/kotlin/com/henry/dalapp/storage/TurnBridge.kt)共用 AndroidResident。原版聊天页、数据层和 AgentRunner 在构建副本接入；本机私聊沿用[增量读取与交接](../../docs/dev/DECISIONS.md#249-私聊压缩保留历史写入结果与页面刷新分开2026-12-29)。分工见[架构](../../docs/dev/ARCHITECTURE.md#android-原页隔离候选发件工作和插话)，操作见[原页路径](../../docs/dev/MOBILE_UX.md#原页候选发件后台任务与插话)。
 - 退出路径：移除 `product/` 装配及 `android.ps1` 的 `-Product` 分支即可停用此入口；生成副本、临时库与测试图不参与正式应用升级。未经批准不得复制真实数据或切换实现。
 
 ## 独立面板（底层探针）

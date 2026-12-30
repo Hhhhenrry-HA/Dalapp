@@ -8,7 +8,7 @@
 
 - [首轮联合候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52797357048/job/163425816645)的 Linux ARM64 离线恢复在重新取得写锁时返回 `Locked`。修复并发启动子进程暂留同一锁句柄导致的关库重开竞态：全部连接关闭后主动解锁，仍有写者立即拒绝。保留原始失败场景，另固定旧句柄晚关的时序。
 
-- **[第二轮联验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360)**：候选 `verify/linux-host-20261230` 的 `d20dafb`。Linux AMD64 / ARM64、Chrome、Windows x64 MSI、内核、长聊天与 JNI 见[联合记录](../../native/mobile/EVIDENCE.md#联合候选的证据边界)和[新旧对照](P0_BASELINE.md#第七批切换前对照)。安卓、跨端备份和 MSI 重装已通过；[原物复核](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52806259894)修正虚拟设备目录及桌面窗口识别后重验。Windows Tauri 编译错误已修复。
+- **[第二轮联验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360)**：候选 `verify/linux-host-20261230` 的 `d20dafb` 在修正验收脚本后的[原包复核](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52807317644)通过。Linux AMD64 / ARM64、Chrome、Windows x64 MSI、内核、长聊天、JNI 和 Android 原入口见[联合记录](../../native/mobile/EVIDENCE.md#联合候选的证据边界)。[同机对照](P0_BASELINE.md#第二轮成品原物复核)暴露冷启动和内存退步，按[决定 #315](DECISIONS.md#315-安卓空账户启动不拉起网页组件2026-12-31)去掉空账户的网页组件初始化，产品变更后重跑四端。
 - **接通与修复。** [按家导出、备份与隔离恢复](ARCHITECTURE.md#数据与升级)，手机增加单独确认的可读副本、保存后回读和防误发，Linux / Windows 增加[所有者入口和旧包盘点说明](../../native/distribution/README.md#离线导出与恢复演练)。[新旧对照](P0_BASELINE.md#第七批切换前对照)定位安卓包体退步，调整安装时解压的原生库打包方式，待新包取证。
 - **复核。** 原 APK 归档带一层随机目录，按唯一 APK 和原摘要定位；补 Windows 安装快捷方式、关窗恢复与唯一宿主，Chrome 中文截图，原正式版 V6 空账户导出盘点。按[原物复核](DECISIONS.md#314-联验原物复核2026-12-31)保留原始记录，产品输入变更则重新全量构建。本机只做静态检查。
 - **安卓口径。** [七项原入口](ANDROID_END_STATE.md)的 Agent 循环、模型请求与流、上下文压缩、私聊历史、工具与审批、群聊、定时任务沿用第六批[主机原页、落盘与重开记录及成品核验](../../native/mobile/EVIDENCE.md#联合候选的证据边界)。本轮未新增完成项、未删正式旧业务；新候选的两张依赖图、DEX、设备现场待验。保留正式应用、Swing、旧服务端及真实设备原件。

@@ -298,6 +298,8 @@ Windows x64；缓存 Rust 1.101.0、JBR 21.0.10、NDK 28.2.13676358、Android SD
 
 按[分段决定](../../docs/dev/DECISIONS.md#311-第七批分两步交付2026-12-30)先验收和修复。以下契约均用隔离资料，实际结果另记。Web 只核对获准的 VPS 内容，不能取得整家数据。
 
+- 手机从未装入助手网页时，重开原消息页不应为清理空分区拉起 WebView；首次使用临时页若异常中断，重开仍须能清理其分区，不得保存临时授权或误删当前登录；清除单站中断仍按原修订续办。（泄露、授权复活、启动退化）
+
 - Windows 和 Linux 本机所有者停机备份，须能用另一台机器上的同版程序仅凭包和密码核对来源、已选助手、文件和摘要；运行中抢写、凭据进入日志或备份均不允许。（丢数据、泄密）
 - 关闭原库后应能立刻重开。即使并发启动的子进程暂时保留旧文件句柄，旧句柄也不能继续挡住新写者或解除新写者的锁。（恢复中断、双写丢数据）
 - 手机上明文副本和加密备份只能带走确认的范围。系统选件中断、保存截断不能报成功；未加密副本需单独确认，重开清除暂存，改名后从分享或聊天重选仍须阻止整包误发。（泄密、丢数据）
@@ -327,6 +329,8 @@ Windows x64；缓存 Rust 1.101.0、JBR 21.0.10、NDK 28.2.13676358、Android SD
 - [Android 原页及依赖](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18262429683)：原页报告无失败、错误或跳过；旧业务编译 / 运行图 0 / 0。原入口、手动 SSH、模型、群聊、任务及 JNI 在包内，受检旧业务类、面板与测试替身均未见。[成品大小及校验](../../docs/dev/P0_BASELINE.md#第七批第二轮云端对照)。
 - [跨端回执](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18264100932)：Linux 导出的同一合成包在 Android JNI 与 Windows 安装后的宿主各自恢复，三家身份独立；Windows 重装保留资料，页面版本相同。旧 V5 样本清单与条目相符。原[安卓同机对照](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/job/163455653220)因归档子目录未取到 APK，没有启动。
 - [原物复核 `390bab1`](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52806259894)：[Chrome 中文宽窄截图](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52806259894/artifacts/18263802178)可读，草稿重开、撤权通过。安卓已定位原 APK，模拟器启动器找不到虚拟设备；Windows 检测到进程有可见窗口，需区分真正的主窗口与其他窗口。固定虚拟设备目录、追踪主窗口及异常弹窗后复验。
+- [原物复核 `2a9adc0`](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52807317644)：Linux 双架构服务、Web 流程重跑通过，两个清单与页面版本和[Windows 回执](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52807317644/artifacts/18263747557)相符。[窗口日志](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52807317644/job/163459978825)确认后台时仅有单实例及事件辅助窗口。实装 MSI 的登录快捷方式启动后主窗口隐藏，开始菜单显示该窗口，关窗留驻，重开同一窗口；同一宿主进程、同一份恢复资料，正常退出后重开复核原件通过。使用托管账户模拟点击登录快捷方式，未实测系统重启登录及托盘操作。
+- 同次[Android 原物对照](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52807317644/artifacts/18264601876)成功安装并操作两包。v0.0.37 在一次性空账户经「我 → 设置 → 备份与恢复」导出实际 V6 ZIP（6,459 字节，SHA-256 `eb1318c72d890fcbff4db587420b2bc3154e07cae7108ee781c8bf5d077adc9e`），清单不含凭据，逐项校验通过，仅存摘要、分区计数和性能数据。云端空库样本不含主人资料。性能问题见[同机记录](../../docs/dev/P0_BASELINE.md#第二轮成品原物复核)。
 
 | 证据 | 核对内容 |
 |---|---|

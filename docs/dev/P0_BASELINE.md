@@ -109,3 +109,14 @@ $flags = @('--offline','--no-daemon','--no-build-cache','--no-configuration-cach
 | `lib/x86_64/libmihomo.so` | 52,973,584 | 17,978,305 |
 | `assets/dalapp-host-linux/dalapp-host-linux-amd64` | 19,487,032 | 7,530,702 |
 | `assets/dalapp-host-linux/dalapp-host-linux-arm64` | 18,664,376 | 7,123,785 |
+
+### 第二轮成品原物复核
+
+[同机记录](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52807317644/artifacts/18264601876) · `2a9adc0` 复核 `d20dafb` 两份原始 APK。API 35、x86_64、隔离空账户、断网，首次单列；各五轮，系统启动等待毫秒（中位 / P95），打开「我」后系统 PSS（KiB）。只有本组可直接对照，P95 为五轮最大值。
+
+| 包 | 首次 | 冷启动 | 回前台 | 个人页 PSS |
+|---|---:|---:|---:|---:|
+| v0.0.37 | 1604 | 1144 / 1544 | 170 / 191 | 130821 / 157029 |
+| `d20dafb` | 1591 | 1901 / 2044 | 158 / 167 | 158846 / 166090 |
+
+两边各轮系统均返回 COLD / HOT，进程连续且完成导航。冷启动中位慢 757 ms、个人页多 28,025 KiB，按退步处理。第一处可直接消除的空跑见[决定 #315](DECISIONS.md#315-安卓空账户启动不拉起网页组件2026-12-31)，修后仍用成套原包重验。

@@ -4,16 +4,46 @@ import androidx.compose.ui.semantics.*
 import com.henry.dalapp.R
 import com.henry.dalapp.network.BrowserProfiles
 import com.henry.dalapp.network.SiteGrant
+import com.henry.dalapp.network.browserCall
 import com.henry.dalapp.network.browserSettings
 import com.henry.dalapp.network.changeLogin
 import com.henry.dalapp.session.UiMessages
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
 
 internal class BrowserJourneyTest : OriginalScreenJourney() {
+    @Test fun coldSweepKeepsOnlyTheCurrentLoginAndResumesTheConfirmedClear() {
+        val original = home(true).use { h ->
+            val resident = AndroidResident { h }
+            runBlocking {
+                assertEquals(JsonNull, resident.browserCall("profile_cleanup"))
+                val before = resident.browserSettings()
+                val next = resident.browserCall("clear") { put("revision", before.revision) }.jsonObject
+                resident.browserCall("erase") {
+                    put("revision", next.getValue("revision"))
+                    put("site", "example.org")
+                    put("input", "example.org")
+                }
+                before.profile
+            }
+        }
+        home(false).use { h ->
+            val resident = AndroidResident { h }
+            runBlocking {
+                val pending = Json.decodeFromJsonElement<BrowserProfiles>(resident.browserCall("profile_cleanup"))
+                assertEquals("example.org", pending.clearing?.site)
+                assertTrue(pending.grants.isEmpty())
+                val old = resident.browserCall("retired_profiles") {
+                    putJsonArray("names") { add(original); add(pending.profile); add("other") }
+                }
+                assertEquals(buildJsonArray { add(original) }, old)
+            }
+        }
+    }
+
     // Without WebView, losing the ability to revoke would give a friend access
     // when it returns. Revocation must not sign out the owner or affect a peer.
     @Test fun revokeOneFriendWithoutWebViewAndKeepTheOtherAfterReopening() {

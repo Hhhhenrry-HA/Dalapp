@@ -40,8 +40,9 @@ internal fun profileSupport() = WebView.getCurrentWebViewPackage() != null &&
 // The WebView provider owns the partitions. Only Rust knows which shared
 // login is current; a cancelled or failed enumeration leaves the data intact.
 internal suspend fun AndroidResident.removeRetiredProfiles() {
-    if (!profileSupport()) return
-    val login = browserSettings()
+    val pending = browserCall("profile_cleanup")
+    if (pending == JsonNull || !profileSupport()) return
+    val login = Json.decodeFromJsonElement<BrowserProfiles>(pending)
     if (login.clearing != null) finishSiteClear(login)
     val names = ProfileStore.getInstance().getAllProfileNames()
     if (names.isEmpty()) return

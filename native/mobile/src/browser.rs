@@ -302,8 +302,12 @@ impl Browser {
                 .collect();
             return Ok(json!(retired));
         }
-        if op == "settings" {
-            return Ok(json!(desk.login.as_ref().ok_or(Code::Storage)?));
+        if matches!(op, "settings" | "profile_cleanup") {
+            let login = desk.login.as_ref().ok_or(Code::Storage)?;
+            if op == "profile_cleanup" && login.revision == 0 && login.clearing.is_none() {
+                return Ok(Value::Null);
+            }
+            return Ok(json!(login));
         }
         if op == "site_scope" {
             let input = request["input"].as_str().ok_or(Code::Invalid)?;
@@ -494,7 +498,10 @@ impl Browser {
                 return Ok(Value::Null);
             }
             let Desk {
-                pending, profiles, ..
+                pending,
+                profiles,
+                login,
+                ..
             } = &mut *desk;
             let next = &mut pending[i];
             if next.payload["rememberable"] == true {
@@ -514,6 +521,15 @@ impl Browser {
                 && next.payload["shared"] != true
             {
                 let name = profiles.for_page(env, &next.payload)?;
+                // A temporary partition can outlive a crash even if the owner
+                // never saved a login. Commit the initial empty settings before
+                // Android can create it, without recording the site or task.
+                let current = login.as_mut().ok_or(Code::Storage)?;
+                if current.revision == 0 {
+                    let mut initial = current.clone();
+                    initial.persist(env, vault)?;
+                    *current = initial;
+                }
                 next.payload["profile"] = json!(name);
             }
             next.claimed = true;

@@ -151,6 +151,24 @@ def compile_status(package):
     return sorted(set(re.findall(r"\[status=([\w-]+)]\s+\[reason=([\w-]+)]", data)))
 
 
+def measure_home(packages, result, navigation):
+    samples = result["home"] = {package: [] for package in packages}
+    for turn in range(6):
+        order = packages if turn % 2 == 0 else reversed(packages)
+        for package in order:
+            shell("am", "force-stop", package)
+            output = shell("am", "instrument", "-w", "-e", "app", package,
+                           "-e", "action", navigation["drawer_new"], "-e", "item", navigation["home_new_friend"],
+                           "dev.dalapp.measure/.HomeProbe")
+            point = {name: int(ms) for name, ms in re.findall(
+                r"INSTRUMENTATION_RESULT: (launch_ms|ready_ms|menu_ms)=(\d+)", output)}
+            require("INSTRUMENTATION_CODE: -1" in output and len(point) == 3
+                    and 0 < point["launch_ms"] <= point["ready_ms"] <= point["menu_ms"],
+                    f"home interaction failed: {package} / {output[-1500:]}")
+            samples[package].append(point)
+            shell("am", "force-stop", package)
+
+
 def diagnose(packages, result):
     navigation = labels()
     for mode in ("installed", "precompiled"):
@@ -168,6 +186,8 @@ def diagnose(packages, result):
                 cold["offset_ms"] = startup_events(package, process(package))
                 samples[package]["cold"].append(cold)
                 shell("am", "force-stop", package)
+        if mode == "installed":
+            measure_home(packages, result, navigation)
 
 
 def exercise(package, report):
@@ -326,6 +346,7 @@ def accept():
         finally:
             (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     try:
+        adb("install", "-t", str(root / "observer.apk"), timeout=90)
         diagnose((previous_package, candidate_package), result)
     finally:
         (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

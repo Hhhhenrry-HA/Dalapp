@@ -1,6 +1,7 @@
 package com.henry.dalapp.mobile
 
 import androidx.compose.ui.semantics.*
+import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.R
 import com.henry.dalapp.network.BrowserProfiles
 import com.henry.dalapp.network.SiteGrant
@@ -11,11 +12,15 @@ import com.henry.dalapp.session.UiMessages
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
+import okhttp3.OkHttp
 import org.junit.Assert.*
 import org.junit.Test
 
 internal class BrowserJourneyTest : OriginalScreenJourney() {
     @Test fun coldSweepKeepsOnlyTheCurrentLoginAndResumesTheConfirmedClear() {
+        // Robolectric needs an application context for OkHttp's Android
+        // public-suffix asset, used by the real JNI site-clear path.
+        OkHttp.initialize(ApplicationProvider.getApplicationContext())
         val original = home(true).use { h ->
             val resident = AndroidResident { h }
             runBlocking {

@@ -188,7 +188,7 @@ struct Entry {
     path: String,
     key: String,
     directory: bool,
-    size: u64,
+    size: u32,
 }
 
 impl Entry {
@@ -276,7 +276,7 @@ impl Tree {
         let mut entries = Vec::new();
         let mut truncated = false;
         let rows = stmt.query_map(
-            params![self.space.project, parent.path, SCAN + 1],
+            params![self.space.project, parent.path, (SCAN + 1) as i64],
             Entry::row,
         )?;
         for (n, row) in rows.enumerate() {
@@ -297,7 +297,7 @@ impl Tree {
         if entry.directory {
             return Err(Error::Missing);
         }
-        if offset >= entry.size || size == 0 {
+        if offset >= u64::from(entry.size) || size == 0 {
             return Ok(vec![]);
         }
         let bytes: Vec<u8> = db.query_row(
@@ -305,8 +305,8 @@ impl Tree {
             params![
                 self.space.project,
                 entry.key,
-                offset + 1,
-                size.min(crate::CHUNK_BYTES)
+                (offset + 1) as i64,
+                size.min(crate::CHUNK_BYTES) as i64
             ],
             |r| r.get(0),
         )?;

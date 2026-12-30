@@ -324,7 +324,7 @@ impl Resources<'_> {
             })
             .collect();
         let has = |kind| available.iter().any(|p| p.item.kind == kind && p.write);
-        let ids = |kind, write| json!({"oneOf":available.iter().filter(|p|p.item.kind==kind && (!write || p.write)).map(|p|json!({"const":p.item.id,"title":p.item.name})).collect::<Vec<_>>()});
+        let ids = |kind, write: bool| json!({"oneOf":available.iter().filter(|p|p.item.kind==kind && (!write || p.write)).map(|p|json!({"const":p.item.id,"title":p.item.name})).collect::<Vec<_>>()});
         // Personal requests get the project ids, scopes and write flags once
         // in their system directory. Media-only channels have no file_list,
         // so keep their writable choices on the destination itself. Every

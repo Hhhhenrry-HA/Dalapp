@@ -507,7 +507,10 @@ impl Home {
         let state = self.state()?;
         Grant::owner(&state.db, owner)?;
         self.check_target(&state.db, target)?;
-        let start = offset.checked_add(1).ok_or(Error::Invalid)?;
+        let start = i64::try_from(offset)
+            .ok()
+            .and_then(|value| value.checked_add(1))
+            .ok_or(Error::Invalid)?;
         let db = &state.db;
         let run: i64 = db
             .prepare_cached(
@@ -517,12 +520,7 @@ impl Home {
              AND length(f.bytes)>=?4-1",
             )?
             .query_row(
-                params![
-                    id,
-                    target.assistant,
-                    thread,
-                    i64::try_from(start).map_err(|_| Error::Invalid)?
-                ],
+                params![id, target.assistant, thread, start],
                 |r| r.get(0),
             )
             .optional()?

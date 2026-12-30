@@ -78,7 +78,7 @@ pub(crate) fn at_post(db: &Connection, post: i64) -> Result<Vec<Value>> {
             Ok(public_entry(
                 &r.get::<_, String>(0)?,
                 &r.get::<_, String>(1)?,
-                r.get(2)?,
+                r.get::<_, u32>(2)? as usize,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?)

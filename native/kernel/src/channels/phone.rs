@@ -104,13 +104,13 @@ impl Home {
         who: &str,
     ) -> Result<crate::chat::Seen> {
         let compaction = Some(crate::chat::preference(state.device(self)?)?);
-        let (policy, _, history) = crate::chat::conditions(&state.db, who)?;
+        let (policy, _, history_rev) = crate::chat::conditions(&state.db, who)?;
         let selection = crate::chat::selection(&state.db, who)?
             .ok_or(Error::Missing)?
             .revision;
         Ok(crate::chat::Seen {
             policy,
-            history,
+            history: history_rev,
             selection,
             compaction,
         })

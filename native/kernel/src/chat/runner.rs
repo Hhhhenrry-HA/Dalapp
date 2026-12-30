@@ -1237,10 +1237,8 @@ impl Step<'_> {
                     .iter()
                     .zip(readers)
                     .zip(&ops)
-                    .map(|((call, view), op)| {
-                        scope.spawn(move || {
-                            read_tool(home,active,view,call,op,delays)
-                        })
+                    .map(|((call, &view), op)| {
+                        scope.spawn(move || read_tool(home, active, view, call, op, delays))
                     })
                     .collect();
                 workers

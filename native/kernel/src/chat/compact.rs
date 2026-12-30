@@ -116,7 +116,6 @@ pub(crate) fn threshold(main: &Preset, percent: i32) -> Option<usize> {
 use super::{ChatModel, context, effects, runner::Active};
 use crate::{Credential, Grant, Home, Phase, Target, work};
 use rusqlite::OptionalExtension;
-use serde_json::Value;
 
 pub(crate) fn preference(db: &Connection) -> Result<CompactionChoice> {
     Ok(db

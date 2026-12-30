@@ -88,3 +88,8 @@ $flags = @('--offline','--no-daemon','--no-build-cache','--no-configuration-cach
 | 取回旧成品 | 工作区同名替换后拒绝取件 | [按版本交付](../../native/README.md#windows-离线工作区检查)可重取获准旧版，撤回不删原稿 | 断传后换端、撤权与改名替换，逐字节对照 |
 
 [历史长聊测量](../../native/mobile/EVIDENCE.md#历史规模与原页接合)和[旧读取路径](../../native/mobile/EVIDENCE.md#私聊追加对照)的样本、观察位置不同。新[联合候选](../../native/mobile/EVIDENCE.md#联合候选的证据边界)单列内核耗时、建样后库大小、进程工作集和含建样的峰值。正式产品的冷暖首屏、首反馈、停止、追平、常驻及峰值内存、磁盘增量均待按[同设备同样本口径](#测量口径与未测项)复验。构建用时、单次内核耗时不参与产品速度比较。
+
+### 第七批首轮云端对照
+
+- [`faf95f7` 的 Windows 候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52797357048/artifacts/18261261448)完成实际打包。原 MSI 11,137,024 字节（解开外层 ZIP 后），SHA-256 `4cb5f4b3da1573a3d84369149343a71b71fd843538661934f02737a11731e87b`。较旧正式 MSI 减少 84.79%。旧包内置 JRE，候选依赖系统 WebView2，安装后占用和升级另验。
+- [私聊、混合工作原始记录](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52797357048/artifacts/18259869009)：云端 Windows x64 各 3,000 个事件；库文件分别为 70,459,392 / 45,080,576 字节，内核重开单次为 9.95 / 10.26 毫秒，含建样进程峰值为 15,278,080 / 17,027,072 字节。仅记该提交的独立工作区测量；同轮 Linux ARM64 失败，整轮未通过。

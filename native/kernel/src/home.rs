@@ -13,8 +13,14 @@ pub(crate) const SCHEMA: i64 = 22;
 pub(crate) const DB: &str = "home.sqlite";
 
 pub(crate) fn interrupt_runs(db: &Connection) -> Result<()> {
-    db.execute("UPDATE chat_memory_progress SET dispatch='unknown' WHERE dispatch='sent'",[])?;
-    db.execute("UPDATE request_log SET memory_outcome='unknown' WHERE memory_outcome='sent'",[])?;
+    db.execute(
+        "UPDATE chat_memory_progress SET dispatch='unknown' WHERE dispatch='sent'",
+        [],
+    )?;
+    db.execute(
+        "UPDATE request_log SET memory_outcome='unknown' WHERE memory_outcome='sent'",
+        [],
+    )?;
     crate::resources::recover_operations(db)?;
     db.execute(
         "UPDATE runs SET phase=?,object=NULL WHERE phase IN (?,?,?,?)",
@@ -37,7 +43,12 @@ pub(crate) fn interrupt_runs(db: &Connection) -> Result<()> {
         AND EXISTS(SELECT 1 FROM chat_turns WHERE run=runs.id)
         AND NOT EXISTS(SELECT 1 FROM chat_operations WHERE run=runs.id AND outcome='unknown'
                        AND NOT(kind='summary' AND id GLOB ? || '*'))",
-        params![Phase::Interrupted, Phase::Requesting, Phase::Stopping, crate::chat::OPTIONAL_SUMMARY],
+        params![
+            Phase::Interrupted,
+            Phase::Requesting,
+            Phase::Stopping,
+            crate::chat::OPTIONAL_SUMMARY
+        ],
     )?;
     db.execute(
         "UPDATE runs SET phase=? WHERE phase IN (?,?)",
@@ -78,7 +89,7 @@ pub(crate) struct Inner {
     pub compression: crate::chat::CompactionGuard,
     pub last_finished: HashMap<String, i64>,
     // A sweep may restart at the first record without losing any history.
-    pub large_after:i64,
+    pub large_after: i64,
     // The owner reads progress through a separate request from the command
     // worker. Neither the output window nor a review survives a restart.
     pub command_tails: HashMap<String, crate::resources::CommandTail>,
@@ -88,11 +99,27 @@ pub struct Home {
     pub(crate) root: PathBuf,
     pub(crate) id: String,
     inner: Mutex<Inner>,
-    // Released after the connection, including when the process is killed.
-    _writer: File,
+    // Field order matters: release only after both databases are closed.
+    _writer: WriterLock,
 }
 
-fn lock(root: &Path, new: bool) -> Result<File> {
+struct WriterLock {
+    _file: File,
+}
+
+#[cfg(unix)]
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // flock belongs to the open file description. A concurrent child
+        // between fork and exec can still hold a duplicate after our close.
+        // Explicitly surrender the lock before the File itself is closed.
+        if let Err(error) = self._file.unlock() {
+            eprintln!("writer unlock: {error}");
+        }
+    }
+}
+
+fn lock(root: &Path, new: bool) -> Result<WriterLock> {
     let writer = OpenOptions::new()
         .create_new(new)
         .read(true)
@@ -102,7 +129,7 @@ fn lock(root: &Path, new: bool) -> Result<File> {
         TryLockError::WouldBlock => Error::Locked,
         TryLockError::Error(e) => Error::Io(e),
     })?;
-    Ok(writer)
+    Ok(WriterLock { _file: writer })
 }
 
 pub(crate) fn install_schema(db: &Connection) -> Result<()> {
@@ -131,7 +158,7 @@ impl Home {
         self.inner.lock().map_err(|_| Error::Poisoned)
     }
 
-    fn assemble(root: PathBuf, id: String, writer: File, db: Connection) -> Self {
+    fn assemble(root: PathBuf, id: String, writer: WriterLock, db: Connection) -> Self {
         Self {
             root,
             id,
@@ -144,7 +171,7 @@ impl Home {
                 over_budget: HashMap::new(),
                 compression: Default::default(),
                 last_finished: HashMap::new(),
-                large_after:0,
+                large_after: 0,
                 command_tails: HashMap::new(),
             }),
         }
@@ -304,4 +331,24 @@ impl Home {
             assistant,
         })
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_child_handle_cannot_extend_the_previous_writer_lifetime() -> Result<()> {
+    let root = std::env::current_exe()?
+        .parent()
+        .ok_or(Error::Missing)?
+        .join(format!("dalapp-writer-{}", unique()?));
+    let key = Credential::issue()?;
+    let original = Home::create(&root, &key)?;
+    // dup and fork both retain the same open file description.
+    let inherited = original._writer._file.try_clone()?;
+    assert!(matches!(Home::open(&root, &key), Err(Error::Locked)));
+    drop(original);
+    let next = Home::open(&root, &key)?;
+    drop(inherited);
+    assert!(matches!(Home::open(&root, &key), Err(Error::Locked)));
+    drop(next);
+    clean_sample(&root)
 }

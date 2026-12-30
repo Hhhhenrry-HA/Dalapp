@@ -164,6 +164,70 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  android-pair:
+    if: inputs.target == 'joint-candidate'
+    needs: android-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/candidate
+      - name: Fetch the pinned old signed APK for comparison
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.0.37 --pattern dalapp-v0.0.37.apk --repo "$GITHUB_REPOSITORY" --output "$RUNNER_TEMP/previous.apk"
+          pin=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.0.37" --jq '.assets[] | select(.name == "dalapp-v0.0.37.apk") | .digest')
+          [[ "$pin" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "PREVIOUS_SHA=${pin#sha256:}" >> "$GITHUB_ENV"
+      - name: Prepare disposable Android x64 and sign a private copy for this VM
+        run: |
+          tools=$(jq -er .BuildTools gradle/android-targets.json)
+          image="system-images;android-35;default;x86_64"
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$sdk/sdkmanager" --install "build-tools;$tools" "platform-tools" "emulator" "$image"
+          echo no | "$sdk/avdmanager" create avd --name dalapp-check -k "$image" --device pixel_6
+          keytool -genkeypair -alias ephemeral -keyalg RSA -keystore "$RUNNER_TEMP/guest.p12" -storepass isolated -keypass isolated -dname CN=Disposable -validity 1
+          signer="$ANDROID_HOME/build-tools/$tools/apksigner"
+          "$signer" verify "$RUNNER_TEMP/previous.apk"
+          "$signer" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$RUNNER_TEMP/isolated.apk" "$RUNNER_TEMP"/candidate/*.apk
+          "$signer" verify "$RUNNER_TEMP/isolated.apk"
+      - name: Compare actual cold starts and foreground resumes offline
+        env:
+          DALAPP_VERIFY_TARGET: ${{ inputs.target }}
+          DALAPP_MOBILE_REPORT: ${{ needs.android-candidate.outputs.report }}
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          if [[ ! -w /dev/kvm ]]; then
+            sudo -n chgrp "$(id -gn)" /dev/kvm
+            sudo -n chmod g+rw /dev/kvm
+          fi
+          "$ANDROID_HOME/emulator/emulator" -avd dalapp-check -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader_indirect -accel on > "$RUNNER_TEMP/guest.log" 2>&1 &
+          guest=$!
+          trap 'if kill -0 "$guest" 2>/dev/null; then adb -s emulator-5554 logcat -b crash -d -t 60 > "$RUNNER_TEMP/crashes.log" || true; kill "$guest" || true; fi' EXIT
+          python3 -I -B tools/cutover/android_pair.py
+      - name: Keep guest diagnostics on failure
+        if: failure()
+        run: |
+          tail -n 45 "$RUNNER_TEMP/guest.log" || true
+          tail -n 60 "$RUNNER_TEMP/crashes.log" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-pair-${{ github.sha }}
+          path: ${{ runner.temp }}/android-pair.json
+          if-no-files-found: error
+          retention-days: 7
+
   joint:
     if: inputs.target == 'joint-candidate'
     needs: [linux-host, windows-candidate, native-offline, android-candidate]

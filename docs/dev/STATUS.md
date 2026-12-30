@@ -6,6 +6,8 @@
 
 ### 第七批第一步：切换前验收与修复
 
+- [首轮联合候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52797357048/job/163425816645)的 Linux ARM64 离线恢复在重新取得写锁时返回 `Locked`。修复并发启动子进程暂留同一锁句柄导致的关库重开竞态：全部连接关闭后主动解锁，仍有写者立即拒绝。保留原始失败场景，另固定旧句柄晚关的时序。
+
 - **联合候选，已授权提交与云端验收。** 基于 `verify/linux-host-20261230` 的 `0e90de7`，按[两步决定](DECISIONS.md#311-第七批分两步交付2026-12-30)施工。[第六批联合供包已通过](../../native/mobile/EVIDENCE.md#联合候选的证据边界)；[Windows x64](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52784519628) 的宿主构建通过，Tauri 窗口编译在 `main.rs:108` 报 E0277。本轮改为先构造 I/O 错误再返回，待复验 MSI。
 - **接通与修复。** [按家导出、备份与隔离恢复](ARCHITECTURE.md#数据与升级)，手机增加单独确认的可读副本、保存后回读和防误发，Linux / Windows 增加[所有者入口和旧包盘点说明](../../native/distribution/README.md#离线导出与恢复演练)。[新旧对照](P0_BASELINE.md#第七批切换前对照)定位安卓包体退步，调整安装时解压的原生库打包方式，待新包取证。
 - **安卓口径。** [七项原入口](ANDROID_END_STATE.md)的 Agent 循环、模型请求与流、上下文压缩、私聊历史、工具与审批、群聊、定时任务沿用第六批[主机原页、落盘与重开记录及成品核验](../../native/mobile/EVIDENCE.md#联合候选的证据边界)。本轮未新增完成项、未删正式旧业务；新候选的两张依赖图、DEX、设备现场待验。保留正式应用、Swing、旧服务端及真实设备原件。

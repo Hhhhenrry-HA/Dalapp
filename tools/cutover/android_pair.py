@@ -163,6 +163,20 @@ def install_diagnostics(package):
     return sorted(flags)
 
 
+def install(apk, package, *, observer=False):
+    # The private CI copy has a v4 sidecar; a single downloaded release APK doesn't.
+    # Force full installs for both measured apps. The observer uses the auto path.
+    options = ("-t",) if observer else ("--no-incremental", "-g")
+    started = time.monotonic_ns()
+    output = adb("install", *options, str(apk), timeout=150)
+    return {
+        "install_ms": (time.monotonic_ns() - started) // 1_000_000,
+        "v4_sidecar": Path(str(apk) + ".idsig").is_file(),
+        "installer": [line for line in output.splitlines() if line.startswith("Performing ")],
+        "art_at_install": compile_status(package),
+    }
+
+
 def measure_home(packages, samples, navigation):
     for turn in range(6):
         order = packages if turn % 2 == 0 else reversed(packages)
@@ -357,18 +371,15 @@ def accept():
         report = {"sha256": digest(source), "bytes": source.stat().st_size, "samples": []}
         result["packages"][package] = report
         try:
-            started = time.monotonic_ns()
-            adb("install", "-g", str(apk), timeout=150)
-            report["install_ms"] = (time.monotonic_ns() - started) // 1_000_000
+            report.update(install(apk, package))
             report["install_flags"] = install_diagnostics(package)
             report["free_data_kib"] = int(shell("df", "-k", "/data").splitlines()[-1].split()[3])
-            report["art_at_install"] = compile_status(package)
             exercise(package, report)
             report["reopened"] = True
         finally:
             (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     try:
-        adb("install", "-t", str(root / "observer.apk"), timeout=90)
+        result["observer"] = install(root / "observer.apk", "dev.dalapp.measure", observer=True)
         diagnose((previous_package, candidate_package), result)
     finally:
         (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

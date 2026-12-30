@@ -56,6 +56,73 @@ pub enum Access {
 pub struct ProjectPermission {
     pub item: Item,
     pub access: Access,
+    pub epoch: i64,
+}
+
+/// A task retains the owner's exact choice even if the project is later
+/// removed. Names are for the execution log, never for routing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSpace {
+    id: String,
+    name: String,
+    revision: i64,
+    epoch: i64,
+    access: Access,
+    shared: bool,
+}
+
+impl From<ProjectPermission> for TaskSpace {
+    fn from(p: ProjectPermission) -> Self {
+        Self {
+            id: p.item.id,
+            name: p.item.name,
+            revision: p.item.revision,
+            epoch: p.epoch,
+            access: p.access,
+            shared: p.item.owner.is_none(),
+        }
+    }
+}
+
+impl TaskSpace {
+    pub(crate) fn for_schedule(db: &Connection, target: &Target) -> Result<Option<Self>> {
+        let spaces = projects(db, target)?
+            .into_iter()
+            .map(Self::from)
+            .collect::<Vec<_>>();
+        if spaces.is_empty() {
+            return Ok(None);
+        }
+        Self::personal(&spaces)
+            .cloned()
+            .map(Some)
+            .ok_or(Error::Denied)
+    }
+
+    pub fn personal(spaces: &[Self]) -> Option<&Self> {
+        let mut own = spaces.iter().filter(|space| !space.shared);
+        let first = own.next()?;
+        own.next().is_none().then_some(first)
+    }
+
+    pub(crate) fn current(&self, db: &Connection, target: &Target) -> Result<bool> {
+        let grant = match project(db, target, &self.id) {
+            Ok(p) => p,
+            Err(Error::Denied) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        Ok(grant.epoch == self.epoch
+            && grant.item.revision == self.revision
+            && grant.item.name == self.name
+            && grant.item.owner.is_none() == self.shared
+            && self.access
+                == if grant.write {
+                    Access::Write
+                } else {
+                    Access::Read
+                })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -103,11 +170,16 @@ pub(super) fn by_id(db: &Connection, id: &str) -> Result<Item> {
 }
 
 pub(super) fn validate(kind: Kind, name: &str, body: &str) -> Result<()> {
-    if name.trim().is_empty() || name.len() > 160 || name.chars().any(char::is_control) {
+    // SSH reviews must show the complete user@host:port destination.
+    let max_name = if matches!(kind, Kind::Memory | Kind::Command) { 512 } else { 160 };
+    if name.trim().is_empty() || name.len() > max_name || name.chars().any(char::is_control) {
         return Err(Error::Invalid);
     }
     let valid = match kind {
-        Kind::Memory | Kind::Skill => !body.trim().is_empty() && body.len() <= 65536,
+        Kind::Memory => !body.contains('\0') && body.len() <= 256 * 1024,
+        Kind::Skill => {
+            !body.trim().is_empty() && body.len() <= super::MAX_SKILL_BYTES && !body.contains('\0')
+        }
         Kind::Project => body.is_empty(),
         _ => {
             !body.is_empty()
@@ -119,6 +191,31 @@ pub(super) fn validate(kind: Kind, name: &str, body: &str) -> Result<()> {
     };
     if !valid {
         return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+pub(crate) fn join_library(db: &Connection, assistant: &str) -> Result<()> {
+    let mut items = db.prepare("SELECT id FROM res_items WHERE share_new=1")?;
+    for id in items.query_map([], |row| row.get::<_, String>(0))? {
+        set_grant(db, assistant, &id?, Access::Write)?;
+    }
+    Ok(())
+}
+
+pub(super) fn share_library(db: &Connection, item: &str, enabled: bool) -> Result<()> {
+    db.execute(
+        "UPDATE res_items SET share_new=? WHERE id=?",
+        params![enabled, item],
+    )?;
+    let mut people = db.prepare("SELECT id FROM active_contacts")?;
+    for assistant in people.query_map([], |row| row.get::<_, String>(0))? {
+        set_grant(
+            db,
+            &assistant?,
+            item,
+            if enabled { Access::Write } else { Access::None },
+        )?;
     }
     Ok(())
 }
@@ -142,16 +239,26 @@ pub(super) fn insert(
     name: &str,
     body: &str,
 ) -> Result<Item> {
+    insert_with_id(db, &unique()?, kind, owner, name, body)
+}
+
+pub(super) fn insert_with_id(
+    db: &Connection,
+    id: &str,
+    kind: Kind,
+    owner: Option<&str>,
+    name: &str,
+    body: &str,
+) -> Result<Item> {
     validate(kind, name, body)?;
-    let id = unique()?;
     db.execute(
         "INSERT INTO res_items(id,kind,owner,name,body,revision) VALUES (?,?,?,?,?,1)",
         params![id, kind.as_str(), owner, name, body],
     )?;
     if let Some(assistant) = owner {
-        set_grant(db, assistant, &id, Access::Write)?;
+        set_grant(db, assistant, id, Access::Write)?;
     }
-    by_id(db, &id)
+    by_id(db, id)
 }
 
 /// A released file is owned by its original receipt. Remove that record first.
@@ -202,6 +309,11 @@ pub(super) fn update(
 }
 
 fn grant_item(db: &Connection, target: &Target, item: &Item, access: Access) -> Result<i64> {
+    if item.kind==Kind::Skill && access!=Access::None && db.prepare(
+        "SELECT 1 FROM res_items i JOIN res_skills s ON s.item=i.id WHERE i.id=? AND i.share_new=0"
+    )?.exists([&item.id])? {
+        return Err(Error::Denied);
+    }
     if item
         .owner
         .as_ref()
@@ -227,23 +339,59 @@ pub struct ServiceEdit<'a> {
 }
 
 impl Resources<'_> {
+    /// The settings editor shows the same grants that dispatch will use.
+    pub fn service_grants(&self, id: &str) -> Result<Vec<String>> {
+        let state = self.home.state()?;
+        Grant::owner(&state.db, self.owner)?;
+        if !by_id(&state.db, id)?.kind.service() {
+            return Err(Error::Invalid);
+        }
+        let mut query = state.db.prepare(
+            "SELECT assistant FROM res_grants WHERE item=? AND access>0 ORDER BY assistant",
+        )?;
+        Ok(query
+            .query_map([id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn configure_service<T>(
         &self,
         edit: ServiceEdit<'_>,
         stage: impl FnOnce(&Item) -> Result<T>,
     ) -> Result<T> {
-        if !edit.kind.service() {
-            return Err(Error::Invalid);
-        }
+        self.configure_services(&[edit], |items| stage(&items[0]))
+    }
+
+    /// Switching providers replaces the old and new registrations in one
+    /// transaction. Only inactive vault slots may be written during staging.
+    pub fn configure_services<T>(
+        &self,
+        edits: &[ServiceEdit<'_>],
+        stage: impl FnOnce(&[Item]) -> Result<T>,
+    ) -> Result<T> {
         let mut state = self.home.state()?;
         let tx = state.db.transaction()?;
         Grant::owner(&tx, self.owner)?;
+        let mut seen = HashSet::new();
+        let mut items = Vec::with_capacity(edits.len());
+        for edit in edits {
+            if !edit.kind.service() || edit.previous.is_some_and(|(id, _)| !seen.insert(id)) {
+                return Err(Error::Invalid);
+            }
+            items.push(self.edit_service(&tx, edit)?);
+        }
+        let result = stage(&items)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn edit_service(&self, tx: &Connection, edit: &ServiceEdit<'_>) -> Result<Item> {
         if let Some(target) = edit.private {
-            self.home.check_target(&tx, target)?;
+            self.home.check_target(tx, target)?;
         }
         let private = edit.private.map(|t| t.assistant.as_str());
         let item = if let Some((id, revision)) = edit.previous {
-            let current = by_id(&tx, id)?;
+            let current = by_id(tx, id)?;
             if current.kind != edit.kind {
                 return Err(Error::Invalid);
             }
@@ -252,22 +400,35 @@ impl Resources<'_> {
             }
             let next = revision.checked_add(1).ok_or(Error::Invalid)?;
             update(
-                &tx,
+                tx,
                 &current,
                 revision,
                 edit.name,
                 &format!("{}_r{next}", edit.body),
             )?
         } else {
-            insert(&tx, edit.kind, private, edit.name, edit.body)?
+            insert(tx, edit.kind, private, edit.name, edit.body)?
         };
-        for target in edit.grants {
-            self.home.check_target(&tx, target)?;
-            grant_item(&tx, target, &item, Access::Write)?;
+        // An edit supplies the complete selection. Keep the epochs of unchanged
+        // grants; a removed grant must immediately invalidate outstanding work.
+        let selected: HashSet<_> = edit.grants.iter().map(|t| t.assistant.as_str()).collect();
+        if edit.previous.is_some() {
+            let mut query =
+                tx.prepare("SELECT assistant FROM res_grants WHERE item=? AND access>0")?;
+            let granted = query
+                .query_map([&item.id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in granted {
+                if !selected.contains(id.as_str()) && item.owner.as_ref() != Some(&id) {
+                    set_grant(tx, &id, &item.id, Access::None)?;
+                }
+            }
         }
-        let result = stage(&item)?;
-        tx.commit()?;
-        Ok(result)
+        for target in edit.grants {
+            self.home.check_target(tx, target)?;
+            grant_item(tx, target, &item, Access::Write)?;
+        }
+        Ok(item)
     }
 
     /// A local Office engine is a switch for this assistant, not another
@@ -390,22 +551,27 @@ impl Resources<'_> {
         let state = self.home.state()?;
         let db = &state.db;
         self.authorize(db, target)?;
-        let mut stmt = db.prepare(&format!(
-            "{AUTHORIZED} AND i.kind='project' ORDER BY i.name, i.id"
-        ))?;
-        let mut out = Vec::new();
-        for row in stmt.query_map(
-            params![target.assistant, Option::<i64>::None],
-            decode_permit,
-        )? {
-            let p = row?;
-            out.push(ProjectPermission {
-                item: p.item,
-                access: if p.write { Access::Write } else { Access::Read },
-            });
-        }
-        Ok(out)
+        projects(db, target)
     }
+}
+
+pub(super) fn projects(db: &Connection, target: &Target) -> Result<Vec<ProjectPermission>> {
+    let mut stmt = db.prepare(&format!(
+        "{AUTHORIZED} AND i.kind='project' ORDER BY i.name, i.id"
+    ))?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(
+        params![target.assistant, Option::<i64>::None],
+        decode_permit,
+    )? {
+        let p = row?;
+        out.push(ProjectPermission {
+            item: p.item,
+            epoch: p.epoch,
+            access: if p.write { Access::Write } else { Access::Read },
+        });
+    }
+    Ok(out)
 }
 
 fn decode_permit(row: &Row<'_>) -> rusqlite::Result<Permit> {
@@ -419,7 +585,19 @@ fn decode_permit(row: &Row<'_>) -> rusqlite::Result<Permit> {
 const AUTHORIZED: &str = "SELECT i.id,i.kind,i.owner,i.name,i.body,i.revision,g.epoch,g.access
     FROM res_items i JOIN res_grants g ON i.id=g.item
     WHERE g.assistant=?1 AND (i.owner IS NULL OR i.owner=?1) AND g.access>0
-    AND (?2 IS NULL OR g.after_run<?2)";
+    AND (?2 IS NULL OR (g.after_run<?2 AND (i.kind!='project' OR NOT EXISTS(
+        SELECT 1 FROM ch_occurrences o WHERE o.run=?2
+        AND (json_extract(o.workspace,'$.id') IS NOT i.id
+          OR json_extract(o.workspace,'$.epoch') IS NOT g.epoch
+          OR json_extract(o.workspace,'$.revision') IS NOT i.revision)))))";
+
+pub(super) fn memory_permit(db: &Connection, target: &Target, id: &str) -> Result<Permit> {
+    db.query_row(
+        &format!("{AUTHORIZED} AND i.id=?3 AND i.kind='memory'"),
+        params![target.assistant, Option::<i64>::None, id],
+        decode_permit,
+    ).optional()?.ok_or(Error::Denied)
+}
 
 /// Current owner view, not authority for any already-admitted model run.
 pub(super) fn project(db: &Connection, target: &Target, id: &str) -> Result<Permit> {
@@ -484,10 +662,12 @@ pub(crate) fn authority(db: &Connection, assistant: &str, run: i64) -> Result<i6
     // An entry this run deleted after approval removed exactly one admitted grant;
     // count it so that only an outside revocation changes the stamp.
     db.query_row(
-        "SELECT count(*)+(SELECT count(*) FROM res_actions WHERE run=?2 AND state='done'
+        &format!(
+            "SELECT count(*)+(SELECT count(*) FROM res_actions WHERE run=?2 AND state='done'
             AND tool IN ('memory_delete','skill_delete'))
-         FROM res_grants WHERE assistant=?1 AND after_run<?2 AND access>0
-         HAVING NOT EXISTS(SELECT 1 FROM res_routes WHERE run=?2 AND active=0)",
+         FROM ({AUTHORIZED})
+         HAVING NOT EXISTS(SELECT 1 FROM res_routes WHERE run=?2 AND active=0)"
+        ),
         params![assistant, run],
         |r| r.get(0),
     )
@@ -495,7 +675,11 @@ pub(crate) fn authority(db: &Connection, assistant: &str, run: i64) -> Result<i6
     .ok_or(Error::Stale)
 }
 
-pub(super) fn mcp_servers(db: &Connection, target: &Target, run: i64) -> Result<Vec<Permit>> {
+pub(super) fn mcp_servers(
+    db: &Connection,
+    target: &Target,
+    run: Option<i64>,
+) -> Result<Vec<Permit>> {
     let mut stmt = db.prepare(&format!(
         "{AUTHORIZED} AND i.kind='mcp' AND g.access=?3 ORDER BY i.id"
     ))?;
@@ -510,18 +694,23 @@ pub(super) fn mcp_servers(db: &Connection, target: &Target, run: i64) -> Result<
 pub(super) fn inventory(
     db: &Connection,
     target: &Target,
-    run: i64,
+    run: Option<i64>,
 ) -> Result<(HashSet<Kind>, Vec<Permit>)> {
-    let mut stmt = db.prepare(&format!("{AUTHORIZED} AND i.kind!='mcp' ORDER BY i.id"))?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT id,kind,owner,name,
+        CASE WHEN kind IN ('memory','skill') THEN '' ELSE body END,revision,epoch,access
+        FROM ({AUTHORIZED} AND i.kind!='mcp') ORDER BY id"
+    ))?;
     let mut kinds = HashSet::new();
+    let mut writable = HashSet::new();
     let mut items = Vec::new();
     for row in stmt.query_map(params![target.assistant, run], decode_permit)? {
-        let mut p = row?;
+        let p = row?;
         kinds.insert(p.item.kind);
-        if !p.item.kind.service() {
-            p.item.body.clear();
-        }
-        if p.item.kind.service() || p.item.kind == Kind::Project || p.write {
+        if p.item.kind.service()
+            || p.item.kind == Kind::Project
+            || p.write && writable.insert(p.item.kind)
+        {
             items.push(p);
         }
         if items.len() > 256 {
@@ -531,46 +720,70 @@ pub(super) fn inventory(
     Ok((kinds, items))
 }
 
-/// One authorized memory, skill or project, as the model sees it in its directory.
-/// Bodies never enter the directory; the model reads them through tools.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Entry {
-    pub id: String,
-    pub kind: Kind,
-    pub name: String,
-    pub shared: bool,
-    pub writable: bool,
+/// Only explicit memory headers may accompany an entry's name in the system
+/// prompt. Never carry full bodies through the directory query.
+pub(crate) struct Entry {
+    pub(crate) kind: Kind,
+    pub(crate) line: String,
 }
 
-/// Entries admitted with this run (grants made later are not visible), sorted by
-/// kind, scope and name; `omitted` counts entries beyond `max_bytes`.
 pub(crate) fn directory(
     db: &Connection,
     assistant: &str,
-    run: i64,
+    run: Option<i64>,
     max_bytes: usize,
+    list_projects: bool,
 ) -> Result<(Vec<Entry>, usize)> {
     let mut stmt = db.prepare(&format!(
-        "{AUTHORIZED} AND i.kind IN ('memory','skill','project')
-        ORDER BY i.kind, i.owner IS NULL, i.name, i.id"
+        "SELECT id,kind,owner,name,CASE WHEN kind='memory' THEN substr(body,1,?3) ELSE '' END,revision,epoch,access,
+          s.identifier,s.description
+         FROM ({AUTHORIZED} AND (i.kind IN ('memory','skill') OR (?4 AND i.kind='project'))) LEFT JOIN res_skills s ON s.item=id
+         ORDER BY kind,owner IS NULL,name,id"
     ))?;
     let mut entries = Vec::new();
     let mut omitted = 0;
-    let mut used = 0;
-    for row in stmt.query_map(params![assistant, run], decode_permit)? {
-        let p = row?;
-        let cost = p.item.name.len() + p.item.id.len() + 48;
-        if omitted > 0 || used + cost > max_bytes {
+    let mut used = std::collections::HashMap::new();
+    for row in stmt.query_map(
+        params![assistant, run, super::memory::HEADER as i64, list_projects],
+        |row| {
+            Ok((
+                decode_permit(row)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+            ))
+        },
+    )? {
+        let (p, identifier, hint) = row?;
+        let shared = p.item.owner.is_none();
+        let mut value = serde_json::json!({
+            "kind":p.item.kind,"name":p.item.name,
+            "scope":if shared {"shared"} else {"private"},
+            "writable":p.write
+        });
+        let (description, _) = super::memory::split(&p.item.body);
+        if p.item.kind == Kind::Project {
+            // One complete project directory replaces a copy in every tool
+            // schema. Unlike memories and skills, projects have no lookup
+            // tool for undisclosed ids. inventory() bounds the catalog.
+            value["id"] = p.item.id.into();
+        }
+        if let Some(id) = identifier {
+            value["id"] = id.into();
+            value["description"] = hint.into();
+        }
+        if !description.is_empty() {
+            value["description"] = description.into();
+        }
+        let line = value.to_string();
+        let bytes = used.entry((p.item.kind, shared)).or_insert(0usize);
+        *bytes += line.len() + 1;
+        if p.item.kind != Kind::Project && *bytes > max_bytes {
             omitted += 1;
             continue;
         }
-        used += cost;
         entries.push(Entry {
-            shared: p.item.owner.is_none(),
-            id: p.item.id,
             kind: p.item.kind,
-            name: p.item.name,
-            writable: p.write,
+            line,
         });
     }
     Ok((entries, omitted))
@@ -600,75 +813,94 @@ pub(super) fn search(
     Ok(items)
 }
 
-/// Skills explicitly activated in `run` through a confirmed `skill_read` tool receipt.
-/// Assistant plain-text self-claims, failed/unconfirmed calls, or later-revoked skills
-/// are never projected as active.
+/// Bind a confirmed read to its saved tool pair. Deletion of the pair or the
+/// referenced document releases the link; prose cannot activate a skill.
+pub(crate) fn record_skill_reads(
+    db: &Connection,
+    run: i64,
+    batch: &[crate::chat::Message],
+) -> Result<()> {
+    for msg in batch {
+        let crate::chat::Message::Assistant { calls, .. } = msg else {
+            continue;
+        };
+        for call in calls.iter().filter(|c| c.name == "skill_read") {
+            if let Some((id, revision)) = batch.iter().find_map(|message| match message {
+                crate::chat::Message::Tool { id, value } if id == &call.id => {
+                    Some((value.get("id")?.as_str()?, value.get("revision")?.as_i64()?))
+                }
+                _ => None,
+            }) {
+                db.execute(
+                    "UPDATE chat_operations SET skill=?3,skill_revision=?4 WHERE run=?1 AND kind='tool' AND call_id=?2
+                     AND outcome='confirmed' AND receipt IS NOT NULL
+                     AND EXISTS(SELECT 1 FROM res_items WHERE id=?3 AND kind='skill')",
+                    params![run,call.id,id,revision],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// The latest grant must predate both the read and this request. A revoked
+// authorization, even if later restored, cannot replay instructions.
+const ACTIVE: &str = "SELECT max(o.rowid) FROM chat_operations o JOIN runs r ON r.id=o.run
+    WHERE o.skill=i.id AND r.assistant=g.assistant AND o.run>g.after_run
+    AND (r.scope=0 AND (?2 IS NULL OR (SELECT scope FROM runs WHERE id=?2)=0)
+        AND EXISTS (SELECT 1 FROM messages m WHERE m.run=r.id AND m.reply=0
+          AND m.seq>coalesce((SELECT max(through_seq) FROM chat_checkpoints INDEXED BY chat_topics
+              WHERE assistant=g.assistant AND thread IS NULL AND summary=''),0))
+        OR r.id=?2 OR r.id IN (SELECT w.run FROM ch_work w WHERE w.thread=(SELECT thread FROM ch_work WHERE run=?2)))";
+
+pub(super) fn active_ids(
+    db: &Connection,
+    assistant: &str,
+    run: Option<i64>,
+) -> Result<HashSet<String>> {
+    let mut stmt = db.prepare(&format!(
+        "SELECT i.id FROM res_items i JOIN res_grants g ON g.item=i.id
+        WHERE g.assistant=?1 AND i.kind='skill' AND (i.owner IS NULL OR i.owner=?1)
+        AND g.access>0 AND (?2 IS NULL OR g.after_run<?2) AND ({ACTIVE}) IS NOT NULL"
+    ))?;
+    Ok(stmt
+        .query_map(params![assistant, run], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 pub(crate) fn active_skills(
     db: &Connection,
     assistant: &str,
-    run: i64,
+    run: Option<i64>,
+    thread: Option<i64>,
     max_bytes: usize,
-) -> Result<Vec<Item>> {
-    use crate::chat::Message;
-    use std::collections::HashMap;
-    let batches = crate::chat::batch_messages(db, run)?;
-    let mut pending_reads: HashMap<String, String> = HashMap::new();
-    let mut unlocked: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for msg in batches {
-        match msg {
-            Message::Assistant { calls, .. } => {
-                pending_reads.clear();
-                for call in calls {
-                    if call.name == "skill_read"
-                        && let Some(id) = call.arguments.get("id").and_then(|v| v.as_str())
-                    {
-                        pending_reads.insert(call.id, id.to_owned());
-                    }
-                }
-            }
-            Message::Tool { id, value } => {
-                let Some(req_id) = pending_reads.get(&id) else {
-                    continue;
-                };
-                let confirmed = db
-                    .prepare_cached(
-                        "SELECT 1 FROM chat_operations WHERE run=? AND kind='tool' AND call_id=? AND outcome='confirmed' AND receipt IS NOT NULL",
-                    )?
-                    .exists(params![run, id])?;
-                if confirmed {
-                    let skill_id = value
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(req_id.as_str());
-                    if seen.insert(skill_id.to_owned()) {
-                        unlocked.push(skill_id.to_owned());
-                    }
-                }
-            }
-            Message::User(_) | Message::Summary(_) => pending_reads.clear(),
-            Message::Image { .. } => {}
-        }
-    }
+) -> Result<(Vec<Item>, usize)> {
+    let mut stmt = db.prepare(&format!(
+        "SELECT coalesce(s.identifier,i.id),i.kind,i.owner,i.name,
+            CASE WHEN length(cast(i.body AS BLOB))<=?3 THEN i.body ELSE '' END,
+            i.revision,({ACTIVE}) AS last_read
+        FROM res_items i JOIN res_grants g ON g.item=i.id
+        LEFT JOIN res_skills s ON s.item=i.id WHERE g.assistant=?1
+        AND i.kind='skill' AND (i.owner IS NULL OR i.owner=?1) AND g.access>0 AND (?4 IS NULL OR g.after_run<?4)
+        AND last_read IS NOT NULL ORDER BY last_read DESC"
+    ))?;
     let mut out = Vec::new();
-    let mut used = 0usize;
-    for skill_id in unlocked {
-        let Some(p) = db
-            .query_row(
-                &format!("{AUTHORIZED} AND i.id=?3 AND i.kind='skill'"),
-                params![assistant, run, skill_id],
-                decode_permit,
-            )
-            .optional()?
-        else {
+    let mut used = 0;
+    let mut omitted = 0;
+    // Before admission a work draft has a thread for skill reads, but no
+    // historic grant cutoff. A private draft sees only private skill reads.
+    for row in stmt.query_map(
+        params![assistant, run.or(thread), max_bytes as i64, run],
+        decode,
+    )? {
+        let item = row?;
+        let cost = item.name.len() + item.id.len() + item.body.len() + 10;
+        if item.body.is_empty() || used + cost > max_bytes {
+            omitted += 1;
             continue;
-        };
-        let cost = p.item.name.len() + p.item.body.len() + 64;
-        if used + cost > max_bytes {
-            break;
         }
         used += cost;
-        out.push(p.item);
+        out.push(item);
     }
-    Ok(out)
+    Ok((out, omitted))
 }

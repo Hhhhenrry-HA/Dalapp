@@ -1,11 +1,22 @@
 //! Scoped work borrows the assistant's real execution slot. The only path into a
 //! model is the shared runner; these journals choose its history and audience.
 mod approvals;
+pub(crate) use groups::leave_all;
+mod background;
+mod background_tools;
+pub use background::{WorkCompression, WorkHead, WorkPage, WorkSubmission};
+pub(crate) use background::{input_key as work_input_key, queue_work, work_thread};
+pub use background_tools::WorkHost;
+pub(crate) use background_tools::work_summary;
 mod delegation;
 mod groups;
+mod journal;
+pub use journal::{JournalCursor, JournalHit, JournalLocation, JournalPage, JournalScope};
 mod notices;
-pub(crate) use notices::check_reply;
+mod phone;
 use notices::mark_seen;
+pub(crate) use notices::{MemoryCounts, check_reply, memory_counts};
+pub use phone::{PhoneControls, WidgetAction};
 mod tasks;
 mod tools;
 pub use tools::ChannelTools;
@@ -13,6 +24,9 @@ pub use tools::ChannelTools;
 pub use approvals::*;
 pub use delegation::*;
 pub use groups::*;
+pub(crate) use groups::{
+    checkpoint_marker as group_marker, save_checkpoint as save_group_checkpoint,
+};
 pub use tasks::*;
 
 use crate::{Credential, Error, Grant, Home, Phase, Result, Target, work};
@@ -24,12 +38,15 @@ type History = Vec<(bool, String)>;
 pub(crate) const PORTABLE_TABLES: &[&str] = &[
     "ch_modes",
     "ch_runs",
+    "ch_work",
     "ch_groups",
     "ch_members",
     "ch_posts",
     "ch_group_work",
+    "ch_group_checkpoints",
     "ch_plans",
     "ch_occurrences",
+    "ch_clock_runs",
     "ch_batches",
     "ch_handoffs",
     "ch_followups",
@@ -74,11 +91,16 @@ pub(crate) fn disarm(db: &Connection) -> Result<()> {
         route(db, run?)?;
     }
     tasks::verify_journals(db)?;
+    db.execute(
+        "UPDATE ch_clock_runs SET outcome='Interrupted' WHERE outcome IS NULL OR outcome='Active'",
+        [],
+    )?;
     expire(db)?;
     db.execute_batch(
         "UPDATE ch_modes SET automatic=0;
         UPDATE ch_plans SET paused=1,due=NULL,automatic=0;
-        UPDATE ch_occurrences SET cursor=NULL;",
+        UPDATE ch_occurrences SET cursor=NULL,seen=1;
+        UPDATE ch_clock_runs SET seen=1;",
     )?;
     Ok(())
 }
@@ -132,6 +154,7 @@ impl Home {
         &self,
         owner: &Credential,
         target: &Target,
+        policy: i64,
         mode: ApprovalMode,
     ) -> Result<()> {
         let mut state = self.state()?;
@@ -139,8 +162,10 @@ impl Home {
         Grant::owner(&tx, owner)?;
         self.check_target(&tx, target)?;
         let automatic = mode == ApprovalMode::Automatic;
-        let current = authority(&tx, &target.assistant)?;
-        if current.automatic != automatic {
+        if crate::chat::conditions(&tx, &target.assistant)?.0 != policy {
+            return Err(Error::Stale);
+        }
+        if approval_mode(&tx, &target.assistant)? != mode {
             tx.execute("INSERT INTO ch_modes(assistant,revision,automatic) VALUES (?,1,?)
                 ON CONFLICT(assistant) DO UPDATE SET revision=revision+1,automatic=excluded.automatic",
                 params![target.assistant,automatic])?;
@@ -158,7 +183,7 @@ impl Home {
 fn task_authority(db: &Connection, assistant: &str) -> Result<(i64, i64, bool)> {
     db.query_row(
         "SELECT a.policy,coalesce(m.revision,0),coalesce(m.automatic,0)
-        FROM assistants a LEFT JOIN ch_modes m ON m.assistant=a.id
+        FROM active_contacts a LEFT JOIN ch_modes m ON m.assistant=a.id
         WHERE a.id=?",
         [assistant],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -167,10 +192,22 @@ fn task_authority(db: &Connection, assistant: &str) -> Result<(i64, i64, bool)> 
     .ok_or(Error::Denied)
 }
 
+pub(crate) fn approval_mode(db: &Connection, assistant: &str) -> Result<ApprovalMode> {
+    Ok(if task_authority(db, assistant)?.2 {
+        ApprovalMode::Automatic
+    } else {
+        ApprovalMode::Ask
+    })
+}
+
 fn admit(db: &Connection, assistant: &str, request: &str, question: &str) -> Result<i64> {
     live(db)?;
     let stamp = authority(db, assistant)?;
     let run = work::admit_scoped(db, assistant, request, question)?;
+    register(db, run, stamp)
+}
+
+fn register(db: &Connection, run: i64, stamp: Authority) -> Result<i64> {
     db.execute(
         "INSERT INTO ch_runs(run,selection,mode_revision) VALUES(?,?,?)",
         params![run, stamp.selection, stamp.mode],
@@ -257,6 +294,7 @@ fn check_run(db: &Connection, run: i64) -> Result<(String, Authority)> {
 
 #[derive(PartialEq, Eq)]
 enum Route {
+    Work,
     Group,
     Task,
     Delegate,
@@ -268,15 +306,25 @@ fn route(db: &Connection, run: i64) -> Result<Route> {
         EXISTS(SELECT 1 FROM ch_group_work WHERE run=?1),
         EXISTS(SELECT 1 FROM ch_occurrences WHERE run=?1),
         EXISTS(SELECT 1 FROM ch_handoffs WHERE worker=?1),
-        EXISTS(SELECT 1 FROM ch_followups WHERE run=?1)",
+        EXISTS(SELECT 1 FROM ch_followups WHERE run=?1),
+        EXISTS(SELECT 1 FROM ch_work WHERE run=?1)",
         [run],
-        |r| Ok([r.get::<_, bool>(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+        |r| {
+            Ok([
+                r.get::<_, bool>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            ])
+        },
     )?;
     match flags {
-        [true, false, false, false] => Ok(Route::Group),
-        [false, true, false, false] => Ok(Route::Task),
-        [false, false, true, false] => Ok(Route::Delegate),
-        [false, false, false, true] => Ok(Route::Follow),
+        [true, false, false, false, false] => Ok(Route::Group),
+        [false, true, false, false, false] => Ok(Route::Task),
+        [false, false, true, false, false] => Ok(Route::Delegate),
+        [false, false, false, true, false] => Ok(Route::Follow),
+        [false, false, false, false, true] => Ok(Route::Work),
         _ => Err(Error::Denied),
     }
 }
@@ -286,6 +334,9 @@ fn route(db: &Connection, run: i64) -> Result<Route> {
 pub(crate) fn validate_live(db: &Connection, run: i64) -> Result<()> {
     let (who, _) = check_run(db, run)?;
     let allowed = match route(db, run)? {
+        Route::Work => db
+            .prepare_cached("SELECT 1 FROM ch_work_turns WHERE run=?")?
+            .exists([run])?,
         Route::Group => return groups::validate(db, run, &who),
         Route::Task => db
             .prepare(
@@ -320,6 +371,7 @@ pub(crate) fn may_write(db: &Connection, run: i64) -> Result<bool> {
 /// Which shared conversation a scoped run belongs to, for its standing context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Setting {
+    Work,
     Group,
     Task,
     Delegated,
@@ -328,19 +380,58 @@ pub(crate) enum Setting {
 pub(crate) fn setting(db: &Connection, run: i64) -> Result<Setting> {
     Ok(match route(db, run)? {
         Route::Group => Setting::Group,
+        Route::Work
+            if db
+                .prepare_cached("SELECT 1 FROM ch_work_turns WHERE run=? AND handoff IS NOT NULL")?
+                .exists([run])? =>
+        {
+            Setting::Delegated
+        }
+        Route::Work => Setting::Work,
         Route::Task => Setting::Task,
         Route::Delegate | Route::Follow => Setting::Delegated,
     })
 }
 
-pub(crate) fn context(db: &Connection, run: i64) -> Result<History> {
+#[derive(Default)]
+pub(crate) struct Projection {
+    pub messages: Vec<crate::chat::Message>,
+    pub addressed: Option<i64>,
+    pub through: i64,
+    pub fold: usize,
+}
+
+fn message(answer: bool, text: String) -> crate::chat::Message {
+    use crate::chat::Message;
+    if answer {
+        Message::Assistant {
+            text,
+            reasoning: None,
+            calls: vec![],
+        }
+    } else {
+        Message::User(text)
+    }
+}
+
+pub(crate) fn context(db: &Connection, run: i64) -> Result<Projection> {
     let (assistant, _) = check_run(db, run)?;
-    match route(db, run)? {
-        Route::Group => groups::history(db, run, &assistant),
+    let entries = match route(db, run)? {
+        Route::Group => return groups::history(db, run),
+        // The regular chat projector owns both history and compression.
+        Route::Work => Ok(Vec::new()),
         Route::Task => tasks::history(db, run),
         Route::Delegate => delegation::history(db, run, &assistant),
         Route::Follow => delegation::follow_history(db, run, &assistant),
-    }
+    }?;
+    Ok(Projection {
+        messages: entries
+            .into_iter()
+            .filter(|(answer, text)| !*answer || !text.trim().is_empty())
+            .map(|(answer, text)| message(answer, text))
+            .collect(),
+        ..Projection::default()
+    })
 }
 
 /// Called inside the shared answer transaction, after its final context check.
@@ -357,7 +448,7 @@ pub(crate) fn complete(db: &Connection, run: i64, text: &str) -> Result<()> {
     match route(db, run)? {
         Route::Group => groups::complete(db, run, stamp.automatic),
         Route::Task => tasks::complete(db, run),
-        Route::Delegate | Route::Follow => Ok(()),
+        Route::Delegate | Route::Follow | Route::Work => Ok(()),
     }
 }
 
@@ -381,6 +472,7 @@ pub(crate) fn recorded_audience(db: &Connection, run: i64) -> Result<crate::reso
         Route::Delegate => db.query_row("SELECT id FROM ch_handoffs WHERE worker=?", [run],
             |r| Ok(Audience::Delegated(r.get(0)?)))?,
         Route::Follow => Audience::Private,
+        Route::Work => Audience::Work(background::thread(db,run)?),
     })
 }
 
@@ -421,7 +513,7 @@ pub(crate) fn resource_route(
         Audience::Delegated(_) => db
             .prepare("SELECT 1 FROM ch_handoffs WHERE worker=? AND decision='accepted'")?
             .exists([run])?,
-        Audience::Private => true,
+        Audience::Private | Audience::Work(_) => true,
     };
     published.then_some(audience).ok_or(Error::Denied)
 }

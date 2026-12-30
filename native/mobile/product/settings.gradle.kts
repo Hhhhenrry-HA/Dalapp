@@ -5,7 +5,10 @@ pluginManagement {
         gradlePluginPortal()
     }
 }
-check(gradle.startParameter.isOffline) { "Use the provisioned Gradle cache in offline mode." }
+val hostedVerification = providers.gradleProperty("verifyCandidate").orNull == "true" &&
+    providers.environmentVariable("GITHUB_ACTIONS").orNull == "true" &&
+    providers.environmentVariable("RUNNER_ENVIRONMENT").orNull == "github-hosted"
+check(gradle.startParameter.isOffline || hostedVerification) { "Use the provisioned Gradle cache in offline mode." }
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories { google(); mavenCentral() }
@@ -13,16 +16,7 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "dalapp-android-local"
-// Reuse the real Android library projects. Do not evaluate the release app
-// (signing, downloads, server distribution), desktop or server builds.
-val productRoot = file("../../..")
-for ((group, modules) in mapOf(
-    "core" to listOf("model", "llm", "runtime", "environment", "host", "data", "designsystem"),
-    "feature" to listOf("chat", "providers", "memory", "extensions", "environment", "settings"),
-)) {
-    include(":$group")
-    project(":$group").projectDir = productRoot.resolve(group)
-    modules.forEach { include(":$group:$it") }
-}
-include(":dsh-client")
-project(":dsh-client").projectDir = productRoot.resolve("dsh-client")
+// The release application and its domain projects never enter this build.
+include(":core:designsystem")
+project(":core").projectDir = file("../../../core")
+project(":core:designsystem").projectDir = file("design")

@@ -30,12 +30,7 @@ pub(super) enum Entry<'a> {
 }
 
 pub(super) fn prepare(request: &Request) -> Result<Vec<Entry<'_>>> {
-    if !identifier(&request.model)
-        || !matches!(
-            request.messages.last(),
-            Some(Message::User(_) | Message::Image { .. } | Message::Tool { .. })
-        )
-    {
+    if !identifier(&request.model) || !crate::rules::has_input(&request.messages) {
         return Err(Invalid);
     }
     if request.messages.len() > 16384 || request.tools.len() > MAX_CALLS {
@@ -142,6 +137,10 @@ pub(super) fn prepare(request: &Request) -> Result<Vec<Entry<'_>>> {
 
 pub(super) fn chat(request: &Request) -> Result<Vec<u8>> {
     let entries = prepare(request)?;
+    let deepseek = dalapp_kernel::chat::is_deepseek(&request.model);
+    let thinking = request
+        .settings
+        .needs_tool_thinking(&request.model, !request.tools.is_empty());
     let system =
         (!request.system.is_empty()).then(|| json!({"role":"system", "content": request.system}));
     let messages:Vec<_> = system.into_iter().chain(entries.into_iter().map(|entry| match entry {
@@ -151,7 +150,14 @@ pub(super) fn chat(request: &Request) -> Result<Vec<u8>> {
         Entry::Tool { id, content } => json!({"role":"tool", "tool_call_id":id,"content":content}),
         Entry::Assistant { text, reasoning, calls } => {
             let mut value = json!({"role":"assistant", "content":text});
-            if let Some(part) = reasoning { value["reasoning_content"] = part.into(); }
+            let thought = if deepseek && !calls.is_empty() {
+                // Caller-built tools (including the delivery prelude) only have
+                // their stated intent. Preserve genuine reasoning byte for byte.
+                Some(reasoning.filter(|r| !r.trim().is_empty()).unwrap_or(
+                    if thinking && !text.trim().is_empty() {text} else {""}
+                ))
+            } else { reasoning };
+            if let Some(part) = thought { value["reasoning_content"] = part.into(); }
             if !calls.is_empty() {
                 value["tool_calls"] = Value::Array(calls.into_iter().map(|call| {
                     json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})

@@ -75,7 +75,7 @@ public final class JvmProbe {
         session.start(homeDir, owner, true, NONE);
         String home;
         String assistant;
-        String name = "隔离-" + UUID.randomUUID();
+        String name = "隔离-" + UUID.randomUUID().toString().substring(0, 8);
         try {
             fails("locked", () -> NativeBinding.start(path, owner, false, NONE));
             try (View first = new View(session)) {
@@ -102,8 +102,10 @@ public final class JvmProbe {
             String prepared = text(session.exchange(intent(home, "prepare_import", target + destination)));
             check(prepared.startsWith("{\"ok\":{"), "missing_import_scope");
             byte[] choice = utf8(prepared.substring(6, prepared.length() - 1));
-            fails("budget", () -> session.importDocument(choice, new byte[(8 << 20) + 1]));
-            byte[] document = new byte[(1 << 20) + 31];
+            // Owner imports use the attachment limit, not the smaller tool-write limit.
+            final int maxImport = 20 << 20;
+            fails("budget", () -> session.importDocument(choice, new byte[maxImport + 1]));
+            byte[] document = new byte[maxImport];
             new SecureRandom().nextBytes(document);
             String version = text(session.importDocument(choice, document));
             check(field(version, "digest").equals(hex(MessageDigest.getInstance("SHA-256").digest(document))), "wrong_import_bytes");

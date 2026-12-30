@@ -26,6 +26,14 @@ final class NativeBinding {
     static native void configureService(byte[] home, byte[] owner, byte[] setting,
             ServiceConnections connections, ServiceConnections.Writer writer);
     static native void editService(long handle, byte[] setting, ServiceConnections.Writer writer, HttpChannel channel);
+    static native byte[] portraits(long handle, byte[] request, byte[] image);
+    static native byte[] toolSettings(long handle, byte[] request, ServiceConnections.Editable vault);
+    static native byte[] previewTool(long handle, byte[] request, ServiceConnections vault, HttpChannel channel);
+    static native byte[] browser(long handle, byte[] request, byte[] data, ServiceConnections.Editable vault);
+    static native byte[] speech(long handle, byte[] request, byte[] audio, ServiceConnections.Editable vault, HttpChannel http);
+    interface YamlCodec { byte[] decode(byte[] source); }
+    static native byte[] networkSettings(long handle, byte[] request, ServiceConnections.Editable vault,
+        HttpChannel channel, YamlCodec codec);
     static native void retireService(long handle, byte[] home, byte[] service, long revision);
     static native void removeService(byte[] home, byte[] owner, byte[] service, long revision);
     static native byte[] configureResource(byte[] home, byte[] owner, byte[] setting, ServiceConnections.Writer vault);
@@ -36,6 +44,8 @@ final class NativeBinding {
     static native byte[] forward(long handle, long origin, Object token, byte[] message);
     static native void destroyForwarder(long handle, long origin, Object token);
     static native byte[] importDocument(long handle, byte[] choice, byte[] data);
+    static native byte[] documentText(byte[] data);
+    static native byte[] workspaceDocument(long handle, byte[] read);
     static native void close(long handle);
     static native void wake(long handle);
     static native void readable(long handle, byte[] newDirectory);

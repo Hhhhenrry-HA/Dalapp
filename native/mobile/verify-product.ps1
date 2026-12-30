@@ -1,0 +1,68 @@
+# Only the manual GitHub job prepares dependencies. Normal android.ps1 runs stay offline.
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or !$env:RUNNER_TEMP) {
+    throw 'Use the Android candidate job in Verify Dalapp.'
+}
+$platform = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'android-targets.psd1')
+$sdkManager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
+1..30 | ForEach-Object { 'y' } | & $sdkManager --licenses | Out-Null
+& $sdkManager --install 'platforms;android-37.2' "build-tools;$($platform.BuildTools)" "ndk;$($platform.Ndk)"
+$triples = @($platform.Targets.Keys)
+& rustup target add @triples
+& cargo fetch --manifest-path (Join-Path $PSScriptRoot '../Cargo.toml') --locked
+
+# Recreate just the upstream CLI inputs. The same proxy-input.ps1 checks
+# every uncompressed binary and notice against its pin before Gradle runs.
+function Write-ProxyEntry($archive, [string]$name, [IO.Stream]$source) {
+    try {
+        $stream = $archive.CreateEntry($name, [IO.Compression.CompressionLevel]::NoCompression).Open()
+        try {
+            $buffer = [byte[]]::new(65536)
+            $size = 0
+            while (($count = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $size += $count
+                if ($size -gt 64MB) { throw "Oversized proxy component: $name" }
+                $stream.Write($buffer, 0, $count)
+            }
+        } finally { $stream.Dispose() }
+    } finally { $source.Dispose() }
+}
+
+$tag = $platform.ProxyVersion
+$archivePath = Join-Path $env:RUNNER_TEMP 'dalapp-network-input.zip'
+$http = [Net.Http.HttpClient]::new()
+$archive = [IO.Compression.ZipFile]::Open($archivePath, 'Create')
+try {
+    foreach ($target in $platform.Targets.Values) {
+        $url = "https://github.com/MetaCubeX/mihomo/releases/download/$tag/mihomo-android-$($target.Proxy)-$tag.gz"
+        $body = $http.GetStreamAsync($url).GetAwaiter().GetResult()
+        $binary = [IO.Compression.GZipStream]::new($body, [IO.Compression.CompressionMode]::Decompress)
+        Write-ProxyEntry $archive "lib/$($target.Abi)/libmihomo.so" $binary
+    }
+    $license = $http.GetStreamAsync("https://raw.githubusercontent.com/MetaCubeX/mihomo/$tag/LICENSE").GetAwaiter().GetResult()
+    Write-ProxyEntry $archive 'assets/mihomo/LICENSE.txt' $license
+    $source = "Mihomo $tag · MetaCubeX · GPL-3.0`nhttps://github.com/MetaCubeX/mihomo/tree/$tag`n"
+    Write-ProxyEntry $archive 'assets/mihomo/SOURCE.txt' ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($source)))
+} finally {
+    $archive.Dispose()
+    $http.Dispose()
+}
+
+& (Join-Path $PSScriptRoot 'android.ps1') -Product -Cloud -Tests -WithNetwork -ProxyArchive $archivePath -Cargo (Get-Command cargo.exe).Source
+
+# A packaged APK by itself cannot stand in for the two dependency graphs
+# or for the original-screen journeys using this checkout's JNI.
+$build = Join-Path $PSScriptRoot 'target/product'
+foreach ($report in 'releaseCompileClasspath', 'releaseRuntimeClasspath') {
+    if (!(Get-Item -LiteralPath (Join-Path $build "graphs/$report.txt")).Length) { throw "Missing $report" }
+}
+$reports = Get-ChildItem -LiteralPath (Join-Path $build 'app/test-results/testReleaseUnitTest') -Filter 'TEST-*.xml'
+if (!$reports) { throw 'Missing Android candidate test reports' }
+foreach ($report in $reports) {
+    $suite = ([xml](Get-Content -Raw -Encoding utf8 -LiteralPath $report.FullName)).testsuite
+    if (!$suite -or [int]$suite.tests -eq 0 -or [int]$suite.skipped -or [int]$suite.failures -or [int]$suite.errors) {
+        throw "Incomplete Android candidate journey: $($report.Name)"
+    }
+}

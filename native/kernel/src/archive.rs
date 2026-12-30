@@ -51,7 +51,11 @@ pub(crate) fn create(root: &Path, area: &str, id: &str, data: &[u8]) -> Result<(
 }
 
 pub(crate) fn discard(root: &Path, id: &str) -> Result<()> {
-    let file = path(root, OBJECTS, id)?;
+    remove(root, OBJECTS, id)
+}
+
+pub(crate) fn remove(root: &Path, area: &str, id: &str) -> Result<()> {
+    let file = path(root, area, id)?;
     if file.try_exists()? {
         require(&file, false)?;
         fs::remove_file(file)?;

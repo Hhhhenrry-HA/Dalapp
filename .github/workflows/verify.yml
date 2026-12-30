@@ -2,16 +2,85 @@ name: Verify Dalapp
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Android build to verify
+        required: true
+        type: choice
+        default: app
+        options:
+          - app
+          - android-candidate
 
 permissions:
   contents: read
 
 concurrency:
-  group: verify-${{ github.ref }}
+  group: verify-${{ inputs.target }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  native-offline:
+    if: inputs.target == 'android-candidate'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare locked Rust dependencies and long temporary path
+        shell: pwsh
+        run: |
+          "TEMP=$env:RUNNER_TEMP", "TMP=$env:RUNNER_TEMP" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          cargo fetch --manifest-path native/Cargo.toml --locked
+      - name: Test Rust workspace offline
+        shell: pwsh
+        run: cargo test --manifest-path native/Cargo.toml --target-dir native/mobile/target/jvm --workspace --release --locked --offline --no-fail-fast
+      - name: Check the desktop JNI bridge offline
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./native/mobile/jvm.ps1 -Cargo (Get-Command cargo.exe).Source
+
+  android-candidate:
+    if: inputs.target == 'android-candidate'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build Rust resident and verify the isolated network APK
+        shell: pwsh
+        run: ./native/mobile/verify-product.ps1
+      - name: Preserve dependency graphs and host reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-candidate-reports-${{ github.sha }}
+          path: |
+            native/mobile/target/product/graphs/*.txt
+            native/mobile/target/product/app/test-results/testReleaseUnitTest/TEST-*.xml
+            native/mobile/target/product/app/reports/tests/testReleaseUnitTest/**
+          retention-days: 3
+      - name: Keep only the inspected unsigned candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-candidate-${{ github.sha }}
+          path: native/mobile/target/android-package/*/dalapp-product-unsigned-aligned.apk
+          if-no-files-found: error
+          retention-days: 3
+
   verify:
+    if: inputs.target == 'app'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

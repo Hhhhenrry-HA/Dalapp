@@ -25,7 +25,7 @@ import javax.crypto.spec.GCMParameterSpec;
  * app-only AndroidKeyStore key, like the owner record. The service id is the
  * associated data, so a record cannot be moved to another service.
  */
-final class ConnectionVault implements ServiceConnections {
+final class ConnectionVault implements ServiceConnections.Editable {
     private static final String STORE = "AndroidKeyStore";
     private static final String DEFAULT_ALIAS = "dalapp.mobile.connections.v1";
     private static final String TRANSFORM = "AES/GCM/NoPadding";
@@ -85,7 +85,7 @@ final class ConnectionVault implements ServiceConnections {
         }
     }
 
-    void save(byte[] service, byte[] connection) throws GeneralSecurityException, IOException {
+    @Override public void save(byte[] service, byte[] connection) throws GeneralSecurityException, IOException {
         if (!directory.isDirectory() && !directory.mkdir()) throw new IOException("connections_dir");
         Cipher cipher = Cipher.getInstance(TRANSFORM);
         cipher.init(Cipher.ENCRYPT_MODE, key(true));
@@ -122,7 +122,7 @@ final class ConnectionVault implements ServiceConnections {
         if (!OwnerVault.absent(file)) throw new IOException("connection_cleanup");
     }
 
-    void forgetBoth(String service) throws GeneralSecurityException, IOException {
+    @Override public void forgetBoth(String service) throws GeneralSecurityException, IOException {
         for (String suffix : new String[]{"", "\0even"}) {
             discard((service + suffix).getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }

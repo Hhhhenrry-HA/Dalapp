@@ -9,8 +9,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, io::Read};
 
-// Bound this probe to one negotiated revision; no fallback changes wire semantics.
 const VERSION: &str = "2025-06-18";
+pub fn negotiated(hello: &Value) -> Result<&'static str> {
+    ["2025-03-26", VERSION, "2025-11-25"]
+        .into_iter()
+        .find(|version| hello["protocolVersion"].as_str() == Some(*version))
+        .ok_or(Error::Invalid)
+}
 const MESSAGE_BYTES: usize = 256 * 1024;
 const CATALOG_BYTES: usize = 2 * 1024 * 1024;
 const PAGE_LIMIT: usize = 64;
@@ -30,7 +35,10 @@ pub enum Exchange<R> {
 /// session. The returned stateful closure handles one JSON message at a time and
 /// is responsible for its deadlines, framing and cancellation while waiting.
 /// The adapter doesn't retry a call or retain a session beyond the operation.
-pub struct Mcp<F>(F);
+pub struct Mcp<F> {
+    open: F,
+    stdio: bool,
+}
 
 impl<F, T, R> Mcp<F>
 where
@@ -39,7 +47,11 @@ where
     R: Read,
 {
     pub fn new(open: F) -> Self {
-        Self(open)
+        Self { open, stdio: false }
+    }
+
+    pub fn stdio(open: F) -> Self {
+        Self { open, stdio: true }
     }
 
     pub fn discover(&self, service: &Item, cancelled: &dyn Fn() -> bool) -> Result<Vec<McpTool>> {
@@ -47,9 +59,17 @@ where
             return Err(Error::Denied);
         }
         live(cancelled)?;
-        let mut session = (self.0)(&service.body)?;
+        let mut session = (self.open)(&service.body)?;
         let mut remaining = CATALOG_BYTES;
-        initialize(&mut session, cancelled, &mut remaining)?;
+        initialize(&mut session, cancelled, &mut remaining, self.stdio)?;
+        Self::catalog(&mut session, cancelled, &mut remaining)
+    }
+
+    fn catalog(
+        session: &mut T,
+        cancelled: &dyn Fn() -> bool,
+        remaining: &mut usize,
+    ) -> Result<Vec<McpTool>> {
         let mut tools = Vec::new();
         let mut names = HashSet::new();
         let mut cursors = HashSet::new();
@@ -59,14 +79,7 @@ where
             let params = cursor
                 .as_ref()
                 .map_or_else(|| json!({}), |cursor| json!({"cursor":cursor}));
-            let response = exchange(
-                &mut session,
-                &id,
-                "tools/list",
-                &params,
-                cancelled,
-                &mut remaining,
-            )?;
+            let response = exchange(session, &id, "tools/list", &params, cancelled, remaining)?;
             for row in response["tools"].as_array().ok_or(Error::Invalid)? {
                 if tools.len() == TOOL_LIMIT {
                     return Err(Error::Budget);
@@ -117,6 +130,19 @@ where
         request: Request<'_>,
         control: &Control<'_>,
     ) -> Result<Outcome> {
+        self.invoke_checked(operation, service, request, control, None)
+    }
+
+    /// A newly spawned stdio process must advertise the approved definition
+    /// on the very connection about to receive tools/call.
+    pub fn invoke_checked(
+        &self,
+        operation: &str,
+        service: &Item,
+        request: Request<'_>,
+        control: &Control<'_>,
+        expected: Option<&McpTool>,
+    ) -> Result<Outcome> {
         let Request::Mcp { remote, arguments } = request else {
             return Ok(Outcome::NotSent);
         };
@@ -139,12 +165,28 @@ where
         };
         // Failure to negotiate this session cannot have dispatched the requested effect.
         let cancelled = || control.cancelled();
-        let Ok(mut session) = (self.0)(&service.body) else {
+        let Ok(mut session) = (self.open)(&service.body) else {
             return Ok(Outcome::NotSent);
         };
         let mut handshake_budget = MESSAGE_BYTES;
-        if initialize(&mut session, &cancelled, &mut handshake_budget).is_err() || cancelled() {
+        if initialize(&mut session, &cancelled, &mut handshake_budget, self.stdio).is_err()
+            || cancelled()
+        {
             return Ok(Outcome::NotSent);
+        }
+        if let Some(tool) = expected {
+            let mut budget = CATALOG_BYTES;
+            if !Self::catalog(&mut session, &cancelled, &mut budget).is_ok_and(|tools| {
+                tools.iter().any(|t| {
+                    t.name == remote
+                        && t.name == tool.name
+                        && t.description == tool.description
+                        && t.input_schema == tool.input_schema
+                })
+            }) || cancelled()
+            {
+                return Ok(Outcome::NotSent);
+            }
         }
         let mut remaining = MESSAGE_BYTES;
         let response = match session(&body, &cancelled).map_err(|_| Error::Unconfirmed)? {
@@ -158,11 +200,23 @@ where
         // receipt is never created for an ack-only, missing or mismatched response.
         let receipt = format!("mcp:{operation}");
         match response {
-            Rpc::Rejected => Ok(Outcome::Failed { receipt }),
-            Rpc::Result(result) => match tool_result(result).map_err(|_| Error::Unconfirmed)? {
-                Some(value) => Ok(Outcome::Data { receipt, value }),
-                None => Ok(Outcome::Failed { receipt }),
-            },
+            Rpc::Rejected(detail) => Ok(Outcome::ToolError { receipt, detail }),
+            Rpc::Result(result) => {
+                let detail = result["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                match tool_result(result).map_err(|_| Error::Unconfirmed)? {
+                    Some(value) => Ok(Outcome::Data { receipt, value }),
+                    None => Ok(Outcome::ToolError {
+                        receipt,
+                        detail: json!({"message":detail.chars().take(4096).collect::<String>()}),
+                    }),
+                }
+            }
         }
     }
 }
@@ -203,6 +257,7 @@ fn initialize<R: Read>(
     session: &mut impl FnMut(&[u8], &dyn Fn() -> bool) -> Result<Exchange<R>>,
     cancelled: &dyn Fn() -> bool,
     remaining: &mut usize,
+    stdio: bool,
 ) -> Result<()> {
     let hello = exchange(
         session,
@@ -214,14 +269,18 @@ fn initialize<R: Read>(
         cancelled,
         remaining,
     )?;
-    if hello["protocolVersion"] != VERSION
-        || !hello["capabilities"]["tools"].is_object()
-        || !hello["serverInfo"]["name"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-        || !hello["serverInfo"]["version"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
+    // The original device transport also supports the pre-HTTP stdio revision.
+    if !stdio || hello["protocolVersion"] != "2024-11-05" {
+        negotiated(&hello)?;
+    }
+    if hello
+        .get("capabilities")
+        .is_some_and(|c| !c["tools"].is_object())
+        || hello.get("serverInfo").is_some_and(|info| {
+            ["name", "version"]
+                .iter()
+                .any(|k| info[*k].as_str().is_none_or(str::is_empty))
+        })
     {
         return Err(Error::Invalid);
     }
@@ -246,7 +305,7 @@ fn exchange<R: Read>(
     match session(&body, cancelled)? {
         Exchange::Reply(reader) => match decode(reader, id, remaining)? {
             Rpc::Result(value) => Ok(value),
-            Rpc::Rejected => Err(Error::Denied),
+            Rpc::Rejected(_) => Err(Error::Denied),
         },
         Exchange::NotSent => Err(Error::Denied),
         Exchange::Accepted => Err(Error::Unconfirmed),
@@ -255,7 +314,7 @@ fn exchange<R: Read>(
 
 enum Rpc {
     Result(Value),
-    Rejected,
+    Rejected(Value),
 }
 
 fn decode(reader: impl Read, expected: &Value, remaining: &mut usize) -> Result<Rpc> {
@@ -280,7 +339,9 @@ fn decode(reader: impl Read, expected: &Value, remaining: &mut usize) -> Result<
             if error["code"].as_i64().is_none() || !error["message"].is_string() {
                 return Err(Error::Invalid);
             }
-            Ok(Rpc::Rejected)
+            Ok(Rpc::Rejected(
+                json!({"code":error["code"],"message":error["message"].as_str().unwrap_or_default().chars().take(4096).collect::<String>()}),
+            ))
         }
         (None, Some(value)) if value.is_object() => Ok(Rpc::Result(root["result"].take())),
         _ => Err(Error::Invalid),

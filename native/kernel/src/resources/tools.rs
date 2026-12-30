@@ -2,9 +2,10 @@ use super::{
     Audience, File, FileVersion, Kind, Part, Resources, Review,
     access::{self, Permit},
     catalog::{self, Remote},
-    delivery,
+    delivery, shell,
     files::{self, Destination, Replace},
 };
+use crate::chat::attachments::reader;
 use crate::{
     Error, Result, Target,
     chat::{ToolCall, ToolResult, ToolSpec, Tools},
@@ -13,6 +14,13 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Import {
+    pub id: String,
+    pub destination: Destination,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,8 +77,17 @@ pub(super) struct Remove {
 #[serde(deny_unknown_fields)]
 struct HistorySearch {
     query: String,
+    after: Option<crate::chat::Cursor>,
     #[serde(default)]
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordRead {
+    seq: i64,
+    #[serde(default)]
+    offset: usize,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +166,7 @@ pub(super) struct Command {
 pub(super) struct Query {
     pub service: String,
     pub query: String,
+    pub max_results: Option<usize>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,10 +174,17 @@ struct Release {
     parts: Vec<Part>,
 }
 
+pub(super) enum BrowserOutput {
+    Page,
+    Chat,
+    Project(Destination),
+}
+
 pub(super) enum Work {
-    Create(Kind, Create),
-    Save(Kind, Save),
-    Remove(Kind, Remove),
+    Proposal,
+    CreateMemory(Create),
+    SaveMemory(Save),
+    RemoveMemory(Remove),
     /// `text` is the base with `edits` applied, computed once at reservation.
     Edit {
         destination: Destination,
@@ -167,12 +192,17 @@ pub(super) enum Work {
         text: String,
     },
     Delete(Destination),
+    Import(Import),
     Write(Write),
     Office(Office),
     Generate(Kind, Generate),
+    Speech(Destination),
     Command(Command),
+    Shell(shell::Action),
     Query(Kind, Query),
+    Fetch(super::web::Fetch),
     Mcp(Remote),
+    Browser(BrowserOutput),
     Release(Vec<Part>),
 }
 
@@ -180,14 +210,24 @@ impl Work {
     pub fn external(&self) -> bool {
         matches!(
             self,
-            Self::Generate(..) | Self::Command(_) | Self::Query(..) | Self::Mcp(_)
+            Self::Generate(..)
+                | Self::Speech(_)
+                | Self::Command(_)
+                | Self::Shell(_)
+                | Self::Fetch(_)
+                | Self::Query(..)
+                | Self::Mcp(_)
+                | Self::Browser(_)
         )
     }
     pub fn destination(&self) -> Option<&Destination> {
         match self {
             Self::Write(w) => Some(&w.destination),
+            Self::Import(i) => Some(&i.destination),
             Self::Office(o) => Some(&o.destination),
             Self::Generate(_, g) => Some(&g.destination),
+            Self::Speech(destination) => Some(destination),
+            Self::Browser(BrowserOutput::Project(destination)) => Some(destination),
             Self::Edit { destination, .. } | Self::Delete(destination) => Some(destination),
             _ => None,
         }
@@ -202,6 +242,7 @@ impl Work {
         match self {
             Self::Office(o) => Some((Kind::Office, &o.service)),
             Self::Command(c) => Some((Kind::Command, &c.service)),
+            Self::Shell(c) => Some((Kind::Command, &c.service)),
             Self::Generate(k, g) => Some((*k, &g.service)),
             Self::Query(k, q) => Some((*k, &q.service)),
             Self::Mcp(m) => Some((Kind::Mcp, &m.grant.item.id)),
@@ -228,6 +269,9 @@ impl Plan {
 
     pub fn recheck(&self, db: &Connection) -> Result<()> {
         let review = &self.preview;
+        if let Some(change) = &review.proposal {
+            change.recheck(db, &review.target)?;
+        }
         for p in &self.grants {
             if &access::permit(
                 db,
@@ -243,6 +287,9 @@ impl Plan {
         }
         if review.audience.is_some() && delivery::route(db, review.run, false)? != review.audience {
             return Err(Error::Stale);
+        }
+        for source in &review.references {
+            source.recheck(db, review.audience.ok_or(Error::Denied)?)?;
         }
         if let Some(project) = self.work.project() {
             files::unlocked(db, project, Some(&review.operation))?;
@@ -273,8 +320,8 @@ fn office(format: &str) -> bool {
     matches!(format, "docx" | "xlsx" | "pptx")
 }
 
-const FILE_WRITE: &str = "file_write";
-const FILE_EDIT: &str = "file_edit";
+pub(super) const FILE_WRITE: &str = "file_write";
+pub(super) const FILE_EDIT: &str = "file_edit";
 const PAGE_DEFAULT: usize = 100;
 
 fn page(limit: Option<usize>) -> Result<usize> {
@@ -295,7 +342,10 @@ fn edited(db: &Connection, base: &FileVersion, edits: &[Replace]) -> Result<Stri
     let text = String::from_utf8(file.bytes).map_err(|_| Error::Invalid)?;
     files::apply(&text, edits)
 }
-const RELEASE_REPLY: &str = "release_reply";
+pub(super) const RELEASE_REPLY: &str = "release_reply";
+pub(crate) fn vision_evidence(call: &ToolCall) -> bool {
+    call.name == "file_inspect" && call.arguments["format"] == "image"
+}
 const MAX_PREVIEW: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -525,21 +575,18 @@ impl Resources<'_> {
         Ok(bytes[offset..end].to_vec())
     }
 
-    /// Dedicated owner projection for a private `release_reply` containing media/non-text
-    /// parts or exceeding the 64 KiB inline preview budget. Pins every part's exact
-    /// size and SHA-256 into `parts_sha256` for dedicated `approve_private_media`.
-    pub fn inspect_private_media(&self, view: &Review) -> Result<Option<Value>> {
-        if !view.private
-            || view.call.name != RELEASE_REPLY
-            || view.audience != Some(Audience::Private)
-        {
+    /// Structured preview of every scoped delivery and private media. Small
+    /// private text replies use the inline projection instead.
+    pub fn inspect_media(&self, view: &Review) -> Result<Option<Value>> {
+        if view.call.name != RELEASE_REPLY {
             return Ok(None);
         }
         let parts = parse::<Release>(&view.call)?.parts;
         let state = self.home.state()?;
         let db = &state.db;
         self.waiting(db, view)?;
-        if delivery::check(db, &view.target, view.run, &parts)? != Audience::Private {
+        let audience = delivery::check(db, &view.target, view.run, &parts)?;
+        if Some(audience) != view.audience {
             return Err(Error::Stale);
         }
         let mut total_bytes = 0usize;
@@ -581,7 +628,7 @@ impl Resources<'_> {
                 }
             }
         }
-        if text_only && total_bytes <= MAX_PREVIEW {
+        if audience == Audience::Private && text_only && total_bytes <= MAX_PREVIEW {
             return Ok(None);
         }
         Ok(Some(json!({
@@ -591,7 +638,7 @@ impl Resources<'_> {
         })))
     }
 
-    /// Read a verified chunk (`<= 64 KiB`) of any part of a pending private reply
+    /// Read a verified chunk (`<= 64 KiB`) of any part of a pending reply
     /// directly from its original text or sealed file version before approval.
     pub fn inspect_reply_chunk(
         &self,
@@ -603,17 +650,14 @@ impl Resources<'_> {
         if limit == 0 || limit > MAX_PREVIEW {
             return Err(Error::Invalid);
         }
-        if !view.private
-            || view.call.name != RELEASE_REPLY
-            || view.audience != Some(Audience::Private)
-        {
+        if view.call.name != RELEASE_REPLY {
             return Err(Error::Stale);
         }
         let parts = parse::<Release>(&view.call)?.parts;
         let state = self.home.state()?;
         let db = &state.db;
         self.waiting(db, view)?;
-        if delivery::check(db, &view.target, view.run, &parts)? != Audience::Private {
+        if Some(delivery::check(db, &view.target, view.run, &parts)?) != view.audience {
             return Err(Error::Stale);
         }
         let part = parts.get(position).ok_or(Error::Invalid)?;
@@ -655,6 +699,10 @@ impl Resources<'_> {
             })
             .collect();
         let detail = match view.call.name.as_str() {
+            reader::IMPORT => {
+                let copy: Import = parse(&view.call)?;
+                json!({"project":copy.destination.project,"path":copy.destination.path,"file":reader::metadata(db,view.run,&copy.id)?})
+            }
             FILE_WRITE | FILE_EDIT => {
                 let (dest, proposed_bytes) = if view.call.name == FILE_WRITE {
                     let w: Write = parse(&view.call)?;
@@ -776,16 +824,20 @@ impl Resources<'_> {
                     "source": view.source,
                 })
             }
+            "generate_speech" => view.call.arguments.clone(),
             "generate_image" | "generate_audio" | "generate_video" => {
                 let g: Generate = parse(&view.call)?;
                 json!({
                     "project": g.destination.project,
                     "path": g.destination.path,
+                    "scene":view.scene.as_ref().map(super::portraits::Scene::summary),
+                    "references":view.references.iter().map(super::references::Source::summary).collect::<Vec<_>>(),
                     "service": g.service,
                     "preview": g.preview,
                     "previous": view.previous,
                 })
             }
+            shell::START | shell::STOP => view.call.arguments.clone(),
             "command" => {
                 let c: Command = parse(&view.call)?;
                 json!({
@@ -796,17 +848,33 @@ impl Resources<'_> {
                     "arguments_count": c.arguments.len(),
                 })
             }
+            _ if view.remote_tool.is_some() => {
+                let service = view
+                    .resources
+                    .iter()
+                    .find(|v| v.kind == Kind::Mcp)
+                    .ok_or(Error::Stale)?;
+                json!({"remote":view.remote_tool,"device":self.host.mcp_destination(service)})
+            }
+            "web_fetch" => view.call.arguments.clone(),
             "web_search" | "retrieve" => {
                 let q: Query = parse(&view.call)?;
-                json!({"service": q.service, "query": q.query})
+                json!({"service": q.service, "query": q.query,"max_results":q.max_results})
             }
             _ => json!({
                 "previous": view.previous,
                 "source": view.source,
             }),
         };
+        let change = if let Some(proposal) = &view.proposal {
+            proposal.recheck(db, &view.target)?;
+            Some(proposal.summary())
+        } else {
+            None
+        };
         Ok(json!({
             "tool": view.call.name,
+            "change":change,
             "resources": resources,
             "detail": detail,
         }))
@@ -814,13 +882,12 @@ impl Resources<'_> {
 
     fn work(&self, call: &ToolCall, run: i64) -> Result<Work> {
         Ok(match call.name.as_str() {
-            "memory_create" => Work::Create(Kind::Memory, parse(call)?),
-            "skill_create" => Work::Create(Kind::Skill, parse(call)?),
-            "memory_save" => Work::Save(Kind::Memory, parse(call)?),
-            "skill_save" => Work::Save(Kind::Skill, parse(call)?),
-            "memory_delete" => Work::Remove(Kind::Memory, parse(call)?),
-            "skill_delete" => Work::Remove(Kind::Skill, parse(call)?),
+            "memory_create" => Work::CreateMemory(parse(call)?),
+            "memory_save" => Work::SaveMemory(parse(call)?),
+            "memory_delete" => Work::RemoveMemory(parse(call)?),
+            "update_profile" | "skill_save" | "skill_delete" => Work::Proposal,
             FILE_WRITE => Work::Write(parse(call)?),
+            reader::IMPORT => Work::Import(parse(call)?),
             FILE_EDIT => {
                 let e: Edit = parse(call)?;
                 Work::Edit {
@@ -836,9 +903,31 @@ impl Resources<'_> {
             "render_office" => Work::Office(parse(call)?),
             "generate_image" => Work::Generate(Kind::Image, parse(call)?),
             "generate_audio" => Work::Generate(Kind::Audio, parse(call)?),
+            "generate_speech" => Work::Speech(
+                serde_json::from_value(call.arguments["destination"].clone())
+                    .map_err(|_| Error::Invalid)?,
+            ),
             "generate_video" => Work::Generate(Kind::Video, parse(call)?),
             "command" => Work::Command(parse(call)?),
+            shell::START | shell::STOP => Work::Shell(shell::Action::parse(call)?),
+            "web_fetch" => Work::Fetch(parse::<super::web::Fetch>(call)?.checked()?),
             "web_search" => Work::Query(Kind::Web, parse(call)?),
+            "browser_open" | "browser_read" | "browser_act" | "browser_close"
+            | "browser_evaluate" => Work::Browser(BrowserOutput::Page),
+            "browser_files" if call.arguments["action"] == "upload" => {
+                Work::Browser(BrowserOutput::Page)
+            }
+            "browser_files" if call.arguments["action"] != "download" => {
+                return Err(Error::Invalid);
+            }
+            "browser_capture" | "browser_files" => {
+                Work::Browser(match call.arguments.get("destination") {
+                    Some(dest) => BrowserOutput::Project(
+                        serde_json::from_value(dest.clone()).map_err(|_| Error::Invalid)?,
+                    ),
+                    None => BrowserOutput::Chat,
+                })
+            }
             "retrieve" => Work::Query(Kind::Retrieval, parse(call)?),
             RELEASE_REPLY => Work::Release(parse::<Release>(call)?.parts),
             _ => Work::Mcp(
@@ -864,7 +953,16 @@ impl Resources<'_> {
         let state = self.home.state()?;
         let db = &state.db;
         self.ready(db, target, run, false)?;
-        if !catalog::scope(db, run)?.private {
+        let scope = catalog::scope(db, run)?;
+        let readable = match call.name.as_str() {
+            reader::READ => reader::available(db, run)?,
+            "file_list" | "file_find" | "file_search" | "file_read" | "file_inspect" => {
+                scope.workspace
+            }
+            "skill_read" => scope.personal || scope.propose,
+            _ => scope.personal,
+        };
+        if !readable {
             return Err(Error::Denied);
         }
         let project = |id: &str| {
@@ -872,6 +970,74 @@ impl Resources<'_> {
             access::permit(db, target, run, id, Kind::Project, false)
         };
         match call.name.as_str() {
+            reader::READ => {
+                let input: reader::Selector = parse(call)?;
+                let Some((id, offset)) = input.document()? else {
+                    return reader::read(db, run, input);
+                };
+                {
+                    let previous = self.document.lock().map_err(|_| Error::Poisoned)?;
+                    if let Some((source, file, body)) = previous.as_ref()
+                        && *source == run
+                        && file == id
+                    {
+                        reader::metadata(db, run, id)?;
+                        return reader::document_chunk(body, offset);
+                    }
+                }
+                let bytes = reader::original(db, run, id)?;
+                drop(state);
+                if cancelled() {
+                    return Err(Error::Stale);
+                }
+                let text = self.host.document_text(&bytes)?;
+                if cancelled() {
+                    return Err(Error::Stale);
+                }
+                let state = self.home.state()?;
+                self.ready(&state.db, target, run, false)?;
+                reader::metadata(&state.db, run, id)?;
+                let page = reader::document_chunk(&text, offset)?;
+                *self.document.lock().map_err(|_| Error::Poisoned)? =
+                    Some((run, id.to_owned(), text));
+                Ok(page)
+            }
+            "web_read_more"
+                if scope.write && scope.outbound && self.host.public_reader().is_some() =>
+            {
+                self.more(run, parse(call)?)
+            }
+            catalog::READ_RECORD => {
+                let RecordRead { seq, offset } = parse(call)?;
+                if !scope.outbound {
+                    return Err(Error::Denied);
+                }
+                if !scope.private {
+                    let thread = crate::channels::work_thread(db, run)?.ok_or(Error::Denied)?;
+                    if !db
+                        .prepare_cached(
+                            "SELECT 1 FROM messages q JOIN ch_work w ON w.run=q.run
+                         WHERE q.seq=? AND q.reply=0 AND w.thread=?",
+                        )?
+                        .exists(params![seq, thread])?
+                    {
+                        return Err(Error::Denied);
+                    }
+                }
+                let source = crate::chat::original(db, &self.home.root, &target.assistant, seq)?;
+                if !source.is_char_boundary(offset) {
+                    return Err(Error::Invalid);
+                }
+                let mut end = source
+                    .len()
+                    .min(offset.saturating_add(catalog::RECORD_BYTES));
+                while !source.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Ok(
+                    json!({"seq":seq,"text":&source[offset..end],"next":(end<source.len()).then_some(end)}),
+                )
+            }
             "history_search" => {
                 // Enforce private-chat scope at execution time (not only in tool catalog).
                 let scope: i64 =
@@ -888,45 +1054,41 @@ impl Resources<'_> {
                 if limit == 0 || limit > 20 {
                     return Err(Error::Invalid);
                 }
-                let lowered = needle.to_lowercase();
-                let mut stmt = db.prepare(
-                    "SELECT seq, question, answer, pinned FROM chat_history
-                     WHERE assistant=?1 ORDER BY seq DESC",
-                )?;
+                let page =
+                    crate::chat::history_page(db, target, needle, req.after.as_ref(), limit)?;
+                let mut next = page.next;
                 let mut items = Vec::new();
-                let mut total = 0usize;
                 let mut budget = 64 * 1024usize;
-                for row in stmt.query_map([&target.assistant], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, bool>(3)?,
-                    ))
-                })? {
-                    let (seq, question, answer, pinned) = row?;
-                    let hit = question.to_lowercase().contains(&lowered)
-                        || answer
-                            .as_deref()
-                            .is_some_and(|a| a.to_lowercase().contains(&lowered));
-                    if !hit {
-                        continue;
+                let mut last = None;
+                for hit in page.records {
+                    let item = json!({
+                        "seq": hit.seq, "question": hit.question, "answer": hit.answer,
+                        "additions": hit.additions.iter().map(|i|json!({"fragment":i.fragment,"text":i.text})).collect::<Vec<_>>(),
+                        "pinned": hit.pinned,
+                    });
+                    let size = serde_json::to_vec(&item).map_err(|_| Error::Storage)?.len();
+                    if size > budget
+                        && let Some(seq) = last
+                    {
+                        next = Some(crate::chat::Cursor::before(
+                            target,
+                            page.revision,
+                            seq,
+                            needle,
+                        ));
+                        break;
                     }
-                    total += 1;
-                    if items.len() < limit {
-                        let cost = question.len() + answer.as_deref().map_or(0, str::len) + 64;
-                        if cost <= budget {
-                            budget -= cost;
-                            items.push(json!({
-                                "seq": seq,
-                                "question": question,
-                                "answer": answer,
-                                "pinned": pinned,
-                            }));
-                        }
+                    last = Some(hit.seq);
+                    if size > budget {
+                        items.push(json!({"seq":hit.seq,"pinned":hit.pinned,"oversized":true}));
+                        budget = 0;
+                    } else {
+                        items.push(item);
+                        budget -= size;
                     }
                 }
-                Ok(json!({"items": items, "total": total}))
+                let total = (req.after.is_none() && next.is_none()).then_some(items.len());
+                Ok(json!({"items":items, "total":total, "next":next}))
             }
             "memory_search" | "skill_search" => {
                 let kind = if call.name == "memory_search" {
@@ -939,9 +1101,22 @@ impl Resources<'_> {
             }
             "skill_read" => {
                 let id = parse::<Load>(call)?.id;
-                let skill = access::permit(db, target, run, &id, Kind::Skill, false)?.item;
+                let item = super::skills::item_id(db, &id)?.unwrap_or(id);
+                let skill = access::permit(db, target, run, &item, Kind::Skill, false)?.item;
+                let metadata = db
+                    .query_row(
+                        "SELECT identifier,description FROM res_skills WHERE item=?",
+                        [&item],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
+                if !scope.personal && metadata.is_none() {
+                    return Err(Error::Denied);
+                }
+                let (identifier, description) = metadata.unwrap_or_else(|| (item, String::new()));
                 Ok(
-                    json!({"id":skill.id,"name":skill.name,"instructions":skill.body,"revision":skill.revision}),
+                    json!({"id":skill.id,"identifier":identifier,"description":description,"name":skill.name,
+                    "instructions":skill.body,"revision":skill.revision}),
                 )
             }
             "file_list" => {
@@ -1043,6 +1218,7 @@ impl Resources<'_> {
         run: i64,
         call: &ToolCall,
         mut work: Work,
+        approved: &[(usize, (Plan, i64))],
     ) -> Result<Plan> {
         let mut state = self.home.state()?;
         let tx = state.db.transaction()?;
@@ -1052,14 +1228,61 @@ impl Resources<'_> {
             params![operation,run,call.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? {
             return Err(if old!=fingerprint {Error::Conflict} else if old_state=="unknown" {Error::Unconfirmed} else {Error::Stale});
         }
-        self.ready(&tx, target, run, true)?;
+        if approved.is_empty() {
+            self.ready(&tx, target, run, true)?;
+        } else {
+            // No call outside this exact reviewed prefix can pass the run fence.
+            let mut pending=tx.prepare("SELECT operation,state FROM res_actions WHERE run=? AND state IN ('waiting','sent','stopping','unknown')")?;
+            let mut rows = pending.query([run])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                if row.get::<_, String>(1)? != "waiting"
+                    || !approved.iter().any(|(_, (p, _))| p.preview.operation == id)
+                {
+                    return Err(Error::Busy);
+                }
+                count += 1;
+            }
+            if count != approved.len() {
+                return Err(Error::Stale);
+            }
+        }
         let scope = catalog::scope(&tx, run)?;
-        if work.external() && !scope.outbound
-            || !scope.private && !matches!(work, Work::Generate(..) | Work::Release(_))
-        {
+        let allowed = match work {
+            Work::Import(_) => {
+                scope.outbound
+                    && (scope.personal
+                        || matches!(delivery::route(&tx, run, false)?, Some(Audience::Group(_))))
+            }
+            Work::Mcp(ref remote) => self.mcp_allowed(
+                &scope,
+                delivery::route(&tx, run, false)?,
+                &remote.grant.item,
+            ),
+            Work::Fetch(_) => scope.personal && scope.write && self.host.public_reader().is_some(),
+            Work::Proposal => scope.propose,
+            Work::Generate(..) | Work::Speech(_) | Work::Release(_) | Work::Browser(_) => true,
+            Work::Write(_) | Work::Edit { .. } | Work::Delete(_) | Work::Office(_) => {
+                scope.workspace
+            }
+            _ => scope.personal,
+        };
+        if !allowed || work.external() && !scope.outbound {
             return Err(Error::Denied);
         }
         let mut grants = Vec::new();
+        let proposal = if matches!(work, Work::Proposal) {
+            Some(Box::new(super::proposals::Proposal::prepare(
+                &tx,
+                target,
+                run,
+                call,
+                &mut grants,
+            )?))
+        } else {
+            None
+        };
         if let Some((kind, id)) = work.service() {
             let grant = access::permit(&tx, target, run, id, kind, true)?;
             if let Work::Mcp(remote) = &work
@@ -1081,10 +1304,13 @@ impl Resources<'_> {
             files::unlocked(&tx, project, None)?;
         }
         let mut audience = None;
+        let mut references = Vec::new();
+        let mut scene = None;
+        let mut voice = None;
         let mut source = None;
         let previous = match work.destination() {
             Some(dest) => {
-                if !scope.private && dest.base.is_some() {
+                if !scope.workspace && dest.base.is_some() {
                     return Err(Error::Denied);
                 }
                 dest.check(&tx)?
@@ -1094,31 +1320,98 @@ impl Resources<'_> {
         if let Work::Edit { edits, text, .. } = &mut work {
             *text = edited(&tx, previous.as_ref().ok_or(Error::Stale)?, edits)?;
         }
+        if let Work::Shell(action) = &mut work {
+            if !scope.write || self.host.shell(&grants[0].item).is_none() {
+                return Err(Error::Denied);
+            }
+            action.prepare(&tx,run,&grants[0])?;
+        }
         match &work {
-            Work::Create(kind, input) => access::validate(*kind, &input.name, &input.body)?,
-            Work::Remove(kind, input) => {
-                let grant = access::permit(&tx, target, run, &input.id, *kind, true)?;
-                if grant.item.revision != input.revision {
+            Work::CreateMemory(input) => access::validate(Kind::Memory, &input.name, &input.body)?,
+            Work::Import(copy) => {
+                if copy.destination.base.is_some() {
+                    return Err(Error::Invalid);
+                }
+                reader::metadata(&tx, run, &copy.id)?;
+            }
+            Work::RemoveMemory(Remove { id, revision })
+            | Work::SaveMemory(Save { id, revision, .. }) => {
+                let grant = access::permit(&tx, target, run, id, Kind::Memory, true)?;
+                if grant.item.revision != *revision {
                     return Err(Error::Stale);
                 }
                 grants.push(grant);
             }
-            Work::Save(kind, input) => {
-                let grant = access::permit(&tx, target, run, &input.id, *kind, true)?;
-                if grant.item.revision != input.revision {
+            Work::Browser(output) => {
+                if matches!(output, BrowserOutput::Project(d) if d.base.is_some()) {
+                    return Err(Error::Invalid);
+                }
+                let route = delivery::route(&tx, run, false)?.ok_or(Error::Denied)?;
+                if !matches!(
+                    route,
+                    Audience::Private | Audience::Work(_) | Audience::Group(_)
+                ) || !scope.write
+                    || (matches!(output, BrowserOutput::Chat) && !scope.chat_export(Some(route)))
+                    || !self.host.browser_attached(target, route)
+                {
+                    return Err(Error::Denied);
+                }
+                audience = Some(route);
+            }
+            Work::Speech(destination) => {
+                let format = call.arguments["format"].as_str().unwrap_or("mp3");
+                if !matches!(format, "wav" | "mp3")
+                    || !destination.path.ends_with(&format!(".{format}"))
+                {
+                    return Err(Error::Invalid);
+                }
+                let route = delivery::route(&tx, run, false)?.ok_or(Error::Denied)?;
+                if !matches!(
+                    route,
+                    Audience::Private | Audience::Work(_) | Audience::Group(_)
+                ) || !scope.write
+                    || destination.base.is_some()
+                {
+                    return Err(Error::Denied);
+                }
+                let generator = self.host.voice_generator().ok_or(Error::Denied)?;
+                if call.arguments.get("voice").is_some() {
+                    return Err(Error::Denied);
+                }
+                voice = crate::chat::contact_voice(&tx, &target.assistant)?;
+                let (revision, _) = generator.options(voice.as_ref())?.ok_or(Error::Denied)?;
+                if call.arguments["revision"] != revision {
                     return Err(Error::Stale);
                 }
-                grants.push(grant);
+                audience = Some(route);
             }
             Work::Generate(kind, g) => {
                 let route = delivery::route(&tx, run, false)?.ok_or(Error::Denied)?;
                 if matches!(route, Audience::Delegated(_)) && (*kind != Kind::Image || g.preview)
-                    || !scope.private && g.preview
+                    || !scope.personal && g.preview
                 {
                     return Err(Error::Denied);
                 }
                 if !g.spec.is_object() {
                     return Err(Error::Invalid);
+                }
+                if *kind == Kind::Image {
+                    let limit = if scope.personal || matches!(route, Audience::Group(_)) {
+                        self.host.image_reference_limit(&grants[0].item)
+                    } else {
+                        0
+                    };
+                    references =
+                        super::references::select(&tx, target, run, route, &g.spec, limit)?;
+                    scene = super::portraits::Scene::select(
+                        &tx,
+                        target,
+                        run,
+                        route,
+                        g,
+                        self.host.portrait_policy(&grants[0].item),
+                        references.len(),
+                    )?;
                 }
                 audience = Some(route);
             }
@@ -1131,6 +1424,9 @@ impl Resources<'_> {
                 }
             }
             Work::Command(cmd) => {
+                if self.host.shell(&grants[0].item).is_some() {
+                    return Err(Error::Denied);
+                }
                 if cmd.arguments.len() > 32
                     || cmd
                         .arguments
@@ -1143,7 +1439,13 @@ impl Resources<'_> {
                     source = Some(files::load(&tx, &cmd.project, id, None)?);
                 }
             }
-            Work::Query(_, q) if q.query.trim().is_empty() || q.query.len() > 4096 => {
+            Work::Query(kind, q)
+                if q.query.trim().is_empty()
+                    || q.query.len() > 4096
+                    || q.max_results.is_some_and(|n| {
+                        *kind != Kind::Web || !(1..=super::MAX_WEB_RESULTS).contains(&n)
+                    }) =>
+            {
                 return Err(Error::Invalid);
             }
             Work::Release(parts) => audience = Some(delivery::check(&tx, target, run, parts)?),
@@ -1159,16 +1461,31 @@ impl Resources<'_> {
         } else if !tx.prepare("SELECT 1 FROM chat_operations WHERE id=? AND run=? AND call_id=? AND kind='tool' AND outcome='sent'")?.exists(params![operation,run,call.id])? {
             return Err(Error::Denied);
         }
+        let browser_stamp = if matches!(work, Work::Browser(_)) {
+            self.host.browser_stamp(call.arguments["page"].as_str())?
+        } else {
+            None
+        };
         let issued = tx.query_row("SELECT max(id) FROM grants", [], |r| r.get(0))?;
         tx.execute("INSERT INTO res_actions(operation,run,call_id,tool,fingerprint,project,state) VALUES (?,?,?,?,?,?,'waiting')",
             params![operation,run,call.id,call.name,fingerprint,work.project()])?;
         tx.commit()?;
         let preview = Review {
+            voice,
+            browser_stamp,
+            scene,
+            references,
+            proposal,
             operation: operation.into(),
             target: target.clone(),
             run,
             private: scope.private,
+            personal: scope.personal,
             call: call.clone(),
+            remote_tool: match &work {
+                Work::Mcp(remote) => Some(remote.name.clone()),
+                _ => None,
+            },
             audience,
             previous,
             resources: grants.iter().map(|p| p.item.clone()).collect(),
@@ -1186,7 +1503,7 @@ impl Resources<'_> {
 }
 
 // RFC 4648 standard alphabet; no line breaks or data-URL prefix.
-fn encode_image(bytes: &[u8]) -> String {
+pub(crate) fn encode_image(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for part in bytes.chunks(3) {
@@ -1207,7 +1524,91 @@ fn encode_image(bytes: &[u8]) -> String {
     out
 }
 
+impl crate::chat::ReviewedBatch for Resources<'_> {
+    fn width(&self, target: &Target, calls: &[ToolCall]) -> usize {
+        let mut pages = std::collections::HashSet::new();
+        let mut captures: Vec<(&str, &str)> = Vec::new();
+        let mut width = 0;
+        for call in calls.iter().take(super::MAX_BROWSER_PAGES) {
+            let args = &call.arguments;
+            if !matches!(
+                call.name.as_str(),
+                "browser_open" | "browser_read" | "browser_evaluate" | "browser_capture"
+            ) || args["privateNetwork"] == true
+                || !args.is_object()
+            {
+                break;
+            }
+            if let Some(page) = args.get("page") {
+                if call.name == "browser_open" || !page.as_str().is_some_and(|p| pages.insert(p)) {
+                    break;
+                }
+            } else if call.name == "browser_evaluate"
+                || !(args["source"].is_string() || self.host.anonymous_page(target, args))
+            {
+                break;
+            }
+            if call.name == "browser_capture"
+                && let Some(dest) = args.get("destination")
+            {
+                let (Some(project), Some(path)) = (dest["project"].as_str(), dest["path"].as_str())
+                else {
+                    break;
+                };
+                let overlaps = |file: &str, other: &str| {
+                    other
+                        .strip_prefix(file)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                };
+                if !files::path_ok(path)
+                    || captures.iter().any(|&(p, old)| {
+                        p == project && (overlaps(old, path) || overlaps(path, old))
+                    })
+                {
+                    break;
+                }
+                captures.push((project, path));
+            }
+            width += 1;
+        }
+        width
+    }
+
+    fn execute_reviewed(
+        &self,
+        target: &Target,
+        run: i64,
+        calls: &[ToolCall],
+        ops: &[String],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<Result<ToolResult>> {
+        if calls.len() != ops.len() || self.width(target, calls) != calls.len() {
+            return calls.iter().map(|_| Err(Error::Invalid)).collect();
+        }
+        let mut approved = Vec::new();
+        let mut results: Vec<_> = calls.iter().map(|_| Err(Error::Stale)).collect();
+        for (i, (call, op)) in calls.iter().zip(ops).enumerate() {
+            if cancelled() {
+                break;
+            }
+            let review = (|| {
+                let plan = self.reserve(op, target, run, call, self.work(call, run)?, &approved)?;
+                self.review_page(plan, cancelled)
+            })();
+            match review {
+                Ok(pair) => approved.push((i, pair)),
+                Err(e) => results[i] = Err(e),
+            }
+        }
+        self.run_pages(approved, cancelled, &mut results);
+        results
+    }
+}
+
 impl Tools for Resources<'_> {
+    fn reviewed_batch(&self) -> Option<&dyn crate::chat::ReviewedBatch> {
+        Some(self)
+    }
     fn fixed(&self, target: &Target, run: i64) -> Result<Vec<ToolSpec>> {
         self.specs(target, run)
     }
@@ -1222,7 +1623,7 @@ impl Tools for Resources<'_> {
         run: i64,
         call: &ToolCall,
     ) -> Result<Option<crate::chat::Message>> {
-        if call.name != "file_inspect" || call.arguments["format"] != "image" {
+        if !vision_evidence(call) {
             return Ok(None);
         }
         let request: Inspect = parse(call)?;
@@ -1231,7 +1632,7 @@ impl Tools for Resources<'_> {
             let db = &state.db;
             self.live(db, target, run, false)?;
             super::settled(db, run)?;
-            if !catalog::scope(db, run)?.private {
+            if !catalog::scope(db, run)?.workspace {
                 return Err(Error::Denied);
             }
             let service = access::permit(db, target, run, &request.service, Kind::Vision, true)?;
@@ -1289,8 +1690,19 @@ impl Tools for Resources<'_> {
             return Err(Error::Invalid);
         }
         match call.name.as_str() {
-            "history_search" | "memory_search" | "skill_search" | "skill_read" | "file_list"
-            | "file_find" | "file_search" | "file_read" | "file_inspect" => {
+            shell::OUTPUT => self.shell_output(target, run, call, operation, cancelled),
+            reader::READ
+            | "web_read_more"
+            | "history_search"
+            | catalog::READ_RECORD
+            | "memory_search"
+            | "skill_search"
+            | "skill_read"
+            | "file_list"
+            | "file_find"
+            | "file_search"
+            | "file_read"
+            | "file_inspect" => {
                 let value = self.read(target, run, call, cancelled)?;
                 if cancelled() {
                     return Err(Error::Stale);
@@ -1301,18 +1713,21 @@ impl Tools for Resources<'_> {
                 })
             }
             _ => {
-                let plan = self.reserve(operation, target, run, call, self.work(call, run)?)?;
+                let plan =
+                    self.reserve(operation, target, run, call, self.work(call, run)?, &[])?;
                 self.execute_plan(&plan, cancelled)
             }
         }
     }
 
-    /// Local reads change nothing and need no review. Only file_inspect releases
-    /// the database while it decodes; the others hold it for their whole read.
+    /// The remote output reader rechecks the exact launch grant on reconnect.
     fn concurrent(&self, call: &ToolCall) -> Option<&(dyn Tools + Sync)> {
         matches!(
             call.name.as_str(),
-            "history_search"
+            shell::OUTPUT | reader::READ
+                | "web_read_more"
+                | "history_search"
+                | catalog::READ_RECORD
                 | "memory_search"
                 | "skill_search"
                 | "skill_read"

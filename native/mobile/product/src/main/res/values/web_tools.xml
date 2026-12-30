@@ -1,0 +1,29 @@
+<resources>
+    <string name="web_page_number">第 %1$s 个网页</string>
+    <string name="web_tool_name">浏览器</string>
+    <string name="web_unsupported">当前系统浏览器不支持隔离登录，请更新 Android 系统 WebView。</string>
+    <string name="web_site_invalid">请填写完整的网站域名，例如 example.com。</string>
+    <string name="web_clear_interrupted">已撤销 %1$s 的长期授权，网站数据仍待清除。</string>
+    <string name="web_clear_resume">继续清除</string>
+    <string name="web_problem">无法更新网站数据，请重新打开后再试。</string>
+    <string name="web_hold">接管</string>
+    <string name="web_return">交还好友</string>
+    <string name="web_tab">网页</string>
+    <string name="web_back">回到聊天</string>
+    <string name="web_stop">关闭页面</string>
+    <string name="web_close_task">关闭本次任务的全部页面</string>
+    <string name="web_decline">拒绝接管</string>
+    <string name="web_working">好友正在操作</string>
+    <string name="web_offline_preview">本地预览</string>
+    <string name="web_keep_open">网页工作需要留在此聊天</string>
+    <string name="web_write_download">匿名下载文件到指定项目。</string>
+    <string name="web_pending">有网页等待接管</string>
+    <string name="web_once">允许一次</string>
+    <string name="web_warning">网页内容和操作结果可能发送给模型。请核对后再交还。</string>
+    <string name="web_upload">允许这个网站读取你选中的文件吗？</string>
+    <string name="web_upload_allow">允许读取</string>
+    <string name="web_task_failed">未能完成网页操作，请检查当前页面和网络。</string>
+    <string name="web_exit">离开会关闭这个聊天中的网页，并中断尚未完成的网页操作。确定离开吗？</string>
+    <string name="web_leave">关闭并离开</string>
+    <string name="web_cross_origin">已阻止跳转到其他网站。需要跨站登录时，请使用临时登录页。</string>
+</resources>

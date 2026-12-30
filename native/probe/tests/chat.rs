@@ -148,8 +148,7 @@ fn revision_change_during_dispatch_retires_the_old_answer_but_keeps_its_receipt(
 }
 
 #[test]
-fn unconfirmed_candidate_cannot_replace_an_answer_or_escape_by_edit_stop_or_restart() -> Result<()>
-{
+fn edit_survives_unknown_generation_and_cannot_bypass_reconciliation() -> Result<()> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let (h, k, t) = setup(dir.path(), &["earlier".into()], 8192)?;
     let original = submit(&h, &k, &t, "q")?;
@@ -190,16 +189,26 @@ fn unconfirmed_candidate_cannot_replace_an_answer_or_escape_by_edit_stop_or_rest
         h.reconcile_operation(&k, run, "wrong", "r"),
         Err(Error::Stale)
     ));
-    assert_eq!(
-        h.history(&k, &t, "", None, 2)?.records[0].answer.as_deref(),
-        Some("old")
-    );
+    let active = &h.history(&k, &t, "", None, 2)?.records[0];
+    assert_eq!(active.question, "new");
+    assert_eq!(active.version, Some(run));
+    assert_eq!(active.answer, None);
+    assert!(h.history(&k, &t, "old", None, 2)?.records.is_empty());
     assert!(h.history(&k, &t, "draft", None, 2)?.records.is_empty());
+    let visible = &h.timeline(&k, &t, "", None, 2)?.turns[0].lines;
+    assert_eq!(visible.len(), 2);
+    assert_eq!(visible[0].id, "q");
+    assert_eq!(visible[0].message, Message::User("new".into()));
+    assert!(matches!(&visible[1].message, Message::Assistant { text, .. } if text == "draft"));
+    assert_eq!(h.lookup_private(&k, &t, None, "q")?, run);
+    assert!(matches!(submit(&h, &k, &t, "q"), Err(Error::Conflict)));
     h.reconcile_operation(&k, run, &ops[0].id, "remote-confirmation")?;
     assert_eq!(h.status(&k, run)?.phase, Phase::Interrupted);
     assert_eq!(h.operations(&k, run)?[0].outcome, Outcome::Reconciled);
     assert!(matches!(resume(&h, &k, &t, run), Err(Error::Stale)));
-    let edited = h.replace_question(&k, &t, original, "next", Some("edited"))?;
+    let edited = h.replace_question(&k, &t, run, "next", Some("edited"))?;
+    assert_eq!(h.lookup_private(&k, &t, None, "q")?, edited);
+    assert_eq!(h.timeline(&k, &t, "", None, 2)?.turns[0].lines.len(), 1);
     let inspect = Model(|req: &Request| {
         assert_eq!(
             req.messages,
@@ -212,19 +221,22 @@ fn unconfirmed_candidate_cannot_replace_an_answer_or_escape_by_edit_stop_or_rest
     });
     h.converse(edited, &Runtime::new("local", &inspect))?;
     assert_eq!(
-        h.replace_question(&k, &t, original, "next", Some("edited"))?,
+        h.replace_question(&k, &t, run, "next", Some("edited"))?,
         edited
     );
     assert!(matches!(
-        h.replace_question(&k, &t, original, "next", None),
+        h.replace_question(&k, &t, run, "next", None),
         Err(Error::Conflict)
     ));
-    assert_eq!(h.answer_versions(&k, &t, original)?.len(), 2);
-    h.choose_answer(&k, &t, edited, original)?;
+    assert!(matches!(
+        h.replace_question(&k, &t, original, "stale", None),
+        Err(Error::Stale)
+    ));
     let page = h.history(&k, &t, "", None, 10)?;
     assert_eq!(page.records.len(), 2);
-    assert_eq!(page.records[0].version, Some(original));
-    assert!(h.history(&k, &t, "edited", None, 10)?.records.is_empty());
+    assert_eq!(page.records[0].version, Some(edited));
+    assert_eq!(page.records[0].answer.as_deref(), Some("done"));
+    assert_eq!(h.history(&k, &t, "edited", None, 10)?.records.len(), 1);
     h.forget_question(&k, &t, original)?;
     for id in [original, run, edited] {
         assert!(matches!(h.status(&k, id), Err(Error::Missing)));
@@ -259,6 +271,9 @@ impl Tools for Counter {
     ) -> Result<ToolResult> {
         assert!(!cancelled());
         self.effects.borrow_mut().push(c.id.clone());
+        if c.id == "failed-second" {
+            return Err(Error::Retryable);
+        }
         Ok(ToolResult {
             receipt: format!("tool-{}", c.id),
             value: json!({"v":c.id}),
@@ -342,11 +357,53 @@ fn full_protocol_format_retry_keeps_paired_tools_and_does_not_repeat_effects() -
     let next = submit(&h, &k, &t, "q2")?;
     let verify = Model(|req: &Request| {
         assert!(
-            matches!(&req.messages[..],[Message::User(_),Message::Assistant{text,reasoning:None,calls},Message::User(_)] if text=="answer" && calls.is_empty())
+            matches!(&req.messages[..],[
+                Message::User(_),
+                Message::Assistant{reasoning:None,calls:batch,..},
+                Message::Tool{id,..},
+                Message::Assistant{text,reasoning:None,calls},
+                Message::User(_)
+            ] if batch.len()==1 && batch[0].id=="x" && id=="x" && text=="answer" && calls.is_empty())
         );
         Ok(answer("ok"))
     });
     h.converse(next, &Runtime::new("local", &verify))?;
+    Ok(())
+}
+
+// A failed second call must not cost the owner the first result or revive the old answer.
+#[test]
+fn interrupted_reroll_keeps_only_received_tool_results_after_reopen() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (h, k, t) = setup(dir.path(), &[], 8192)?;
+    let first = submit(&h, &k, &t, "weather")?;
+    finish(&h, first, "Beijing")?;
+    let run = h.replace_question(&k, &t, first, "retry", None)?;
+    let tools = Counter::default();
+    let model = Model(|_: &Request| {
+        Ok(Turn {
+            calls: vec![call("Shanghai"), call("failed-second")],
+            ..answer("checking")
+        })
+    });
+    assert!(matches!(
+        h.converse(run, &Runtime::new("local", &model).with_tools(&tools)),
+        Err(Error::Invalid)
+    ));
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    let turn = &h.timeline(&k, &t, "", None, 1)?.turns[0];
+    assert_eq!(turn.phase, Some(Phase::Failed));
+    assert_eq!(turn.lines.len(), 3);
+    assert_eq!(turn.lines[0].message, Message::User("weather".into()));
+    assert!(
+        matches!(&turn.lines[1].message, Message::Assistant { calls, .. } if calls == &[call("Shanghai")])
+    );
+    assert!(
+        matches!(&turn.lines[2].message, Message::Tool { id, value } if id == "Shanghai" && value == &json!({"v":"Shanghai"}))
+    );
+    assert!(h.history(&k, &t, "Beijing", None, 1)?.records.is_empty());
+    assert!(h.resume_step(&k, &t, run)?.is_none());
     Ok(())
 }
 
@@ -479,11 +536,105 @@ fn history_change_invalidates_continuation_even_if_the_same_question_is_still_la
 }
 
 #[test]
+fn foreground_start_can_only_consume_the_exact_saved_replacement_once() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (h, k, t) = setup(dir.path(), &[], 8192)?;
+    let old = submit(&h, &k, &t, "weather")?;
+    finish(&h, old, "Beijing")?;
+    let page = h.timeline(&k, &t, "", None, 1)?;
+    let mut seen = Seen {
+        compaction: None,
+        policy: page.policy,
+        selection: page.selection,
+        history: page.revision,
+    };
+    let staged = h.prepare_replacement(&k, &t, old, "replace", Some("Shanghai"), &seen)?;
+    assert!(h.ready(&k, 10)?.is_empty());
+    assert_eq!(h.stop(&k, staged)?, Phase::Stopped);
+    assert!(matches!(
+        h.start_prepared(&k, &t, staged),
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        h.prepare_replacement(&k, &t, staged, "again", None, &seen),
+        Err(Error::Stale)
+    ));
+    seen.history = h.timeline(&k, &t, "", None, 1)?.revision;
+    let next = h.prepare_replacement(&k, &t, staged, "again", None, &seen)?;
+    assert!(matches!(
+        h.start_prepared(&k, &t, staged),
+        Err(Error::Stale)
+    ));
+    h.start_prepared(&k, &t, next)?;
+    assert!(matches!(h.start_prepared(&k, &t, next), Err(Error::Stale)));
+    finish(&h, next, "Cloudy")?;
+    let reply = h.history(&k, &t, "", None, 10)?;
+    assert_eq!(reply.records.len(), 1);
+    assert_eq!(reply.records[0].question, "Shanghai");
+    assert_eq!(reply.records[0].answer.as_deref(), Some("Cloudy"));
+    Ok(())
+}
+
+#[test]
+fn literal_search_follows_the_original_question_through_replacement_and_removal() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (h, k, t) = setup(dir.path(), &["天气".into()], 8192)?;
+    let other = h.add_assistant(&k, "chat", &["北京".into()], "original")?;
+    let root = submit(&h, &k, &t, "北京是晴天吗？")?;
+    finish(&h, root, "原回答: W_X(1)")?;
+    let seq = h.history(&k, &t, "w_x(", None, 1)?.records[0].seq;
+    for q in ["京", "北京", "X(1)", ": ", "_", "天吗？"] {
+        assert_eq!(h.history(&k, &t, q, None, 10)?.records[0].seq, seq);
+    }
+    assert!(h.history(&k, &t, "?", None, 10)?.records.is_empty());
+    let new = h.replace_question(&k, &t, root, "edit", Some("上海"))?;
+    finish(&h, new, "下雨。")?;
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    for _ in 0..2 {
+        assert!(h.history(&k, &t, "北京", None, 10)?.records.is_empty());
+        assert!(h.timeline(&k, &t, "W_X", None, 10)?.turns.is_empty());
+        assert_eq!(h.timeline(&k, &t, "雨", None, 1)?.turns[0].seq, seq);
+        assert_eq!(h.history(&k, &other, "北京", None, 10)?.records.len(), 1);
+        h.rebuild_indexes(&k)?;
+    }
+    h.forget_question(&k, &t, root)?;
+    assert!(h.timeline(&k, &t, "雨", None, 1)?.turns.is_empty());
+    h.rebuild_indexes(&k)?;
+    assert!(h.history(&k, &t, "上海", None, 1)?.records.is_empty());
+    let next = submit(&h, &k, &t, "follow-on")?;
+    finish(&h, next, "新的记录")?;
+    let current = h.timeline(&k, &t, "", None, 4)?;
+    assert!(current.turns[0].seq > seq);
+    assert!(matches!(
+        h.clear_private(&k, &t, current.revision - 1),
+        Err(Error::Stale)
+    ));
+    assert_eq!(h.timeline(&k, &t, "记录", None, 4)?.turns.len(), 1);
+    h.clear_private(&k, &t, current.revision)?;
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    assert!(h.history(&k, &t, "", None, 10)?.records.is_empty());
+    assert!(h.history(&k, &t, "记录", None, 10)?.records.is_empty());
+    assert!(matches!(
+        h.locate_turn(&k, &t, current.turns[0].seq, current.revision, 3),
+        Err(Error::Stale)
+    ));
+    assert_eq!(h.history(&k, &other, "北京", None, 10)?.records.len(), 1);
+    assert!(matches!(
+        submit(&h, &k, &t, "follow-on"),
+        Err(Error::Conflict)
+    ));
+    Ok(())
+}
+
+#[test]
 fn stale_cursor_and_stale_compaction_cannot_apply_to_newer_history_or_other_assistants()
 -> Result<()> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let initial: Vec<_> = (0..10005).map(|i| format!("row-{i:05}")).collect();
-    let (h, k, t) = setup(dir.path(), &initial, 1024)?;
+    let window = 32768;
+    let (h, k, t) = setup(dir.path(), &initial, window)?;
     let other = h.add_assistant(&k, "chat", &["separate".into()], "original")?;
     let forward = h.bind(&k, &t, Scope::Forward)?;
     assert!(matches!(
@@ -514,20 +665,45 @@ fn stale_cursor_and_stale_compaction_cannot_apply_to_newer_history_or_other_assi
         }
     }
     assert_eq!(count, initial.len());
-    let obsolete = h.compression_preview(&k, &t, 10)?;
+    let observed = || -> Result<Seen> {
+        let page = h.timeline(&k,&t,"",None,1)?;
+        Ok(Seen { selection:page.selection, policy:page.policy, history:page.revision,
+                  compaction:Some(h.compression_preference(&k)?) })
+    };
+    let obsolete = observed()?;
     let first = h.history(&k, &t, "row-00000", None, 1)?.records[0].seq;
+    let around = h.locate_turn(&k, &t, first + 500, page.revision, 9)?;
+    assert_eq!(
+        around.turns[4].lines[0].message,
+        Message::User(initial[500].clone())
+    );
+    assert!(matches!(
+        h.locate_turn(&k, &other, first + 500, 0, 9),
+        Err(Error::Missing | Error::Stale)
+    ));
+    let older = h.timeline(&k, &t, "", around.next.as_ref(), 9)?;
+    assert_eq!(older.turns[0].seq + 1, around.turns.last().unwrap().seq);
     h.pin_history(&k, &t, first, page.revision, true)?;
+    assert!(matches!(
+        h.locate_turn(&k, &t, first, page.revision, 9),
+        Err(Error::Stale)
+    ));
     assert!(matches!(
         h.history(&k, &t, "ROW-", Some(cursor), 1),
         Err(Error::Stale)
     ));
     assert!(matches!(
-        h.apply_compression(&k, &obsolete, "v"),
+        h.compact_private(&k,&t,"obsolete",&obsolete,&[("local",1)]),
         Err(Error::Stale)
     ));
-    let preview = h.compression_preview(&k, &t, 60)?;
-    assert_eq!(preview.prefix().len(), initial.len() - 61);
-    h.apply_compression(&k, &preview, "stored")?;
+    let compact = h.compact_private(&k,&t,"manual",&observed()?,&[("local",1)])?;
+    let writer = Model(|req:&Request| {
+        let raw = serde_json::to_string(req).unwrap();
+        assert!(!raw.contains(&initial[0]) && !raw.contains(initial.last().unwrap()));
+        assert!(!raw.contains("separate"));
+        Ok(answer("stored"))
+    });
+    assert_eq!(h.converse(compact,&Runtime::new("local",&writer))?,Phase::Compacted);
     let id = submit(&h, &k, &t, "current")?;
     let inspect = Model(|req: &Request| {
         assert!(matches!(&req.messages[0],Message::Summary(s) if s.contains("stored")));
@@ -535,7 +711,7 @@ fn stale_cursor_and_stale_compaction_cannot_apply_to_newer_history_or_other_assi
             assert!(req.messages.contains(&Message::User(initial[i].clone())));
         }
         assert_eq!(req.messages.last(), Some(&Message::User("current".into())));
-        assert!(serde_json::to_vec(req).unwrap().len() <= 896);
+        assert!(serde_json::to_vec(req).unwrap().len() <= window-128);
         Ok(answer("ok"))
     });
     h.converse(id, &Runtime::new("local", &inspect))?;
@@ -546,7 +722,7 @@ fn stale_cursor_and_stale_compaction_cannot_apply_to_newer_history_or_other_assi
     let huge = submit(&h, &k, &t, &"z".repeat(120))?;
     h.stop(&k, huge)?;
     let mut request = input(&t, "too-large");
-    request.text = "雪".repeat(400);
+    request.text = "雪".repeat(window/3+1);
     let Receipt::Admitted { run } = h.submit(&k, &request)? else {
         panic!()
     };

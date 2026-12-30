@@ -11,6 +11,9 @@
     <string name="work_stopped">已停止</string>
     <string name="work_interrupted">工作中断，请先核对进度。</string>
     <string name="work_failed">未完成</string>
+    <string name="work_refused">已拒绝</string>
+    <string name="work_expired">确认已失效</string>
+    <string name="work_revoked">已撤回</string>
     <string name="work_unavailable">未能继续这项工作，请核对助手的模型和权限。</string>
     <string name="work_empty">助手安排的分身和好友间的委托会出现在这里。</string>
     <string name="work_open">查看工作对话</string>

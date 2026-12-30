@@ -20,6 +20,7 @@ pub enum Action {
     },
     Execute {
         plan: i64,
+        workspace: Option<crate::resources::TaskSpace>,
         instruction: String,
         check: bool,
     },
@@ -67,7 +68,7 @@ pub(super) fn identity(db: &Connection, key: &Credential) -> Result<(i64, bool)>
     .ok_or(Error::Denied)
 }
 
-fn pending(db: &Connection, recipient: i64) -> Result<Vec<Approval>> {
+pub(super) fn pending(db: &Connection, recipient: i64) -> Result<Vec<Approval>> {
     live(db)?;
     let mut result = Vec::new();
     let mut query=db.prepare("SELECT p.ticket,p.run,r.assistant,p.subject,p.item,p.digest FROM ch_approvals p
@@ -95,6 +96,28 @@ fn pending(db: &Connection, recipient: i64) -> Result<Vec<Approval>> {
     Ok(result)
 }
 
+/// The active chat may show only its own still-valid delegation ticket.
+pub(crate) fn delegation_review(db: &Connection, run: i64) -> Result<Option<Approval>> {
+    let ticket = db.prepare_cached(
+        "SELECT ticket,item,digest FROM ch_approvals WHERE run=? AND subject=? ORDER BY rowid LIMIT 1",
+    )?.query_row(params![run, DELEGATE], |r| {
+        Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)?, r.get::<_,String>(2)?))
+    }).optional()?;
+    let Some((revision, id, digest)) = ticket else {
+        return Ok(None);
+    };
+    let action = preview(db, DELEGATE, id)?;
+    if crate::digest(encode(&action)?.as_bytes()) != digest {
+        return Err(Error::Stale);
+    }
+    let assistant = db.query_row("SELECT assistant FROM runs WHERE id=?", [run], |r| r.get(0))?;
+    Ok(Some(Approval {
+        ticket: Ticket { run, revision },
+        assistant,
+        action,
+    }))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum NoticeKind {
@@ -115,6 +138,9 @@ pub enum NoticeKind {
     Group {
         room: i64,
         post: i64,
+    },
+    Work {
+        thread: i64,
     },
     Return {
         receipt: i64,
@@ -143,6 +169,10 @@ fn result_notice(db: &Connection, run: i64, phase: Phase) -> Result<Option<Notic
         return Ok(None);
     }
     Ok(match route(db, run)? {
+        Route::Work if phase == Phase::Answered => Some(NoticeKind::Work {
+            thread: background::thread(db, run)?,
+        }),
+        Route::Work => None,
         Route::Group => db
             .query_row(
                 "SELECT p.room,p.id FROM ch_group_work w JOIN ch_posts p ON p.id=w.publication
@@ -158,20 +188,15 @@ fn result_notice(db: &Connection, run: i64, phase: Phase) -> Result<Option<Notic
             .optional()?,
         Route::Task => {
             let (plan, notice): (i64, String) = db.query_row(
-                "SELECT p.id,p.notice FROM ch_plans p JOIN ch_occurrences o ON o.plan=p.id
+                "SELECT o.plan,o.notice FROM ch_occurrences o
                 WHERE o.run=?",
                 [run],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let outcome = tasks::outcome(db, run)?;
-            let notify = match outcome {
-                TaskOutcome::Completed | TaskOutcome::Matched => notice == "all",
-                TaskOutcome::Failed | TaskOutcome::Interrupted | TaskOutcome::Unknown => {
-                    notice != "none"
-                }
-                _ => false,
-            };
-            notify.then_some(NoticeKind::Task { plan, outcome })
+            outcome
+                .should_notify(&notice)
+                .then_some(NoticeKind::Task { plan, outcome })
         }
         Route::Delegate => db
             .query_row(
@@ -300,9 +325,15 @@ pub(super) fn channel_batch(
         }
     }
     if owner {
-        let mut q=db.prepare("SELECT c.run,r.phase FROM ch_runs c JOIN runs r ON r.id=c.run
-            WHERE (c.run>(SELECT after_run FROM ch_session) OR c.run IN (SELECT run FROM ch_resumed))
-            AND NOT EXISTS(SELECT 1 FROM ch_seen s WHERE s.recipient=? AND s.event='result:'||c.run) ORDER BY c.run")?;
+        // Seek into this session's tail and look up the few older resumed
+        // jobs separately, keeping one ordered stream of unseen receipts.
+        let mut q=db.prepare_cached("WITH recent(run) AS (
+            SELECT run FROM ch_runs WHERE run>(SELECT after_run FROM ch_session)
+            UNION ALL
+            SELECT c.run FROM ch_resumed x CROSS JOIN ch_runs c ON c.run=x.run
+              WHERE x.run<=(SELECT after_run FROM ch_session)
+        ) SELECT c.run,r.phase FROM recent c CROSS JOIN runs r ON r.id=c.run
+        WHERE NOT EXISTS(SELECT 1 FROM ch_seen s WHERE s.recipient=? AND s.event='result:'||c.run) ORDER BY c.run")?;
         let mut rows = q.query([recipient])?;
         while let Some(row) = rows.next()? {
             let run = row.get(0)?;
@@ -320,7 +351,7 @@ pub(super) fn channel_batch(
         // Once per host session: the condition persists until the owner acts.
         let mut lost = db.prepare(
             "SELECT p.id,p.revision,(SELECT max(o.run) FROM ch_occurrences o WHERE o.plan=p.id)
-            FROM ch_plans p WHERE p.zone_lost=1 ORDER BY p.id",
+            FROM ch_plans p WHERE p.zone_lost=1 AND p.assistant IS NOT NULL ORDER BY p.id",
         )?;
         let mut rows = lost.query([])?;
         while notices.len() < limit

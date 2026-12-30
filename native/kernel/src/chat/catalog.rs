@@ -7,6 +7,24 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Catalog<'a>(HashMap<String, &'a dyn Tools>);
+
+pub(super) fn remaining(tools: &[ToolSpec]) -> usize {
+    // Reserve one slot for the plan whenever a tool is present.
+    super::MAX_TOOLS.saturating_sub(tools.len() + 1)
+}
+
+pub(super) fn finish(tools: &mut Vec<ToolSpec>) -> Result<()> {
+    if !tools.is_empty() {
+        if tools.len() >= super::MAX_TOOLS {
+            return Err(Error::Budget);
+        }
+        if tools.iter().any(|t| t.name == super::plan::NAME) {
+            return Err(Error::Invalid);
+        }
+        tools.push(super::plan::spec());
+    }
+    Ok(())
+}
 impl<'a> Catalog<'a> {
     pub fn install(
         &mut self,
@@ -40,6 +58,7 @@ impl<'a> Catalog<'a> {
         active: &Active,
         request: &Request,
         replay: &[Option<Value>],
+        current: usize,
     ) -> Result<(Request, Vec<Option<Value>>)> {
         let mut visual = Request {
             model: request.model.clone(),
@@ -53,13 +72,17 @@ impl<'a> Catalog<'a> {
         for (index, msg) in request.messages.iter().enumerate() {
             visual.messages.push(msg.clone());
             native.push(replay[index].clone());
+            if index < current { continue; }
             if let Message::Assistant { calls, .. } = msg {
                 pending = calls;
             }
             if let Message::Tool { id, .. } = msg
                 && pending.last().is_some_and(|c| c.id == *id)
             {
-                for call in pending.iter().filter(|c| c.name != super::plan::NAME) {
+                for call in pending
+                    .iter()
+                    .filter(|c| c.name != super::plan::NAME && !c.id.starts_with("delivery-"))
+                {
                     if let Some(image) =
                         self.owner(call)?.visual(&active.target, active.run, call)?
                     {

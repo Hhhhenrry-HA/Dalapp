@@ -13,10 +13,7 @@ fn count(value: &Value) -> Option<u32> {
 pub(super) fn chat_usage(report: &Value, model: &str) -> Usage {
     let standard = count(&report["prompt_tokens_details"]["cached_tokens"]);
     let hit = count(&report["prompt_cache_hit_tokens"]);
-    let deepseek = model
-        .rsplit('/')
-        .next()
-        .is_some_and(|m| m.to_ascii_lowercase().starts_with("deepseek"));
+    let deepseek = dalapp_kernel::chat::is_deepseek(model);
     let cached = if deepseek {
         [hit, standard]
     } else {

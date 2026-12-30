@@ -84,7 +84,22 @@ pub struct Settings {
     pub reasoning: bool,
 }
 
+/// A relay prefix is not the selected model. Both the journal projection
+/// and the two wire adapters must agree about this replay requirement.
+pub fn is_deepseek(model: &str) -> bool {
+    model
+        .rsplit('/')
+        .next()
+        .is_some_and(|part| part.to_ascii_lowercase().contains("deepseek"))
+}
+
 impl Settings {
+    pub fn needs_tool_thinking(&self, model: &str, has_tools: bool) -> bool {
+        has_tools
+            && is_deepseek(model)
+            && !(self.reasoning && self.reasoning_effort == Some(ReasoningEffort::Off))
+    }
+
     pub fn is_default(&self) -> bool {
         self.max_output.is_none()
             && self.reasoning_effort.is_none()
@@ -125,14 +140,32 @@ pub struct Preset {
 }
 
 impl Preset {
-    pub(super) fn input_bytes(&self) -> usize {
-        let available = self.window.saturating_sub(self.reserve);
-        if self.token_budget {
-            // Inverse of ContextTokens' ceil((bytes+1) * 100 / 335).
-            (available * 335 / 100).saturating_sub(1)
-        } else {
-            available
+    // With an inherited switch DeepSeek may stream reasoning even when a
+    // manually configured preset does not advertise a thinking control.
+    pub(super) fn accepts_reasoning(&self) -> bool {
+        self.reasoning || is_deepseek(&self.name)
+    }
+
+    const BYTES: usize = 335;
+    const TOKENS: usize = 100;
+
+    pub(crate) fn units(&self, bytes: usize) -> usize {
+        if !self.token_budget {
+            return bytes;
         }
+        (((bytes as u128 + 1) * Self::TOKENS as u128).div_ceil(Self::BYTES as u128)) as usize
+    }
+
+    pub(super) fn bytes(&self, units: usize) -> usize {
+        if !self.token_budget {
+            return units;
+        }
+        let bytes = (units as u128 * Self::BYTES as u128 / Self::TOKENS as u128).saturating_sub(1);
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+
+    pub(super) fn input_bytes(&self) -> usize {
+        self.bytes(self.window.saturating_sub(self.reserve))
     }
 
     pub fn settings(&self) -> Settings {
@@ -157,6 +190,20 @@ pub struct Selection {
     pub revision: i64,
     pub service: String,
     pub model: Preset,
+}
+
+/// Read the assistant's choice and authority under the same home lock.
+/// A later permission change must invalidate an older permission editor.
+#[derive(Debug, Serialize)]
+pub struct Composer {
+    pub revision: i64,
+    pub selected: Option<Selection>,
+    pub policy: i64,
+    pub mode: crate::channels::ApprovalMode,
+    pub writable: bool,
+    pub history_epoch: i64,
+    pub input_limit: usize,
+    pub trigger: Option<usize>,
 }
 
 fn load(db: &Connection, id: &str) -> Result<Service> {
@@ -244,7 +291,7 @@ fn current(db: &Connection, assistant: &str) -> Result<(i64, Option<Selection>)>
     }
 }
 
-pub(super) fn selection(db: &Connection, assistant: &str) -> Result<Option<Selection>> {
+pub(crate) fn selection(db: &Connection, assistant: &str) -> Result<Option<Selection>> {
     Ok(current(db, assistant)?.1)
 }
 
@@ -256,7 +303,7 @@ pub(crate) fn bind_turn_model(
     model: &str,
 ) -> Result<()> {
     db.execute(
-        "INSERT INTO chat_turns(run,root,current,selection,service,model) VALUES (?1,?1,1,?2,?3,?4)",
+        "INSERT INTO chat_turns(run,root,selection,service,model) VALUES (?1,?1,?2,?3,?4)",
         params![run, revision, service, model],
     )?;
     Ok(())
@@ -282,9 +329,13 @@ pub(crate) fn bind_turn(
         }
         return Ok(());
     };
-    db.execute("INSERT INTO chat_turns(run,root,current,selection,service,model) VALUES (?1,?1,1,?2,?3,?4)",
-        params![run,chosen.revision,chosen.service,chosen.model.name])?;
-    Ok(())
+    bind_turn_model(
+        db,
+        run,
+        chosen.revision,
+        &chosen.service,
+        &chosen.model.name,
+    )
 }
 
 fn valid_id(value: &str) -> bool {
@@ -292,6 +343,16 @@ fn valid_id(value: &str) -> bool {
         && value.len() <= 256
         && value.trim() == value
         && !value.chars().any(char::is_control)
+}
+
+pub(crate) fn conditions(db: &Connection, assistant: &str) -> Result<(i64, bool, i64)> {
+    Ok(db.query_row(
+        "SELECT a.policy + coalesce(m.revision,0), a.writable, a.history_epoch
+         FROM assistants a LEFT JOIN ch_modes m ON m.assistant=a.id
+         WHERE a.id=?",
+        [assistant],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?)
 }
 
 impl Home {
@@ -382,6 +443,7 @@ impl Home {
         }
         stage()?;
         tx.commit()?;
+        state.compression.service_changed(&service.id);
         Ok(())
     }
 
@@ -431,6 +493,7 @@ impl Home {
             [id],
         )?;
         tx.commit()?;
+        state.compression.service_changed(id);
         Ok(())
     }
 
@@ -445,6 +508,37 @@ impl Home {
         current(&state.db, &target.assistant)
     }
 
+    pub fn composer(&self, owner: &Credential, target: &Target) -> Result<Composer> {
+        let mut state = self.state()?;
+        let db = &state.db;
+        Grant::owner(db, owner)?;
+        self.check_target(db, target)?;
+        let who = &target.assistant;
+        let (revision, selected) = current(db, who)?;
+        let (policy, writable, history_epoch) = conditions(db, who)?;
+        let mode = crate::channels::approval_mode(db, who)?;
+        let input_limit = selected.as_ref().map_or(0, |selection| {
+            selection
+                .model
+                .window
+                .saturating_sub(selection.model.reserve)
+        });
+        let preference = super::compact::preference(state.device(self)?)?;
+        let trigger = selected
+            .as_ref()
+            .and_then(|selection| super::compact::threshold(&selection.model, preference.percent));
+        Ok(Composer {
+            revision,
+            selected,
+            policy,
+            writable,
+            history_epoch,
+            mode,
+            input_limit,
+            trigger,
+        })
+    }
+
     /// Snapshot of the assistant's execution settings (including approval mode)
     /// and history revision shown alongside the model selector, so stale windows
     /// refuse new sends.
@@ -456,14 +550,7 @@ impl Home {
         let state = self.state()?;
         Grant::owner(&state.db, owner)?;
         self.check_target(&state.db, target)?;
-        let (policy, writable, history): (i64, bool, i64) = state.db.query_row(
-            "SELECT a.policy + coalesce(m.revision,0), a.writable, a.history_epoch
-             FROM assistants a LEFT JOIN ch_modes m ON m.assistant=a.id
-             WHERE a.id=?",
-            [&target.assistant],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        Ok((policy, writable, history))
+        conditions(&state.db, &target.assistant)
     }
 
     /// The context ring changes one chat, never the shared service preset.
@@ -477,7 +564,7 @@ impl Home {
         let state = self.state()?;
         Grant::owner(&state.db, owner)?;
         self.check_target(&state.db, target)?;
-        crate::work::idle(&state.db, &target.assistant)?;
+        crate::work::all_idle(&state.db, &target.assistant)?;
         let chosen = selection(&state.db, &target.assistant)?.ok_or(Error::Missing)?;
         if chosen.revision != expected {
             return Err(Error::Stale);
@@ -502,12 +589,12 @@ impl Home {
         service: &str,
         model: &str,
     ) -> Result<i64> {
-        let state = self.state()?;
+        let mut state = self.state()?;
         Grant::owner(&state.db, owner)?;
         self.check_target(&state.db, target)?;
         let chosen = preset(&state.db, service, model)?;
         // An owner's change waits for the current turn; retiring a service does not.
-        crate::work::idle(&state.db, &target.assistant)?;
+        crate::work::all_idle(&state.db, &target.assistant)?;
         let revision = expected.checked_add(1).ok_or(Error::Invalid)?;
         // The editor supplies an initial level, not a live setting shared by
         // all assistants that use this service. Reselecting keeps the slider.
@@ -527,6 +614,7 @@ impl Home {
         {
             return Err(Error::Stale);
         }
+        state.compression.reset(&target.assistant);
         Ok(revision)
     }
 }

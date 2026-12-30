@@ -53,6 +53,75 @@ fn status(s: &Resident, t: &Value, run: i64, phase: &str) -> Value {
         |v| v["phase"] == phase,
     )
 }
+// Reopening a pending bubble must not acknowledge a queue entry, cause a
+// second charge, or mistake a sibling's receipt for this conversation.
+fn pending_bubble(s: &Resident, address: &Value, id: &str) -> Value {
+    let mut saved = ok(
+        s,
+        json!({"action":"outbox","address":address,
+        "change":{"op":"save","id":id,"packet":"{}"}}),
+    );
+    for event in ["detached", "dispatch"] {
+        saved = ok(
+            s,
+            json!({"action":"outbox","address":address,
+            "change":{"op":"move","id":id,"revision":saved[0]["revision"],"event":event}}),
+        );
+    }
+    json!({"action":"pending_local","address":address})
+}
+// A late acknowledgement belongs to the original destination and attempt.
+// Local reconciliation must never turn a remote unknown into a retry.
+#[test]
+fn remote_outbox_is_not_settled_by_the_phone_or_an_older_attempt() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let calls = Arc::default();
+    let (s, key) = start(dir.path(), &calls)?;
+    let mail =
+        |address: &str, change: Value| json!({"action":"outbox","address":address,"change":change});
+    let address = "host:A:B";
+    let save = |id: &str| json!({"op":"save","id":id,"packet":"same text"});
+    let step = |row: &Value, event: &str| {
+        mail(
+            address,
+            json!({"op":"move","id":"a","revision":row[0]["revision"],"event":event}),
+        )
+    };
+    let first = ok(&s, mail(address, save("a")));
+    assert_eq!(first, ok(&s, mail(address, save("a"))));
+    assert_eq!(call(&s, mail("host:A:C", save("a")))["error"], "conflict");
+    let pending = ok(&s, step(&ok(&s, step(&first, "detached")), "dispatch"));
+    let second = ok(&s, mail(address, save("b")));
+    s.close()?;
+    let owner = Credential::restore(key);
+    let s = Resident::start(
+        Home::open(&dir.path().join("home"), &owner)?,
+        owner,
+        Ports::default(),
+    )?;
+    let read = mail(address, json!({"op":"read"}));
+    assert_eq!(
+        call(&s, json!({"action":"pending_local","address":address}))["error"],
+        "missing"
+    );
+    assert_eq!(ok(&s, read.clone()), json!([pending[0], second[0]]));
+    assert_eq!(ok(&s, mail("host:A:C", json!({"op":"read"}))), json!([]));
+    for event in ["retry", "discard"] {
+        assert_eq!(call(&s, step(&pending, event))["error"], "stale");
+    }
+    let failed = ok(&s, step(&pending, "failed"));
+    let active = ok(&s, step(&ok(&s, step(&failed, "retry")), "dispatch"));
+    assert_eq!(call(&s, step(&pending, "accepted"))["error"], "stale");
+    let accepted = ok(&s, step(&active, "accepted"));
+    assert_eq!(call(&s, step(&accepted, "retry"))["error"], "stale");
+    ok(&s, step(&accepted, "published"));
+    assert_eq!(ok(&s, read.clone()), second);
+    ok(&s, mail(address, json!({"op":"retire"})));
+    assert_eq!(ok(&s, read), json!([]));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    s.close()
+}
+
 /// Build a send intent using the assistant's live preconditions (policy + history).
 fn send_live(s: &Resident, t: &Value, request: &str, text: &str) -> Value {
     let m = ok(s, json!({"action":"models","target":t}));
@@ -119,9 +188,130 @@ impl ChatModel for Model {
             calls: vec![],
         };
         match r.messages.last().unwrap() {
-            Message::User(q) if q == "hold" => {
+            Message::User(q) if q == "find the original delivery" => {
+                turn.calls.push(ToolCall {
+                    id: "history".into(),
+                    name: "search_work".into(),
+                    arguments: json!({"query":"change dates"}),
+                });
+            }
+            Message::Tool { id, value } if id == "history" => {
+                let hit = &value[0];
+                turn.calls.push(ToolCall {
+                    id: "inspect".into(),
+                    name: "agent_status".into(),
+                    arguments: json!({"id":hit["id"],"run":hit["run"]}),
+                });
+            }
+            Message::Tool { id, value } if id == "inspect" => {
+                assert!(
+                    value["recent"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("changed")
+                );
+                turn.text = "found original delivery".into();
+            }
+            Message::User(q) if q == "primary needs help" => {
+                // Start four primary conversations before allowing any of
+                // them to dispatch their child. None can finish on its own.
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while self.0.load(Ordering::SeqCst) < 4 {
+                    if Instant::now() >= deadline || !progress(Delta::Text(String::new())) {
+                        return Err(Error::Stale);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                turn.calls.push(ToolCall {
+                    id: "help".into(),
+                    name: "spawn_agent".into(),
+                    arguments: json!({"title":"核对","instruction":"独立交付"}),
+                });
+            }
+            Message::Tool { id, value } if id == "help" => {
+                turn.calls.push(ToolCall {
+                    id: "receive".into(),
+                    name: "wait_agent".into(),
+                    arguments: json!({"id":value["id"],"run":value["run"]}),
+                });
+            }
+            Message::Tool { id, value } if id == "receive" => {
+                assert_eq!(value["recent"][0]["text"], "result");
+                turn.text = "received".into();
+            }
+            Message::User(q) if q == "split private plan" => {
+                assert!(r.tools.iter().any(|s| s.name == "spawn_agent"));
+                for id in ["first", "second"] {
+                    turn.calls.push(ToolCall {
+                        id: id.into(),
+                        name: "spawn_agent".into(),
+                        arguments: json!({"title":"核对","instruction":"hold"}),
+                    });
+                }
+            }
+            Message::Tool { id, value } if id == "second" => {
+                let worker = value["id"].as_str().unwrap();
+                turn.calls.push(ToolCall {
+                    id: "gather".into(),
+                    name: "wait_agent".into(),
+                    arguments: json!({"id":worker,"run":value["run"]}),
+                });
+            }
+            Message::Tool { id, value } if id == "gather" => {
+                assert_eq!(value["instruction"], "hold");
+                let first = value["recent"][0]["text"].as_str().unwrap();
+                assert!(first.starts_with("changed"));
+                // The queued turn already owns the head. Pagination must still
+                // return exactly the remaining characters from this delivery.
+                assert_eq!(value["next"].as_u64(), Some(first.chars().count() as u64));
+                turn.calls.push(ToolCall {
+                    id: "remainder".into(),
+                    name: "agent_status".into(),
+                    arguments: json!({"id":value["work"]["id"],"run":value["work"]["run"],"offset":value["next"]}),
+                });
+            }
+            Message::Tool { id, value } if id == "remainder" => {
+                let Message::Tool { value: first, .. } = &r.messages[r.messages.len() - 3] else {
+                    panic!()
+                };
+                assert_eq!(first["work"]["run"], value["work"]["run"]);
+                assert_eq!(
+                    first["recent"][0]["text"].as_str().unwrap().to_owned()
+                        + value["recent"][0]["text"].as_str().unwrap(),
+                    format!("changed{}出处", "日期".repeat(1800))
+                );
+                assert!(value["next"].is_null());
+                turn.text = "gathered".into();
+            }
+            Message::User(q) if q == "work followup" => {
+                assert!(matches!(r.messages.first(), Some(Message::User(t)) if t=="hold"));
+                assert!(
+                    r.tools
+                        .iter()
+                        .all(|s| s.name != "spawn_agent" && s.name != "history_search")
+                );
+                assert!(
+                    r.messages
+                        .iter()
+                        .any(|m| matches!(m,Message::User(t) if t=="change dates"))
+                );
+                assert!(
+                    !r.messages
+                        .iter()
+                        .any(|m| matches!(m,Message::User(t) if t=="split private plan"))
+                );
+                turn.text = "finished followup".into();
+            }
+            Message::User(q) if q == "continue after stop" => {
+                assert!(matches!(r.messages.as_slice(),
+                    [Message::User(first), Message::User(change), Message::User(_)]
+                    if first == "hold" && change == "keep original dates"));
+            }
+            Message::User(q) if q == "hold" || q == "keep original dates" => {
                 progress(Delta::Reasoning("not a public answer".into()));
-                progress(Delta::Text("draft".into()));
+                progress(Delta::Text(
+                    if q == "hold" { "draft" } else { "part two" }.into(),
+                ));
                 let start = Instant::now();
                 while progress(Delta::Text(String::new())) {
                     if start.elapsed() > Duration::from_secs(6) {
@@ -131,6 +321,32 @@ impl ChatModel for Model {
                 }
             }
             Message::User(q) if q == "lost" => return Err(Error::Unconfirmed),
+            Message::User(q) if q == "change dates" => {
+                assert!(matches!(&r.messages[..], [
+                    Message::User(first),
+                    Message::Assistant{text,reasoning:None,calls},
+                    Message::User(_)
+                ] if first=="hold" && text=="draft" && calls.is_empty()));
+                turn.text = if r.tools.iter().any(|s| s.name == "spawn_agent") {
+                    "changed".into()
+                } else {
+                    format!("changed{}出处", "日期".repeat(1800))
+                };
+            }
+            Message::User(q) if q == "next question" => {
+                assert!(matches!(&r.messages[..], [
+                    Message::User(first),
+                    Message::Assistant{text,..},
+                    Message::User(correction),
+                    Message::Assistant{text:answer,..},
+                    Message::User(_)
+                ] if first=="hold" && text=="draft" && correction=="change dates" && answer=="changed"));
+            }
+            Message::User(q) if q == "after the edit" => {
+                assert!(
+                    matches!(&r.messages[r.messages.len()-2],Message::Tool{id,value} if id=="a" && value["revision"]==2)
+                );
+            }
             Message::User(q) if q == "retry" => return Err(Error::Retryable),
             Message::User(q) if q.starts_with("write:") => {
                 turn.text.clear();
@@ -432,6 +648,8 @@ fn reconnect_can_only_continue_the_failed_dispatch_the_owner_saw() -> Result<()>
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert!(first["resume_step"].is_string());
     assert_eq!(first["resume_step"], first["operations"][3]["id"]);
+    let visible = |run: i64| json!({"action":"turn_progress","target":target,"run":run});
+    assert_eq!(ok(&s, visible(run))["resume_step"], first["resume_step"]);
     let resume = json!({"action":"resume","run":run,"target":target,"step":first["resume_step"]});
     s.close()?;
     let owner = Credential::restore(key);
@@ -452,12 +670,16 @@ fn reconnect_can_only_continue_the_failed_dispatch_the_owner_saw() -> Result<()>
     let pending = status(&s, &target, run, "Unconfirmed");
     assert!(pending["resume_step"].is_null());
     let op = &pending["operations"][0]["id"];
+    let frame = ok(&s, visible(run));
+    assert_eq!(frame["receipt"]["id"], *op);
+    assert!(frame["resume_step"].is_null());
     let reconcile = json!({"action":"reconcile","target":target,"run":run,"operation":op,"receipt":"checked-outside"});
     ok(&s, reconcile.clone());
     assert_eq!(call(&s, reconcile)["error"], "stale");
     let closed = status(&s, &target, run, "Interrupted");
     assert_eq!(closed["operations"][0]["outcome"], "Reconciled");
     assert!(closed["resume_step"].is_null());
+    assert!(ok(&s, visible(run))["receipt"].is_null());
     // A step with an unknown outcome is never sent again automatically.
     assert_eq!(calls.load(Ordering::SeqCst), 9);
     s.close()
@@ -529,6 +751,534 @@ fn cancellation_is_not_success_or_a_replay_and_shutdown_releases_the_writer() ->
     Ok(())
 }
 
+// Multiple waiting primary conversations must not stall an admitted child
+// or leave the owner paying for repeated status calls.
+#[test]
+fn waiting_primary_conversations_do_not_starve_their_own_work() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let calls = Arc::default();
+    let (s, _) = start(dir.path(), &calls)?;
+    let mut all = vec![];
+    for n in 0..4 {
+        let t = choose(&s);
+        let run = admitted(&s, &send(&t, &format!("parent-{n}"), "primary needs help"));
+        all.push((t, run));
+    }
+    for (t, run) in all {
+        status(&s, &t, run, "Answered");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 16);
+    s.close()
+}
+
+// A work thread can spend real money. A stale click must not launch or stop
+// another run, or copy a sibling's input to the main conversation.
+#[test]
+fn independent_background_work_uses_the_same_runner_without_sharing_conversations() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let calls = Arc::default();
+    let (s, key) = start(dir.path(), &calls)?;
+    let a = choose(&s);
+    let b = choose(&s);
+    let mut request = send(&a, "main", "split private plan");
+    request["compaction"] = json!({"percent":80});
+    let main = admitted(&s, &request);
+    let list = json!({"action":"work_list","target":a,"limit":32});
+    let jobs = until(
+        || ok(&s, list.clone()),
+        |j| j.as_array().unwrap().len() == 2,
+    );
+    let second = jobs[0]["run"].as_i64().unwrap();
+    let first = jobs[1]["run"].as_i64().unwrap();
+    assert_eq!(jobs[0]["title"], jobs[1]["title"]);
+    assert_ne!(second, first);
+    let visible = |run: i64| {
+        until(
+            || ok(&s, json!({"action":"run","target":a,"run":run})),
+            |r| r["progress"]["text"] == "draft",
+        )
+    };
+    let old = visible(first);
+    let other = visible(second);
+    let watch = |id: i64| json!({"action":"turn_progress","target":a,"thread":id,"run":second});
+    assert_eq!(call(&s, watch(first))["error"], "missing");
+    let progress = ok(&s, watch(second));
+    assert_eq!(progress["progress"]["text"], "draft");
+    assert_eq!(progress["turn"]["input_token"], other["input_token"]);
+    let stopped_queue = pending_bubble(&s, &jobs[1]["address"], "must-not-send");
+    ok(
+        &s,
+        json!({"action":"offer_input","target":a,"run":first,"token":old["input_token"],
+        "input":{"request":"must-not-send","text":"only after success","later":true}}),
+    );
+    assert_eq!(ok(&s, stopped_queue.clone())[0]["state"], "checking");
+    let page = |t: &Value, id: i64| json!({"action":"work_page","target":t,"id":id,"limit":1});
+    assert_eq!(call(&s, page(&b, second))["error"], "missing");
+    ok(
+        &s,
+        json!({"action":"offer_input","target":a,"run":first,"token":old["input_token"],
+        "input":{"request":"amend","text":"keep original dates","later":false}}),
+    );
+    until(
+        || ok(&s, json!({"action":"run","target":a,"run":first})),
+        |r| r["progress"]["text"] == "part two",
+    );
+    ok(&s, json!({"action":"stop","target":a,"run":first}));
+    status(&s, &a, first, "Stopped");
+    assert_eq!(ok(&s, stopped_queue)[0]["state"], "failed");
+    let offer = |token: &Value, id: &str, text: &str, later: bool| {
+        json!({"action":"offer_input","target":a,"run":second,"token":token,
+        "input":{"request":id,"text":text,"later":later}})
+    };
+    assert_eq!(
+        call(
+            &s,
+            offer(&old["input_token"], "intruder", "wrong window", false)
+        )["error"],
+        "stale"
+    );
+    let work_receipt = pending_bubble(&s, &jobs[0]["address"], "after");
+    let wrong = pending_bubble(&s, &jobs[1]["address"], "note");
+    for (id, text, later) in [
+        ("after", "work followup", true),
+        ("note", "change dates", false),
+    ] {
+        ok(&s, offer(&other["input_token"], id, text, later));
+    }
+    status(&s, &a, second, "Answered");
+    status(&s, &a, main, "Answered");
+    let latest = ok(&s, page(&a, second));
+    let followup = latest["work"]["run"].as_i64().unwrap();
+    assert_ne!(followup, second);
+    status(&s, &a, followup, "Answered");
+    assert_eq!(ok(&s, work_receipt), json!([]));
+    assert_eq!(call(&s, wrong)["error"], "conflict");
+    let mut previous = page(&a, second);
+    previous["before"] = json!(followup);
+    assert_eq!(ok(&s, previous)["turns"][0]["lines"][2]["id"], "note");
+    assert_eq!(
+        call(&s, json!({"action":"lookup","target":a,"request":"note"}))["error"],
+        "missing"
+    );
+    let search =
+        |t: &Value| json!({"action":"search_work","target":t,"query":"change dates","limit":10});
+    assert_eq!(ok(&s, search(&a))[0]["id"], second);
+    assert_eq!(ok(&s, search(&b)), json!([]));
+    let lookup =
+        |id, request: &str| json!({"action":"lookup_work","target":a,"id":id,"request":request});
+    assert_eq!(ok(&s, lookup(second, "note")), second);
+    assert_eq!(ok(&s, lookup(second, "after")), followup);
+    assert_eq!(call(&s, lookup(first, "note"))["error"], "missing");
+    let current = ok(&s, page(&a, second));
+    assert_eq!(current["turns"][0]["lines"][0]["id"], "after");
+    let mut follow = json!({"action":"continue_work", "target":a, "input":{
+        "id":second, "expected":followup, "request":"again", "text":"work followup",
+        "selection":current["selection"],"policy":current["policy"],"compaction":{"percent":80}
+    }});
+    for field in ["expected", "policy", "selection"] {
+        let mut stale = follow.clone();
+        stale["input"][field] = json!(0);
+        assert_eq!(call(&s, stale)["error"], "stale");
+    }
+    let p = ok(&s, json!({"action":"timeline","target":a,"limit":20}));
+    assert_eq!(p["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        p["turns"][0]["lines"].as_array().unwrap().last().unwrap()["message"]["Assistant"]["text"],
+        "gathered"
+    );
+    ok(
+        &s,
+        json!({"action":"clear_private","target":a,"revision":p["revision"]}),
+    );
+    let last = ok(&s, follow.clone()).as_i64().unwrap();
+    status(&s, &a, last, "Answered");
+    assert_eq!(ok(&s, follow.clone()), last);
+    follow["input"]["text"] = json!("different");
+    assert_eq!(call(&s, follow)["error"], "conflict");
+    s.sample(&dir.path().join("sample"))?;
+    s.close()?;
+    let owner = Credential::restore(key);
+    let mut ports = Ports::default();
+    ports.bind("test", 1, Model(calls.clone()), None)?;
+    let s = Resident::start(Home::open(&dir.path().join("home"), &owner)?, owner, ports)?;
+    assert_eq!(ok(&s, list).as_array().unwrap().len(), 2);
+    assert_eq!(ok(&s, lookup(second, "again")), last);
+    let recall = admitted(
+        &s,
+        &send_live(&s, &a, "recall", "find the original delivery"),
+    );
+    status(&s, &a, recall, "Answered");
+    assert_eq!(
+        ok(&s, page(&a, second))["turns"][0]["lines"][1]["message"]["Assistant"]["text"],
+        "finished followup"
+    );
+    let delete =
+        |expected: i64| json!({"action":"delete_work","target":a,"id":second,"expected":expected});
+    assert_eq!(call(&s, delete(second))["error"], "stale");
+    ok(&s, delete(last));
+    assert_eq!(call(&s, lookup(second, "again"))["error"], "missing");
+    assert_eq!(ok(&s, search(&a)), json!([]));
+    let stopped = ok(&s, page(&a, first));
+    assert_eq!(stopped["work"]["phase"], "Stopped");
+    let resumed = ok(
+        &s,
+        json!({"action":"continue_work","target":a,"input":{
+            "id":first,"expected":first,"request":"resume","text":"continue after stop",
+            "selection":stopped["selection"],"policy":stopped["policy"],"compaction":{"percent":80}
+        }}),
+    )
+    .as_i64()
+    .unwrap();
+    status(&s, &a, resumed, "Answered");
+    assert_eq!(calls.load(Ordering::SeqCst), 14);
+    s.close()
+}
+
+// A worker must retain the assignment through repeated cuts. A missing or
+// misrouted preset can expose private content or spend the owner's money.
+#[test]
+fn background_and_private_chat_keep_the_same_explicit_summary_service() -> Result<()> {
+    use dalapp_kernel::chat::{ModelRecord, ReasoningEffort, Usage};
+    const ASK: &str = "交付蓝色样稿的行号和出处";
+    const ANSWER: &str = "蓝色样稿见第十九行";
+    struct Engine {
+        writer: bool,
+        calls: Arc<AtomicUsize>,
+    }
+    impl ChatModel for Engine {
+        fn generate(
+            &self,
+            op: &str,
+            r: &Request,
+            _: &mut dyn FnMut(Delta) -> bool,
+        ) -> Result<Turn> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut out = Turn {
+                receipt: op.into(),
+                text: String::new(),
+                reasoning: None,
+                calls: vec![],
+            };
+            assert_eq!(r.model, "local");
+            if self.writer {
+                assert!(r.tools.is_empty());
+                assert_eq!(r.settings.max_output, Some(256));
+                assert!(serde_json::to_vec(r).unwrap().len() <= 4096 - 256);
+                assert!(
+                    matches!(r.messages.first(), Some(Message::User(goal)) if goal.starts_with(ASK))
+                );
+                assert!(
+                    !r.messages
+                        .iter()
+                        .any(|m| matches!(m,Message::User(s) if s.contains("主聊秘密")))
+                );
+                out.text = if r.messages.iter().any(
+                    |m| matches!(m,Message::Summary(t)|Message::User(t) if t.contains("第十九行")),
+                ) {
+                    ANSWER.into()
+                } else {
+                    "继续核对原始文件。".into()
+                };
+                return Ok(out);
+            }
+            assert_eq!(r.settings.reasoning_effort, Some(ReasoningEffort::High));
+            assert_eq!(r.settings.max_output, Some(1024));
+            assert!(serde_json::to_vec(r).unwrap().len() <= 16384 - 1024);
+            let make = |id: &str, name: &str, arguments: Value| ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments,
+            };
+            let first = r
+                .messages
+                .iter()
+                .find_map(|m| {
+                    if let Message::User(s) = m {
+                        Some(s)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            if let Some(data) = first.strip_prefix("主聊秘密:") {
+                match r.messages.last().unwrap() {
+                    Message::User(_) => out.calls.push(make(
+                        "split",
+                        "spawn_agent",
+                        json!({"title":"查原件","instruction":format!("{ASK}:{data}")}),
+                    )),
+                    Message::Tool { id, value } if id == "split" => {
+                        out.calls
+                            .push(make("collect", "wait_agent", json!({"id":value["id"]})))
+                    }
+                    Message::Tool { id, value } if id == "collect" => {
+                        assert!(
+                            value["recent"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|m| m["text"] == ANSWER)
+                        );
+                        out.text = "已收到交付".into();
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            } else {
+                assert!(r.tools.iter().any(|t| t.name == "file_read"));
+                assert!(
+                    r.tools
+                        .iter()
+                        .all(|t| t.name != "history_search" && t.name != "spawn_agent")
+                );
+                let data = first.strip_prefix(&format!("{ASK}:")).unwrap();
+                match r.messages.last().unwrap() {
+                    Message::User(_) => out.calls.push(make(
+                        "read",
+                        "file_read",
+                        serde_json::from_str(data).unwrap(),
+                    )),
+                    Message::Summary(t) if t.contains(ANSWER) => out.text = ANSWER.into(),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            Ok(out)
+        }
+        fn generate_reported(
+            &self,
+            op: &str,
+            r: &Request,
+            _: &[Option<Value>],
+            f: &mut dyn FnMut(Delta) -> bool,
+        ) -> Result<(Turn, Option<Value>, Option<Usage>)> {
+            let answer = self.generate(op, r, f)?;
+            Ok((
+                answer,
+                None,
+                Some(Usage {
+                    input: Some(27),
+                    output: Some(6),
+                    ..Usage::default()
+                }),
+            ))
+        }
+    }
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let owner = Credential::issue()?;
+    let home = Home::create(&dir.path().join("home"), &owner)?;
+    let mut ports = Ports::default();
+    let chat = Arc::<AtomicUsize>::default();
+    let writer = Arc::<AtomicUsize>::default();
+    for (id, summary, count) in [
+        ("test", false, chat.clone()),
+        ("notes", true, writer.clone()),
+    ] {
+        let reserve = if summary { 256 } else { 1024 };
+        home.register_service(
+            &owner,
+            &Service {
+                id: id.into(),
+                revision: 1,
+                models: vec![Preset {
+                    name: "local".into(),
+                    record: Some(ModelRecord {
+                        id: id.into(),
+                        display_name: "同名".into(),
+                    }),
+                    window: if summary { 4096 } else { 16384 },
+                    reserve,
+                    tools: !summary,
+                    reasoning: !summary,
+                    reasoning_effort: (!summary).then_some(ReasoningEffort::High),
+                    max_output: Some(reserve as u32),
+                    ..Preset::default()
+                }],
+            },
+        )?;
+        ports.bind(
+            id,
+            1,
+            Engine {
+                writer: summary,
+                calls: count,
+            },
+            None,
+        )?;
+    }
+    let s = Resident::start(home, owner, ports)?;
+    let t = choose(&s);
+    let project = ok(&s, json!({"action":"project","target":t,"name":"稿件"}))["id"].clone();
+    let choice = ok(
+        &s,
+        json!({"action":"prepare_import","target":t,"project":project,"name":"稿件.txt","base":null}),
+    );
+    let body = format!("第十九行：蓝色样稿。{}", "原始记录。".repeat(1800));
+    let v = ok(
+        &s,
+        json!({"action":"new_upload","choice":choice,"bytes":body.as_bytes()}),
+    );
+    let input = json!({"project":project,"version":v["id"]});
+    let mut request = send_live(&s, &t, "main", &format!("主聊秘密:{input}"));
+    request["compaction"] = json!({"percent":70,"record":"missing"});
+    assert_eq!(call(&s, request.clone())["error"], "missing");
+    assert_eq!(chat.load(Ordering::SeqCst), 0);
+    request["compaction"]["record"] = json!("notes");
+    let run = admitted(&s, &request);
+    status(&s, &t, run, "Answered");
+    let id = ok(&s, json!({"action":"work_list","target":t,"limit":1}))[0]["id"]
+        .as_i64()
+        .unwrap();
+    let worker = status(&s, &t, id, "Answered");
+    let n = writer.load(Ordering::SeqCst);
+    assert!(n > 1);
+    let main = status(&s, &t, run, "Answered");
+    assert!(
+        !main["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["summary"] == true)
+    );
+    let receipts = worker["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|op| op["summary"] == true)
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), n);
+    assert!(
+        receipts
+            .iter()
+            .all(|op| op["summary_usage"]["input"] == 27 && op["outcome"] == "Confirmed")
+    );
+    let page = ok(
+        &s,
+        json!({"action":"work_page","target":t,"id":id,"limit":1}),
+    );
+    let lines = page["turns"][0]["lines"].as_array().unwrap();
+    assert_eq!(lines[2]["message"]["Tool"]["value"]["text"], body);
+    assert_eq!(
+        lines.last().unwrap()["message"]["Assistant"]["text"],
+        ANSWER
+    );
+    assert_eq!(chat.load(Ordering::SeqCst), 5);
+    s.close()
+}
+
+#[test]
+fn input_belongs_to_one_live_reply_and_a_queue_item_waits_for_its_commit() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let calls = Arc::default();
+    let (s, key) = start(dir.path(), &calls)?;
+    let a = choose(&s);
+    let b = choose(&s);
+    let run = admitted(&s, &send(&a, "original", "hold"));
+    let current = until(
+        || ok(&s, json!({"action":"run","target":a,"run":run})),
+        |v| v["progress"]["text"] == "draft",
+    );
+    let token = &current["input_token"];
+    let offer = |target: &Value, id: &str, text: &str, later: bool| {
+        json!({
+            "action":"offer_input","target":target,"run":run,"token":token,
+            "input":{"request":id,"text":text,"later":later}
+        })
+    };
+    assert_eq!(
+        call(&s, offer(&b, "wrong", "intrude", false))["error"],
+        "stale"
+    );
+    let queued_bubble = pending_bubble(&s, &a["assistant"], "second");
+    let queued = offer(&a, "second", "next question", true);
+    ok(&s, queued.clone());
+    ok(&s, queued);
+    assert_eq!(
+        call(&s, offer(&a, "second", "changed payload", true))["error"],
+        "conflict"
+    );
+    let lookup = |id: &str| json!({"action":"lookup","target":a,"request":id});
+    assert_eq!(call(&s, lookup("second"))["error"], "missing");
+    assert_eq!(ok(&s, queued_bubble.clone())[0]["state"], "checking");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    pending_bubble(&s, &a["assistant"], "adjust");
+    ok(&s, offer(&a, "adjust", "change dates", false));
+    status(&s, &a, run, "Answered");
+    assert_eq!(ok(&s, lookup("adjust")), run);
+    let next = ok(&s, lookup("second")).as_i64().unwrap();
+    assert_ne!(run, next);
+    status(&s, &a, next, "Answered");
+    // A committed addition and its queued successor both retire at once.
+    assert_eq!(ok(&s, queued_bubble.clone()), json!([]));
+    assert_eq!(ok(&s, queued_bubble), json!([]));
+    assert_eq!(
+        ok(
+            &s,
+            json!({"action":"outbox","address":a["assistant"],"change":{"op":"read"}})
+        ),
+        json!([])
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let first = ok(&s, json!({"action":"timeline","target":a,"limit":1}));
+    let second = ok(
+        &s,
+        json!({"action":"timeline","target":a,"limit":1,"after":first["next"]}),
+    );
+    assert_eq!(first["turns"][0]["lines"][0]["id"], "second");
+    assert!(first["read_mark"].is_number() && second["read_mark"].is_null());
+    let rows = &second["turns"][0]["lines"];
+    assert_eq!(rows[0]["id"], "original");
+    assert_eq!(rows[1]["message"]["Assistant"]["text"], "draft");
+    assert_eq!(rows[2]["id"], "adjust");
+    assert_eq!(rows[3]["message"]["Assistant"]["text"], "changed");
+    assert_eq!(
+        call(&s, offer(&a, "late", "old page", false))["error"],
+        "stale"
+    );
+    assert_eq!(
+        call(&s, send_live(&s, &a, "adjust", "change dates"))["error"],
+        "conflict"
+    );
+    s.close()?;
+    let owner = Credential::restore(key);
+    let h = Home::open(&dir.path().join("home"), &owner)?;
+    let target = serde_json::from_value(a).unwrap();
+    let page = h.history(&owner, &target, "dates", None, 10)?;
+    assert_eq!(page.records.len(), 1);
+    let record = &page.records[0];
+    let reopened = h.timeline(&owner, &target, "dates", None, 10)?;
+    assert_eq!(
+        serde_json::to_value(&reopened.turns[0].lines).unwrap(),
+        *rows
+    );
+    assert_eq!(record.additions.len(), 1);
+    assert_eq!(record.additions[0].fragment.as_deref(), Some("draft"));
+    assert_eq!(record.additions[0].text, "change dates");
+    assert_eq!(record.answer.as_deref(), Some("changed"));
+    assert_eq!(h.answer_trace(&owner, &target, run)?.len(), 3);
+    h.forget_question(&owner, &target, run)?;
+    assert!(
+        h.history(&owner, &target, "dates", None, 10)?
+            .records
+            .is_empty()
+    );
+    assert!(matches!(
+        h.lookup_private(&owner, &target, None, "adjust"),
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        h.submit(
+            &owner,
+            &dalapp_kernel::Submission {
+                target,
+                request: "adjust".into(),
+                text: "change dates".into(),
+                base: None
+            }
+        ),
+        Err(Error::Conflict)
+    ));
+    Ok(())
+}
+
 #[test]
 fn only_one_racing_approval_can_commit_a_real_resource_edit() -> Result<()> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
@@ -549,6 +1299,21 @@ fn only_one_racing_approval_can_commit_a_real_resource_edit() -> Result<()> {
         Value::is_object,
     );
     assert_eq!(approval["resources"][0]["id"], id);
+    let review = status(&s, &t, run, "Requesting");
+    let watch = json!({"action":"turn_progress","target":t,"run":run});
+    let shown = ok(&s, watch.clone());
+    assert_eq!(shown["review"], approval["operation"]);
+    assert_eq!(shown["turn"]["input_token"], review["input_token"]);
+    ok(
+        &s,
+        json!({"action":"offer_input","target":t,"run":run,"token":review["input_token"],
+        "input":{"request":"during-review","text":"after the edit","later":false}}),
+    );
+    assert_eq!(ok(&s, json!({"action":"approvals"}))["tools"][0], approval);
+    assert_eq!(
+        ok(&s, json!({"action":"recall","target":t,"query":""}))[0]["body"],
+        "old"
+    );
     let notification = ok(&s, json!({"action":"notices","foreground":false}))[0].clone();
     assert_eq!(
         notification["kind"]["Tool"]["operation"],
@@ -573,6 +1338,46 @@ fn only_one_racing_approval_can_commit_a_real_resource_edit() -> Result<()> {
     let mem = ok(&s, json!({"action":"recall","target":t,"query":""}));
     assert_eq!(mem[0]["body"], "new");
     assert_eq!(mem[0]["revision"], 2);
+    assert_eq!(
+        ok(
+            &s,
+            json!({"action":"lookup","target":t,"request":"during-review"})
+        ),
+        run
+    );
+    let page = ok(&s, json!({"action":"history","target":t,"limit":1}));
+    assert_eq!(page["records"][0]["additions"][0]["after_batch"], 1);
+    let timeline = ok(&s, json!({"action":"timeline","target":t,"limit":1}));
+    let entries = &timeline["turns"][0]["lines"];
+    assert_eq!(entries[2]["message"]["Tool"]["value"]["revision"], 2);
+    assert_eq!(entries[3]["id"], "during-review");
+    let saved = ok(&s, watch);
+    assert_eq!(saved["turn"]["phase"], "Answered");
+    assert!(saved["turn"]["batch"].is_number() && saved["turn"]["input"].is_number());
+    assert!(
+        saved["turn"]["input_token"].is_null()
+            && saved["review"].is_null()
+            && saved["progress"].is_null()
+    );
+    // Editing the initial prompt must not erase the owner's later input
+    // or carry old tool calls into a new, paid attempt.
+    let next = ok(
+        &s,
+        json!({"action":"prepare_replacement","target":t,"expected":run,
+            "request":"replace-initial","edit":"revised request",
+            "seen":{"selection":timeline["selection"],"policy":timeline["policy"],"history":timeline["revision"]}}),
+    );
+    let edited = ok(&s, json!({"action":"timeline","target":t,"limit":1}));
+    let lines = edited["turns"][0]["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["message"]["User"], "revised request");
+    assert_eq!(lines[1]["id"], "during-review");
+    assert_eq!(lines[1]["message"]["User"], "after the edit");
+    assert_eq!(edited["turns"][0]["version"], next);
+    assert_eq!(
+        ok(&s, json!({"action":"recall","target":t,"query":""}))[0]["revision"],
+        2
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     s.close()
 }
@@ -691,6 +1496,117 @@ fn review_is_scoped_to_the_waiting_write_and_never_shows_a_partial_or_replaced_b
         );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);
+    s.close()
+}
+
+// A system share must survive reopening as an addition to the original draft.
+// Losing an attachment or sending the draft without confirmation leaks data.
+#[test]
+fn share_and_cancel_only_release_unclaimed_device_copies() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let calls = Arc::default();
+    let (s, key) = start(dir.path(), &calls)?;
+    let target = choose(&s);
+    let address = &target["assistant"];
+    ok(
+        &s,
+        json!({"action":"draft","address":address,"edit":{"text":"prior","files":[]}}),
+    );
+    let root = dir.path().join("home");
+    let id = "11111111-1111-4111-8111-111111111111";
+    let other = "22222222-2222-4222-8222-222222222222";
+    let path = |id: &str| root.join(format!("incoming-{id}"));
+    let inspect = |id: &str| json!({"action":"inspect_attachment","id":id,"name":"note.txt","mime":"text/plain","shared":true});
+    std::fs::write(path(other), "-----BEGIN OPENSSH PRIVATE KEY-----")?;
+    assert_eq!(call(&s, inspect(other))["error"], "denied");
+    std::fs::write(path(id), "shared")?;
+    let attachment = ok(&s, inspect(id));
+    let edited = ok(
+        &s,
+        json!({"action":"accept_share","address":address,"text":"added","files":[attachment]}),
+    );
+    ok(&s, json!({"action":"discard_share","files":[id,other]}));
+    assert!(path(id).exists() && !path(other).exists());
+    s.close()?;
+    let s = Resident::start(
+        Home::open(&root, &Credential::restore(key))?,
+        Credential::restore(key),
+        Ports::default(),
+    )?;
+    let draft = ok(&s, json!({"action":"draft","address":address}));
+    assert_eq!(draft, edited);
+    assert_eq!(draft["text"], "prior\nadded");
+    assert_eq!(draft["files"][0], attachment);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    s.close()
+}
+
+// Disabling replies invalidates a posted card; duplicate delivery may never
+// buy a second completion or consume the editor's unsent text.
+#[test]
+fn phone_reply_rechecks_settings_and_keeps_the_editor_draft() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let calls = Arc::default();
+    let (s, _) = start(dir.path(), &calls)?;
+    let target = choose(&s);
+    let address = &target["assistant"];
+    ok(
+        &s,
+        json!({"action":"draft","address":address,"edit":{"text":"unsent","files":[]}}),
+    );
+    let controls = |enabled: bool| {
+        let seen = ok(&s, json!({"action":"phone_controls"}));
+        let next = json!({"alerts":true,"inline_reply":enabled,"assistant":true,"share":[]});
+        ok(&s, json!({"action":"phone_controls","edit":[seen,next]}));
+    };
+    controls(true);
+    let run = ok(
+        &s,
+        json!({"action":"quick_question","system":true,"target":target,"request":"panel","text":"hello"}),
+    );
+    status(&s, &target, run.as_i64().unwrap(), "Answered");
+    let signals = ok(&s, json!({"action":"phone_signals","foreground":false}));
+    let notice = &signals["cards"][0]["reply"];
+    assert_eq!(notice["run"], run);
+    ok(
+        &s,
+        json!({"action":"acknowledge_notices","foreground":false,"handled":signals["pending"]}),
+    );
+    let reply = json!({"action":"phone_reply","notice":notice,"text":"ok"});
+    controls(false);
+    assert_eq!(call(&s, reply.clone())["error"], "denied");
+    controls(true);
+    let next = admitted(&s, &reply);
+    status(&s, &target, next, "Answered");
+    assert_eq!(admitted(&s, &reply), next);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        ok(&s, json!({"action":"draft","address":address}))["text"],
+        "unsent"
+    );
+    let signal = ok(&s, json!({"action":"phone_signals","foreground":false}));
+    let previous = &signal["cards"][0]["reply"];
+    ok(
+        &s,
+        json!({"action":"acknowledge_notices","foreground":false,"handled":signal["pending"]}),
+    );
+    let newer = admitted(&s, &send_live(&s, &target, "newer", "different request"));
+    status(&s, &target, newer, "Answered");
+    let failed = ok(
+        &s,
+        json!({"action":"phone_reply","notice":previous,"text":"recover"}),
+    );
+    assert_eq!(failed["retained"], true);
+    let pending = ok(&s, json!({"action":"reply_draft","address":address}));
+    assert_eq!(pending["run"], next);
+    assert_eq!(
+        ok(&s, json!({"action":"draft","address":address}))["text"],
+        "unsent"
+    );
+    let accept = json!({"action":"reply_draft","address":address,"run":next,"accept":true});
+    assert_eq!(ok(&s, accept.clone())["text"], "unsent\nrecover");
+    assert_eq!(call(&s, accept)["error"], "stale");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     s.close()
 }
 
@@ -952,7 +1868,8 @@ fn the_owner_manages_a_group_roster_and_member_work_through_the_resident() -> Re
 }
 
 #[test]
-fn manual_compression_previews_applies_and_rejects_stale_history_changes() -> Result<()> {
+fn manual_compression_and_new_topic_keep_the_addressed_originals_until_owner_deletion() -> Result<()>
+{
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let calls = Arc::new(AtomicUsize::new(0));
     let (s, _) = start(dir.path(), &calls)?;
@@ -974,7 +1891,7 @@ fn manual_compression_previews_applies_and_rejects_stale_history_changes() -> Re
                 "action":"send",
                 "target":target,
                 "request":format!("q{i}"),
-                "text":format!("Question number {i} with enough content to compress cleanly."),
+                "text":format!("Question number {i}: {}", "recorded material ".repeat(400)),
                 "selection":sel,
                 "policy":models["policy"],
                 "history":models["history_epoch"],
@@ -983,13 +1900,14 @@ fn manual_compression_previews_applies_and_rejects_stale_history_changes() -> Re
         let done = status(&s, &target, run, "Answered");
         assert_eq!(done["phase"], "Answered");
     }
-    let preview = ok(
-        &s,
-        json!({"action":"preview_compression","target":target,"keep":1}),
-    );
-    assert!(preview["draft"].as_str().is_some_and(|d| !d.is_empty()));
-
-    // A concurrent history change invalidates the preview token (Stale).
+    let manual = |request: &str| {
+        let m = ok(&s, json!({"action":"models","target":target}));
+        json!({"action":"compact_private","target":target,"request":request,"seen":{
+            "history":m["history_epoch"],"policy":m["policy"],"selection":sel,"compaction":{"percent":0}
+        }})
+    };
+    // An edit after the dialog opened cannot charge the owner.
+    let stale = manual("stale");
     let page = ok(&s, json!({"action":"history","target":target,"limit":10}));
     let first_seq = page["records"][0]["seq"].as_i64().unwrap();
     let rev = page["revision"].as_i64().unwrap();
@@ -997,25 +1915,61 @@ fn manual_compression_previews_applies_and_rejects_stale_history_changes() -> Re
         &s,
         json!({"action":"pin","target":target,"seq":first_seq,"pinned":true,"revision":rev}),
     );
-    let stale = call(
-        &s,
-        json!({"action":"apply_compression","plan":preview,"summary":"short summary"}),
-    );
-    assert_eq!(stale["error"], "stale");
-
-    // Re-preview after unpinning and apply cleanly.
+    assert_eq!(call(&s, stale)["error"], "stale");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     let page2 = ok(&s, json!({"action":"history","target":target,"limit":10}));
     ok(
         &s,
         json!({"action":"pin","target":target,"seq":first_seq,"pinned":false,"revision":page2["revision"]}),
     );
-    let fresh = ok(
-        &s,
-        json!({"action":"preview_compression","target":target,"keep":1}),
+    // Repeated taps identify one billable run; background memory writes
+    // have independent receipts and do not add questions to the timeline.
+    let extra = admitted(&s, &send_live(&s, &target, "last", "do not summarize"));
+    status(&s, &target, extra, "Answered");
+    let request = manual("manual");
+    let id = ok(&s, request.clone()).as_i64().unwrap();
+    let result = status(&s, &target, id, "Compacted");
+    assert_eq!(result["operations"][0]["summary"], true);
+    assert_eq!(ok(&s, request), id);
+    assert_eq!(
+        ok(&s, json!({"action":"run","target":target,"run":id}))["operations"],
+        result["operations"]
     );
+    let page = ok(&s, json!({"action":"timeline","target":target,"limit":10}));
+    assert_eq!(page["turns"].as_array().unwrap().len(), 4);
+    assert!(page["checkpoint"]["through"].is_i64());
+    let tail = page["turns"][0]["seq"].as_i64().unwrap();
     ok(
         &s,
-        json!({"action":"apply_compression","plan":fresh,"summary":"concise summary"}),
+        json!({"action":"new_topic","target":target,"revision":page["revision"]}),
+    );
+    let page = ok(&s, json!({"action":"timeline","target":target,"limit":10}));
+    assert_eq!(page["topics"], json!([tail]));
+    assert!(page["checkpoint"].is_null());
+    assert_eq!(page["turns"].as_array().unwrap().len(), 4);
+    let address = json!({"action":"journal_location","seq":first_seq});
+    assert_eq!(ok(&s, address.clone())["owner"], target["assistant"]);
+    let matches = ok(
+        &s,
+        json!({"action":"history","target":target,"search":"recorded material","limit":10}),
+    );
+    assert_eq!(matches["records"].as_array().unwrap().len(), 3);
+    until(
+        || ok(&s, json!({"action":"maintenance_wake"})),
+        |value| value == false,
+    );
+    s.sample(&dir.path().join("manual-sample"))?;
+    ok(
+        &s,
+        json!({"action":"clear_private","target":target,"revision":page["revision"]}),
+    );
+    assert_eq!(call(&s, address)["error"], "missing");
+    assert_eq!(
+        call(
+            &s,
+            json!({"action":"lookup","target":target,"request":"manual"})
+        )["error"],
+        "missing"
     );
     s.close()
 }

@@ -102,7 +102,7 @@ fn payment_needs_a_live_route_real_review_and_original_versions() -> Result<()> 
 }
 
 #[test]
-fn withdrawing_a_paired_release_cannot_promote_a_replacement_or_send_again() -> Result<()> {
+fn withdrawal_keeps_the_edit_without_publication_or_replay() -> Result<()> {
     let (_dir, lab) = fixture()?;
     let (h, k, t) = (&lab.home, &lab.owner, &lab.target);
     config(h, k, t, true)?;
@@ -133,10 +133,10 @@ fn withdrawing_a_paired_release_cannot_promote_a_replacement_or_send_again() -> 
         Err(Error::Stale)
     ));
     assert_eq!(stage.get(), 2);
-    assert_eq!(
-        h.history(k, t, "", None, 1)?.records[0].version,
-        Some(original)
-    );
+    let active = &h.history(k, t, "", None, 1)?.records[0];
+    assert_eq!(active.version, Some(run));
+    assert_eq!(active.question, "new");
+    assert_eq!(active.answer, None);
     assert!(r.reply(t, run, Audience::Private).is_err());
     assert!(
         h.resume_model(k, t, run, h.status(k, run)?.operation.as_deref().unwrap())
@@ -336,6 +336,7 @@ fn delegated_route_only_exposes_new_images_and_never_private_tools() -> Result<(
     lab.home.set_channel_mode(
         &lab.owner,
         &lab.target,
+        lab.home.composer(&lab.owner, &lab.target)?.policy,
         dalapp_kernel::channels::ApprovalMode::Automatic,
     )?;
     let host = Restricted::new(&lab.owner);

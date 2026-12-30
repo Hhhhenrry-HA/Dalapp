@@ -7,30 +7,57 @@ use serde_json::Value;
 
 pub const MAX_TOOLS: usize = 128;
 
+pub(crate) mod attachments;
 mod catalog;
+mod diagnostics;
 mod effects;
-pub use effects::{Operation, Outcome};
-pub(crate) use effects::{register_unknown, valid_receipt};
+pub use effects::{Operation, Outcome, PendingReceipt};
+pub(crate) use effects::{OPTIONAL_SUMMARY, register_unknown, valid_receipt};
 pub(crate) use runner::{bind_resources, check_resources};
-pub mod agent;
+pub(crate) mod input;
+pub use input::{Addition, Input};
+mod progress;
+pub use progress::TurnProgress;
 mod plan;
+mod reply;
 mod runner;
 pub use runner::{Progress, Runtime};
+mod consolidation;
+mod idle;
+pub use idle::IdleJob;
+pub(crate) use idle::IDLE_PATTERN;
 mod context;
-pub use context::Compression;
+mod retention;
+#[cfg(test)]
+mod scale;
+pub use context::{ContextMeter, Reading};
+pub(crate) use context::{NextRequest, cost, framed, measure};
+mod compact;
+pub(crate) use compact::inherit as inherit_compaction;
+pub use compact::{CompactionChoice, Policy as CompactionPolicy};
+pub(crate) use compact::{preference, threshold};
+pub(crate) use compact::{CompactionGuard, numbered, original};
+pub(crate) use prompt::persona;
+pub use consolidation::{MemoryChangeDetail, MemoryChanges, MemoryJob};
+mod profile;
 mod prompt;
-pub use prompt::Profile;
+pub use profile::{ContactVoice, OwnerProfile, Profile};
+pub(crate) use profile::{ProfileChange, contact_voice, valid_display_name};
 mod history;
+mod timeline;
 pub use history::{Cursor, Page, Record};
-pub(crate) use history::{batch_messages, epoch as history_epoch, refused_pair, turn_usage_from};
-mod versions;
-pub use versions::AnswerVersion;
-pub(crate) use versions::invalidate;
+pub(crate) use history::{batch_messages, page as history_page, refused_pair, turn_usage_from};
+pub(crate) use timeline::project as project_turn;
+pub use timeline::{Checkpoint, Line, Timeline, Transcript};
+mod question;
+pub use question::Seen;
+pub(crate) use question::invalidate;
 mod services;
 pub use services::{
-    ModelRecord, Preset, ReasoningEffort, Selection, Service, Settings, Temperature,
+    is_deepseek,
+    Composer, ModelRecord, Preset, ReasoningEffort, Selection, Service, Settings, Temperature,
 };
-pub(crate) use services::{bind_turn, bind_turn_model};
+pub(crate) use services::{bind_turn, bind_turn_model, conditions, selection};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -148,6 +175,15 @@ pub enum Delta {
 /// `Format` means a definitively rejected full batch, never an ambiguous send.
 /// After dispatch, a missing receipt must be reported as `Unconfirmed`.
 pub trait ChatModel {
+    fn response_status(&self) -> Option<u16> {
+        None
+    }
+
+    /// The host extracts a bounded, credential-free error from this call only.
+    fn response_error(&self) -> Option<String> {
+        None
+    }
+
     fn generate(
         &self,
         operation: &str,
@@ -189,7 +225,23 @@ pub struct ToolResult {
     pub receipt: String,
     pub value: Value,
 }
+/// Unlike concurrent reads, these calls have external effects. The owning
+/// domain must review every operation before releasing any worker.
+pub trait ReviewedBatch: Sync {
+    fn width(&self, target: &Target, calls: &[ToolCall]) -> usize;
+    fn execute_reviewed(
+        &self,
+        target: &Target,
+        run: i64,
+        calls: &[ToolCall],
+        operations: &[String],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<Result<ToolResult>>;
+}
 pub trait Tools {
+    fn reviewed_batch(&self) -> Option<&dyn ReviewedBatch> {
+        None
+    }
     /// Fixed domain tools have priority over optional, whole service directories.
     fn fixed(&self, target: &Target, run: i64) -> Result<Vec<ToolSpec>>;
     fn extensions(&self, _target: &Target, _run: i64, _slots: usize) -> Result<Vec<ToolSpec>> {
@@ -236,16 +288,22 @@ pub trait Tools {
 pub(crate) const PORTABLE_TABLES: &[&str] = &[
     "chat_services",
     "chat_selection",
+    "chat_delivery",
     "chat_turns",
     "chat_answers",
     "chat_batches",
+    "chat_inputs",
+    "chat_attachments",
     "chat_operations",
+    "chat_memory_progress",
     "chat_checkpoints",
+    "chat_large_parts",
 ];
 
 pub(crate) fn disarm(db: &Connection) -> Result<()> {
     db.execute_batch(
         "UPDATE chat_turns SET resume_epoch=NULL,resource_stamp=NULL;
+        DELETE FROM chat_large_parts;
         UPDATE chat_batches SET replay=NULL;
         UPDATE chat_selection SET service=NULL,model=NULL,effort=NULL;
         UPDATE chat_services SET presets=NULL;",

@@ -1,7 +1,13 @@
 //! Process-local JNI binding for the embedded resident.
 mod assembly;
+mod backup;
+mod browser;
+mod devices;
 mod http;
+mod images;
 mod model;
+mod network;
+mod speech;
 
 use dalapp_kernel::{Credential, Home, Result, Target};
 use dalapp_resident::{Code, Envelope, FORWARD_LIMIT, Intent, PROTOCOL, Ports, Resident, Response};
@@ -15,10 +21,8 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     ptr,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, RwLock},
 };
-
-const MAX_REQUEST: usize = 1 << 20;
 
 struct Forwarder {
     token: GlobalRef,
@@ -45,7 +49,12 @@ impl Forwarder {
 
 struct Slot {
     last: jlong,
-    active: Option<Resident>,
+    audio: speech::Audio,
+    network: Option<Arc<network::Network>>,
+    browser: Option<browser::Browser>,
+    devices: Option<devices::Devices>,
+    active: Option<Arc<Resident>>,
+    directory: Option<PathBuf>,
     closing: bool,
     forwarders: BTreeMap<i64, Forwarder>,
 }
@@ -55,7 +64,7 @@ impl Slot {
         if handle != self.last {
             return Err(Code::Stale);
         }
-        self.active.as_ref().ok_or(Code::Stale)
+        self.active.as_deref().ok_or(Code::Stale)
     }
 
     fn forwarder(
@@ -72,11 +81,21 @@ impl Slot {
             .map_err(|_| Code::Storage)
     }
 
-    fn exchange(&mut self, handle: jlong, bytes: &[u8]) -> Bridge<Response> {
-        let resident = self.resident(handle)?;
-        let Ok(request) = serde_json::from_slice::<Envelope>(bytes) else {
-            return Ok(Response::Error(Code::Invalid));
+    fn exchange(env: &mut JNIEnv, handle: jlong, bytes: &[u8]) -> Bridge<Response> {
+        let mut slot = slot()?;
+        let resident = slot.resident(handle)?;
+        let request = match Envelope::decode(bytes) {
+            Ok(request) => request,
+            Err(code) => return Ok(Response::Error(code)),
         };
+        // An idle summary can delay admission for *this assistant*. Keep the
+        // resident alive for that wait, without holding up other JNI calls.
+        if request.intent.admission_target().is_some() {
+            let _admission = ADMISSIONS.read().map_err(|_| Code::Storage)?;
+            let resident = Arc::clone(slot.active.as_ref().ok_or(Code::Stale)?);
+            drop(slot);
+            return Ok(resident.accept(request));
+        }
         let shutdown = matches!(&request.intent, Intent::Shutdown {})
             && request.protocol == PROTOCOL
             && request.home.as_deref() == Some(resident.identity());
@@ -84,21 +103,31 @@ impl Slot {
             Intent::RevokeForwarder { origin, .. } => Some(*origin),
             _ => None,
         };
+        let deleted = match &request.intent {
+            Intent::DeleteContact { target, .. } => Some(target.assistant.clone()),
+            _ => None,
+        };
         // The resident stops accepting revocations once the shutdown gate closes.
         let cleanup = if shutdown {
-            self.retire_forwarders()
+            slot.retire_forwarders()
         } else {
             Ok(())
         };
-        let response = self.resident(handle)?.accept(request);
+        let response = slot.resident(handle)?.accept(request);
         if matches!(&response, Response::Ok(_)) {
             if shutdown {
-                self.forwarders.clear();
+                slot.forwarders.clear();
                 if let Err(code) = cleanup {
                     return Ok(Response::Error(code));
                 }
             } else if let Some(origin) = revoked {
-                self.forwarders.remove(&origin);
+                slot.forwarders.remove(&origin);
+            } else if let Some(who) = deleted {
+                slot.forwarders
+                    .retain(|_, entry| entry.target.assistant != who);
+                if let Some(browser) = &slot.browser {
+                    browser.retire(env, &who)?;
+                }
             }
         }
         Ok(response)
@@ -128,7 +157,9 @@ impl Slot {
 
     fn start(&mut self, home: Home, owner: Credential, ports: Ports) -> Bridge<jlong> {
         let handle = self.last.checked_add(1).ok_or(Code::Storage)?;
-        self.active = Some(Resident::start(home, owner, ports).map_err(Code::from)?);
+        self.active = Some(Arc::new(
+            Resident::start(home, owner, ports).map_err(Code::from)?,
+        ));
         self.last = handle;
         Ok(handle)
     }
@@ -136,10 +167,19 @@ impl Slot {
 
 static SLOT: Mutex<Slot> = Mutex::new(Slot {
     last: 0,
+    audio: speech::Audio::new(),
+    network: None,
+    browser: None,
+    devices: None,
     active: None,
+    directory: None,
     closing: false,
     forwarders: BTreeMap::new(),
 });
+
+// Read during a detached admission. The only writer is close, after it has
+// withdrawn the handle and woken waiters, outside SLOT.
+static ADMISSIONS: RwLock<()> = RwLock::new(());
 
 struct Closing;
 impl Drop for Closing {
@@ -168,6 +208,13 @@ fn call<T>(mut env: JNIEnv, fallback: T, op: impl FnOnce(&mut JNIEnv) -> Bridge<
         Err(_) => Code::Storage,
     };
     if let Ok(false) = env.exception_check() {
+        if let Code::WebHttp(status) = code {
+            let _ = env.throw_new(
+                "com/henry/dalapp/mobile/NativeBinding$Failure",
+                format!("web_http:{status}"),
+            );
+            return fallback;
+        }
         let code = serde_json::to_value(code).unwrap_or_default();
         let code = code.as_str().unwrap_or("storage");
         let _ = env.throw_new("com/henry/dalapp/mobile/NativeBinding$Failure", code);
@@ -261,9 +308,157 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_startWith(
             Home::open(&root, &owner)
         }
         .map_err(Code::from)?;
-        let ports =
-            assembly::assemble_with(env, &home, &owner, &vault, &resources_vault, &http_channel)?;
-        slot.start(home, owner, ports)
+        backup::clean_transfers(&root)?;
+        let network = network::Network::restore(env, &resources_vault, &http_channel)?;
+        let browser =
+            browser::Browser::restore(env, &resources_vault, network.clone(), &home, &owner)?;
+        let devices = devices::Devices::new(network.clone());
+        let ports = assembly::assemble_with(
+            env,
+            &home,
+            &owner,
+            &vault,
+            &resources_vault,
+            &http_channel,
+            Some((network.clone(), browser.clone(), devices.clone())),
+        )?;
+        let handle = slot.start(home, owner, ports)?;
+        slot.directory = Some(root);
+        slot.network = Some(network);
+        slot.browser = Some(browser);
+        slot.devices = Some(devices);
+        Ok(handle)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_portraits(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    request: JByteArray,
+    bytes: JByteArray,
+) -> jbyteArray {
+    call(env, ptr::null_mut(), |env| {
+        if !(1..=4096).contains(&length(env, &request)?) {
+            return Err(Code::Invalid);
+        }
+        let data = env
+            .convert_byte_array(&request)
+            .map_err(|_| Code::Invalid)?;
+        let (target, edit): (Target, serde_json::Value) =
+            serde_json::from_slice(&data).map_err(|_| Code::Invalid)?;
+        let raw = if bytes.is_null() {
+            None
+        } else {
+            if length(env, &bytes)? > dalapp_kernel::resources::MAX_FILE_BYTES {
+                return Err(Code::Invalid);
+            }
+            Some(env.convert_byte_array(&bytes).map_err(|_| Code::Invalid)?)
+        };
+        let result = slot()?
+            .resident(handle)?
+            .tool_settings(&target.home, |resources, _| {
+                resources.portraits(&target, edit, raw.as_deref())
+            })
+            .map_err(Code::from)?;
+        output(env, &result)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_toolSettings(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    request: JByteArray,
+    vault: JObject,
+) -> jbyteArray {
+    call(env, ptr::null_mut(), |env| {
+        assembly::tool_settings(env, handle, &request, &vault)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_networkSettings(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    request: JByteArray,
+    vault: JObject,
+    channel: JObject,
+    codec: JObject,
+) -> jbyteArray {
+    call(env, ptr::null_mut(), |env| {
+        network::request(env, handle, &request, &vault, &channel, &codec)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_previewTool(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    request: JByteArray,
+    vault: JObject,
+    channel: JObject,
+) -> jbyteArray {
+    call(env, ptr::null_mut(), |env| {
+        assembly::preview(env, handle, &request, &vault, &channel)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_speech(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    request: JByteArray,
+    bytes: JByteArray,
+    vault: JObject,
+    channel: JObject,
+) -> jbyteArray {
+    call(env, ptr::null_mut(), |env| {
+        speech::request(env, handle, &request, &bytes, &vault, &channel)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_browser(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    request: JByteArray,
+    bytes: JByteArray,
+    vault: JObject,
+) -> jbyteArray {
+    call(env, ptr::null_mut(), |env| {
+        if !(1..=1 << 20).contains(&length(env, &request)?) {
+            return Err(Code::Invalid);
+        }
+        let req = env
+            .convert_byte_array(&request)
+            .map_err(|_| Code::Invalid)?;
+        let req = serde_json::from_slice(&req).map_err(|_| Code::Invalid)?;
+        let data = if bytes.is_null() {
+            None
+        } else {
+            if length(env, &bytes)? > dalapp_kernel::resources::MAX_INPUT_BYTES {
+                return Err(Code::Budget);
+            }
+            Some(env.convert_byte_array(&bytes).map_err(|_| Code::Invalid)?)
+        };
+        let browser = {
+            let current = slot()?;
+            current.resident(handle)?;
+            current.browser.clone().ok_or(Code::Denied)?
+        };
+        let req: serde_json::Value = req;
+        if req["action"] == "resource" {
+            return output(env, &browser.resource(&req)?);
+        }
+        let answer = browser.command(env, &vault, req, data)?;
+        output(env, answer.to_string().as_bytes())
     })
 }
 
@@ -316,7 +511,8 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_discoverModels(
     http_channel: JObject,
 ) -> jbyteArray {
     call(env, ptr::null_mut(), |env| {
-        let reply = assembly::discover_models(env, &connection, &http_channel)?;
+        let network = slot()?.network.clone();
+        let reply = assembly::discover_models(env, &connection, &http_channel, network)?;
         output(env, &reply)
     })
 }
@@ -332,7 +528,14 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_editService(
 ) {
     call(env, (), |env| {
         let slot = slot()?;
-        assembly::edit_service(env, slot.resident(handle)?, &setting, &vault, &channel)
+        assembly::edit_service(
+            env,
+            slot.resident(handle)?,
+            &setting,
+            &vault,
+            &channel,
+            slot.network.clone(),
+        )
     })
 }
 
@@ -453,12 +656,12 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_exchange(
 ) -> jbyteArray {
     call(env, ptr::null_mut(), |env| {
         let size = length(env, &bytes)?;
-        if size > MAX_REQUEST {
+        if size > Envelope::MAX_WIRE {
             let response = resident(handle, |_| Ok(Response::Error(Code::Budget).encode()))?;
             return output(env, &response);
         }
         let bytes = env.convert_byte_array(bytes).map_err(|_| Code::Invalid)?;
-        let response = slot()?.exchange(handle, &bytes)?.encode();
+        let response = Slot::exchange(env, handle, &bytes)?.encode();
         output(env, &response)
     })
 }
@@ -560,7 +763,7 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_importDocument(
 ) -> jbyteArray {
     call(env, ptr::null_mut(), |env| {
         if length(env, &metadata)? > 8192
-            || length(env, &data)? > dalapp_kernel::resources::MAX_FILE_BYTES
+            || length(env, &data)? > dalapp_kernel::resources::MAX_INPUT_BYTES
         {
             return Err(Code::Budget);
         }
@@ -572,6 +775,48 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_importDocument(
         let version = resident(handle, |r| r.import(&choice, &data))?;
         let result = serde_json::to_vec(&version).map_err(|_| Code::Storage)?;
         output(env, &result)
+    })
+}
+
+/// Owner-only, offline rendering of bytes the UI has already read from a
+/// specific version. No attachment ids, paths, resident lock or model requests.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_documentText(
+    env: JNIEnv,
+    _class: JClass,
+    data: JByteArray,
+) -> jbyteArray {
+    call(env, ptr::null_mut(), |env| {
+        if length(env, &data)? > dalapp_kernel::resources::MAX_INPUT_BYTES {
+            return Err(Code::Budget);
+        }
+        let bytes = env.convert_byte_array(&data).map_err(|_| Code::Invalid)?;
+        let text = dalapp_resident::document_text(&bytes)?;
+        output(env, text.as_bytes())
+    })
+}
+
+/// The original workspace and the system's export dialog request the same
+/// immutable version. Null without an exception means "open as binary".
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_workspaceDocument(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    metadata: JByteArray,
+) -> jbyteArray {
+    call(env, ptr::null_mut(), |env| {
+        if length(env, &metadata)? > 8192 {
+            return Err(Code::Budget);
+        }
+        let bytes = env
+            .convert_byte_array(&metadata)
+            .map_err(|_| Code::Invalid)?;
+        let read = serde_json::from_slice(&bytes).map_err(|_| Code::Invalid)?;
+        match resident(handle, |r| r.workspace_document(&read))? {
+            Some(data) => output(env, &data),
+            None => Ok(ptr::null_mut()),
+        }
     })
 }
 
@@ -587,12 +832,22 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_close(
             slot.resident(handle)?;
             let cleanup = slot.retire_forwarders();
             let active = slot.active.take().ok_or(Code::Stale)?;
+            slot.audio.reset();
+            slot.network = None;
+            slot.browser = None;
+            slot.devices = None;
+            slot.directory = None;
             slot.forwarders.clear();
             slot.closing = true;
             (active, cleanup)
         };
         // Hold the reservation, not the mutex, while joining model workers.
         let _reservation = Closing;
+        closing.request_shutdown().map_err(Code::from)?;
+        let closing = {
+            let _drained = ADMISSIONS.write().map_err(|_| Code::Storage)?;
+            Arc::try_unwrap(closing).map_err(|_| Code::Storage)?
+        };
         closing.close().map_err(Code::from).and(cleanup)
     });
 }

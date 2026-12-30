@@ -5,9 +5,9 @@
 //! Encrypt-then-MAC HMAC-SHA256 verified in constant time before decryption.
 //! No old credentials, active grants, pending approvals, or resumable automation
 //! cursors are ever exported or restored.
-use super::{Files, database, delivery_name, package, source_name, validate};
+use super::{Files, database, package, validate};
 use crate::{Credential, Error, Grant, Home, Result, archive, digest, unique};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,13 +18,17 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"DALAPPBK";
+
+pub(crate) fn backup_prefix(header: &[u8]) -> bool {
+    header.starts_with(MAGIC)
+}
 const FORMAT_VERSION: u8 = 1;
 const PBKDF2_ROUNDS: u32 = 100_000;
 const MIN_ROUNDS: u32 = 10_000;
 const MAX_ROUNDS: u32 = 2_000_000;
 const HEADER_LEN: usize = 8 + 1 + 4 + 32 + 12 + 32; // magic + ver + rounds + salt + nonce + tag
-const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
-const MIN_PASSPHRASE_BYTES: usize = 8;
+pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+pub const MIN_PASSPHRASE_BYTES: usize = 8;
 
 /// Owner's explicit scope choice for an encrypted backup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +39,7 @@ pub struct BackupSelection {
     /// Include memories, skills, projects and sealed file versions.
     pub include_resources: bool,
     /// Include group chats, scheduled plans/logs and delegation records.
+    /// These histories are indivisible and require every active assistant.
     pub include_channels: bool,
 }
 
@@ -223,14 +228,14 @@ fn hex_decode(s: &str) -> Result<Vec<u8>> {
 
 fn apply_selection(db: &mut Connection, selection: &BackupSelection) -> Result<usize> {
     let all_assistants: BTreeSet<String> = {
-        let mut stmt = db.prepare("SELECT id FROM assistants ORDER BY id")?;
+        let mut stmt = db.prepare("SELECT id FROM active_contacts ORDER BY id")?;
         stmt.query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     };
     let keep: BTreeSet<String> = match &selection.assistants {
         None => all_assistants.clone(),
         Some(chosen) => {
-            if chosen.is_empty() {
+            if chosen.is_empty() && !all_assistants.is_empty() {
                 return Err(Error::Invalid);
             }
             let mut set = BTreeSet::new();
@@ -239,6 +244,9 @@ fn apply_selection(db: &mut Connection, selection: &BackupSelection) -> Result<u
                     return Err(Error::Missing);
                 }
                 set.insert(id.clone());
+            }
+            if selection.include_channels && set != all_assistants {
+                return Err(Error::Stale);
             }
             set
         }
@@ -265,6 +273,7 @@ fn apply_selection(db: &mut Connection, selection: &BackupSelection) -> Result<u
             DELETE FROM res_actions WHERE run IN (SELECT id FROM runs WHERE scope=1);
             DELETE FROM chat_operations WHERE run IN (SELECT id FROM runs WHERE scope=1);
             DELETE FROM chat_batches WHERE run IN (SELECT id FROM runs WHERE scope=1);
+            DELETE FROM chat_inputs WHERE run IN (SELECT id FROM runs WHERE scope=1);
             DELETE FROM chat_answers WHERE run IN (SELECT id FROM runs WHERE scope=1);
             DELETE FROM chat_turns WHERE run IN (SELECT id FROM runs WHERE scope=1);
             DELETE FROM messages WHERE run IN (SELECT id FROM runs WHERE scope=1);
@@ -273,7 +282,8 @@ fn apply_selection(db: &mut Connection, selection: &BackupSelection) -> Result<u
     }
     if !selection.include_resources {
         tx.execute_batch(
-            "DELETE FROM res_parts;
+            "DELETE FROM res_portraits;
+            DELETE FROM res_parts;
             DELETE FROM res_files;
             DELETE FROM res_actions;
             DELETE FROM res_routes;
@@ -282,35 +292,16 @@ fn apply_selection(db: &mut Connection, selection: &BackupSelection) -> Result<u
         )?;
     }
 
-    for dropped in all_assistants.difference(&keep) {
-        tx.execute(
-            "DELETE FROM ch_followups WHERE source IN (SELECT id FROM runs WHERE assistant=?1) OR run IN (SELECT id FROM runs WHERE assistant=?1)",
-            [dropped],
-        )?;
-        tx.execute(
-            "DELETE FROM ch_handoffs WHERE target=?1 OR source IN (SELECT id FROM runs WHERE assistant=?1) OR worker IN (SELECT id FROM runs WHERE assistant=?1)",
-            [dropped],
-        )?;
-        tx.execute(
-            "DELETE FROM ch_batches WHERE run IN (SELECT id FROM runs WHERE assistant=?1)",
-            [dropped],
-        )?;
-        tx.execute(
-            "DELETE FROM ch_occurrences WHERE plan IN (SELECT id FROM ch_plans WHERE assistant=?1) OR run IN (SELECT id FROM runs WHERE assistant=?1)",
-            [dropped],
-        )?;
-        tx.execute("DELETE FROM ch_plans WHERE assistant=?1", [dropped])?;
-        tx.execute(
-            "DELETE FROM ch_group_work WHERE assistant=?1 OR run IN (SELECT id FROM runs WHERE assistant=?1)",
-            [dropped],
-        )?;
-        tx.execute("DELETE FROM ch_posts WHERE author=?1", [dropped])?;
-        tx.execute("DELETE FROM ch_members WHERE assistant=?1", [dropped])?;
-        tx.execute(
-            "DELETE FROM ch_runs WHERE run IN (SELECT id FROM runs WHERE assistant=?1)",
-            [dropped],
-        )?;
-        tx.execute("DELETE FROM ch_modes WHERE assistant=?1", [dropped])?;
+    // Published receipts may still name retired contacts, even when a group
+    // has no current members. Preserve the whole journal or none of it.
+    let dropped = if selection.include_channels {
+        Vec::new()
+    } else {
+        tx.prepare("SELECT id FROM assistants ORDER BY id")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for dropped in dropped.iter().filter(|id| !keep.contains(*id)) {
         tx.execute(
             "DELETE FROM res_parts WHERE run IN (SELECT id FROM runs WHERE assistant=?1)",
             [dropped],
@@ -341,6 +332,10 @@ fn apply_selection(db: &mut Connection, selection: &BackupSelection) -> Result<u
             [dropped],
         )?;
         tx.execute(
+            "DELETE FROM chat_inputs WHERE run IN (SELECT id FROM runs WHERE assistant=?1)",
+            [dropped],
+        )?;
+        tx.execute(
             "DELETE FROM chat_answers WHERE run IN (SELECT id FROM runs WHERE assistant=?1)",
             [dropped],
         )?;
@@ -355,19 +350,55 @@ fn apply_selection(db: &mut Connection, selection: &BackupSelection) -> Result<u
         tx.execute("DELETE FROM grants WHERE assistant=?1", [dropped])?;
         tx.execute("DELETE FROM assistants WHERE id=?1", [dropped])?;
     }
-    // Remove empty groups left with zero members after assistant filtering.
-    tx.execute_batch(
-        "DELETE FROM ch_group_work WHERE trigger_post IN (SELECT id FROM ch_posts WHERE room NOT IN (SELECT DISTINCT room FROM ch_members));
-        DELETE FROM ch_posts WHERE room NOT IN (SELECT DISTINCT room FROM ch_members);
-        DELETE FROM ch_groups WHERE id NOT IN (SELECT DISTINCT room FROM ch_members);",
-    )?;
     database::check_integrity(&tx)?;
-    validate::references(&tx)?;
     tx.commit()?;
     Ok(keep.len())
 }
 
 impl Home {
+    /// The author of a retained group or delegation receipt may have since
+    /// left the address book. This lookup does not restore contact access.
+    pub fn archive_author(&self, owner: &Credential, assistant: &str) -> Result<String> {
+        let state = self.state()?;
+        Grant::owner(&state.db, owner)?;
+        state
+            .db
+            .query_row("SELECT name FROM assistants WHERE id=?", [assistant], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or(Error::Missing)
+    }
+
+    /// Only the exact attachment shown by the isolated reader. No project,
+    /// pending delivery, local draft or live device path is addressable here.
+    pub fn archive_attachment(
+        &self,
+        owner: &Credential,
+        attachment: &str,
+        expected: &str,
+    ) -> Result<Vec<u8>> {
+        let state = self.state()?;
+        Grant::owner(&state.db, owner)?;
+        let bytes: Vec<u8> = state
+            .db
+            .query_row(
+                "SELECT bytes FROM chat_attachments WHERE id=? AND sha256=? AND length(bytes)<=?",
+                params![
+                    attachment,
+                    expected,
+                    crate::chat::attachments::MAX_BYTES as i64
+                ],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
+        if digest(&bytes) != expected {
+            return Err(Error::Content);
+        }
+        Ok(bytes)
+    }
+
     /// Export a selective, passphrase-encrypted backup archive to a new file path.
     /// Does not modify the live home and never exports credentials, active grants,
     /// pending approvals, or resumable automation cursors.
@@ -389,12 +420,7 @@ impl Home {
         Grant::owner(&tx, owner)?;
         let schema = database::check_live(&tx, &self.id)?;
         database::check_integrity(&tx)?;
-        let mut db = {
-            let mut blobs = Files::new();
-            let original = database::collect(&tx, &mut blobs)?;
-            database::rebuild_unlocked(&unique()?, &schema, &original, &blobs)?
-        };
-        let assistant_count = apply_selection(&mut db, selection)?;
+        let (db, assistant_count) = database::selected(&tx, |db| apply_selection(db, selection))?;
         let mut files = Files::new();
         let records = database::collect(&db, &mut files)?;
         validate::documents(&db, &mut files, |_, assistant, version| match version {
@@ -402,8 +428,15 @@ impl Home {
             Some(v) => archive::sealed(&self.root, v),
         })?;
         tx.commit()?;
+        drop(state);
+        drop(db);
 
         let file_count = files.len();
+        // The archive stores two hex digits per byte. Reject an impossible
+        // selection before materializing a second, larger copy on a phone.
+        if files.values().map(Vec::len).sum::<usize>() > (MAX_ARCHIVE_BYTES - HEADER_LEN) / 2 {
+            return Err(Error::Budget);
+        }
         let encoded_files: BTreeMap<String, String> = files
             .into_iter()
             .map(|(k, v)| (k, hex_encode(&v)))
@@ -416,33 +449,32 @@ impl Home {
             records,
             files: encoded_files,
         };
-        let mut payload = serde_json::to_vec(&envelope).map_err(|_| Error::Content)?;
-        if payload.len() > MAX_ARCHIVE_BYTES - HEADER_LEN {
+        let mut archive_bytes = vec![0; HEADER_LEN];
+        serde_json::to_writer(&mut archive_bytes, &envelope).map_err(|_| Error::Content)?;
+        drop(envelope);
+        if archive_bytes.len() > MAX_ARCHIVE_BYTES {
             return Err(Error::Budget);
         }
+        let (mut header, payload) = archive_bytes.split_at_mut(HEADER_LEN);
+        let ciphertext_bytes = payload.len();
 
         let mut salt = [0u8; 32];
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut salt).map_err(|_| Error::Storage)?;
         getrandom::fill(&mut nonce).map_err(|_| Error::Storage)?;
         let (enc_key, mac_key) = pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, PBKDF2_ROUNDS);
-        chacha20_xor(&enc_key, &nonce, &mut payload);
+        chacha20_xor(&enc_key, &nonce, payload);
 
         let rounds_be = PBKDF2_ROUNDS.to_be_bytes();
         let ver_byte = [FORMAT_VERSION];
         let tag = hmac_sha256(
             &mac_key,
-            &[MAGIC, &ver_byte, &rounds_be, &salt, &nonce, &payload],
+            &[MAGIC, &ver_byte, &rounds_be, &salt, &nonce, payload],
         );
 
-        let mut archive_bytes = Vec::with_capacity(HEADER_LEN + payload.len());
-        archive_bytes.extend_from_slice(MAGIC);
-        archive_bytes.push(FORMAT_VERSION);
-        archive_bytes.extend_from_slice(&rounds_be);
-        archive_bytes.extend_from_slice(&salt);
-        archive_bytes.extend_from_slice(&nonce);
-        archive_bytes.extend_from_slice(&tag);
-        archive_bytes.extend_from_slice(&payload);
+        for field in [MAGIC.as_slice(), &ver_byte, &rounds_be, &salt, &nonce, &tag] {
+            header.write_all(field)?;
+        }
         let archive_sha256 = digest(&archive_bytes);
 
         let mut file = File::create_new(out_file)?;
@@ -454,7 +486,7 @@ impl Home {
             archive_sha256,
             assistant_count,
             file_count,
-            ciphertext_bytes: payload.len(),
+            ciphertext_bytes,
         })
     }
 }
@@ -499,39 +531,34 @@ pub fn import_backup(
         return Err(Error::Denied);
     }
 
-    let mut plaintext = ciphertext.to_vec();
-    chacha20_xor(&enc_key, &nonce, &mut plaintext);
-    let envelope: Envelope = serde_json::from_slice(&plaintext).map_err(|_| Error::Content)?;
+    let plaintext = &mut raw[HEADER_LEN..];
+    chacha20_xor(&enc_key, &nonce, plaintext);
+    let envelope: Envelope = serde_json::from_slice(plaintext).map_err(|_| Error::Content)?;
+    drop(raw);
     if envelope.version != FORMAT_VERSION || !validate::hex(&envelope.source_home, 32) {
         return Err(Error::Content);
     }
 
     let mut files = Files::new();
     let mut total_bytes = 0usize;
-    for (name, hex_val) in &envelope.files {
-        let decoded = hex_decode(hex_val)?;
+    for (name, hex_val) in envelope.files {
+        let decoded = hex_decode(&hex_val)?;
         total_bytes = total_bytes.saturating_add(decoded.len());
         if total_bytes > package::FILES_LIMIT {
             return Err(Error::Budget);
         }
-        files.insert(name.clone(), decoded);
+        files.insert(name, decoded);
     }
 
     // Validate the entire logical database in memory BEFORE touching `new_home_dir`.
-    let validated = database::rebuild(&unique()?, &envelope.schema, &envelope.records, &files)?;
-    let mut verify_files = Files::new();
-    validate::documents(&validated, &mut verify_files, |_, assistant, version| {
-        let key = match version {
-            None => source_name(assistant),
-            Some(v) => delivery_name(&v.id),
-        };
-        files.get(&key).cloned().ok_or(Error::Content)
-    })?;
+    let validated =
+        database::verified_snapshot(&unique()?, &envelope.schema, &envelope.records, &files)?;
     let imported_assistants: Vec<String> = {
-        let mut stmt = validated.prepare("SELECT id FROM assistants ORDER BY id")?;
+        let mut stmt = validated.prepare("SELECT id FROM active_contacts ORDER BY id")?;
         stmt.query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     };
+    drop(validated);
 
     // Now create the fresh isolated home with a brand-new identity and fresh owner grant.
     let home = Home::create(new_home_dir, owner)?;
@@ -560,23 +587,20 @@ pub fn import_backup(
         tx.commit()?;
 
         // Copy validated source & delivery documents into the new home archive directories.
-        let mut written_files = 0usize;
-        for (name, bytes) in &verify_files {
+        for (name, bytes) in &files {
             if let Some(rest) = name
                 .strip_prefix("source-")
                 .and_then(|s| s.strip_suffix(".txt"))
             {
                 archive::create(&home.root, archive::SOURCES, rest, bytes)?;
-                written_files += 1;
             } else if let Some(rest) = name
                 .strip_prefix("delivery-")
                 .and_then(|s| s.strip_suffix(".txt"))
             {
                 archive::create(&home.root, archive::OBJECTS, rest, bytes)?;
-                written_files += 1;
             }
         }
-        Ok(written_files + files.keys().filter(|k| k.starts_with("resource-")).count())
+        Ok(files.len())
     })();
 
     match apply_result {
@@ -594,7 +618,7 @@ pub fn import_backup(
         }
         Err(err) => {
             drop(home);
-            let _ = fs::remove_dir_all(new_home_dir);
+            fs::remove_dir_all(new_home_dir)?;
             Err(err)
         }
     }

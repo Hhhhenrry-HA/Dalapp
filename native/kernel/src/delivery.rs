@@ -157,7 +157,7 @@ impl Publication<'_> {
             "INSERT INTO messages(assistant,run,reply) VALUES (?,?,1)",
             params![self.assistant, run],
         )?;
-        crate::chat::invalidate(&tx, &self.assistant, false)?;
+        crate::chat::invalidate(&tx, &self.assistant)?;
         tx.commit()?;
         Ok(version)
     }

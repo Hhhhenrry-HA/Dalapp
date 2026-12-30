@@ -1,13 +1,13 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.result.ResolvedComponentResult
+import org.gradle.api.artifacts.result.ResolvedDependencyResult
 
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.android.library) apply false
-    alias(libs.plugins.kotlin.jvm) apply false
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
-    alias(libs.plugins.ksp) apply false
-    alias(libs.plugins.metro)
 }
 
 val candidateRoot = layout.projectDirectory.dir("../target/product")
@@ -16,60 +16,45 @@ subprojects {
     layout.buildDirectory.set(candidateRoot.dir(path.removePrefix(":").replace(':', '/')))
 }
 
-// Stage the original Kotlin sources underneath the isolated build output.
-// Fail on upstream drift instead of silently dropping any part of the wiring.
-// No release app evaluation, edits to the checkout, Git index, or worktree.
-abstract class CandidateKotlin : Sync() {
-    @get:Inject abstract val runner: ExecOperations
-}
-val modules = listOf("core/runtime", "core/data", "feature/providers", "feature/chat", "app")
-val sourceRoot = candidateRoot.dir("sources")
-val overlay = layout.projectDirectory.file("assistant-models.patch")
-val originalKotlin = tasks.register<CandidateKotlin>("originalKotlin") {
-    inputs.file(overlay)
-    from("../../..") {
-        for (module in modules) include("$module/src/main/kotlin/**/*.kt")
-        exclude("**/ProvidersViewModel.kt")
-        filter(mapOf("eol" to org.apache.tools.ant.filters.FixCrLfFilter.CrLf.newInstance("lf")),
-            org.apache.tools.ant.filters.FixCrLfFilter::class.java)
+// Resolve the real production graphs, including transitive project dependencies.
+// Only the shell and its presentation library belong in the APK.
+val checkProductGraph = tasks.register("checkProductGraph") {
+    val graphs = listOf("releaseCompileClasspath", "releaseRuntimeClasspath").map { name ->
+        name to configurations.named(name).map { it.incoming.resolutionResult }
     }
-    into(sourceRoot)
+    val report = candidateRoot.dir("graphs")
     doLast {
-        runner.exec {
-            workingDir(sourceRoot)
-            environment("GIT_CEILING_DIRECTORIES", sourceRoot.asFile.parentFile.absolutePath)
-            commandLine("git", "apply", "--no-index", "--whitespace=error", overlay.asFile)
-        }
-    }
-}
-for (module in modules - "app") {
-    project(":" + module.replace('/', ':')) {
-        pluginManager.withPlugin("com.android.library") {
-            extensions.configure<com.android.build.api.dsl.LibraryExtension> {
-                sourceSets.getByName("main").apply {
-                    kotlin.directories.apply {
-                        clear()
-                        add(sourceRoot.dir("$module/src/main/kotlin").asFile.absolutePath)
-                        if (module == "feature/chat") add(rootProject.file("src/chat/kotlin").absolutePath)
-                        if (module == "core/data") add(rootProject.file("src/data/kotlin").absolutePath)
-                    }
-                    if (module == "feature/providers") res.directories.add(rootProject.file("src/providers/res").absolutePath)
-                }
-                if (module == "feature/chat") {
-                    sourceSets.getByName("release").res.directories.add(rootProject.file("src/chat/res").absolutePath)
-                }
+        report.asFile.mkdirs()
+        for ((name, graph) in graphs) {
+            val result = graph.get()
+            check(result.allDependencies.none { it is org.gradle.api.artifacts.result.UnresolvedDependencyResult }) {
+                "Unresolved dependency on $name"
             }
-            tasks.named("preBuild") { dependsOn(originalKotlin) }
+            val components = result.allComponents.map { it.id }
+            report.file("$name.txt").asFile.writeText(components.map { it.displayName }.sorted().joinToString("\n", postfix = "\n"))
+            val projects = components.filterIsInstance<org.gradle.api.artifacts.component.ProjectComponentIdentifier>()
+            val rejected = projects.filter { it.projectPath !in setOf(":", ":core:designsystem") }
+            check(rejected.isEmpty()) { "Business project in Android shell: $rejected" }
+            check(components.filterIsInstance<ModuleComponentIdentifier>()
+                .none { it.group.startsWith("androidx.navigation3") }) {
+                "Retired navigation in Android shell"
+            }
+            // WorkManager owns its scheduling database. A second path to Room
+            // (even the same selected version) would reintroduce app storage.
+            val queue = ArrayDeque<ResolvedComponentResult>()
+            val visited = mutableSetOf<org.gradle.api.artifacts.component.ComponentIdentifier>()
+            queue.add(result.rootComponent.get())
+            while (queue.isNotEmpty()) {
+                val node = queue.removeFirst()
+                if (!visited.add(node.id)) continue
+                val module = node.id as? ModuleComponentIdentifier
+                if (module?.group == "androidx.work" && module.module == "work-runtime") continue
+                check(module?.group != "androidx.room") { "Room outside WorkManager on $name: $module" }
+                node.dependencies.filterIsInstance<ResolvedDependencyResult>()
+                    .filterNot { it.isConstraint }.forEach { queue.add(it.selected) }
+            }
+            logger.lifecycle("Android shell $name projects: " + projects.map { it.projectPath }.sorted())
         }
-    }
-}
-
-project(":core:runtime") {
-    pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
-        extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension> {
-            sourceSets.getByName("main").kotlin.setSrcDirs(listOf(sourceRoot.dir("core/runtime/src/main/kotlin").asFile))
-        }
-        tasks.named("compileKotlin") { dependsOn(originalKotlin) }
     }
 }
 
@@ -81,6 +66,19 @@ val bridge = tasks.register<Sync>("residentBridge") {
     into(candidateRoot.dir("bridge"))
 }
 val original = layout.projectDirectory.dir("../../../app/src/main")
+val originalViews = tasks.register<Sync>("originalViews") {
+    from("../../../feature/settings/src/main/kotlin") {
+        include("**/AppearanceScreen.kt")
+    }
+    from(original.dir("kotlin")) {
+        include("**/DeviceList.kt", "**/DshFileDownload.kt", "**/integration/FloatingAssistantService.kt")
+    }
+    into(candidateRoot.dir("original-ui"))
+}
+val mobileInput = providers.gradleProperty("mobileInput")
+val proxyInput = mobileInput.orNull?.let { file(it).resolve("assets") }?.takeIf { it.isDirectory }
+val withNetwork = providers.gradleProperty("withNetwork").orNull == "true"
+require(!withNetwork || proxyInput != null) { "Network builds require the verified network core." }
 android {
     namespace = "com.henry.dalapp"
     compileSdk { version = release(37) { minorApiLevel = 2 } }
@@ -88,29 +86,50 @@ android {
         applicationId = "com.henry.dalapp.localcandidate"
         minSdk = 26
         targetSdk = 37
-        ndk.abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
+        // Exact ABI set is selected and checked by android.ps1. Never silently
+        // package only the host's installed targets or the AAR's other ABIs.
+        mobileInput.orNull?.let { root ->
+            val targets = file(root).resolve("lib").listFiles().orEmpty()
+                .filter { it.isDirectory && it.resolve("libdalapp_mobile.so").isFile }
+            require(targets.isNotEmpty()) { "Missing Android resident libraries" }
+            ndk.abiFilters.addAll(targets.map { it.name })
+        }
         versionCode = 1
         versionName = "0.0.1-local"
-        buildConfigField("String", "MIHOMO_VERSION", "\"\"")
-        buildConfigField("String", "DALAPP_CATALOG", "\"\"")
     }
     sourceSets.getByName("main") {
-        manifest.srcFile(original.file("AndroidManifest.xml"))
-        kotlin.directories.add(sourceRoot.dir("app/src/main/kotlin").asFile.absolutePath)
+        kotlin.directories.add(file("src/chat/kotlin").absolutePath)
+        kotlin.directories.add(file("src/data/kotlin").absolutePath)
+        kotlin.directories.add(candidateRoot.dir("original-ui").asFile.absolutePath)
+        res.directories.add(file("../../../feature/chat/src/main/res").absolutePath)
+        res.directories.add(file("../../../feature/memory/src/main/res").absolutePath)
+        res.directories.add(file("../../../feature/extensions/src/main/res").absolutePath)
+        res.directories.add(file("../../../feature/environment/src/main/res").absolutePath)
+        res.directories.add(file("../../../feature/providers/src/main/res").absolutePath)
+        res.directories.add(file("../../../feature/settings/src/main/res").absolutePath)
+        res.directories.add(file("src/providers/res").absolutePath)
         java.directories.add(candidateRoot.dir("bridge").asFile.absolutePath)
         res.directories.add(original.dir("res").asFile.absolutePath)
         assets.directories.add(original.dir("assets").asFile.absolutePath)
+        assets.directories.add(file("../../../feature/chat/src/main/assets").absolutePath)
         providers.gradleProperty("mobileInput").orNull?.let { input ->
             jniLibs.directories.add(file(input).resolve("lib").absolutePath)
         }
     }
-    sourceSets.getByName("release").kotlin.directories.add(original.dir("../release/kotlin").asFile.absolutePath)
+    sourceSets.getByName("release").res.directories.add(file("src/chat/res").absolutePath)
+    if (withNetwork) sourceSets.getByName("release").manifest.srcFile("src/network/AndroidManifest.xml")
+    if (proxyInput != null) {
+        sourceSets.getByName("main").assets.directories.add(proxyInput.absolutePath)
+        // Android must install the CLI into nativeLibraryDir. Keep entries stored for zip alignment.
+        androidResources.noCompress += "so"
+    }
     buildTypes.getByName("release").signingConfig = null
     packaging.jniLibs {
-        useLegacyPackaging = false
+        useLegacyPackaging = proxyInput != null
         keepDebugSymbols += "**/libdalapp_mobile.so"
+        keepDebugSymbols += "**/libmihomo.so"
     }
-    buildFeatures { compose = true; buildConfig = true }
+    buildFeatures { compose = true }
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
@@ -118,10 +137,8 @@ android {
     }
     testOptions.unitTests.isIncludeAndroidResources = true
 }
-tasks.named("preBuild") { dependsOn(originalKotlin, bridge) }
-// JVM tests use the desktop bridge. The Android package must have both
-// Android libraries built and checked by android.ps1 -Product.
-val mobileInput = providers.gradleProperty("mobileInput")
+tasks.named("preBuild") { dependsOn(checkProductGraph, bridge, originalViews) }
+// JVM tests use the desktop bridge. android.ps1 -Product checks every Android ABI.
 tasks.matching { it.name == "packageRelease" }.configureEach {
     doFirst {
         check(mobileInput.isPresent) { "Build the original Android candidate with android.ps1 -Product." }
@@ -134,20 +151,13 @@ androidComponents.beforeVariants { variant ->
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 
 dependencies {
+    constraints {
+        // Keep the transitive AndroidX tracing pair on the provisioned Android version.
+        implementation("androidx.tracing:tracing-ktx:2.0.5")
+        testImplementation("androidx.tracing:tracing:2.0.5")
+    }
     coreLibraryDesugaring(libs.desugar.jdk.libs.nio)
-    implementation(project(":core:model"))
-    implementation(project(":core:llm"))
-    implementation(project(":core:runtime"))
-    implementation(project(":core:environment"))
-    implementation(project(":core:data"))
     implementation(project(":core:designsystem"))
-    implementation(project(":feature:chat"))
-    implementation(project(":feature:providers"))
-    implementation(project(":feature:memory"))
-    implementation(project(":feature:extensions"))
-    implementation(project(":feature:environment"))
-    implementation(project(":feature:settings"))
-    implementation(project(":dsh-client"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.work.runtime)
@@ -165,11 +175,10 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
+    implementation(libs.jsch)
+    implementation(libs.bouncycastle.bcprov)
     implementation("org.yaml:snakeyaml:2.7")
     implementation("androidx.webkit:webkit:1.14.0")
-    implementation(libs.metrox.viewmodel.compose)
-    implementation(libs.androidx.navigation3.runtime)
-    implementation(libs.androidx.navigation3.ui)
 
     debugImplementation(libs.androidx.ui.tooling)
 
@@ -180,9 +189,13 @@ dependencies {
 }
 
 tasks.withType<Test>().configureEach {
-    systemProperty("robolectric.offline", "true")
     systemProperty("robolectric.graphicsMode", "NATIVE")
-    systemProperty("robolectric.dependency.dir", providers.gradleProperty("androidTestRuntime").getOrElse("missing-local-android-runtime"))
+    if (gradle.startParameter.isOffline) {
+        systemProperty("robolectric.offline", "true")
+        systemProperty("robolectric.dependency.dir", providers.gradleProperty("androidTestRuntime").getOrElse("missing-local-android-runtime"))
+    } else {
+        systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    }
     val jni = layout.projectDirectory.dir("../target/jvm/release")
     inputs.file(jni.file("dalapp_mobile.dll"))
     systemProperty("java.library.path", jni.asFile.absolutePath)

@@ -96,7 +96,7 @@ impl Home {
     pub(crate) fn check_target(&self, db: &Connection, target: &Target) -> Result<()> {
         if target.home != self.id
             || !db
-                .prepare("SELECT 1 FROM assistants WHERE id=?")?
+                .prepare("SELECT 1 FROM active_contacts WHERE id=?")?
                 .exists([&target.assistant])?
         {
             return Err(Error::Denied);

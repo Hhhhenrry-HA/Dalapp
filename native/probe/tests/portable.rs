@@ -416,7 +416,12 @@ fn task_batches_are_evidence_not_cursors_and_deleted_groups_do_not_reappear() ->
     let run = home.claim_mention(owner, &room, post, &lab.target)?;
     home.stop_group(owner, &room)?;
     home.delete_group(owner, &room)?;
-    home.set_channel_mode(owner, &lab.target, ApprovalMode::Automatic)?;
+    home.set_channel_mode(
+        owner,
+        &lab.target,
+        home.composer(owner, &lab.target)?.policy,
+        ApprovalMode::Automatic,
+    )?;
     struct Utc;
     impl Zones for Utc {
         fn offset_ms(&self, zone: &str, _: i64) -> Result<i64> {
@@ -513,7 +518,7 @@ impl dalapp_kernel::chat::ChatModel for Answer {
 }
 
 #[test]
-fn only_a_successful_edit_archives_the_wording_of_an_unanswered_question() -> Result<()> {
+fn an_edit_is_final_even_if_stopped_before_dispatch_and_exported() -> Result<()> {
     use dalapp_kernel::chat::Runtime;
     for edit in [None, Some("second wording")] {
         let dir = temp()?;
@@ -527,34 +532,31 @@ fn only_a_successful_edit_archives_the_wording_of_an_unanswered_question() -> Re
         h.stop(k, root)?;
         let stopped = h.replace_question(k, t, root, "aborted", Some("abandoned"))?;
         h.stop(k, stopped)?;
-        assert!(h.answer_versions(k, t, root)?.is_empty());
-        let run = h.replace_question(k, t, root, "new", edit)?;
+        let row = &h.history(k, t, "", None, 1)?.records[0];
+        assert_eq!(row.question, "abandoned");
+        assert_eq!(row.version, Some(stopped));
+        assert_eq!(row.root, Some(root));
+        assert!(matches!(
+            h.replace_question(k, t, root, "old-screen", edit),
+            Err(Error::Stale)
+        ));
+        let run = h.replace_question(k, t, stopped, "new", edit)?;
         h.converse(run, &Runtime::new("local", &Answer("new answer")))?;
-        let versions = h.answer_versions(k, t, root)?;
-        assert_eq!(versions.len(), 1 + usize::from(edit.is_some()));
-        if edit.is_some() {
-            assert_eq!(versions[0].run, root);
-            assert_eq!(versions[0].question, "original wording");
-            assert_eq!(versions[0].answer, None);
-            assert!(!versions[0].current);
-            assert!(h.choose_answer(k, t, run, root).is_err());
-        }
         let sample = dir.path().join("sample");
         let seal = h.recovery_sample(k, &sample)?;
         let view = restore(&sample, &seal, &dir.path().join("copy"))?;
         let out = dir.path().join("export");
         view.export_readable(&out)?;
         let text = fs::read_to_string(out.join("history.txt"))?;
-        assert_eq!(text.matches("original wording").count(), 1);
-        assert!(!text.contains("abandoned"));
+        assert!(!text.contains("original wording"));
+        assert_eq!(text.contains("abandoned"), edit.is_none());
         assert_eq!(text.contains("second wording"), edit.is_some());
     }
     Ok(())
 }
 
 #[test]
-fn removing_adapter_and_forwarder_keeps_selected_answer_versions_and_request_tombstones()
--> Result<()> {
+fn removing_adapter_and_forwarder_keeps_one_answer_and_request_tombstones() -> Result<()> {
     use dalapp_kernel::chat::Runtime;
     let dir = temp()?;
     let lab = Lab::create(dir.path(), &Sample::load(), 1)?;
@@ -611,11 +613,11 @@ fn removing_adapter_and_forwarder_keeps_selected_answer_versions_and_request_tom
     assert_eq!(forwarded_record.origin, Some(grant.id));
     assert_eq!(forwarded_record.answer.as_deref(), Some("转达答复"));
     let versions = view.records("chat_answers")?;
-    assert_eq!(versions.len(), 3);
+    assert_eq!(versions.len(), 2);
     assert!(
-        versions
+        !versions
             .iter()
-            .any(|r| r["run"] == root && r["text"] == "原答复")
+            .any(|r| r["run"] == root || r["text"] == "原答复")
     );
     assert!(
         versions
@@ -639,7 +641,9 @@ fn removing_adapter_and_forwarder_keeps_selected_answer_versions_and_request_tom
     let export = dir.path().join("after-retirement");
     view.export_readable(&export)?;
     let text = fs::read_to_string(export.join("history.txt"))?;
-    assert!(text.contains("原答复") && text.contains("所选答复"));
+    assert!(
+        !text.contains("原答复") && !text.contains("主人单独提问") && text.contains("所选答复")
+    );
     assert!(!text.contains("已删除的答复"));
     Ok(())
 }

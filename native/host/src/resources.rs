@@ -405,6 +405,7 @@ fn to_tool_binding(
             proxy,
             max_results,
         } => ToolConfig::WebSearch {
+            exa: false,
             endpoint: endpoint.clone(),
             credential: credential.clone(),
             proxy: proxy.clone(),
@@ -418,6 +419,7 @@ fn to_tool_binding(
             credential,
             proxy,
         } => ToolConfig::Mcp {
+            headers: Default::default(),
             endpoint: endpoint.clone(),
             credential: credential.clone(),
             proxy: proxy.clone(),

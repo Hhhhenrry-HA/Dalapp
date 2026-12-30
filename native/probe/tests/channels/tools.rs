@@ -369,6 +369,9 @@ fn stopped_products_may_be_recovered_once_without_the_draft_or_replaying_mention
         };
         let resources = Resources::new(h, k, &host);
         assert!(h.channel_approvals(k)?.is_empty());
+        let mut activity = h.group_activity(k, group.id)?;
+        assert!(activity.active.is_empty());
+        assert_eq!(activity.recoverable.pop().unwrap().question, "task");
         h.prepare_group_recovery(k, run)?;
         h.prepare_group_recovery(k, run)?;
         let mut pending = h.channel_approvals(k)?;
@@ -385,6 +388,7 @@ fn stopped_products_may_be_recovered_once_without_the_draft_or_replaying_mention
         }
         let accepted = matches!(case, Case::Accept);
         h.decide_channel(k, &item.ticket, accepted)?;
+        assert!(h.group_activity(k, group.id)?.recoverable.is_empty());
         assert!(h.decide_channel(k, &item.ticket, true).is_err());
         assert!(h.prepare_group_recovery(k, run).is_err());
         assert_eq!(h.status(k, run)?.phase, Phase::Stopped);
@@ -394,6 +398,7 @@ fn stopped_products_may_be_recovered_once_without_the_draft_or_replaying_mention
             assert!(post.body.is_empty() && post.mentions.is_empty());
             assert!(h.claim_mention(k, &group, post.id, &l.b).is_err());
             let reply = resources.reply(&l.a, run, audience)?;
+            assert!(matches!(reply.parts.as_slice(), [resources::Part::File(_)]));
             assert_eq!(resources.chunk(&l.a, &reply, 0, 0)?, png());
         } else {
             assert!(resources.reply(&l.a, run, audience).is_err());
@@ -472,7 +477,13 @@ impl ChatModel for Interrupted<'_> {
         q: &Request,
         _: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<Turn> {
-        let calls = paint_step(q, self.project, self.service);
+        let mut calls = paint_step(q, self.project, self.service);
+        if let Some(release) = calls.iter_mut().find(|c| c.name == "release_reply") {
+            release.arguments["parts"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, json!({"text":"WITHHELD"}));
+        }
         if calls.is_empty() {
             if self.lost {
                 return Err(Error::Unconfirmed);

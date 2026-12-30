@@ -1,12 +1,17 @@
 //! Long-chat projection: old agreements and the latest progress survive a short
 //! window, the request fits, and the original transcript stays searchable.
 use dalapp_kernel::{Credential, Error, Home, Phase, Receipt, Result, Submission, Target, chat::*};
-use std::{cell::RefCell, path::Path};
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+};
 
 const RESERVE: usize = 128;
 const RULE: &str = "RULE_SECOND_171";
 const FIRST: &str = "REPLY_FIRST_839";
 const LATEST: &str = "REPLY_LATEST_228";
+const WINDOW: usize = 16384;
+const INSTALLED: &[(&str, i64)] = &[("local", 1)];
 
 fn setup(dir: &Path, window: usize) -> Result<(Home, Credential, Target)> {
     let key = Credential::issue()?;
@@ -87,173 +92,276 @@ fn turn(
     seen.into_inner().ok_or(Error::Missing)
 }
 
-fn first_question() -> String {
-    format!("FORMAT\n{RULE}\n{}", "x".repeat(260))
+fn observed(h: &Home, k: &Credential, t: &Target) -> Result<Seen> {
+    let page = h.timeline(k, t, "", None, 1)?;
+    Ok(Seen {
+        selection: page.selection,
+        policy: page.policy,
+        history: page.revision,
+        compaction: Some(CompactionChoice {
+            percent: 70,
+            record: None,
+        }),
+    })
 }
 
-/// E2's windows were set before requests carried the assistant's standing context.
-/// Widen each window by that context's size so the E2 proportions hold:
-/// mandatory input fits, the whole history does not.
-fn standing(dir: &Path) -> Result<usize> {
-    let probe = tempfile::tempdir_in(dir)?;
-    let (h, k, t) = setup(probe.path(), 1 << 20)?;
-    let req = turn(&h, &k, &t, "s", "s", "s")?;
-    Ok(serde_json::to_string(&req.system).unwrap().len())
+fn manual(
+    h: &Home,
+    k: &Credential,
+    t: &Target,
+    key: &str,
+    writer: &dyn ChatModel,
+) -> Result<Phase> {
+    let run = h.compact_private(k, t, key, &observed(h, k, t)?, INSTALLED)?;
+    h.converse(run, &Runtime::new("local", writer))
 }
 
-/// E2: first rule + answer, a recent exchange, then a long recall question.
-fn e2(dir: &Path, window: usize, ys: usize) -> Result<(Home, Credential, Target, Request, usize)> {
-    let window = window + standing(dir)?;
-    let (h, k, t) = setup(dir, window)?;
-    turn(&h, &k, &t, "q1", &first_question(), FIRST)?;
-    turn(&h, &k, &t, "q2", "recent", LATEST)?;
-    let req = turn(
-        &h,
-        &k,
-        &t,
-        "q3",
-        &format!("recall {}", "y".repeat(ys)),
-        "REPLY_THIRD_517",
-    )?;
-    Ok((h, k, t, req, window))
+fn answer(text: &str) -> Turn {
+    Turn {
+        text: text.into(),
+        calls: vec![],
+        reasoning: None,
+        receipt: "verified".into(),
+    }
 }
 
 fn wire(req: &Request) -> String {
     serde_json::to_string(req).unwrap()
 }
 
-fn summaries(req: &Request) -> Vec<&str> {
-    req.messages
-        .iter()
-        .filter_map(|m| match m {
-            Message::Summary(s) => Some(s.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn fits(req: &Request, window: usize) {
-    assert!(wire(req).len() <= window - RESERVE);
-}
-
-fn originals_searchable(h: &Home, k: &Credential, t: &Target) -> Result<()> {
-    let found = h.history(k, t, RULE, None, 5)?.records;
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].question, first_question());
-    assert_eq!(found[0].answer.as_deref(), Some(FIRST));
-    Ok(())
-}
-
+// A full request must fit the chosen input budget; an oversized owner-only
+// request must never be charged, and cannot erase an earlier agreement.
 #[test]
-fn original_budget_and_numbered_lists_keep_agreements_across_reopen() -> Result<()> {
-    for (width, window, at) in [
-        (410, 1024, 0),
-        (580, 1024, 0),
-        (0, 65536, 27),
-        (0, 65536, 381),
-    ] {
-        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
-        let (h, k, t) = setup(dir.path(), window)?;
-        let orders = |start, end| {
-            (start..end)
-                .map(|i| format!("合同{i}：本期到账{}元，待财务确认分类。", i * 317))
-                .collect::<String>()
-        };
-        let rule = if at == 0 {
-            RULE
-        } else {
-            "预收款不计入回款。"
-        };
-        let question = if at == 0 {
-            first_question()
-        } else {
-            format!(
-                "{}按到账日分组。{rule}退款另表。{}",
-                orders(1, at),
-                orders(at, 600)
-            )
-        };
-        turn(&h, &k, &t, "1", &question, FIRST)?;
-        turn(&h, &k, &t, "2", "recent", LATEST)?;
-        let recall = if at == 0 {
-            format!("recall {}", "y".repeat(width))
-        } else {
-            orders(600, 1200)
-        };
-        let req = turn(&h, &k, &t, "3", &recall, "ok")?;
-        drop(h);
-        let h = Home::open(&dir.path().join("home"), &k)?;
-        let again = turn(&h, &k, &t, "4", "继续", "ok")?;
-        for request in [&req, &again] {
-            fits(request, window);
-            for fact in [rule, FIRST, LATEST] {
-                assert!(wire(request).contains(fact), "missing {fact}, {width}/{at}");
-            }
-        }
-        assert_eq!(
-            h.history(&k, &t, rule, None, 5)?.records[0].question,
-            question
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn wide_window_sends_the_whole_history_verbatim() -> Result<()> {
+fn wide_window_sends_originals_and_an_oversized_request_never_dispatches() -> Result<()> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let (_, _, _, req, window) = e2(dir.path(), 4096, 410)?;
-    assert!(summaries(&req).is_empty());
-    assert!(req.messages.contains(&Message::User(first_question())));
-    for reply in [FIRST, LATEST] {
-        assert!(
-            req.messages
-                .iter()
-                .any(|m| matches!(m, Message::Assistant { text, .. } if text == reply))
-        );
-    }
-    fits(&req, window);
+    let (h, k, t) = setup(dir.path(), WINDOW)?;
+    turn(&h, &k, &t, "q1", RULE, FIRST)?;
+    let req = turn(&h, &k, &t, "q2", "recent", LATEST)?;
+    assert!(req.messages.contains(&Message::User(RULE.into())));
+    assert!(
+        req.messages
+            .iter()
+            .any(|m| matches!(m, Message::Assistant{text,..} if text==FIRST))
+    );
+    assert!(
+        !req.messages
+            .iter()
+            .any(|m| matches!(m, Message::Summary(_)))
+    );
+    assert!(matches!(
+        turn(&h, &k, &t, "overflow", &"x".repeat(WINDOW), "never"),
+        Err(Error::Budget)
+    ));
+    assert_eq!(
+        h.history(&k, &t, RULE, None, 1)?.records[0]
+            .answer
+            .as_deref(),
+        Some(FIRST)
+    );
     Ok(())
 }
 
+// Archive old records once. Rechecking the complete request may require
+// another pass, but paying to send that first raw prefix twice loses money.
 #[test]
-fn short_window_keeps_the_rule_line_the_old_answer_and_the_latest_answer() -> Result<()> {
-    for ys in [410, 580] {
-        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
-        let (h, k, t, req, window) = e2(dir.path(), 1024, ys)?;
-        let summary = summaries(&req);
-        assert_eq!(summary.len(), 1, "y={ys}");
-        assert!(summary[0].contains(RULE), "y={ys}: {summary:?}");
-        assert!(summary[0].contains(FIRST), "y={ys}: {summary:?}");
-        assert!(wire(&req).contains(LATEST), "y={ys}");
-        assert!(!req.messages.contains(&Message::User(first_question())));
-        fits(&req, window);
-        originals_searchable(&h, &k, &t)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn a_second_compaction_folds_the_first_summary_forward() -> Result<()> {
+fn automatic_compaction_carries_notes_forward_without_resending_the_older_records() -> Result<()> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let (h, k, t, _, window) = e2(dir.path(), 1024, 410)?;
-    let req = turn(
+    let (h, k, t) = setup(dir.path(), WINDOW)?;
+    let rule = format!("{} {RULE} {}", "x".repeat(4200), "z".repeat(4200));
+    turn(&h, &k, &t, "q1", &rule, FIRST)?;
+    let first = h.history(&k, &t, RULE, None, 1)?.records[0].seq;
+    turn(
         &h,
         &k,
         &t,
-        "q4",
-        &format!("again {}", "z".repeat(560)),
-        "REPLY_FOURTH_604",
+        "q2",
+        "recent",
+        &format!("{LATEST}{}", "y".repeat(2700)),
     )?;
-    let summary = summaries(&req);
-    assert_eq!(summary.len(), 1);
-    let text = wire(&req);
-    for fact in [RULE, FIRST, LATEST] {
-        assert_eq!(text.matches(fact).count(), 1, "{fact}: {summary:?}");
-    }
-    assert!(summary[0].contains(RULE) && summary[0].contains(FIRST));
-    assert!(text.contains("REPLY_THIRD_517"));
-    fits(&req, window);
-    originals_searchable(&h, &k, &t)?;
+    let owner = format!("current-owner-{}", "w".repeat(1400));
+    let input = Submission {
+        target: t.clone(),
+        request: "q3".into(),
+        text: owner.clone(),
+        base: None,
+    };
+    let Receipt::Admitted { run } =
+        h.submit_conversation(&k, &input, INSTALLED, observed(&h, &k, &t)?)?
+    else {
+        return Err(Error::Denied);
+    };
+    let calls = Cell::new(0);
+    let model = Model(|req: &Request| {
+        let raw = wire(req);
+        assert!(raw.len() <= WINDOW - RESERVE);
+        let n = calls.get();
+        calls.set(n + 1);
+        match n {
+            0 => {
+                assert!(
+                    raw.contains(&format!("#{first} "))
+                        && raw.contains(RULE)
+                        && raw.contains(FIRST)
+                );
+                assert!(!raw.contains(LATEST) && !raw.contains(&owner));
+                Ok(answer("record-one"))
+            }
+            1 => {
+                assert!(!raw.contains(RULE) && !raw.contains(FIRST) && !raw.contains(&owner));
+                assert!(raw.contains(LATEST) && raw.contains("record-one"));
+                Ok(answer("record-one and record-two"))
+            }
+            2 => {
+                assert!(raw.contains("record-one and record-two"));
+                assert_eq!(req.messages.last(), Some(&Message::User(owner.clone())));
+                Ok(answer("done"))
+            }
+            _ => panic!("duplicate provider request"),
+        }
+    });
+    assert_eq!(
+        h.converse(run, &Runtime::new("local", &model))?,
+        Phase::Answered
+    );
+    assert_eq!(calls.get(), 3);
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    let next = turn(&h, &k, &t, "q4", "next", "done")?;
+    assert!(wire(&next).contains("record-one and record-two"));
+    assert_eq!(h.history(&k, &t, RULE, None, 1)?.records[0].question, rule);
+    Ok(())
+}
+
+// Editing the last question must invalidate its answer, not the prior
+// checkpoint. The pin and latest owner text must never reach the writer.
+#[test]
+fn manual_tail_checkpoint_rewinds_after_edit_and_topics_fence_pins() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (h, k, t) = setup(dir.path(), WINDOW)?;
+    turn(&h, &k, &t, "p", "old-pin", "pinned-answer")?;
+    let pinned = h.history(&k, &t, "old-pin", None, 1)?;
+    h.pin_history(&k, &t, pinned.records[0].seq, pinned.revision, true)?;
+    turn(&h, &k, &t, "a", "before-tail", &"a".repeat(4000))?;
+    turn(
+        &h,
+        &k,
+        &t,
+        "b",
+        "latest-owner",
+        &format!("last-answer{}", "b".repeat(6000)),
+    )?;
+    let old = h.history(&k, &t, "latest-owner", None, 1)?.records[0]
+        .version
+        .ok_or(Error::Missing)?;
+    let writer = Model(|req: &Request| {
+        let raw = wire(req);
+        assert!(
+            !raw.contains("old-pin")
+                && !raw.contains("pinned-answer")
+                && !raw.contains("latest-owner")
+        );
+        if raw.contains("last-answer") {
+            assert!(!raw.contains("before-tail") && raw.contains("saved-before"));
+            Ok(answer("saved-tail"))
+        } else {
+            assert!(raw.contains("before-tail"));
+            Ok(answer("saved-before"))
+        }
+    });
+    assert_eq!(manual(&h, &k, &t, "manual", &writer)?, Phase::Compacted);
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    let page = h.timeline(&k, &t, "", None, 1)?;
+    assert_eq!(page.checkpoint.unwrap().text, "saved-tail");
+    let replacement = h.replace_question(&k, &t, old, "replace", Some("corrected"))?;
+    let inspect = Model(|req: &Request| {
+        let raw = wire(req);
+        assert!(
+            raw.contains("saved-before") && raw.contains("corrected") && raw.contains("old-pin")
+        );
+        assert!(
+            !raw.contains("saved-tail")
+                && !raw.contains("last-answer")
+                && !raw.contains("latest-owner")
+        );
+        Ok(answer("corrected-answer"))
+    });
+    assert_eq!(
+        h.converse(replacement, &Runtime::new("local", &inspect))?,
+        Phase::Answered
+    );
+    h.new_topic(&k, &t, observed(&h, &k, &t)?.history)?;
+    let req = turn(&h, &k, &t, "fresh", "fresh-topic", "ok")?;
+    let raw = wire(&req);
+    assert!(
+        !raw.contains("old-pin") && !raw.contains("saved-before") && !raw.contains("corrected")
+    );
+    Ok(())
+}
+
+// A protected owner correction must survive later completed answers, then
+// enter the next notes under its original number exactly once, or a decision
+// can silently vanish from the conversation.
+#[test]
+fn held_owner_line_survives_reopen_until_the_next_successful_fold() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (h, k, t) = setup(dir.path(), WINDOW)?;
+    turn(&h, &k, &t, "a", "first-owner", &"a".repeat(6000))?;
+    let seq = h.history(&k, &t, "first-owner", None, 1)?.records[0].seq;
+    let first = Model(|req: &Request| {
+        assert!(!wire(req).contains("first-owner"));
+        Ok(answer("first-notes"))
+    });
+    assert_eq!(manual(&h, &k, &t, "fold-a", &first)?, Phase::Compacted);
+    let b = turn(&h, &k, &t, "b", "later-owner", &"b".repeat(4200))?;
+    assert!(b.messages.contains(&Message::User("first-owner".into())));
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    let c = turn(&h, &k, &t, "c", "newest-owner", &"c".repeat(6000))?;
+    assert!(c.messages.contains(&Message::User("first-owner".into())));
+    let captured = Cell::new(0);
+    let next = Model(|req: &Request| {
+        let raw = wire(req);
+        if raw.contains("first-owner") {
+            assert!(raw.contains(&format!("#{seq} ")) && raw.contains("later-owner"));
+            captured.set(captured.get() + 1);
+        }
+        assert!(!raw.contains("newest-owner"));
+        Ok(answer("later-notes"))
+    });
+    assert_eq!(manual(&h, &k, &t, "fold-c", &next)?, Phase::Compacted);
+    assert_eq!(captured.get(), 1);
+    let d = turn(&h, &k, &t, "d", "follow-up", "ok")?;
+    assert!(!wire(&d).contains("first-owner"));
+    assert!(d.messages.contains(&Message::User("newest-owner".into())));
+    h.new_topic(&k, &t, observed(&h, &k, &t)?.history)?;
+    assert!(!wire(&turn(&h, &k, &t, "e", "fresh", "ok")?).contains("newest-owner"));
+    Ok(())
+}
+
+// Invalid notes get one retry, never a new paid loop for identical material.
+// A failed fold cannot replace the raw answer or the owner's question.
+#[test]
+fn rejected_notes_leave_the_source_intact_and_do_not_rebuy_the_same_span() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (h, k, t) = setup(dir.path(), WINDOW)?;
+    let original = format!("source-answer{}", "a".repeat(5500));
+    turn(&h, &k, &t, "a", "latest-owner", &original)?;
+    let calls = Cell::new(0);
+    let writer = Model(|req: &Request| {
+        assert!(!wire(req).contains("latest-owner"));
+        let n = calls.get();
+        calls.set(n + 1);
+        Ok(answer(if n == 0 { "" } else { &original }))
+    });
+    assert_eq!(manual(&h, &k, &t, "first", &writer)?, Phase::Unchanged);
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    assert_eq!(manual(&h, &k, &t, "second", &writer)?, Phase::Unchanged);
+    assert_eq!(calls.get(), 2);
+    let req = turn(&h, &k, &t, "after", "follow-up", "ok")?;
+    assert!(wire(&req).contains(&original));
+    assert!(req.messages.contains(&Message::User("latest-owner".into())));
     Ok(())
 }
 
@@ -298,7 +406,7 @@ fn compacted_summary_retains_confirmed_tool_outcomes_and_unfinished_plan_goals()
                 revision: 1,
                 models: vec![Preset {
                     name: "a".into(),
-                    window: 4200,
+                    window: WINDOW,
                     reserve: RESERVE,
                     tools: true,
                     reasoning: false,
@@ -364,125 +472,28 @@ fn compacted_summary_retains_confirmed_tool_outcomes_and_unfinished_plan_goals()
         Phase::Answered
     );
 
-    // Turn 2 fills the window, forcing turn 1 into the preview & automatic summary.
-    let _ = turn(&h, &k, &t, "r2", &"fill ".repeat(480), "ok2")?;
-    let plan = h.compression_preview(&k, &t, 1)?;
-    assert!(
-        plan.draft().contains("deploy_check"),
-        "draft={}",
-        plan.draft()
-    );
-    assert!(
-        plan.draft().contains("release-v9"),
-        "draft={}",
-        plan.draft()
-    );
-    assert!(
-        plan.draft().contains("Ship release-v9"),
-        "draft={}",
-        plan.draft()
-    );
-    assert!(
-        plan.draft().contains("Verify staging"),
-        "draft={}",
-        plan.draft()
-    );
-
-    // Turn 3 triggers automatic compaction and sees tool + goal facts in the summary.
-    let req3 = turn(&h, &k, &t, "r3", &"more ".repeat(480), "ok3")?;
-    let sum = summaries(&req3);
-    assert_eq!(sum.len(), 1);
-    assert!(sum[0].contains("deploy_check"), "summary={sum:?}");
-    assert!(sum[0].contains("Ship release-v9"), "summary={sum:?}");
-    Ok(())
-}
-
-#[test]
-fn fixed_1024_budget_preserves_rule_in_any_position_and_handles_repeated_compaction() -> Result<()>
-{
-    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
-    // Exact fixed 1024-byte window (reserve 128 -> 896 budget) without inflating by standing context.
-    for (idx, first_q) in [
-        format!("FORMAT {RULE} {}", "b".repeat(160)),
-        format!("{} {RULE} {}", "b".repeat(80), "c".repeat(80)),
-        format!("{} {RULE}", "b".repeat(160)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let sub = dir.path().join(format!("pos-{idx}"));
-        std::fs::create_dir(&sub)?;
-        let (h, k, t) = setup(&sub, 1024)?;
-        turn(&h, &k, &t, "q1", &first_q, FIRST)?;
-        turn(&h, &k, &t, "q2", "recent", LATEST)?;
-        let incoming = format!("{} end", "y".repeat(410));
-        let req3 = turn(&h, &k, &t, "q3", &incoming, "ok3")?;
-        let text = req3
-            .messages
-            .iter()
-            .map(|m| serde_json::to_string(m).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains(RULE), "pos {idx} lost rule: {text}");
-        assert!(text.contains(FIRST), "pos {idx} lost first answer: {text}");
-        assert!(
-            text.contains(LATEST),
-            "pos {idx} lost latest answer: {text}"
-        );
-        assert!(
-            serde_json::to_vec(&req3).unwrap().len() <= 1024 - RESERVE,
-            "exceeded fixed 1024 budget"
-        );
-        // Repeated compaction on a fourth turn keeps the summary valid and original history searchable.
-        let req4 = turn(
-            &h,
-            &k,
-            &t,
-            "q4",
-            &format!("{} next", "z".repeat(410)),
-            "ok4",
-        )?;
-        assert!(!summaries(&req4).is_empty());
-        assert_eq!(h.history(&k, &t, RULE, None, 10)?.records.len(), 1);
-        assert_eq!(h.history(&k, &t, FIRST, None, 10)?.records.len(), 1);
-    }
-
-    // Even if "ok" fits, do not send just the answer when the only
-    // instruction cannot be represented by a complete statement.
-    let sole = dir.path().join("sole");
-    std::fs::create_dir(&sole)?;
-    let (h, k, t) = setup(&sole, 1024)?;
-    let rule = "invoice exclusions ".repeat(19);
-    turn(&h, &k, &t, "first", &rule, "ok")?;
-    let too_tight = turn(&h, &k, &t, "next", &"q".repeat(570), "never");
-    assert!(matches!(too_tight, Err(Error::Budget)));
-    assert!(
-        h.history(&k, &t, "exclusions", None, 10)?.records[0]
-            .question
-            .contains(&rule)
-    );
-
-    // Overflowing single message fails cleanly with Error::Budget without clobbering existing summary or transcript.
-    let over = dir.path().join("overflow");
-    std::fs::create_dir(&over)?;
-    let (h, k, t) = setup(&over, 1024)?;
-    turn(
-        &h,
-        &k,
-        &t,
-        "q1",
-        &format!("FORMAT {RULE} {}", "b".repeat(160)),
-        FIRST,
-    )?;
-    turn(&h, &k, &t, "q2", "recent", LATEST)?;
-    let _ = turn(&h, &k, &t, "q3", &format!("{} end", "y".repeat(410)), "ok3")?;
-    let too_big = "w".repeat(950);
-    let err = turn(&h, &k, &t, "q4", &too_big, "never");
-    assert!(
-        matches!(err, Err(Error::Budget)),
-        "expected Budget, got {err:?}"
-    );
-    assert_eq!(h.history(&k, &t, RULE, None, 10)?.records.len(), 1);
-    assert_eq!(h.history(&k, &t, FIRST, None, 10)?.records.len(), 1);
+    // Each confirmed call remains inseparable from its result. The note
+    // writer receives those records, not the owner's next question.
+    let latest = "recent".repeat(435);
+    let req = turn(&h, &k, &t, "r2", "owner-next", &latest)?;
+    assert!(req.messages.windows(3).any(|batch| matches!(batch,
+        [Message::Assistant{calls,..},Message::Tool{id:first,..},Message::Tool{id:second,..}]
+            if calls.len()==2 && first=="c-tool" && second=="c-plan")));
+    let captured = Cell::new(false);
+    let writer = Model(|req: &Request| {
+        let raw = wire(req);
+        assert!(!raw.contains("owner-next"));
+        if raw.contains("deploy_check") {
+            assert!(raw.contains("release-v9") && raw.contains("staged"));
+            assert!(raw.contains("Ship release-v9") && raw.contains("Verify staging"));
+            captured.set(true);
+        }
+        Ok(answer("stored-verified-release"))
+    });
+    assert_eq!(manual(&h, &k, &t, "manual", &writer)?, Phase::Compacted);
+    assert!(captured.get());
+    let after = turn(&h, &k, &t, "r3", "status", "ok")?;
+    assert!(wire(&after).contains("stored-verified-release"));
+    assert!(after.messages.contains(&Message::User("owner-next".into())));
     Ok(())
 }

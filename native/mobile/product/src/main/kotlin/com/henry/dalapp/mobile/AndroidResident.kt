@@ -1,22 +1,22 @@
 package com.henry.dalapp.mobile
 
 import android.app.Application
+import com.henry.dalapp.storage.CompressionPreference
+import com.henry.dalapp.storage.PrivateChat
+import com.henry.dalapp.storage.ResidentJson
 import com.henry.dalapp.agent.ProviderProfile
-import dev.zacsweers.metro.AppScope
-import dev.zacsweers.metro.Inject
-import dev.zacsweers.metro.SingleIn
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
 // One application lifetime. Screens never own or close a JNI handle.
-@SingleIn(AppScope::class)
 class AndroidResident internal constructor(factory: () -> PhoneHome) {
-    @Inject constructor(app: Application) : this({
+    constructor(app: Application) : this({
         val base = File(app.noBackupFilesDir, "dalapp-mobile")
         val owner = OwnerVault(base)
         val create = OwnerVault.absent(base)
@@ -24,43 +24,110 @@ class AndroidResident internal constructor(factory: () -> PhoneHome) {
         val resources = ConnectionVault(base, "resources", "dalapp.mobile.resources.v1")
         PhoneHome(
             File(base, "home"), if (create) owner.create() else owner.open(), create,
-            ProfileSlots(vault, vault::save, vault::discard, vault::forgetBoth), resources, null,
+            ProfileSlots(vault, vault::save, vault::discard, vault::forgetBoth), resources,
+            if (app.checkSelfPermission(android.Manifest.permission.INTERNET) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED) AndroidHttp(context = app) else null,
         )
     })
 
     private val home by lazy(factory)
-    val mail = com.henry.dalapp.storage.DeviceMail { address, change ->
-        read {
-            command("outbox") {
-                put("address", address)
-                put("change", change)
-            }.jsonArray
+    internal suspend fun <T> archiveIo(action: PhoneHome.() -> T) = withContext(Dispatchers.IO) { home.action() }
+    internal suspend fun speech(request: JsonObject, audio: ByteArray? = null) = withContext(Dispatchers.IO) {
+        home.speech(request, audio)
+    }
+    // WebView requests run on its worker threads. Never hold the UI mutex
+    // while Rust waits for DNS, an HTTP response or a cancelled page.
+    internal fun webResource(request: JsonObject) = home.webResource(request)
+
+    internal suspend fun network(request: JsonObject) = withContext(Dispatchers.IO) {
+        home.network(request)
+    }
+    internal suspend fun previewTool(draft: JsonObject) = withContext(Dispatchers.IO) {
+        home.previewTool(draft)
+    }
+
+    internal suspend fun dsh(op: String, fields: JsonObjectBuilder.() -> Unit = {}) = withContext(Dispatchers.IO) {
+        home.tools("dsh") { put("op", op); fields() }.jsonObject
+    }
+
+    // SSH waits outside the phone UI mutex. Rust reacquires the owner gate for each commit.
+    internal suspend fun deviceMcp(op: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonObject =
+        withContext(Dispatchers.IO) {
+            val request = buildJsonObject(fields)
+            val result = home.tools("device_mcp") {
+                put("op", op)
+                request.forEach { (key, value) -> put(key, value) }
+            }.jsonObject
+            if (result["removed"] != null && result["removed"] == request["id"] &&
+                (op == "forget" || op == "uninstall") && result.string("status") == "ok") {
+                home.forgetResource(request.string("id"))
+            }
+            result
+        }
+
+    internal suspend fun settings(): CompressionPreference = read {
+        Json.decodeFromJsonElement(command("compression_preference"))
+    }
+
+    internal suspend fun deletePrivateHistory(owner: String, history: Long) = change {
+        command("clear_private") {
+            put("target", target(owner))
+            put("revision", history)
         }
     }
-    val engine = com.henry.dalapp.storage.DeviceEngine(mail, com.henry.dalapp.storage.WorkDesk { owner, body ->
-        read { command("jobs") { put("target", target(owner)); put("command", body) } }
-    }, com.henry.dalapp.storage.TurnBridge { owner, address, run, event ->
-        read {
-            command("agent") {
-                put("target", target(owner)); put("address", address); put("run", run); put("event", event)
+
+    internal suspend fun settings(seen: CompressionPreference, next: CompressionPreference) = change {
+        command("set_compression_preference") {
+            put("seen", ResidentJson.encodeToJsonElement(seen))
+            put("choice", ResidentJson.encodeToJsonElement(next))
+        }
+        Unit
+    }
+
+    val mail = com.henry.dalapp.storage.DeviceMail { action, fields ->
+        read { command(action, fields).jsonArray }
+    }
+    val chat = PrivateChat { owner, action, fields ->
+        val request: PhoneHome.() -> JsonElement = {
+            command(action) {
+                put("target", target(owner))
+                fields()
             }
         }
-    })
+        if (action == PrivateChat.POST_LOCAL) withContext(Dispatchers.IO) { home.request() }
+        else read(request)
+    }
     private val lock = Mutex()
     internal val changes = MutableStateFlow(0L)
+    internal val workChanged = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
 
     internal suspend fun <T> read(action: PhoneHome.() -> T): T = withContext(Dispatchers.IO) {
         lock.withLock { home.action() }
     }
 
-    internal suspend fun <T> change(action: PhoneHome.() -> T): T = read {
+    internal suspend fun <T> change(action: PhoneHome.() -> T): T = read { changed(action) }
+
+    // A question may wait on its assistant's idle compaction. Neither the
+    // wait nor Rust admission touches mutable UI state or service slots.
+    internal suspend fun submitQuestion(owner: String, request: String, system: Boolean, text: String) =
+        withContext(Dispatchers.IO) {
+            changed {
+                command("quick_question") {
+                    put("target", target(owner))
+                    put("request", request)
+                    put("system", system)
+                    put("text", text)
+                }.jsonPrimitive.long
+            }
+        }
+
+    private fun <T> changed(action: PhoneHome.() -> T): T =
         try {
-            action()
+            home.action()
         } finally {
             // The service can already be committed even if cleanup or UI delivery failed.
-            changes.value++
+            changes.update { it + 1 }
         }
-    }
 }
 
 internal class ProfileSlots(
@@ -110,12 +177,18 @@ internal class ProfileSlots(
 
 internal class HomeFailure(val code: String) : IllegalStateException(code)
 
+internal fun Exception.bindingCode() = when (this) {
+    is HomeFailure -> code
+    is NativeBinding.Failure -> code
+    else -> null
+}
+
 internal class PhoneHome(
-    directory: File,
+    private val directory: File,
     owner: ByteArray,
     create: Boolean,
     val slots: ProfileSlots,
-    resources: ServiceConnections,
+    private val resources: ServiceConnections.Editable,
     private val channel: HttpChannel?,
 ) : AutoCloseable {
     private val session = ResidentSession()
@@ -131,6 +204,99 @@ internal class PhoneHome(
         } finally {
             owner.fill(0)
         }
+    }
+
+    fun wake() = session.wake()
+
+    fun speech(request: JsonObject, audio: ByteArray?): ByteArray {
+        val bytes = request.toString().encodeToByteArray()
+        return try { session.speech(bytes, audio, resources, channel) } finally { bytes.fill(0) }
+    }
+
+    fun webResource(request: JsonObject) =
+        session.browser(request.toString().encodeToByteArray(), null, resources)
+
+    fun browser(request: JsonObject, bytes: ByteArray? = null) =
+        session.browser(request.toString().encodeToByteArray(), bytes, resources).json()
+
+    fun portraits(assistant: String, edit: JsonObject, image: ByteArray? = null): ByteArray {
+        val request = JsonArray(listOf(target(assistant), edit))
+        return session.portraits(request.toString().encodeToByteArray(), image)
+    }
+
+    fun previewTool(draft: JsonObject): ByteArray {
+        val bytes = buildJsonObject {
+            draft.forEach { (key,value) -> put(key,value) }
+            put("home", id)
+        }.toString().encodeToByteArray()
+        return try { session.previewTool(bytes, resources, channel) } finally { bytes.fill(0) }
+    }
+
+    fun network(request: JsonObject): JsonObject {
+        val bytes = request.toString().encodeToByteArray()
+        return try {
+            session.networkSettings(bytes, resources, channel, NetworkYaml).json().jsonObject
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    fun forgetResource(id: String) = resources.forgetBoth(id)
+
+    fun transfer(copy: String) = File(directory, "transfer-$copy")
+
+    fun archive(op: String, copy: String? = null, arguments: JsonObjectBuilder.() -> Unit = {}) =
+        archiveRequest(op, copy, arguments).json()
+
+    fun archiveAttachment(copy: String, attachment: String, sha256: String) =
+        archiveRequest("attachment", copy) {
+            put("attachment", attachment)
+            put("sha256", sha256)
+        }
+
+    private fun archiveRequest(op: String, copy: String?, arguments: JsonObjectBuilder.() -> Unit): ByteArray {
+        val request = buildJsonObject {
+            arguments()
+            put("action", "backup")
+            put("home", id)
+            put("op", op)
+            if (copy != null) put("id", copy)
+        }.toString().encodeToByteArray()
+        // The sealed owner travels with this copy only, outside portable contents.
+        val vault = if (copy == null) resources else ConnectionVault(directory, "restored-$copy", "dalapp.mobile.restore.v1")
+        return try { session.toolSettings(request, vault) } finally { request.fill(0) }
+    }
+
+    fun tools(action: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonElement {
+        val request = buildJsonObject {
+            fields()
+            put("home", id)
+            put("action", action)
+        }
+        val bytes = request.toString().encodeToByteArray()
+        return try {
+            val reply = session.toolSettings(bytes, resources).json()
+            if (action == "remove") resources.forgetBoth(request.string("id"))
+            reply
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    fun readDocument(request: JsonObject): ByteArray? =
+        session.workspaceDocument(request.toString().encodeToByteArray())
+
+    fun writeDocument(choice: JsonElement, bytes: ByteArray) =
+        session.importDocument(choice.toString().encodeToByteArray(), bytes).json().jsonObject
+
+    fun incoming(id: String): File {
+        require(java.util.UUID.fromString(id).toString() == id)
+        return File(directory, "incoming-$id")
+    }
+
+    fun portrait(id: String, staging: Boolean = false): File {
+        require(java.util.UUID.fromString(id).toString() == id)
+        return File(directory, "portraits/self-$id." + if (staging) "part" else "png")
     }
 
     fun target(assistant: String) = buildJsonObject {

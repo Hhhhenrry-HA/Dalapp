@@ -173,10 +173,7 @@ fn encode(request: &Request, replay: Option<&[Option<Value>]>) -> Result<Vec<u8>
         || request.tools.len() > MAX_CALLS
         || messages.len() > MAX_MESSAGES
         || replay.is_some_and(|r| r.len() != messages.len())
-        || !matches!(
-            messages.last(),
-            Some(Message::User(_) | Message::Image { .. } | Message::Tool { .. })
-        )
+        || !crate::rules::has_input(messages)
     {
         return Err(Error::Invalid);
     }

@@ -54,7 +54,9 @@ impl<F: Fn(&[u8]) -> Result<WireReply> + Sync> ResourceHost for Host<'_, F> {
                     .corpus
                     .invoke(query, format!("corpus:{operation}"), control))
             }
-            (Kind::Web, WEB_KEY, Request::WebSearch { query }) => self.web.invoke(query, control),
+            (Kind::Web, WEB_KEY, Request::WebSearch { query, .. }) => {
+                self.web.invoke(query, control)
+            }
             _ => Ok(Outcome::NotSent),
         }
     }

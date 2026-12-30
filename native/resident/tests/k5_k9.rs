@@ -266,7 +266,7 @@ fn k5_google_and_vertex_proxy_settings_and_reported_usage() -> dalapp_kernel::Re
 }
 
 #[test]
-fn k5_edge_transitions_first_byte_fail_tool_refusal_partial_stop_restart_edit_and_select_old()
+fn k5_edge_transitions_first_byte_fail_tool_refusal_partial_stop_restart_edit_and_discard_old()
 -> dalapp_kernel::Result<()> {
     struct PartialDropReader {
         emitted: bool,
@@ -438,8 +438,7 @@ fn k5_edge_transitions_first_byte_fail_tool_refusal_partial_stop_restart_edit_an
         "Answered"
     );
 
-    // 2. Edit q-1 (replace with edit text) -> creates new version "edited answer v2";
-    //    3. Activate old answer v1 back!
+    // 2. Editing changes the sole question. The old reply is gone, including after restart.
     let r_edit_reply = call(
         &resident,
         json!({
@@ -453,22 +452,18 @@ fn k5_edge_transitions_first_byte_fail_tool_refusal_partial_stop_restart_edit_an
         wait_phase(&resident, &tv, r_edit, &["Answered"])["phase"],
         "Answered"
     );
-    let versions = call(
-        &resident,
+    // 3. Old clients cannot bring back a paid response or dispatch another request.
+    for retired in [
         json!({"action":"versions","target":tv,"root":r1}),
-    )["ok"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert!(
-        versions.len() >= 2,
-        "expected multiple versions after edit: {versions:?}"
-    );
-    let act = call(
-        &resident,
         json!({"action":"activate","target":tv,"expected":r_edit,"version":r1_retry}),
+    ] {
+        assert_eq!(call(&resident, retired)["error"], "invalid");
+    }
+    let old = call(
+        &resident,
+        json!({"action":"history","target":tv,"limit":10,"search":"answer v1"}),
     );
-    assert!(act.get("ok").is_some(), "activate failed: {act}");
+    assert!(old["ok"]["records"].as_array().unwrap().is_empty());
 
     // 4. Tool call confirmed, then post-tool refusal (400) -> Failed; confirmed tool is NOT re-executed!
     let r2 = send_checked(&resident, &tv, "q-2", "use history tool");
@@ -543,7 +538,7 @@ fn k5_edge_transitions_first_byte_fail_tool_refusal_partial_stop_restart_edit_an
     );
     assert_ne!(st4["phase"], "Answered");
 
-    // 7. Restart Resident and verify restored old answer v1 is active and no re-dispatch occurs!
+    // 7. Restart Resident and verify the edit is active and no re-dispatch occurs!
     let calls_before_restart = http.step.load(Ordering::SeqCst);
     resident.close()?;
     let key_reopen = Credential::restore(key_raw);
@@ -560,9 +555,10 @@ fn k5_edge_transitions_first_byte_fail_tool_refusal_partial_stop_restart_edit_an
     let records = hist["records"].as_array().unwrap();
     let q1_record = records
         .iter()
-        .find(|r| r["version"] == r1_retry)
+        .find(|r| r["version"] == r_edit)
         .unwrap_or_else(|| panic!("q1 restored missing in {records:?}"));
-    assert_eq!(q1_record["answer"], "answer v1");
+    assert_eq!(q1_record["question"], "edited first question");
+    assert_eq!(q1_record["answer"], "edited answer v2");
     assert_eq!(http.step.load(Ordering::SeqCst), calls_before_restart);
     reopened.close()?;
     Ok(())
@@ -779,20 +775,14 @@ fn k9_group_and_delegation_full_owner_lifecycle() -> dalapp_kernel::Result<()> {
     let bv = serde_json::to_value(&bob).unwrap();
 
     // Use Automatic channel mode via the new Resident owner intent so delegation/group flows cleanly.
-    assert!(
-        call(
+    for target in [&av, &bv] {
+        let state = call(&resident, json!({"action":"models","target":target}));
+        let result = call(
             &resident,
-            json!({"action":"set_channel_mode","target":av,"mode":"Automatic"})
-        )["ok"]
-            .is_null()
-    );
-    assert!(
-        call(
-            &resident,
-            json!({"action":"set_channel_mode","target":bv,"mode":"Automatic"})
-        )["ok"]
-            .is_null()
-    );
+            json!({"action":"set_channel_mode","target":target,"policy":state["ok"]["policy"],"mode":"Automatic"}),
+        );
+        assert_eq!(result.get("ok"), Some(&Value::Null));
+    }
 
     // 1. Create group with Alice and Bob; unmentioned post must NOT trigger any assistant run!
     let grp = call(
@@ -838,16 +828,20 @@ fn k9_group_and_delegation_full_owner_lifecycle() -> dalapp_kernel::Result<()> {
         let approvals = call(&resident, json!({"action":"approvals"}))["ok"].clone();
         if let Some(tools) = approvals["tools"].as_array() {
             for item in tools {
-                let _ = call(
-                    &resident,
-                    json!({
-                        "action":"review",
-                        "target":item["target"],
-                        "run":item["run"],
-                        "operation":item["operation"],
-                        "approve":true
-                    }),
-                );
+                let intent = |action: &str| json!({"action":action,"target":item["target"],"run":item["run"],"operation":item["operation"]});
+                let view = call(&resident, intent("inspect_review"));
+                let mut approval = view["ok"]["approval"].clone();
+                if item["delivery"] == true {
+                    let mut bare = intent("review");
+                    bare["approve"] = json!(true);
+                    assert_eq!(call(&resident, bare)["error"], "denied");
+                    assert_eq!(approval["audience"], json!({"group":room}));
+                }
+                for key in ["target", "run", "operation"] {
+                    approval[key] = item[key].clone();
+                }
+                let decision = call(&resident, approval);
+                assert!(decision.get("ok").is_some(), "{decision}");
             }
         }
         assert!(

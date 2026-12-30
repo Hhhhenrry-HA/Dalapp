@@ -1,0 +1,4 @@
+<resources>
+    <string name="dsh_observe_failed">这台设备的任务提醒已中断。可在网页里查看当前进度。</string>
+    <string name="dsh_route_replace">这台设备使用不同的网络线路，需要关闭另一个设备页面。请先保存未发送的内容。</string>
+</resources>

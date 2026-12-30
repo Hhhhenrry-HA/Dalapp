@@ -5,7 +5,6 @@ import com.henry.dalapp.agent.ProviderModel
 import com.henry.dalapp.agent.ProviderProfile
 import com.henry.dalapp.agent.ProviderType
 import com.henry.dalapp.agent.ReasoningLevel
-import com.henry.dalapp.agent.outputReserve
 import kotlinx.serialization.json.*
 
 internal fun JsonObject.string(key: String) = getValue(key).jsonPrimitive.content
@@ -45,7 +44,7 @@ internal fun ProviderProfile.setting(home: String, revision: Long) = buildJsonOb
                 }
                 put("token_budget", true)
                 put("window", preset.contextLength)
-                put("reserve", preset.outputReserve())
+                put("reserve", preset.maxOutputTokens)
                 put("max_output", preset.maxOutputTokens)
                 put("vision", preset.supportsVision)
                 put("tools", preset.supportsTools)

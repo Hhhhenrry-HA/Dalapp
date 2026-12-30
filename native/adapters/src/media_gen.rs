@@ -168,7 +168,7 @@ impl<F: Fn(&[u8]) -> Result<WireReply>> MediaGen<F> {
     }
 }
 
-fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>> {
+pub(crate) fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>> {
     let mut clean = Vec::with_capacity(input.len());
     for b in input.bytes() {
         if !b.is_ascii_whitespace() {

@@ -97,20 +97,7 @@ impl Manifest {
         if !validate::hex(id, 32) || id == self.source_home {
             return Err(Error::Storage);
         }
-        let db = database::rebuild(id, &self.schema_sha256, &self.records, files)?;
-        // Require a fixed point. Do not silently repair a snapshot containing
-        // an active grant, a fresh task, a changed type or an extra file.
-        let mut expected = Files::new();
-        if database::collect(&db, &mut expected)? != self.records {
-            return Err(Error::Storage);
-        }
-        validate::documents(&db, &mut expected, |name, _, _| {
-            files.get(name).cloned().ok_or(Error::Content)
-        })?;
-        if &expected != files {
-            return Err(Error::Content);
-        }
-        Ok(db)
+        database::verified_snapshot(id, &self.schema_sha256, &self.records, files)
     }
 }
 

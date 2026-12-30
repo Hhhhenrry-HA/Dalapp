@@ -6,6 +6,8 @@ package com.henry.dalapp.mobile;
  * authorized product builds and offline tests inject an implementation here.
  */
 public interface HttpChannel {
+    default byte[] webSystem(byte[] url) { return null; }
+    default byte[] deviceAddresses() { return null; }
     /**
      * Thrown by {@link #open} ONLY when guaranteed that no network bytes were
      * dispatched to the upstream server (safe for caller-side retry or rejection).
@@ -20,6 +22,9 @@ public interface HttpChannel {
     interface Stream {
         /** HTTP status code (100..599). */
         int status();
+        /** Public web response metadata only, never cookies or authentication. */
+        default byte[] webMetadata() { return null; }
+        default byte[] mcpSession() { return null; }
         /**
          * Read up to {@code maxBytes} bytes from the live response stream.
          * Returns {@code null} on clean EOF. May block until the next chunk arrives.
@@ -37,7 +42,10 @@ public interface HttpChannel {
      * Only an explicit pre-dispatch refusal can return false from connect.
      */
     interface Request extends Stream {
+        /** Finish local setup, without sending this request. Rust checks the route again afterwards. */
+        default boolean ready() throws Exception { return true; }
         boolean connect() throws Exception;
+        default boolean connectWeb() throws Exception { return connect(); }
     }
 
     default Request prepare(byte[] method, byte[] url, byte[] headers, byte[] body, byte[] proxy) {
@@ -71,6 +79,8 @@ public interface HttpChannel {
             }
 
             public int status() { return live.status(); }
+            public byte[] webMetadata() { return live.webMetadata(); }
+            public byte[] mcpSession() { return live.mcpSession(); }
             public byte[] read(int maxBytes) throws Exception { return live.read(maxBytes); }
             public void cancel() {
                 Stream stream;

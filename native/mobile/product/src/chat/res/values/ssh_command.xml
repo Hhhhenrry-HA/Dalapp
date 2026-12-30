@@ -1,0 +1,11 @@
+<resources>
+    <string name="ssh_command_account">SSH 账号：%1$s</string>
+    <string name="ssh_command_service">账号编号</string>
+    <string name="ssh_command_rights">命令以这个账号的权限在服务器上运行，可以影响工作区以外的文件和服务。</string>
+    <string name="ssh_command_not_sent">未发送到服务器</string>
+    <string name="ssh_command_read_failed">未能读取这次输出</string>
+    <string name="ssh_command_termination_unknown">命令是否已结束仍需核对</string>
+    <string name="ssh_command_field">%1$s：%2$s</string>
+    <string name="ssh_command_stdout">标准输出</string>
+    <string name="ssh_command_stderr">错误输出</string>
+</resources>

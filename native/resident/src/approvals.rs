@@ -16,6 +16,11 @@ struct Waiting {
     view: Arc<Review>,
     answer: Option<bool>,
 }
+pub(super) enum Answer {
+    Allow,
+    AcceptChange,
+    Refuse,
+}
 impl Waiting {
     fn check(&self, target: &Target, run: i64) -> Result<()> {
         if self.view.run != run || &self.view.target != target {
@@ -47,7 +52,7 @@ impl Inbox {
                 .map(|v| json!({"id":v.id,"revision":v.revision,"name":v.name,"kind":v.kind}))
                 .collect();
             json!({"operation":view.operation,"target":view.target,"run":view.run,"call":view.call,
-                "recipient":view.audience,"resources":resources,"previous":view.previous,"source":view.source})
+                "recipient":view.audience,"delivery":view.delivery(),"resources":resources,"previous":view.previous,"source":view.source})
         }).collect())
     }
     // Only return the operation id during polling. Resolve the exact review on
@@ -56,23 +61,25 @@ impl Inbox {
         let entries = self.entries.lock().map_err(|_| Error::Poisoned)?;
         Ok(entries
             .iter()
-            .find(|(_, v)| v.view.private && v.check(target, run).is_ok())
+            .find(|(_, v)| v.view.personal && v.check(target, run).is_ok())
             .map(|(id, _)| id.clone()))
     }
     pub fn inspect(&self, target: &Target, run: i64, id: &str) -> Result<Arc<Review>> {
         let entries = self.entries.lock().map_err(|_| Error::Poisoned)?;
         let item = entries.get(id).ok_or(Error::Stale)?;
         item.check(target, run)?;
-        if !item.view.private {
-            return Err(Error::Denied);
-        }
         Ok(item.view.clone())
     }
-    pub fn decide(&self, target: &Target, run: i64, id: &str, approve: bool) -> Result<()> {
+    pub fn decide(&self, target: &Target, run: i64, id: &str, answer: Answer) -> Result<()> {
         let mut entries = self.entries.lock().map_err(|_| Error::Poisoned)?;
         let item = entries.get_mut(id).ok_or(Error::Stale)?;
         item.check(target, run)?;
-        item.answer = Some(approve);
+        item.answer = Some(match answer {
+            Answer::Refuse => false,
+            Answer::Allow if item.view.owner_change() => return Err(Error::Denied),
+            Answer::AcceptChange if !item.view.owner_change() => return Err(Error::Invalid),
+            Answer::Allow | Answer::AcceptChange => true,
+        });
         self.changed.notify_all();
         Ok(())
     }
@@ -113,11 +120,51 @@ impl Inbox {
 }
 
 impl ResourceHost for Core {
+    fn shell(&self, item: &Item) -> Option<&dyn dalapp_kernel::resources::RemoteShell> {
+        self.ports.resources.host().shell(item)
+    }
+    fn portrait_policy(&self, item: &Item) -> dalapp_kernel::resources::PortraitPolicy {
+        self.ports.resources.host().portrait_policy(item)
+    }
+    fn image_output(&self, item: &Item, spec: &Value) -> Result<Value> {
+        self.ports.resources.host().image_output(item, spec)
+    }
+    fn image_reference_limit(&self, item: &Item) -> usize {
+        self.ports.resources.host().image_reference_limit(item)
+    }
+    fn image_parameters(&self, item: &Item) -> Option<Value> {
+        self.ports.resources.host().image_parameters(item)
+    }
+    fn public_reader(&self) -> Option<&dyn dalapp_kernel::resources::PublicReader> {
+        self.ports.resources.host().public_reader()
+    }
+    fn voice_generator(&self) -> Option<&dyn dalapp_kernel::resources::VoiceGenerator> {
+        self.ports.resources.host().voice_generator()
+    }
+    fn anonymous_page(&self, target: &Target, args: &Value) -> bool {
+        self.ports.resources.host().anonymous_page(target, args)
+    }
+    fn browser_attached(
+        &self,
+        target: &Target,
+        audience: dalapp_kernel::resources::Audience,
+    ) -> bool {
+        self.ports
+            .resources
+            .host()
+            .browser_attached(target, audience)
+    }
+    fn browser_stamp(&self, page: Option<&str>) -> Result<Option<(u64, u64)>> {
+        self.ports.resources.host().browser_stamp(page)
+    }
+    fn browser(&self, review: &Review, control: &Control<'_>) -> Result<Outcome> {
+        self.ports.resources.host().browser(review, control)
+    }
     fn available(&self, item: &Item) -> bool {
         (matches!(item.kind, dalapp_kernel::resources::Kind::Office) && item.body == super::OFFICE)
             || (matches!(item.kind, dalapp_kernel::resources::Kind::Vision)
                 && item.body == super::MEDIA)
-            || self.ports.resources.available(item)
+            || self.ports.resources.host().available(item)
     }
     fn review(&self, view: &Review, cancelled: &dyn Fn() -> bool) -> Result<Decision<'_>> {
         let approved = self.inbox.wait(view, &|| {
@@ -129,8 +176,17 @@ impl ResourceHost for Core {
             Decision::Reject(&self.owner)
         })
     }
+    fn mcp_destination(&self, item: &Item) -> Option<Value> {
+        self.ports.resources.host().mcp_destination(item)
+    }
+    fn group_mcp(&self, item: &Item) -> bool {
+        self.ports.resources.host().group_mcp(item)
+    }
+    fn known_mcp(&self, item: &Item) -> Result<Option<dalapp_kernel::resources::McpCost>> {
+        self.ports.resources.host().known_mcp(item)
+    }
     fn discover(&self, item: &Item, cancelled: &dyn Fn() -> bool) -> Result<Vec<McpTool>> {
-        self.ports.resources.discover(item, cancelled)
+        self.ports.resources.host().discover(item, cancelled)
     }
     fn invoke(
         &self,
@@ -139,12 +195,21 @@ impl ResourceHost for Core {
         request: Request<'_>,
         control: &Control<'_>,
     ) -> Result<Outcome> {
-        self.ports.resources.invoke(id, item, request, control)
+        self.ports
+            .resources
+            .host()
+            .invoke(id, item, request, control)
     }
     fn render(&self, kind: &str, spec: &Value, source: Option<&[u8]>) -> Result<Vec<u8>> {
         dalapp_adapters::formats::render(kind, spec, source)
     }
+    fn document_text(&self, bytes: &[u8]) -> Result<String> {
+        crate::document_text(bytes)
+    }
     fn inspect(&self, kind: &str, bytes: &[u8]) -> Result<Value> {
-        dalapp_adapters::formats::inspect(kind, bytes)
+        match &self.ports.resources {
+            super::ResourcePort::Editable(host) => host.inspect(kind, bytes),
+            _ => dalapp_adapters::formats::inspect(kind, bytes),
+        }
     }
 }

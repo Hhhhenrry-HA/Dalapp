@@ -1,13 +1,17 @@
-# Uses the installed SDK/JBR/NDK and Cargo cache. No device, signing or network.
+# Local runs use only installed tools and caches. Cloud dependency resolution
+# is opt-in on the GitHub-hosted verification runner. No device or signing.
 param(
     [string]$Sdk = $env:ANDROID_HOME,
     [string]$Jbr = $env:JAVA_HOME,
-    [string]$Ndk = (Join-Path $Sdk 'ndk/28.2.13676358'),
+    [string]$Ndk,
     [string]$Gradle,
     [switch]$Tests,
     [switch]$Product,
+    [string]$ProxyArchive,
+    [switch]$WithNetwork,
     [string]$AndroidTestRuntime,
-    [string]$Tools = '36.0.0',
+    [string]$Tools,
+    [switch]$Cloud,
     [string]$Cargo = "$env:USERPROFILE/.cargo/bin/cargo.exe",
     [string]$LinuxApkRoot,
     [string]$LinuxManifestSha256,
@@ -16,6 +20,14 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $bundle = $PSBoundParameters.ContainsKey('LinuxApkRoot')
+if ($Cloud -and (!$Product -or !$Tests -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {
+    throw 'Cloud mode is limited to hosted product verification'
+}
+$platform = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'android-targets.psd1')
+if (!$Ndk) { $Ndk = Join-Path $Sdk "ndk/$($platform.Ndk)" }
+if (!$Tools) { $Tools = $platform.BuildTools }
+if ($ProxyArchive -and !$Product) { throw 'Proxy input belongs to the product candidate only' }
+if ($WithNetwork -and (!$Product -or !$ProxyArchive)) { throw 'Network builds require the product and the pinned proxy package' }
 if ($Product -and $bundle) { throw 'Product verification uses only the original Android assets.' }
 if ($bundle -xor $PSBoundParameters.ContainsKey('LinuxManifestSha256')) {
     Write-Error -Message 'LinuxApkRoot and LinuxManifestSha256 must be provided together' `
@@ -71,22 +83,40 @@ $env:CARGO_NET_OFFLINE = 'true'
 $env:JAVA_HOME = $Jbr
 $out = Join-Path $env:CARGO_TARGET_DIR 'android-package'
 $env:ANDROID_HOME = $Sdk
-# Invoke only a provisioned Gradle distribution, never the downloading wrapper.
-if (!$Gradle) {
+if ($Cloud) {
+    $Gradle = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../gradlew.bat')).Path
+} elseif (!$Gradle) {
     $gradleHome = if ($env:GRADLE_USER_HOME) { $env:GRADLE_USER_HOME } else { Join-Path $env:USERPROFILE '.gradle' }
     $localGradle = @(Get-Item -Path (Join-Path $gradleHome 'wrapper/dists/gradle-9.6.0-bin/*/gradle-9.6.0/bin/gradle.bat'))
     if ($localGradle.Count -ne 1) { throw 'Specify a local Gradle 9.6.0 using -Gradle' }
     $Gradle = $localGradle[0].FullName
 }
 $toolsDir = (Resolve-Path -LiteralPath (Join-Path $Sdk "build-tools/$Tools")).Path
-$expectedSymbols = 'start','startWith','editService','retireService','configureResource','removeResource','discoverModels','configureService','removeService','startBound','provisionService','importDocument','exchange','issueForwarder','forward','destroyForwarder','close','wake','readable','sample'
-$abis = [ordered]@{
-    'aarch64-linux-android' = @('arm64-v8a','AArch64');
-    'x86_64-linux-android' = @('x86_64','Advanced Micro Devices X86-64');
+$expectedSymbols = 'start','startWith','browser','networkSettings','previewTool','toolSettings','editService','retireService','configureResource','removeResource','discoverModels','configureService','removeService','startBound','provisionService','importDocument','workspaceDocument','exchange','issueForwarder','forward','destroyForwarder','close','wake','readable','sample'
+$expectedSymbols += 'speech','portraits','documentText'
+$abis = $platform.Targets
+if (!$Product) {
+    foreach ($key in @($abis.Keys)) {
+        if ($abis[$key].Bits -ne 64) { $abis.Remove($key) }
+    }
 }
+
+function Assert-AndroidElf($headers, $target, [string]$label, [switch]$Resident) {
+    $machine = [regex]::Escape($target.Machine)
+    if (!($headers -match "Machine:\s+$machine\s*$") -or !($headers -match "Class:\s+ELF$($target.Bits)\s*$")) {
+        throw "Unexpected ELF architecture: $label"
+    }
+    # Our own Rust libraries always use 16 KiB. Android's system page-size
+    # requirement is for 64-bit ABIs; 32-bit vendor libraries can use 4 KiB.
+    $alignment = if ($Resident -or $target.Bits -eq 64) { '0x4000' } else { '0x(?:1000|4000)' }
+    $segments = @($headers -match '^\s*LOAD\s')
+    if (!$segments -or ($segments -notmatch "\s$alignment\s*$")) { throw "ELF alignment: $label" }
+}
+
 foreach ($triple in $abis.Keys) {
     $prefix = $triple.Replace('-', '_')
-    $cc = (Resolve-Path -LiteralPath (Join-Path $bin "${triple}26-clang.cmd")).Path
+    $clang = $abis[$triple].Clang ?? $triple
+    $cc = (Resolve-Path -LiteralPath (Join-Path $bin "${clang}26-clang.cmd")).Path
     Set-Item "env:CC_$prefix" $cc
     Set-Item "env:AR_$prefix" (Join-Path $bin 'llvm-ar.exe')
     Set-Item "env:CARGO_TARGET_$($prefix.ToUpperInvariant())_LINKER" $cc
@@ -94,10 +124,7 @@ foreach ($triple in $abis.Keys) {
     & $Cargo build --manifest-path $manifest --offline --locked --release --target $triple -p dalapp-mobile
     $lib = Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "$triple/release/libdalapp_mobile.so")
     $elf = & (Join-Path $bin 'llvm-readelf.exe') --file-header --program-headers --dynamic --dyn-syms --wide $lib.FullName
-    $machine = [regex]::Escape($abis[$triple][1])
-    if (!($elf -match "Machine:\s+$machine\s*$")) { throw "Unexpected ELF machine: $triple" }
-    $segments = @($elf -match '^\s*LOAD\s')
-    if (!$segments -or ($segments -notmatch '\s0x4000\s*$')) { throw "ELF alignment: $triple" }
+    Assert-AndroidElf $elf $abis[$triple] $triple -Resident
     $jni = @($elf -match 'Java_com_henry_dalapp_mobile_NativeBinding_')
     if ($jni.Count -ne $expectedSymbols.Count) { throw "Unexpected JNI export count: $triple" }
     foreach ($symbol in $expectedSymbols) {
@@ -111,6 +138,10 @@ $work = Join-Path $out ([guid]::NewGuid().ToString('N'))
 $generated = Join-Path $work 'generated'
 New-Item -ItemType Directory -Path $generated | Out-Null
 $payloadEntries = @()
+if ($ProxyArchive) {
+    . (Join-Path $PSScriptRoot 'proxy-input.ps1')
+    $payloadEntries += @(Copy-ProxyInput $ProxyArchive $work $abis)
+}
 $javaIndex = 'null'
 if ($bundle) {
     $namespace = 'assets/dalapp-host-linux'
@@ -160,22 +191,31 @@ final class LinuxAssetCatalog {
 $aapt2 = Join-Path $toolsDir 'aapt2.exe'
 foreach ($triple in $abis.Keys) {
     $lib = Join-Path $env:CARGO_TARGET_DIR "$triple/release/libdalapp_mobile.so"
-    $folder = Join-Path $work "lib/$($abis[$triple][0])"
-    New-Item -ItemType Directory -Path $folder | Out-Null
+    $folder = Join-Path $work "lib/$($abis[$triple].Abi)"
+    [IO.Directory]::CreateDirectory($folder) | Out-Null
     Copy-Item -LiteralPath $lib -Destination $folder
     $payloadEntries += [pscustomobject]@{
-        Name = "lib/$($abis[$triple][0])/libdalapp_mobile.so"
+        Name = "lib/$($abis[$triple].Abi)/libdalapp_mobile.so"
         Size = (Get-Item -LiteralPath $lib).Length; Sha256 = (Get-FileHash -LiteralPath $lib).Hash.ToLowerInvariant()
     }
 }
-$flags = @('--offline','--no-configuration-cache','--console=plain','-p',$android,"-PmobileInput=$work",':packageRelease')
+$flags = @('--no-configuration-cache','--console=plain','-p',$android,"-PmobileInput=$work",':packageRelease')
+if ($Cloud) {
+    $flags += @('-PverifyCandidate=true','--stacktrace')
+} else {
+    $flags += '--offline'
+}
+if ($WithNetwork) { $flags += '-PwithNetwork=true' }
 if ($Tests) {
     # The host tests exercise the selected Android entry against this checkout's actual desktop JNI library.
     & $Cargo build --manifest-path $manifest --offline --locked --release -p dalapp-mobile --target-dir (Join-Path $env:CARGO_TARGET_DIR 'jvm')
-    if (!$AndroidTestRuntime) {
-        $AndroidTestRuntime = Join-Path $env:USERPROFILE '.m2/repository/org/robolectric/android-all-instrumented/15-robolectric-14663667-2-i7'
+    if (!$Cloud) {
+        if (!$AndroidTestRuntime) {
+            $AndroidTestRuntime = Join-Path $env:USERPROFILE '.m2/repository/org/robolectric/android-all-instrumented/15-robolectric-14663667-2-i7'
+        }
+        $flags += "-PandroidTestRuntime=$((Resolve-Path -LiteralPath $AndroidTestRuntime).Path)"
     }
-    $flags += @("-PandroidTestRuntime=$((Resolve-Path -LiteralPath $AndroidTestRuntime).Path)",':testReleaseUnitTest')
+    $flags += ':testReleaseUnitTest'
 }
 & $Gradle @flags
 $built = @(Get-Item -Path (Join-Path $env:CARGO_TARGET_DIR "$buildDir/outputs/apk/release/*-unsigned.apk"))
@@ -186,6 +226,7 @@ if ($Product) {
     $merged = Join-Path $env:CARGO_TARGET_DIR "$buildDir/intermediates/assets/release/mergeReleaseAssets"
     foreach ($asset in Get-ChildItem -LiteralPath $merged -Recurse -File) {
         $path = [IO.Path]::GetRelativePath($merged, $asset.FullName).Replace('\','/')
+        if ($ProxyArchive -and $path -in 'mihomo/LICENSE.txt','mihomo/SOURCE.txt') { continue }
         if ($path -notmatch '^(?:PublicSuffixDatabase\.list$|china-rules/|dalapp-browser/)') { throw "Unexpected Android asset: $path" }
         $payloadEntries += [pscustomobject]@{
             Name = "assets/$path"; Size = $asset.Length
@@ -193,27 +234,32 @@ if ($Product) {
         }
     }
 }
-Copy-Item -LiteralPath $built[0].FullName -Destination $apk
 $zipalign = Join-Path $toolsDir 'zipalign.exe'
+if ($ProxyArchive) {
+    # AGP extracts installed native executables in this mode, so it no longer
+    # pads the stored ZIP entries itself. Align once, before signing anything.
+    & $zipalign -P 16 4 $built[0].FullName $apk
+} else {
+    Copy-Item -LiteralPath $built[0].FullName -Destination $apk
+}
 $alignment = & $zipalign -c -P 16 -v 4 $apk
 $alignment | Select-String '\.so |Verification'
 foreach ($triple in $abis.Keys) {
-    $abi = $abis[$triple][0]
+    $abi = $abis[$triple].Abi
     $libraries = @('libandroidx.graphics.path.so')
-    if ($Product) { $libraries += 'libdatastore_shared_counter.so' }
     foreach ($library in $libraries) {
         $pathEntry = "lib/$abi/$library"
         $dependency = Join-Path $env:CARGO_TARGET_DIR "$buildDir/intermediates/stripped_native_libs/release/stripReleaseDebugSymbols/out/$pathEntry"
         $headers = & (Join-Path $bin 'llvm-readelf.exe') --file-header --program-headers --wide $dependency
-        $loads = @($headers -match '^\s*LOAD\s')
-        $machine = [regex]::Escape($abis[$triple][1])
-        if (!($headers -match "Machine:\s+$machine\s*$") -or !$loads -or ($loads -notmatch '\s0x4000\s*$')) {
-            throw "Wrong ELF architecture or alignment: $pathEntry"
-        }
+        Assert-AndroidElf $headers $abis[$triple] $pathEntry
         $payloadEntries += [pscustomobject]@{
             Name = $pathEntry; Size = (Get-Item -LiteralPath $dependency).Length
             Sha256 = (Get-FileHash -LiteralPath $dependency).Hash.ToLowerInvariant()
         }
+    }
+    if ($ProxyArchive) {
+        $headers = & (Join-Path $bin 'llvm-readelf.exe') --file-header --program-headers --wide (Join-Path $work "lib/$abi/libmihomo.so")
+        Assert-AndroidElf $headers $abis[$triple] "$abi/libmihomo.so"
     }
 }
 foreach ($lib in $payloadEntries | Where-Object Name -like 'lib/*') {
@@ -236,15 +282,33 @@ try {
         if ($entry.FullName -cnotmatch '^classes[0-9]*\.dex$') { continue }
         $dexFile = Join-Path $work $entry.FullName
         [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dexFile)
-        & (Join-Path $toolsDir 'dexdump.exe') -f $dexFile | Select-String 'Class descriptor.*Lcom/henry/dalapp/'
+        & (Join-Path $toolsDir 'dexdump.exe') -f $dexFile | Select-String 'Class descriptor.*L(com/henry/dalapp/|androidx/(room|navigation3)/)'
     }
     $required = if ($Product) {
+        # checkProductGraph verifies Room is reachable only through WorkManager.
+        if ($descriptors -match 'Landroidx/navigation3/|Lcom/henry/dalapp/tasks/') {
+            throw 'Retired task execution or navigation in product candidate'
+        }
         if ($descriptors -match '/mobile/(PanelActivity|HomePanel|ServicePanelKt);') { throw 'Probe screen in product candidate' }
+        if ($descriptors -match '/agent/(ModelCapabilitiesInference|ModelCapabilitiesKt|ModelFamily|ClaudeModel)[;$]') {
+            throw 'Retired Kotlin model capability inference in Android shell'
+        }
+        if ($descriptors -match '/(model/WorkspacePath|ui/components/WorkspaceFileDeliveryKt|feature/environment/(WorkspaceViewModel|AssistantFiles)|env/LocalDirectoryWorkspace)[;$]') {
+            throw 'Retired Kotlin workspace access in Android shell'
+        }
+        if ($descriptors -match '/(storage/(ReplyVersion[^/;]*|ConversationBranch)|feature/chat/(Hosted)?ReplyVersionsUiKt)[;$]') {
+            throw 'Retired reply archive in product candidate'
+        }
+        if ($descriptors -match '/(agent/(AgentRunner|AgentControl|ContextCompactor|DirectLlmClient|LlmAdapter|LlmChatRequest|LlmTurn|GroupTurn|TaskPlanTool)|storage/(DalappDatabase[^/;]*|DalappRepository|MailEvent|WorkDesk|LiveHistory|TurnHandle|TurnBridge|GroupStore|GroupStoreKt|ChangedPositions)|feature/chat/(RunLog|PhoneOutbox|WorkToolsKt)|tasks/TaskStore)[;$]') {
+            throw 'Retired Kotlin execution or storage in Android shell'
+        }
         'MainActivity','feature/chat/LocalChat','feature/chat/ChatScreenKt','feature/chat/ContextControlsKt',
-        'feature/chat/TaskCenterScreenKt','feature/providers/PresetsScreenKt','feature/providers/ProviderDetailScreenKt',
-        'feature/chat/SendingBubbleKt','feature/chat/WorkPickerKt','feature/chat/WorkToolsKt','feature/chat/RunLog',
-        'storage/DeviceMail','storage/WorkDesk','storage/TurnHandle','agent/AgentControl','agent/AgentRunner',
-        'feature/providers/ProvidersViewModel','mobile/AndroidResident','mobile/AssistantModels','mobile/NativeBinding'
+        'feature/chat/GroupChatScreenKt','feature/chat/GroupBinding','feature/chat/GroupDetailsScreenKt',
+        'feature/chat/TaskEditorScreenKt','feature/chat/TaskBinding','TaskWakeJob','TaskSystem',
+        'MaintenanceWorker','feature/chat/TaskCenterScreenKt','feature/providers/PresetsScreenKt','feature/providers/ProviderDetailScreenKt',
+        'feature/chat/SendingBubbleKt','feature/chat/WorkPickerKt',
+        'storage/DeviceMail','storage/PrivateChat','storage/TurnRef','storage/ReplyFrame','storage/WorkPage',
+        'feature/providers/ProvidersViewModel','mobile/AndroidResident','mobile/AndroidHttp','mobile/AssistantModels','mobile/NativeBinding'
     } else {
         $panelClasses = 'ModelBinding','AndroidLinuxPackages','NotificationReply','MobileWakeJob','PanelActivity','PanelReview','ReviewPreview','StaticHtml','StaticPage','ForegroundBrowser','BrowserPanelKt','PrivateReply','SaveLocalDocument','ServicePanelKt','Recovery','PanelReader','PanelDictation','CameraOutputProvider'
         $panelClasses | ForEach-Object { "mobile/$_" }
@@ -252,10 +316,10 @@ try {
     foreach ($expected in $required) {
         if (!($descriptors -match "Lcom/henry/dalapp/$expected;")) { throw "Missing mobile DEX entry: $expected" }
     }
-    if ($descriptors -match '/(JvmProbe|ModelProbe|StreamingProbe|LinuxPackageProbe|MobilePlatformTest|PanelJourneyTest|PanelScreenTest|StaticHtmlTest|PanelReaderTest|PanelDictationTest|DisposableOwner|DisposableConnections|OriginalProvidersTest|ProviderJourneyTest|HistoryJourneyTest|PreviewApplication)[;$]') {
+    if ($descriptors -match '/(JvmProbe|ModelProbe|StreamingProbe|LinuxPackageProbe|MobilePlatformTest|PanelJourneyTest|PanelScreenTest|StaticHtmlTest|PanelReaderTest|PanelDictationTest|DisposableOwner|DisposableConnections|OriginalProvidersTest|[^/;]*JourneyTest|OriginalScreenJourney|ResidentFixture|PreviewApplication)[;$]') {
         throw 'Test fixture in release DEX'
     }
-    if ($Product) { 'Android DEX: original chat, model selector, providers, tasks, outbox, work threads, agent control and resident present; panel and fixtures absent' }
+    if ($Product) { 'Android DEX: original chat, model selector, providers, groups, tasks, outbox, work threads, Rust resident present; retired executors, panel and fixtures absent' }
     else { 'Android DEX: bridges, worker and panel present; JVM fixtures absent' }
 } finally { $actual.Dispose() }
 if ($bundle) { 'APK Linux assets match verified input manifest and both binaries' }
@@ -264,14 +328,18 @@ else { 'APK Linux assets unavailable: no bundle requested' }
 $permissions = & $aapt2 dump permissions $apk
 if (!($permissions -match "'android\.permission\.POST_NOTIFICATIONS'") -or
     !($permissions -match "'android\.permission\.RECORD_AUDIO'")) { throw 'Incomplete Android permission report' }
-if ($permissions -match "'android\.permission\.(INTERNET|CAMERA|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|MANAGE_EXTERNAL_STORAGE|READ_MEDIA_[A-Z_]+)'") {
-    throw 'Unexpected network, camera or storage permission in isolated APK'
+if ([bool]($permissions -match "'android\.permission\.INTERNET'") -ne [bool]$WithNetwork) {
+    throw 'APK network permission does not match build selection'
+}
+if ($permissions -match "'android\.permission\.(CAMERA|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|MANAGE_EXTERNAL_STORAGE|READ_MEDIA_[A-Z_]+)'") {
+    throw 'Unexpected camera or storage permission in isolated APK'
 }
 $badging = & $aapt2 dump badging $apk
 if ($Product) {
     if (!($badging -match "^package: name='com\.henry\.dalapp\.localcandidate'") -or
         !($badging -match "^launchable-activity: name='com\.henry\.dalapp\.MainActivity'") -or
-        ($permissions -match "'android\.permission\.(ACCESS_LOCAL_NETWORK|REQUEST_INSTALL_PACKAGES)'")) {
+        ([bool]($permissions -match "'android\.permission\.ACCESS_LOCAL_NETWORK'") -ne [bool]$WithNetwork) -or
+        ($permissions -match "'android\.permission\.REQUEST_INSTALL_PACKAGES'")) {
         throw 'Unexpected Android product manifest'
     }
     (Get-FileHash -LiteralPath $apk).Hash

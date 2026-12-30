@@ -13,3 +13,8 @@ dalapp-kernel = { path = "../kernel" }
 dalapp-resident = { path = "../resident" }
 jni = { version = "0.21", default-features = false }
 serde_json.workspace = true
+serde.workspace = true
+sha2.workspace = true
+base64 = "0.23"
+url = "2.5"
+percent-encoding = "2"

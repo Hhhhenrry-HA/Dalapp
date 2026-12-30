@@ -7,32 +7,62 @@ mod dispatch;
 mod effects;
 mod files;
 mod host;
+mod memory;
+pub(crate) use memory::organizer;
+mod portraits;
+mod proposals;
+mod references;
+mod shell;
+mod skills;
 mod tools;
+mod web;
+pub(crate) mod workspace;
+pub use workspace::{DocumentAction, EntryKey, Workspace, WorkspaceAction, WorkspaceRead};
 
 use crate::{Credential, Error, Grant, Home, Phase, Result, Target};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::HashMap, sync::Mutex};
 
-pub use access::{Access, Entry, Item, Kind, ProjectPermission, ServiceEdit};
-pub(crate) use access::{active_skills, authority, directory};
+pub(crate) use access::join_library;
+pub use access::{Access, Item, Kind, ProjectPermission, ServiceEdit, TaskSpace};
+pub(crate) use access::{active_skills, authority, directory, record_skill_reads};
+pub use catalog::McpCost;
 pub use delivery::{Audience, Part, Reply};
-pub(crate) use delivery::{preview_parts, validate_release};
+pub(crate) use delivery::{preview_parts, published_to, validate_release};
 pub use effects::{ActionStatus, CommandTail, Effect};
 pub(crate) use effects::{forget_run, reconcile, settled, untouched};
 pub(crate) use files::portable_versions;
-pub use files::{File, FileVersion, ImportTarget, MAX_FILE_BYTES, ProjectFiles};
-pub use host::{Control, Decision, McpTool, Outcome, Request, ResourceHost, Review};
+pub use files::{
+    File, FileVersion, ImportTarget, MAX_FILE_BYTES, MAX_INPUT_BYTES, ProjectFiles, image_delivery,
+};
+pub use host::{
+    Control, Decision, ImageReference, McpTool, Outcome, PortraitPolicy, PublicReader, Request,
+    ResourceHost, Review, VoiceGenerator,
+};
+pub use memory::{MemoryBook, MemoryCursor, MemoryDoc, MemoryEdit, MemoryKey, MemoryPage};
+pub use skills::{MAX_SKILL_BYTES, Skill, SkillDraft, SkillLibrary, SkillSource};
+pub use shell::RemoteShell;
 pub use tools::WriteSide;
+pub(crate) use tools::encode_image;
+pub(crate) use tools::vision_evidence;
 
 /// Combined raw stdout and stderr bytes retained for a confirmed command.
 pub const MAX_COMMAND_OUTPUT: usize = 256 * 1024;
 
+pub const MAX_WEB_RESULTS: usize = 10;
+/// File slots in a single reviewed reply, including a batch of generated images.
+pub const MAX_REPLY_FILES: usize = 8;
+pub const MAX_BROWSER_PAGES: usize = 6;
+
 pub(crate) const PORTABLE_TABLES: &[&str] = &[
     "res_items",
+    "res_skills",
+    "res_folders",
     "res_grants",
     "res_routes",
     "res_actions",
     "res_files",
+    "res_portraits",
     "res_parts",
 ];
 
@@ -57,8 +87,8 @@ pub(crate) fn recover_operations(db: &Connection) -> Result<()> {
 
 pub(crate) fn recover(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "UPDATE res_actions SET state='stopped' WHERE state='waiting';
-        UPDATE res_actions SET state='unknown' WHERE state IN ('sent','stopping');
+        "UPDATE res_actions SET state=CASE state WHEN 'waiting' THEN 'stopped' ELSE 'unknown' END
+          WHERE state IN ('waiting','sent','stopping');
         DELETE FROM res_files WHERE private=1;",
     )?;
     Ok(())
@@ -67,7 +97,8 @@ pub(crate) fn recover(db: &Connection) -> Result<()> {
 pub(crate) fn disarm(db: &Connection) -> Result<()> {
     recover(db)?;
     db.execute_batch(
-        "UPDATE res_grants SET access=0 WHERE access!=0;
+        "UPDATE res_items SET share_new=0 WHERE share_new!=0;
+        UPDATE res_grants SET access=0 WHERE access!=0;
         UPDATE res_routes SET active=0 WHERE active!=0;",
     )?;
     Ok(())
@@ -79,6 +110,9 @@ pub struct Resources<'a> {
     home: &'a Home,
     owner: &'a Credential,
     host: &'a dyn ResourceHost,
+    pages: Mutex<web::Pages>,
+    // One decoded attachment per worker; ownership is rechecked on every page.
+    document: Mutex<Option<(i64, String, String)>>,
     mcp: Mutex<HashMap<(i64, String), catalog::Remote>>,
 }
 
@@ -89,6 +123,8 @@ impl<'a> Resources<'a> {
             owner,
             host,
             mcp: Mutex::default(),
+            pages: Mutex::default(),
+            document: Mutex::default(),
         }
     }
 

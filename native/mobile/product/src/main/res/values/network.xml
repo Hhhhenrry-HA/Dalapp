@@ -1,0 +1,13 @@
+<resources>
+    <string name="network_core_required">此安装包缺少 Mihomo，所选节点无法连接。请选择其他节点或关闭独立代理。</string>
+    <string name="network_reading">正在读取网络设置…</string>
+    <string name="network_read_failed">读取网络设置失败</string>
+    <string name="network_read_again">重新读取</string>
+    <string name="network_no_channel">此安装包未启用联网功能</string>
+    <string name="network_select_again">原节点已移除，外部请求已暂停。请重新选择节点或关闭独立代理。</string>
+    <string name="network_unreadable">暂时无法读取已保存的网络配置，外部请求已暂停。请先重新读取。</string>
+    <string name="network_reset">重置配置并关闭独立代理</string>
+    <string name="network_reset_confirm">重置后将删除本机保存的节点和订阅，恢复跟随系统。此操作无法撤销。</string>
+    <string name="network_restored">网络配置已恢复，已取消重置。</string>
+    <string name="network_paused">外部请求已暂停</string>
+</resources>

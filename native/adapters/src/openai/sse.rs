@@ -5,6 +5,7 @@ use std::io::{BufRead, Read};
 pub(crate) struct Events<R> {
     input: R,
     remaining: usize,
+    event_limit: usize,
     line: Vec<u8>,
 }
 
@@ -15,15 +16,20 @@ pub(crate) struct Event {
 
 impl<R: BufRead> Events<R> {
     pub fn new(input: R) -> Self {
+        Self::bounded(input, WIRE, EVENT)
+    }
+
+    pub(crate) fn bounded(input: R, remaining: usize, event_limit: usize) -> Self {
         Self {
             input,
-            remaining: WIRE,
+            remaining,
+            event_limit,
             line: Vec::new(),
         }
     }
 
     pub fn next(&mut self) -> Result<Event> {
-        let mut remaining = EVENT;
+        let mut remaining = self.event_limit;
         let mut name = None;
         let mut data = String::new();
         let mut has_data = false;
@@ -37,7 +43,7 @@ impl<R: BufRead> Events<R> {
                 .take((cap + 1) as u64)
                 .read_until(b'\n', &mut self.line)
                 .map_err(|_| Incomplete)?;
-            if n == 0 && remaining == EVENT {
+            if n == 0 && remaining == self.event_limit {
                 return Err(super::Eof);
             }
             if n > cap {
@@ -59,7 +65,7 @@ impl<R: BufRead> Events<R> {
                 if name.is_some() {
                     return Err(Invalid);
                 }
-                remaining = EVENT;
+                remaining = self.event_limit;
                 continue;
             }
             if line.starts_with(':') || line.starts_with("id:") {

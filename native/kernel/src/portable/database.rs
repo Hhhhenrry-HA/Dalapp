@@ -19,12 +19,14 @@ pub(super) struct Records {
 }
 
 fn tables() -> impl Iterator<Item = &'static str> {
-    ["assistants", "grants", "runs", "messages"]
+    ["owner_profile", "assistants", "grants", "runs", "messages"]
         .into_iter()
         .chain(chat::PORTABLE_TABLES.iter().copied())
         .chain(resources::PORTABLE_TABLES.iter().copied())
         .chain(channels::PORTABLE_TABLES.iter().copied())
 }
+
+const LOCAL_TABLES:[&str;3]=["home","request_log","res_memory_undo"];
 
 fn empty() -> Result<Connection> {
     let db = Connection::open_in_memory()?;
@@ -40,7 +42,7 @@ fn schema(db: &Connection) -> Result<String> {
         "SELECT type,name,sql FROM main.sqlite_schema
         WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name",
     )?;
-    let entries = sql
+    let mut entries = sql
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -49,8 +51,14 @@ fn schema(db: &Connection) -> Result<String> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Only the live writer has disposable FTS tables. No index pages or
+    // tokenizer-specific data are part of the portable schema.
+    entries.retain(|(_, name, _)| !crate::search::derived(name));
     let mut allowed: BTreeSet<_> = tables().collect();
-    allowed.insert("home");
+    // Required in a live home, never copied into portable records.
+    // Before-images are local undo, not portable memories. Never export
+    // a superseded version through a backup or an assistant-only export.
+    allowed.extend(LOCAL_TABLES);
     for (kind, name, _) in &entries {
         if kind == "table" && !allowed.remove(name.as_str()) {
             return Err(Error::Storage);
@@ -64,7 +72,7 @@ fn schema(db: &Connection) -> Result<String> {
     ))
 }
 
-pub(super) fn check_live(db: &Connection, id: &str) -> Result<String> {
+pub(crate) fn check_live(db: &Connection, id: &str) -> Result<String> {
     let fingerprint = schema(db)?;
     if !super::validate::hex(id, 32)
         || db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != home::SCHEMA
@@ -109,7 +117,10 @@ fn read_table(db: &Connection, name: &str, files: &mut Files) -> Result<Vec<Reco
                 ValueRef::Null => Value::Null,
                 ValueRef::Integer(v) => v.into(),
                 ValueRef::Text(v) => std::str::from_utf8(v).map_err(|_| Error::Content)?.into(),
-                ValueRef::Blob(v) if name == "res_files" && field == "bytes" => {
+                ValueRef::Blob(v)
+                    if matches!(name, "res_files" | "res_portraits" | "chat_attachments")
+                        && field == "bytes" =>
+                {
                     let hash = digest(v);
                     if row.get::<_, String>("sha256")? != hash {
                         return Err(Error::Content);
@@ -133,6 +144,9 @@ fn sequences(db: &Connection) -> Result<BTreeMap<String, i64>> {
     let mut rows = sql.query([])?;
     while let Some(row) = rows.next()? {
         let name: String = row.get(0)?;
+        if LOCAL_TABLES.contains(&name.as_str()) {
+            continue;
+        }
         let value = row.get(1)?;
         if seq.insert(name, value).is_some() {
             return Err(Error::Storage);
@@ -164,7 +178,9 @@ fn sequences(db: &Connection) -> Result<BTreeMap<String, i64>> {
 
 pub(super) fn collect(db: &Connection, files: &mut Files) -> Result<Records> {
     let blob_bytes: i64 = db.query_row(
-        "SELECT coalesce(sum(length(bytes)),0) FROM res_files",
+        "SELECT (SELECT coalesce(sum(length(bytes)),0) FROM res_files)
+         + (SELECT coalesce(sum(length(bytes)),0) FROM chat_attachments)
+         + (SELECT coalesce(sum(length(bytes)),0) FROM res_portraits)",
         [],
         |r| r.get(0),
     )?;
@@ -179,6 +195,77 @@ pub(super) fn collect(db: &Connection, files: &mut Files) -> Result<Records> {
         tables: records,
         sequences: sequences(db)?,
     })
+}
+
+/// The projection owns only local relational data until selection is final.
+/// Blob tables preserve the source rowid inside this transaction; the one-byte
+/// stand-in never reaches collect(), verification of file digests or disk.
+pub(super) fn selected(
+    source: &Connection,
+    filter: impl FnOnce(&mut Connection) -> Result<usize>,
+) -> Result<(Connection, usize)> {
+    let mut db = empty()?;
+    let tx = db.transaction()?;
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
+    tx.execute("INSERT INTO home VALUES(1,?)", [crate::unique()?])?;
+    let mut deferred = Vec::new();
+    for name in tables() {
+        let query = source.prepare(&select(name))?;
+        let mut columns = query.column_names();
+        let blobs = columns.contains(&"bytes");
+        if blobs {
+            columns.insert(0, "rowid");
+            deferred.push(name);
+        }
+        let fields = columns
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>();
+        let targets = fields.join(",");
+        let mut reads = fields;
+        if let Some(at) = columns.iter().position(|c| *c == "bytes") {
+            reads[at] = "zeroblob(1)".into();
+        }
+        let placeholders = vec!["?"; columns.len()].join(",");
+        let mut read = source.prepare(&format!(
+            "SELECT {} FROM main.\"{name}\" ORDER BY rowid",
+            reads.join(",")
+        ))?;
+        let mut writer = tx.prepare(&format!(
+            "INSERT INTO main.\"{name}\"({targets}) VALUES({placeholders})"
+        ))?;
+        let mut rows = read.query([])?;
+        while let Some(row) = rows.next()? {
+            let values = (0..columns.len())
+                .map(|i| row.get::<_, Sql>(i))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            writer.execute(params_from_iter(values))?;
+        }
+    }
+    restore_sequences(&tx, &sequences(source)?)?;
+    disarm(&tx)?;
+    tx.commit()?;
+    let count = filter(&mut db)?;
+    let mut remaining = super::package::FILES_LIMIT;
+    let tx = db.transaction()?;
+    for name in deferred {
+        let mut keys = tx.prepare(&format!("SELECT rowid FROM main.\"{name}\" ORDER BY rowid"))?;
+        let mut source_file =
+            source.prepare(&format!("SELECT bytes FROM main.\"{name}\" WHERE rowid=?"))?;
+        let mut insert =
+            tx.prepare(&format!("UPDATE main.\"{name}\" SET bytes=? WHERE rowid=?"))?;
+        let ids = keys
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for row in ids {
+            let bytes: Vec<u8> = source_file.query_row([row], |r| r.get(0))?;
+            remaining = remaining.checked_sub(bytes.len()).ok_or(Error::Budget)?;
+            insert.execute(params![bytes, row])?;
+        }
+    }
+    super::validate::references(&tx)?;
+    tx.commit()?;
+    Ok((db, count))
 }
 
 fn cell(value: &Value, files: &Files) -> Result<Sql> {
@@ -197,7 +284,13 @@ fn cell(value: &Value, files: &Files) -> Result<Sql> {
     }
 }
 
-fn insert(db: &Connection, name: &str, records: &[Record], files: &Files) -> Result<()> {
+fn insert(
+    db: &Connection,
+    name: &str,
+    records: &[Record],
+    files: &Files,
+    remaining: &mut usize,
+) -> Result<()> {
     let query = db.prepare(&select(name))?;
     let fields = query.column_names();
     let columns = fields
@@ -209,7 +302,6 @@ fn insert(db: &Connection, name: &str, records: &[Record], files: &Files) -> Res
     let mut sql = db.prepare(&format!(
         "INSERT INTO main.\"{name}\"({columns}) VALUES({params})"
     ))?;
-    let mut remaining = super::package::FILES_LIMIT;
     for record in records {
         if record.len() != fields.len() {
             return Err(Error::Storage);
@@ -218,15 +310,25 @@ fn insert(db: &Connection, name: &str, records: &[Record], files: &Files) -> Res
             .iter()
             .map(|&key| {
                 let value = record.get(key).ok_or(Error::Storage)?;
-                if value.is_object() && (name != "res_files" || key != "bytes") {
+                if value.is_object()
+                    && (!matches!(name, "res_files" | "res_portraits" | "chat_attachments")
+                        || key != "bytes")
+                {
                     return Err(Error::Storage);
                 }
                 let cell = cell(value, files)?;
                 if let Sql::Blob(bytes) = &cell {
-                    if bytes.len() > resources::MAX_FILE_BYTES {
+                    let limit = if name == "chat_attachments" {
+                        chat::attachments::MAX_BYTES
+                    } else if record.get("kind").and_then(Value::as_str) == Some("input") {
+                        resources::MAX_INPUT_BYTES
+                    } else {
+                        resources::MAX_FILE_BYTES
+                    };
+                    if bytes.len() > limit {
                         return Err(Error::Content);
                     }
-                    remaining = remaining.checked_sub(bytes.len()).ok_or(Error::Budget)?;
+                    *remaining = remaining.checked_sub(bytes.len()).ok_or(Error::Budget)?;
                 }
                 Ok(cell)
             })
@@ -263,7 +365,29 @@ pub(super) fn rebuild(
     Ok(db)
 }
 
-pub(super) fn rebuild_unlocked(
+/// Both recovery formats must already be disarmed and name exactly their
+/// own files. Re-reading also checks the bytes against every stored digest.
+pub(super) fn verified_snapshot(
+    id: &str,
+    fingerprint: &str,
+    records: &Records,
+    files: &Files,
+) -> Result<Connection> {
+    let db = rebuild(id, fingerprint, records, files)?;
+    let mut expected = Files::new();
+    if collect(&db, &mut expected)? != *records {
+        return Err(Error::Storage);
+    }
+    super::validate::documents(&db, &mut expected, |name, _, _| {
+        files.get(name).cloned().ok_or(Error::Content)
+    })?;
+    if &expected != files {
+        return Err(Error::Content);
+    }
+    Ok(db)
+}
+
+fn rebuild_unlocked(
     id: &str,
     fingerprint: &str,
     records: &Records,
@@ -276,25 +400,7 @@ pub(super) fn rebuild_unlocked(
     let tx = db.transaction()?;
     tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
     tx.execute("INSERT INTO home VALUES(1,?)", [id])?;
-    for name in tables() {
-        insert(
-            &tx,
-            name,
-            records.tables.get(name).ok_or(Error::Storage)?,
-            files,
-        )?;
-    }
-    tx.execute("DELETE FROM sqlite_sequence", [])?;
-    for (name, value) in &records.sequences {
-        tx.execute(
-            "INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)",
-            params![name, value],
-        )?;
-    }
-    if sequences(&tx)? != records.sequences {
-        return Err(Error::Storage);
-    }
-    disarm(&tx)?;
+    load_into_live(&tx, records, files)?;
     super::validate::references(&tx)?;
     tx.commit()?;
     Ok(db)
@@ -302,24 +408,30 @@ pub(super) fn rebuild_unlocked(
 
 pub(super) fn load_into_live(tx: &Connection, records: &Records, files: &Files) -> Result<()> {
     tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
+    let mut remaining = super::package::FILES_LIMIT;
     for name in tables() {
         insert(
             tx,
             name,
             records.tables.get(name).ok_or(Error::Storage)?,
             files,
+            &mut remaining,
         )?;
     }
+    restore_sequences(tx, &records.sequences)?;
+    disarm(tx)
+}
+
+fn restore_sequences(tx: &Connection, values: &BTreeMap<String, i64>) -> Result<()> {
     tx.execute("DELETE FROM sqlite_sequence", [])?;
-    for (name, value) in &records.sequences {
+    for (name, value) in values {
         tx.execute(
             "INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)",
             params![name, value],
         )?;
     }
-    if sequences(tx)? != records.sequences {
+    if sequences(tx)? != *values {
         return Err(Error::Storage);
     }
-    disarm(tx)?;
     Ok(())
 }

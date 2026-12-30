@@ -219,11 +219,11 @@ impl Journal {
 }
 
 pub(super) fn load(db: &Connection, run: i64) -> Result<Journal> {
-    let mut journal=db.query_row("SELECT o.plan,o.baseline,p.is_check,o.cursor,
-        json_array(r.id,r.assistant,r.policy,c.selection,c.mode_revision,o.plan,o.revision,o.due,o.manual,o.baseline,p.is_check,q.content)
-        FROM ch_occurrences o JOIN ch_plans p ON p.id=o.plan JOIN ch_runs c ON c.run=o.run
-        JOIN runs r ON r.id=o.run AND r.assistant=p.assistant JOIN messages q ON q.run=o.run AND q.reply=0
-        WHERE o.run=? AND q.content=p.instruction",[run],|r| Ok(Journal {plan:r.get(0)?,baseline:r.get(1)?,is_check:r.get(2)?,
+    let mut journal=db.query_row("SELECT o.plan,o.baseline,o.is_check,o.cursor,
+        json_array(r.id,r.assistant,r.policy,c.selection,c.mode_revision,o.plan,o.revision,o.due,o.manual,o.baseline,o.is_check,q.content)
+        FROM ch_occurrences o JOIN ch_runs c ON c.run=o.run
+        JOIN runs r ON r.id=o.run JOIN messages q ON q.run=o.run AND q.reply=0
+        WHERE o.run=?",[run],|r| Ok(Journal {plan:r.get(0)?,baseline:r.get(1)?,is_check:r.get(2)?,
             cursor:r.get(3)?,chain:digest(r.get::<_,String>(4)?.as_bytes()),..Journal::default()})).optional()?.ok_or(Error::Missing)?;
     let mut q =
         db.prepare("SELECT number,body,digest FROM ch_batches WHERE run=? ORDER BY number")?;

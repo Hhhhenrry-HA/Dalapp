@@ -18,7 +18,7 @@
 
 **交接版本。** `D:\dalapp`，`main`，`fa3921de312f375f9b6eea2e9a925bf669fc288f`。核对时 `app`、`core`、`feature`、`server`、`desktop` 与 HEAD 一致。[手机 LocalChat](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalChat.kt#L1633) 与 [ServerTurn](../../server/src/main/kotlin/com/henry/dalapp/server/ServerTurn.kt#L81) 调用原版 AgentRunner；候选由 [Resident](../../native/resident/src/pump.rs#L131) 调 [Home::converse](../../native/kernel/src/chat/runner.rs#L532)。**`native/` 和这份交接均在未提交工作区。只拿 main 或普通 git diff 会漏掉候选。** 接手前核对[快照](#复验与交付)，别把 `.tmp/`、构建产物或用户资料打包交接。
 
-**授权边界。** 沿用[决策 #240](DECISIONS.md#240-三端宿主与平台入口只在隔离候选接合2026-12-28)：仅本机离线、临时样本、隔离候选；大改先交方案确认。真实库、真实密钥、设备、网络和外部服务均不接触。不部署、切换、删旧栈、提交、推送、发布或重启外壳对测。下文的系统实跑是待安排工作，不扩大本轮授权。
+**授权边界。** [决策 #240](DECISIONS.md#240-三端宿主与平台入口只在隔离候选接合2026-12-28) 的隔离范围内，Android 候选的旧业务按 [#260](DECISIONS.md#260-安卓只保留原界面和系统接入2026-12-29) 同批删除。仅本机离线、临时样本，不碰真实库、密钥、设备或外部服务，不部署、切换正式产品、提交、推送、发布或重启外壳对测。
 
 ## 现场复现
 
@@ -134,8 +134,9 @@ Rust 窗口 1,048,576 字节、预留 128，第 32 步内核请求序列化后�
 ### K5 · 2A 模型与历史｜保住正常重试，分清继续、重答与结果不明
 
 - **现状：** [原请求和模型发现](../../core/llm/src/main/kotlin/com/henry/dalapp/agent/DirectLlmClient.kt#L45)含 OpenAI Chat / Responses、Anthropic、Google / Vertex。[候选协议分发](../../native/resident/src/stream.rs#L17)有前三种及可选 Gemini，也有[清单解析](../../native/adapters/src/openai/service.rs#L72)。要逐一补齐从服务发现、分页、认证方式到实际请求、思考和工具回放、用量与停止原因的链路，含 Google 和 Vertex 各自的配置。
-- **行为差异：** [原版单步重试](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/ModelRetry.kt#L49)对可重试失败最多重试 3 次，限制等待并提示，另有格式纠正和[中断续接](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/ReplyContinuation.kt#L34)。候选[在格式失败时重置后再试一次](../../native/kernel/src/chat/runner.rs#L429)，另有[版本与模型续接](../../native/kernel/src/chat/versions.rs#L197)。把明确未受理、可纠正的完整拒绝、可续接中断、发出后回执不明分别处理。最后一种只核对，禁止自动再发。
-- **交付条件：** 同一问题在首字前失败、工具后拒绝、流到一半掉线、主动停止、重启后分别回看和操作。可重试时只补失败的模型步骤，能取消等待，不重做工具、不新增用户提问；未确认草稿不进正式上下文。重答、编辑重发、选回旧答和继续各对原目标，失败保旧版。长历史分页、检索、删除再重开不串轮、不复活旧权限。
+- **行为差异：** [原版单步重试](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/ModelRetry.kt#L49)对可重试失败最多重试 3 次，限制等待并提示，另有格式纠正和[中断续接](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/ReplyContinuation.kt#L34)。候选[在格式失败时重置后再试一次](../../native/kernel/src/chat/runner.rs#L429)，另有[提问替换与模型续接](../../native/kernel/src/chat/question.rs)。把明确未受理、可纠正的完整拒绝、可续接中断、发出后回执不明分别处理。最后一种只核对，禁止自动再发。
+- **交付条件：** 同一问题在首字前失败、工具后拒绝、流到一半掉线、主动停止、重启后分别回看和操作。可重试时只补失败的模型步骤，能取消等待，不重做工具、不新增用户提问；未确认草稿不进正式上下文。编辑和重答遵循 [#254](DECISIONS.md#254-私聊只留当前回答2026-12-29)。长历史分页、检索、删除再重开不串轮、不复活旧权限。
+- **原页反例（A2 同验，代价：丢改字、丢付费进度、重复付费）**：先问天气得到北京的回答，再重答，多次查天气后分别停止、让工具失败、断流、杀进程；再做一轮先把问题改为指定城市。各自核对眼前气泡、工具明细、重开、搜索、下次实际请求和新导出；旧答以及被覆盖的问句均不可恢复，核对继续时工具调用次数不增。0.0.36 的[本机](../../core/data/src/test/kotlin/com/henry/dalapp/storage/ReplyVersionRepositoryTest.kt#L161)、[托管](../../server/src/test/kotlin/com/henry/dalapp/server/ServerChatHistoryTest.kt#L106)用例包含旧预期；以[当前记录导出](../../native/probe/tests/portable.rs)和[私聊中断](../../native/probe/tests/chat.rs)核对回执、隔离与防重。
 
 ### K6 · 2B 记忆、技能与工作区｜从“查到条目”做到“能用它完成工作”
 
@@ -179,12 +180,20 @@ Rust 窗口 1,048,576 字节、预留 128，第 32 步内核请求序列化后�
 - **目前断在装配。** [默认外部资源接口](../../native/resident/src/lib.rs#L46)不可用；[命令测试](../../native/host/tests/process/approval.rs#L75)主动装入已登记操作。[工作区导入](../../native/host/src/workspace/mod.rs#L43)读快照并写入托管副本。K7 的本地 Office、内核记忆和版本库已能独立工作，保留。
 - **要交：** 将 K6、K7 的资源登记、实际访问、审批、停止、撤权和回执接到每端日常启动路径。主人选“导入副本”和“在已授权项目里改原文件”要看到不同结果。覆盖同名、审批后目标被替换、工作中撤权、命令未确认退出。每家只有一个写入者，关闭窗口不丢工作，停宿主可收尾；设备缺的能力原地说明，不偷偷移到另一台。
 
+### P3 历史迁移
+
+K3、K5 与 A2 合批交付 [#255](DECISIONS.md#255-私聊长期保存原文分页全文检索大块内容-7-天精简2026-12-29)。按[数据归属](ARCHITECTURE.md#数据与升级)在 Rust 实现，沿原页走完以下旅程。
+
+- **打开 → 上翻 → 搜索跳转 → 回到底部 → 发送（卡顿、内存耗尽）。** 复用[私聊游标](../../native/kernel/src/chat/history.rs#L274)，补目标前后定位和大消息按需读取。排除[工作页循环取完所有页](../../native/mobile/product/src/data/kotlin/com/henry/dalapp/storage/WorkDesk.kt#L74)及群聊同类路径。分别记录一天与十年样本的冷读、各操作用时、峰值内存和实际读入量；另测稀有词、常见词和无命中。
+- **查出处 → 删除或撤权 → 重开、重建索引再查（泄露、旧文复活）。** 将[主人搜索](../../native/kernel/src/chat/history.rs#L294)与[助手搜索](../../native/kernel/src/resources/tools.rs#L875)的两处扫描改接同一索引，核对中文、代码标识符、不同助手与群成员可见范围。命中后复核权限、原文和位置；测试索引重建途中中断及并发删除。
+- **多次压缩 → 整理记忆 → 核对未决操作 → 精简（不可逆丢失、重复执行）。** 改掉[单条摘要覆盖](../../native/kernel/src/chat/context.rs#L49)及[结束即清回放](../../native/kernel/src/chat/runner.rs#L441)。逐一缺少精简条件、恰好七天、结果未明均须原样保留；符合条件后核对首尾、原大小、精简时间、检索及工具提示，外部操作回执须完整。没有可核实的记忆整理进度就不精简。
+
 ### Android · 应用与系统入口
 
 **隔离验证的可复用能力：** [独立 Application 持有 JNI 会话，面板读写意图](../../native/mobile/README.md#本机面板旅程)。保留原私聊[核对](../../native/mobile/android/kotlin/ReviewPanel.kt#L53)、[按回执取件](../../native/mobile/android/kotlin/PrivateReply.kt#L63)、[另存](../../native/mobile/android/kotlin/SaveAttachment.kt#L53)、[仅处理眼前这次工作](../../native/mobile/android/kotlin/WorkRecovery.kt#L23)，以及已接的本机听写、朗读、选文件和拍照。 复用其底层行为和测试样本，产品画面从下方 A2 指定的现版入口接入。
 
 - **A1 请求通道。** [隔离包检查](../../native/mobile/android.ps1#L231)明确排除联网权限，继续保留。另在获准的产品接合路径接原代理、系统凭据和服务网络能力。现有[JNI 回调](../../native/mobile/src/model.rs#L21)按完整请求/响应各 8 MiB、10 秒等待，[Java](../../native/mobile/android/src/com/henry/dalapp/mobile/ModelBinding.java#L36)进程内单槽。恢复逐段显示、长响应、等待首字时停止、各助手独立运行；让慢请求和未退回的旧回调不能串到下一次工作。按 S1 覆盖冷开和[系统唤醒](../../native/mobile/android/src/com/henry/dalapp/mobile/MobileApplication.java#L381)。
-- **A2 正式 Compose 入口。** 按[原版接合方案](#a2-原版接合方案)从现用 Android 页面改接业务。无可选模型时从原聊天能找到服务设置，设置完成原路返回。接推理和审批模式、草稿、流式思考和工具进展、Markdown、历史搜索、编辑重答与版本、附件和交付、手动压缩，再接资料、记忆、技能、MCP、项目、群、委托、任务和备份。复用[已有版本操作](../../native/resident/src/api.rs#L147)，不在页面重写内核。返回和切窗保留草稿、位置；过期操作提示回原聊天核对。
+- **A2 正式 Compose 入口。** 按[原版接合方案](#a2-原版接合方案)从现用 Android 页面改接业务。无可选模型时从原聊天能找到服务设置，设置完成原路返回。接推理和审批模式、草稿、流式思考和工具进展、Markdown、历史搜索、编辑、重答与继续、附件和交付、手动压缩，再接资料、记忆、技能、MCP、项目、群、委托、任务和备份。复用[同一提问操作](../../native/kernel/src/chat/question.rs)，不在页面重写内核。返回和切窗保留草稿、位置；过期操作提示回原聊天核对。
 - **A3 浏览器工具。** [现有用例](../../native/mobile/tests/android/PanelScreenTest.kt#L571)直接调 [present](../../native/mobile/android/kotlin/ForegroundBrowser.kt#L38)。先让一次真实的隔离工作从工具发起，在原私聊展示离线页：后台时告诉主人回哪条聊天；前台可跳过、打开、关闭、交回。只有本人看见并主动交回才继续；失焦、撤权、停止或换窗后旧页面失效。再按 [BrowserTools](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/browser/BrowserTools.kt#L22) 与 [BrowserHost](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/browser/BrowserHost.kt#L141)接回标签、交互接管、登录、读页、操作、上传、WebView 与 JavaScript；[静态文件预览](../../native/mobile/android/kotlin/StaticPage.kt#L74)保持隔离。
 - **A4 系统入口。** [现有 Worker](../../native/mobile/android/src/com/henry/dalapp/mobile/MobileWakeJob.java#L31)定期唤醒。按[原任务入口](../../app/src/main/kotlin/com/henry/dalapp/tasks/AndroidTasks.kt#L139)和 K8 接日历到期、改期撤销、安全让出与继续；接回前台长工作、通知定位、快捷回复、面板和异地接单的本机入口。锁屏、停止、进程回收和通知重复投递不重领。补应用内录音与消息附件、相机和文件授权。听写只生成草稿，朗读只读已完成答复，拍照保存副本不自动发消息。
 - **A5 发行构建。** 对照[现有代理的四种 ABI](../../app/build.gradle.kts#L44)与[候选两种](../../native/mobile/android/build.gradle.kts#L19)，补齐 `armeabi-v7a`、`x86` 的 Rust 目标、构建和包内校验，不能擅自缩减支持范围。接正式混淆压缩配置后核对 JNI 入口、原生库、权限和启动。带 Linux 双包的部分与 L1 共交。
@@ -199,7 +208,7 @@ Rust 窗口 1,048,576 字节、预留 128，第 32 步内核请求序列化后�
 |---|---|---|
 | 从消息或通讯录进小林私聊，在草稿里留有附件时打开模型服务 | [原应用主题](../../app/src/main/kotlin/com/henry/dalapp/MainActivity.kt#L162)、[原私聊](../../app/src/main/kotlin/com/henry/dalapp/MainActivity.kt#L963)、[带助手身份的设置入口](../../app/src/main/kotlin/com/henry/dalapp/MainActivity.kt#L994) | 保留原导航、主题偏好、编辑器、阅读位置与附件；返回同一助手。从「我」进入只管理服务，按原路返回。 |
 | 从私聊圆环选模型、调整思考，或进服务编辑器只保存或保存并选用 | [PresetsScreen](../../feature/providers/src/main/kotlin/com/henry/dalapp/feature/providers/PresetsScreen.kt#L99)、[服务详情](../../feature/providers/src/main/kotlin/com/henry/dalapp/feature/providers/ProviderDetailScreen.kt#L71)、[逐模型编辑](../../feature/providers/src/main/kotlin/com/henry/dalapp/feature/providers/ProviderModelEditors.kt#L144) | [私聊圆环](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatScreen.kt#L546)和[服务回调](../../app/src/main/kotlin/com/henry/dalapp/MainActivity.kt#L707)共用[原版隔离装配](../../native/mobile/README.md#原版应用入口)的读取、发现、保存、删除和选用；保留设备状态与 ownerId。只保存不代选；选用不发消息。区分保存失败与保存成功但选用失败，显示实际生效项，保留未完成的编辑。 |
-| 按旧约定出长周报，中途停止、切窗或收不到回执 | [ChatScreen](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatScreen.kt#L143)、[LocalChat](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalChat.kt#L191) | 保留模型、思考和权限选择、用量、输入、流式思考与工具进展、Markdown、搜索、编辑重答与版本、压缩。先拆开页面用到的状态和动作，再把接单和执行交给[同一个宿主](../../native/resident/src/api.rs#L691)。旧选择不派发，提示核对且留草稿；结果不明回原操作核对，不重发。 |
+| 按旧约定出长周报，中途停止、切窗或收不到回执 | [ChatScreen](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatScreen.kt#L143)、[LocalChat](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/LocalChat.kt#L191) | 保留模型、思考和权限选择、用量、输入、流式思考与工具进展、Markdown、搜索、编辑、重答与继续、压缩。先拆开页面用到的状态和动作，再把接单和执行交给[同一个宿主](../../native/resident/src/api.rs#L691)。旧选择不派发，提示核对且留草稿；结果不明回原操作核对，不重发。 |
 | 比对周报新旧内容，同意写入，再决定是否发到这条私聊，重开取原件 | [原审批卡](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatScreen.kt#L914)、[原审批回调](../../app/src/main/kotlin/com/henry/dalapp/MainActivity.kt#L975) | 对接[按操作核对与分别批准](../../native/resident/src/api.rs#L883)，保留原审批内容与操作。核对目标、版本和完整成品；读失败可拒绝或返回。拒绝交付不撤销写入；同意后按原回执取件。 |
 | 打开原任务中心查看计划与单次日志，切聊天模型、停用原服务再恢复 | [原任务导航](../../app/src/main/kotlin/com/henry/dalapp/MainActivity.kt#L603)、[TaskCenterScreen](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/TaskCenterScreen.kt#L85) | 沿用进行中、计划、历史与原编辑器，接 TaskController 背后的[调度与记录](../../native/resident/src/api.rs#L1040)。聊天改选不改计划；缺模型或工作区时指明缺项，主人明确重选后才变更。[候选计划结构](../../native/kernel/src/channels/tasks.rs#L35)缺独立工作区字段，归 K8 补齐。 |
 
@@ -209,7 +218,7 @@ Rust 窗口 1,048,576 字节、预留 128，第 32 步内核请求序列化后�
 - [原列表认证](../../core/model/src/main/kotlin/com/henry/dalapp/agent/AgentContracts.kt#L32)独立于生成；[候选列表](../../native/resident/src/connect.rs#L266)和[生成](../../native/resident/src/connect.rs#L212)分开配置认证。用内存响应核对两种请求分别采用的协议和认证方式，改列表选项不得改正常聊天请求。
 - [原上下文预算](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/ContextBudget.kt#L16)按 token 计，[候选预算](../../native/kernel/src/chat/services.rs#L97)按请求实际大小计算。不能把 128K 直接改作字节数。用同一份中文长报告、英文和工具回执核对压缩时机、实际请求及用量显示；缺失的能力由内核补齐，界面不另算一套。
 
-**装配与移交。** 仅在隔离构建中复用原页面和资源，独立应用身份、临时家与内存传输；不要直接启动正式 Application 或初始化真实库。展示偏好、草稿和阅读位置沿用原归属，编辑中状态留在原页面；生效选择、权限、历史、计划、操作与回执由宿主持有，不双写、不并跑两个执行器。首批不新增依赖、持久化副本或旧数据迁移；未覆盖的原入口保持现状。移除候选装配只撤其注册及隔离数据，旧实现退出另行授权。
+**装配与移交。** 执行[安卓重构终态](ANDROID_END_STATE.md)，按[仓库施工纪律](../../AGENTS.md#安卓重构施工纪律)开工和交接。独立应用身份、临时家与内存传输；不启动正式 Application 或初始化真实库。
 
 按[每张返工单交回什么](#每张返工单交回什么)逐项交原版、返工前、返工后的同场景证据：页面来源与返回路径、同一操作前后画面、实际请求与重开结果。视觉对照按[手机验收办法](MOBILE_UX.md#验收办法)核对，明确区分源码、主机渲染和真机。跨助手误发、丢草稿、丢原件、重复扣费按风险定点回归。无原页面证据记待核对；独立面板的截图和通过数只算联调。
 

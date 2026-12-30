@@ -13,6 +13,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.R
 import com.henry.dalapp.storage.Delivery
 import com.henry.dalapp.storage.Letter
 import com.henry.dalapp.storage.SentLetter
@@ -24,39 +25,44 @@ internal fun LazyListScope.outgoingRows(
     discard: (SentLetter) -> Unit,
     alreadyVisible: Set<String> = emptySet(),
 ) {
-    val entries = tray.bubbles.filterNot { it.id in alreadyVisible }
+    val entries = tray.items.filterNot { it.id in alreadyVisible }
     items(entries, key = { tray.key(it.id) }) { row ->
         SendingBubble(row.letter, row.state, actions, { retry(row) }, { discard(row) })
     }
-    tray.preview?.takeIf { tray[it.message.id] == null }?.let { letter ->
+    tray.preview?.takeIf { tray[it.message.id] == null && it.message.id !in alreadyVisible }?.let { letter ->
         item(tray.key(letter.message.id)) {
-            SendingBubble(letter, Delivery.DETACHING, actions, {}, {})
+            SendingBubble(letter, Delivery.CHECKING, actions, {}, {})
         }
     }
 }
 
 @Composable
 private fun SendingBubble(
-    letter: Letter, delivery: Delivery, actions: MessageActions,
-    retry: () -> Unit, discard: () -> Unit,
+    letter: Letter,
+    delivery: Delivery,
+    actions: MessageActions,
+    retry: () -> Unit,
+    discard: () -> Unit,
 ) {
     val msg = letter.message
     var menu by remember(msg.id) { mutableStateOf(false) }
-    ConversationIdentity(own = true, personKey = null, personName = "", body = msg.content,
-        spaciousBody = msg.attachments.isNotEmpty(), onProfile = null) {
+    ConversationIdentity(
+        own = true,
+        personKey = null,
+        personName = "",
+        body = msg.content,
+        spaciousBody = msg.attachments.isNotEmpty(),
+        onProfile = null
+    ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
             when (delivery) {
-                Delivery.ACCEPTED -> Unit
-                Delivery.READY -> if (letter.during != null) {
-                    Text(stringResource(if (letter.later) R.string.input_queued else R.string.input_arrived),
-                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.width(6.dp))
-                } else CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 2.dp)
                 Delivery.FAILED -> IconButton(onClick = { menu = true }) {
                     Icon(Icons.Rounded.Error, stringResource(R.string.mail_failed), tint = MaterialTheme.colorScheme.error)
                 }
-                else -> {
-                    val status = stringResource(R.string.mail_sending)
+
+                Delivery.CHECKING -> {
+                    val status = stringResource(if (letter.later) R.string.input_queued else R.string.mail_sending)
+                    if (letter.later) Text(status, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(end = 6.dp))
                     CircularProgressIndicator(Modifier.size(15.dp).semantics { contentDescription = status }, strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))
                 }
@@ -69,11 +75,24 @@ private fun SendingBubble(
     if (menu && delivery == Delivery.FAILED) AlertDialog(
         onDismissRequest = { menu = false },
         title = { Text(stringResource(R.string.mail_failed)) },
-        text = { Text(msg.content.ifBlank { msg.attachments.first().name }, maxLines = 5,
-            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
-        confirmButton = { TextButton(onClick = { menu = false; retry() }) { Text(stringResource(R.string.mail_retry)) } },
+        text = {
+            Text(
+                msg.content.ifBlank { msg.attachments.first().name },
+                maxLines = 5,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                menu = false
+                retry()
+            }) { Text(stringResource(R.string.mail_retry)) }
+        },
         dismissButton = {
-            TextButton(onClick = { menu = false; discard() }) {
+            TextButton(onClick = {
+                menu = false
+                discard()
+            }) {
                 Text(stringResource(R.string.mail_discard), color = MaterialTheme.colorScheme.error)
             }
         },

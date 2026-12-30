@@ -367,6 +367,7 @@ fn tool_host_executes_web_fetch_retrieval_mcp_and_mediagen_and_rejects_stale_rev
             revision: mcp_item.revision,
             kind: Kind::Mcp,
             config: ToolConfig::Mcp {
+                headers: Default::default(),
                 endpoint: "https://mcp.example/rpc".into(),
                 credential: Some("tok".into()),
                 proxy: None,
@@ -740,7 +741,12 @@ fn scheduled_task_records_batches_yields_cleanly_and_resumes_once_through_runner
     )?;
     let (rev, _) = home.model_selection(&key, &target)?;
     home.select_model(&key, &target, rev, "svc", "m")?;
-    home.set_channel_mode(&key, &target, ApprovalMode::Automatic)?;
+    home.set_channel_mode(
+        &key,
+        &target,
+        home.composer(&key, &target)?.policy,
+        ApprovalMode::Automatic,
+    )?;
 
     const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     let img_reply = format!(r#"{{"data":[{{"b64_json":"{TINY_PNG_B64}"}}]}}"#);
@@ -750,7 +756,7 @@ fn scheduled_task_records_batches_yields_cleanly_and_resumes_once_through_runner
         img_reply.as_bytes(),
     )]);
     let raw_res = Resources::new(&home, &key, &Inert);
-    let project = raw_res.create(Kind::Project, Some(&target), "Reports", "")?;
+    let project = raw_res.project_permissions(&target)?.remove(0).item;
     let img_item = raw_res.create(Kind::Image, Some(&target), "Chart Gen", "chart")?;
     let mut host = ToolHost::new(http);
     host.bind(
@@ -1412,6 +1418,16 @@ fn skill_activation_history_search_and_per_project_permissions_work_end_to_end()
                             name: "history_search".into(),
                             arguments: json!({"query": "BOB_ONLY_SECRET_777", "limit": 5}),
                         },
+                        ToolCall {
+                            id: "source-alice".into(),
+                            name: "history_read".into(),
+                            arguments: json!({"seq":2}),
+                        },
+                        ToolCall {
+                            id: "source-bob".into(),
+                            name: "history_read".into(),
+                            arguments: json!({"seq":1}),
+                        },
                     ],
                     receipt: "r-2".into(),
                 }),
@@ -1429,6 +1445,30 @@ fn skill_activation_history_search_and_per_project_permissions_work_end_to_end()
                         })
                         .unwrap();
                     assert_eq!(bob_hits, 0, "alice leaked bob history");
+                    let source = |name: &str| {
+                        req.messages
+                            .iter()
+                            .find_map(|m| match m {
+                                dalapp_kernel::chat::Message::Tool { id, value } if id == name => {
+                                    Some(value)
+                                }
+                                _ => None,
+                            })
+                            .unwrap()
+                    };
+                    assert!(
+                        source("source-alice")["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("ALICE_DECISION_ALPHA")
+                    );
+                    assert!(source("source-bob")["error"].is_string());
+                    assert!(
+                        !req.messages
+                            .iter()
+                            .any(|m| json!(m).to_string().contains("BOB_ONLY_SECRET_777")
+                                && matches!(m, dalapp_kernel::chat::Message::Tool { .. }))
+                    );
                     Ok(Turn {
                         text: "Checked skill and history.".into(),
                         reasoning: None,
@@ -1481,11 +1521,14 @@ fn skill_activation_history_search_and_per_project_permissions_work_end_to_end()
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(perms.len(), 2);
+    assert_eq!(perms.len(), 3);
     assert_eq!(perms[0]["item"]["name"], "AppRW");
     assert_eq!(perms[0]["access"], "write");
     assert_eq!(perms[1]["item"]["name"], "DocsRO");
     assert_eq!(perms[1]["access"], "read");
+    let alice_space = &perms[2]["item"];
+    assert_eq!(alice_space["owner"], av["assistant"]);
+    assert_eq!(perms[2]["access"], "write");
 
     // Grant DocsRO write to Bob (shared project!) and downgrade AppRW to read for Alice.
     let p_ro_id = p_ro["id"].as_str().unwrap().to_owned();
@@ -1504,9 +1547,21 @@ fn skill_activation_history_search_and_per_project_permissions_work_end_to_end()
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(bob_perms.len(), 1);
+    assert_eq!(bob_perms.len(), 2);
     assert_eq!(bob_perms[0]["item"]["id"], p_ro_id);
     assert_eq!(bob_perms[0]["access"], "write");
+    assert_eq!(bob_perms[1]["item"]["owner"], bv["assistant"]);
+    assert_ne!(bob_perms[1]["item"]["id"], alice_space["id"]);
+    assert_eq!(bob_perms[1]["access"], "write");
+    // With every project read-only there must be no write tool, including
+    // for the private workspace assigned at creation.
+    assert!(
+        call(
+            &resident,
+            json!({"action":"set_project_access","target":av,"project":alice_space["id"],"access":"read"})
+        )["ok"]
+            .is_number()
+    );
     assert!(
         call(
             &resident,
@@ -1521,6 +1576,7 @@ fn skill_activation_history_search_and_per_project_permissions_work_end_to_end()
         .as_array()
         .unwrap()
         .clone();
+    assert_eq!(alice_after.len(), perms.len());
     assert!(alice_after.iter().all(|row| row["access"] == "read"));
 
     // Run 1: Bob seeds secret; Run 2: Alice seeds decision; Run 3: Alice activates skill + searches history.

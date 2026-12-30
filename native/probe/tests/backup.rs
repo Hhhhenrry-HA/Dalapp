@@ -113,6 +113,19 @@ fn k10_selective_encrypted_backup_tamper_resistance_and_isolated_import()
     let seal = home.recovery_sample(&old_key, &dir.path().join("sample"))?;
     let restored = portable::restore(&dir.path().join("sample"), &seal, &dir.path().join("ro"))?;
     assert_eq!(restored.targets()?.len(), 2);
+    assert!(matches!(
+        restored.records("request_log"),
+        Err(Error::Missing)
+    ));
+    drop(res);
+    drop(home);
+    let home = Home::open(&src_dir, &old_key)?;
+    assert!(
+        !home.diagnostics(&old_key)?["logs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // 1. Short passphrase must be rejected.
     let backup_path = dir.path().join("alice-only.dalappbk");
@@ -177,6 +190,14 @@ fn k10_selective_encrypted_backup_tamper_resistance_and_isolated_import()
     assert_eq!(summary.source_home, receipt.source_home);
     assert_ne!(summary.imported_home, summary.source_home);
     assert_eq!(summary.imported_assistants, vec![alice.assistant.clone()]);
+    drop(imported);
+    let imported = Home::open(&imported_dir, &new_key)?;
+    assert!(
+        imported.diagnostics(&new_key)?["logs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // Old credential must NOT work on imported home!
     assert!(matches!(imported.identity(&old_key), Err(Error::Denied)));
@@ -217,5 +238,69 @@ fn k10_selective_encrypted_backup_tamper_resistance_and_isolated_import()
 
     // Original home remains completely intact with both Alice and Bob!
     assert_eq!(home.history(&old_key, &bob, "", None, 10)?.records.len(), 1);
+    Ok(())
+}
+
+// A partial roster cannot export a shared conversation (privacy). Excluded
+// project data must not prevent a small export, and the last participant
+// leaving must never destroy the owner's group history (data loss).
+#[test]
+fn selected_archive_keeps_departed_group_history_without_unselected_blobs()
+-> dalapp_kernel::Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let key = Credential::issue()?;
+    let home = Home::create(&dir.path().join("original"), &key)?;
+    let kept = home.create_assistant(&key, "A")?;
+    let other = home.create_assistant(&key, "B")?;
+    let group = home.create_group(&key, "notes", std::slice::from_ref(&other), false)?;
+    let post = home.post_to_group(&key, &group, "one", "saved before departure", &[])?;
+    let selection = BackupSelection {
+        assistants: Some(vec![kept.assistant.clone()]),
+        include_resources: false,
+        include_channels: true,
+    };
+    let file = dir.path().join("notes.dalappbk");
+    let password = "only-this-snapshot";
+    assert!(matches!(
+        home.export_backup(&key, &selection, password, &file),
+        Err(Error::Stale)
+    ));
+    assert!(!file.exists());
+    home.delete_contact(
+        &key,
+        &other,
+        "B",
+        home.composer(&key, &other)?.history_epoch,
+    )?;
+    {
+        let resources = Resources::new(&home, &key, &Inert);
+        let project = resources.create(Kind::Project, Some(&kept), "Large", "")?;
+        // 17 versions of 8 MiB exceed the aggregate source budget; keep only
+        // one version in memory. None of them were requested for this copy.
+        let mut bytes = vec![0; 8 * 1024 * 1024];
+        let mut previous = None;
+        for version in 0..17 {
+            bytes[0] = version;
+            let saved = resources.upload(&project.id, "data.bin", previous.as_deref(), &bytes)?;
+            previous = Some(saved.id);
+        }
+    }
+    let receipt = home.export_backup(&key, &selection, password, &file)?;
+    assert_eq!(receipt.file_count, 0);
+    let fresh = Credential::issue()?;
+    let path = dir.path().join("restored");
+    let (loaded, report) = portable::import_backup(&file, password, &path, &fresh)?;
+    drop(loaded);
+    let restored = Home::open(&path, &fresh)?;
+    assert_eq!(report.imported_assistants, vec![kept.assistant]);
+    let room = restored.group(&fresh, group.id)?;
+    assert!(room.members.is_empty());
+    assert!(
+        restored
+            .group_posts(&fresh, &room)?
+            .iter()
+            .any(|row| row.id == post && row.body == "saved before departure")
+    );
+    assert_eq!(restored.archive_author(&fresh, &other.assistant)?, "B");
     Ok(())
 }

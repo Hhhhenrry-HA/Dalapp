@@ -6,8 +6,10 @@
 //! the home database or tool calls. Every installed binding matches the exact
 //! resource `(id, revision, kind)`; updating or deleting the resource in the home
 //! immediately invalidates availability and dispatch.
+pub(crate) mod sources;
 use super::{Dispatch, Http, HttpBody, HttpRequest};
 use dalapp_adapters::{
+    image::{Engine, Profile, image_route},
     mcp::{Exchange, Mcp},
     media_gen::MediaGen,
     search::{Corpus, Document, Tavily, WebFetch, WireReply},
@@ -19,9 +21,9 @@ use dalapp_kernel::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::{Cursor, Read},
+    io::{BufRead, Cursor, Read},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -43,6 +45,8 @@ pub struct RetrievalDoc {
 pub enum ToolConfig {
     /// Tavily-compatible `/search` endpoint.
     WebSearch {
+        #[serde(default)]
+        exa: bool,
         endpoint: String,
         credential: String,
         #[serde(default)]
@@ -57,6 +61,8 @@ pub enum ToolConfig {
     },
     /// Streamable HTTP JSON-RPC MCP server endpoint.
     Mcp {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
         endpoint: String,
         #[serde(default)]
         credential: Option<String>,
@@ -65,6 +71,11 @@ pub enum ToolConfig {
     },
     /// Local immutable document corpus for `retrieve`.
     Retrieval { documents: Vec<RetrievalDoc> },
+    Image {
+        endpoint: String,
+        credential: String,
+        profile: Box<Profile>,
+    },
     /// OpenAI-compatible image/audio or verified binary media generation endpoint.
     MediaGen {
         endpoint: String,
@@ -100,6 +111,7 @@ impl std::fmt::Debug for ToolConfig {
                 .debug_struct("Retrieval")
                 .field("documents", &documents.len())
                 .finish(),
+            Self::Image { .. } => f.write_str("Image(..)"),
             Self::MediaGen {
                 endpoint, model, ..
             } => f
@@ -122,6 +134,52 @@ pub struct ToolBinding {
 }
 
 impl ToolBinding {
+    /// A channel can be selected before its required fields are filled.
+    /// Such drafts stay in the vault, never in the tool catalog.
+    pub fn channel_ready(&self) -> Result<bool> {
+        match &self.config {
+            ToolConfig::WebSearch {
+                endpoint,
+                credential,
+                ..
+            } if endpoint.is_empty() || credential.is_empty() => {
+                if !endpoint.is_empty() {
+                    check_http_url(endpoint)?;
+                }
+                check_secret(credential, false)?;
+                return Ok(false);
+            }
+            ToolConfig::Image {
+                endpoint,
+                credential,
+                profile,
+            } => {
+                let missing = endpoint.is_empty()
+                    || match profile.engine {
+                        Engine::Comfly => {
+                            profile.workflow.trim().is_empty() || profile.nodes.trim().is_empty()
+                        }
+                        Engine::Responses => {
+                            profile.main_model.trim().is_empty() || profile.model.trim().is_empty()
+                        }
+                        _ => profile.model.trim().is_empty(),
+                    };
+                if missing {
+                    if !endpoint.is_empty() {
+                        check_http_url(endpoint)?;
+                    }
+                    check_secret(credential, false)?;
+                    return Ok(false);
+                }
+                profile.parameters()?;
+            }
+            ToolConfig::WebSearch { .. } | ToolConfig::MediaGen { .. } => {}
+            _ => return Err(Error::Invalid),
+        }
+        self.check()?;
+        Ok(true)
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.id.is_empty() || self.revision < 1 {
             return Err(Error::Invalid);
@@ -134,12 +192,13 @@ impl ToolBinding {
                     credential,
                     proxy,
                     max_results,
+                    ..
                 },
             ) => {
                 check_http_url(endpoint)?;
                 check_secret(credential, true)?;
                 check_proxy(proxy.as_deref())?;
-                if !(1..=10).contains(max_results) {
+                if !(1..=dalapp_kernel::resources::MAX_WEB_RESULTS).contains(max_results) {
                     return Err(Error::Invalid);
                 }
             }
@@ -147,14 +206,27 @@ impl ToolBinding {
                 check_proxy(proxy.as_deref())?;
             }
             (
+                Kind::Image,
+                ToolConfig::Image {
+                    endpoint,
+                    credential,
+                    profile,
+                },
+            ) => {
+                check_http_url(&profile.path(endpoint)?)?;
+                check_secret(credential, false)?;
+            }
+            (
                 Kind::Mcp,
                 ToolConfig::Mcp {
+                    headers,
                     endpoint,
                     credential,
                     proxy,
                 },
             ) => {
                 check_http_url(endpoint)?;
+                check_mcp(endpoint, headers, credential.as_deref())?;
                 if let Some(c) = credential {
                     check_secret(c, false)?;
                 }
@@ -201,8 +273,46 @@ pub enum SavedTool {
     Found(ToolBinding),
 }
 
+impl ToolConfig {
+    pub fn image_catalog(&self, http: &dyn Http) -> Result<Vec<String>> {
+        let Self::Image {
+            endpoint,
+            credential,
+            profile,
+        } = self
+        else {
+            return Err(Error::Invalid);
+        };
+        let protocol = match profile.engine {
+            Engine::Responses => super::Protocol::Responses,
+            Engine::Images => super::Protocol::ChatCompletions,
+            #[cfg(feature = "gemini")]
+            Engine::Gemini => super::Protocol::GenerateContent,
+            _ => return Err(Error::Invalid),
+        };
+        let base = profile.api_base(endpoint)?;
+        let address = base.split_once('?').map_or(base.as_str(), |(url, _)| url);
+        let connection = super::Connection {
+            service: "drawing".into(),
+            revision: 1,
+            protocol,
+            address: address.into(),
+            credential: credential.clone(),
+            auth: super::Auth::Native,
+            proxy: None,
+        };
+        connection.check()?;
+        super::connect::collect_models(&connection, http, Arc::default(), |cursor| {
+            let mut url = image_route(&base, "/models");
+            super::connect::append_cursor(&mut url, cursor)?;
+            Ok(url)
+        })
+    }
+}
+
 enum Installed {
     WebSearch {
+        exa: bool,
         endpoint: String,
         credential: String,
         proxy: Option<String>,
@@ -212,11 +322,19 @@ enum Installed {
         proxy: Option<String>,
     },
     Mcp {
+        headers: BTreeMap<String, String>,
         endpoint: String,
         credential: Option<String>,
         proxy: Option<String>,
+        observed: RwLock<Option<dalapp_kernel::resources::McpCost>>,
     },
     Retrieval(Corpus),
+    Image {
+        endpoint: String,
+        credential: String,
+        profile: Box<Profile>,
+        parameters: serde_json::Value,
+    },
     MediaGen {
         endpoint: String,
         credential: String,
@@ -231,10 +349,17 @@ struct Entry {
     backend: Installed,
 }
 
+type PortraitRenderer = dyn Fn(&[u8], bool) -> Result<Vec<u8>> + Send + Sync;
+type ImageDecoder = dyn Fn(&[u8]) -> Result<serde_json::Value> + Send + Sync;
+
 /// Composable `ResourceHost` assembled on ordinary startup.
 pub struct ToolHost {
     http: Arc<dyn Http>,
-    entries: BTreeMap<String, Entry>,
+    image_decoder: Option<Box<ImageDecoder>>,
+    portrait_renderer: Option<Box<PortraitRenderer>>,
+    speech: Option<Box<dyn dalapp_kernel::resources::VoiceGenerator>>,
+    entries: RwLock<BTreeMap<String, Arc<Entry>>>,
+    device_mcp: Option<Box<dyn ResourceHost + Send + Sync>>,
     extra: Option<Box<dyn ResourceHost + Send + Sync>>,
 }
 
@@ -242,9 +367,48 @@ impl ToolHost {
     pub fn new(http: Arc<dyn Http>) -> Self {
         Self {
             http,
-            entries: BTreeMap::new(),
+            entries: RwLock::default(),
+            image_decoder: None,
+            portrait_renderer: None,
+            speech: None,
+            device_mcp: None,
             extra: None,
         }
+    }
+
+    pub fn with_portrait_renderer(
+        mut self,
+        renderer: impl Fn(&[u8], bool) -> Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        self.portrait_renderer = Some(Box::new(renderer));
+        self
+    }
+    pub fn with_image_decoder(
+        mut self,
+        decoder: impl Fn(&[u8]) -> Result<serde_json::Value> + Send + Sync + 'static,
+    ) -> Self {
+        self.image_decoder = Some(Box::new(decoder));
+        self
+    }
+
+    pub fn with_voice(
+        mut self,
+        voice: impl dalapp_kernel::resources::VoiceGenerator + 'static,
+    ) -> Self {
+        self.speech = Some(Box::new(voice));
+        self
+    }
+
+    pub fn with_device_mcp(mut self, host: impl ResourceHost + Send + 'static) -> Self {
+        self.device_mcp = Some(Box::new(host));
+        self
+    }
+
+    fn delegate(&self, item: &Item) -> Option<&(dyn ResourceHost + Send + Sync)> {
+        self.device_mcp
+            .as_deref()
+            .filter(|host| matches!(item.kind, Kind::Mcp | Kind::Command) && host.available(item))
+            .or(self.extra.as_deref())
     }
 
     pub fn with_extra(mut self, extra: impl ResourceHost + Send + 'static) -> Self {
@@ -254,15 +418,34 @@ impl ToolHost {
 
     /// Install a verified host binding matching the exact registered `Item`.
     pub fn bind(&mut self, item: &Item, binding: ToolBinding) -> Result<()> {
+        if self
+            .entries
+            .get_mut()
+            .map_err(|_| Error::Poisoned)?
+            .contains_key(&item.id)
+        {
+            return Err(Error::Conflict);
+        }
+        self.replace(item, binding)
+    }
+
+    pub fn unbind(&self, id: &str) {
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    /// Publish the committed revision. Calls already dispatched retain their
+    /// original connection, without holding a lock across transport I/O.
+    pub fn replace(&self, item: &Item, binding: ToolBinding) -> Result<()> {
         binding.check()?;
         if binding.id != item.id || binding.revision != item.revision || binding.kind != item.kind {
             return Err(Error::Stale);
         }
-        if self.entries.contains_key(&item.id) {
-            return Err(Error::Conflict);
-        }
         let backend = match binding.config {
             ToolConfig::WebSearch {
+                exa,
                 endpoint,
                 credential,
                 proxy,
@@ -272,6 +455,7 @@ impl ToolHost {
                     return Err(Error::Denied);
                 }
                 Installed::WebSearch {
+                    exa,
                     endpoint,
                     credential,
                     proxy,
@@ -285,6 +469,7 @@ impl ToolHost {
                 Installed::WebFetch { proxy }
             }
             ToolConfig::Mcp {
+                headers,
                 endpoint,
                 credential,
                 proxy,
@@ -293,9 +478,27 @@ impl ToolHost {
                     return Err(Error::Denied);
                 }
                 Installed::Mcp {
+                    headers,
                     endpoint,
                     credential,
                     proxy,
+                    observed: RwLock::default(),
+                }
+            }
+            ToolConfig::Image {
+                endpoint,
+                credential,
+                profile,
+            } => {
+                let endpoint = profile.path(&endpoint)?;
+                if !self.http.supports(&endpoint) {
+                    return Err(Error::Denied);
+                }
+                Installed::Image {
+                    endpoint,
+                    credential,
+                    parameters: profile.parameters()?,
+                    profile,
                 }
             }
             ToolConfig::Retrieval { documents } => {
@@ -325,13 +528,13 @@ impl ToolHost {
                 }
             }
         };
-        self.entries.insert(
+        self.entries.write().map_err(|_| Error::Poisoned)?.insert(
             item.id.clone(),
-            Entry {
+            Arc::new(Entry {
                 revision: item.revision,
                 kind: item.kind,
                 backend,
-            },
+            }),
         );
         Ok(())
     }
@@ -360,46 +563,78 @@ impl ToolHost {
         Ok(())
     }
 
-    fn lookup(&self, item: &Item) -> Option<&Entry> {
+    fn lookup(&self, item: &Item) -> Option<Arc<Entry>> {
         self.entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&item.id)
             .filter(|e| e.revision == item.revision && e.kind == item.kind)
+            .cloned()
     }
 
     fn post_bytes(
         &self,
         url: &str,
-        headers: &[(&'static str, String)],
+        headers: &[(&str, String)],
         body: &[u8],
         proxy: Option<&str>,
         cancelled: &dyn Fn() -> bool,
         limit: usize,
     ) -> std::result::Result<(u16, Vec<u8>), Dispatch> {
-        self.transfer(url, headers, Some(body), proxy, cancelled, limit)
+        Self::transfer(
+            &self.http,
+            url,
+            headers,
+            Some(body),
+            proxy,
+            cancelled,
+            limit,
+        )
     }
 
     fn get_bytes(
         &self,
         url: &str,
-        headers: &[(&'static str, String)],
+        headers: &[(&str, String)],
         proxy: Option<&str>,
         cancelled: &dyn Fn() -> bool,
         limit: usize,
     ) -> std::result::Result<(u16, Vec<u8>), Dispatch> {
-        self.transfer(url, headers, None, proxy, cancelled, limit)
+        Self::transfer(&self.http, url, headers, None, proxy, cancelled, limit)
     }
 
     // The kernel callback borrows the running turn. Poll it on its own thread
     // while a scoped transport worker may be blocked inside open/status/read.
-    fn transfer(
-        &self,
+    pub fn transfer(
+        http: &Arc<dyn Http>,
         url: &str,
-        headers: &[(&'static str, String)],
+        headers: &[(&str, String)],
         body: Option<&[u8]>,
         proxy: Option<&str>,
         cancelled: &dyn Fn() -> bool,
         limit: usize,
     ) -> std::result::Result<(u16, Vec<u8>), Dispatch> {
+        Self::cancellable(cancelled, |signal| {
+            let req = HttpRequest {
+                url,
+                headers,
+                body: body.unwrap_or_default(),
+                proxy,
+                cancel: signal,
+            };
+            let (status, stream) = if body.is_some() {
+                http.post(&req)
+            } else {
+                http.get(&req)
+            }?;
+            Ok((status, read_bounded(stream, limit, signal)?))
+        })
+    }
+
+    pub fn cancellable<T: Send>(
+        cancelled: &dyn Fn() -> bool,
+        action: impl FnOnce(&Arc<AtomicBool>) -> std::result::Result<T, Dispatch> + Send,
+    ) -> std::result::Result<T, Dispatch> {
         if cancelled() {
             return Err(Dispatch::NotSent);
         }
@@ -408,28 +643,14 @@ impl ToolHost {
             use std::sync::mpsc::{RecvTimeoutError, channel};
             let (done, wait) = channel::<()>();
             let signal = cancel.clone();
-            let http = &self.http;
             let worker = std::thread::Builder::new()
                 .name("dalapp-tool-http".into())
                 .spawn_scoped(scope, move || {
                     let _done = done;
-                    let req = HttpRequest {
-                        url,
-                        headers,
-                        body: body.unwrap_or_default(),
-                        proxy,
-                        cancel: &signal,
-                    };
                     if signal.load(Ordering::Acquire) {
                         return Err(Dispatch::NotSent);
                     }
-                    let (status, stream) = if body.is_some() {
-                        http.post(&req)
-                    } else {
-                        http.get(&req)
-                    }?;
-                    let bytes = read_bounded(stream, limit, &signal)?;
-                    Ok((status, bytes))
+                    action(&signal)
                 })
                 .map_err(|_| Dispatch::NotSent)?;
             while matches!(
@@ -445,14 +666,140 @@ impl ToolHost {
         })
     }
 
+    fn workflow(
+        &self,
+        base: &str,
+        profile: &Profile,
+        credential: &str,
+        body: &[u8],
+        cancelled: &dyn Fn() -> bool,
+        operation: &str,
+    ) -> Result<Outcome> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+        use std::time::{Duration, Instant};
+        let mut headers = vec![];
+        if !credential.is_empty() {
+            if !credential.contains(':') {
+                return Ok(Outcome::NotSent);
+            }
+            headers.push((
+                "Authorization",
+                format!("Basic {}", STANDARD.encode(credential)),
+            ));
+        }
+        let output = profile.output_node()?;
+        let mut submission = headers.clone();
+        submission.push(("Content-Type", "application/json".to_owned()));
+        let (status, reply) = match self.post_bytes(
+            &image_route(base, "/prompt"),
+            &submission,
+            body,
+            None,
+            cancelled,
+            1 << 20,
+        ) {
+            Ok(out) => out,
+            Err(Dispatch::NotSent) => return Ok(Outcome::NotSent),
+            Err(Dispatch::Unknown) => return Err(Error::Unconfirmed),
+        };
+        let failed = || Outcome::Failed {
+            receipt: operation.to_owned(),
+        };
+        if !(200..300).contains(&status) {
+            return Ok(failed());
+        }
+        let submitted: serde_json::Value =
+            serde_json::from_slice(&reply).map_err(|_| Error::Unconfirmed)?;
+        let id = submitted["prompt_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(Error::Unconfirmed)?;
+        let until = Instant::now() + Duration::from_secs(300);
+        let get = |path: &str, limit| {
+            let (code, bytes) = self
+                .get_bytes(
+                    &image_route(base, &format!("/{path}")),
+                    &headers,
+                    None,
+                    cancelled,
+                    limit,
+                )
+                .map_err(|_| Error::Unconfirmed)?;
+            if !(200..300).contains(&code) {
+                return Err(Error::Unconfirmed);
+            }
+            Ok(bytes)
+        };
+        while Instant::now() < until && !cancelled() {
+            std::thread::sleep(Duration::from_millis(500));
+            let history: serde_json::Value =
+                serde_json::from_slice(&get("history", MAX_RESPONSE_BYTES)?)
+                    .map_err(|_| Error::Unconfirmed)?;
+            let Some(entry) = history.get(id) else {
+                continue;
+            };
+            if entry["status"]["status_str"] == "error" {
+                return Ok(failed());
+            }
+            if let Some(outputs) = entry["outputs"][&output]["images"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+            {
+                let mut images = Vec::new();
+                let encode = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
+                for image in outputs {
+                    if cancelled() {
+                        return Err(Error::Unconfirmed);
+                    }
+                    if images.len() == dalapp_kernel::resources::MAX_REPLY_FILES {
+                        break;
+                    }
+                    let Some(name) = image["filename"].as_str().filter(|n| !n.is_empty()) else {
+                        continue;
+                    };
+                    let path = format!(
+                        "view?filename={}&subfolder={}&type={}",
+                        encode(name),
+                        encode(image["subfolder"].as_str().unwrap_or("")),
+                        encode(image["type"].as_str().unwrap_or("output"))
+                    );
+                    if let Ok(bytes) = get(&path, MAX_FILE_BYTES)
+                        && self.inspect("image", &bytes).is_ok()
+                    {
+                        images.push(bytes);
+                    }
+                }
+                return Ok(match (images.len(), outputs.len()) {
+                    (0, _) => failed(),
+                    (1, 1) => Outcome::Bytes {
+                        receipt: operation.to_owned(),
+                        bytes: images.remove(0),
+                    },
+                    (n, total) => Outcome::Images {
+                        receipt: operation.to_owned(),
+                        images,
+                        unavailable: total - n,
+                    },
+                });
+            }
+            if entry["status"]["completed"] == true {
+                return Ok(failed());
+            }
+        }
+        Err(Error::Unconfirmed)
+    }
+
     fn mcp_client<'a>(
         &'a self,
+        custom: &'a BTreeMap<String, String>,
         endpoint: &'a str,
         credential: Option<&'a str>,
         proxy: Option<&'a str>,
     ) -> Mcp<impl Fn(&str) -> Result<McpSession<'a>> + 'a> {
         Mcp::new(move |_body| {
-            let http = self;
+            let mut session: Option<String> = None;
+            let mut protocol: Option<&'static str> = None;
             let closure = move |wire: &[u8],
                                 cancelled: &dyn Fn() -> bool|
                   -> Result<Exchange<Cursor<Vec<u8>>>> {
@@ -465,13 +812,45 @@ impl ToolHost {
                 {
                     headers.push(("Authorization", format!("Bearer {secret}")));
                 }
-                match http.post_bytes(endpoint, &headers, wire, proxy, cancelled, MAX_MCP_BYTES) {
+                headers.extend(custom.iter().map(|(k, v)| (k.as_str(), v.clone())));
+                if let Some(version) = protocol {
+                    headers.push(("MCP-Protocol-Version", version.into()));
+                    if let Some(id) = &session {
+                        headers.push(("Mcp-Session-Id", id.clone()));
+                    }
+                }
+                let message: serde_json::Value =
+                    serde_json::from_slice(wire).map_err(|_| Error::Invalid)?;
+                let id = message.get("id");
+                let result = Self::cancellable(cancelled, |cancel| {
+                    let (status, stream, token) = self.http.mcp_post(&HttpRequest {
+                        url: endpoint,
+                        headers: &headers,
+                        body: wire,
+                        proxy,
+                        cancel,
+                    })?;
+                    let reply = match id {
+                        Some(expected) if (200..300).contains(&status) && status != 202 => {
+                            read_mcp(stream, expected, cancel)?
+                        }
+                        _ => vec![],
+                    };
+                    Ok((status, reply, token))
+                });
+                match result {
                     Err(Dispatch::NotSent) => Ok(Exchange::NotSent),
                     Err(Dispatch::Unknown) => Err(Error::Unconfirmed),
-                    Ok((202, _)) => Ok(Exchange::Accepted),
-                    Ok((status, raw)) if (200..300).contains(&status) => {
-                        let json_bytes = unwrap_mcp_payload(raw)?;
-                        Ok(Exchange::Reply(Cursor::new(json_bytes)))
+                    Ok((200..=299, _, _)) if id.is_none() => Ok(Exchange::Accepted),
+                    Ok((202, _, _)) => Ok(Exchange::Accepted),
+                    Ok((200..=299, raw, token)) => {
+                        if protocol.is_none() {
+                            let reply: serde_json::Value =
+                                serde_json::from_slice(&raw).map_err(|_| Error::Content)?;
+                            protocol = Some(dalapp_adapters::mcp::negotiated(&reply["result"])?);
+                            session = token;
+                        }
+                        Ok(Exchange::Reply(Cursor::new(raw)))
                     }
                     Ok(_) => Err(Error::Content),
                 }
@@ -485,33 +864,145 @@ impl ToolHost {
 }
 
 impl ResourceHost for ToolHost {
+    fn shell(&self, item: &Item) -> Option<&dyn dalapp_kernel::resources::RemoteShell> {
+        self.device_mcp.as_deref()?.shell(item)
+    }
+    fn portrait_policy(&self, item: &Item) -> dalapp_kernel::resources::PortraitPolicy {
+        self.lookup(item)
+            .map_or_else(Default::default, |entry| match &entry.backend {
+                Installed::Image { profile, .. } => profile.portrait_policy(),
+                _ => Default::default(),
+            })
+    }
+    fn image_output(&self, item: &Item, spec: &serde_json::Value) -> Result<serde_json::Value> {
+        match &self.lookup(item).ok_or(Error::Missing)?.backend {
+            Installed::Image { profile, .. } => profile.output_options(spec),
+            _ => Ok(serde_json::Value::Null),
+        }
+    }
+    fn image_reference_limit(&self, item: &Item) -> usize {
+        self.lookup(item).map_or(0, |e| match &e.backend {
+            Installed::Image { profile, .. } => profile.reference_limit(),
+            _ => 0,
+        })
+    }
+    fn image_parameters(&self, item: &Item) -> Option<serde_json::Value> {
+        let entry = self.lookup(item)?;
+        if let Installed::Image { parameters, .. } = &entry.backend {
+            Some(parameters.clone())
+        } else {
+            None
+        }
+    }
+    fn public_reader(&self) -> Option<&dyn dalapp_kernel::resources::PublicReader> {
+        self.extra.as_ref()?.public_reader()
+    }
+    fn voice_generator(&self) -> Option<&dyn dalapp_kernel::resources::VoiceGenerator> {
+        self.speech.as_deref()
+    }
+    fn release_pages(&self, run: i64) {
+        if let Some(host) = &self.extra {
+            host.release_pages(run);
+        }
+    }
+    fn anonymous_page(&self, target: &dalapp_kernel::Target, args: &serde_json::Value) -> bool {
+        self.extra
+            .as_ref()
+            .is_some_and(|host| host.anonymous_page(target, args))
+    }
+    fn browser_attached(
+        &self,
+        target: &dalapp_kernel::Target,
+        audience: dalapp_kernel::resources::Audience,
+    ) -> bool {
+        self.extra
+            .as_ref()
+            .is_some_and(|h| h.browser_attached(target, audience))
+    }
+    fn browser_stamp(&self, page: Option<&str>) -> Result<Option<(u64, u64)>> {
+        self.extra
+            .as_ref()
+            .ok_or(Error::Denied)?
+            .browser_stamp(page)
+    }
+    fn browser(
+        &self,
+        view: &dalapp_kernel::resources::Review,
+        control: &Control<'_>,
+    ) -> Result<Outcome> {
+        self.extra
+            .as_ref()
+            .ok_or(Error::Denied)?
+            .browser(view, control)
+    }
     fn inspect(&self, kind: &str, bytes: &[u8]) -> Result<serde_json::Value> {
+        if kind == "image"
+            && (bytes.starts_with(b"\xff\xd8") || bytes.starts_with(b"RIFF"))
+            && let Some(decoder) = &self.image_decoder
+        {
+            return decoder(bytes);
+        }
         dalapp_adapters::formats::inspect(kind, bytes)
     }
 
     fn available(&self, service: &Item) -> bool {
         self.lookup(service).is_some()
             || self
-                .extra
-                .as_deref()
+                .delegate(service)
                 .is_some_and(|extra| extra.available(service))
+    }
+
+    fn mcp_destination(&self, item: &Item) -> Option<serde_json::Value> {
+        self.device_mcp.as_deref()?.mcp_destination(item)
+    }
+    fn group_mcp(&self, service: &Item) -> bool {
+        service.kind == Kind::Mcp
+            && self
+                .device_mcp
+                .as_deref()
+                .is_some_and(|host| host.available(service))
+    }
+
+    fn known_mcp(&self, service: &Item) -> Result<Option<dalapp_kernel::resources::McpCost>> {
+        if let Some(Entry {
+            backend: Installed::Mcp { observed, .. },
+            ..
+        }) = self.lookup(service).as_deref()
+        {
+            return Ok(*observed.read().map_err(|_| Error::Poisoned)?);
+        }
+        match self.delegate(service) {
+            Some(extra) => extra.known_mcp(service),
+            None => Ok(None),
+        }
     }
 
     fn discover(&self, service: &Item, cancelled: &dyn Fn() -> bool) -> Result<Vec<McpTool>> {
         if let Some(Entry {
             backend:
                 Installed::Mcp {
+                    headers,
                     endpoint,
                     credential,
                     proxy,
+                    observed,
                 },
             ..
-        }) = self.lookup(service)
+        }) = self.lookup(service).as_deref()
         {
-            let client = self.mcp_client(endpoint, credential.as_deref(), proxy.as_deref());
-            return client.discover(service, cancelled);
+            let client =
+                self.mcp_client(headers, endpoint, credential.as_deref(), proxy.as_deref());
+            let result = client.discover(service, cancelled).and_then(|tools| {
+                let cost = dalapp_kernel::resources::McpCost::measure(service, &tools)?;
+                Ok((tools, cost))
+            });
+            // Scope the estimate to this installed revision. Removal or
+            // rebinding drops it; actual calls always rediscover normally.
+            *observed.write().map_err(|_| Error::Poisoned)? =
+                result.as_ref().ok().map(|(_, cost)| *cost);
+            return result.map(|(tools, _)| tools);
         }
-        if let Some(extra) = self.extra.as_deref() {
+        if let Some(extra) = self.delegate(service) {
             return extra.discover(service, cancelled);
         }
         Err(Error::Denied)
@@ -525,7 +1016,7 @@ impl ResourceHost for ToolHost {
         control: &Control<'_>,
     ) -> Result<Outcome> {
         let Some(entry) = self.lookup(service) else {
-            return match self.extra.as_deref() {
+            return match self.delegate(service) {
                 Some(extra) => extra.invoke(operation, service, request, control),
                 None => Ok(Outcome::NotSent),
             };
@@ -534,17 +1025,25 @@ impl ResourceHost for ToolHost {
         match (&entry.backend, request) {
             (
                 Installed::WebSearch {
+                    exa,
                     endpoint,
                     credential,
                     proxy,
                     max_results,
                 },
-                Request::WebSearch { query },
+                Request::WebSearch {
+                    query,
+                    max_results: limit,
+                },
             ) => {
-                let tavily = Tavily::new(*max_results, |wire| {
+                let tavily = Tavily::new(limit.unwrap_or(*max_results), |wire| {
                     let headers = [
                         ("Content-Type", "application/json".to_owned()),
-                        ("Authorization", format!("Bearer {credential}")),
+                        if *exa {
+                            ("x-api-key", credential.clone())
+                        } else {
+                            ("Authorization", format!("Bearer {credential}"))
+                        },
                     ];
                     match self.post_bytes(
                         endpoint,
@@ -563,12 +1062,18 @@ impl ResourceHost for ToolHost {
                         Err(Dispatch::Unknown) => Err(Error::Unconfirmed),
                     }
                 })?;
-                match tavily.invoke(query, control) {
+                match tavily.search(query, control, *exa) {
                     Err(Error::Denied) => Ok(Outcome::NotSent),
                     other => other,
                 }
             }
-            (Installed::WebFetch { proxy }, Request::WebSearch { query }) => {
+            (
+                Installed::WebFetch { proxy },
+                Request::WebSearch {
+                    query,
+                    max_results: None,
+                },
+            ) => {
                 let fetch = WebFetch::new(|url| {
                     let headers = [(
                         "Accept",
@@ -591,17 +1096,119 @@ impl ResourceHost for ToolHost {
             }
             (
                 Installed::Mcp {
+                    headers,
                     endpoint,
                     credential,
                     proxy,
+                    ..
                 },
                 req @ Request::Mcp { .. },
             ) => {
-                let client = self.mcp_client(endpoint, credential.as_deref(), proxy.as_deref());
+                let client =
+                    self.mcp_client(headers, endpoint, credential.as_deref(), proxy.as_deref());
                 client.invoke(operation, service, req, control)
             }
             (Installed::Retrieval(corpus), Request::Retrieve { query }) => {
                 Ok(corpus.invoke(query, operation.to_owned(), control))
+            }
+            (
+                Installed::Image {
+                    endpoint,
+                    credential,
+                    profile,
+                    parameters,
+                },
+                Request::Generate {
+                    kind: Kind::Image,
+                    spec,
+                    references,
+                    preview,
+                },
+            ) => {
+                let rendered;
+                let references = if profile.engine == Engine::Novelai && !references.is_empty() {
+                    let [image] = references else {
+                        return Ok(Outcome::NotSent);
+                    };
+                    let Some(renderer) = &self.portrait_renderer else {
+                        return Ok(Outcome::NotSent);
+                    };
+                    let Ok(bytes) = renderer(&image.bytes, profile.stream()) else {
+                        return Ok(Outcome::NotSent);
+                    };
+                    rendered = [dalapp_kernel::resources::ImageReference {
+                        mime: "image/png".into(),
+                        bytes,
+                    }];
+                    &rendered[..]
+                } else {
+                    references
+                };
+                let Ok(upload) = profile.upload(endpoint, spec, parameters, references, preview)
+                else {
+                    return Ok(Outcome::NotSent);
+                };
+                let endpoint = upload.url.as_str();
+                let wire = upload.bytes;
+                let mut headers = vec![("Content-Type", upload.content_type)];
+                if profile.engine == Engine::Comfly {
+                    return self
+                        .workflow(endpoint, profile, credential, &wire, &cancelled, operation);
+                }
+                if profile.engine == Engine::Novelai {
+                    headers.push(("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".into()));
+                }
+                if !credential.is_empty() {
+                    headers.push(if profile.engine == Engine::Gemini {
+                        ("x-goog-api-key", credential.clone())
+                    } else {
+                        ("Authorization", format!("Bearer {credential}"))
+                    });
+                }
+                if profile.engine == Engine::Responses {
+                    return match Self::cancellable(&cancelled, |signal| {
+                        let (status, stream) = self.http.post(&HttpRequest {
+                            url: endpoint,
+                            headers: &headers,
+                            body: &wire,
+                            proxy: None,
+                            cancel: signal,
+                        })?;
+                        if !(200..300).contains(&status) {
+                            return Ok(Outcome::Failed {
+                                receipt: operation.to_owned(),
+                            });
+                        }
+                        Profile::decode_responses(stream, operation.to_owned(), |bytes| {
+                            self.inspect("image", bytes).is_ok()
+                        })
+                        .ok_or(Dispatch::Unknown)
+                    }) {
+                        Ok(outcome) => Ok(outcome),
+                        Err(Dispatch::NotSent) => Ok(Outcome::NotSent),
+                        Err(Dispatch::Unknown) => Err(Error::Unconfirmed),
+                    };
+                }
+                match self.post_bytes(
+                    endpoint,
+                    &headers,
+                    &wire,
+                    None,
+                    &cancelled,
+                    MAX_RESPONSE_BYTES,
+                ) {
+                    Ok((status, body)) => Ok(profile.decode(
+                        |url| self.public_reader()?.download(url, control).ok(),
+                        |bytes| self.inspect("image", bytes).is_ok(),
+                        WireReply {
+                            status,
+                            body,
+                            receipt: operation.into(),
+                        },
+                    )),
+                    Err(Dispatch::NotSent) => Ok(Outcome::NotSent),
+                    Err(Dispatch::Unknown) => Err(Error::Unconfirmed),
+                }
             }
             (
                 Installed::MediaGen {
@@ -610,7 +1217,12 @@ impl ResourceHost for ToolHost {
                     proxy,
                     model,
                 },
-                Request::Generate { kind, spec },
+                Request::Generate {
+                    kind,
+                    spec,
+                    references: [],
+                    ..
+                },
             ) => {
                 let media = MediaGen::new(kind, model.clone(), |wire| {
                     let mut headers = vec![("Content-Type", "application/json".to_owned())];
@@ -667,27 +1279,143 @@ fn read_bounded(
     }
 }
 
-/// Accept plain JSON or the first JSON-RPC data payload in a Streamable HTTP SSE stream.
-fn unwrap_mcp_payload(raw: Vec<u8>) -> Result<Vec<u8>> {
-    let trimmed = std::str::from_utf8(&raw)
-        .map_err(|_| Error::Content)?
-        .trim();
-    if trimmed.starts_with('{') {
-        return Ok(raw);
-    }
-    let mut data_lines = Vec::new();
-    for line in trimmed.lines() {
-        let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-        } else if line.is_empty() && !data_lines.is_empty() {
-            break;
+/// A stream can stay open after the reply and can include notifications.
+/// Bound the whole exchange including comments and ignored events.
+fn read_mcp(
+    stream: HttpBody,
+    expected: &serde_json::Value,
+    cancelled: &AtomicBool,
+) -> std::result::Result<Vec<u8>, Dispatch> {
+    let mut input = stream.take(MAX_MCP_BYTES as u64 + 1);
+    let mut line = Vec::new();
+    let mut data = Vec::new();
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Dispatch::Unknown);
+        }
+        line.clear();
+        let done = input
+            .read_until(b'\n', &mut line)
+            .map_err(|_| Dispatch::Unknown)?
+            == 0;
+        if input.limit() == 0 {
+            return Err(Dispatch::Unknown);
+        }
+        let text = std::str::from_utf8(&line)
+            .map_err(|_| Dispatch::Unknown)?
+            .trim_end_matches(['\r', '\n']);
+        if data.is_empty() && text.trim_start().starts_with('{') {
+            input
+                .read_to_end(&mut line)
+                .map_err(|_| Dispatch::Unknown)?;
+            return if input.limit() == 0 {
+                Err(Dispatch::Unknown)
+            } else {
+                Ok(line)
+            };
+        }
+        if let Some(raw) = text.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push(b'\n');
+            }
+            data.extend_from_slice(raw.strip_prefix(' ').unwrap_or(raw).as_bytes());
+        } else if text.is_empty() && !data.is_empty() {
+            let reply: serde_json::Value =
+                serde_json::from_slice(&data).map_err(|_| Dispatch::Unknown)?;
+            if reply.get("id") == Some(expected) && reply.get("method").is_none() {
+                return Ok(data);
+            }
+            data.clear();
+        }
+        if done {
+            return Err(Dispatch::Unknown);
         }
     }
-    if data_lines.is_empty() {
-        return Err(Error::Content);
+}
+
+fn mcp_website(endpoint: &str) -> Result<bool> {
+    let host = endpoint
+        .split_once("://")
+        .ok_or(Error::Invalid)?
+        .1
+        .split(['/', ':', '?'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    Ok(endpoint
+        .split('?')
+        .next()
+        .is_some_and(|path| path.to_ascii_lowercase().ends_with(".git"))
+        || matches!(
+            host.as_str(),
+            "github.com"
+                | "www.github.com"
+                | "api.github.com"
+                | "gist.github.com"
+                | "raw.githubusercontent.com"
+                | "codeload.github.com"
+                | "npmjs.com"
+                | "www.npmjs.com"
+                | "registry.npmjs.org"
+                | "pypi.org"
+                | "gitlab.com"
+                | "bitbucket.org"
+        ))
+}
+
+fn check_mcp(
+    endpoint: &str,
+    headers: &BTreeMap<String, String>,
+    credential: Option<&str>,
+) -> Result<()> {
+    if endpoint.contains(['#', '\\'])
+        || endpoint.contains("${")
+        || endpoint.contains("{{")
+        || mcp_website(endpoint)?
+        || headers.len() > 32
+    {
+        return Err(Error::Invalid);
     }
-    Ok(data_lines.join("\n").into_bytes())
+    let mut names = std::collections::HashSet::new();
+    for (key, value) in headers {
+        let field = key.to_ascii_lowercase();
+        if key.is_empty()
+            || key.len() > 128
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+.^_`|~-".contains(&b))
+            || value.len() > 8192
+            || value.contains("${")
+            || value.contains("{{")
+            || !value.bytes().all(|c| c == b'\t' || (32..=126).contains(&c))
+            || matches!(
+                field.as_str(),
+                "host"
+                    | "accept"
+                    | "content-length"
+                    | "content-type"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "upgrade"
+                    | "te"
+                    | "trailer"
+                    | "proxy-authorization"
+                    | "proxy-authenticate"
+                    | "proxy-connection"
+                    | "mcp-session-id"
+                    | "mcp-protocol-version"
+                    | "accept-encoding"
+                    | "keep-alive"
+                    | "expect"
+            )
+            || field == "authorization" && credential.is_some_and(|s| !s.is_empty())
+            || !names.insert(field)
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
 }
 
 fn check_http_url(url: &str) -> Result<()> {

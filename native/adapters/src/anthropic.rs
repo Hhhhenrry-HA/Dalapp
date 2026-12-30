@@ -104,6 +104,9 @@ where
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum GeneratedBlock<'a> {
+    Thinking {
+        thinking: &'a str,
+    },
     Text {
         text: &'a str,
     },
@@ -202,10 +205,7 @@ fn encode(request: &Request, replay: Option<&[Option<Value>]>) -> Result<Vec<u8>
             request.messages.first(),
             Some(Message::User(_) | Message::Summary(_) | Message::Image { .. })
         )
-        || !matches!(
-            request.messages.last(),
-            Some(Message::User(_) | Message::Image { .. } | Message::Tool { .. })
-        )
+        || !crate::rules::has_input(&request.messages)
         || replay.is_some_and(|r| r.len() != request.messages.len())
         || request.messages.len() > MAX_MESSAGES
         || request.tools.len() > MAX_CALLS
@@ -226,6 +226,9 @@ fn encode(request: &Request, replay: Option<&[Option<Value>]>) -> Result<Vec<u8>
         tools.push(WireTool::from(spec));
     }
     let mut messages = Vec::new();
+    let tool_thinking = request
+        .settings
+        .needs_tool_thinking(&request.model, !request.tools.is_empty());
     let mut history = request.messages.iter().enumerate().peekable();
     let mut receipt_budget = WIRE;
     let native_at = |index: usize| replay.and_then(|slots| slots[index].as_ref());
@@ -259,8 +262,17 @@ fn encode(request: &Request, replay: Option<&[Option<Value>]>) -> Result<Vec<u8>
                 reasoning,
                 calls,
             } if calls.len() <= MAX_CALLS => {
-                // Display reasoning without native replay has no wire signature or provenance.
                 let mut blocks = Vec::new();
+                if native.is_none() && tool_thinking && !calls.is_empty() {
+                    let thinking = reasoning
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(text);
+                    if thinking.trim().is_empty() {
+                        return Err(Error::Invalid);
+                    }
+                    blocks.push(GeneratedBlock::Thinking { thinking }.into());
+                }
                 if !text.trim().is_empty() {
                     blocks.push(GeneratedBlock::Text { text }.into());
                 }
@@ -287,7 +299,13 @@ fn encode(request: &Request, replay: Option<&[Option<Value>]>) -> Result<Vec<u8>
                     if calls.is_empty() {
                         return Err(Error::Invalid);
                     }
-                    blocks = validate_native(value, text, reasoning.as_deref(), calls)?;
+                    blocks = validate_native(
+                        value,
+                        text,
+                        reasoning.as_deref(),
+                        calls,
+                        dalapp_kernel::chat::is_deepseek(&request.model),
+                    )?;
                 }
                 if blocks.is_empty() {
                     return Err(Error::Invalid);
@@ -391,6 +409,7 @@ fn validate_native<'a>(
     mut text: &str,
     reasoning: Option<&str>,
     calls: &[ToolCall],
+    deepseek: bool,
 ) -> Result<Vec<WireBlock<'a>>> {
     // Each accepted `input` must equal the already bounded call argument; all other
     // replay members are scalar. Avoid imposing a second, smaller batch-wide node cap.
@@ -410,7 +429,11 @@ fn validate_native<'a>(
             }
             "thinking" => {
                 json::fields(block, &["type", "thinking", "signature"])?;
-                nonempty(block, "signature")?;
+                if !deepseek || block.get("signature").is_some() {
+                    nonempty(block, "signature")?;
+                } else {
+                    nonempty(block, "thinking")?;
+                }
                 reasoning = reasoning
                     .strip_prefix(field(block, "thinking")?)
                     .ok_or(Error::Invalid)?;
@@ -740,7 +763,7 @@ impl Reply {
         }
     }
 
-    fn stop_block(&mut self, event: &Value) -> Result<()> {
+    fn stop_block(&mut self, event: &Value, deepseek: bool) -> Result<()> {
         self.check_index(event)?;
         let block = match self.active.take().ok_or(Error::Invalid)? {
             Block::Text { start } if start == self.text.len() => None,
@@ -753,6 +776,14 @@ impl Reply {
             } => Some(Closed::Native(serde_json::json!({
                 "type": "thinking", "thinking": &self.reasoning[start..], "signature": signature
             }))),
+            Block::Thinking {
+                start,
+                signature: None,
+            } if deepseek && start < self.reasoning.len() => {
+                Some(Closed::Native(serde_json::json!({
+                    "type":"thinking","thinking":&self.reasoning[start..]
+                })))
+            }
             Block::Thinking {
                 signature: None, ..
             } => return Err(Error::Invalid),
@@ -863,6 +894,7 @@ fn read(
 ) -> Result<(Turn, Value, Option<Usage>)> {
     let mut events = Events::new(input);
     let mut reply = Reply::new();
+    let deepseek = dalapp_kernel::chat::is_deepseek(&request.model);
     loop {
         let event = events.next()?;
         let value = json::event(&event.data)?;
@@ -875,7 +907,7 @@ fn read(
             "message_start" => reply.start(&value["message"])?,
             "content_block_start" => reply.start_block(&value, progress)?,
             "content_block_delta" => reply.delta(&value, progress)?,
-            "content_block_stop" => reply.stop_block(&value)?,
+            "content_block_stop" => reply.stop_block(&value, deepseek)?,
             "message_delta" => reply.message_delta(&value)?,
             "message_stop" => return reply.finish(request),
             // The provider explicitly terminated the stream with an error envelope.

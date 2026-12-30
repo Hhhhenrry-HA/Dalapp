@@ -1,0 +1,200 @@
+package com.henry.dalapp.mobile
+
+import android.content.Context
+import com.henry.dalapp.network.AndroidProxy
+import com.jcraft.jsch.*
+import java.io.Closeable
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Proxy as NetworkProxy
+import java.net.Socket
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.Base64
+import kotlinx.serialization.json.*
+
+/** One SSH exec channel. No shell arguments or saved credentials are assembled here. */
+internal class AndroidSsh(private val context: Context?) : Closeable {
+    private val client = JSch()
+    private var session: Session? = null
+    private var channel: ChannelExec? = null
+    private var directSocket: Socket? = null
+    private var gatewayProxy: com.jcraft.jsch.Proxy? = null
+    private var lease: AndroidProxy.Lease? = null
+    private lateinit var input: InputStream
+    private lateinit var output: OutputStream
+
+    private fun connectPinned(pins: JsonArray, port: Int): Socket {
+        val deadline = android.os.SystemClock.elapsedRealtime() + 15_000L
+        for ((index, pin) in pins.withIndex()) {
+            val remaining = deadline - android.os.SystemClock.elapsedRealtime()
+            if (remaining <= 0) break
+            val timeout = (remaining / (pins.size - index)).toInt().coerceAtLeast(1)
+            val socket = Socket(NetworkProxy.NO_PROXY)
+            try {
+                socket.connect(InetSocketAddress(pin.jsonPrimitive.content, port), timeout)
+                return socket
+            } catch (failure: IOException) {
+                socket.close()
+                if (index == pins.lastIndex) throw failure
+            }
+        }
+        throw java.net.SocketTimeoutException()
+    }
+
+    private fun Session.route(route: JsonObject, destinationPort: Int) {
+        fun proxy(value: com.jcraft.jsch.Proxy) {
+            gatewayProxy = value
+            setProxy(value)
+        }
+        when (route.string("mode")) {
+            "http", "socks" -> {
+                val server = route.getValue("config").jsonObject
+                val address = server.string("server")
+                val port = server.getValue("port").jsonPrimitive.int
+                if (route.string("mode") == "socks") proxy(ProxySOCKS5(address, port))
+                else proxy(ProxyHTTP(address, port).apply {
+                    if ("username" in server || "password" in server) setUserPasswd(
+                        server["username"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        server["password"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    )
+                })
+            }
+            "core" -> {
+                val gateway = AndroidProxy.acquire(checkNotNull(context), route) { false }
+                lease = gateway
+                proxy(ProxyHTTP(gateway.address.hostString, gateway.address.port).apply {
+                    setUserPasswd("app", gateway.password)
+                })
+            }
+            "direct" -> route["addresses"]?.jsonArray?.let { pins ->
+                val connected = connectPinned(pins, destinationPort)
+                directSocket = connected
+                setSocketFactory(object : SocketFactory {
+                    override fun createSocket(host: String, port: Int): Socket = connected
+                    override fun getInputStream(socket: Socket) = socket.getInputStream()
+                    override fun getOutputStream(socket: Socket) = socket.getOutputStream()
+                })
+            }
+            else -> throw java.io.IOException()
+        }
+    }
+
+    // Only prepare the approved transport. Account credentials arrive after
+    // Rust rechecks cancellation and the active route.
+    fun prepare(settings: ByteArray): Boolean {
+        val options = try { settings.json().jsonObject } finally { settings.fill(0) }
+        val account = options.getValue("account").jsonObject
+        val port = account.getValue("port").jsonPrimitive.int
+        val link = client.getSession(account.string("user"), account.string("host").removeSurrounding("[", "]"), port)
+        session = link
+        return try {
+            (options["route"] as? JsonObject)?.let { link.route(it, port) }
+            true
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    fun connect(settings: ByteArray, command: ByteArray): ByteArray {
+        val account = try { settings.json().jsonObject } finally { settings.fill(0) }
+        val expected = account.string("pin")
+        var observed: String? = null
+        client.setHostKeyRepository(object : HostKeyRepository by client.hostKeyRepository {
+            override fun check(host: String, key: ByteArray): Int {
+                val digest = MessageDigest.getInstance("SHA-256").digest(key)
+                observed = "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(digest)
+                return if (expected == observed) HostKeyRepository.OK else HostKeyRepository.CHANGED
+            }
+        })
+        fun status(code: String) = buildJsonObject {
+            put("status", code)
+            if (code == "probe") put("pin", observed)
+        }.toString().encodeToByteArray()
+        val link = checkNotNull(session)
+        link.serverAliveInterval = 12_000
+        link.serverAliveCountMax = 4
+        link.setConfig("StrictHostKeyChecking", "yes")
+        link.setConfig("NumberOfPasswordPrompts", "1")
+        if (expected.isNotEmpty()) {
+            val password = account.string("password").encodeToByteArray()
+            val key = account.string("key").encodeToByteArray()
+            try {
+                if (key.isEmpty()) {
+                    link.setConfig("PreferredAuthentications", "password")
+                    link.setPassword(password.copyOf())
+                } else {
+                    link.setConfig("PreferredAuthentications", "publickey")
+                    try { client.addIdentity("login", key, null, password.takeIf { it.isNotEmpty() }) }
+                    catch (_: JSchException) { return status("key") }
+                }
+            } finally { password.fill(0); key.fill(0) }
+        }
+        try { link.connect(15000) }
+        catch (failure: JSchException) {
+            return status(when {
+                observed == null -> "connection"
+                expected.isEmpty() -> "probe"
+                observed != expected -> "changed"
+                failure.cause is IOException -> "connection"
+                else -> "login"
+            })
+        }
+        check(expected.isNotEmpty() && expected == observed)
+        val exec = link.openChannel("exec") as ChannelExec
+        channel = exec
+        exec.setCommand(command)
+        input = exec.inputStream
+        output = exec.outputStream
+        exec.connect(15000)
+        return status("connected")
+    }
+
+    fun write(frame: ByteArray) {
+        // A socket read timeout does not bound a blocked SSH channel write.
+        val alarm = object : java.util.TimerTask() {
+            override fun run() {
+                try {
+                    (directSocket ?: gatewayProxy?.socket)?.close()
+                } catch (_: IOException) {
+                    // The writer also observes a concurrent close.
+                } finally {
+                    session?.disconnect()
+                }
+            }
+        }
+        writes.schedule(alarm, 15_000L)
+        try {
+            output.write(frame)
+            output.flush()
+        } finally {
+            alarm.cancel()
+            writes.purge()
+        }
+    }
+
+    private companion object {
+        val writes = java.util.Timer("ssh-write-timeout", true)
+    }
+
+    fun poll(): ByteArray? {
+        val size = input.available().coerceAtMost(32768)
+        if (size == 0) return if ((channel?.isClosed == true || session?.isConnected != true) &&
+            input.available() == 0) null else byteArrayOf()
+        val bytes = ByteArray(size)
+        val count = input.read(bytes)
+        return if (count < 0) null else bytes.copyOf(count)
+    }
+
+    override fun close() {
+        try { channel?.disconnect() }
+        finally {
+            try { session?.disconnect() }
+            finally {
+                try { directSocket?.close() }
+                finally { try { client.removeAllIdentity() } finally { lease?.close() } }
+            }
+        }
+    }
+}

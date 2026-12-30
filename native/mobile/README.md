@@ -2,11 +2,19 @@
 
 ## 原版应用入口
 
-[隔离装配](product/build.gradle.kts)使用 `com.henry.dalapp.localcandidate`，入口为原 MainActivity。仓库根目录离线运行 `native/mobile/android.ps1 -Product -Tests`。编译时只在 `native/mobile/target/product/sources/` 对原 Kotlin 源副本应用[候选差异](product/assistant-models.patch)；原发布工程、签名和应用数据不参与。原页面、导航、设计系统及六个功能模块来自本仓库，不混入 PanelActivity。包内容与离线范围见[证据](EVIDENCE.md#原版应用入口)。
+云端验证按[决定 #281](../../docs/dev/DECISIONS.md#281-安卓候选云端验证2026-12-30)，手动目标 `android-candidate` 使用[候选入口脚本](verify-product.ps1)。下文独立面板的本机双架构说明不适用于原页产品候选。
 
-- [服务编辑器](product/src/main/kotlin/com/henry/dalapp/feature/providers/ProvidersViewModel.kt)和原聊天页使用[逐助手选择](product/src/main/kotlin/com/henry/dalapp/mobile/AssistantModels.kt)。原服务目录、选项归属和权限见[决策 #248](../../docs/dev/DECISIONS.md#248-每位助手在自己的私聊圆环里选模型2026-12-29)。圆环和更多菜单指向原私聊，服务管理页不代选。
-- [发件](product/src/data/kotlin/com/henry/dalapp/storage/DeviceMail.kt)、[后台工作](product/src/data/kotlin/com/henry/dalapp/storage/WorkDesk.kt)与[轮次控制](product/src/data/kotlin/com/henry/dalapp/storage/TurnBridge.kt)共用 AndroidResident。原版聊天页、数据层和 AgentRunner 在构建副本接入；本机私聊沿用[增量读取与交接](../../docs/dev/DECISIONS.md#249-私聊压缩保留历史写入结果与页面刷新分开2026-12-29)。分工见[架构](../../docs/dev/ARCHITECTURE.md#android-原页隔离候选发件工作和插话)，操作见[原页路径](../../docs/dev/MOBILE_UX.md#原页候选发件后台任务与插话)。
-- 退出路径：移除 `product/` 装配及 `android.ps1` 的 `-Product` 分支即可停用此入口；生成副本、临时库与测试图不参与正式应用升级。未经批准不得复制真实数据或切换实现。
+[隔离装配](product/build.gradle.kts)使用 `com.henry.dalapp.localcandidate`，入口为原 MainActivity。构建与验证按[仓库规则](../../AGENTS.md#构建与验证)执行，历史离线命令仅供获准时复现。[候选入口](product/src/main/kotlin/com/henry/dalapp/MainActivity.kt)引用原设计系统及原页面资源。编译与运行依赖图由 `checkProductGraph` 检查。参见[安卓终态](../../docs/dev/ANDROID_END_STATE.md)及[本轮证据](EVIDENCE.md#原入口与共享内核)。
+
+- [服务编辑器](product/src/main/kotlin/com/henry/dalapp/feature/providers/ProvidersViewModel.kt)和原聊天页使用[逐助手选择](product/src/main/kotlin/com/henry/dalapp/mobile/AssistantModels.kt)。原服务目录、选项归属和权限见[决策 #248](../../docs/dev/DECISIONS.md#248-每位助手在自己的私聊圆环里选模型2026-12-29)，新增模型见[能力建议](../../docs/dev/DECISIONS.md#268-新增模型的能力建议归-rust2026-12-29)。圆环和更多菜单指向原私聊，服务管理页不代选。
+- [共享执行器的手机绑定](product/src/data/kotlin/com/henry/dalapp/storage/PrivateChat.kt)经同一 AndroidResident 读写主聊和工作，支持按原轮次续做、插话、停止、查回执、翻页和压缩。`frames(TurnRef)` 订阅单次运行，`DeviceMail.pending` 读取内核核对后的本机发件。主聊和工作在宿主里的关系见[架构](../../docs/dev/ARCHITECTURE.md#android-原页隔离候选发件工作和插话)。操作见[原页路径](../../docs/dev/MOBILE_UX.md#原页候选发件后台任务与插话)。
+- [私聊圆环](product/src/chat/kotlin/com/henry/dalapp/feature/chat/ContextControls.kt)将压缩和新话题分开，删除记录移至好友资料，见[决定 #294](../../docs/dev/DECISIONS.md#294-私聊压缩与新话题2026-12-30)。[记忆提示](product/src/chat/kotlin/com/henry/dalapp/feature/chat/MemoryNotice.kt)读取 Rust 自动整理结果，提供原文跳转、费用核对和逐条撤销，取代逐份保存摘要的入口；见[决定 #296](../../docs/dev/DECISIONS.md#296-原文记忆与七天精简2026-12-30)和[操作路径](../../docs/dev/MOBILE_UX.md#原页候选新话题与自动记忆)。
+- [后台唤醒](product/src/main/kotlin/com/henry/dalapp/MaintenanceWorker.kt)使用 WorkManager 的唯一单次任务，进入后台安排，长回复结束和唤醒完成后按 Rust 给出的下一到期时间补排。冷启动、进程内处理和系统唤醒共用[同一调度](../resident/src/pump/maintenance.rs)，空闲压缩与发送前补压见[决定 #295](../../docs/dev/DECISIONS.md#295-空闲压缩与发送前补压2026-12-30)。Room 仅供 WorkManager 保存系统任务；`checkProductGraph` 拒绝绕过 WorkManager 的 Room 依赖，聊天、记忆和处理进度均归 Rust。合批验收见[私聊压缩与记忆](EVIDENCE.md#私聊压缩与记忆待验)和[写代码长聊](EVIDENCE.md#写代码长聊待验)。
+- [群聊](product/src/chat/kotlin/com/henry/dalapp/feature/chat/GroupBinding.kt)与[任务中心](product/src/chat/kotlin/com/henry/dalapp/feature/chat/TaskBinding.kt)共用此连接。参见[操作路径](../../docs/dev/MOBILE_UX.md#原页候选群聊与定时任务)与[数据归属和系统入口](../../docs/dev/ARCHITECTURE.md#android-原页隔离候选群聊与任务中心)。本机旅程用临时家和拦截响应。
+- [网络页](product/src/main/kotlin/com/henry/dalapp/network/NetworkPage.kt)、联网搜索、图片生成、MCP 和浏览器用[同一套路由与授权](../../docs/dev/DECISIONS.md#272-手机网络外部工具和任务网页2026-12-29)。[线路、匿名网页和工具开关](../../docs/dev/DECISIONS.md#276-手机线路和网页读取2026-12-30)在 Rust 侧处理。默认无联网权限；获准构建可联网候选时用 `native/mobile/android.ps1 -Product -Tests -WithNetwork -ProxyArchive <本地组件包>`。组件和设备设置边界见[决定 #273](../../docs/dev/DECISIONS.md#273-手机的网络组件声音和外观2026-12-29)。
+- 原设置中心进入语音、外观、答复交付。附件由系统选择器交给[当轮读取](../../docs/dev/DECISIONS.md#275-当轮附件和答复交付2026-12-29)。通讯录详情确认删除的影响见[决定 #274](../../docs/dev/DECISIONS.md#274-删好友与保留收件人的凭据2026-12-29)。
+- [资料、记忆与技能](../../docs/dev/MOBILE_UX.md#原页候选资料记忆与技能)及[工作区](../../docs/dev/MOBILE_UX.md#原页候选好友工作区)使用同一 Rust 家，绑定和数据归属见[架构](../../docs/dev/ARCHITECTURE.md#android-原页隔离候选资料和工作区)。[设备发件](../kernel/src/outbox/local.rs)统一存件、交接和核对，页面不按显示状态推断是否重发。
+- 退出路径：移除 `product/` 装配及 `android.ps1` 的 `-Product` 分支即可停用此入口；临时库与测试图不参与正式应用升级。未经批准不得复制真实数据或切换实现。
 
 ## 独立面板（底层探针）
 

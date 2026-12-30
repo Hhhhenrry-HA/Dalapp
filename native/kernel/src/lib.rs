@@ -5,14 +5,16 @@ mod access;
 mod archive;
 pub mod channels;
 pub mod chat;
+mod contacts;
 mod delivery;
 mod device;
 mod home;
-pub mod jobs;
+pub mod inbox;
 mod model;
 pub mod outbox;
 pub mod portable;
 pub mod resources;
+mod search;
 mod work;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,7 @@ use sha2::{Digest, Sha256};
 pub use access::{Credential, Grant, Scope};
 pub use archive::CHUNK_BYTES;
 pub use delivery::Publication;
+pub use device::{Appearance, Display};
 pub use home::Home;
 pub use model::{Model, ModelInput, ModelReply};
 pub use work::{Contact, Ready};
@@ -115,6 +118,25 @@ pub enum Phase {
     Failed = 13,
     Removed = 14,
     Suspended = 15,
+    /// Private edit committed, waiting for the host's foreground grant.
+    Prepared = 16,
+    /// Completed a manual compression, with no new conversation message.
+    Compacted = 17,
+    /// No earlier material, or the summary would not reduce input.
+    Unchanged = 18,
+}
+
+impl Phase {
+    pub(crate) fn running(self) -> bool {
+        matches!(
+            self,
+            Self::Accepted
+                | Self::Requesting
+                | Self::Stopping
+                | Self::Writing
+                | Self::AwaitingApproval
+        )
+    }
 }
 
 impl rusqlite::types::ToSql for Phase {
@@ -143,6 +165,9 @@ impl rusqlite::types::FromSql for Phase {
             Failed,
             Removed,
             Suspended,
+            Prepared,
+            Compacted,
+            Unchanged,
         ]
         .into_iter()
         .find(|phase| *phase as i64 == raw)
@@ -151,7 +176,8 @@ impl rusqlite::types::FromSql for Phase {
 }
 
 impl Phase {
-    const OCCUPYING: [Self; 7] = [
+    const OCCUPYING: [Self; 8] = [
+        Self::Prepared,
         Self::Accepted,
         Self::Requesting,
         Self::AwaitingApproval,
@@ -209,9 +235,13 @@ fn unique() -> Result<String> {
 }
 
 fn digest(data: &[u8]) -> String {
+    hex_digest(&Sha256::digest(data))
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(data) {
+    for byte in bytes {
         write!(hex, "{byte:02x}").expect("String writes are infallible");
     }
     hex

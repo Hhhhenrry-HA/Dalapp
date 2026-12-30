@@ -9,15 +9,18 @@ use std::{
 };
 
 const APP: i64 = 0x44414C50;
-pub(crate) const SCHEMA: i64 = 6;
+pub(crate) const SCHEMA: i64 = 22;
 pub(crate) const DB: &str = "home.sqlite";
 
 pub(crate) fn interrupt_runs(db: &Connection) -> Result<()> {
+    db.execute("UPDATE chat_memory_progress SET dispatch='unknown' WHERE dispatch='sent'",[])?;
+    db.execute("UPDATE request_log SET memory_outcome='unknown' WHERE memory_outcome='sent'",[])?;
     crate::resources::recover_operations(db)?;
     db.execute(
-        "UPDATE runs SET phase=?,object=NULL WHERE phase IN (?,?,?)",
+        "UPDATE runs SET phase=?,object=NULL WHERE phase IN (?,?,?,?)",
         params![
             Phase::Interrupted,
+            Phase::Prepared,
             Phase::Accepted,
             Phase::AwaitingApproval,
             Phase::Writing
@@ -32,8 +35,9 @@ pub(crate) fn interrupt_runs(db: &Connection) -> Result<()> {
     db.execute(
         "UPDATE runs SET phase=? WHERE phase IN (?,?)
         AND EXISTS(SELECT 1 FROM chat_turns WHERE run=runs.id)
-        AND NOT EXISTS(SELECT 1 FROM chat_operations WHERE run=runs.id AND outcome='unknown')",
-        params![Phase::Interrupted, Phase::Requesting, Phase::Stopping],
+        AND NOT EXISTS(SELECT 1 FROM chat_operations WHERE run=runs.id AND outcome='unknown'
+                       AND NOT(kind='summary' AND id GLOB ? || '*'))",
+        params![Phase::Interrupted, Phase::Requesting, Phase::Stopping, crate::chat::OPTIONAL_SUMMARY],
     )?;
     db.execute(
         "UPDATE runs SET phase=? WHERE phase IN (?,?)",
@@ -46,11 +50,15 @@ const LOCK: &str = "writer.lock";
 pub(crate) struct Inner {
     pub db: Connection,
     pub device: Option<Connection>,
-    pub loops: HashMap<String, crate::chat::agent::Loop>,
+    pub inputs: HashMap<i64, crate::chat::input::Window>,
     // No approval survives an execution host restart.
     pub proposals: HashMap<i64, Preview>,
     // Only the latest local capacity failure per assistant is needed by the polling view.
     pub over_budget: HashMap<String, i64>,
+    pub compression: crate::chat::CompactionGuard,
+    pub last_finished: HashMap<String, i64>,
+    // A sweep may restart at the first record without losing any history.
+    pub large_after:i64,
     // The owner reads progress through a separate request from the command
     // worker. Neither the output window nor a review survives a restart.
     pub command_tails: HashMap<String, crate::resources::CommandTail>,
@@ -91,6 +99,7 @@ fn connect(path: &Path, new: bool) -> Result<Connection> {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
     let db = Connection::open_with_flags(path, flags)?;
+    crate::resources::workspace::install(&db)?;
     db.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;",
     )?;
@@ -110,9 +119,12 @@ impl Home {
             inner: Mutex::new(Inner {
                 db,
                 device: None,
-                loops: HashMap::new(),
+                inputs: HashMap::new(),
                 proposals: HashMap::new(),
                 over_budget: HashMap::new(),
+                compression: Default::default(),
+                last_finished: HashMap::new(),
+                large_after:0,
                 command_tails: HashMap::new(),
             }),
         }
@@ -131,6 +143,7 @@ impl Home {
         tx.pragma_update(None, "application_id", APP)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         install_schema(&tx)?;
+        crate::search::home(&tx)?;
         // Establish the notification boundary before the first admission.
         crate::channels::live(&tx)?;
         tx.execute("INSERT INTO home VALUES (1,?)", [&id])?;
@@ -172,17 +185,17 @@ impl Home {
             r.get(0)
         })?;
         Grant::owner(&db, owner)?;
-        if db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? != "ok"
-            || db.prepare("PRAGMA foreign_key_check")?.exists([])?
-        {
-            return Err(Error::Storage);
-        }
+        // Opening a decade-old journal must not walk the archive. Verify the
+        // current layout here. Full integrity and FK checks run on maintenance,
+        // exports and imports; FK enforcement stays on for every write.
+        crate::portable::check_live(&db, &id)?;
         Self::recover(&mut db, &root)?;
         Ok(Self::assemble(root, id, writer, db))
     }
 
     fn recover(db: &mut Connection, root: &Path) -> Result<()> {
         let tx = db.transaction()?;
+        crate::search::home(&tx)?;
         // Only reclaim files reserved by an interrupted uncommitted write. Unknown files stay put.
         {
             let mut stmt = tx.prepare("SELECT object FROM runs WHERE phase=?")?;
@@ -222,11 +235,7 @@ impl Home {
     ) -> Result<Target> {
         let mut state = self.state()?;
         Grant::owner(&state.db, owner)?;
-        if name.trim().is_empty()
-            || name.len() > 256
-            || name.chars().any(char::is_control)
-            || history.iter().any(|s| s.trim().is_empty())
-        {
+        if !crate::chat::valid_display_name(name) || history.iter().any(|s| s.trim().is_empty()) {
             return Err(Error::Invalid);
         }
         let assistant = unique()?;
@@ -235,6 +244,7 @@ impl Home {
             "INSERT INTO assistants(id,name,has_source) VALUES (?,?,?)",
             params![assistant, name, document.is_some()],
         )?;
+        crate::resources::join_library(&tx, &assistant)?;
         {
             let mut insert = tx.prepare("INSERT INTO messages(assistant,content) VALUES (?,?)")?;
             for line in history {
@@ -248,6 +258,8 @@ impl Home {
                 &assistant,
                 document.as_bytes(),
             )?;
+        } else {
+            crate::resources::workspace::create(&tx, &assistant)?;
         }
         tx.commit()?;
         Ok(Target {

@@ -4,7 +4,37 @@ use crate::{Error, Grant, Result, Target, digest, unique};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
+/// Metadata only: never change the approved path, file identity or original bytes.
+pub fn image_delivery(
+    options: &serde_json::Value,
+    info: &serde_json::Value,
+    unavailable: usize,
+) -> serde_json::Value {
+    use serde_json::json;
+    let mut image = json!({"mime": info["mime"], "extension": info["extension"]});
+    let mut issue = json!({});
+    if let Some(fmt) = options["output_format"].as_str() {
+        if info["mime"] != format!("image/{fmt}") {
+            issue["requestedFormat"] = json!(fmt.to_ascii_uppercase());
+        }
+        if fmt == "gif" && info["frames"].as_u64().unwrap_or(1) < 2 {
+            issue["missingAnimation"] = json!(true);
+        }
+    }
+    if options["background"] == "transparent" && info["hasAlpha"] != true {
+        issue["missingTransparency"] = json!(true);
+    }
+    if unavailable > 0 {
+        issue["unavailable"] = json!(unavailable);
+    }
+    if issue != json!({}) {
+        image["imageIssue"] = issue;
+    }
+    image
+}
+
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_INPUT_BYTES: usize = crate::chat::attachments::MAX_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +47,16 @@ pub struct FileVersion {
     pub digest: String,
     pub size: usize,
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<serde_json::Value>,
+}
+
+impl FileVersion {
+    /// Only stored metadata is displayed. A caller need not echo presentation notes.
+    pub(super) fn matches_receipt(mut self, wanted: &Self) -> bool {
+        self.image.clone_from(&wanted.image);
+        self == *wanted
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,14 +65,18 @@ pub struct File {
     pub bytes: Vec<u8>,
 }
 
-fn path_ok(path: &str) -> bool {
+pub(super) fn path_ok(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
         && !path.contains(['\\', ':'])
         && !path.chars().any(char::is_control)
-        && path
-            .split('/')
-            .all(|p| !p.is_empty() && p.trim() == p && !p.ends_with('.') && p.len() <= 160)
+        && path.split('/').all(|p| {
+            !p.is_empty()
+                && p.trim() == p
+                && !p.ends_with('.')
+                && p.len() <= 240
+                && !p.starts_with(".dalapp-txn-")
+        })
 }
 
 fn version(row: &Row<'_>) -> rusqlite::Result<FileVersion> {
@@ -45,10 +89,22 @@ fn version(row: &Row<'_>) -> rusqlite::Result<FileVersion> {
         digest: row.get(5)?,
         size: row.get::<_, u32>(6)? as usize,
         source: row.get(7)?,
+        image: row
+            .get::<_, Option<String>>(8)?
+            .map(|s| {
+                serde_json::from_str(&s).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        8,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })
+            })
+            .transpose()?,
     })
 }
 
-const COLUMNS: &str = "id,project,path,revision,kind,sha256,length(bytes),source";
+const COLUMNS: &str = "id,project,path,revision,kind,sha256,length(bytes),source,image_info";
 
 pub(crate) fn portable_versions(db: &Connection) -> Result<Vec<FileVersion>> {
     let mut stmt = db.prepare(&format!(
@@ -64,7 +120,7 @@ pub(crate) fn portable_versions(db: &Connection) -> Result<Vec<FileVersion>> {
 pub(super) const DELETED: &str = "deleted";
 
 /// The latest version of each path, without removed paths.
-const CURRENT: &str = "FROM res_files f WHERE f.project=?1 AND f.private=0 AND f.kind!='deleted'
+pub(super) const CURRENT: &str = "FROM res_files f WHERE f.project=?1 AND f.private=0 AND f.kind!='deleted'
     AND NOT EXISTS (SELECT 1 FROM res_files t WHERE t.project=f.project AND t.path=f.path AND t.private=0 AND t.revision>f.revision)";
 
 pub(super) fn head(db: &Connection, project: &str, path: &str) -> Result<Option<FileVersion>> {
@@ -127,7 +183,8 @@ pub(super) fn page_limit(limit: usize) -> Result<usize> {
     Ok(limit)
 }
 
-const COLUMNS_F: &str = "f.id,f.project,f.path,f.revision,f.kind,f.sha256,length(f.bytes),f.source";
+const COLUMNS_F: &str =
+    "f.id,f.project,f.path,f.revision,f.kind,f.sha256,length(f.bytes),f.source,f.image_info";
 
 /// Current files whose path matches a case-insensitive glob. Returns the page
 /// and the total number of matches.
@@ -265,7 +322,7 @@ pub(super) fn search(
             found.skipped.push(v.path);
             continue;
         }
-        let bytes: Vec<u8> = row.get(8)?;
+        let bytes: Vec<u8> = row.get(9)?;
         used += bytes.len();
         let Ok(body) = String::from_utf8(bytes) else {
             found.skipped.push(v.path);
@@ -347,7 +404,7 @@ pub(super) fn load(
 ) -> Result<File> {
     let file=db.query_row(&format!("SELECT {COLUMNS},bytes FROM res_files WHERE id=? AND project=? AND length(bytes)<=? AND kind!='deleted'
         AND (private=0 OR producer IN (SELECT operation FROM res_actions WHERE run=? AND state='done'))"),
-        params![id,project,MAX_FILE_BYTES as i64,preview_run],|r|Ok(File{version:version(r)?,bytes:r.get(8)?}))
+        params![id,project,MAX_INPUT_BYTES as i64,preview_run],|r|Ok(File{version:version(r)?,bytes:r.get(9)?}))
         .optional()?.ok_or(Error::Missing)?;
     if digest(&file.bytes) != file.version.digest {
         return Err(Error::Content);
@@ -356,7 +413,11 @@ pub(super) fn load(
 }
 
 pub(super) fn unlocked(db: &Connection, project: &str, except: Option<&str>) -> Result<()> {
-    if db.prepare("SELECT 1 FROM res_actions WHERE project=? AND state IN ('sent','stopping','unknown') AND operation IS NOT ?")?
+    if db.prepare("SELECT 1 FROM res_actions a WHERE a.project=?1 AND a.state IN ('sent','stopping','unknown')
+        AND a.operation IS NOT ?2 AND NOT (a.tool='browser_capture' AND EXISTS (
+            SELECT 1 FROM res_actions b WHERE b.operation=?2 AND b.run=a.run AND b.project=a.project
+            AND b.tool='browser_capture' AND b.state='sent'
+        ))")?
         .exists(params![project,except])? {return Err(Error::Busy);}
     Ok(())
 }
@@ -371,6 +432,7 @@ pub(super) struct Destination {
 
 impl Destination {
     pub(super) fn check(&self, db: &Connection) -> Result<Option<FileVersion>> {
+        super::workspace::check_file(db, &self.project, &self.path)?;
         let old = head(db, &self.project, &self.path)?;
         if old.as_ref().map(|v| &v.id) != self.base.as_ref() {
             return Err(Error::Stale);
@@ -379,6 +441,49 @@ impl Destination {
             load(db, &self.project, &v.id, None)?;
         }
         Ok(old)
+    }
+
+    /// Extra products may create siblings in the approved folder only.
+    /// An occupied file or folder is skipped, never replaced.
+    pub(super) fn next_image(
+        &self,
+        db: &Connection,
+        number: &mut usize,
+        extension: &str,
+    ) -> Result<Self> {
+        if !matches!(extension, "png" | "jpg" | "jpeg" | "gif" | "webp") {
+            return Err(Error::Content);
+        }
+        let (parent, file) = self
+            .path
+            .rsplit_once('/')
+            .map_or(("", self.path.as_str()), |(_, file)| {
+                (&self.path[..self.path.len() - file.len()], file)
+            });
+        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+        loop {
+            *number = number.checked_add(1).ok_or(Error::Budget)?;
+            let suffix = format!("-{number}.{extension}");
+            let limit = (512 - parent.len())
+                .min(240)
+                .checked_sub(suffix.len())
+                .ok_or(Error::Budget)?;
+            let mut end = limit.min(stem.len());
+            while !stem.is_char_boundary(end) {
+                end -= 1;
+            }
+            let stem = &stem[..end];
+            let candidate = Self {
+                project: self.project.clone(),
+                path: format!("{parent}{stem}{suffix}"),
+                base: None,
+            };
+            match candidate.check(db) {
+                Ok(_) => return Ok(candidate),
+                Err(Error::Conflict | Error::Stale) => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub(super) fn save(
@@ -390,11 +495,20 @@ impl Destination {
         operation: Option<&str>,
         private: bool,
     ) -> Result<FileVersion> {
-        if bytes.len() > MAX_FILE_BYTES {
+        if bytes.len()
+            > if kind == "input" {
+                MAX_INPUT_BYTES
+            } else {
+                MAX_FILE_BYTES
+            }
+        {
             return Err(Error::Content);
         }
         unlocked(db, &self.project, operation)?;
         self.check(db)?;
+        if !private {
+            super::workspace::ensure_parents(db, &self.project, &self.path)?;
+        }
         let id = unique()?;
         // Preview names occupy a reserved, non-addressable namespace, not the destination.
         let path = if private {
@@ -411,6 +525,7 @@ impl Destination {
             digest: digest(bytes),
             size: bytes.len(),
             source: source.map(str::to_owned),
+            image: None,
         };
         db.execute("INSERT INTO res_files(id,project,path,revision,kind,sha256,bytes,producer,source,private) VALUES (?,?,?,?,?,?,?,?,?,?)",
             params![v.id,v.project,v.path,v.revision,v.kind,v.digest,bytes,operation,v.source,private])?;
@@ -431,6 +546,7 @@ impl Destination {
             digest: digest(&[]),
             size: 0,
             source: Some(old.id),
+            image: None,
         };
         db.execute("INSERT INTO res_files(id,project,path,revision,kind,sha256,bytes,producer,source,private) VALUES (?,?,?,?,?,?,X'',NULL,?,0)",
             params![v.id,v.project,v.path,v.revision,v.kind,v.digest,v.source])?;
@@ -443,12 +559,13 @@ impl Destination {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportTarget {
-    target: Target,
-    project: String,
-    revision: i64,
-    grant: i64,
-    name: String,
-    base: Option<String>,
+    pub(super) target: Target,
+    pub(super) project: String,
+    pub(super) revision: i64,
+    pub(super) grant: i64,
+    pub(super) name: String,
+    pub(super) base: Option<String>,
+    pub(super) directory: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -466,7 +583,8 @@ const WRITTEN: &str = "FROM res_actions a JOIN runs r ON r.id=a.run
     JOIN res_files f ON f.producer=a.operation AND f.project=a.project
     JOIN res_grants g ON g.item=f.project AND g.assistant=r.assistant
     JOIN res_items i ON i.id=f.project AND i.kind='project'
-    WHERE r.assistant=?1 AND r.id=?2 AND r.scope=0 AND a.state='done' AND a.receipt IS NOT NULL
+    WHERE r.assistant=?1 AND r.id=?2 AND (r.scope=0 OR EXISTS(SELECT 1 FROM ch_work_turns w WHERE w.run=r.id AND w.handoff IS NULL))
+    AND a.state='done' AND a.receipt IS NOT NULL
     AND a.tool IN ('file_write','file_edit') AND f.kind='text' AND f.private=0
     AND (i.owner IS NULL OR i.owner=r.assistant) AND g.access>0 AND g.after_run<r.id";
 
@@ -476,7 +594,7 @@ impl Resources<'_> {
         let db = &state.db;
         self.authorize(db, target)?;
         let mut query = db.prepare(&format!(
-            "SELECT f.id,f.project,f.path,f.revision,f.kind,f.sha256,length(f.bytes),f.source
+            "SELECT {COLUMNS_F}
              {WRITTEN} ORDER BY a.rowid"
         ))?;
         Ok(query
@@ -566,6 +684,7 @@ impl Resources<'_> {
             grant,
             name: name.into(),
             base: base.map(str::to_owned),
+            directory: super::workspace::parent_id(db, project, name)?,
         })
     }
 
@@ -576,6 +695,7 @@ impl Resources<'_> {
         let tx = state.db.transaction()?;
         if self.import_scope(&tx, &choice.target, &choice.project)?
             != (choice.revision, choice.grant)
+            || super::workspace::parent_id(&tx, &choice.project, &choice.name)? != choice.directory
         {
             return Err(Error::Stale);
         }

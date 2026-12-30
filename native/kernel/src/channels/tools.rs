@@ -14,10 +14,19 @@ const CANCEL: &str = "cancel_delegation_followups";
 pub struct ChannelTools<'a> {
     home: &'a Home,
     owner: &'a Credential,
+    work: Option<&'a dyn WorkHost>,
 }
 impl<'a> ChannelTools<'a> {
     pub fn new(home: &'a Home, owner: &'a Credential) -> Self {
-        Self { home, owner }
+        Self {
+            home,
+            owner,
+            work: None,
+        }
+    }
+    pub fn with_background(mut self, host: &'a dyn WorkHost) -> Self {
+        self.work = Some(host);
+        self
     }
     fn available(&self, db: &Connection, target: &Target, run: i64) -> Result<Vec<ToolSpec>> {
         Grant::owner(db, self.owner)?;
@@ -35,45 +44,11 @@ impl<'a> ChannelTools<'a> {
             return Ok(Vec::new());
         }
         if !scoped {
-            let peers = db
-                .prepare(
-                    "SELECT a.id,a.name FROM assistants a JOIN chat_selection s ON s.assistant=a.id
-                WHERE a.id<>? AND s.service IS NOT NULL ORDER BY a.id",
-                )?
-                .query_map([&target.assistant], |r| {
-                    Ok(json!({"const":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?}))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut specs = vec![spec(
-                STATUS,
-                "Look up your own delegation receipt. Returns status, a worker phase when admitted, and the text result when available.",
-                json!({"receipt":{"type":"integer"}}),
-                &["receipt"],
-            )];
-            if !peers.is_empty() {
-                specs.push(spec(SEND,"Ask another assistant to handle a self-contained instruction in its own journal. Returns a receipt and whether approval is pending. Set follow to request a new turn after the workers finish; the default is false.",
-                    json!({"target":{"oneOf":peers},"instruction":{"type":"string"},"follow":{"type":"boolean"}}),&["target","instruction"]));
-            }
-            live(db)?;
-            if db
-                .prepare(
-                    "SELECT 1 FROM ch_waiting w JOIN runs s ON s.id=w.source WHERE s.assistant=?",
-                )?
-                .exists([&target.assistant])?
-            {
-                specs.push(spec(CANCEL,"Cancel all your pending follow-up turns when the user no longer wants them. The other assistants keep working and their results stay on the receipts. Returns the number cancelled.",
-                    json!({}),&[]));
-            }
-            return Ok(specs);
+            return self.private_specs(db, target);
         }
         check_run(db, run)?;
-        Ok(match route(db, run)? {
-            Route::Group => vec![spec(
-                MENTION,
-                "Address your next public reply to group members whose response is needed. Use visible member IDs and a visible post ID. Returns recorded; publication and approval happen after the final reply.",
-                json!({"mentions":{"type":"array","items":{"type":"string"},"minItems":1,"uniqueItems":true},"replyTo":{"type":"integer"}}),
-                &["mentions", "replyTo"],
-            )],
+        match route(db, run)? {
+            Route::Group => Ok(group_specs()),
             Route::Task => {
                 let is_check:bool=db.query_row("SELECT p.is_check FROM ch_occurrences o JOIN ch_plans p ON p.id=o.plan WHERE o.run=?",[run],|r|r.get(0))?;
                 let props = if is_check {
@@ -82,7 +57,7 @@ impl<'a> ChannelTools<'a> {
                 } else {
                     json!({"outcome":{"enum":["completed","failed"]}})
                 };
-                vec![spec(
+                Ok(vec![spec(
                     REPORT,
                     if is_check {
                         "Record the observed check result before the final reply. Use clear for a confirmed absence and failed if verification was not possible. Returns recorded."
@@ -91,13 +66,76 @@ impl<'a> ChannelTools<'a> {
                     },
                     props,
                     &["outcome"],
-                )]
+                )])
             }
-            Route::Delegate | Route::Follow => Vec::new(),
-        })
+            Route::Delegate | Route::Follow | Route::Work => Ok(Vec::new()),
+        }
+    }
+    pub(crate) fn draft_specs(
+        &self,
+        target: &Target,
+        audience: crate::resources::Audience,
+    ) -> Result<Vec<ToolSpec>> {
+        use crate::resources::Audience;
+        let state = self.home.state()?;
+        Grant::owner(&state.db, self.owner)?;
+        self.home.check_target(&state.db, target)?;
+        match audience {
+            Audience::Private => self.private_specs(&state.db, target),
+            Audience::Group(_) => Ok(group_specs()),
+            Audience::Work(_) => Ok(Vec::new()),
+            _ => Err(Error::Invalid),
+        }
+    }
+    fn private_specs(&self, db: &Connection, target: &Target) -> Result<Vec<ToolSpec>> {
+        let peers = db
+            .prepare(
+                "SELECT a.id,a.name FROM assistants a JOIN chat_selection s ON s.assistant=a.id
+                WHERE a.id<>? AND s.service IS NOT NULL ORDER BY a.id",
+            )?
+            .query_map([&target.assistant], |r| {
+                Ok(json!({"const":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut specs = vec![spec(
+            STATUS,
+            "Look up your own delegation receipt. Returns status, a worker phase when admitted, and the text result when available.",
+            json!({"receipt":{"type":"integer"}}),
+            &["receipt"],
+        )];
+        if !peers.is_empty() {
+            specs.push(spec(SEND,"Ask another assistant to handle a self-contained instruction in its own journal. Returns a receipt and whether approval is pending. Set follow to request a new turn after the workers finish; the default is false.",
+                    json!({"target":{"oneOf":peers},"instruction":{"type":"string"},"follow":{"type":"boolean"}}),&["target","instruction"]));
+        }
+        live(db)?;
+        if db
+            .prepare("SELECT 1 FROM ch_waiting w JOIN runs s ON s.id=w.source WHERE s.assistant=?")?
+            .exists([&target.assistant])?
+        {
+            specs.push(spec(CANCEL,"Cancel all your pending follow-up turns when the user no longer wants them. The other assistants keep working and their results stay on the receipts. Returns the number cancelled.",
+                    json!({}),&[]));
+        }
+        if self.work.is_some() {
+            specs.extend(background_tools::specs());
+        }
+        Ok(specs)
     }
 }
-fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolSpec {
+
+fn group_specs() -> Vec<ToolSpec> {
+    vec![spec(
+        MENTION,
+        "Address your next public reply to group members whose response is needed. Use visible member IDs and a visible post ID. Returns recorded; publication and approval happen after the final reply.",
+        json!({"mentions":{"type":"array","items":{"type":"string"},"minItems":1,"uniqueItems":true},"replyTo":{"type":"integer"}}),
+        &["mentions", "replyTo"],
+    )]
+}
+pub(super) fn spec(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+) -> ToolSpec {
     ToolSpec {
         name: name.into(),
         description: description.into(),
@@ -222,7 +260,7 @@ impl Tools for ChannelTools<'_> {
                     assistant: request.target,
                 };
                 drop(state);
-                let card = self.home.delegate(
+                let mut card = self.home.delegate(
                     self.owner,
                     run,
                     &destination,
@@ -230,7 +268,22 @@ impl Tools for ChannelTools<'_> {
                     &request.instruction,
                     request.follow,
                 )?;
-                json!({"receipt":card.id,"pending":card.status==HandoffStatus::Pending})
+                // An interactive worker must not race past the owner's card.
+                // A correction offered here belongs after the tool receipt.
+                if let Some(host) = self.work {
+                    while card.status == HandoffStatus::Pending {
+                        if cancelled() {
+                            delegation::expire_pending(&self.home.state()?.db, card.id)?;
+                            return Err(Error::Stale);
+                        }
+                        std::thread::park_timeout(std::time::Duration::from_millis(80));
+                        card = self.home.handoff(self.owner, target, card.id)?;
+                    }
+                    if card.worker.is_some() {
+                        host.wake()?;
+                    }
+                }
+                json!({"receipt":card.id,"pending":card.status==HandoffStatus::Pending,"status":card.status})
             }
             STATUS => {
                 let query: Lookup = args(&call.arguments)?;
@@ -253,7 +306,13 @@ impl Tools for ChannelTools<'_> {
                 drop(state);
                 json!({"cancelled":self.home.cancel_followups(self.owner, target)?})
             }
-            _ => return Err(Error::Denied),
+            _ => {
+                let host = self.work.ok_or(Error::Denied)?;
+                let effect =
+                    background_tools::prepare(db, &target.assistant, run, operation, call)?;
+                drop(state);
+                effect.finish(self.home, host, &target.assistant, cancelled)?
+            }
         };
         Ok(ToolResult {
             receipt: operation.into(),
@@ -263,7 +322,7 @@ impl Tools for ChannelTools<'_> {
 
     /// A status lookup reads one receipt and changes nothing.
     fn concurrent(&self, call: &ToolCall) -> Option<&(dyn Tools + Sync)> {
-        (call.name == STATUS).then_some(self)
+        (call.name == STATUS || background_tools::reads(&call.name)).then_some(self)
     }
 
     fn delivers(&self, call: &ToolCall) -> bool {

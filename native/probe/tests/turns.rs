@@ -120,7 +120,11 @@ fn the_request_carries_identity_place_and_only_the_admitted_directory() -> Resul
     r.grant(&t, &shared.id, Access::Read)?;
     let mut profile = h.profile(&k, &t)?;
     profile.persona = "PERSONA_TEXT".into();
-    profile.user = "OWNER_FACT".into();
+    let owner = h.set_owner_profile(&k, 0, "OWNER_FACT")?;
+    assert!(matches!(
+        h.set_owner_profile(&k, 0, "stale"),
+        Err(Error::Stale)
+    ));
     let revision = h.set_profile(&k, &t, &profile)?;
     // A concurrent edit based on the old revision is refused.
     assert!(matches!(h.set_profile(&k, &t, &profile), Err(Error::Stale)));
@@ -156,7 +160,22 @@ fn the_request_carries_identity_place_and_only_the_admitted_directory() -> Resul
         assert!(!system.contains(absent), "{absent} leaked");
     }
     drop(late);
+    h.select_model(&k, &other, 0, "local", "b")?;
+    let second = admitted(h.submit(&k, &input(&other, "next"))?);
+    h.converse(second, &runtime)?;
+    let system = seen.take();
+    assert!(system.contains("OWNER_FACT"));
+    assert!(!system.contains("PERSONA_TEXT"));
+    assert!(!system.contains("喜欢的茶"));
     assert_eq!(h.profile(&k, &t)?.revision, revision);
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    assert_eq!(h.owner_profile(&k)?, owner);
+    h.set_owner_profile(&k, owner.revision, "")?;
+    assert!(matches!(
+        h.set_owner_profile(&k, 0, "stale"),
+        Err(Error::Stale)
+    ));
     Ok(())
 }
 
@@ -290,7 +309,25 @@ fn stale_policy_and_history_refuse_new_sends_and_service_retire_cancels_live_tur
 
     // Changing channel approval mode also bumps policy and refuses stale sends.
     let (policy_mode, _, history_mode) = h.chat_preconditions(&k, &t)?;
-    h.set_channel_mode(&k, &t, dalapp_kernel::channels::ApprovalMode::Automatic)?;
+    h.set_channel_mode(
+        &k,
+        &t,
+        policy_mode,
+        dalapp_kernel::channels::ApprovalMode::Automatic,
+    )?;
+    assert!(matches!(
+        h.set_channel_mode(
+            &k,
+            &t,
+            policy_mode,
+            dalapp_kernel::channels::ApprovalMode::Ask
+        ),
+        Err(Error::Stale)
+    ));
+    assert_eq!(
+        h.composer(&k, &t)?.mode,
+        dalapp_kernel::channels::ApprovalMode::Automatic
+    );
     assert!(matches!(
         h.submit_chat_checked(
             &k,

@@ -1,0 +1,206 @@
+//! Contracts: an uncertain paid turn must not be repeated on reopen;
+//! owner edits must survive stale undo; removing a checkpoint may only
+//! rewind its own lane. Use real SQLite, with a local stand-in for transport.
+use super::*;
+use crate::chat::{Delta, Preset, Service, ToolCall, Turn};
+use serde_json::json;
+
+enum Provider {
+    Unknown,
+    Create,
+    Edit,
+    Forbidden,
+}
+
+impl ChatModel for Provider {
+    fn generate(&self, op: &str, q: &Request, _: &mut dyn FnMut(Delta) -> bool) -> Result<Turn> {
+        assert_eq!(
+            q.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["memory_search", "memory_create", "memory_save"]
+        );
+        let call = match (self, q.messages.last()) {
+            (Self::Unknown | Self::Create, Some(Message::User(original))) => {
+                assert!(original.contains("#1") && original.contains("owner-record"));
+                assert!(!original.contains("later-record") && !original.contains("summary-only"));
+                Some((
+                    "memory_create",
+                    json!({"name":"preferences","body":if matches!(self, Self::Create) {"T1 [#2]"} else {"T1 [#1]"},"shared":true}),
+                ))
+            }
+            (Self::Create, Some(Message::Tool { value, .. }))
+                if value["error"] == "citation_required" =>
+            {
+                Some((
+                    "memory_create",
+                    json!({"name":"preferences","body":"T1 [#1]","shared":true}),
+                ))
+            }
+            (Self::Edit, Some(Message::User(original))) => {
+                assert!(
+                    original.contains("#2")
+                        && original.contains("later-record")
+                        && !original.contains("owner-record")
+                );
+                Some(("memory_search", json!({"query":"preferences"})))
+            }
+            (Self::Edit, Some(Message::Tool { value, .. })) if value["items"].is_array() => {
+                let entry = &value["items"][0];
+                Some((
+                    "memory_save",
+                    json!({"id":entry["id"],"revision":entry["revision"],
+                    "name":entry["name"],"body":"T2 [#2]"}),
+                ))
+            }
+            (Self::Unknown, _) => return Err(Error::Unconfirmed),
+            (Self::Forbidden, _) => Some(("memory_delete", json!({}))),
+            _ => None,
+        };
+        Ok(Turn {
+            text: "done".into(),
+            reasoning: None,
+            receipt: op.into(),
+            calls: call
+                .into_iter()
+                .map(|(name, arguments)| ToolCall {
+                    id: op.into(),
+                    name: name.into(),
+                    arguments,
+                })
+                .collect(),
+        })
+    }
+}
+
+#[test]
+fn only_committed_prefixes_survive_restart_and_undo_checks_versions() -> Result<()> {
+    let root = std::env::current_exe()?
+        .parent()
+        .ok_or(Error::Missing)?
+        .join(format!("dalapp-memory-{}", crate::unique()?));
+    let key = Credential::issue()?;
+    let h = Home::create(&root, &key)?;
+    let t = h.create_assistant(&key, "sample")?;
+    h.register_service(
+        &key,
+        &Service {
+            id: "local".into(),
+            revision: 1,
+            models: vec![Preset {
+                name: "sim".into(),
+                tools: true,
+                window: 16384,
+                reserve: 1024,
+                ..Preset::default()
+            }],
+        },
+    )?;
+    h.select_model(&key, &t, 0, "local", "sim")?;
+    {
+        let state = h.state()?;
+        let db = &state.db;
+        db.execute(
+            "INSERT INTO messages(assistant,content)
+            VALUES(?1,'owner-record'),(?1,'later-record')",
+            [&t.assistant],
+        )?;
+        db.execute(
+            "INSERT INTO chat_checkpoints(assistant,through_seq,summary)
+            VALUES(?1,1,'summary-only'),(?1,2,'')",
+            [&t.assistant],
+        )?;
+    }
+    let pending = |h: &Home| -> Result<_> {
+        h.memory_jobs(&key)?
+            .into_iter()
+            .next()
+            .ok_or(Error::Missing)
+    };
+    let run = |h: &Home, p: &Provider| -> Result<_> {
+        let job = pending(h)?;
+        let (service, revision) = h.memory_model(&key, &job)?;
+        h.consolidate(&key, &job, &service, revision, p, &|| false)
+    };
+    h.allow_writes(&key, &t, false)?;
+    assert!(h.memory_jobs(&key)?.is_empty());
+    h.allow_writes(&key, &t, true)?;
+    // A completed model request containing a forbidden tool did not
+    // write anything but may be billable. Reject, pause and require consent.
+    assert!(matches!(
+        run(&h, &Provider::Forbidden),
+        Err(Error::Unconfirmed)
+    ));
+    assert!(h.memory_jobs(&key)?.is_empty());
+    h.retry_memory(&key, &t, 1)?;
+    assert!(matches!(
+        run(&h, &Provider::Unknown),
+        Err(Error::Unconfirmed)
+    ));
+    drop(h);
+    let h = Home::open(&root, &key)?;
+    assert!(h.memory_jobs(&key)?.is_empty());
+    let changes = json!(h.memory_changes(&key, &t, None)?);
+    assert_eq!(changes["paused"], json!([1]));
+    assert_eq!(changes["entries"], json!([]));
+
+    h.retry_memory(&key, &t, 1)?;
+    assert_eq!(run(&h, &Provider::Create)?, 1);
+    let change = |h: &Home| -> Result<i64> {
+        let current = json!(h.memory_changes(&key, &t, None)?);
+        assert_eq!(current["counts"]["shared"], 1);
+        current["entries"][0]["id"].as_i64().ok_or(Error::Missing)
+    };
+    let creation = change(&h)?;
+    drop(h);
+    let h = Home::open(&root, &key)?;
+    assert_eq!(pending(&h)?.through, 2);
+    assert_eq!(run(&h, &Provider::Edit)?, 1);
+    let edit = change(&h)?;
+    let detail = json!(h.memory_change(&key, &t, edit)?);
+    assert_eq!(detail["from"], 2);
+    assert_eq!(detail["source"], "later-record");
+    assert_eq!(detail["before"], "T1 [#1]");
+    assert_eq!(detail["after"], "T2 [#2]");
+    assert!(matches!(
+        h.undo_memory(&key, &t, creation),
+        Err(Error::Stale)
+    ));
+    h.undo_memory(&key, &t, edit)?;
+    assert!(h.memory_jobs(&key)?.is_empty());
+    assert_eq!(
+        h.state()?
+            .db
+            .query_row("SELECT body FROM res_items WHERE kind='memory'", [], |r| {
+                r.get::<_, String>(0)
+            })?,
+        "T1 [#1]"
+    );
+    h.state()?
+        .db
+        .execute("DELETE FROM chat_checkpoints WHERE through_seq=2", [])?;
+    assert_eq!(
+        h.state()?
+            .db
+            .query_row("SELECT through_seq FROM chat_memory_progress", [], |r| r
+                .get::<_, i64>(0))?,
+        1
+    );
+    h.state()?.db.execute("DELETE FROM chat_checkpoints", [])?;
+    assert!(
+        !h.state()?
+            .db
+            .prepare("SELECT 1 FROM chat_memory_progress")?
+            .exists([])?
+    );
+    drop(h);
+    for name in [crate::home::DB, "writer.lock", "device.sqlite"] {
+        let path = root.join(name);
+        if path.try_exists()? {
+            std::fs::remove_file(path)?;
+        }
+    }
+    for name in [crate::archive::SOURCES, crate::archive::OBJECTS] {
+        std::fs::remove_dir(root.join(name))?;
+    }
+    std::fs::remove_dir(root)?;
+    Ok(())
+}

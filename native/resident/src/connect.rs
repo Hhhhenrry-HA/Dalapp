@@ -3,7 +3,8 @@
 //! installs it through `Ports::connect`. Endpoint and authentication rules
 //! follow the original `ProviderEndpoints` / `providerAuth`.
 use super::{Fault, Health, Ports, Protocol};
-use dalapp_adapters::discovery::{self, CursorParam};
+mod upstream;
+use dalapp_adapters::discovery::{self, CursorParam, is_version_segment};
 use dalapp_kernel::{
     Credential, Error, Home, Result,
     chat::{Preset, Service},
@@ -62,7 +63,7 @@ impl std::fmt::Debug for Connection {
 /// One POST as the platform must send it: no redirects, no retries.
 pub struct HttpRequest<'a> {
     pub url: &'a str,
-    pub headers: &'a [(&'static str, String)],
+    pub headers: &'a [(&'a str, String)],
     pub body: &'a [u8],
     pub proxy: Option<&'a str>,
     /// The worker's stop signal. Observe it while waiting for the first byte too.
@@ -81,6 +82,14 @@ pub enum Dispatch {
 pub type HttpBody = Box<dyn BufRead + Send>;
 pub trait Http: Send + Sync {
     fn post(&self, request: &HttpRequest<'_>) -> std::result::Result<(u16, HttpBody), Dispatch>;
+    /// A single initialize/list/call exchange can have its own ephemeral session.
+    fn mcp_post(
+        &self,
+        request: &HttpRequest<'_>,
+    ) -> std::result::Result<(u16, HttpBody, Option<String>), Dispatch> {
+        self.post(request)
+            .map(|(status, body)| (status, body, None))
+    }
     /// Optional GET transport used by model discovery and read-only lookups.
     fn get(&self, _request: &HttpRequest<'_>) -> std::result::Result<(u16, HttpBody), Dispatch> {
         Err(Dispatch::NotSent)
@@ -93,22 +102,17 @@ fn clean(value: &str) -> bool {
     !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// `/v1`, `/v1beta`, `/v2alpha1`... as a path segment.
-fn is_version_segment(segment: &str) -> bool {
-    let segment = segment.to_ascii_lowercase();
-    let Some(rest) = segment.strip_prefix('v') else {
-        return false;
-    };
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return false;
+pub(super) fn append_cursor(url: &mut String, cursor: Option<(CursorParam, &str)>) -> Result<()> {
+    if let Some((param, value)) = cursor {
+        if value.is_empty() || !clean(value) || value.contains(['&', '#', '?']) {
+            return Err(Error::Invalid);
+        }
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str(param.as_str());
+        url.push('=');
+        url.push_str(value);
     }
-    let tail = &rest[digits..];
-    let suffix = tail
-        .strip_prefix("alpha")
-        .or_else(|| tail.strip_prefix("beta"))
-        .unwrap_or(tail);
-    tail.is_empty() || (suffix.len() < tail.len() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    Ok(())
 }
 
 fn versioned(base: &str) -> bool {
@@ -251,15 +255,7 @@ impl Connection {
                 format!("{root}/models")
             }
         };
-        if let Some((param, value)) = cursor {
-            if value.is_empty() || !clean(value) || value.contains(['&', '#', '?']) {
-                return Err(Error::Invalid);
-            }
-            url.push('?');
-            url.push_str(param.as_str());
-            url.push('=');
-            url.push_str(value);
-        }
+        append_cursor(&mut url, cursor)?;
         Ok(url)
     }
 
@@ -357,7 +353,22 @@ pub struct Setting {
 
 impl Setting {
     pub fn prepare(self) -> Result<(Service, Connection)> {
-        let setting = self;
+        let mut setting = self;
+        // The editor submits the chosen output cap. Only the protocol adapter
+        // knows when a thinking request needs a larger effective allowance.
+        if matches!(setting.protocol, Protocol::Messages) {
+            use dalapp_adapters::rules::{self, AnthropicThinking, ReasoningMode};
+            for preset in &mut setting.models {
+                if preset.token_budget
+                    && preset.record.is_some()
+                    && let ReasoningMode::On(level) = rules::reasoning_mode(&preset.settings())
+                    && rules::anthropic_thinking(&preset.name) == AnthropicThinking::Manual
+                {
+                    preset.reserve =
+                        rules::anthropic_manual_limits(preset.max_output, level).0 as usize;
+                }
+            }
+        }
         let service = Service {
             id: setting.service,
             revision: setting.revision,
@@ -501,18 +512,27 @@ impl Ports {
         );
         let health = self.health();
         let id = service.clone();
-        self.cancellable_stream(&service, revision, protocol, None, move |upload, cancel| {
-            let url = connection.url(upload.model)?;
-            let headers = connection.headers();
-            let reply = http.post(&HttpRequest {
-                url: &url,
-                headers: &headers,
-                body: upload.body,
-                proxy: connection.proxy(),
-                cancel: &cancel,
-            });
-            classify(&health, &id, revision, reply)
-        })?;
+        let connection = Arc::new(connection);
+        self.measured_stream(
+            &service,
+            revision,
+            protocol,
+            None,
+            move |upload, cancel, info| {
+                let url = connection.url(upload.model)?;
+                let headers = connection.headers();
+                let reply = http.post(&HttpRequest {
+                    url: &url,
+                    headers: &headers,
+                    body: upload.body,
+                    proxy: connection.proxy(),
+                    cancel: &cancel,
+                });
+                let reply = reply
+                    .map(|(code, body)| (code, upstream::observe(info, &connection, code, body)));
+                classify(&health, &id, revision, reply)
+            },
+        )?;
         // All four built-in protocol adapters serialize Message::Image; gate actual
         // image dispatch on the selected Preset::vision capability + Vision grant.
         self.enable_preset_vision(&service);
@@ -552,13 +572,25 @@ pub fn discover_models(
     cancel: Arc<AtomicBool>,
 ) -> Result<Vec<String>> {
     connection.check()?;
-    let first_url = connection.models_url(None)?;
+    collect_models(connection, http, cancel, |cursor| {
+        connection.models_url(cursor)
+    })
+}
+
+/// Drawing profiles own their API paths, including a possible relay query.
+pub(super) fn collect_models(
+    connection: &Connection,
+    http: &dyn Http,
+    cancel: Arc<AtomicBool>,
+    address: impl Fn(Option<(CursorParam, &str)>) -> Result<String>,
+) -> Result<Vec<String>> {
+    let first_url = address(None)?;
     if !http.supports(&first_url) {
         return Err(Error::Missing);
     }
     let headers = connection.models_headers();
     discovery::collect(|cursor| {
-        let url = connection.models_url(cursor)?;
+        let url = address(cursor)?;
         let reply = http.get(&HttpRequest {
             url: &url,
             headers: &headers,
@@ -603,6 +635,59 @@ mod tests {
             credential: "k".into(),
             proxy: None,
             auth: Auth::Native,
+        }
+    }
+
+    #[test]
+    fn rejected_summary_and_stream_error_belong_to_their_own_dispatch() {
+        struct Relay(Mutex<Vec<(u16, &'static str)>>);
+        impl Http for Relay {
+            fn supports(&self, _: &str) -> bool {
+                true
+            }
+            fn post(&self, _: &HttpRequest<'_>) -> std::result::Result<(u16, HttpBody), Dispatch> {
+                let (status, body) = self.0.lock().unwrap().remove(0);
+                Ok((status, Box::new(std::io::Cursor::new(body.as_bytes()))))
+            }
+        }
+        let relay = Relay(Mutex::new(vec![
+            (
+                400,
+                r#"{"error":{"code":"bad_input","message":"missing reasoning_content"}}"#,
+            ),
+            (
+                200,
+                "data: {\"error\":{\"message\":\"invalid signature\"}}\n\n",
+            ),
+            (400, ""),
+        ]));
+        let mut ports = Ports::default();
+        ports
+            .connect(connection(Protocol::ChatCompletions, ""), Arc::new(relay))
+            .unwrap();
+        let binding = ports.registry.read().unwrap().models["s"].clone();
+        let model = (binding.open)(Arc::default());
+        let request = dalapp_kernel::chat::Request {
+            model: "deepseek-chat".into(),
+            messages: vec![dalapp_kernel::chat::Message::User("query".into())],
+            ..Default::default()
+        };
+        for (status, message) in [
+            (400, Some("reasoning_content")),
+            (200, Some("invalid signature")),
+            (400, None),
+        ] {
+            assert!(matches!(
+                model.generate("op", &request, &mut |_| true),
+                Err(Error::Invalid)
+            ));
+            assert_eq!(model.response_status(), Some(status));
+            let detail = model.response_error();
+            if let Some(expected) = message {
+                assert!(detail.unwrap().contains(expected));
+            } else {
+                assert!(detail.is_none());
+            }
         }
     }
 
@@ -763,7 +848,7 @@ mod tests {
 
     #[test]
     fn discover_models_paginates_and_supports_vertex_bearer_auth() {
-        type RecordedCall = (String, Vec<(&'static str, String)>);
+        type RecordedCall = (String, Vec<(String, String)>);
         struct Paged(Mutex<Vec<RecordedCall>>);
         impl Http for Paged {
             fn supports(&self, _: &str) -> bool {
@@ -773,10 +858,13 @@ mod tests {
                 Err(Dispatch::NotSent)
             }
             fn get(&self, req: &HttpRequest<'_>) -> std::result::Result<(u16, HttpBody), Dispatch> {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push((req.url.to_owned(), req.headers.to_vec()));
+                self.0.lock().unwrap().push((
+                    req.url.to_owned(),
+                    req.headers
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.clone()))
+                        .collect(),
+                ));
                 let body: &'static [u8] = if req.url.contains("after_id=c1") {
                     br#"{"data":[{"id":"c2"}],"has_more":false}"#
                 } else if req.url.contains("anthropic") {

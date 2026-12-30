@@ -1,12 +1,15 @@
 //! Owner-only in-process commands. Peers and browser sessions must never be
 //! allowed to submit this envelope directly. OS handles, clock and keys are not
 //! deserializable fields. Human messages are not part of this protocol.
-use super::{Core, Resident, pump};
+use super::{Core, Resident, approvals::Answer, pump};
 use dalapp_kernel::{
     Error, Phase, Result, Submission, Target, Ticket, Version,
     channels::{self, Schedule},
     chat,
-    resources::{Access, Audience, Kind, Reply},
+    resources::{
+        Access, Audience, Kind, MemoryBook, MemoryCursor, MemoryEdit, MemoryKey, Reply, SkillDraft,
+        SkillSource,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +21,12 @@ pub const PROTOCOL: u32 = 1;
 pub enum Code {
     Unsupported,
     Unavailable,
+    WebDns,
+    WebTls,
+    WebTimeout,
+    WebRedirect,
+    WebSocks,
+    WebHttp(u16),
     Locked,
     Denied,
     Invalid,
@@ -77,25 +86,191 @@ pub struct Envelope {
     pub home: Option<String>,
     pub intent: Intent,
 }
+impl Envelope {
+    // Escaped Markdown can occupy six JSON bytes per source byte. Other
+    // commands keep the existing 1 MiB wire budget.
+    pub const MAX_WIRE: usize = 6 * dalapp_kernel::resources::MAX_SKILL_BYTES + 65536;
+
+    pub fn decode(bytes: &[u8]) -> std::result::Result<Self, Code> {
+        if bytes.len() > Self::MAX_WIRE {
+            return Err(Code::Budget);
+        }
+        let request = serde_json::from_slice::<Self>(bytes);
+        if bytes.len() > 1 << 20
+            && !matches!(
+                &request,
+                Ok(Self {
+                    intent: Intent::ImportSkill { .. } | Intent::SaveSkill { .. },
+                    ..
+                })
+            )
+        {
+            return Err(Code::Budget);
+        }
+        request.map_err(|_| Code::Invalid)
+    }
+}
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Intent {
     Identify {},
+    PendingLocal {
+        address: String,
+        after: Option<i64>,
+    },
     Outbox {
         address: String,
         change: dalapp_kernel::outbox::Change,
     },
-    Agent {
+    PostLocal {
         target: Target,
-        address: String,
-        run: String,
-        event: dalapp_kernel::chat::agent::Action,
+        post: dalapp_kernel::outbox::Post,
     },
-    Jobs {
+    CompressionPreference {},
+    MaintenanceDue {},
+    MaintenanceWake {},
+    SetCompressionPreference {
+        seen: chat::CompactionChoice,
+        choice: chat::CompactionChoice,
+    },
+    WorkList {
         target: Target,
-        command: dalapp_kernel::jobs::Command,
+        before: Option<i64>,
+        limit: usize,
+    },
+    ContinueWork {
+        target: Target,
+        input: channels::WorkSubmission,
+    },
+    CompactWork {
+        target: Target,
+        input: channels::WorkCompression,
+    },
+    LookupWork {
+        target: Target,
+        id: i64,
+        request: String,
+    },
+    WorkPage {
+        target: Target,
+        id: i64,
+        before: Option<i64>,
+        limit: usize,
+    },
+    LocateWork {
+        target: Target,
+        id: i64,
+        seq: i64,
+        limit: usize,
+    },
+    LocatePost {
+        room: i64,
+        id: i64,
+        limit: usize,
+    },
+    SearchWork {
+        target: Target,
+        query: String,
+        before: Option<i64>,
+        limit: usize,
+    },
+    FindMessages {
+        scope: channels::JournalScope,
+        query: String,
+        after: Option<channels::JournalCursor>,
+        limit: usize,
+    },
+    JournalLocation {
+        seq: i64,
+    },
+    DeleteWork {
+        target: Target,
+        id: i64,
+        expected: i64,
     },
     Shutdown {},
+    Attachment {
+        target: Target,
+        thread: Option<i64>,
+        id: String,
+        offset: usize,
+    },
+    Inbox {},
+    PhoneControls {
+        edit: Option<(channels::PhoneControls, channels::PhoneControls)>,
+    },
+    PhoneWidget {
+        id: i32,
+        edit: Option<(String, channels::WidgetAction)>,
+    },
+    DeleteWidgets {
+        ids: Vec<i32>,
+    },
+    PhoneSignals {
+        foreground: bool,
+    },
+    QuickQuestion {
+        target: Target,
+        request: String,
+        text: String,
+        system: bool,
+    },
+    QuickAnswer {
+        target: Target,
+        request: String,
+        run: i64,
+    },
+    AcceptShare {
+        address: String,
+        text: String,
+        files: Vec<Value>,
+    },
+    DiscardShare {
+        files: Vec<String>,
+    },
+    PhoneReply {
+        notice: channels::Notice,
+        text: String,
+    },
+    ReplyDraft {
+        address: String,
+        run: Option<i64>,
+        accept: Option<bool>,
+    },
+    Diagnostics {},
+    ContextReading {
+        target: Target,
+        thread: Option<i64>,
+        draft: dalapp_kernel::inbox::Draft,
+        base: Option<dalapp_kernel::chat::Reading>,
+    },
+    ClearDiagnostics {},
+    ReplySettings {},
+    SetReplySettings {
+        revision: i64,
+        enabled: bool,
+        requirements: Option<String>,
+    },
+    InspectAttachment {
+        id: String,
+        name: String,
+        mime: String,
+        #[serde(default)]
+        shared: bool,
+    },
+    DeleteContact {
+        target: Target,
+        name: String,
+        history: i64,
+    },
+    Draft {
+        address: String,
+        edit: Option<dalapp_kernel::inbox::Draft>,
+    },
+    Display {
+        address: String,
+        change: dalapp_kernel::inbox::Change,
+    },
     Contacts {
         after: Option<String>,
         limit: usize,
@@ -107,6 +282,9 @@ pub enum Intent {
         target: Target,
     },
     ProviderCatalog {},
+    SuggestModels {
+        ids: Vec<String>,
+    },
     ChooseEffort {
         target: Target,
         expected: i64,
@@ -139,14 +317,35 @@ pub enum Intent {
         policy: i64,
         /// History epoch seen in the composer; stale fails closed.
         history: i64,
+        compaction: Option<chat::CompactionChoice>,
     },
-    PreviewCompression {
+    OfferInput {
         target: Target,
-        keep: usize,
+        run: i64,
+        token: String,
+        input: chat::Input,
     },
-    ApplyCompression {
-        plan: chat::Compression,
-        summary: String,
+    CompactPrivate {
+        target: Target,
+        request: String,
+        seen: chat::Seen,
+    },
+    Appearance {},
+    DisplaySettings {},
+    SetDisplaySettings {
+        value: dalapp_kernel::Display,
+    },
+    SetNickname {
+        name: String,
+    },
+    SetAvatar {
+        address: String,
+        staged: Option<String>,
+    },
+    OwnerProfile {},
+    SetOwnerProfile {
+        revision: i64,
+        body: String,
     },
     Profile {
         target: Target,
@@ -169,6 +368,18 @@ pub enum Intent {
         target: Target,
         origin: i64,
     },
+    Timeline {
+        target: Target,
+        search: Option<String>,
+        after: Option<chat::Cursor>,
+        limit: usize,
+    },
+    LocateTurn {
+        target: Target,
+        seq: i64,
+        revision: i64,
+        limit: usize,
+    },
     History {
         target: Target,
         search: Option<String>,
@@ -177,6 +388,11 @@ pub enum Intent {
     },
     LatestPrivate {
         target: Target,
+    },
+    TurnProgress {
+        target: Target,
+        run: i64,
+        thread: Option<i64>,
     },
     Run {
         target: Target,
@@ -202,14 +418,16 @@ pub enum Intent {
         request: String,
         edit: Option<String>,
     },
-    Versions {
-        target: Target,
-        root: i64,
-    },
-    Activate {
+    PrepareReplacement {
         target: Target,
         expected: i64,
-        version: i64,
+        request: String,
+        edit: Option<String>,
+        seen: chat::Seen,
+    },
+    StartPrepared {
+        target: Target,
+        run: i64,
     },
     Resume {
         target: Target,
@@ -219,6 +437,14 @@ pub enum Intent {
     Forget {
         target: Target,
         root: i64,
+    },
+    NewTopic {
+        target: Target,
+        revision: i64,
+    },
+    ClearPrivate {
+        target: Target,
+        revision: i64,
     },
     Pin {
         target: Target,
@@ -232,6 +458,11 @@ pub enum Intent {
         run: i64,
         operation: String,
     },
+    ApproveChange {
+        target: Target,
+        run: i64,
+        operation: String,
+    },
     ApprovePrivateReply {
         target: Target,
         run: i64,
@@ -241,6 +472,13 @@ pub enum Intent {
         target: Target,
         run: i64,
         operation: String,
+        parts_sha256: String,
+    },
+    ApproveScopedParts {
+        target: Target,
+        run: i64,
+        operation: String,
+        audience: Audience,
         parts_sha256: String,
     },
     ApproveWrite {
@@ -315,6 +553,36 @@ pub enum Intent {
         notice: channels::Notice,
         text: String,
     },
+    TaskOptions {},
+    TaskSignals {
+        foreground: bool,
+    },
+    ShownTaskAlerts {
+        foreground: bool,
+        shown: Vec<channels::TaskAlert>,
+    },
+    TaskEntry {
+        link: channels::TaskLink,
+    },
+    TaskTranscript {
+        run: i64,
+    },
+    SavePlan {
+        edit: channels::PlanEdit,
+    },
+    Calendars {
+        after: Option<i64>,
+        limit: usize,
+    },
+    TaskEntries {
+        active: bool,
+        before: Option<channels::BeforeTask>,
+        limit: usize,
+    },
+    ChangeTimer {
+        stamp: channels::PlanStamp,
+        change: channels::ClockChange,
+    },
     Schedule {
         target: Target,
         spec: Schedule,
@@ -382,8 +650,38 @@ pub enum Intent {
     },
     CreateGroup {
         title: String,
+        announcement: Option<String>,
         members: Vec<Target>,
         moderated: bool,
+    },
+    SendGroup {
+        room: i64,
+        revision: i64,
+        input: channels::GroupInput,
+    },
+    GroupAttachment {
+        room: i64,
+        post: i64,
+        id: String,
+        offset: i64,
+    },
+    GroupUsage {
+        room: i64,
+        revision: i64,
+        #[serde(default)]
+        details: bool,
+        #[serde(default)]
+        draft: channels::GroupMeterDraft,
+    },
+    CompactGroup {
+        room: i64,
+        revision: i64,
+        target: Target,
+        request: String,
+        seen: channels::GroupStamp,
+    },
+    GroupActivity {
+        room: i64,
     },
     Post {
         room: i64,
@@ -394,6 +692,9 @@ pub enum Intent {
     },
     Posts {
         room: i64,
+        search: Option<String>,
+        before: Option<i64>,
+        limit: Option<usize>,
     },
     Mention {
         room: i64,
@@ -414,6 +715,7 @@ pub enum Intent {
         room: i64,
         revision: i64,
         title: String,
+        announcement: Option<String>,
         members: Vec<Target>,
         moderated: bool,
     },
@@ -423,6 +725,10 @@ pub enum Intent {
         member: Target,
     },
     StopGroup {
+        room: i64,
+        revision: i64,
+    },
+    ClearGroup {
         room: i64,
         revision: i64,
     },
@@ -436,6 +742,10 @@ pub enum Intent {
         run: i64,
     },
     Handoffs {
+        target: Target,
+        source: i64,
+    },
+    DelegationPanel {
         target: Target,
         source: i64,
     },
@@ -456,6 +766,7 @@ pub enum Intent {
     },
     SetChannelMode {
         target: Target,
+        policy: i64,
         mode: channels::ApprovalMode,
     },
     Project {
@@ -468,6 +779,13 @@ pub enum Intent {
     },
     ProjectPermissions {
         target: Target,
+    },
+    SystemDocuments {
+        operation: dalapp_kernel::resources::DocumentAction,
+    },
+    Workspace {
+        space: dalapp_kernel::resources::Workspace,
+        operation: dalapp_kernel::resources::WorkspaceAction,
     },
     SetProjectAccess {
         target: Target,
@@ -514,10 +832,69 @@ pub enum Intent {
         project: String,
         name: String,
     },
+    Skills {
+        target: Option<Target>,
+        thread: Option<i64>,
+    },
+    Skill {
+        source: SkillSource,
+    },
+    SkillIdentifier {
+        name: String,
+        custom: Option<String>,
+    },
+    ImportSkill {
+        filename: String,
+        markdown: String,
+    },
+    SaveSkill {
+        source: Option<SkillSource>,
+        draft: SkillDraft,
+    },
+    EnableSkill {
+        source: SkillSource,
+        enabled: bool,
+    },
+    DeleteSkill {
+        source: SkillSource,
+    },
+    Memories {
+        book: MemoryBook,
+        query: String,
+        after: Option<MemoryCursor>,
+    },
+    Memory {
+        book: MemoryBook,
+        key: MemoryKey,
+    },
+    SaveMemory {
+        book: MemoryBook,
+        edit: MemoryEdit,
+    },
+    DeleteMemory {
+        book: MemoryBook,
+        key: MemoryKey,
+    },
     Remember {
         target: Target,
         name: String,
         body: String,
+    },
+    MemoryChanges {
+        target: Target,
+        before: Option<i64>,
+    },
+    MemoryChange {
+        target: Target,
+        id: i64,
+    },
+    UndoMemory {
+        target: Target,
+        id: i64,
+    },
+    RetryMemory {
+        target: Target,
+        through: i64,
     },
     Recall {
         target: Target,
@@ -591,14 +968,27 @@ pub enum Intent {
         offset: usize,
     },
 }
+impl Intent {
+    /// Calls that may wait for an idle summary must not hold a host-wide lock.
+    pub fn admission_target(&self) -> Option<&Target> {
+        match self {
+            Self::PostLocal { target, post } if post.private() => Some(target),
+            Self::Send { target, .. } | Self::QuickQuestion { target, .. } => Some(target),
+            // Android's PhoneReply broadcast has a hard deadline and keeps
+            // an unaccepted busy reply for manual recovery.
+            Self::ReplyToNotice { notice, .. } => match &notice.kind {
+                channels::NoticeKind::Answer { target, .. } => Some(target),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
 impl Resident {
     pub fn exchange(&self, bytes: &[u8]) -> Vec<u8> {
-        if bytes.len() > 1 << 20 {
-            return Response::Error(Code::Budget).encode();
-        }
-        match serde_json::from_slice::<Envelope>(bytes) {
+        match Envelope::decode(bytes) {
             Ok(request) => self.accept(request),
-            Err(_) => Response::Error(Code::Invalid),
+            Err(code) => Response::Error(code),
         }
         .encode()
     }
@@ -617,6 +1007,19 @@ impl Resident {
                 Err(e) => Response::Error(e.into()),
             };
         }
+        let _sending = match request
+            .intent
+            .admission_target()
+            .map(|t| {
+                self.core
+                    .maintenance
+                    .sending(&t.assistant, &self.core.closing)
+            })
+            .transpose()
+        {
+            Ok(guard) => guard,
+            Err(error) => return Response::Error(error.into()),
+        };
         let Ok(_guard) = self.core.gate.read() else {
             return Response::Error(Code::Storage);
         };
@@ -633,6 +1036,36 @@ fn output(value: impl Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(|_| Error::Content)
 }
 impl Core {
+    fn resume_step(&self, target: &Target, run: i64, phase: Phase) -> Result<Option<String>> {
+        if phase != Phase::Failed {
+            return Ok(None);
+        }
+        match self.selected(target) {
+            Ok(_) => self.home.resume_step(&self.owner, target, run),
+            Err(Error::Missing) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn progress(
+        &self,
+        target: &Target,
+        run: i64,
+        phase: Phase,
+    ) -> Result<(Value, Option<String>, Option<String>)> {
+        if phase != Phase::Requesting {
+            return Ok((Value::Null, None, None));
+        }
+        let review = self.inbox.operation(target, run)?;
+        let live = self.live.lock().map_err(|_| Error::Poisoned)?;
+        let entry = live.get(&run);
+        Ok((
+            output(entry)?,
+            entry.and_then(|l| l.thought().map(str::to_owned)),
+            review,
+        ))
+    }
+
     /// The window acts on the revision it showed, never on a newer plan.
     fn plan_at(&self, id: i64, revision: i64) -> Result<channels::Plan> {
         let plan = self.home.plan(&self.owner, id)?;
@@ -649,6 +1082,27 @@ impl Core {
         }
         Ok(group)
     }
+    fn task_page(&self, page: channels::TaskPage, active: bool) -> Result<Value> {
+        let (h, k) = (&self.home, &self.owner);
+        let mut result = output(&page)?;
+        if active {
+            let tools = self.inbox.pending()?;
+            let views = h.channel_approvals(k)?;
+            for (index, item) in page.entries.iter().enumerate() {
+                let Some(run) = item.run else { continue };
+                let row = &mut result["entries"][index];
+                row["review"] = output(views.iter().find(|v| v.ticket.run == run))?;
+                row["tool"] = output(tools.iter().find(|v| v["run"] == run))?;
+                if matches!(
+                    item.status,
+                    channels::EntryStatus::Agent(channels::TaskOutcome::Unknown)
+                ) {
+                    row["receipt"] = output(h.pending_receipt(k, run, Some(&item.instruction))?)?;
+                }
+            }
+        }
+        Ok(result)
+    }
     fn handle(&self, intent: Intent) -> Result<Value> {
         use Intent::*;
         let (h, k) = (&self.home, &self.owner);
@@ -657,14 +1111,176 @@ impl Core {
         let result = match intent {
             Identify {} => return Ok(json!({"home":self.id,"protocol":PROTOCOL})),
             Shutdown {} => return Err(Error::Denied),
+            PendingLocal { address, after } => return output(h.pending_local(k, &address, after)?),
             Outbox { address, change } => return output(h.outbox(k, &address, change)?),
-            Agent {
+            PostLocal { target, post } => {
+                use dalapp_kernel::outbox::Posting;
+                match h.post_local(k, &target, post, &self.models()?.installed())? {
+                    Posting::Admitted(run) => json!({"run":run}),
+                    Posting::Undelivered(error) => return Ok(json!({"failed":Code::from(error)})),
+                }
+            }
+            CompressionPreference {} => return output(h.compression_preference(k)?),
+            MaintenanceDue {} => return output(self.maintenance_due()?),
+            MaintenanceWake {} => {
+                self.signal()?;
+                let due = self.maintenance_due()?;
+                let now = pump::now()?;
+                return output(due.is_some_and(|due| due <= now));
+            }
+            SetCompressionPreference { seen, choice } => {
+                h.set_compression_preference(k, &seen, &choice)?;
+                Value::Null
+            }
+            JournalLocation { seq } => return output(h.journal_location(k, seq)?),
+            WorkList {
                 target,
+                before,
+                limit,
+            } => return output(h.work_list(k, &target, before, limit)?),
+            ContinueWork { target, input } => {
+                output(h.continue_work(k, &target, &input, &self.models()?.installed())?)?
+            }
+            CompactWork { target, input } => {
+                output(h.compact_work(k, &target, &input, &self.models()?.installed())?)?
+            }
+            LookupWork {
+                target,
+                id,
+                request,
+            } => {
+                return output(h.lookup_work(k, &target, id, &request)?);
+            }
+            WorkPage {
+                target,
+                id,
+                before,
+                limit,
+            } => return output(h.work_page(k, &target, id, before, limit)?),
+            LocateWork {
+                target,
+                id,
+                seq,
+                limit,
+            } => return output(h.locate_work(k, &target, id, seq, limit)?),
+            LocatePost { room, id, limit } => return output(h.locate_post(k, room, id, limit)?),
+            SearchWork {
+                target,
+                query,
+                before,
+                limit,
+            } => return output(h.search_work(k, &target, &query, before, limit)?),
+            FindMessages {
+                scope,
+                query,
+                after,
+                limit,
+            } => return output(h.find_messages(k, &scope, &query, after, limit)?),
+            DeleteWork {
+                target,
+                id,
+                expected,
+            } => {
+                h.delete_work(k, &target, id, expected)?;
+                Value::Null
+            }
+            Draft { address, edit } => return output(h.draft(k, &address, edit)?),
+            Attachment {
+                target,
+                thread,
+                id,
+                offset,
+            } => return output(h.attachment(k, &target, thread, &id, offset)?),
+            DeleteContact {
+                target,
+                name,
+                history,
+            } => json!({"documents_revoked":h.delete_contact(k, &target, &name, history)?}),
+            InspectAttachment {
+                id,
+                name,
+                mime,
+                shared,
+            } => {
+                return output(h.inspect_input(k, id, name, mime, shared)?);
+            }
+            Diagnostics {} => return h.diagnostics(k),
+            ContextReading {
+                target,
+                thread,
+                draft,
+                base,
+            } => {
+                return output(h.context_reading(
+                    k,
+                    &target,
+                    thread,
+                    draft,
+                    base,
+                    &self.context_meter(),
+                )?);
+            }
+            ClearDiagnostics {} => output(h.clear_diagnostics(k)?)?,
+            ReplySettings {} => return h.reply_settings(k),
+            SetReplySettings {
+                revision,
+                enabled,
+                requirements,
+            } => return h.set_reply_settings(k, revision, enabled, requirements.as_deref()),
+            PhoneControls { edit } => return output(h.phone_controls(k, edit)?),
+            PhoneWidget { id, edit } => return h.widget(k, id, edit),
+            DeleteWidgets { ids } => return output(h.delete_widgets(k, &ids)?),
+            PhoneSignals { foreground } => return h.phone_signals(k, foreground),
+            QuickQuestion {
+                target,
+                request,
+                text,
+                system,
+            } => output(h.quick_question(
+                k,
+                &Submission {
+                    target,
+                    request,
+                    text,
+                    base: None,
+                },
+                system,
+                &self.models()?.installed(),
+            )?)?,
+            QuickAnswer {
+                target,
+                request,
+                run,
+            } => return h.quick_answer(k, &target, run, &request),
+            AcceptShare {
+                address,
+                text,
+                files,
+            } => return h.accept_share(k, &address, text, files),
+            DiscardShare { files } => return output(h.discard_share(k, files)?),
+            PhoneReply { notice, text } => {
+                h.phone_reply(k, &notice, text, &self.models()?.installed())?
+            }
+            ReplyDraft {
                 address,
                 run,
-                event,
-            } => return h.agent(k, &target, &address, &run, event),
-            Jobs { target, command } => return h.jobs(k, &target, command),
+                accept,
+            } => return h.reply_draft(k, &address, run, accept),
+            Inbox {} => {
+                let mut entries = h.inbox(k)?;
+                for item in &mut entries {
+                    if let Some(run) = item.run {
+                        let target = Target {
+                            home: self.id.clone(),
+                            assistant: item.address.clone(),
+                        };
+                        item.attention |= self.inbox.operation(&target, run)?.is_some();
+                        item.hidden &= !item.attention;
+                    }
+                }
+                return output(entries);
+            }
+            Display { address, change } => return output(h.display(k, &address, change)?),
             Contacts { after, limit } => {
                 #[derive(Serialize)]
                 struct Row {
@@ -701,6 +1317,13 @@ impl Core {
                 effort,
             } => return output(h.select_effort(k, &target, expected, effort)?),
             ProviderCatalog {} => return Ok(json!({"services":h.services(k)?})),
+            SuggestModels { ids } => {
+                return output(
+                    ids.iter()
+                        .map(|id| dalapp_adapters::rules::suggest(id))
+                        .collect::<Vec<_>>(),
+                );
+            }
             ChoosePreset {
                 target,
                 expected,
@@ -721,8 +1344,7 @@ impl Core {
                 return Ok(json!({"revision":revision,"definition":entry}));
             }
             Models { target } => {
-                let (revision, selected) = h.model_selection(k, &target)?;
-                let (policy, writable, history_epoch) = h.chat_preconditions(k, &target)?;
+                let mut view = output(h.composer(k, &target)?)?;
                 // Registered revisions with a known problem, with the owner's next
                 // step. Only usable ones (possibly temporarily unreachable) are offered.
                 let all = h.services(k)?;
@@ -739,10 +1361,9 @@ impl Core {
                     .into_iter()
                     .filter(|s| models.usable(&s.id, s.revision))
                     .collect();
-                return Ok(
-                    json!({"revision":revision,"selected":selected,"available":services,
-                    "faults":faults,"policy":policy,"writable":writable,"history_epoch":history_epoch}),
-                );
+                view["available"] = output(services)?;
+                view["faults"] = Value::Array(faults);
+                return Ok(view);
             }
             Choose {
                 target,
@@ -760,6 +1381,17 @@ impl Core {
                 }
                 output(h.select_model(k, &target, expected, &service, &model)?)?
             }
+            Appearance {} => return output(h.appearance(k)?),
+            DisplaySettings {} => return output(h.display_settings(k)?),
+            SetDisplaySettings { value } => return output(h.set_display_settings(k, value)?),
+            SetNickname { name } => return output(h.set_nickname(k, &name)?),
+            SetAvatar { address, staged } => {
+                return output(h.set_avatar(k, &address, staged.as_deref())?);
+            }
+            OwnerProfile {} => return output(h.owner_profile(k)?),
+            SetOwnerProfile { revision, body } => {
+                return output(h.set_owner_profile(k, revision, &body)?);
+            }
             Profile { target } => output(h.profile(k, &target)?)?,
             SetProfile { target, profile } => output(h.set_profile(k, &target, &profile)?)?,
             Send {
@@ -770,7 +1402,8 @@ impl Core {
                 selection,
                 policy,
                 history,
-            } => output(h.submit_chat_checked(
+                compaction,
+            } => output(h.submit_conversation(
                 k,
                 &Submission {
                     target,
@@ -779,17 +1412,36 @@ impl Core {
                     base,
                 },
                 &self.models()?.installed(),
-                selection,
-                policy,
-                history,
+                chat::Seen {
+                    selection,
+                    policy,
+                    history,
+                    compaction: match compaction {
+                        Some(choice) => Some(choice),
+                        None => Some(h.compression_preference(k)?),
+                    },
+                },
             )?)?,
-            PreviewCompression { target, keep } => {
-                return output(h.compression_preview(k, &target, keep)?);
-            }
-            ApplyCompression { plan, summary } => {
-                h.apply_compression(k, &plan, &summary)?;
+            OfferInput {
+                target,
+                run,
+                token,
+                input,
+            } => {
+                h.offer_input(k, &target, run, &token, input)?;
                 return Ok(Value::Null);
             }
+            CompactPrivate {
+                target,
+                request,
+                seen,
+            } => output(h.compact_private(
+                k,
+                &target,
+                &request,
+                &seen,
+                &self.models()?.installed(),
+            )?)?,
             Lookup {
                 target,
                 origin,
@@ -804,6 +1456,26 @@ impl Core {
                 h.revoke_forwarder(k, &target, origin)?;
                 return Ok(Value::Null);
             }
+            Timeline {
+                target,
+                search,
+                after,
+                limit,
+            } => {
+                return output(h.timeline(
+                    k,
+                    &target,
+                    search.as_deref().unwrap_or(""),
+                    after.as_ref(),
+                    limit,
+                )?);
+            }
+            LocateTurn {
+                target,
+                seq,
+                revision,
+                limit,
+            } => return output(h.locate_turn(k, &target, seq, revision, limit)?),
             History {
                 target,
                 search,
@@ -818,37 +1490,38 @@ impl Core {
                     limit,
                 )?);
             }
-            Run { target, run } => {
-                h.check_run_target(k, run, &target)?;
-                let status = h.status(k, run)?;
-                let (progress, thought) = if status.phase == Phase::Requesting {
-                    let live = self.live.lock().map_err(|_| Error::Poisoned)?;
-                    let entry = live.get(&run);
-                    (
-                        output(entry)?,
-                        entry.and_then(|l| l.thought().map(str::to_owned)),
-                    )
-                } else {
-                    (Value::Null, None)
-                };
-                let review = if status.phase == Phase::Requesting {
-                    self.inbox.operation(&target, run)?
+            TurnProgress {
+                target,
+                run,
+                thread,
+            } => {
+                let turn = h.turn_progress(k, &target, run, thread)?;
+                let (progress, thought, review) = self.progress(&target, run, turn.phase)?;
+                let resume_step = if thread.is_none() {
+                    self.resume_step(&target, run, turn.phase)?
                 } else {
                     None
                 };
-                let resume_step = if status.phase == Phase::Failed {
-                    match self.selected(&target) {
-                        Ok(_) => h.resume_step(k, &target, run)?,
-                        Err(Error::Missing) => None,
-                        Err(error) => return Err(error),
-                    }
+                let receipt = if turn.phase == Phase::Unconfirmed {
+                    h.pending_receipt(k, run, None)?
                 } else {
                     None
                 };
                 return Ok(
+                    json!({"turn":turn,"progress":progress,"thought":thought,"review":review,
+                    "resume_step":resume_step,"receipt":receipt}),
+                );
+            }
+            Run { target, run } => {
+                h.check_run_target(k, run, &target)?;
+                let status = h.status(k, run)?;
+                let (progress, thought, review) = self.progress(&target, run, status.phase)?;
+                let resume_step = self.resume_step(&target, run, status.phase)?;
+                return Ok(
                     json!({"run":run,"phase":status.phase,"origin":status.origin,"forwarded":status.forwarded,"question":status.question,
                     "delivery":status.delivery,"over_budget":status.over_budget,"service":status.service,"model":status.model,"usage":status.usage,
-                    "progress":progress,"thought":thought,"operations":h.operations(k,run)?,"review":review,"resume_step":resume_step}),
+                    "progress":progress,"thought":thought,"operations":h.operations(k,run)?,"review":review,"resume_step":resume_step,
+                    "input_token":h.input_token(k,&target,run)?}),
                 );
             }
             CheckPrivateStep { target, run, step } => {
@@ -884,13 +1557,25 @@ impl Core {
                 self.selected(&target)?;
                 output(h.replace_question(k, &target, expected, &request, edit.as_deref())?)?
             }
-            Versions { target, root } => return output(h.answer_versions(k, &target, root)?),
-            Activate {
+            PrepareReplacement {
                 target,
                 expected,
-                version,
+                request,
+                edit,
+                seen,
             } => {
-                h.choose_answer(k, &target, expected, version)?;
+                return output(h.prepare_replacement(
+                    k,
+                    &target,
+                    expected,
+                    &request,
+                    edit.as_deref(),
+                    &seen,
+                )?);
+            }
+            StartPrepared { target, run } => {
+                self.selected(&target)?;
+                h.start_prepared(k, &target, run)?;
                 Value::Null
             }
             Resume { target, run, step } => {
@@ -900,6 +1585,14 @@ impl Core {
             }
             Forget { target, root } => {
                 h.forget_question(k, &target, root)?;
+                Value::Null
+            }
+            NewTopic { target, revision } => {
+                h.new_topic(k, &target, revision)?;
+                Value::Null
+            }
+            ClearPrivate { target, revision } => {
+                h.clear_private(k, &target, revision)?;
                 Value::Null
             }
             Pin {
@@ -927,14 +1620,49 @@ impl Core {
                 let file = resources.inspect_write(&view)?;
                 let large_write = resources.inspect_large_write(&view)?;
                 let reply = resources.inspect_private_reply(&view)?;
-                let private_media = resources.inspect_private_media(&view)?;
+                let media = resources.inspect_media(&view)?;
+                let approval = if view.owner_change() {
+                    json!({"action":"approve_change"})
+                } else if file.is_some() {
+                    json!({"action":"approve_write"})
+                } else if reply.is_some() {
+                    json!({"action":"approve_private_reply"})
+                } else if let Some(large) = &large_write {
+                    json!({"action":"approve_large_write","after_sha256":large["after_sha256"],"previous_id":large["previous"]["id"]})
+                } else if let Some(media) = &media {
+                    match view.audience.ok_or(Error::Stale)? {
+                        Audience::Private => {
+                            json!({"action":"approve_private_media","parts_sha256":media["parts_sha256"]})
+                        }
+                        audience => {
+                            json!({"action":"approve_scoped_parts","audience":audience,"parts_sha256":media["parts_sha256"]})
+                        }
+                    }
+                } else if view.needs_content() {
+                    Value::Null
+                } else {
+                    json!({"action":"review","approve":true})
+                };
                 let summary = resources.inspect_summary(&view)?;
                 let source = h.status(k, run)?;
                 return Ok(
-                    json!({"target":view.target,"run":view.run,"operation":view.operation,"file":file,
-                        "large_write":large_write,"reply":reply,"private_media":private_media,
-                        "summary":summary,"forwarded_question":source.forwarded.then_some(source.question)}),
+                    json!({"target":view.target,"run":view.run,"operation":view.operation,"call":view.call,"file":file,
+                        "large_write":large_write,"reply":reply,"private_media":media.as_ref().filter(|_|view.private),
+                        "scoped_parts":media.as_ref().filter(|_|!view.private),
+                        "approval":approval,"summary":summary,"forwarded_question":source.forwarded.then_some(source.question)}),
                 );
+            }
+            ApproveChange {
+                target,
+                run,
+                operation,
+            } => {
+                h.check_run_target(k, run, &target)?;
+                let view = self.inbox.inspect(&target, run, &operation)?;
+                self.resources().inspect_summary(&view)?;
+                self.inbox
+                    .decide(&target, run, &operation, Answer::AcceptChange)?;
+                Value::Null
             }
             ApprovePrivateReply {
                 target,
@@ -945,7 +1673,7 @@ impl Core {
                 self.resources()
                     .inspect_private_reply(&view)?
                     .ok_or(Error::Stale)?;
-                self.inbox.decide(&target, run, &operation, true)?;
+                self.inbox.decide(&target, run, &operation, Answer::Allow)?;
                 Value::Null
             }
             ApprovePrivateMedia {
@@ -955,16 +1683,35 @@ impl Core {
                 parts_sha256,
             } => {
                 let view = self.inbox.inspect(&target, run, &operation)?;
-                let inspected = self
-                    .resources()
-                    .inspect_private_media(&view)?
-                    .ok_or(Error::Stale)?;
+                if !view.private || view.audience != Some(Audience::Private) {
+                    return Err(Error::Denied);
+                }
+                let inspected = self.resources().inspect_media(&view)?.ok_or(Error::Stale)?;
                 if inspected.get("parts_sha256").and_then(Value::as_str)
                     != Some(parts_sha256.as_str())
                 {
                     return Err(Error::Stale);
                 }
-                self.inbox.decide(&target, run, &operation, true)?;
+                self.inbox.decide(&target, run, &operation, Answer::Allow)?;
+                Value::Null
+            }
+            ApproveScopedParts {
+                target,
+                run,
+                operation,
+                audience,
+                parts_sha256,
+            } => {
+                h.check_run_target(k, run, &target)?;
+                let view = self.inbox.inspect(&target, run, &operation)?;
+                if audience == Audience::Private || view.audience != Some(audience) {
+                    return Err(Error::Denied);
+                }
+                let inspected = self.resources().inspect_media(&view)?.ok_or(Error::Stale)?;
+                if inspected["parts_sha256"] != parts_sha256 {
+                    return Err(Error::Stale);
+                }
+                self.inbox.decide(&target, run, &operation, Answer::Allow)?;
                 Value::Null
             }
             ApproveWrite {
@@ -977,7 +1724,7 @@ impl Core {
                 // another window may have added a lookalike since inspection.
                 let view = self.inbox.inspect(&target, run, &operation)?;
                 self.resources().inspect_write(&view)?.ok_or(Error::Stale)?;
-                self.inbox.decide(&target, run, &operation, true)?;
+                self.inbox.decide(&target, run, &operation, Answer::Allow)?;
                 Value::Null
             }
             ApproveLargeWrite {
@@ -1002,7 +1749,7 @@ impl Core {
                 {
                     return Err(Error::Stale);
                 }
-                self.inbox.decide(&target, run, &operation, true)?;
+                self.inbox.decide(&target, run, &operation, Answer::Allow)?;
                 Value::Null
             }
             ReadReviewWrite {
@@ -1050,7 +1797,16 @@ impl Core {
                 approve,
             } => {
                 h.check_run_target(k, run, &target)?;
-                self.inbox.decide(&target, run, &operation, approve)?;
+                let answer = if approve {
+                    // A delivery has its own recipient and content review.
+                    if self.inbox.inspect(&target, run, &operation)?.delivery() {
+                        return Err(Error::Denied);
+                    }
+                    Answer::Allow
+                } else {
+                    Answer::Refuse
+                };
+                self.inbox.decide(&target, run, &operation, answer)?;
                 Value::Null
             }
             Released {
@@ -1088,6 +1844,100 @@ impl Core {
             }
             ReplyToNotice { notice, text } => {
                 output(h.reply_to_notice(k, &notice, text, &self.models()?.installed())?)?
+            }
+            TaskSignals { foreground } => {
+                let mut signals = h.task_signals(k, foreground)?;
+                if let Some(due) = h
+                    .wake_plans(k, &self.models()?.installed(), 1)?
+                    .first()
+                    .and_then(|p| p.due)
+                {
+                    signals.next = Some(signals.next.map_or(due, |timer| timer.min(due)));
+                }
+                return output(signals);
+            }
+            ShownTaskAlerts { foreground, shown } => {
+                return output(h.shown_task_alerts(k, foreground, &shown)?);
+            }
+            TaskEntry { link } => {
+                let item = h.task_entry(k, link)?;
+                let active = item.active;
+                let mut result = self.task_page(
+                    channels::TaskPage {
+                        entries: vec![item],
+                        more: None,
+                    },
+                    active,
+                )?;
+                return Ok(result["entries"][0].take());
+            }
+            TaskTranscript { run } => return output(h.task_transcript(k, run)?),
+            TaskOptions {} => {
+                let models = self.models()?;
+                let services = h
+                    .services(k)?
+                    .into_iter()
+                    .filter(|s| models.usable(&s.id, s.revision))
+                    .collect::<Vec<_>>();
+                let mut people = Vec::new();
+                for row in h.inbox(k)?.into_iter().filter(|r| r.room.is_none()) {
+                    let target = Target {
+                        home: self.id.clone(),
+                        assistant: row.address,
+                    };
+                    let selected = h.composer(k, &target)?;
+                    let modes = match selected.mode {
+                        channels::ApprovalMode::Ask => vec![channels::ApprovalMode::Ask],
+                        channels::ApprovalMode::Automatic => vec![
+                            channels::ApprovalMode::Ask,
+                            channels::ApprovalMode::Automatic,
+                        ],
+                    };
+                    let spaces: Vec<_> = self
+                        .resources()
+                        .project_permissions(&target)?
+                        .into_iter()
+                        .map(dalapp_kernel::resources::TaskSpace::from)
+                        .collect();
+                    people.push(json!({"target":target,"name":row.name,"policy":selected.policy,"modes":modes,
+                        "personal":dalapp_kernel::resources::TaskSpace::personal(&spaces),"workspaces":spaces}));
+                }
+                return Ok(
+                    json!({"people":people,"services":services,"title_limit":channels::MAX_TITLE,
+                    "instruction_limit":channels::MAX_INSTRUCTION,"min_minutes":channels::MIN_INTERVAL_MS/60000}),
+                );
+            }
+            SavePlan { edit } => {
+                if let channels::Assignment::Assistant {
+                    service,
+                    service_revision,
+                    ..
+                } = &edit.assignment
+                    && !self.models()?.usable(service, *service_revision)
+                {
+                    return Err(Error::Missing);
+                }
+                output(h.save_plan(k, &edit, &*self.ports.zones, pump::now()?)?)?
+            }
+            Calendars { after, limit } => {
+                return output(h.calendars(
+                    k,
+                    after.unwrap_or(0),
+                    limit,
+                    &*self.ports.zones,
+                    pump::now()?,
+                )?);
+            }
+            TaskEntries {
+                active,
+                before,
+                limit,
+            } => {
+                let page = h.task_entries(k, active, before, limit)?;
+                return self.task_page(page, active);
+            }
+            ChangeTimer { stamp, change } => {
+                output(h.change_timer(k, &stamp, change, &*self.ports.zones, pump::now()?)?)?
             }
             Schedule { target, spec } => {
                 self.selected(&target)?;
@@ -1181,9 +2031,101 @@ impl Core {
             Group { room } => return output(h.group(k, room)?),
             CreateGroup {
                 title,
+                announcement,
                 members,
                 moderated,
-            } => return output(h.create_group(k, &title, &members, moderated)?),
+            } => {
+                return output(h.edit_group(
+                    k,
+                    None,
+                    &title,
+                    announcement.as_deref().unwrap_or_default(),
+                    &members,
+                    moderated,
+                )?);
+            }
+            SendGroup {
+                room,
+                revision,
+                input,
+            } => {
+                let group = self.group_at(room, revision)?;
+                for member in &input.mentions {
+                    self.selected(member)?;
+                }
+                output(h.send_group(k, &group, &input)?)?
+            }
+            GroupAttachment {
+                room,
+                post,
+                id,
+                offset,
+            } => return output(h.group_attachment(k, room, post, &id, offset)?),
+            GroupUsage {
+                room,
+                revision,
+                details,
+                draft,
+            } => {
+                return output(h.group_usage(
+                    k,
+                    &self.group_at(room, revision)?,
+                    details,
+                    draft,
+                    &self.context_meter(),
+                )?);
+            }
+            CompactGroup {
+                room,
+                revision,
+                target,
+                request,
+                seen,
+            } => output(h.compact_group(
+                k,
+                &self.group_at(room, revision)?,
+                &target,
+                &request,
+                &seen,
+                &self.models()?.installed(),
+            )?)?,
+            GroupActivity { room } => {
+                let activity = h.group_activity(k, room)?;
+                let running = !activity.waiting.is_empty()
+                    || activity
+                        .active
+                        .iter()
+                        .any(|item| item.phase != Phase::Unconfirmed);
+                let editable = activity.waiting.is_empty() && activity.active.is_empty();
+                let mut active = vec![];
+                let tools = self.inbox.pending()?;
+                let approvals = h.channel_approvals(k)?;
+                for channels::MemberActivity {
+                    assistant,
+                    run,
+                    phase,
+                    question,
+                    compacting,
+                } in activity.active
+                {
+                    let ticket = approvals.iter().find(|a| a.ticket.run == run);
+                    let tool = tools.iter().find(|item| item["run"] == run);
+                    let receipt = if phase == Phase::Unconfirmed {
+                        h.pending_receipt(k, run, Some(&question))?
+                    } else {
+                        None
+                    };
+                    active.push(json!({"assistant":assistant,"run":run,"replying":phase != Phase::Unconfirmed && !compacting,
+                        "compacting":compacting,"review":ticket,"tool":tool,"receipt":receipt}));
+                }
+                let recovery = activity.recoverable.iter().map(|item| {
+                    let ticket = approvals.iter().find(|a| a.ticket.run == item.run);
+                    json!({"assistant":item.assistant,"run":item.run,"question":item.question,"review":ticket})
+                }).collect::<Vec<_>>();
+                return output(
+                    json!({"active":active,"waiting":activity.waiting,"recoverable":recovery,"running":running,"editable":editable}),
+                );
+            }
             Post {
                 room,
                 revision,
@@ -1198,7 +2140,20 @@ impl Core {
                 let post = h.post_to_group(k, &group, &request, &body, &mentions)?;
                 output(post)?
             }
-            Posts { room } => return output(h.group_posts(k, &h.group(k, room)?)?),
+            Posts {
+                room,
+                before,
+                search,
+                limit,
+            } => {
+                return output(h.group_page(
+                    k,
+                    &h.group(k, room)?,
+                    before,
+                    search.as_deref().unwrap_or_default(),
+                    limit.unwrap_or(32),
+                )?);
+            }
             Mention {
                 room,
                 revision,
@@ -1218,11 +2173,19 @@ impl Core {
                 room,
                 revision,
                 title,
+                announcement,
                 members,
                 moderated,
             } => {
                 let group = self.group_at(room, revision)?;
-                let group = h.update_group(k, &group, &title, &members, moderated)?;
+                let group = h.edit_group(
+                    k,
+                    Some(&group),
+                    &title,
+                    announcement.as_deref().unwrap_or(&group.announcement),
+                    &members,
+                    moderated,
+                )?;
                 self.interrupt_stopping()?;
                 output(group)?
             }
@@ -1236,6 +2199,10 @@ impl Core {
                 self.interrupt_stopping()?;
                 Value::Null
             }
+            ClearGroup { room, revision } => {
+                h.erase_group(k, &self.group_at(room, revision)?, false)?;
+                Value::Null
+            }
             DeleteGroup { room, revision } => {
                 h.delete_group(k, &self.group_at(room, revision)?)?;
                 Value::Null
@@ -1246,6 +2213,9 @@ impl Core {
                 Value::Null
             }
             Handoffs { target, source } => return output(h.handoffs(k, &target, source)?),
+            DelegationPanel { target, source } => {
+                return output(h.delegation_panel(k, &target, source)?);
+            }
             Followup { target, source } => return output(h.followup(k, &target, source)?),
             CancelFollowups { target } => return output(h.cancel_followups(k, &target)?),
             RevokeHandoff { target, receipt } => {
@@ -1258,8 +2228,12 @@ impl Core {
                 h.delete_handoffs(k, source)?;
                 Value::Null
             }
-            SetChannelMode { target, mode } => {
-                h.set_channel_mode(k, &target, mode)?;
+            SetChannelMode {
+                target,
+                policy,
+                mode,
+            } => {
+                h.set_channel_mode(k, &target, policy, mode)?;
                 Value::Null
             }
             Project {
@@ -1279,6 +2253,8 @@ impl Core {
             ProjectPermissions { target } => {
                 return output(self.resources().project_permissions(&target)?);
             }
+            SystemDocuments { operation } => return self.resources().system_documents(operation),
+            Workspace { space, operation } => return self.resources().workspace(&space, operation),
             SetProjectAccess {
                 target,
                 project,
@@ -1338,6 +2314,36 @@ impl Core {
                 );
             }
             FileHead { project, name } => return output(self.resources().head(&project, &name)?),
+            Skills { target, thread } => {
+                return output(self.resources().skills(target.as_ref(), thread)?);
+            }
+            Skill { source } => return output(self.resources().skill(&source)?),
+            SkillIdentifier { name, custom } => {
+                let (id, valid) = self
+                    .resources()
+                    .skill_identifier(&name, custom.as_deref())?;
+                return Ok(json!({"id":id,"valid":valid}));
+            }
+            ImportSkill { filename, markdown } => {
+                return output(self.resources().import_skill(&filename, &markdown)?);
+            }
+            SaveSkill { source, draft } => {
+                return output(self.resources().save_skill(source.as_ref(), &draft)?);
+            }
+            EnableSkill { source, enabled } => {
+                return output(self.resources().enable_skill(&source, enabled)?);
+            }
+            DeleteSkill { source } => return output(self.resources().delete_skill(&source)?),
+            Memories { book, query, after } => {
+                return output(self.resources().memories(&book, &query, after)?);
+            }
+            Memory { book, key } => return output(self.resources().memory(&book, &key)?),
+            SaveMemory { book, edit } => {
+                return output(self.resources().save_memory(&book, &edit)?);
+            }
+            DeleteMemory { book, key } => {
+                return output(self.resources().delete_memory(&book, &key)?);
+            }
             Remember { target, name, body } => {
                 return output(self.resources().create(
                     Kind::Memory,
@@ -1345,6 +2351,18 @@ impl Core {
                     &name,
                     &body,
                 )?);
+            }
+            MemoryChanges { target, before } => {
+                return output(h.memory_changes(k, &target, before)?);
+            }
+            MemoryChange { target, id } => return output(h.memory_change(k, &target, id)?),
+            UndoMemory { target, id } => {
+                h.undo_memory(k, &target, id)?;
+                Value::Null
+            }
+            RetryMemory { target, through } => {
+                h.retry_memory(k, &target, through)?;
+                Value::Null
             }
             Recall { target, query } => {
                 return output(self.resources().search(&target, Kind::Memory, &query)?);

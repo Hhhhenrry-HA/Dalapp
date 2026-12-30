@@ -12,11 +12,16 @@ pub use connect::{
 mod forward;
 pub use forward::FORWARD_LIMIT;
 mod pump;
+mod releases;
 mod stream;
 mod tools;
 mod zones;
 pub use api::{Code, Envelope, Intent, PROTOCOL, Response};
 use approvals::Inbox;
+pub use dalapp_adapters::formats::document_text;
+pub use dalapp_adapters::image::Profile as ImageProfile;
+pub use dalapp_adapters::mcp::{Exchange as McpExchange, Mcp};
+pub use dalapp_adapters::search::extract_text as web_text;
 use dalapp_kernel::{
     Credential, Error, Home, Result, Target,
     channels::Zones,
@@ -34,6 +39,7 @@ use std::{
     thread::{Builder, JoinHandle},
 };
 pub use stream::{Protocol, Upload};
+pub use tools::sources::mcp_sources;
 pub use tools::{RetrievalDoc, SavedTool, ToolBinding, ToolConfig, ToolHost};
 pub use zones::{FixedZones, TzifZones};
 
@@ -130,20 +136,35 @@ struct Models {
     health: Health,
 }
 
+enum ResourcePort {
+    Platform(Box<dyn ResourceHost + Send>),
+    Editable(ToolHost),
+}
+impl ResourcePort {
+    fn host(&self) -> &dyn ResourceHost {
+        match self {
+            Self::Platform(host) => host.as_ref(),
+            Self::Editable(host) => host,
+        }
+    }
+}
+
 pub struct Ports {
     registry: RwLock<Models>,
-    resources: Box<dyn ResourceHost + Send>,
+    resources: ResourcePort,
     place: Option<String>,
     zones: Box<dyn Zones + Send + Sync>,
+    public_http: Option<Arc<dyn Http>>,
     retry: Option<Vec<std::time::Duration>>,
 }
 impl Default for Ports {
     fn default() -> Self {
         Self {
             registry: RwLock::default(),
-            resources: Box::new(Unavailable),
+            resources: ResourcePort::Platform(Box::new(Unavailable)),
             place: None,
             zones: Box::new(FixedZones),
+            public_http: None,
             retry: None,
         }
     }
@@ -155,8 +176,16 @@ impl Ports {
         self.retry = Some(delays);
         self
     }
+    pub fn with_public_http(mut self, http: Arc<dyn Http>) -> Self {
+        self.public_http = Some(http);
+        self
+    }
     pub fn with_resources(mut self, resources: impl ResourceHost + Send + 'static) -> Self {
-        self.resources = Box::new(resources);
+        self.resources = ResourcePort::Platform(Box::new(resources));
+        self
+    }
+    pub fn with_editable_tools(mut self, tools: ToolHost) -> Self {
+        self.resources = ResourcePort::Editable(tools);
         self
     }
     /// The zone database for plan calendars, e.g. `TzifZones` over the
@@ -273,8 +302,9 @@ struct Core {
     ports: Ports,
     inbox: Inbox,
     live: Mutex<BTreeMap<i64, pump::Live>>,
+    maintenance: pump::Maintenance,
     wake: SyncSender<()>,
-    closing: AtomicBool,
+    closing: Arc<AtomicBool>,
     gate: RwLock<()>,
 }
 impl Core {
@@ -328,8 +358,9 @@ impl Resident {
             ports,
             inbox: Inbox::default(),
             live: Mutex::default(),
+            maintenance: pump::Maintenance::default(),
             wake,
-            closing: AtomicBool::new(false),
+            closing: Arc::default(),
             gate: RwLock::new(()),
         });
         let worker = core.clone();
@@ -343,6 +374,57 @@ impl Resident {
     }
     pub fn identity(&self) -> &str {
         &self.core.id
+    }
+    pub fn contact_voice(
+        &self,
+        assistant: &str,
+    ) -> Result<(i64, Option<dalapp_kernel::chat::ContactVoice>)> {
+        let profile = self.core.home.profile(
+            &self.core.owner,
+            &Target {
+                home: self.core.id.clone(),
+                assistant: assistant.into(),
+            },
+        )?;
+        Ok((profile.revision, profile.voice))
+    }
+    pub fn written_reply(
+        &self,
+        assistant: &str,
+        run: i64,
+        audience: dalapp_kernel::resources::Audience,
+    ) -> Result<String> {
+        let _guard = self.core.gate.read().map_err(|_| Error::Poisoned)?;
+        if self.stopping().load(Ordering::Acquire) {
+            return Err(Error::Stale);
+        }
+        self.core.resources().written_reply(
+            &Target {
+                home: self.core.id.clone(),
+                assistant: assistant.into(),
+            },
+            run,
+            audience,
+        )
+    }
+    /// Local owner only. No credential or editable endpoint passes through
+    /// the assistant protocol. This gate is never held over a network call.
+    pub fn tool_settings<T>(
+        &self,
+        home: &str,
+        edit: impl FnOnce(&Resources<'_>, &ToolHost) -> Result<T>,
+    ) -> Result<T> {
+        if home != self.identity() {
+            return Err(Error::Denied);
+        }
+        let _guard = self.core.gate.write().map_err(|_| Error::Poisoned)?;
+        if self.stopping().load(Ordering::Acquire) {
+            return Err(Error::Stale);
+        }
+        let ResourcePort::Editable(host) = &self.core.ports.resources else {
+            return Err(Error::Denied);
+        };
+        edit(&self.core.resources(), host)
     }
     pub fn stopping(&self) -> &AtomicBool {
         &self.core.closing
@@ -381,8 +463,34 @@ impl Resident {
         }
         self.core.resources().import(choice, bytes)
     }
+    pub fn workspace_document(
+        &self,
+        read: &dalapp_kernel::resources::WorkspaceRead,
+    ) -> Result<Option<Vec<u8>>> {
+        let _gate = self.core.gate.read().map_err(|_| Error::Poisoned)?;
+        if self.stopping().load(Ordering::Acquire) {
+            return Err(Error::Stale);
+        }
+        self.core.resources().workspace_document(read)
+    }
     pub fn readable(&self, new_dir: &Path) -> Result<()> {
         self.core.home.export_readable(&self.core.owner, new_dir)
+    }
+    /// Local host capability. Release the JNI slot before snapshotting or
+    /// encrypting; never accept filesystem paths through a resident intent.
+    pub fn backup_exporter(
+        &self,
+    ) -> impl FnOnce(
+        &dalapp_kernel::portable::BackupSelection,
+        &str,
+        &Path,
+    ) -> Result<dalapp_kernel::portable::BackupReceipt>
+    + use<> {
+        let core = Arc::clone(&self.core);
+        move |scope, passphrase, file| {
+            core.home
+                .export_backup(&core.owner, scope, passphrase, file)
+        }
     }
     pub fn sample(&self, new_dir: &Path) -> Result<dalapp_kernel::portable::Seal> {
         self.core.home.recovery_sample(&self.core.owner, new_dir)

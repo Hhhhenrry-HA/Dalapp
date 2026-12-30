@@ -1,4 +1,5 @@
 <resources>
+    <string name="providers_add_failed">添加失败，已保留你的选择和填写内容。请重试。</string>
     <string name="providers_manage_models">管理模型</string>
     <string name="providers_manage_hint">在这里添加、修改或删除模型。要给好友选模型，打开和这位好友的私聊，点输入框旁的圆环。</string>
     <string name="providers_manage_next">下一步：管理模型</string>

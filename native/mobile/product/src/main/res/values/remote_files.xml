@@ -1,0 +1,23 @@
+<resources>
+    <string name="remote_files_home">主目录</string>
+    <string name="remote_files_note">浏览这台服务器上的文件。手动操作只用当前账号，好友权限保持不变。</string>
+    <string name="remote_files_unknown">未收到完整结果。若刚才保存或新建了文件，请先核对服务器上的内容。</string>
+    <string name="remote_files_busy">服务器正忙，请稍后再试。</string>
+    <string name="remote_files_runtime">请检查服务器上是否有 Linux 和 Python 3.8 或更高版本。</string>
+    <string name="remote_files_changed">文件或连接已变更。请保留修改，重新打开核对，或另存一份。</string>
+    <string name="remote_files_invalid">请填写文件名，不能包含斜杠或换行。</string>
+    <string name="remote_files_text">仅能打开 UTF-8 文本文件。</string>
+    <string name="remote_files_large">这份文件超过了编辑上限。</string>
+    <string name="remote_files_access">当前账号无法完成这项操作。请检查文件权限或另存一份。</string>
+    <string name="remote_files_exists">已经有同名文件或文件夹，请换个名字。</string>
+    <string name="remote_files_new">新建文本</string>
+    <string name="remote_files_folder">新建文件夹</string>
+    <string name="remote_files_directory">文件夹</string>
+    <string name="remote_files_filename">名称</string>
+    <string name="remote_files_more">继续加载</string>
+    <string name="remote_files_empty">这里没有可浏览的文件或文件夹。</string>
+    <string name="remote_files_copy">另存为</string>
+    <string name="remote_files_saved">已保存到服务器</string>
+    <string name="remote_files_discard">放弃这次修改并返回文件夹？</string>
+    <string name="remote_files_refresh">刷新</string>
+</resources>

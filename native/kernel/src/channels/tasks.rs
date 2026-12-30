@@ -2,12 +2,20 @@
 //! revision, or an explicit manual intent, can reserve the assistant's slot.
 use super::*;
 mod batches;
+mod board;
 mod calendar;
+mod signals;
+pub use signals::*;
+mod page;
+pub use page::*;
+mod clock;
 pub use batches::*;
+pub use board::*;
 pub use calendar::{
     LAST_DUE, MIN_INTERVAL_MS, Repeat, Timing, Zones, civil_from_days, days_from_civil, month_len,
     weekday,
 };
+pub use clock::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum TaskKind {
@@ -21,6 +29,14 @@ pub enum TaskNotice {
     None,
 }
 impl TaskNotice {
+    fn read(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Self> {
+        match row.get_ref(index)?.as_str()? {
+            "all" => Ok(Self::All),
+            "errors" => Ok(Self::Errors),
+            "none" => Ok(Self::None),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             Self::All => "all",
@@ -45,6 +61,8 @@ pub struct Plan {
     pub id: i64,
     pub revision: i64,
     pub target: Target,
+    pub title: String,
+    pub notice: TaskNotice,
     pub instruction: String,
     pub kind: TaskKind,
     pub due: Option<i64>,
@@ -53,6 +71,8 @@ pub struct Plan {
     pub mode: ApprovalMode,
     pub service: String,
     pub model: String,
+    pub workspace: Option<crate::resources::TaskSpace>,
+    pub workspace_missing: bool,
     pub baseline: Option<String>,
     pub needs_confirmation: bool,
     /// This host could no longer resolve `timing.zone`; the plan stopped after its
@@ -99,7 +119,7 @@ fn load(db: &Connection, home: &str, id: i64) -> Result<Plan> {
             WHERE v.id=p.service AND v.revision=p.selection AND v.presets IS NOT NULL
               AND json_extract(j.value,'$.name')=p.model
               AND (p.is_check=0 OR json_extract(j.value,'$.tools')=1)
-        )),p.zone_lost,p.service,p.model
+        )),p.zone_lost,p.service,p.model,p.title,p.notice,p.workspace
         FROM ch_plans p JOIN assistants a ON a.id=p.assistant
         LEFT JOIN ch_modes m ON m.assistant=a.id WHERE p.id=?",
         [id],
@@ -113,6 +133,8 @@ fn load(db: &Connection, home: &str, id: i64) -> Result<Plan> {
                         home: home.into(),
                         assistant: r.get(0)?,
                     },
+                    title:r.get(13)?,
+                    notice: TaskNotice::read(r,14)?,
                     instruction: r.get(2)?,
                     kind: if r.get(3)? {
                         TaskKind::Check
@@ -137,19 +159,32 @@ fn load(db: &Connection, home: &str, id: i64) -> Result<Plan> {
                     },
                     service: r.get(11)?,
                     model: r.get(12)?,
+                    workspace: None,
+                    workspace_missing: false,
                     baseline: r.get(8)?,
                     needs_confirmation,
                     zone_lost: r.get(10)?,
                 },
                 r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(15)?,
             ))
         },
     )
     .optional()?
     .ok_or(Error::Missing)
-    .and_then(|(mut plan, timing)| {
+    .and_then(|(mut plan, timing, workspace)| {
         // Only this build writes the column; a bad value is corruption, not input.
         plan.timing = decode(&timing).map_err(|_| Error::Storage)?;
+        if let Some(raw) = workspace {
+            let space: crate::resources::TaskSpace = decode(&raw)?;
+            if !space.current(db, &plan.target)? {
+                plan.workspace_missing = true;
+                plan.needs_confirmation = true;
+                plan.paused = true;
+                plan.due = None;
+            }
+            plan.workspace = Some(space);
+        }
         Ok(plan)
     })
 }
@@ -170,6 +205,23 @@ pub(super) fn valid_event(key: &str) -> bool {
 fn first_due(timing: &Timing, zones: &dyn Zones, now: i64) -> Result<i64> {
     timing.check()?;
     timing.upcoming(zones, now)
+}
+
+fn advance(db: &Connection, id: i64, timing: &Timing, zones: &dyn Zones, now: i64) -> Result<()> {
+    // A zone this host can no longer resolve stops the calendar after this
+    // occurrence and tells the owner, instead of blocking other plans.
+    let next = match timing.next_after(zones, now) {
+        Ok(next) => Ok(next),
+        Err(Error::Invalid) => Err(()),
+        Err(error) => return Err(error),
+    };
+    let lost = next.is_err();
+    let next = next.ok().flatten();
+    db.execute(
+        "UPDATE ch_plans SET due=?,paused=?,zone_lost=? WHERE id=?",
+        params![next, next.is_none(), lost, id],
+    )?;
+    Ok(())
 }
 
 fn resolve_plan_model(
@@ -232,36 +284,24 @@ impl Home {
         let mut state = self.state()?;
         let tx = state.db.transaction()?;
         Grant::owner(&tx, owner)?;
-        self.check_target(&tx, target)?;
-        if !valid(&spec.instruction, 32000) {
-            return Err(Error::Invalid);
-        }
-        let due = first_due(&spec.timing, zones, now)?;
-        let (policy, mode_rev, automatic) = task_authority(&tx, &target.assistant)?;
-        let (service, service_rev, model_name) =
-            resolve_plan_model(&tx, &target.assistant, model, spec.kind)?;
-        if spec.mode == ApprovalMode::Automatic && !automatic {
-            return Err(Error::Denied);
-        }
-        tx.execute(
-            "INSERT INTO ch_plans(assistant,revision,instruction,is_check,timing,due,paused,automatic,notice,policy,selection,mode_revision,service,model)
-            VALUES(?,1,?,?,?,?,0,?,?,?,?,?,?,?)",
-            params![
-                target.assistant,
-                spec.instruction,
-                spec.kind == TaskKind::Check,
-                encode(&spec.timing)?,
-                due,
-                spec.mode == ApprovalMode::Automatic,
-                spec.notice.label(),
-                policy,
-                service_rev,
-                mode_rev,
-                service,
-                model_name,
-            ],
+        let title = spec.instruction.chars().take(MAX_TITLE).collect::<String>();
+        let mut actor = Actor::agent(self, &tx, target, spec.kind, spec.mode, model, None)?;
+        let workspace = crate::resources::TaskSpace::for_schedule(&tx, target)?;
+        actor.workspace = workspace.as_ref();
+        let id = write_plan(
+            &tx,
+            None,
+            &PlanValues {
+                title: &title,
+                instruction: &spec.instruction,
+                timing: &spec.timing,
+                notice: spec.notice,
+                actor,
+            },
+            zones,
+            now,
         )?;
-        let plan = load(&tx, &self.id, tx.last_insert_rowid())?;
+        let plan = load(&tx, &self.id, id)?;
         tx.commit()?;
         Ok(plan)
     }
@@ -325,7 +365,9 @@ impl Home {
         let db = &state.db;
         Grant::owner(db, owner)?;
         let ids = db
-            .prepare("SELECT id FROM ch_plans WHERE id>? ORDER BY id LIMIT ?")?
+            .prepare(
+                "SELECT id FROM ch_plans WHERE assistant IS NOT NULL AND id>? ORDER BY id LIMIT ?",
+            )?
             .query_map(params![after, limit as i64], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
         ids.into_iter().map(|id| load(db, &self.id, id)).collect()
@@ -406,7 +448,7 @@ impl Home {
         let tx = state.db.transaction()?;
         Grant::owner(&tx, owner)?;
         check_plan(&tx, &self.id, plan)?;
-        if !plan.paused {
+        if !plan.paused || plan.workspace_missing {
             return Err(Error::Stale);
         }
         let next_due = first_due(&plan.timing, zones, now)?;
@@ -519,19 +561,7 @@ impl Home {
             if now < due {
                 return Err(Error::Stale);
             }
-            // A zone this host can no longer resolve stops the calendar after this
-            // occurrence and tells the owner, instead of blocking other plans.
-            let next = match plan.timing.next_after(zones.ok_or(Error::Stale)?, now) {
-                Ok(next) => Ok(next),
-                Err(Error::Invalid) => Err(()),
-                Err(error) => return Err(error),
-            };
-            let lost = next.is_err();
-            let next = next.ok().flatten();
-            tx.execute(
-                "UPDATE ch_plans SET due=?,paused=?,zone_lost=? WHERE id=?",
-                params![next, next.is_none(), lost, plan.id],
-            )?;
+            advance(&tx, plan.id, &plan.timing, zones.ok_or(Error::Stale)?, now)?;
             Some(due)
         };
         let request = match manual {
@@ -557,11 +587,11 @@ impl Home {
             &plan.service,
             &plan.model,
         )?;
-        crate::chat::bind_resources(&tx, &plan.target.assistant, run)?;
         tx.execute(
-            "INSERT INTO ch_occurrences(run,plan,revision,due,manual,baseline) VALUES(?,?,?,?,?,?)",
-            params![run, plan.id, plan.revision, due, manual, plan.baseline],
+            "INSERT INTO ch_occurrences(run,plan,revision,due,manual,baseline,title,is_check,notice,workspace) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![run, plan.id, plan.revision, due, manual, plan.baseline, plan.title, plan.kind==TaskKind::Check,plan.notice.label(),plan.workspace.as_ref().map(encode).transpose()?],
         )?;
+        crate::chat::bind_resources(&tx, &plan.target.assistant, run)?;
         if plan.mode == ApprovalMode::Ask {
             work::transition(&tx, run, Phase::Accepted, Phase::AwaitingApproval)?;
             approvals::issue(&tx, run, approvals::EXECUTE, run)?;
@@ -603,12 +633,7 @@ impl Home {
         let tx = state.db.transaction()?;
         Grant::owner(&tx, owner)?;
         check_plan(&tx, &self.id, plan)?;
-        let runs = tx
-            .prepare("SELECT run FROM ch_occurrences WHERE plan=?")?
-            .query_map([plan.id], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-        forget_runs(&tx, &runs)?;
-        tx.execute("DELETE FROM ch_plans WHERE id=?", [plan.id])?;
+        erase_plan(&tx, plan.id)?;
         tx.commit()?;
         Ok(())
     }
@@ -620,14 +645,14 @@ pub(super) fn preview(db: &Connection, run: i64) -> Result<Action> {
     if work::phase(db, run)? != Phase::AwaitingApproval {
         return Err(Error::Stale);
     }
-    db.query_row("SELECT p.id,p.instruction,p.is_check FROM ch_occurrences o JOIN ch_plans p ON p.id=o.plan WHERE o.run=?",[run],
-        |r| Ok(Action::Execute {plan:r.get(0)?,instruction:r.get(1)?,check:r.get(2)?})).optional()?.ok_or(Error::Stale)
+    db.query_row("SELECT o.plan,m.content,o.is_check,o.workspace FROM ch_occurrences o JOIN messages m ON m.run=o.run AND m.reply=0 WHERE o.run=?",[run],
+        |r| Ok(Action::Execute {plan:r.get(0)?,instruction:r.get(1)?,check:r.get(2)?,workspace:page::workspace(r,3)?})).optional()?.ok_or(Error::Stale)
 }
 
 pub(super) fn outcome(db: &Connection, run: i64) -> Result<TaskOutcome> {
     use TaskOutcome::*;
     Ok(match work::phase(db, run)? {
-        Phase::Accepted | Phase::Requesting | Phase::Stopping => Active,
+        Phase::Accepted | Phase::Requesting | Phase::Stopping | Phase::Writing => Active,
         Phase::AwaitingApproval => Approval,
         Phase::Suspended => Suspended,
         Phase::Unconfirmed => Unknown,
@@ -744,8 +769,10 @@ pub(super) fn verify_journals(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
+    clock::interrupt(db)?;
     db.execute(
-        "UPDATE ch_occurrences SET cursor=NULL WHERE run IN (SELECT id FROM runs WHERE phase<>?)",
+        "UPDATE ch_occurrences SET cursor=NULL WHERE cursor IS NOT NULL
+         AND EXISTS(SELECT 1 FROM runs WHERE id=ch_occurrences.run AND phase<>?)",
         [Phase::Suspended],
     )?;
     let suspended = db

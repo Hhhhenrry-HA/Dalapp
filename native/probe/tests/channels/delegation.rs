@@ -7,6 +7,54 @@ fn source(l: &Lab) -> Result<i64> {
 }
 
 #[test]
+fn deleting_a_worker_keeps_the_issuers_receipt_and_the_other_friends() -> Result<()> {
+    let l = Lab::new()?;
+    let (h, k) = (&l.home, &l.owner);
+    let group = h.create_group(k, "project", &[l.a.clone(), l.b.clone()], false)?;
+    let source = source(&l)?;
+    let handoff = h.delegate(k, source, &l.b, "prepare", "PUBLIC_REQUEST", false)?;
+    let remove = || h.delete_contact(k, &l.b, "小林", h.composer(k, &l.b)?.history_epoch);
+    assert!(matches!(remove(), Err(Error::Busy)));
+    let worker = l.approve(source, true)?.unwrap();
+    assert!(matches!(remove(), Err(Error::Busy)));
+    l.answer(worker, "FINAL_RECEIPT")?;
+    let before = h.composer(k, &l.b)?.history_epoch;
+    let personal = l.direct(&l.b, "PERSONAL")?;
+    l.answer(personal, "PRIVATE_NOTE")?;
+    assert!(matches!(
+        h.delete_contact(k, &l.b, "小林", before),
+        Err(Error::Stale)
+    ));
+    remove()?;
+    let l = l.reopen()?;
+    let (h, k) = (&l.home, &l.owner);
+    assert!(h.composer(k, &l.b).is_err());
+    assert!(h.history(k, &l.b, "PRIVATE_NOTE", None, 8).is_err());
+    assert!(
+        !h.inbox(k)?
+            .iter()
+            .any(|entry| entry.address == l.b.assistant)
+    );
+    assert_eq!(
+        h.handoff(k, &l.a, handoff.id)?.answer.as_deref(),
+        Some("FINAL_RECEIPT")
+    );
+    assert_eq!(h.history(k, &l.a, "original", None, 8)?.records.len(), 1);
+    h.composer(k, &l.c)?;
+    assert!(matches!(
+        h.post_to_group(k, &group, "old", "read", &[]),
+        Err(Error::Stale)
+    ));
+    let group = h.group(k, group.id)?;
+    h.post_to_group(k, &group, "later", "read", std::slice::from_ref(&l.a))?;
+    assert!(
+        h.post_to_group(k, &group, "gone", "read", std::slice::from_ref(&l.b))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn receipt_before_dispatch_uses_the_workers_own_model_and_only_the_issuer_can_collect() -> Result<()>
 {
     let l = Lab::new()?;
@@ -63,10 +111,50 @@ fn receipt_before_dispatch_uses_the_workers_own_model_and_only_the_issuer_can_co
         Some(worker)
     );
     assert_eq!(h.operations(k, worker)?.len(), 1);
+    // Both addresses must lead to the original work after reopen. The owner
+    // may continue there, but that must never rewrite the issuer's receipt.
+    let shared = h.work_page(k, &l.a, worker, None, 8)?;
+    assert_eq!(shared.work.assistant, l.b.assistant);
+    assert!(h.turn_progress(k, &l.a, worker, Some(worker)).is_err());
+    assert_eq!(
+        h.turn_progress(k, &l.b, worker, Some(worker))?.phase,
+        Phase::Answered
+    );
+    let extra = WorkSubmission {
+        id: worker,
+        expected: worker,
+        selection: shared.selection,
+        policy: shared.policy,
+        request: "more".into(),
+        text: "owner followup".into(),
+        compaction: dalapp_kernel::chat::CompactionChoice {
+            percent: -1,
+            record: None,
+        },
+    };
+    let later = h.continue_work(k, &l.b, &extra, &[(SERVICE, 1)])?;
+    assert_eq!(h.continue_work(k, &l.b, &extra, &[(SERVICE, 1)])?, later);
+    let continued = l.answer(later, "supplement")?;
+    assert!(
+        sees(&continued, "DELEGATED")
+            && sees(&continued, "RETURNED")
+            && !sees(&continued, "PRIVATE")
+    );
+    for who in [&l.a, &l.b] {
+        let page = h.work_page(k, who, worker, None, 8)?;
+        assert_eq!(page.work.run, later);
+        assert_eq!(page.turns.len(), 2);
+    }
+    assert_eq!(
+        h.handoff(k, &l.a, first.id)?.answer.as_deref(),
+        Some("RETURNED")
+    );
     assert!(h.claim_followup(k, source).is_err());
     assert!(h.channel_notices(k, false)?.is_empty());
     h.delete_handoffs(k, source)?;
     assert!(h.handoff(k, &l.a, first.id).is_err());
+    assert!(h.work_page(k, &l.b, worker, None, 8).is_err());
+    assert!(h.search_work(k, &l.b, "supplement", None, 8)?.is_empty());
     assert!(h.history(k, &l.a, "original", None, 10)?.records.len() == 1);
     Ok(())
 }

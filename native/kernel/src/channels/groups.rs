@@ -1,6 +1,13 @@
 use super::*;
+use crate::chat::attachments::{self, Attachment};
 use serde_json::json;
 use std::collections::BTreeSet;
+
+mod rounds;
+pub use rounds::{GroupActivity, MemberActivity};
+mod context;
+pub use context::{GroupMeterDraft, GroupStamp};
+pub(crate) use context::{checkpoint_marker, history, save_checkpoint};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Group {
@@ -8,6 +15,7 @@ pub struct Group {
     pub id: i64,
     pub revision: i64,
     pub title: String,
+    pub announcement: String,
     pub members: Vec<String>,
     pub moderated: bool,
 }
@@ -15,13 +23,21 @@ pub struct Group {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Post {
     pub id: i64,
+    pub at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roster: Option<serde_json::Value>,
+    pub has_parts: bool,
     pub author: Option<String>,
     pub author_name: Option<String>,
     pub profile: bool,
     pub body: String,
     pub mentions: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<String>,
     pub reply_to: Option<i64>,
     pub delivery_run: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -34,12 +50,21 @@ pub struct MemberWork {
     pub rejected: bool,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupInput {
+    pub request: String,
+    pub body: String,
+    pub mentions: Vec<Target>,
+    pub files: Vec<Attachment>,
+}
+
 fn load(db: &Connection, home: &str, room: i64) -> Result<Group> {
-    let (revision, title, moderated) = db
+    let (revision, title, moderated, announcement) = db
         .query_row(
-            "SELECT revision,title,moderated FROM ch_groups WHERE id=?",
+            "SELECT revision,title,moderated,announcement FROM ch_groups WHERE id=?",
             [room],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?
         .ok_or(Error::Missing)?;
@@ -52,6 +77,7 @@ fn load(db: &Connection, home: &str, room: i64) -> Result<Group> {
         id: room,
         revision,
         title,
+        announcement,
         members,
         moderated,
     })
@@ -113,6 +139,31 @@ fn stop_rounds(db: &Connection, room: i64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn leave_all(db: &Connection, home: &str, who: &str) -> Result<()> {
+    let rooms = db
+        .prepare("SELECT room FROM ch_members WHERE assistant=?")?
+        .query_map([who], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    for room in rooms {
+        // Removing a contact must not interrupt somebody else's reply.
+        if !rounds::active(db, room)?.is_empty() || rounds::next(db, room)?.is_some() {
+            return Err(Error::Busy);
+        }
+        stop_rounds(db, room)?;
+        db.execute(
+            "DELETE FROM ch_members WHERE room=? AND assistant=?",
+            params![room, who],
+        )?;
+        db.execute(
+            "UPDATE ch_groups SET revision=revision+1 WHERE id=?",
+            [room],
+        )?;
+        let remaining = load(db, home, room)?.members;
+        profile(db, home, room, &remaining)?;
+    }
+    Ok(())
+}
+
 fn profile(db: &Connection, home: &str, room: i64, ids: &[String]) -> Result<Group> {
     let mut names = Vec::new();
     for id in ids {
@@ -120,11 +171,13 @@ fn profile(db: &Connection, home: &str, room: i64, ids: &[String]) -> Result<Gro
             db.query_row("SELECT name FROM assistants WHERE id=?", [id], |r| r.get(0))?;
         names.push(json!({"id":id,"name":name}));
     }
+    let group = load(db, home, room)?;
     db.execute(
         "INSERT INTO ch_posts(room,revision,body,mentions,profile,closed)
         SELECT id,revision,?,'[]',1,1 FROM ch_groups WHERE id=?",
         params![
-            json!({"members":names,"title":load(db,home,room)?.title}).to_string(),
+            json!({"members":names,"title":group.title,"announcement":group.announcement})
+                .to_string(),
             room
         ],
     )?;
@@ -139,13 +192,23 @@ fn profile(db: &Connection, home: &str, room: i64, ids: &[String]) -> Result<Gro
     load(db, home, room)
 }
 
+const POST_FIELDS: &str = "p.id,p.author,p.author_name,p.body,p.mentions,p.reply_to,p.profile,
+        (SELECT run FROM ch_group_work WHERE publication=p.id), p.created_ms,
+        (SELECT a.body FROM ch_posts a WHERE a.room=p.room AND a.revision=p.revision AND a.profile=1 AND p.mentions<>'[]' LIMIT 1),
+        EXISTS(SELECT 1 FROM ch_group_work w JOIN res_parts x ON x.run=w.run WHERE w.publication=p.id),
+        CASE WHEN p.author IS NOT NULL AND p.anchor IS NOT NULL AND p.mentions<>'[]' THEN
+          (SELECT json_group_array(j.value) FROM json_each(p.mentions) j WHERE NOT EXISTS(
+            SELECT 1 FROM ch_group_work w WHERE w.trigger_post=p.id AND w.assistant=j.value AND w.reply_to IS NOT NULL))
+          ELSE '[]' END";
+
 fn posts(db: &Connection, room: i64, start: i64, end: i64) -> Result<Vec<Post>> {
-    let mut statement = db.prepare(
-        "SELECT id,author,author_name,body,mentions,reply_to,profile,
-        (SELECT run FROM ch_group_work WHERE publication=ch_posts.id)
-        FROM ch_posts WHERE room=? AND id BETWEEN ? AND ? ORDER BY id",
-    )?;
-    let mut rows = statement.query(params![room, start, end])?;
+    let mut statement = db.prepare_cached(&format!(
+        "SELECT {POST_FIELDS} FROM ch_posts p WHERE p.room=? AND p.id BETWEEN ? AND ? ORDER BY p.id"
+    ))?;
+    read_posts(db, statement.query(params![room, start, end])?)
+}
+
+fn read_posts(db: &Connection, mut rows: rusqlite::Rows<'_>) -> Result<Vec<Post>> {
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         result.push(Post {
@@ -157,6 +220,15 @@ fn posts(db: &Connection, room: i64, start: i64, end: i64) -> Result<Vec<Post>> 
             reply_to: row.get(5)?,
             profile: row.get(6)?,
             delivery_run: row.get(7)?,
+            at: row.get(8)?,
+            roster: row
+                .get::<_, Option<String>>(9)?
+                .as_deref()
+                .map(decode)
+                .transpose()?,
+            has_parts: row.get(10)?,
+            unavailable: decode(&row.get::<_, String>(11)?)?,
+            files: attachments::list_at(db, None, None, Some(row.get(0)?))?,
         });
     }
     Ok(result)
@@ -170,20 +242,7 @@ impl Home {
         roster: &[Target],
         moderated: bool,
     ) -> Result<Group> {
-        let mut state = self.state()?;
-        let tx = state.db.transaction()?;
-        Grant::owner(&tx, owner)?;
-        if !valid(title, 512) || roster.is_empty() {
-            return Err(Error::Invalid);
-        }
-        let ids = members(self, &tx, roster)?;
-        tx.execute(
-            "INSERT INTO ch_groups(revision,title,moderated) VALUES(1,?,?)",
-            params![title, moderated],
-        )?;
-        let group = profile(&tx, &self.id, tx.last_insert_rowid(), &ids)?;
-        tx.commit()?;
-        Ok(group)
+        self.edit_group(owner, None, title, "", roster, moderated)
     }
 
     pub fn group(&self, owner: &Credential, room: i64) -> Result<Group> {
@@ -215,15 +274,47 @@ impl Home {
         roster: &[Target],
         moderated: bool,
     ) -> Result<Group> {
+        self.edit_group(
+            owner,
+            Some(previous),
+            title,
+            &previous.announcement,
+            roster,
+            moderated,
+        )
+    }
+
+    pub fn edit_group(
+        &self,
+        owner: &Credential,
+        previous: Option<&Group>,
+        title: &str,
+        announcement: &str,
+        roster: &[Target],
+        moderated: bool,
+    ) -> Result<Group> {
         let mut state = self.state()?;
         let tx = state.db.transaction()?;
         Grant::owner(&tx, owner)?;
-        current(&tx, &self.id, previous)?;
-        if !valid(title, 512) || roster.is_empty() {
+        if !valid(title, 512) || roster.is_empty() || announcement.len() > 65536 {
             return Err(Error::Invalid);
         }
         let ids = members(self, &tx, roster)?;
-        if previous.title == title && previous.members == ids && previous.moderated == moderated {
+        let Some(previous) = previous else {
+            tx.execute(
+                "INSERT INTO ch_groups(revision,title,moderated,announcement) VALUES(1,?,?,?)",
+                params![title, moderated, announcement],
+            )?;
+            let group = profile(&tx, &self.id, tx.last_insert_rowid(), &ids)?;
+            tx.commit()?;
+            return Ok(group);
+        };
+        current(&tx, &self.id, previous)?;
+        if previous.title == title
+            && previous.members == ids
+            && previous.moderated == moderated
+            && previous.announcement == announcement
+        {
             return Ok(previous.clone());
         }
         let room = previous.id;
@@ -235,8 +326,8 @@ impl Home {
             )?;
         }
         tx.execute(
-            "UPDATE ch_groups SET revision=revision+1,title=?,moderated=? WHERE id=?",
-            params![title, moderated, room],
+            "UPDATE ch_groups SET revision=revision+1,title=?,moderated=?,announcement=? WHERE id=?",
+            params![title, moderated, announcement,room],
         )?;
         let group = profile(&tx, &self.id, room, &ids)?;
         tx.commit()?;
@@ -256,11 +347,36 @@ impl Home {
         let tx = state.db.transaction()?;
         Grant::owner(&tx, owner)?;
         current(&tx, &self.id, group)?;
-        if !valid(request, 128) || !valid(body, 65536) {
+        let input = GroupInput {
+            request: request.into(),
+            body: body.into(),
+            mentions: mentions.to_vec(),
+            files: vec![],
+        };
+        let (id, _) = self.store_post(&tx, group, &input)?;
+        tx.commit()?;
+        Ok(id)
+    }
+    fn store_post(
+        &self,
+        tx: &Connection,
+        group: &Group,
+        input: &GroupInput,
+    ) -> Result<(i64, bool)> {
+        let GroupInput {
+            request,
+            body,
+            mentions,
+            files,
+        } = input;
+        if !valid(request, 128)
+            || body.len() > 65536
+            || (body.trim().is_empty() && files.is_empty() && mentions.is_empty())
+        {
             return Err(Error::Invalid);
         }
-        let ids = members(self, &tx, mentions)?;
-        check_mentions(&tx, group.id, None, &ids)?;
+        let ids = members(self, tx, mentions)?;
+        check_mentions(tx, group.id, None, &ids)?;
         let recipients = encode(&ids)?;
         if let Some((id, same)) = tx
             .query_row(
@@ -271,15 +387,19 @@ impl Home {
             )
             .optional()?
         {
-            return if same { Ok(id) } else { Err(Error::Conflict) };
+            return if same && attachments::list_at(tx, None, None, Some(id))? == *files {
+                Ok((id, false))
+            } else {
+                Err(Error::Conflict)
+            };
         }
         tx.execute(
             "INSERT INTO ch_posts(room,revision,request,body,mentions) VALUES(?,?,?,?,?)",
             params![group.id, group.revision, request, body, recipients],
         )?;
         let id = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(id)
+        attachments::store_at(self, tx, None, None, Some(id), files)?;
+        Ok((id, true))
     }
 
     pub fn group_posts(&self, owner: &Credential, group: &Group) -> Result<Vec<Post>> {
@@ -287,6 +407,78 @@ impl Home {
         Grant::owner(&state.db, owner)?;
         current(&state.db, &self.id, group)?;
         posts(&state.db, group.id, 0, i64::MAX)
+    }
+
+    /// Only the owner sees the full public journal. Members build their own
+    /// context from the join boundary and the frozen mention, never this view.
+    pub fn group_page(
+        &self,
+        owner: &Credential,
+        group: &Group,
+        before: Option<i64>,
+        search: &str,
+        limit: usize,
+    ) -> Result<Vec<Post>> {
+        let state = self.state()?;
+        let db = &state.db;
+        Grant::owner(db, owner)?;
+        current(db, &self.id, group)?;
+        if !(1..=64).contains(&limit) {
+            return Err(Error::Invalid);
+        }
+        let end = before.unwrap_or(i64::MAX);
+        let mut page = if search.is_empty() {
+            let mut stmt = db.prepare_cached(&format!(
+                "SELECT {POST_FIELDS} FROM ch_posts p WHERE p.room=? AND p.id<? ORDER BY p.id DESC LIMIT ?"))?;
+            read_posts(db, stmt.query(params![group.id, end, limit as i64])?)?
+        } else {
+            let mut stmt = db.prepare_cached(&format!(
+                "SELECT {POST_FIELDS} FROM group_fts CROSS JOIN ch_posts p ON p.id=group_fts.rowid
+                 WHERE group_fts MATCH ('scope : ' || hex(?1) || ' AND ' || ?4)
+                 AND group_fts.rowid<?2 AND p.room=?1 AND p.profile=0 AND history_contains(p.body,?5)
+                 ORDER BY group_fts.rowid DESC LIMIT ?3"))?;
+            read_posts(
+                db,
+                stmt.query(params![
+                    group.id,
+                    end,
+                    limit as i64,
+                    crate::search::literal(search)?,
+                    search
+                ])?,
+            )?
+        };
+        page.reverse();
+        Ok(page)
+    }
+
+    pub fn locate_post(
+        &self,
+        owner: &Credential,
+        room: i64,
+        id: i64,
+        limit: usize,
+    ) -> Result<Vec<Post>> {
+        let state = self.state()?;
+        let db = &state.db;
+        Grant::owner(db, owner)?;
+        if !(1..=64).contains(&limit) {
+            return Err(Error::Invalid);
+        }
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT {POST_FIELDS} FROM ch_posts p WHERE p.room=?1 AND p.id<=(
+                 SELECT max(id) FROM (SELECT id FROM ch_posts WHERE room=?1 AND id>=?2
+                 ORDER BY id LIMIT ?3)) ORDER BY p.id DESC LIMIT ?4"
+        ))?;
+        let mut page = read_posts(
+            db,
+            stmt.query(params![room, id, limit.div_ceil(2) as i64, limit as i64])?,
+        )?;
+        if !page.iter().any(|post| post.id == id && !post.profile) {
+            return Err(Error::Missing);
+        }
+        page.reverse();
+        Ok(page)
     }
 
     pub fn group_work(
@@ -321,6 +513,41 @@ impl Home {
         Ok(work)
     }
 
+    /// The foreground composer posts and admits the explicitly selected peers
+    /// in the same transaction. An unavailable peer leaves the original draft
+    /// untouched. A replay only acknowledges the already committed post.
+    pub fn send_group(&self, owner: &Credential, group: &Group, input: &GroupInput) -> Result<i64> {
+        let mut state = self.state()?;
+        Grant::owner(&state.db, owner)?;
+        let choice = crate::chat::preference(state.device(self)?)?;
+        let tx = state.db.transaction()?;
+        current(&tx, &self.id, group)?;
+        let (post, fresh) = self.store_post(&tx, group, input)?;
+        if fresh {
+            for target in &input.mentions {
+                self.admit_member(&tx, group, post, target, &choice)?;
+            }
+        }
+        tx.commit()?;
+        crate::device::finish_group_draft(self, state.device(self)?, group.id, &input.request)?;
+        Ok(post)
+    }
+    pub fn group_attachment(
+        &self,
+        owner: &Credential,
+        room: i64,
+        post: i64,
+        id: &str,
+        offset: i64,
+    ) -> Result<Vec<u8>> {
+        let state = self.state()?;
+        Grant::owner(&state.db, owner)?;
+        state.db.query_row(
+             "SELECT substr(a.bytes,?4+1,65536) FROM chat_attachments a JOIN ch_posts p ON p.id=a.post
+              WHERE a.id=?1 AND p.room=?2 AND p.id=?3 AND ?4 BETWEEN 0 AND length(a.bytes)",
+              params![id,room,post,offset],|r|r.get(0)).optional()?.ok_or(Error::Missing)
+    }
+
     /// First admission freezes the visible public prefix for *all* peers in this round.
     pub fn claim_mention(
         &self,
@@ -330,10 +557,23 @@ impl Home {
         target: &Target,
     ) -> Result<i64> {
         let mut state = self.state()?;
+        Grant::owner(&state.db, owner)?;
+        let choice = crate::chat::preference(state.device(self)?)?;
         let tx = state.db.transaction()?;
-        Grant::owner(&tx, owner)?;
         current(&tx, &self.id, group)?;
-        self.check_target(&tx, target)?;
+        let run = self.admit_member(&tx, group, event, target, &choice)?;
+        tx.commit()?;
+        Ok(run)
+    }
+    fn admit_member(
+        &self,
+        tx: &Connection,
+        group: &Group,
+        event: i64,
+        target: &Target,
+        choice: &crate::chat::CompactionChoice,
+    ) -> Result<i64> {
+        self.check_target(tx, target)?;
         let who = &target.assistant;
         let (mentions, closed): (String, bool) = tx
             .query_row(
@@ -350,7 +590,7 @@ impl Home {
         }
         if let Some(run) = tx
             .query_row(
-                "SELECT run FROM ch_group_work WHERE trigger_post=? AND assistant=?",
+                "SELECT run FROM ch_group_work WHERE trigger_post=? AND assistant=? AND reply_to IS NOT NULL",
                 params![event, who],
                 |r| r.get(0),
             )
@@ -361,18 +601,18 @@ impl Home {
         if closed {
             return Err(Error::Stale);
         }
-        if tx.prepare("SELECT 1 FROM ch_group_work w JOIN runs r ON r.id=w.run JOIN ch_posts p ON p.id=w.trigger_post
-            WHERE p.room=? AND p.id<>? AND w.decision IS NULL AND r.phase IN (?,?,?,?)")?
-            .exists(params![group.id,event,Phase::Accepted,Phase::Requesting,Phase::Stopping,Phase::Answered])? {return Err(Error::Busy);}
+        if rounds::blocked(tx, group.id, event)? {
+            return Err(Error::Busy);
+        }
         tx.execute("UPDATE ch_posts SET anchor=(SELECT max(id) FROM ch_posts WHERE room=?) WHERE id=? AND anchor IS NULL",
             params![group.id,event])?;
-        let question = json!({"respondTo":event,"self":who}).to_string();
-        let run = admit(&tx, who, &format!("group:{event}:{who}"), &question)?;
+        let question = context::question(event, who);
+        let run = admit(tx, who, &format!("group:{event}:{who}"), &question)?;
+        choice.bind(tx, run)?;
         tx.execute(
             "INSERT INTO ch_group_work(run,trigger_post,assistant,reply_to) VALUES(?,?,?,?)",
             params![run, event, who, event],
         )?;
-        tx.commit()?;
         Ok(run)
     }
 
@@ -427,6 +667,9 @@ impl Home {
     }
 
     pub fn delete_group(&self, owner: &Credential, group: &Group) -> Result<()> {
+        self.erase_group(owner, group, true)
+    }
+    pub fn erase_group(&self, owner: &Credential, group: &Group, delete: bool) -> Result<()> {
         let mut state = self.state()?;
         let tx = state.db.transaction()?;
         Grant::owner(&tx, owner)?;
@@ -434,9 +677,34 @@ impl Home {
         let runs=tx.prepare("SELECT w.run FROM ch_group_work w JOIN ch_posts p ON p.id=w.trigger_post WHERE p.room=?")?
             .query_map([group.id],|r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
         forget_runs(&tx, &runs)?;
-        tx.execute("DELETE FROM ch_groups WHERE id=?", [group.id])?;
+        if delete {
+            tx.execute("DELETE FROM ch_groups WHERE id=?", [group.id])?;
+        } else {
+            tx.execute("DELETE FROM ch_members WHERE room=?", [group.id])?;
+            tx.execute("DELETE FROM ch_posts WHERE room=?", [group.id])?;
+            tx.execute(
+                "UPDATE ch_groups SET revision=revision+1 WHERE id=?",
+                [group.id],
+            )?;
+            profile(&tx, &self.id, group.id, &group.members)?;
+        }
         tx.commit()?;
-        Ok(())
+        let address = format!("group:{}", group.id);
+        let db = state.device(self)?;
+        if !delete {
+            // Clearing the journal leaves the unsent editor and its files alone.
+            db.execute(
+                "UPDATE chat_display SET hidden=NULL,seen=0 WHERE address=?",
+                [&address],
+            )?;
+            return Ok(());
+        }
+        let tx = db.transaction()?;
+        let staged = crate::device::staged(&tx, &address, None, true)?;
+        crate::device::forget(&tx, &address)?;
+        tx.commit()?;
+        crate::device::release(self, db, staged)?;
+        crate::device::retire_photos(self, db)
     }
 }
 
@@ -446,13 +714,17 @@ struct View {
     joined: i64,
     anchor: i64,
     moderated: bool,
+    event: i64,
+    manual: bool,
 }
 fn view(db: &Connection, run: i64) -> Result<View> {
-    db.query_row("SELECT p.room,w.assistant,m.joined,p.anchor,g.moderated FROM ch_group_work w
+    db.query_row("SELECT p.room,w.assistant,m.joined,CASE WHEN w.reply_to IS NULL THEN p.id ELSE p.anchor END,
+        g.moderated,p.id,w.reply_to IS NULL FROM ch_group_work w
         JOIN ch_posts p ON p.id=w.trigger_post JOIN ch_groups g ON g.id=p.room AND g.revision=p.revision
         JOIN ch_members m ON m.room=p.room AND m.assistant=w.assistant AND m.joined<=p.id
-        WHERE w.run=? AND w.decision IS NULL AND p.closed=0",[run],|r| Ok(View {
+        WHERE w.run=? AND w.decision IS NULL AND (w.reply_to IS NULL OR p.closed=0)",[run],|r| Ok(View {
             room:r.get(0)?,author:r.get(1)?,joined:r.get(2)?,anchor:r.get(3)?,moderated:r.get(4)?,
+            event:r.get(5)?,manual:r.get(6)?,
         })).optional()?.ok_or(Error::Stale)
 }
 fn draft(db: &Connection, run: i64) -> Result<View> {
@@ -460,7 +732,11 @@ fn draft(db: &Connection, run: i64) -> Result<View> {
     if work::phase(db, run)? != Phase::Accepted {
         return Err(Error::Stale);
     }
-    view(db, run)
+    let v = view(db, run)?;
+    if v.manual {
+        return Err(Error::Denied);
+    }
+    Ok(v)
 }
 
 pub(super) fn address(db: &Connection, run: i64, ids: &[String], reply_to: i64) -> Result<()> {
@@ -485,40 +761,20 @@ pub(super) fn address(db: &Connection, run: i64, ids: &[String], reply_to: i64) 
 }
 
 pub(super) fn validate(db: &Connection, run: i64, who: &str) -> Result<()> {
-    if view(db, run)?.author != who {
-        return Err(Error::Denied);
-    }
-    Ok(())
-}
-
-pub(super) fn history(db: &Connection, run: i64, who: &str) -> Result<History> {
     let v = view(db, run)?;
     if v.author != who {
         return Err(Error::Denied);
     }
-    let mut result = Vec::new();
-    let mut own = db.prepare(
-        "SELECT w.notes FROM ch_group_work w JOIN ch_posts p ON p.id=w.trigger_post
-        WHERE w.assistant=? AND p.room=? AND p.id>=? AND p.anchor=? AND w.run<=? ORDER BY w.run",
-    )?;
-    for post in posts(db, v.room, v.joined, v.anchor)? {
-        let mine = post.author.as_deref() == Some(who);
-        let value = if post.profile {
-            json!({"group":decode::<serde_json::Value>(&post.body)?,"self":who})
-        } else {
-            json!({"id":post.id,"owner":post.author.is_none(),"assistant":post.author,"name":post.author_name,
-                "text":post.body,"replyTo":post.reply_to,"mentions":post.mentions})
-        };
-        result.push((mine, value.to_string()));
-        for row in own.query_map(params![who, v.room, v.joined, post.id, run], |r| {
-            r.get::<_, String>(0)
-        })? {
-            for note in decode::<Vec<String>>(&row?)? {
-                result.push((true, json!({"privateWork":note}).to_string()));
-            }
-        }
+    if v.manual {
+        context::validate_manual(db, run, &v)?;
     }
-    Ok(result)
+    Ok(())
+}
+
+pub(crate) fn has_group_post(db: &Connection, run: i64) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT 1 FROM ch_group_work WHERE run=? AND reply_to IS NOT NULL")?
+        .exists([run])?)
 }
 
 pub(super) fn recoverable_phase(phase: Phase) -> bool {
@@ -539,11 +795,8 @@ fn recovery_preview(db: &Connection, run: i64) -> Result<Action> {
         JOIN ch_members m ON m.room=p.room AND m.assistant=w.assistant AND m.joined<=p.id
         WHERE w.run=? AND w.assistant=? AND w.publication IS NULL AND (w.decision IS NULL OR w.decision='expired')",
         params![run,author],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::Stale)?;
-    let parts = crate::resources::preview_parts(db, run)?;
-    if !parts
-        .iter()
-        .any(|p| matches!(p, crate::resources::Part::File(_)))
-    {
+    let mut parts = crate::resources::preview_parts(db, run)?;
+    if !parts.iter().any(crate::resources::Part::is_file) {
         return Err(Error::Missing);
     }
     crate::resources::validate_release(db, run)?;
@@ -573,6 +826,7 @@ fn recovery_preview(db: &Connection, run: i64) -> Result<Action> {
     if !confirmed {
         return Err(Error::Stale);
     }
+    parts.retain(crate::resources::Part::is_file);
     Ok(Action::Publish {
         room,
         author,

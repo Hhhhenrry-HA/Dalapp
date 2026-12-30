@@ -1,0 +1,18 @@
+<resources>
+    <string name="maintenance_schedule_failed">未能安排后台整理。请重新打开应用，检查后台运行权限。</string>
+    <string name="context_clear">删除聊天记录</string>
+    <string name="context_clear_title">删除与 %1$s 的聊天记录？</string>
+    <string name="context_clear_body">将永久删除全部私聊消息、压缩摘要和仅用于这段聊天的附件，并重置对话用量。此操作无法撤销。\n\n已整理的记忆会保留。如需删除，请前往好友的私有记忆或我的共享记忆页。好友设定、工作区、定时任务和群聊也会保留。</string>
+    <string name="context_clear_confirm">永久删除</string>
+    <string name="context_clear_done">聊天记录已删除，记忆已保留。</string>
+    <string name="context_topic">新话题</string>
+    <string name="context_unchanged">这次没有可进一步压缩的内容，原文已保留。</string>
+    <string name="context_topic_title">和 %1$s 开始新话题？</string>
+    <string name="context_topic_body">之后回复时不再自动带上之前的对话。聊天记录仍能翻看和搜索，已经整理的记忆会保留。</string>
+    <string name="context_topic_start">开始新话题</string>
+    <string name="context_confirm_history">以扣除输出预留后的可用输入空间为准，优先为最新原文保留 15%，压缩后目标占用 25%。聊天原文仍可查看。</string>
+    <string name="context_settings_scope">所有助手共用这套设置。压缩和自动整理都会调用模型，可能产生费用。</string>
+    <string name="chat_welcome_model_cost">选择模型不会收费。发送消息、压缩上下文和自动整理记忆可能产生模型费用。自动整理的改动可在私聊中查看，7 天内可逐条撤销。</string>
+    <string name="context_automatic_memory">私聊和自己派出的分身会自动整理记忆。可在私聊查看改动，7 天内逐条撤销。群聊和受托工作不参与。</string>
+    <string name="message_repeat_risk">重答会替换这次回复和工具记录。已完成的操作不会撤销，工具可能再次执行。</string>
+</resources>

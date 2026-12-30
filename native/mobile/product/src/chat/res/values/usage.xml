@@ -1,0 +1,24 @@
+<resources>
+    <string name="usage_title">用量与请求日志</string>
+    <string name="usage_retry">无法读取用量，点此重试</string>
+    <string name="usage_removed_service">已移除的服务</string>
+    <string name="usage_summary">整理上下文 · %1$s</string>
+    <string name="usage_memory">整理记忆 · %1$s</string>
+    <string name="usage_log_scope">请求记录（保留报错信息，不保存完整请求或响应）</string>
+    <string name="usage_upstream">服务返回的错误</string>
+    <string name="usage_http_code">HTTP %1$d</string>
+    <string name="usage_no_detail">服务没有返回可显示的错误说明。</string>
+    <string name="usage_no_status">没有收到 HTTP 状态码。</string>
+    <string name="usage_summary_empty">服务返回了空摘要，已保留原文。</string>
+    <string name="usage_summary_large">摘要超出了可用上下文，已保留原文。</string>
+    <string name="usage_summary_no_savings">摘要没有缩短上下文，已保留原文。</string>
+    <string name="usage_open_details">查看详情</string>
+    <string name="usage_confirmed">请求已完成</string>
+    <string name="usage_unknown">请求结果待核对</string>
+    <string name="usage_reconciled">已核对结果</string>
+    <string name="usage_pending">请求进行中</string>
+    <string name="usage_superseded">收到补充，已停止原请求</string>
+    <string name="usage_failed">请求未成功完成</string>
+    <string name="usage_status">HTTP %1$s · %2$s</string>
+    <string name="usage_duration">%1$d 毫秒</string>
+</resources>

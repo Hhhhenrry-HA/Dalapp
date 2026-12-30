@@ -2,11 +2,7 @@ package com.henry.dalapp.mobile
 
 import com.henry.dalapp.agent.*
 import com.henry.dalapp.session.UiMessages
-import com.henry.dalapp.storage.ConversationSummary
-import com.henry.dalapp.storage.PrivateModels
-import dev.zacsweers.metro.AppScope
-import dev.zacsweers.metro.Inject
-import dev.zacsweers.metro.SingleIn
+import com.henry.dalapp.storage.ChatStamp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.*
@@ -14,16 +10,28 @@ import kotlinx.serialization.json.*
 internal const val READ_FAILED = "部分模型服务暂时无法读取，请重新打开模型设置。"
 private const val SAVED_ONLY = "服务已保存，模型未切换。请核对后重新选择。"
 
-internal data class ChatModel(val revision: Long, val record: String?, val effort: ReasoningLevel)
+internal data class ChatModel(
+    val revision: Long, val record: String?, val effort: ReasoningLevel,
+    val policy: Long, val mode: ApprovalMode, val service: String?, val inputLimit: Int, val trigger: Int?,
+)
+
+private val ApprovalMode.wire get() = when (this) {
+    ApprovalMode.ASK -> "Ask"
+    ApprovalMode.AUTO -> "Automatic"
+}
 
 internal fun PhoneHome.selection(owner: String): ChatModel {
     val state = command("models") { put("target", target(owner)) }.jsonObject
+    val mode = ApprovalMode.entries.single { it.wire == state.string("mode") }
     val selected = state.getValue("selected") as? JsonObject
-        ?: return ChatModel(state.number("revision"), null, ReasoningLevel.AUTO)
+    fun chosen(id: String?, effort: ReasoningLevel, limit: Int) =
+        ChatModel(state.number("revision"), id, effort, state.number("policy"), mode, selected?.string("service"),
+            limit, state.getValue("trigger").jsonPrimitive.intOrNull)
+    if (selected == null) return chosen(null, ReasoningLevel.AUTO, 0)
     val model = selected.getValue("model").jsonObject
     val effort = if (model.flag("reasoning")) ReasoningLevel.valueOf(model.string("reasoning_effort").uppercase())
         else ReasoningLevel.OFF
-    return ChatModel(state.number("revision"), model.getValue("record").jsonObject.string("id"), effort)
+    return chosen(model.getValue("record").jsonObject.string("id"), effort, state.number("input_limit").toInt())
 }
 
 private data class ServiceRecord(val revision: Long, val profile: ProviderProfile?)
@@ -54,15 +62,13 @@ private fun PhoneHome.chooseRecord(owner: String, expected: Long, preset: ModelP
 }
 
 /** The directory supplies choices. Only a private conversation owns a choice. */
-@Inject
-@SingleIn(AppScope::class)
 class AssistantModels(
     private val resident: AndroidResident,
     private val messages: UiMessages,
-) : PrivateModels {
-    override val changes: StateFlow<Long> get() = resident.changes
+) {
+    val changes: StateFlow<Long> get() = resident.changes
 
-    override suspend fun create(name: String): String = resident.change {
+    suspend fun create(name: String): String = resident.change {
         command("create") { put("name", name) }.jsonObject.string("assistant")
     }
 
@@ -80,22 +86,24 @@ class AssistantModels(
         profiles to owner?.let { selection(it) }
     }
 
-    override suspend fun profiles() = directory(null).first
-
-    override suspend fun project(chat: ConversationSummary) = resident.read {
-        val selected = selection(chat.id)
-        chat.copy(presetId = selected.record, reasoningLevel = selected.effort, modelRevision = selected.revision)
+    suspend fun choose(expected: ChatStamp, preset: ModelPreset) = resident.change {
+        chooseRecord(expected.owner, expected.selection, preset, service(checkNotNull(preset.providerProfileId)))
     }
 
-    override suspend fun choose(expected: ConversationSummary, preset: ModelPreset) = resident.change {
-        chooseRecord(expected.id, expected.modelRevision, preset, service(checkNotNull(preset.providerProfileId)))
-    }
-
-    override suspend fun think(expected: ConversationSummary, level: ReasoningLevel) = resident.change {
+    suspend fun think(expected: ChatStamp, level: ReasoningLevel) = resident.change {
         command("choose_effort") {
-            put("target", target(expected.id))
-            put("expected", expected.modelRevision)
+            put("target", target(expected.owner))
+            put("expected", expected.selection)
             put("effort", level.name.lowercase())
+        }
+        Unit
+    }
+
+    suspend fun permissions(expected: ChatStamp, mode: ApprovalMode) = resident.change {
+        command("set_channel_mode") {
+            put("target", target(expected.owner))
+            put("policy", expected.policy)
+            put("mode", mode.wire)
         }
         Unit
     }
@@ -131,4 +139,17 @@ class AssistantModels(
     }
 
     internal suspend fun fetch(profile: ProviderProfile) = resident.read { discover(profile) }
+
+    suspend fun suggest(ids: List<String>): List<ProviderModel> = resident.read {
+        command("suggest_models") { put("ids", Json.encodeToJsonElement(ids)) }.jsonArray.map {
+            val row = it.jsonObject
+            ProviderModel(
+                modelId = row.string("name"),
+                supportsVision = row.flag("vision"),
+                supportsTools = row.flag("tools"),
+                supportsReasoning = row.flag("reasoning"),
+                reasoningLevel = ReasoningLevel.valueOf(row.string("reasoning_effort").uppercase()),
+            )
+        }
+    }
 }

@@ -7,8 +7,13 @@ mod database;
 mod package;
 mod readable;
 mod validate;
+pub(crate) use backup::backup_prefix;
+pub(crate) use database::check_live;
 
-pub use backup::{BackupReceipt, BackupSelection, ImportSummary, import_backup};
+pub use backup::{
+    BackupReceipt, BackupSelection, ImportSummary, MAX_ARCHIVE_BYTES, MIN_PASSPHRASE_BYTES,
+    import_backup,
+};
 
 use crate::{
     Credential, Error, Grant, Home, Result, Target, Version, archive, chat, resources, unique,
@@ -85,6 +90,7 @@ impl Home {
         Grant::owner(&tx, owner)?;
         database::check_live(&tx, &self.id)?;
         tx.execute_batch("REINDEX;")?;
+        crate::search::rebuild_home(&tx)?;
         database::check_integrity(&tx)?;
         tx.commit()?;
         Ok(())
@@ -145,7 +151,7 @@ impl Restored {
     pub fn targets(&self) -> Result<Vec<Target>> {
         Ok(self
             .db
-            .prepare("SELECT id FROM assistants ORDER BY id")?
+            .prepare("SELECT id FROM active_contacts ORDER BY id")?
             .query_map([], |row| {
                 Ok(Target {
                     home: self.identity().to_owned(),
@@ -159,7 +165,7 @@ impl Restored {
         if target.home != self.identity()
             || !self
                 .db
-                .prepare("SELECT 1 FROM assistants WHERE id=?")?
+                .prepare("SELECT 1 FROM active_contacts WHERE id=?")?
                 .exists([&target.assistant])?
         {
             return Err(Error::Denied);

@@ -11,4 +11,8 @@ interface ServiceConnections {
     interface Writer {
         void save(byte[] slot, byte[] value) throws Exception;
     }
+
+    interface Editable extends ServiceConnections, Writer {
+        void forgetBoth(String service) throws Exception;
+    }
 }

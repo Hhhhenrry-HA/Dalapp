@@ -15,7 +15,7 @@ const MAX_SOURCE_BYTES: usize = 512;
 const MAX_QUERY_BYTES: usize = 512;
 const SNIPPET_CHARS: usize = 256;
 const MAX_QUERY_CHARS: usize = SNIPPET_CHARS / 2;
-const MAX_RESULTS: usize = 10;
+use dalapp_kernel::resources::MAX_WEB_RESULTS as MAX_RESULTS;
 const MAX_WEB_BYTES: usize = 256 << 10;
 const MAX_URL_BYTES: usize = 2048;
 const WEB_SNIPPET_CHARS: usize = 800;
@@ -145,12 +145,19 @@ impl<F: Fn(&[u8]) -> Result<WireReply>> Tavily<F> {
     }
 
     pub fn invoke(&self, query: &str, control: &Control<'_>) -> Result<Outcome> {
+        self.search(query, control, false)
+    }
+
+    pub fn search(&self, query: &str, control: &Control<'_>, exa: bool) -> Result<Outcome> {
         let Some(query) = clean_query(query) else {
             return Ok(Outcome::NotSent);
         };
-        let request = serde_json::to_vec(&json!({"query":query,"max_results":self.max_results,
-            "search_depth":"basic","chunks_per_source":1}))
-        .map_err(|_| Error::Invalid)?;
+        let body = if exa {
+            json!({"query":query,"numResults":self.max_results,"contents":{"highlights":{"maxCharacters":WEB_SNIPPET_CHARS}}})
+        } else {
+            json!({"query":query,"max_results":self.max_results,"search_depth":"basic","chunks_per_source":1})
+        };
+        let request = serde_json::to_vec(&body).map_err(|_| Error::Invalid)?;
         if control.cancelled() {
             return Ok(Outcome::NotSent);
         }
@@ -162,7 +169,7 @@ impl<F: Fn(&[u8]) -> Result<WireReply>> Tavily<F> {
         let results = ((200..300).contains(&status) && body.len() <= MAX_WEB_BYTES)
             .then(|| std::str::from_utf8(&body).ok().and_then(|s| event(s).ok()))
             .flatten()
-            .and_then(|v| project_results(&v, self.max_results));
+            .and_then(|v| project_results(&v, self.max_results, exa));
         // A confirmed exchange with an unusable body is a failure, not an empty
         // success. The kernel validates the receipt and rechecks access at release.
         Ok(match results {
@@ -175,7 +182,7 @@ impl<F: Fn(&[u8]) -> Result<WireReply>> Tavily<F> {
     }
 }
 
-fn project_results(value: &Value, limit: usize) -> Option<Vec<Value>> {
+fn project_results(value: &Value, limit: usize, exa: bool) -> Option<Vec<Value>> {
     Some(
         value
             .get("results")?
@@ -195,14 +202,22 @@ fn project_results(value: &Value, limit: usize) -> Option<Vec<Value>> {
                     || url.to_owned(),
                     |s| s.chars().take(WEB_TITLE_CHARS).collect(),
                 );
-                let snippet: String = item
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim()
-                    .chars()
-                    .take(WEB_SNIPPET_CHARS)
-                    .collect();
+                let highlights;
+                let excerpt = if exa {
+                    highlights = item["highlights"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    highlights.as_str()
+                } else {
+                    item["content"].as_str().unwrap_or_default()
+                };
+                let snippet: String = excerpt.trim().chars().take(WEB_SNIPPET_CHARS).collect();
                 Some(json!({"title":title,"url":url,"snippet":snippet}))
             })
             .take(limit)
@@ -321,7 +336,7 @@ impl<F: Fn(&str) -> Result<WireReply>> WebFetch<F> {
     }
 }
 
-fn extract_text(raw: &str) -> String {
+pub fn extract_text(raw: &str) -> String {
     let trimmed = raw.trim();
     if !trimmed.contains('<') {
         return collapse_ws(trimmed);

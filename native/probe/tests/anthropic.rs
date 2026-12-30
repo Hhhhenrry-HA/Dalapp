@@ -280,6 +280,41 @@ fn preserves_signed_block_order_and_replays_every_result_in_the_next_user_messag
         .unwrap();
     assert_eq!(final_turn.text, "雪");
 
+    let mut mixed = continuation.clone();
+    mixed.model = "relay/deepseek-v4-pro".into();
+    mixed.messages.splice(
+        1..1,
+        [
+            Message::Assistant {
+                text: "Read the file".into(),
+                reasoning: None,
+                calls: vec![dalapp_kernel::chat::ToolCall {
+                    id: "old".into(),
+                    name: "lookup".into(),
+                    arguments: json!({}),
+                }],
+            },
+            Message::Tool {
+                id: "old".into(),
+                value: json!("done"),
+            },
+            Message::User("continue".into()),
+        ],
+    );
+    let mut slots = replay.to_vec();
+    slots.splice(1..1, [None, None, None]);
+    Messages::new(|_, body| {
+        let data: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(
+            data["messages"][1]["content"][0],
+            json!({"type":"thinking","thinking":"Read the file"})
+        );
+        assert_eq!(&data["messages"][3]["content"], slots[4].as_ref().unwrap());
+        Ok(final_wire.as_bytes())
+    })
+    .generate_step(OP, &mixed, &slots, &mut |_| true)
+    .unwrap();
+
     let reject = Messages::new(|_: &str, _: &[u8]| -> dalapp_kernel::Result<&[u8]> {
         panic!("invalid replay was dispatched")
     });

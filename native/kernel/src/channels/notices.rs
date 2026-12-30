@@ -5,6 +5,32 @@ use super::*;
 
 const BATCH: usize = 64;
 
+#[derive(Serialize)]
+pub(crate) struct MemoryCounts {
+    created: i64,
+    updated: i64,
+    shared: i64,
+}
+
+// Private in-chat hint only. Never put source text, shared memory names
+// or a fake model run on Android's notification surface.
+pub(crate) fn memory_counts(db: &Connection, who: &str, cutoff: i64) -> Result<MemoryCounts> {
+    Ok(db
+        .prepare_cached(
+            "SELECT count(*)-count(u.prior_revision), count(u.prior_revision),
+        count(*) FILTER (WHERE i.owner IS NULL)
+        FROM res_memory_undo u JOIN res_items i ON i.id=u.item AND i.revision=u.revision
+        WHERE u.assistant=? AND u.created_ms>?",
+        )?
+        .query_row(params![who, cutoff], |r| {
+            Ok(MemoryCounts {
+                created: r.get(0)?,
+                updated: r.get(1)?,
+                shared: r.get(2)?,
+            })
+        })?)
+}
+
 impl Notice {
     pub(super) fn event(&self) -> String {
         match &self.kind {
@@ -40,16 +66,24 @@ fn answers(
         NOT EXISTS(SELECT 1 FROM assistants other WHERE other.id<>a.id AND trim(other.name)=trim(a.name) COLLATE NOCASE)
         FROM runs r
         JOIN assistants a ON a.id=r.assistant AND a.policy=r.policy
-        JOIN chat_turns t ON t.run=r.id AND t.current=1
+        JOIN chat_turns t ON t.run=r.id
         JOIN chat_selection s ON s.assistant=a.id AND s.revision=t.selection AND s.service=t.service
         JOIN home h ON h.singleton=1
         WHERE r.scope=0 AND r.origin=?1 AND r.phase=?2 AND r.id>(SELECT after_run FROM ch_session)
         AND ((?3 IS NULL AND NOT EXISTS(SELECT 1 FROM ch_seen WHERE recipient=?1
             AND event IN ('answer:'||r.id||':true','answer:'||r.id||':false'))) OR r.id=?3)
-        AND NOT EXISTS(SELECT 1 FROM runs n WHERE n.assistant=r.assistant AND n.scope=0 AND n.id>r.id)
+        AND NOT EXISTS(SELECT 1 FROM runs n WHERE n.assistant=r.assistant AND n.scope=0 AND n.id>r.id
+          AND NOT (n.request GLOB ?5 AND EXISTS (
+            SELECT 1 FROM chat_turns t WHERE t.run=n.id AND t.manual_epoch IS NOT NULL)))
         ORDER BY r.id LIMIT ?4")?;
     let rows = query.query_map(
-        params![recipient, Phase::Answered, run, limit as i64],
+        params![
+            recipient,
+            Phase::Answered,
+            run,
+            limit as i64,
+            crate::chat::IDLE_PATTERN
+        ],
         |r| {
             Ok(Notice {
                 run: r.get(0)?,
@@ -82,7 +116,7 @@ pub(crate) fn check_reply(db: &Connection, recipient: i64, notice: &Notice) -> R
     Ok(())
 }
 
-fn batch(db: &Connection, recipient: i64, foreground: bool) -> Result<Vec<Notice>> {
+pub(super) fn batch(db: &Connection, recipient: i64, foreground: bool) -> Result<Vec<Notice>> {
     let mut result = approvals::channel_batch(db, recipient, true, foreground, BATCH)?;
     if result.len() == BATCH {
         return Ok(result);
@@ -123,7 +157,7 @@ fn batch(db: &Connection, recipient: i64, foreground: bool) -> Result<Vec<Notice
     Ok(result)
 }
 
-fn owner(db: &Connection, key: &Credential) -> Result<i64> {
+pub(super) fn owner(db: &Connection, key: &Credential) -> Result<i64> {
     let (recipient, owner) = approvals::identity(db, key)?;
     if !owner {
         return Err(Error::Denied);

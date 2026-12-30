@@ -65,8 +65,8 @@ impl ResourceHost for Restricted<'_> {
             return Err(Error::Missing);
         }
         if service.body == "full" {
-            // Fills a writable private run's catalog together with history_search, memory_create and skill_create.
-            return Ok((0..chat::MAX_TOOLS - 3)
+            // Fill the remaining space after all owner tools in a private chat.
+            return Ok((0..chat::MAX_TOOLS - super::OWNER_TOOLS.len())
                 .map(|n| McpTool {
                     name: format!("tool{n}"),
                     description: String::new(),
@@ -128,7 +128,7 @@ impl ResourceHost for Restricted<'_> {
                 })
             }
             Request::Mcp { .. } => Ok(Outcome::NotSent),
-            Request::Retrieve { query } | Request::WebSearch { query } => {
+            Request::Retrieve { query } | Request::WebSearch { query, .. } => {
                 let rows = [("a", "定稿：周三"), ("b", "预算：周五")];
                 let hit = rows
                     .iter()

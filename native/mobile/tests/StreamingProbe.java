@@ -145,6 +145,9 @@ final class StreamingProbe {
         CountDownLatch blockClosed = new CountDownLatch(1);
         CountDownLatch closeBlockEntered = new CountDownLatch(1);
         CountDownLatch closeBlockCancelled = new CountDownLatch(1);
+        CountDownLatch correctionStarted = new CountDownLatch(1);
+        CountDownLatch correctionCancelled = new CountDownLatch(1);
+        AtomicBoolean corrected = new AtomicBoolean();
 
         CountDownLatch[] entered = new CountDownLatch[4];
         CountDownLatch[] aborted = new CountDownLatch[4];
@@ -178,6 +181,8 @@ final class StreamingProbe {
                 }
                 boolean holdForStop = payload.contains("HOLD_STOP");
                 boolean holdForClose = payload.contains("HOLD_CLOSE");
+                boolean beforeCorrection = payload.contains("FIRST_INSTRUCTION") && !payload.contains("CHANGE_DATE");
+                if (payload.contains("FIRST_INSTRUCTION") && payload.contains("CHANGE_DATE")) corrected.set(true);
                 return new Stream() {
                     private final CountDownLatch gate = new CountDownLatch(1);
                     private boolean sent;
@@ -194,6 +199,11 @@ final class StreamingProbe {
 
                     @Override
                     public byte[] read(int maxBytes) throws Exception {
+                        if (beforeCorrection) {
+                            correctionStarted.countDown();
+                            gate.await(5, TimeUnit.SECONDS);
+                            return null;
+                        }
                         if (phase == 2) {
                             if (!sent) {
                                 sent = true;
@@ -220,6 +230,7 @@ final class StreamingProbe {
 
                     @Override
                     public void cancel() {
+                        if (beforeCorrection) correctionCancelled.countDown();
                         if (phase >= 0) aborted[phase].countDown();
                         if (holdForStop) blockCancelled.countDown();
                         if (holdForClose) closeBlockCancelled.countDown();
@@ -267,6 +278,19 @@ final class StreamingProbe {
             check(detail.contains("\"usage\":{\"input\":99,\"output\":7,\"source\":\"reported\"}"), "missing_usage:" + detail);
             check(detail.contains("\"service\":\"test\"") && detail.contains("\"model\":\"alpha\""), "missing_model_meta:" + detail);
 
+            // An explicit correction ends exactly this blocked read. The replacement
+            // has both messages, no replay of the original request and a fresh signal.
+            int beforeCorrection = httpCalls.get();
+            String correctedRun = sendChecked(app, home, target1, "original", "FIRST_INSTRUCTION").replaceAll("[^0-9]", "");
+            check(correctionStarted.await(3,TimeUnit.SECONDS), "first_byte_not_waiting");
+            String token = field(waitPhase(app, home, target1, correctedRun, "Requesting"), "input_token");
+            String offer = text(app.exchange(intent(home, "offer_input", target1 + ",\"run\":" + correctedRun
+                    + ",\"token\":\"" + token + "\",\"input\":{\"request\":\"correction\",\"text\":\"CHANGE_DATE\",\"later\":false}")));
+            check(offer.equals("{\"ok\":null}"), "correction_rejected:" + offer);
+            check(correctionCancelled.await(700,TimeUnit.MILLISECONDS), "first_byte_not_interrupted");
+            String receipt = waitPhase(app, home, target1, correctedRun, "Answered");
+            check(receipt.contains("\"outcome\":\"Superseded\"") && corrected.get()
+                    && httpCalls.get()==beforeCorrection+2, "wrong_interruption_receipt:" + receipt);
             String[] waits = {"WAIT_OPEN", "WAIT_STATUS", "WAIT_PARTIAL", "WAIT_CLOSE"};
             for (int i = 0; i < waits.length; i++) {
                 String lane = field(text(app.exchange(intent(home, "create", ",\"name\":\"" + waits[i] + "\""))), "assistant");

@@ -2,14 +2,24 @@
 //! the trusted process, never by the client. No database lock crosses either call.
 use super::{
     ChatModel, Delta, Message, Request, Selection, ToolCall, ToolResult, Tools, Turn, context,
-    effects, history,
+    effects, history, input,
     plan::{self, Tracker, code},
-    services, versions,
+    reply, services,
 };
 use crate::{Error, Home, Phase, Result, Target, archive, channels, resources, work};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use std::{borrow::Cow, collections::HashSet, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
+
+enum Parallel<'a> {
+    Readers(&'a [&'a (dyn Tools + Sync)]),
+    Reviewed(&'a dyn super::ReviewedBatch),
+}
 
 const MAX_CALLS: usize = 128;
 const MAX_BYTES: usize = 1 << 20;
@@ -31,29 +41,65 @@ pub enum Progress {
 }
 
 pub struct Runtime<'a> {
+    summary: Option<(&'a str, i64, &'a dyn ChatModel)>,
     service: &'a str,
     model: &'a dyn ChatModel,
     vision: Option<&'a str>,
     preset_vision: bool,
     place: Option<&'a str>,
+    meter: Option<&'a super::ContextMeter<'a>>,
     tools: Vec<&'a dyn Tools>,
     observer: Option<&'a dyn Fn(Progress)>,
     yield_signal: Option<&'a dyn Fn() -> bool>,
+    interrupt: Option<Arc<AtomicBool>>,
     retry: &'a [Duration],
 }
 impl<'a> Runtime<'a> {
     pub fn new(service: &'a str, model: &'a dyn ChatModel) -> Self {
         Self {
+            summary: None,
             service,
             model,
             vision: None,
             preset_vision: false,
             place: None,
+            meter: None,
             tools: Vec::new(),
             observer: None,
             yield_signal: None,
+            interrupt: None,
             retry: RETRY_DELAYS,
         }
+    }
+    /// Only the worker's own transport may be interrupted by an owner input.
+    pub fn interactive(mut self, signal: Arc<AtomicBool>) -> Self {
+        self.interrupt = Some(signal);
+        self
+    }
+    pub fn with_summary(
+        mut self,
+        service: &'a str,
+        revision: i64,
+        model: &'a dyn ChatModel,
+    ) -> Self {
+        self.summary = Some((service, revision, model));
+        self
+    }
+    pub fn with_context_meter(mut self, meter:&'a super::ContextMeter<'a>) -> Self {
+        self.meter = Some(meter);
+        self
+    }
+    pub(super) fn summary_model(
+        &self,
+        policy: &super::CompactionPolicy,
+    ) -> Result<&'a dyn ChatModel> {
+        let Some(t) = &policy.summary else {
+            return Ok(self.model);
+        };
+        self.summary
+            .filter(|(service, revision, _)| *service == t.service && *revision == t.revision)
+            .map(|(_, _, m)| m)
+            .ok_or(Error::Missing)
     }
     /// Ask the runner to yield a scheduled task at the next clean batch boundary
     /// (for example when a mobile/OS background wake window is about to close).
@@ -103,9 +149,11 @@ impl<'a> Runtime<'a> {
 pub(super) struct Active {
     pub run: i64,
     pub(super) target: Target,
-    scoped: bool,
+    pub(super) scoped: bool,
+    pub(super) thread: Option<i64>,
+    manual_epoch: Option<i64>,
+    pub(super) compaction: Option<super::CompactionPolicy>,
     task: bool,
-    based_on: Option<i64>,
     pub(super) chosen: Selection,
 }
 
@@ -137,41 +185,38 @@ pub(crate) fn check_resources(db: &Connection, assistant: &str, run: i64) -> Res
 }
 
 impl Active {
-    fn claim(home: &Home, run: i64, service: &str) -> Result<Self> {
+    fn claim(home: &Home, run: i64, runtime: &Runtime<'_>) -> Result<Self> {
         let mut state = home.state()?;
         let tx = state.db.transaction()?;
         if work::phase(&tx, run)? != Phase::Accepted {
             return Err(Error::Stale);
         }
-        let (assistant, scoped, based_on, revision, expected, model_name): (
-            String,
-            bool,
-            Option<i64>,
-            i64,
-            String,
-            String,
-        ) = tx
+        let (assistant, scoped, revision, expected, model_name, manual_epoch) = tx
             .query_row(
-                "SELECT r.assistant,r.scope,c.based_on,c.selection,c.service,c.model FROM runs r JOIN chat_turns c ON c.run=r.id WHERE r.id=?",
+                "SELECT r.assistant,r.scope,c.selection,c.service,c.model,c.manual_epoch
+                 FROM runs r JOIN chat_turns c ON c.run=r.id WHERE r.id=?",
                 [run],
                 |r| {
                     Ok((
-                        r.get(0)?,
+                        r.get::<_, String>(0)?,
                         r.get(1)?,
                         r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
                     ))
                 },
             )
             .optional()?
             .ok_or(Error::Stale)?;
+        let service = runtime.service;
         if expected != service {
             return Err(Error::Denied);
         }
         resources::settled(&tx, run)?;
         let task = scoped && channels::is_task_run(&tx, run)?;
+        let thread = channels::work_thread(&tx, run)?;
+        let compaction = super::CompactionPolicy::read(&tx, run)?;
         let chosen_opt = if task {
             services::preset_for(&tx, service, revision, &model_name)?
         } else {
@@ -193,7 +238,19 @@ impl Active {
             return Err(error);
         }
         work::transition(&tx, run, Phase::Accepted, Phase::Requesting)?;
+        let token = if manual_epoch.is_none() && runtime.interrupt.is_some() {
+            Self::window_token(&tx, run)?
+        } else {
+            None
+        };
         tx.commit()?;
+        if let (Some(token), Some(signal)) = (token, &runtime.interrupt) {
+            state
+                .inputs
+                .entry(run)
+                .or_default()
+                .open(token, signal.clone());
+        }
         Ok(Self {
             run,
             target: Target {
@@ -201,8 +258,10 @@ impl Active {
                 assistant,
             },
             scoped,
+            thread,
+            manual_epoch,
+            compaction,
             task,
-            based_on,
             chosen,
         })
     }
@@ -237,7 +296,11 @@ impl Active {
                 self.chosen.model.name
             ])?
         };
-        if !valid {
+        if !valid
+            || (self.manual_epoch.is_some()
+                && !self.scoped
+                && self.manual_epoch != Some(history::epoch(db, &self.target.assistant)?))
+        {
             return Err(Error::Stale);
         }
         if self.scoped {
@@ -246,96 +309,129 @@ impl Active {
         Ok(())
     }
 
-    fn cancelled(&self, home: &Home) -> bool {
+    pub(super) fn cancelled(&self, home: &Home) -> bool {
         home.state().and_then(|s| self.check(&s.db)).is_err()
     }
 
-    fn request<'a>(&self, home: &Home, runtime: &Runtime<'a>) -> Result<Step<'a>> {
+    fn catalog<'a>(&self, home: &Home, runtime: &Runtime<'a>) -> Result<(Vec<super::ToolSpec>, super::catalog::Catalog<'a>, bool)> {
         let mut tools = vec![];
         let mut catalog = super::catalog::Catalog::default();
+        let mut delivery = false;
         if self.chosen.model.tools {
+            if let Some(rules) = reply::selected(&home.state()?.db, self.run)? {
+                delivery = true;
+                catalog.install(&reply::Protocol, reply::specs(&rules), &mut tools)?;
+            }
             for host in &runtime.tools {
                 self.check(&home.state()?.db)?;
                 catalog.install(*host, host.fixed(&self.target, self.run)?, &mut tools)?;
             }
             for host in &runtime.tools {
                 self.check(&home.state()?.db)?;
-                // One slot stays reserved for the run's plan tool.
-                let remaining = super::MAX_TOOLS.saturating_sub(tools.len() + 1);
+                let remaining = super::catalog::remaining(&tools);
                 catalog.install(
                     *host,
                     host.extensions(&self.target, self.run, remaining)?,
                     &mut tools,
                 )?;
             }
-            if !tools.is_empty() {
-                if tools.len() >= super::MAX_TOOLS {
-                    return Err(Error::Budget);
-                }
-                if tools.iter().any(|t| t.name == plan::NAME) {
-                    return Err(Error::Invalid);
-                }
-                tools.push(plan::spec());
-            }
+            super::catalog::finish(&mut tools)?;
         }
+        Ok((tools, catalog, delivery))
+    }
+
+    pub(super) fn manual_request(&self, home: &Home, runtime:&Runtime<'_>) -> Result<(Request, super::compact::Window)> {
+        // Use the actual next-send meter. A maintenance job has no business
+        // discovering a live MCP directory or minting a delivery receipt.
+        let (mut request, extensions) = if self.scoped {
+            (Request::default(),0)
+        } else if let Some(meter) = runtime.meter {
+            let next = context::NextRequest::new(&home.state()?.db)?;
+            next.frame(home,meter,&self.target,resources::Audience::Private,&self.chosen.model,false)?
+        } else {
+            let (tools, _, _) = self.catalog(home,runtime)?;
+            (super::prompt::frame(&home.state()?.db, &self.target.assistant,
+                super::prompt::Source::Run(self.run,false), runtime.place, &self.chosen.model, tools)?,0)
+        };
+        let state = home.state()?;
+        let db = &state.db;
+        self.check(db)?;
+        let mut window = if self.scoped && self.thread.is_none() {
+            let projection = channels::context(db,self.run)?;
+            request.messages = projection.messages;
+            super::compact::Window::group(projection.through, projection.fold)
+        } else {
+            context::project(db, &home.root, self, i64::MAX, &mut request)?
+        };
+        window.current = request.messages.len();
+        window.extension_bytes = extensions;
+        Ok((request, window))
+    }
+
+    fn request<'a>(&self, home: &Home, runtime: &Runtime<'a>) -> Result<Step<'a>> {
+        let (tools, catalog, delivery) = self.catalog(home, runtime)?;
         let mut state = home.state()?;
         let tx = state.db.transaction()?;
         self.check(&tx)?;
-        let (seq,question,base):(i64,String,Option<i64>)=tx.query_row("SELECT q.seq,m.content,r.base_run FROM chat_turns c
-            JOIN messages q ON q.run=c.root AND q.reply=0 JOIN messages m ON m.run=c.run AND m.reply=0
-            JOIN runs r ON r.id=c.run WHERE c.run=?",[self.run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        let mut messages = vec![];
-        if self.scoped {
-            for (answer, text) in channels::context(&tx, self.run)? {
-                if answer && text.trim().is_empty() {
-                    continue;
-                }
-                messages.push(if answer {
-                    Message::Assistant {
-                        text,
-                        reasoning: None,
-                        calls: vec![],
-                    }
-                } else {
-                    Message::User(text)
-                });
-            }
-        } else if let Some(id) = base {
+        let (seq, question, base): (i64, String, Option<i64>) = tx.query_row(
+            "SELECT m.seq,m.content,r.base_run FROM chat_turns c
+            JOIN messages m ON m.run=c.run AND m.reply=0
+            JOIN runs r ON r.id=c.run WHERE c.run=?",
+            [self.run],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let projection = if self.scoped {
+            channels::context(&tx, self.run)?
+        } else {
+            channels::Projection::default()
+        };
+        let mut messages = projection.messages;
+        if !self.scoped
+            && let Some(id) = base
+        {
             let version = archive::version(&tx, id, &self.target.assistant)?;
             let text = String::from_utf8(archive::sealed(&home.root, &version)?)
                 .map_err(|_| Error::Content)?;
             messages.push(Message::User(text));
         }
-        messages.push(Message::User(question));
-        let prior = history::batch_messages(&tx, self.run)?;
+        let preset = Some(&self.chosen.model);
+        if let Some(post) = projection.addressed {
+            let items = super::attachments::list_at(&tx, None, None, Some(post))?;
+            super::attachments::append_items(&tx, items, question, preset, &mut messages)?;
+        } else {
+            super::attachments::append(&tx, seq, None, question, preset, &mut messages)?;
+        }
+        if delivery {
+            messages.extend(reply::prelude(self.run));
+        }
+        let mut prior = Vec::new();
+        for part in history::parts(&tx, self.run, input::read(&tx, self.run)?)? {
+            match part {
+                history::Part::Input(line) => line.present(&tx, seq, preset, &mut prior)?,
+                history::Part::Tools(batch) => prior.extend(batch.messages),
+            }
+        }
         let tail = prior.len();
         let tracker = Tracker::recover(&prior);
         messages.extend(prior);
-        let mut request = Request {
-            model: self.chosen.model.name.clone(),
-            system: super::prompt::system(
-                &tx,
-                &self.target.assistant,
-                self.run,
-                self.scoped,
-                runtime.place,
-                &tools,
-            )?,
-            messages,
+        let mut request = super::prompt::frame(
+            &tx,
+            &self.target.assistant,
+            super::prompt::Source::Run(self.run, self.scoped),
+            runtime.place,
+            &self.chosen.model,
             tools,
-            settings: self.chosen.model.settings(),
+        )?;
+        request.messages = messages;
+        let mut window = if !self.scoped || self.thread.is_some() {
+            context::project(&tx, &home.root, self, seq, &mut request)?
+        } else {
+            super::compact::Window::group(projection.through, projection.fold)
         };
-        if !self.scoped {
-            context::project(
-                &tx,
-                &home.root,
-                &self.target.assistant,
-                seq,
-                &mut request,
-                &self.chosen,
-            )?;
-        }
+        window.current = request.messages.len() - tail;
+        window.seq = seq;
         let mut step = Step {
+            window,
             catalog,
             replay: vec![None; request.messages.len()],
             request,
@@ -344,6 +440,8 @@ impl Active {
             tracker,
             hold: None,
             pending_notices: Vec::new(),
+            delivery,
+            reminded: false,
         };
         {
             let mut stmt =
@@ -356,7 +454,7 @@ impl Active {
                 .enumerate()
                 .skip(step.request.messages.len() - tail)
             {
-                if let Message::Assistant { .. } = message {
+                if matches!(message, Message::Assistant { calls,.. } if !calls.is_empty()) {
                     let row = rows.next()?.ok_or(Error::Storage)?;
                     if row.get::<_, i64>(0)? != step.count as i64 {
                         return Err(Error::Storage);
@@ -368,6 +466,10 @@ impl Active {
                     step.count += 1;
                 }
             }
+        }
+        if self.compaction.is_some() {
+            step.window
+                .restore(&tx, self.run, &mut step.request, &mut step.replay)?;
         }
         tx.commit()?;
         Ok(step)
@@ -387,8 +489,11 @@ impl Active {
         Ok(yielded)
     }
 
-    fn finish(&self, home: &Home, turn: Turn) -> Result<Phase> {
+    fn finish(&self, home: &Home, turn: &Turn) -> Result<Option<Phase>> {
         let mut state = home.state()?;
+        if self.changed(&state) {
+            return Ok(None);
+        }
         let tx = state.db.transaction()?;
         self.check(&tx)?;
         check_resources(&tx, &self.target.assistant, self.run)?;
@@ -407,18 +512,16 @@ impl Active {
                 "INSERT INTO chat_answers(run,text,reasoning) VALUES (?,?,?)",
                 params![self.run, turn.text, turn.reasoning],
             )?;
-            versions::activate(&tx, &self.target.assistant, self.run, self.based_on)?;
+            super::invalidate(&tx, &self.target.assistant)?;
         }
-        tx.execute(
-            "UPDATE chat_batches SET replay=NULL WHERE run=?",
-            [self.run],
-        )?;
         tx.commit()?;
-        Ok(Phase::Answered)
+        input::advance(home, &mut state, self.run, &self.target)?;
+        Ok(Some(Phase::Answered))
     }
 
-    fn fail(&self, home: &Home, error: Error) -> Result<Phase> {
+    fn fail(&self, home: &Home, error: Error, pending: PendingStep) -> Result<Phase> {
         let mut state = home.state()?;
+        state.inputs.remove(&self.run);
         let tx = state.db.transaction()?;
         let phase = work::phase(&tx, self.run)?;
         if !matches!(phase, Phase::Requesting | Phase::Stopping) {
@@ -437,6 +540,9 @@ impl Active {
         } else {
             Phase::Failed
         };
+        if !self.scoped || self.thread.is_some() {
+            pending.keep(&tx, self.run)?;
+        }
         let resumable = next == Phase::Failed
             && matches!(error, Error::Retryable)
             && !self.scoped
@@ -446,11 +552,6 @@ impl Active {
             tx.execute(
                 "UPDATE chat_turns SET resume_epoch=? WHERE run=?",
                 params![epoch, self.run],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE chat_batches SET replay=NULL WHERE run=?",
-                [self.run],
             )?;
         }
         work::transition(&tx, self.run, phase, next)?;
@@ -468,7 +569,53 @@ impl Active {
     }
 }
 
+enum Generation {
+    Completed(Turn, Option<Value>),
+    Interrupted,
+}
+
+// Only the open step. Completed batches already belong to the transcript.
+// On interruption, commit visible output together with the terminal phase.
+#[derive(Default)]
+struct PendingStep {
+    text: String,
+    reasoning: String,
+    batch: Vec<Message>,
+}
+
+impl PendingStep {
+    fn keep(mut self, db: &Connection, run: i64) -> Result<()> {
+        if self.batch.len() > 1 {
+            // A later tool may have failed or been stopped. Pair only results
+            // actually received, never synthesize receipts for the other calls.
+            let (head, replies) = self.batch.split_first_mut().ok_or(Error::Storage)?;
+            let Message::Assistant { calls, .. } = head else {
+                return Err(Error::Storage);
+            };
+            calls.retain(|call| {
+                replies
+                    .iter()
+                    .any(|m| matches!(m, Message::Tool { id, .. } if id == &call.id))
+            });
+            let messages = serde_json::to_string(&self.batch).map_err(|_| Error::Invalid)?;
+            db.execute(
+                "INSERT INTO chat_batches(run,batch,messages) SELECT ?1,count(*),?2 FROM chat_batches WHERE run=?1",
+                params![run, messages],
+            )?;
+        } else if !self.text.is_empty() || !self.reasoning.is_empty() {
+            db.execute(
+                "UPDATE chat_turns SET partial=?,partial_reasoning=nullif(?,'') WHERE run=?",
+                params![self.text, self.reasoning, run],
+            )?;
+        }
+        Ok(())
+    }
+}
+
 struct Step<'a> {
+    delivery: bool,
+    reminded: bool,
+    window: super::compact::Window,
     catalog: super::catalog::Catalog<'a>,
     request: Request,
     replay: Vec<Option<Value>>,
@@ -482,9 +629,8 @@ struct Step<'a> {
     pending_notices: Vec<(usize, &'static str)>,
 }
 
-/// The only tool errors returned to the model: the call was refused before any
-/// effect, so the model may correct its arguments. Other errors end the run; a
-/// changed base (`Stale`) may follow an owner review and must end it as Changed.
+/// Argument refusals have no receipt. A completed read, including a failed
+/// lookup over an unavailable connection, instead carries its own report.
 fn error_code(error: &Error) -> &'static str {
     match error {
         Error::Missing => "not_found",
@@ -494,10 +640,14 @@ fn error_code(error: &Error) -> &'static str {
 
 /// A paired result the kernel or a host refused before anything ran.
 pub(super) fn is_refusal(value: &Value) -> bool {
+    if value["ok"] == false && value["error"] == reply::INVALID_BODY {
+        return true;
+    }
     value.as_object().is_some_and(|o| {
         o.len() == 1
             && o.get("error").and_then(Value::as_str).is_some_and(|code| {
-                matches!(code, "not_found" | "invalid_arguments") || code::ALL.contains(&code)
+                matches!(code, "not_found" | "invalid_arguments" | input::PENDING)
+                    || code::ALL.contains(&code)
             })
     })
 }
@@ -545,13 +695,61 @@ impl Streak {
 }
 
 impl Step<'_> {
+    fn compact(&mut self, home: &Home, active: &Active, runtime: &Runtime<'_>) -> Result<()> {
+        let Some(policy) = &active.compaction else {
+            return Ok(());
+        };
+        if policy.percent == 0 { return Ok(()); }
+        let model = &active.chosen.model;
+        let raw_size = context::measure(&self.request)?;
+        let size = if self.hold.is_some() || !self.pending_notices.is_empty() {
+            context::measure(&*self.projected())?
+        } else {raw_size};
+        self.window.extension_bytes=size-raw_size;
+        let required = size > policy.trigger(model);
+        let due = !active.scoped && self.count == 0 && size <= model.input_bytes()
+            && home.state()?.compression.due(&active.target.assistant, model, model.units(size));
+        if due && super::idle::catch_up(home,active.run)? {
+            // A best-effort catch-up has no authority to interrupt the new
+            // question. Keep the exact unmodified request if it fails.
+            let mut request = self.request.clone();
+            let mut replay = self.replay.clone();
+            let mut window = self.window.clone();
+            return match window.compact(home,active,runtime,&mut request,&mut replay,0,false,true) {
+                Ok(_) => {
+                    self.window = window;
+                    self.request = request;
+                    self.replay = replay;
+                    Ok(())
+                }
+                Err(_) => active.check(&home.state()?.db),
+            };
+        }
+        if !required { return Ok(()); }
+        let protect_last = !self.pending_notices.is_empty()
+            || (model.vision && self.request.messages[self.window.current..].iter().rev()
+                .find_map(|m| match m {
+                    Message::Assistant { calls, .. } if !calls.is_empty() => {
+                        Some(calls.iter().any(resources::vision_evidence))
+                    }
+                    _ => None,
+                }).unwrap_or(false));
+        let through = self.count.saturating_sub(usize::from(protect_last));
+        let before = self.request.messages.len();
+        self.window.compact(home,active,runtime,&mut self.request,&mut self.replay,through,false,false)?;
+        let removed = before - self.request.messages.len();
+        for (index, _) in &mut self.pending_notices { *index -= removed; }
+        Ok(())
+    }
+
     fn check_calls(&self, db: &Connection, active: &Active, turn: &Turn) -> Result<()> {
         if turn.calls.len() > MAX_CALLS
             || turn.text.len() + turn.reasoning.as_ref().map_or(0, String::len) > MAX_BYTES
             || (turn.calls.is_empty()
                 && turn.text.trim().is_empty()
+                && !self.delivery
                 && resources::preview_parts(db, active.run)?.is_empty())
-            || (turn.reasoning.is_some() && !active.chosen.model.reasoning)
+            || (turn.reasoning.is_some() && !active.chosen.model.accepts_reasoning())
         {
             return Err(Error::Invalid);
         }
@@ -561,6 +759,7 @@ impl Step<'_> {
             if !call.arguments.is_object()
                 || call.id.trim().is_empty()
                 || call.id.len() > 256
+                || self.delivery && call.id.starts_with("delivery-")
                 || !ids.insert(&call.id)
             {
                 return Err(Error::Invalid);
@@ -575,13 +774,8 @@ impl Step<'_> {
         Ok(())
     }
 
-    fn generate(
-        &self,
-        home: &Home,
-        active: &Active,
-        runtime: &Runtime<'_>,
-    ) -> Result<(Turn, Option<Value>)> {
-        let base = if self.hold.is_some() || !self.pending_notices.is_empty() {
+    fn projected(&self) -> Cow<'_,Request> {
+        if self.hold.is_some() || !self.pending_notices.is_empty() {
             let mut projected = self.request.clone();
             if let Some(holds) = self.hold {
                 projected.system.push_str(&plan::hold_notice(holds));
@@ -595,7 +789,17 @@ impl Step<'_> {
             Cow::Owned(projected)
         } else {
             Cow::Borrowed(&self.request)
-        };
+        }
+    }
+
+    fn generate(
+        &self,
+        home: &Home,
+        active: &Active,
+        runtime: &Runtime<'_>,
+        pending: &mut PendingStep,
+    ) -> Result<Generation> {
+        let base = self.projected();
         context::fits(&base, &active.chosen)?;
         let mut corrected = false;
         let mut retries = runtime.retry.iter();
@@ -604,36 +808,50 @@ impl Step<'_> {
             let vision_allowed = (runtime.preset_vision && active.chosen.model.vision)
                 || runtime.vision == Some(self.request.model.as_str());
             let (request, replay) = if vision_allowed && self.count > 0 {
-                visual = self.catalog.visual_request(active, &base, &self.replay)?;
+                visual = self.catalog.visual_request(active, &base, &self.replay, self.window.current)?;
                 (&visual.0, &visual.1)
             } else {
                 (&*base, &self.replay)
             };
-            let op = effects::dispatch(home, active, None)?;
+            let Some(op) = effects::dispatch(home, active, None)? else {
+                return Ok(Generation::Interrupted);
+            };
             let mut bytes = 0usize;
+            let started = std::time::Instant::now();
+            let accepts_reasoning = active.chosen.model.accepts_reasoning();
             let generated = runtime
                 .model
                 .generate_reported(&op, request, replay, &mut |delta| {
-                    if active.cancelled(home) {
+                    if active.cancelled(home)
+                        || runtime
+                            .interrupt
+                            .as_ref()
+                            .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire))
+                    {
                         return false;
                     }
                     bytes = bytes.saturating_add(match &delta {
                         Delta::Text(t) | Delta::Reasoning(t) => t.len(),
                     });
                     if bytes > MAX_BYTES
-                        || (matches!(&delta, Delta::Reasoning(_)) && !active.chosen.model.reasoning)
+                        || (matches!(&delta, Delta::Reasoning(_)) && !accepts_reasoning)
                     {
                         return false;
+                    }
+                    if !active.scoped || active.thread.is_some() {
+                        match &delta {
+                            Delta::Text(t) => pending.text.push_str(t),
+                            Delta::Reasoning(t) => pending.reasoning.push_str(t),
+                        }
                     }
                     runtime.emit(Progress::Draft(delta));
                     !active.cancelled(home)
                 });
+            let redirected = active.end_read(home)?;
+            let report = super::diagnostics::Report::capture(started, runtime.model, &generated);
             match generated {
-                Ok((turn, replay, usage)) => {
-                    effects::record(home, active, &op, Ok(&turn.receipt))?;
-                    if let Some(usage) = usage.filter(|u| !u.is_empty()) {
-                        record_usage(home, active.run, usage)?;
-                    }
+                Ok((turn, replay, _)) => {
+                    effects::record_model(home, active, &op, Ok(&turn.receipt), report, false)?;
                     if bytes > MAX_BYTES
                         || replay
                             .as_ref()
@@ -641,10 +859,20 @@ impl Step<'_> {
                     {
                         return Err(Error::Budget);
                     }
+                    if redirected {
+                        return Ok(Generation::Interrupted);
+                    }
                     self.check_calls(&home.state()?.db, active, &turn)?;
-                    return Ok((turn, replay));
+                    return Ok(Generation::Completed(turn, replay));
                 }
-                Err(e) => match (effects::record(home, active, &op, Err(e)), corrected) {
+                Err(Error::Unconfirmed) if redirected => {
+                    effects::supersede(home, active, &op, report)?;
+                    return Ok(Generation::Interrupted);
+                }
+                Err(e) => match (
+                    effects::record_model(home, active, &op, Err(e), report, false),
+                    corrected,
+                ) {
                     (Err(Error::Format), false) => {
                         corrected = true;
                         runtime.emit(Progress::Reset);
@@ -660,6 +888,7 @@ impl Step<'_> {
                     (Ok(()), _) => return Err(Error::Storage),
                 },
             }
+            *pending = PendingStep::default();
         }
     }
 
@@ -670,6 +899,7 @@ impl Step<'_> {
         runtime: &Runtime<'_>,
         turn: Turn,
         replay: Option<Value>,
+        saved: &mut Vec<Message>,
     ) -> Result<()> {
         self.hold = None;
         self.pending_notices.clear();
@@ -680,7 +910,9 @@ impl Step<'_> {
             calls: turn.calls.clone(),
         });
         self.replay.push(replay);
-        context::fits(&self.request, &active.chosen)?;
+        if active.compaction.is_none() {
+            context::fits(&self.request, &active.chosen)?;
+        }
         let calls = turn.calls;
         // The plan tool belongs to the kernel; every other call has one host.
         let owners = calls
@@ -711,9 +943,40 @@ impl Step<'_> {
             plan_refused: false,
         };
         // The journal keeps exact results; notices exist only in this process's requests.
-        let mut saved = vec![self.request.messages[offset].clone()];
+        saved.push(self.request.messages[offset].clone());
         let mut index = 0;
         while index < calls.len() {
+            let approved = owners[index]
+                .and_then(Tools::reviewed_batch)
+                .filter(|_| {
+                    !self.tracker.handed_back()
+                        && !self.tracker.verified()
+                        && shared[index].is_none()
+                })
+                .and_then(|executor| {
+                    let same = owners[index..]
+                        .iter()
+                        .take_while(|owner| {
+                            owner
+                                .and_then(Tools::reviewed_batch)
+                                .is_some_and(|v| std::ptr::eq(v, executor))
+                        })
+                        .count();
+                    let width = executor.width(&active.target, &calls[index..index + same]);
+                    (width > 1 && width <= same).then_some((executor, width))
+                });
+            if let Some((executor, width)) = approved {
+                self.parallel(
+                    home,
+                    active,
+                    runtime,
+                    saved,
+                    &calls[index..index + width],
+                    Parallel::Reviewed(executor),
+                )?;
+                index += width;
+                continue;
+            }
             let run = if shared[index].is_some() && !self.tracker.handed_back() {
                 shared[index..].iter().take_while(|v| v.is_some()).count()
             } else {
@@ -725,29 +988,46 @@ impl Step<'_> {
                 if owners[index].is_none() {
                     batch.plan_refused = is_refusal(&value);
                 }
-                self.pair(active, &mut saved, &calls[index], value)?;
+                self.pair(active, saved, &calls[index], value)?;
             } else {
-                let group: Vec<_> = (index..index + run)
-                    .map(|i| (&calls[i], shared[i].ok_or(Error::Storage)))
-                    .map(|(c, v)| v.map(|v| (c, v)))
-                    .collect::<Result<_>>()?;
-                self.parallel(home, active, runtime, &mut saved, &group)?;
+                let readers = shared[index..index + run]
+                    .iter()
+                    .copied()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(Error::Storage)?;
+                self.parallel(
+                    home,
+                    active,
+                    runtime,
+                    saved,
+                    &calls[index..index + run],
+                    Parallel::Readers(&readers),
+                )?;
             }
             index += run;
         }
-        let messages = serde_json::to_string(&saved).map_err(|_| Error::Invalid)?;
+        let messages = serde_json::to_string(saved).map_err(|_| Error::Invalid)?;
         let mut state = home.state()?;
         let tx = state.db.transaction()?;
         active.check(&tx)?;
+        let replay = self.replay[offset].as_ref().map(Value::to_string);
         tx.execute(
             "INSERT INTO chat_batches(run,batch,messages,replay) VALUES (?,?,?,?)",
-            params![
+            params![active.run, self.count as i64, messages, replay],
+        )?;
+        if !active.scoped
+            || active.thread.is_some()
+            || (!active.task && channels::has_group_post(&tx, active.run)?)
+        {
+            super::retention::track(
+                &tx,
                 active.run,
                 self.count as i64,
-                messages,
-                self.replay[offset].as_ref().map(Value::to_string)
-            ],
-        )?;
+                saved,
+                shared.iter().map(Option::is_some),
+                replay.as_deref(),
+            )?;
+        }
         if active.scoped
             && let Some(is_check) = channels::is_task_check(&tx, active.run)?
         {
@@ -804,11 +1084,11 @@ impl Step<'_> {
         }
         // Recompute standing system context so newly confirmed `skill_read` receipts
         // project into `# Active skills` (and any revoked skill drops immediately).
+        resources::record_skill_reads(&tx, active.run, saved)?;
         self.request.system = super::prompt::system(
             &tx,
             &active.target.assistant,
-            active.run,
-            active.scoped,
+            super::prompt::Source::Run(active.run, active.scoped),
             runtime.place,
             &self.request.tools,
         )?;
@@ -866,9 +1146,25 @@ impl Step<'_> {
     ) -> Result<Value> {
         let call = &calls[index];
         let gated = self.gate(batch, index, call, owner);
-        let op = effects::dispatch(home, active, Some(&call.id))?;
+        let op = effects::dispatch(home, active, Some(&call.id))?.ok_or(Error::Storage)?;
+        if active.changed(&*home.state()?) {
+            return self.refuse(home, active, call, &op, input::PENDING);
+        }
         if let Some(code) = gated {
             return self.refuse(home, active, call, &op, code);
+        }
+        if self.delivery && reply::is_reply(call) {
+            if reply::body(call).is_none() {
+                let mut value = self.refuse(home, active, call, &op, reply::INVALID_BODY)?;
+                value["ok"] = Value::Bool(false);
+                return Ok(value);
+            }
+            if calls[..index]
+                .iter()
+                .any(|other| reply::is_reply(other) && reply::body(other).is_some())
+            {
+                return self.refuse(home, active, call, &op, "invalid_arguments");
+            }
         }
         let Some(executor) = owner else {
             return match self.tracker.update(&call.arguments) {
@@ -886,13 +1182,14 @@ impl Step<'_> {
                 Err(code) => self.refuse(home, active, call, &op, code),
             };
         };
-        let result = executor.execute(&op, &active.target, active.run, call, &|| {
-            active.cancelled(home)
-        });
+        let result = match executor.concurrent(call) {
+            Some(reader) => read_tool(home,active,reader,call,&op,runtime.retry),
+            None => executor.execute(&op, &active.target, active.run, call, &|| active.cancelled(home)),
+        };
         self.settle(home, active, runtime, call, &op, result)
     }
 
-    /// Adjacent pure reads run at once. Every thread is joined before any
+    /// Adjacent reads or reviewed pages. Every thread is joined before any
     /// result is recorded, and results are recorded and paired in call order.
     fn parallel(
         &mut self,
@@ -900,12 +1197,14 @@ impl Step<'_> {
         active: &Active,
         runtime: &Runtime<'_>,
         saved: &mut Vec<Message>,
-        group: &[(&ToolCall, &(dyn Tools + Sync))],
+        group: &[ToolCall],
+        group_type: Parallel<'_>,
     ) -> Result<()> {
         let mut ops = Vec::with_capacity(group.len());
-        for (call, _) in group {
+        for call in group {
             match effects::dispatch(home, active, Some(&call.id)) {
-                Ok(op) => ops.push(op),
+                Ok(Some(op)) => ops.push(op),
+                Ok(None) => return Err(Error::Storage),
                 Err(error) => {
                     // Nothing has run; close the operations already opened.
                     for op in &ops {
@@ -919,35 +1218,49 @@ impl Step<'_> {
                 }
             }
         }
-        let results: Vec<Result<ToolResult>> = std::thread::scope(|scope| {
-            let workers: Vec<_> = group
-                .iter()
-                .zip(&ops)
-                .map(|((call, view), op)| {
-                    scope.spawn(move || {
-                        view.execute(op, &active.target, active.run, call, &|| {
-                            active.cancelled(home)
+        if active.changed(&*home.state()?) {
+            for (call, op) in group.iter().zip(ops) {
+                let value = self.refuse(home, active, call, &op, input::PENDING)?;
+                self.pair(active, saved, call, value)?;
+            }
+            return Ok(());
+        }
+        let delays = runtime.retry;
+        let results: Vec<Result<ToolResult>> = match group_type {
+            Parallel::Reviewed(owner) => {
+                owner.execute_reviewed(&active.target, active.run, group, &ops, &|| {
+                    active.cancelled(home)
+                })
+            }
+            Parallel::Readers(readers) => std::thread::scope(|scope| {
+                let workers: Vec<_> = group
+                    .iter()
+                    .zip(readers)
+                    .zip(&ops)
+                    .map(|((call, view), op)| {
+                        scope.spawn(move || {
+                            read_tool(home,active,view,call,op,delays)
                         })
                     })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|w| {
-                    w.join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect()
-        });
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|w| {
+                        w.join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            }),
+        };
+        if results.len() != group.len() {
+            return Err(Error::Storage);
+        }
         // Every operation gets its outcome even after the first failure.
         let mut failure = None;
-        for (((call, _), op), result) in group.iter().zip(&ops).zip(results) {
+        for ((call, op), result) in group.iter().zip(&ops).zip(results) {
             let paired = self
                 .settle(home, active, runtime, call, op, result)
-                .and_then(|value| match failure {
-                    None => self.pair(active, saved, call, value),
-                    Some(_) => Ok(()),
-                });
+                .and_then(|value| self.pair(active, saved, call, value));
             if let Err(error) = paired {
                 failure.get_or_insert(error);
             }
@@ -971,7 +1284,11 @@ impl Step<'_> {
                 runtime.emit(Progress::ToolConfirmed {
                     call: call.id.clone(),
                 });
-                self.streak.success(call);
+                if result.value["ok"] == false {
+                    self.streak.failure(call,result.value["error"].as_str().unwrap_or("tool_failed"));
+                } else {
+                    self.streak.success(call);
+                }
                 Ok(result.value)
             }
             // A definitive refusal of these arguments before any reviewed or
@@ -1032,7 +1349,9 @@ impl Step<'_> {
     ) -> Result<()> {
         saved.push(Message::Tool {
             id: call.id.clone(),
-            value: value.clone(),
+            value: if call.name==super::attachments::reader::READ && value.get("data").is_some(){
+                serde_json::json!({"ok":true,"retained":false,"nextOffset":value["nextOffset"],"eof":value["eof"]})
+            }else{value.clone()},
         });
         let idx = self.request.messages.len();
         self.request.messages.push(Message::Tool {
@@ -1043,7 +1362,11 @@ impl Step<'_> {
             self.pending_notices.push((idx, notice));
         }
         self.replay.push(None);
-        context::fits(&self.request, &active.chosen)
+        if active.compaction.is_some() {
+            Ok(())
+        } else {
+            context::fits(&self.request, &active.chosen)
+        }
     }
 
     /// A final answer while checks are open is not committed. The next request
@@ -1069,11 +1392,61 @@ struct Batch {
     plan_refused: bool,
 }
 
+/// Only Tools::concurrent certifies a side-effect-free operation. Never infer
+/// that from the tool name, an error string, or an empty receipt.
+fn read_tool(
+    home: &Home,
+    active: &Active,
+    reader: &dyn Tools,
+    call: &ToolCall,
+    op: &str,
+    delays: &[Duration],
+) -> Result<ToolResult> {
+    let mut retries = delays.iter();
+    loop {
+        let result = reader.execute(op, &active.target, active.run, call, &|| active.cancelled(home));
+        let (code, message) = match result {
+            Err(Error::Retryable) => ("read_unavailable", "读取服务暂时不可用。"),
+            Err(Error::Unconfirmed) => ("read_interrupted", "连接中断，未收到完整的读取结果。"),
+            Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut =>
+                ("read_timeout", "等待读取结果超时。"),
+            Err(Error::Io(ref e)) if matches!(e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof) =>
+                ("read_disconnected", "读取时连接断开。"),
+            _ => return result,
+        };
+        let redirected = {
+            let state = home.state()?;
+            active.check(&state.db)?;
+            check_resources(&state.db, &active.target.assistant, active.run)?;
+            active.changed(&state)
+        };
+        if !redirected && let Some(delay) = retries.next() {
+            wait(home, active, (*delay).min(MAX_RETRY_DELAY))?;
+            if !active.changed(&*home.state()?) {
+                continue;
+            }
+        }
+        return Ok(ToolResult {
+            receipt: op.to_owned(),
+            value: serde_json::json!({"ok":false,"error":code,"message":message,"retryable":true}),
+        });
+    }
+}
+
 /// Wait before a retry, ending early when the run is stopped or loses authority.
 fn wait(home: &Home, active: &Active, delay: Duration) -> Result<()> {
     let until = std::time::Instant::now() + delay;
     loop {
-        active.check(&home.state()?.db)?;
+        {
+            let state = home.state()?;
+            active.check(&state.db)?;
+            if active.changed(&state) {
+                return Ok(());
+            }
+        }
         let left = until.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return Ok(());
@@ -1104,7 +1477,7 @@ impl Home {
              JOIN chat_operations op ON op.run=r.id AND op.id=r.operation
              WHERE r.id=? AND r.assistant=? AND r.operation=? AND r.phase=?
              AND op.kind='model' AND op.outcome IN ('sent','confirmed')
-             AND r.scope=0 AND g.scope='owner' AND t.current=1 AND t.resource_stamp IS NOT NULL
+             AND r.scope=0 AND g.scope='owner' AND t.resource_stamp IS NOT NULL
              AND a.policy=r.policy AND t.selection=s.revision AND t.service=s.service AND t.model=s.model",
         )?.exists(params![run, target.assistant, step, Phase::Requesting])? {
             return Err(Error::Stale);
@@ -1117,25 +1490,95 @@ impl Home {
     /// The loop ends when the model answers, the owner stops, authority changes,
     /// a step fails, or the context budget is really exhausted (decision #61).
     pub fn converse(&self, run: i64, runtime: &Runtime<'_>) -> Result<Phase> {
-        let active = Active::claim(self, run, runtime.service)?;
-        let execute = || {
+        let active = Active::claim(self, run, runtime)?;
+        let mut pending = PendingStep::default();
+        let mut execute = || {
+            if active.manual_epoch.is_some() {
+                return super::compact::manual(self, &active, runtime);
+            }
             let mut step = active.request(self, runtime)?;
+            let mut fragment = None;
             loop {
-                let (turn, replay) = step.generate(self, &active, runtime)?;
+                let added = active.consume(self, step.count, fragment.take())?;
+                if !added.is_empty() {
+                    {
+                        let state = self.state()?;
+                        let seq: i64 = state.db.query_row(
+                            "SELECT seq FROM messages WHERE run=? AND reply=0",
+                            [active.run],
+                            |r| r.get(0),
+                        )?;
+                        for line in added {
+                            line.present(
+                                &state.db,
+                                seq,
+                                Some(&active.chosen.model),
+                                &mut step.request.messages,
+                            )?;
+                        }
+                    }
+                    step.replay.resize(step.request.messages.len(), None);
+                    step.hold = None;
+                    runtime.emit(Progress::Reset);
+                }
+                pending = PendingStep::default();
+                step.compact(self, &active, runtime)?;
+                let (turn, replay) = match step.generate(self, &active, runtime, &mut pending)? {
+                    Generation::Interrupted => {
+                        fragment = Some(std::mem::take(&mut pending.text));
+                        continue;
+                    }
+                    Generation::Completed(turn, replay) => (turn, replay),
+                };
                 if turn.calls.is_empty() {
                     if step.tracker.open() {
                         step.withhold(runtime)?;
                         continue;
                     }
-                    return active.finish(self, turn);
+                    if step.delivery {
+                        if step.reminded {
+                            return Err(Error::Invalid);
+                        }
+                        step.reminded = true;
+                        step.request.system.push('\n');
+                        step.request.system.push_str(reply::REMINDER);
+                        runtime.emit(Progress::Reset);
+                        continue;
+                    }
+                    if let Some(phase) = active.finish(self, &turn)? {
+                        return Ok(phase);
+                    }
+                    fragment = Some(turn.text);
+                    continue;
                 }
-                step.tools(self, &active, runtime, turn, replay)?;
+                let receipt = turn.receipt.clone();
+                step.tools(self, &active, runtime, turn, replay, &mut pending.batch)?;
+                let delivered = step
+                    .delivery
+                    .then(|| reply::delivered(&pending.batch))
+                    .flatten();
+                pending = PendingStep::default();
+                if let Some(text) = delivered
+                    && !step.tracker.open()
+                {
+                    let answer = Turn {
+                        text,
+                        receipt,
+                        reasoning: None,
+                        calls: Vec::new(),
+                    };
+                    if let Some(phase) = active.finish(self, &answer)? {
+                        return Ok(phase);
+                    }
+                    fragment = Some(answer.text);
+                    continue;
+                }
                 if active.scoped && runtime.should_yield() && active.try_yield_task(self)? {
                     return Ok(Phase::Suspended);
                 }
             }
         };
-        execute().or_else(|error| active.fail(self, error))
+        execute().or_else(|error| active.fail(self, error, pending))
     }
 }
 
@@ -1148,15 +1591,14 @@ fn add_opt(existing: Option<i64>, added: Option<u32>) -> Option<i64> {
     }
 }
 
-fn record_usage(home: &Home, run: i64, usage: super::Usage) -> Result<()> {
-    let state = home.state()?;
+pub(super) fn record_usage(db: &Connection, run: i64, usage: super::Usage) -> Result<()> {
     let (input, output, cached, reasoning): (Option<i64>, Option<i64>, Option<i64>, Option<i64>) =
-        state.db.query_row(
+        db.query_row(
             "SELECT input_tokens,output_tokens,cached_tokens,reasoning_tokens FROM chat_turns WHERE run=?",
             [run],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-    state.db.execute(
+    db.execute(
         "UPDATE chat_turns SET usage_source=?,input_tokens=?,output_tokens=?,cached_tokens=?,reasoning_tokens=? WHERE run=?",
         params![
             super::UsageSource::Reported.as_str(),

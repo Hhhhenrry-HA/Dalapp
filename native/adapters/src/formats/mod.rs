@@ -6,12 +6,28 @@
 mod media;
 mod mp4;
 mod office;
+mod office_text;
 mod package;
+mod pdf_text;
 mod slides;
 
 use dalapp_kernel::{Error, Result};
 use office::Office;
 use serde_json::{Value, json};
+
+const MAX_DOCUMENT_TEXT: usize = 4 << 20;
+
+/// Untrusted external documents are text sources only. They can never serve
+/// as a template for the canonical Office writer below.
+pub fn document_text(bytes: &[u8]) -> Result<String> {
+    if bytes.starts_with(b"%PDF-") {
+        pdf_text::extract(bytes)
+    } else if bytes.starts_with(b"PK\x03\x04") {
+        office_text::extract(bytes)
+    } else {
+        Err(Error::Format)
+    }
+}
 
 /// `docx`: paragraphs of text; `xlsx`: rows of scalar cells; `pptx`: slides
 /// with title and body. Supplying a source appends to that same format. Media
@@ -34,6 +50,11 @@ pub fn inspect(kind: &str, bytes: &[u8]) -> Result<Value> {
     let mut report = if let Some(format) = Office::parse(kind) {
         let items = format.inspect(bytes)?;
         json!({"mime":format.mime(), "extension":kind, (format.field()):items})
+    } else if kind == "image"
+        && bytes.len() > dalapp_kernel::resources::MAX_FILE_BYTES
+        && bytes.len() <= dalapp_kernel::resources::MAX_INPUT_BYTES
+    {
+        media::image(bytes).ok_or(Error::Content)?
     } else {
         media::inspect(kind, bytes)?
     };

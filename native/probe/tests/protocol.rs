@@ -41,6 +41,54 @@ fn frame(delta: Value, finish: Option<&str>) -> String {
 fn text() -> String {
     frame(json!({"content":"a"}), Some("stop")) + DONE
 }
+
+// A rebuilt tool pair must remain usable after switching to DeepSeek. Never
+// overwrite the genuine thought of the continuing call with its description.
+#[test]
+fn deepseek_tool_history_uses_only_this_calls_intent() {
+    use dalapp_kernel::chat::ReasoningEffort;
+    for (model, mode, expected) in [
+        ("relay/deepseek-v4-pro", None, Some("read file")),
+        (
+            "deepseek-chat",
+            Some(ReasoningEffort::High),
+            Some("read file"),
+        ),
+        ("deepseek-chat", Some(ReasoningEffort::Off), Some("")),
+        ("other", None, None),
+    ] {
+        let mut req = tools();
+        req.model = model.into();
+        req.settings.reasoning = true;
+        req.settings.reasoning_effort = mode;
+        for (id, reasoning) in [("a", None), ("b", Some("original"))] {
+            req.messages.push(Message::Assistant {
+                text: "read file".into(),
+                reasoning: reasoning.map(str::to_owned),
+                calls: vec![ToolCall {
+                    id: id.into(),
+                    name: "first".into(),
+                    arguments: json!({}),
+                }],
+            });
+            req.messages.push(Message::Tool {
+                id: id.into(),
+                value: json!("result"),
+            });
+        }
+        let wire = text();
+        ChatCompletions::new(|_, body| {
+            let data: Value = serde_json::from_slice(body).unwrap();
+            let messages = &data["messages"];
+            assert_eq!(messages[1]["reasoning_content"].as_str(), expected);
+            assert_eq!(messages[3]["reasoning_content"], "original");
+            assert_eq!(messages[4]["tool_call_id"], "b");
+            Ok(wire.as_bytes())
+        })
+        .generate("op", &req, &mut |_| true)
+        .unwrap();
+    }
+}
 fn chat(req: &Request, wire: &str) -> Result<Turn> {
     ChatCompletions::new(|_, _| Ok(wire.as_bytes())).generate("op", req, &mut |_| true)
 }
@@ -841,6 +889,47 @@ fn transport_only_confirms_explicit_no_effect_or_rejection() {
     assert!(chat(&req, &empty).unwrap().text.is_empty());
     req.messages.push(Message::User("next".into()));
     assert!(matches!(chat(&req, &empty), Err(Error::Invalid)));
+}
+
+// Losing a billable tool batch after compaction must not strand the worker.
+// Preserve the request and the note on every wire, never dispatch a note alone.
+#[test]
+fn compacted_tool_context_continues_the_original_request() {
+    let seen = Cell::new(0);
+    let send = |body: &[u8]| -> Result<Cursor<Vec<u8>>> {
+        let text = std::str::from_utf8(body).unwrap();
+        assert!(text.contains("original-goal") && text.contains("verified-result"));
+        seen.set(seen.get() + 1);
+        Err(Error::Retryable)
+    };
+    let chat = ChatCompletions::new(|_, body| send(body));
+    let responses = Responses::new(|_, body| send(body));
+    let messages = dalapp_probe::anthropic::Messages::new(|_: &str, body: &[u8]| send(body));
+    #[cfg(feature = "gemini")]
+    let gemini = dalapp_probe::gemini::Gemini::new(|_, req| send(req.body));
+    let models: &[&dyn ChatModel] = &[
+        &chat,
+        &responses,
+        &messages,
+        #[cfg(feature = "gemini")]
+        &gemini,
+    ];
+    for model in models {
+        let mut r = request();
+        r.messages = vec![
+            Message::User("original-goal".into()),
+            Message::Summary("verified-result".into()),
+        ];
+        let before = seen.get();
+        let _ = model.generate("op", &r, &mut |_| true);
+        assert_eq!(seen.get(), before + 1);
+        r.messages.remove(0);
+        assert!(matches!(
+            model.generate("op", &r, &mut |_| true),
+            Err(Error::Invalid)
+        ));
+        assert_eq!(seen.get(), before + 1);
+    }
 }
 
 #[test]

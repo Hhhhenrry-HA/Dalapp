@@ -1,0 +1,467 @@
+use super::{Account, Devices};
+use crate::network::Network;
+use dalapp_kernel::resources::{Control, Item, RemoteShell};
+use dalapp_kernel::{Error, Result};
+use dalapp_resident::McpExchange;
+use jni::{
+    JNIEnv, JavaVM,
+    objects::{GlobalRef, JByteArray, JValue},
+};
+use serde_json::{Value, json};
+use std::{
+    io::Cursor,
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
+
+pub(super) struct Pipe {
+    vm: Arc<JavaVM>,
+    channel: GlobalRef,
+    network: Arc<Network>,
+    epoch: u64,
+    timeout: Instant,
+    pending: Vec<u8>,
+}
+
+const BACKOFF: [Duration; 3] = [
+    Duration::from_millis(400),
+    Duration::from_millis(1500),
+    Duration::from_secs(4),
+];
+
+fn pause(delay: Duration, cancel: &dyn Fn() -> bool) -> Result<()> {
+    let until = Instant::now() + delay;
+    loop {
+        if cancel() {
+            return Err(Error::Stale);
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(75)));
+    }
+}
+
+fn issue(code: &str) -> &'static str {
+    match code {
+        "connection" => "连不上 SSH 服务器。",
+        "changed" => "SSH 服务器指纹已变化，已拒绝连接。",
+        "login" => "SSH 服务器拒绝了登录。",
+        "key" => "无法打开 SSH 私钥。",
+        "route" => "SSH 连接线路不可用。",
+        "missing" => "服务器找不到这条命令的输出，可能已过期。",
+        "busy" => "服务器暂时无法读取命令状态。",
+        "timeout" => "等待 SSH 服务器返回命令状态超时。",
+        "invalid" => "SSH 服务器无法识别这次请求。",
+        "disconnected" => "SSH 连接中断，未收到完整回执。",
+        "invalid_reply" => "SSH 服务器返回的命令回执不完整。",
+        _ => "SSH 服务器没有返回命令的结束状态。",
+    }
+}
+
+fn failure(frame: &Value, code: &str, dispatched: bool, attempts: usize) -> Value {
+    let read = frame["op"] == "shell_output";
+    let state = if frame["op"] == "shell" && !dispatched {
+        "not_sent"
+    } else {
+        "unconfirmed"
+    };
+    let mut report = json!({"ok":false,"error":code,"message":issue(code),"state":state,
+        "command_id":frame["command_id"],"terminationConfirmed":false,"attempts":attempts,
+        "next":if state=="not_sent" {"not_started"}else{"check_with_shell_output_only"}});
+    if read {
+        report["outputRead"] = json!(false);
+        report["stream"] = frame["stream"].clone();
+        report["offset"] = frame["offset"].clone();
+        report["nextOffset"] = frame["offset"].clone();
+    }
+    report
+}
+
+enum Attempt {
+    Before(&'static str),
+    Lost(&'static str),
+    Reply(Value),
+}
+
+/// Once stdin may have reached the server, every remaining attempt is a
+/// read of the same handle. In particular, "missing" never re-arms a launch.
+fn recover(
+    frame: &Value,
+    delays: &[Duration],
+    cancel: &dyn Fn() -> bool,
+    mut attempt: impl FnMut(&Value) -> Attempt,
+) -> Result<Value> {
+    let probe = json!({"op":"shell_output","command_id":frame["command_id"],"stream":"stdout",
+        "offset":0,"limit_bytes":16384,"wait_ms":0});
+    let mut query = frame;
+    let mut dispatched = false;
+    // Waiting for a long-running command is paid once, not once per reconnect.
+    let deadline =
+        Instant::now() + Duration::from_millis(frame["wait_ms"].as_u64().unwrap_or(0) + 45_000);
+    for index in 0..=delays.len() {
+        if cancel() {
+            return Err(Error::Stale);
+        }
+        let result = attempt(query);
+        if cancel() {
+            return Err(Error::Stale);
+        }
+        let code = match result {
+            Attempt::Before(code) => code,
+            Attempt::Lost(code) => {
+                dispatched = true;
+                code
+            }
+            Attempt::Reply(mut reply) => {
+                dispatched = true;
+                if reply["command_id"] != frame["command_id"] {
+                    "invalid_reply"
+                } else if reply["status"] == "ok"
+                    && reply["ok"].is_boolean()
+                    && reply["terminationConfirmed"].is_boolean()
+                    && reply["state"].is_string()
+                    && (query["op"] != "shell_output" || reply["outputRead"] == true)
+                {
+                    reply["attempts"] = json!(index + 1);
+                    if frame["op"] != query["op"] {
+                        reply["recoveredBy"] = json!("shell_output");
+                        if frame["op"] == "shell_stop" {
+                            reply["ok"] = json!(
+                                reply["state"] == "stopped"
+                                    && reply["terminationConfirmed"] == true
+                            );
+                        }
+                    }
+                    return Ok(reply);
+                } else {
+                    match reply["status"].as_str() {
+                        Some("missing") => "missing",
+                        Some("busy") => "busy",
+                        Some("invalid") => "invalid",
+                        Some("unconfirmed") => "unconfirmed",
+                        _ => "invalid_reply",
+                    }
+                }
+            }
+        };
+        if index == delays.len()
+            || Instant::now() + delays[index] >= deadline
+            || matches!(code, "changed" | "key" | "login" | "invalid")
+            || (code == "missing" && frame["op"] == "shell_output")
+        {
+            return Ok(failure(frame, code, dispatched, index + 1));
+        }
+        if dispatched && frame["op"] != "shell_output" {
+            query = &probe;
+        }
+        pause(delays[index], cancel)?;
+    }
+    unreachable!()
+}
+
+impl RemoteShell for Devices {
+    fn exchange(&self, item: &Item, frame: &Value, control: &Control<'_>) -> Result<Value> {
+        let account = self.shell_account(item).ok_or(Error::Denied)?;
+        let cancel = || control.cancelled() || !self.has_shell(item);
+        let started = Instant::now();
+        recover(frame, &BACKOFF, &cancel, |query| {
+            let mut pipe = match Pipe::connect(
+                &self.0.network,
+                &account,
+                include_str!("commands.py"),
+                &cancel,
+            ) {
+                Ok((pipe, reply)) if reply["status"] == "connected" => pipe,
+                Ok((_, reply)) => {
+                    return Attempt::Before(match reply["status"].as_str() {
+                        Some("changed") => "changed",
+                        Some("login") => "login",
+                        Some("key") => "key",
+                        _ => "connection",
+                    });
+                }
+                Err(Error::Denied) => return Attempt::Before("route"),
+                Err(_) => return Attempt::Before("connection"),
+            };
+            let mut query = query.clone();
+            let mut wait = 0;
+            if query["op"] == "shell_output" {
+                wait = query["wait_ms"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_sub(started.elapsed().as_millis() as u64);
+                query["wait_ms"] = json!(wait);
+            } else if query["op"] == "shell" {
+                wait = query["wait_ms"].as_u64().unwrap_or(0);
+            }
+            pipe.timeout = Instant::now() + Duration::from_millis(wait + 12_000);
+            match pipe.request(&query, &cancel) {
+                Ok(report) => Attempt::Reply(report),
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    Attempt::Lost("timeout")
+                }
+                Err(Error::Content | Error::Budget) => Attempt::Lost("invalid_reply"),
+                Err(_) => Attempt::Lost("disconnected"),
+            }
+        })
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        let _ = self.io(|env| {
+            env.call_method(self.channel.as_obj(), "close", "()V", &[])?;
+            Ok(())
+        });
+    }
+}
+
+impl Pipe {
+    fn io<T>(&self, call: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<T>) -> Result<T> {
+        let mut env = self
+            .vm
+            .attach_current_thread()
+            .map_err(|_| Error::Storage)?;
+        let result = env.with_local_frame(6, call);
+        if env.exception_check().unwrap_or(true) {
+            let _ = env.exception_clear();
+            return Err(Error::Unconfirmed);
+        }
+        result.map_err(|_| Error::Unconfirmed)
+    }
+
+    pub(super) fn open(
+        network: &Arc<Network>,
+        account: &Account,
+        request: &Value,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(Self, Value)> {
+        let (mut pipe, status) = Self::connect(network, account, include_str!("linux.py"), cancel)?;
+        if status["status"] != "connected" {
+            return Ok((pipe, status));
+        }
+        let response = pipe.request(request, cancel)?;
+        Ok((pipe, response))
+    }
+
+    fn connect(
+        network: &Arc<Network>,
+        account: &Account,
+        program: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(Self, Value)> {
+        let epoch = network.route_epoch().map_err(|_| Error::Denied)?;
+        let route = network
+            .proxy(&account.url(), None, &Arc::new(AtomicBool::new(false)))
+            .map_err(|_| Error::Denied)?
+            .map(|raw| serde_json::from_str::<Value>(&raw).map_err(|_| Error::Invalid))
+            .transpose()?;
+        let (vm, channel) = network.channel().map_err(|_| Error::Denied)?.ssh()?;
+        let pipe = Self {
+            vm,
+            channel,
+            network: network.clone(),
+            epoch,
+            timeout: Instant::now() + Duration::from_secs(155),
+            pending: Vec::new(),
+        };
+        let transport = json!({"account":account.public(),"route":route}).to_string();
+        if cancel() || pipe.retired() {
+            return Err(Error::Stale);
+        }
+        let ready = pipe.io(|env| {
+            let setup = env.byte_array_from_slice(transport.as_bytes())?;
+            env.call_method(
+                pipe.channel.as_obj(),
+                "prepare",
+                "([B)Z",
+                &[JValue::Object(&setup)],
+            )?
+            .z()
+        })?;
+        if cancel() || pipe.retired() {
+            return Err(Error::Stale);
+        }
+        if !ready {
+            return Ok((pipe, json!({"status":"connection"})));
+        }
+        let options = serde_json::to_vec(account).map_err(|_| Error::Invalid)?;
+        // Only a constant program goes into the shell. The first stdin frame is data.
+        let command = format!("python3 -I -u -c '{}'", program.replace('\'', "'\\''"));
+        let reply = pipe.io(|env| {
+            let settings = env.byte_array_from_slice(&options)?;
+            let script = env.byte_array_from_slice(command.as_bytes())?;
+            let value = env
+                .call_method(
+                    pipe.channel.as_obj(),
+                    "connect",
+                    "([B[B)[B",
+                    &[JValue::Object(&settings), JValue::Object(&script)],
+                )?
+                .l()?;
+            env.convert_byte_array(JByteArray::from(value))
+        })?;
+        let status: Value = serde_json::from_slice(&reply).map_err(|_| Error::Content)?;
+        if cancel() || pipe.retired() {
+            return Err(Error::Stale);
+        }
+        Ok((pipe, status))
+    }
+
+    fn request(&mut self, request: &Value, cancel: &dyn Fn() -> bool) -> Result<Value> {
+        if cancel() {
+            return Err(Error::Stale);
+        }
+        self.send(request.to_string().as_bytes())?;
+        let line = self.line(cancel)?;
+        serde_json::from_slice(&line).map_err(|_| Error::Content)
+    }
+
+    fn retired(&self) -> bool {
+        self.network.route_epoch().ok() != Some(self.epoch)
+    }
+
+    fn send(&self, body: &[u8]) -> Result<()> {
+        if self.retired() {
+            return Err(Error::Stale);
+        }
+        let mut data = body.to_vec();
+        data.push(b'\n');
+        self.io(|env| {
+            let frame = env.byte_array_from_slice(&data)?;
+            env.call_method(
+                self.channel.as_obj(),
+                "write",
+                "([B)V",
+                &[JValue::Object(&frame)],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn line(&mut self, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+        let mut scanned = 0;
+        loop {
+            if Instant::now() >= self.timeout {
+                return Err(Error::Io(std::io::ErrorKind::TimedOut.into()));
+            }
+            if cancel() || self.retired() {
+                return Err(Error::Unconfirmed);
+            }
+            if let Some(n) = self.pending[scanned..].iter().position(|&b| b == b'\n') {
+                return Ok(self.pending.drain(..=scanned + n).collect());
+            }
+            scanned = self.pending.len();
+            if scanned > 1 << 20 {
+                return Err(Error::Budget);
+            }
+            let bytes = self
+                .io(|env| {
+                    let data = env
+                        .call_method(self.channel.as_obj(), "poll", "()[B", &[])?
+                        .l()?;
+                    if data.is_null() {
+                        return Ok(None);
+                    }
+                    env.convert_byte_array(JByteArray::from(data)).map(Some)
+                })?
+                .ok_or(Error::Unconfirmed)?;
+            if bytes.is_empty() {
+                std::thread::sleep(Duration::from_millis(30));
+            } else {
+                self.pending.extend(bytes);
+            }
+        }
+    }
+
+    pub(super) fn exchange(
+        &mut self,
+        body: &[u8],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<McpExchange<Cursor<Vec<u8>>>> {
+        let message: Value = serde_json::from_slice(body).map_err(|_| Error::Invalid)?;
+        if cancel() || self.retired() {
+            return Ok(McpExchange::NotSent);
+        }
+        self.send(body)?;
+        if message.get("id").is_none() {
+            return Ok(McpExchange::Accepted);
+        }
+        let mut budget: usize = 1 << 20;
+        for _ in 0..128 {
+            let line = self.line(cancel)?;
+            budget = budget.checked_sub(line.len()).ok_or(Error::Budget)?;
+            let reply: Value = serde_json::from_slice(&line).map_err(|_| Error::Content)?;
+            let Some(method) = reply.get("method") else {
+                return Ok(McpExchange::Reply(Cursor::new(line)));
+            };
+            if reply["jsonrpc"] != "2.0" || !method.is_string() {
+                return Err(Error::Content);
+            }
+            if let Some(id) = reply.get("id") {
+                let response = if method == "ping" {
+                    json!({"jsonrpc":"2.0","id":id,"result":{}})
+                } else {
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
+                };
+                self.send(response.to_string().as_bytes())?;
+            }
+        }
+        Err(Error::Budget)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lost_launch_reply_reconnects_only_to_the_original_reader() -> Result<()> {
+        let frame = json!({"op":"shell","command_id":"abc","command":"sample"});
+        let mut requests = Vec::new();
+        let reply = recover(&frame, &[Duration::ZERO; 3], &|| false, |query| {
+            requests.push(query.clone());
+            match requests.len() {
+                1 => Attempt::Before("connection"),
+                2 => Attempt::Lost("disconnected"),
+                3 => Attempt::Before("route"),
+                _ => Attempt::Reply(
+                    json!({"status":"ok","ok":true,"state":"exited","exitCode":0,
+                    "terminationConfirmed":true,"command_id":"abc","outputRead":true,
+                    "stream":"stdout","text":"done","offset":0,"nextOffset":4,"skippedBytes":0}),
+                ),
+            }
+        })?;
+        assert_eq!(requests[..2], [frame.clone(), frame]);
+        assert!(requests[2..].iter().all(|q| q["op"] == "shell_output"
+            && q["command_id"] == "abc"
+            && q.get("command").is_none()));
+        assert_eq!(reply["text"], "done");
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_loss_preserves_cursor_and_never_retries_a_revoked_login() -> Result<()> {
+        let query = json!({"op":"shell_output","command_id":"abc","stream":"stderr","offset":251});
+        let mut n = 0;
+        let result = recover(&query, &[Duration::ZERO; 2], &|| false, |q| {
+            n += 1;
+            assert_eq!(q, &query);
+            Attempt::Lost("timeout")
+        })?;
+        assert_eq!(n, 3);
+        assert_eq!(result["nextOffset"], 251);
+        assert_eq!(result["outputRead"], false);
+        let stop = std::cell::Cell::new(false);
+        let result = recover(&query, &BACKOFF, &|| stop.get(), |_| {
+            assert!(!stop.replace(true));
+            Attempt::Lost("disconnected")
+        });
+        assert!(matches!(result, Err(Error::Stale)));
+        let result = recover(&query, &BACKOFF, &|| false, |_| Attempt::Before("changed"))?;
+        assert_eq!(result["attempts"], 1);
+        Ok(())
+    }
+}

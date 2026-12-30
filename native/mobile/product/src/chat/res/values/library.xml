@@ -1,0 +1,19 @@
+<resources>
+    <string name="composer_add_to_chat">添加附件、语音或技能</string>
+    <string name="profile_my_scope">可以写下你的称呼、偏好和长期约定。手机上的好友会将它提供给各自选用的模型。</string>
+    <string name="memory_shared_scope">在这里新建的记忆，本机好友都可以查阅和申请修改，包括以后添加的好友。私密内容请放在好友的私有记忆里。</string>
+    <string name="memory_grant_only">只向单独授权的好友开放</string>
+    <string name="profile_conflict">这份资料已在别处改过。请先复制草稿，再重新打开核对。</string>
+    <string name="profile_appearance_failed">未能更新头像或昵称，请重试。</string>
+    <string name="skills_scope">启用后，本机好友能看到技能名称和触发说明，需要时再读取正文。停用后不再载入。</string>
+    <string name="skill_failed">操作未完成。请重新打开技能，核对最新内容。</string>
+    <string name="skill_draft_failed">未保存，请先复制草稿，再核对标识或最新内容。</string>
+    <string name="review_requester">%1$s 申请修改</string>
+    <string name="review_agree_change">同意这次修改</string>
+    <string name="review_skill_new">保存到技能库，暂不启用</string>
+    <string name="review_skill_changed">修改已启用的技能</string>
+    <string name="review_skill_delete">删除以下技能，删除后无法恢复</string>
+    <string name="review_blank">未填写</string>
+    <string name="review_clear">清空这项</string>
+    <string name="review_profile_user">我的资料 · 全部好友共用</string>
+</resources>

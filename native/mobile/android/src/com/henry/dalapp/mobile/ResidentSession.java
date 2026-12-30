@@ -52,6 +52,23 @@ final class ResidentSession {
         NativeBinding.retireService(current(), home, service, revision);
     }
 
+    byte[] portraits(byte[] request, byte[] image) {
+        return NativeBinding.portraits(current(), request, image);
+    }
+
+    byte[] toolSettings(byte[] request, ServiceConnections.Editable vault) {
+        return NativeBinding.toolSettings(current(), request, vault);
+    }
+
+    byte[] previewTool(byte[] request, ServiceConnections vault, HttpChannel channel) {
+        return NativeBinding.previewTool(current(), request, vault, channel);
+    }
+
+    byte[] networkSettings(byte[] request, ServiceConnections.Editable vault, HttpChannel channel,
+            NativeBinding.YamlCodec codec) {
+        return NativeBinding.networkSettings(current(), request, vault, channel, codec);
+    }
+
     void removeService(File home, byte[] owner, byte[] service, long revision) {
         requireOutsideCallback();
         if (isOpen()) throw new IllegalStateException("already_open");
@@ -111,7 +128,14 @@ final class ResidentSession {
     }
 
     byte[] exchange(byte[] request) { return NativeBinding.exchange(current(), request); }
+    byte[] speech(byte[] request, byte[] audio, ServiceConnections.Editable vault, HttpChannel http) {
+        return NativeBinding.speech(current(), request, audio, vault, http);
+    }
+    byte[] browser(byte[] request, byte[] bytes, ServiceConnections.Editable vault) {
+        return NativeBinding.browser(current(), request, bytes, vault);
+    }
     byte[] importDocument(byte[] choice, byte[] data) { return NativeBinding.importDocument(current(), choice, data); }
+    byte[] workspaceDocument(byte[] read) { return NativeBinding.workspaceDocument(current(), read); }
     void wake() { NativeBinding.wake(current()); }
     void readable(File dir) { NativeBinding.readable(current(), NativeBinding.path(dir)); }
     byte[] sample(File dir) { return NativeBinding.sample(current(), NativeBinding.path(dir)); }

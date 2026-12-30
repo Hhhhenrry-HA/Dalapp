@@ -1,212 +1,417 @@
 package com.henry.dalapp.mobile
 
 import com.henry.dalapp.agent.*
-import com.henry.dalapp.storage.ConversationSummary
-import com.henry.dalapp.storage.WorkSignal
-import com.henry.dalapp.storage.WorkThread
+import com.henry.dalapp.storage.CompressionPreference
 import com.henry.dalapp.storage.Delivery
 import com.henry.dalapp.storage.Letter
-import com.henry.dalapp.storage.MailEvent
+import com.henry.dalapp.storage.MailIntent
+import com.henry.dalapp.storage.PrivateChat
+import com.henry.dalapp.storage.TurnRef
 import com.henry.dalapp.feature.providers.ProvidersViewModel
-import com.henry.dalapp.session.GenerationState
 import com.henry.dalapp.session.UiMessages
 import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.last
 import kotlinx.serialization.json.*
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-class ProviderJourneyTest {
-    @get:Rule val folder = TemporaryFolder()
-    private val owner = ByteArray(32).also { SecureRandom().nextBytes(it) }
-    private val data = mutableMapOf<String, ByteArray>()
-    private var failWrite = false
-    private val calls = CopyOnWriteArrayList<Upload>()
-
-    private class Upload(val url: String, val headers: String, val body: String)
-
-    private val http = object : HttpChannel {
-        override fun supports(url: ByteArray) = true
-        override fun open(method: ByteArray, url: ByteArray, headers: ByteArray, body: ByteArray, proxy: ByteArray?): HttpChannel.Stream {
-            calls.add(Upload(url.decodeToString(), headers.decodeToString(), body.decodeToString()))
-            val response = if (method.decodeToString() == "GET") {
-                """{"data":[{"id":"same"}]}"""
-            } else {
-                """data: {"id":"one","choices":[{"index":0,"delta":{"content":"收到"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2200,"completion_tokens":4}}
-
-data: [DONE]
-
-"""
-            }.encodeToByteArray()
-            return object : HttpChannel.Stream {
-                var offset = 0
-                override fun status() = 200
-                override fun read(maxBytes: Int): ByteArray? {
-                    if (offset == response.size) return null
-                    val end = minOf(offset + maxBytes, response.size)
-                    return response.copyOfRange(offset, end).also { offset = end }
-                }
-                override fun cancel() = Unit
-                override fun close() = Unit
-            }
-        }
-    }
-
-    private fun home(create: Boolean) = PhoneHome(
-        File(folder.root, "home"), owner.copyOf(), create,
-        ProfileSlots(
-            { data[it.decodeToString()]?.copyOf() },
-            { key, payload ->
-                data[key.decodeToString()] = payload.copyOf()
-                if (failWrite) throw IOException()
-            },
-            { data.remove(it.decodeToString()) },
-            { id -> data.keys.removeAll { it.substringBefore('\u0000') == id } },
-        ),
-        { null }, http,
-    )
-
-    // Lost messages and duplicate billable requests: acceptance belongs to one original address and attempt.
-    @Test fun outboxRecoversEveryBubbleAndRefusesLateReceipts() = runBlocking {
-        val first = Letter(AgentMessage(role = MessageRole.USER, content = "按原样再做一份"), "record", 5, ApprovalMode.ASK)
-        val second = first.copy(message = first.message.copy(id = java.util.UUID.randomUUID().toString()))
-        val target = "host:A:B"
-        val pending = home(true).use { opened ->
-            val mail = AndroidResident { opened }.mail
-            val entry = mail.save(target, first)
-            assertEquals(entry, mail.save(target, first))
-            assertTrue(runCatching { mail.save("host:A:C", first) }.exceptionOrNull() is HomeFailure)
-            val sent = mail.move(mail.move(entry, MailEvent.DETACHED), MailEvent.DISPATCH)
-            mail.save(target, second)
-            sent
-        }
-        home(false).use { opened ->
-            val mail = AndroidResident { opened }.mail
-            val records = mail.read(target)
-            assertEquals(listOf(first, second), records.map { it.letter })
-            assertTrue(mail.read("host:A:C").isEmpty())
-            assertEquals(pending, records.first())
-            assertEquals(Delivery.CHECKING, pending.state)
-            assertTrue(runCatching { mail.move(pending, MailEvent.RETRY) }.exceptionOrNull() is HomeFailure)
-            assertTrue(runCatching { mail.remove(pending) }.exceptionOrNull() is HomeFailure)
-            val retry = mail.move(mail.move(pending, MailEvent.FAILED), MailEvent.RETRY)
-            val active = mail.move(retry, MailEvent.DISPATCH)
-            assertTrue(runCatching { mail.move(pending, MailEvent.ACCEPTED) }.exceptionOrNull() is HomeFailure)
-            val accepted = mail.move(active, MailEvent.ACCEPTED)
-            assertTrue(runCatching { mail.move(accepted, MailEvent.RETRY) }.exceptionOrNull() is HomeFailure)
-            mail.remove(accepted)
-            assertEquals(second, mail.read(target).single().letter)
-            mail.retire(target)
-            assertTrue(mail.read(target).isEmpty())
-            assertTrue(calls.isEmpty())
-        }
-    }
-
-    // A stopped or reopened worker must not impersonate another job, replay a charge or lose a commission.
-    @Test fun workersKeepTheirOriginalRequestsAndSeparateLeases() = runBlocking {
-        val model = ProviderModel(modelId = "work")
-        val provider = ProviderProfile(name = "工作", baseUrl = "https://work.invalid", models = listOf(model))
-        fun text(value: String) = AgentMessage(role = MessageRole.USER, content = value)
-        lateinit var a: ConversationSummary
-        lateinit var b: ConversationSummary
-        lateinit var main: WorkThread
-        lateinit var peer: WorkThread
-        val first = text("核对蓝色样品").copy(createdAt = 3L)
-        val pendingFile = folder.newFile("sample.txt").apply { writeText("原稿") }
-        val supplement = Letter(text("见附件").copy(attachments = listOf(
-            MessageAttachment(name = pendingFile.name, mimeType = "text/plain", localPath = pendingFile.path),
-        )), model.id, 1, ApprovalMode.ASK)
-        home(true).use { h ->
-            val bridge = AndroidResident { h }
-            val messages = UiMessages()
-            val models = AssistantModels(bridge, messages)
-            val vm = ProvidersViewModel(models, GenerationState(), messages)
-            vm.saveProfile(provider)
-            suspend fun create(name: String): ConversationSummary {
-                val id = models.create(name)
-                vm.selectPreset(vm.uiState().first().profiles.single(), model, id, 0)
-                return ConversationSummary(id, name, model.id, ReasoningLevel.AUTO, ApprovalMode.ASK,
-                    1, 1, true, modelRevision = h.selection(id).revision)
-            }
-            a = create("甲")
-            b = create("乙")
-            val jobs = bridge.engine.jobs
-            main = jobs.start(a, "颜色", first)
-            val other = jobs.start(a, "尺寸", text("核对尺寸"))
-            peer = jobs.start(b, "核对", text("原封不动的委托\n第二行").copy(
-                delegationSource = DelegationSource("letter", a.id, "甲", DelegationDevice.PHONE)))
-            assertEquals(setOf(main.id, other.id, peer.id), jobs.list(a.id).map { it.id }.toSet())
-            assertEquals(peer, jobs.list(b.id).single())
-            assertTrue(jobs.search(b.id,"蓝色").isEmpty())
-            assertTrue(jobs.search(a.id,"原封").isEmpty())
-            assertEquals(peer.id, jobs.search(b.id,"原封").single().job)
-            assertTrue(runCatching { jobs.read(peer.copy(owner=a.id)) }.isFailure)
-            jobs.edit(main, com.henry.dalapp.storage.LocalDraft(main.id, "下一条", emptyList()), "share-A")
-            bridge.mail.save(main.id, supplement)
-            assertTrue(jobs.list(b.id, pendingOnly = true).isEmpty())
-            jobs.signal(main, WorkSignal.APPROVAL)
-            assertTrue(runCatching { jobs.follow(main, a, text("新请求")) }.isFailure)
-            assertTrue(runCatching { jobs.signal(other.copy(run=main.run), WorkSignal.STOP) }.isFailure)
-            jobs.signal(other, WorkSignal.STOP)
-            jobs.signal(other, WorkSignal.STOPPED)
-            jobs.record(peer, AgentMessage(role=MessageRole.TOOL, content="工具已完成", toolCallId="receipt"))
-            jobs.record(peer, AgentMessage(role=MessageRole.ASSISTANT, content="已经核实"))
-            jobs.signal(peer, WorkSignal.SUCCESS)
-        }
-        home(false).use { h ->
-            val bridge = AndroidResident { h }
-            val jobs = bridge.engine.jobs
-            assertEquals(main.id, jobs.list(a.id, pendingOnly = true).single().id)
-            assertEquals(supplement, bridge.mail.read(main.id).single().letter)
-            assertTrue(jobs.received(main, first.id))
-            assertFalse(jobs.received(main, supplement.message.id))
-            assertTrue(runCatching { jobs.received(main.copy(owner = b.id), first.id) }.isFailure)
-            assertTrue(runCatching { jobs.signal(main, WorkSignal.RESUME) }.isFailure)
-            assertEquals(listOf("原封不动的委托\n第二行", "工具已完成", "已经核实"), jobs.read(peer).map { it.message.content })
-            assertEquals("下一条", jobs.editor(main).text)
-            assertEquals(listOf("share-A"), jobs.editor(main).receipts)
-            val addition = text("换成青色")
-            val renewed = jobs.follow(main, a, addition, fromEditor = true)
-            assertTrue(jobs.editor(renewed).text.isEmpty())
-            assertEquals(listOf(first, addition), jobs.read(renewed, context=true).map { it.message })
-            assertTrue(runCatching { jobs.signal(main, WorkSignal.STOP) }.isFailure)
-            assertTrue(runCatching { jobs.follow(main,a,addition) }.isFailure)
-            jobs.signal(renewed, WorkSignal.SUCCESS)
-            jobs.remove(renewed)
-            assertTrue(bridge.mail.read(main.id).isEmpty())
-            assertTrue(jobs.list(a.id, pendingOnly = true).isEmpty())
-            assertEquals(peer.id, jobs.search(b.id, "原封").single().job)
-            assertTrue(jobs.search(a.id,"蓝色").isEmpty())
-            assertTrue(calls.isEmpty())
-        }
+internal class ProviderJourneyTest : ResidentFixture() {
+    private suspend fun PrivateChat.finished(ref: TurnRef, phase: String = "Answered") = withTimeout(10000) {
+        val end = frames(ref).last()
+        assertEquals(phase, end.phase)
+        assertFalse(end.active)
+        assertNull(end.inputToken)
+        assertNull(end.draft)
+        assertNull(end.review)
     }
 
     private suspend fun PhoneHome.ask(who: String, question: String): JsonObject {
-        val chat = target(who)
-        val selection = command("models") { put("target", chat) }.jsonObject
-        val run = command("send") {
-            put("target", chat)
-            put("request", java.util.UUID.randomUUID().toString())
-            put("text", question)
-            put("selection", selection.number("revision"))
-            put("policy", selection.number("policy"))
-            put("history", selection.number("history_epoch"))
-        }.jsonObject.getValue("Admitted").jsonObject.number("run")
-        fun status() = command("run") { put("target", chat); put("run", run) }.jsonObject
+        val chat = AndroidResident { this }.chat
+        val stamp = chat.page(who).stamp
+        val request = java.util.UUID.randomUUID().toString()
+        val run = chat.send(stamp, request, question, CompressionPreference())
+        assertEquals(run, chat.lookup(who, request))
         return withTimeout(6_000) {
-            var current = status()
-            while (current.string("phase") in setOf("Accepted", "Requesting")) {
-                delay(15)
-                current = status()
-            }
+            chat.finished(TurnRef(who, run))
+            val current = chat.status(who, run)
             assertEquals("Answered", current.string("phase"))
+            val page = chat.page(who)
+            assertEquals(request, page.turns.single().lines.first().id)
+            assertEquals(run, page.turns.single().version)
+            val stale = runCatching { chat.send(stamp, java.util.UUID.randomUUID().toString(), question, CompressionPreference()) }.exceptionOrNull()
+            assertTrue(stale is HomeFailure && stale.code == "stale")
             current
+        }
+    }
+
+    private fun PhoneHome.sampleFile(owner: String, text: String): JsonObject {
+        val project = command("project") { put("target", target(owner)); put("name", "样稿") }.jsonObject.getValue("id")
+        val choice = command("prepare_import") {
+            put("target", target(owner))
+            put("project", project)
+            put("name", "样稿.txt")
+            put("base", JsonNull)
+        }
+        val version = command("new_upload") {
+            put("choice", choice)
+            putJsonArray("bytes") { text.encodeToByteArray().forEach { add(it.toInt() and 255) } }
+        }.jsonObject.getValue("id")
+        return buildJsonObject { put("project", project); put("version", version) }
+    }
+
+    // The working assistant must keep its actual goal and provider through
+    // multiple cuts. Losing either can leak the main chat or buy another run.
+    @Test fun workDeliversAfterFoldingAndContinuesAfterReopen() = runBlocking {
+        val main = ProviderModel(modelId = "same", contextLength = 8192, maxOutputTokens = 512,
+            supportsVision = false, supportsReasoning = false)
+        val writer = main.copy(id = "other", contextLength = 4096, maxOutputTokens = 256, supportsTools = false)
+        val choices = CompressionPreference(autoCompactPercent = 70, compactionPresetId = writer.id)
+        val secret = "只有主聊知道"
+        val goal = "核对蓝色样稿，交回行号和原文"
+        val finding = "第十九行：晴天"
+        val text = finding + "材料。".repeat(3200)
+        val correction = "再列一句出处"
+        fun reply(value: String) = frame(buildJsonObject { put("content",value) }, "stop")
+        val who = home(true).use { h ->
+            val bridge = AndroidResident { h }
+            val messages = UiMessages()
+            val models = AssistantModels(bridge, messages)
+            val vm = ProvidersViewModel(models, messages)
+            val owner = models.create("小林")
+            val talk = ProviderProfile(name="主聊",baseUrl="https://talk.invalid",apiKey="talk",models=listOf(main))
+            vm.saveProfile(talk)
+            vm.saveProfile(ProviderProfile(name="整理",baseUrl="https://fold.invalid",apiKey="fold",models=listOf(writer)))
+            val saved = vm.uiState(owner).first().profiles.single { it.id == talk.id }
+            vm.selectPreset(saved, saved.models.single(), owner, 0)
+            val file = h.sampleFile(owner, text)
+            respond = { upload ->
+                val body = Json.parseToJsonElement(upload.body).jsonObject
+                val history = body.getValue("messages").jsonArray.map { it.jsonObject }
+                val last = history.last()
+                when {
+                    upload.url.startsWith("https://fold.invalid") -> reply(finding)
+                    last.string("content") == secret -> tool("spawn_agent", buildJsonObject {
+                        put("title", "查原件")
+                        put("instruction", goal)
+                    })
+                    last.string("content") == goal -> tool("file_read", file)
+                    last.string("content") == correction -> reply("来自样稿")
+                    last["tool_call_id"]?.jsonPrimitive?.content == "call-spawn_agent" -> {
+                        val receipt = Json.parseToJsonElement(last.string("content")).jsonObject
+                        tool("wait_agent", buildJsonObject {
+                            put("id", receipt.string("id"))
+                            put("run", receipt.string("run"))
+                        })
+                    }
+                    last["tool_call_id"]?.jsonPrimitive?.content == "call-wait_agent" -> {
+                        val report = Json.parseToJsonElement(last.string("content")).jsonObject
+                        reply("汇总：" + report.getValue("recent").jsonArray.single().jsonObject.string("text"))
+                    }
+                    else -> reply(last.string("content"))
+                }
+            }
+            val chat = bridge.chat
+            val stamp = chat.page(owner).stamp
+            val envelope = Letter(AgentMessage(id = "master", role = MessageRole.USER, content = secret),
+                main.id, stamp.selection, ApprovalMode.ASK)
+            val fresh = MailIntent.Send(owner, envelope)
+            assertTrue(runCatching { chat.post(stamp.copy(policy = stamp.policy + 1), null, null, fresh, choices) }.exceptionOrNull() is HomeFailure)
+            val failed = bridge.mail.pending(owner).single()
+            assertEquals(Delivery.FAILED, failed.state)
+            assertEquals(envelope, failed.letter)
+            val wrong = MailIntent.Retry(failed.copy(revision = failed.revision + 1))
+            assertTrue(runCatching { chat.post(stamp, null, null, wrong, choices) }.exceptionOrNull() is HomeFailure)
+            assertTrue(calls.isEmpty())
+            val retry = MailIntent.Retry(failed)
+            val admitted = chat.post(stamp, null, null, retry, choices)
+            chat.finished(TurnRef(owner, admitted))
+            assertTrue(runCatching { chat.post(stamp, null, null, retry, choices) }.exceptionOrNull() is HomeFailure)
+            assertEquals("汇总：$finding", chat.page(owner).turns.single().lines.last().content)
+            val job = chat.works(owner).single()
+            val page = chat.work(owner, job.id)
+            val lines = page.turns.single().lines
+            assertEquals(goal, lines.first().content)
+            assertTrue(lines.single { it.role == MessageRole.TOOL }.content.contains(text))
+            assertEquals(finding, lines.last().content)
+            owner
+        }
+        val before = calls.size
+        home(false).use { h ->
+            val phone = AndroidResident { h }
+            val chat = phone.chat
+            // No resending when Android lost the acknowledgement after the actual commit.
+            assertTrue(phone.mail.pending(who).isEmpty())
+            val page = chat.work(who, chat.works(who).single().id)
+            assertEquals(before, calls.size)
+            val letter = Letter(AgentMessage(id = "addition", role = MessageRole.USER, content = correction),
+                main.id, page.selection, ApprovalMode.ASK)
+            val checking = MailIntent.Send(page.work.address, letter)
+            val stamp = chat.page(who).stamp
+            assertTrue(runCatching { chat.post(stamp, null, null, checking, choices) }.exceptionOrNull() is HomeFailure)
+            val wrong = page.copy(work = page.work.copy(id = page.work.id + 1))
+            assertTrue(runCatching { chat.post(stamp, wrong, null, checking, choices) }.exceptionOrNull() is HomeFailure)
+            assertEquals(before, calls.size)
+            val run = chat.post(stamp, page, null, checking, choices)
+            chat.finished(TurnRef(who, run, page.work.id))
+            assertTrue(runCatching { chat.post(stamp, page, null, checking, choices) }.exceptionOrNull() is HomeFailure)
+            assertTrue(phone.mail.pending(who).isEmpty())
+            assertTrue(phone.mail.pending(page.work.address).isEmpty())
+            assertEquals(run, chat.lookup(page.work, letter.message.id))
+            assertEquals(run, chat.follow(page, "addition", correction, choices))
+            val after = chat.work(who, page.work.id, limit = 1)
+            assertEquals("来自样稿", after.turns.single().lines.last().content)
+            val older = chat.work(who, page.work.id, before = checkNotNull(after.next))
+            assertEquals(goal, older.turns.single().lines.first().content)
+            assertEquals(1, chat.page(who).turns.size)
+            chat.remove(after.work)
+            assertTrue(chat.works(who).isEmpty())
+        }
+        val (folds, regular) = calls.partition { it.url.startsWith("https://fold.invalid") }
+        assertTrue(folds.size > 1)
+        folds.forEach {
+            assertTrue(it.headers.contains("Bearer fold"))
+            assertFalse(it.body.contains(secret))
+            val body = Json.parseToJsonElement(it.body).jsonObject
+            assertEquals(256L, body.number("max_tokens"))
+            val records = body.getValue("messages").jsonArray
+            assertEquals(goal, records.first { line -> line.jsonObject.string("role") == "user" }.jsonObject.string("content"))
+        }
+        assertEquals(6, regular.size)
+        regular.forEach {
+            assertTrue(it.url.startsWith("https://talk.invalid"))
+            assertTrue(it.headers.contains("Bearer talk"))
+            assertEquals(512L, Json.parseToJsonElement(it.body).jsonObject.number("max_tokens"))
+        }
+        val workers = regular.filterNot { it.body.contains(secret) }
+        assertEquals(3, workers.size)
+        workers.forEach {
+            val records = Json.parseToJsonElement(it.body).jsonObject.getValue("messages").jsonArray
+            assertEquals(goal, records.first { line -> line.jsonObject.string("role") == "user" }.jsonObject.string("content"))
+        }
+        assertTrue(workers.last().body.contains(correction))
+        assertTrue(workers.last().body.contains(finding))
+    }
+
+    // A queued bubble is neither paid for nor delivered. Stopping and
+    // reopening must keep its text and require an explicit new attempt.
+    @Test fun stoppedQueueStaysWithItsWindowUntilExplicitRetry() = runBlocking {
+        val model = ProviderModel(modelId = "local", supportsTools = false, supportsReasoning = false)
+        val settings = CompressionPreference()
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val next = "下一轮再查上海"
+        val who = home(true).use { h ->
+            val phone = AndroidResident { h }
+            val messages = UiMessages()
+            val models = AssistantModels(phone, messages)
+            val vm = ProvidersViewModel(models, messages)
+            val id = models.create("天气")
+            vm.saveProfile(ProviderProfile(name = "工作", baseUrl = "https://talk.invalid", models = listOf(model)))
+            val profile = vm.uiState(id).first().profiles.single()
+            vm.selectPreset(profile, profile.models.single(), id, 0)
+            respond = {
+                entered.complete(Unit)
+                check(release.await(15, TimeUnit.SECONDS))
+                frame(buildJsonObject { put("content", "迟到的回答") }, "stop")
+            }
+            val chat = phone.chat
+            val stamp = chat.page(id).stamp
+            val run = chat.send(stamp, "weather", "查天气", settings)
+            val ref = TurnRef(id, run)
+            try {
+                withTimeout(10000) { entered.await() }
+                val frame = chat.frames(ref).first()
+                val letter = Letter(AgentMessage(role = MessageRole.USER, content = next),
+                    model.id, stamp.selection, ApprovalMode.ASK, during = run.toString(), later = true)
+                val mail = phone.mail
+                val queued = MailIntent.Send(id, letter)
+                assertEquals(run, chat.post(stamp, null, frame, queued, settings))
+                assertTrue(runCatching { chat.post(stamp, null, frame, queued, settings) }.exceptionOrNull() is HomeFailure)
+                assertEquals(Delivery.CHECKING, mail.pending(id).single().state)
+                assertTrue(runCatching { chat.post(stamp, null, null, queued, settings) }.exceptionOrNull() is HomeFailure)
+                chat.stop(id, run)
+            } finally {
+                release.countDown()
+            }
+            // The previous request did reach the provider. Disconnecting
+            // cannot determine its charge, unlike the unsent queued letter.
+            chat.finished(ref, "Unconfirmed")
+            id
+        }
+        respond = null
+        home(false).use { h ->
+            val phone = AndroidResident { h }
+            val chat = phone.chat
+            val mail = phone.mail
+            val failed = mail.pending(who).single()
+            val stamp = chat.page(who).stamp
+            assertEquals(Delivery.FAILED, failed.state)
+            assertEquals(next, failed.letter.message.content)
+            assertEquals(1, calls.size)
+            val retry = MailIntent.Retry(failed)
+            repeat(2) {
+                assertTrue(runCatching { chat.post(stamp, null, null, retry, settings) }.exceptionOrNull() is HomeFailure)
+            }
+            val waiting = mail.pending(who).single()
+            assertEquals(Delivery.FAILED, waiting.state)
+            assertEquals(next, waiting.letter.message.content)
+            val previous = chat.lookup(who, "weather")
+            val operation = chat.status(who, previous).getValue("operations").jsonArray.single().jsonObject
+            assertEquals("Unknown", operation.string("outcome"))
+            chat.reconcile(who, previous, operation.string("id"), "sample weather receipt") { true }
+            assertEquals(1, calls.size)
+            val run = chat.post(chat.page(who).stamp, null, null, MailIntent.Retry(waiting), settings)
+            chat.finished(TurnRef(who, run))
+            assertTrue(mail.pending(who).isEmpty())
+            assertEquals(run, chat.lookup(who, failed.id))
+            assertEquals(next, chat.page(who).turns.first().lines.first().content)
+            assertEquals(2, calls.size)
+        }
+    }
+
+    // Both sides fold. A writer that omits every identifier must not make
+    // the caller buy another worker or retrieve a later, unrelated attempt.
+    @Test fun primaryCollectsTheExactDispatchEvenWhenTheWriterForgetsItsAddress() = runBlocking {
+        home(true).use { h ->
+            val phone = AndroidResident { h }
+            val messages = UiMessages()
+            val models = AssistantModels(phone, messages)
+            val vm = ProvidersViewModel(models, messages)
+            val who = models.create("小林")
+            val model = ProviderModel(modelId = "same", contextLength = 8192, maxOutputTokens = 512,
+                supportsVision = false, supportsReasoning = false)
+            vm.saveProfile(ProviderProfile(name = "工作", baseUrl = "https://talk.invalid", apiKey = "sample", models = listOf(model)))
+            val profile = vm.uiState(who).first().profiles.single()
+            vm.selectPreset(profile, profile.models.single(), who, 0)
+            val file = h.sampleFile(who, "蓝色样稿。".repeat(2200))
+            val job = "核对样稿的颜色，交回原句"
+            val question = "分开检查，等它交稿后再回答"
+            val result = "原文为蓝色样稿。"
+            fun reply(value: String) = frame(buildJsonObject { put("content", value) }, "stop")
+            respond = { request ->
+                val body = Json.parseToJsonElement(request.body).jsonObject
+                val history = body.getValue("messages").jsonArray.map { it.jsonObject }
+                val last = history.last()
+                when {
+                    body["tools"]?.jsonArray.isNullOrEmpty() -> reply("核对结果是蓝色。")
+                    last.string("content") == question -> tool("spawn_agent", buildJsonObject {
+                        put("title", "查原件"); put("instruction", job)
+                    })
+                    last.string("content") == job ||
+                        last["tool_call_id"]?.jsonPrimitive?.content == "call-spawn_agent" -> tool("file_read", file)
+                    last["name"]?.jsonPrimitive?.content == "summary" -> {
+                        if (history.any { it["content"]?.jsonPrimitive?.content == question }) {
+                            val note = Json.parseToJsonElement(last.string("content")).jsonObject
+                            tool("wait_agent", note.getValue("assignments").jsonArray.single().jsonObject)
+                        } else reply(result)
+                    }
+                    else -> {
+                        val report = Json.parseToJsonElement(last.string("content")).jsonObject
+                        reply("收到：" + report.getValue("recent").jsonArray.single().jsonObject.string("text"))
+                    }
+                }
+            }
+            h.ask(who, question)
+            val chat = phone.chat
+            val worker = chat.works(who).single()
+            assertEquals(result, chat.work(who, worker.id).turns.single().lines.last().content)
+            val lines = chat.page(who).turns.single().lines
+            val collected = lines.flatMap { it.toolCalls }.single { it.name == "wait_agent" }
+            val address = Json.parseToJsonElement(collected.argumentsJson).jsonObject
+            assertEquals(worker.id.toString(), address.string("id"))
+            assertEquals(worker.run.toString(), address.string("run"))
+            assertEquals("收到：$result", lines.last().content)
+        }
+    }
+
+    // Same model name, different accounts. A summary may never buy a request
+    // from the wrong service or forward the new, still private question.
+    @Test fun conversationAndCompactionUseTheOwnersActualChoices() = runBlocking {
+        // The editor's smallest effective context is 4096. The first turn must
+        // fit the chat model but exceed the writer's real input allowance.
+        val talk = ProviderModel(modelId = "same", contextLength = 8192, maxOutputTokens = 512,
+            supportsTools = false, supportsVision = false, supportsReasoning = false)
+        val write = ProviderModel(modelId = "same", contextLength = 4096, maxOutputTokens = 256,
+            supportsTools = false, supportsVision = false, supportsReasoning = false)
+        val main = ProviderProfile(name = "工作", baseUrl = "https://main.invalid",
+            apiKey = "main-sample", models = listOf(talk))
+        val summaries = ProviderProfile(name = "整理", baseUrl = "https://summary.invalid",
+            apiKey = "summary-sample", models = listOf(write))
+        val choices = CompressionPreference(autoCompactPercent = 70, compactionPresetId = write.id)
+        val first = "文件的原始约定。".repeat(740)
+        val next = "只交给主模型处理。".repeat(262)
+        val who = home(true).use { h ->
+            val bridge = AndroidResident { h }
+            val messages = UiMessages()
+            val models = AssistantModels(bridge, messages)
+            val vm = ProvidersViewModel(models, messages)
+            val owner = models.create("小林")
+            vm.saveProfile(main)
+            vm.saveProfile(summaries)
+            val saved = vm.uiState(owner).first().profiles.single { it.id == main.id }
+            vm.selectPreset(saved, saved.models.single(), owner, 0)
+            val chat = bridge.chat
+            for ((id, question) in listOf("original" to first, "follow" to next)) {
+                val run = chat.send(chat.page(owner).stamp, id, question, choices)
+                chat.finished(TurnRef(owner, run))
+            }
+            assertEquals("收到", chat.page(owner).checkpoint?.string("text"))
+            owner
+        }
+        val before = calls.size
+        assertTrue(before >= 4)
+        assertTrue(calls.first().url.startsWith(main.baseUrl))
+        assertTrue(calls.last().url.startsWith(main.baseUrl))
+        assertTrue(calls.last().body.contains(next))
+        assertFalse(calls.last().body.contains(first))
+        calls.subList(1, before - 1).forEach { upload ->
+            assertTrue(upload.url.startsWith(summaries.baseUrl))
+            assertTrue(upload.headers.contains("Bearer summary-sample"))
+            assertFalse(upload.body.contains("只交给主模型"))
+            assertEquals(256, Json.parseToJsonElement(upload.body).jsonObject.getValue("max_tokens").jsonPrimitive.int)
+        }
+        home(false).use { h ->
+            val chat = AndroidResident { h }.chat
+            val page = chat.page(who)
+            assertEquals("收到", page.checkpoint?.string("text"))
+            assertEquals(first, page.turns.last().lines.first().content)
+            assertEquals(next, page.turns.first().lines.first().content)
+            assertEquals(before, calls.size)
+            val off = choices.copy(autoCompactPercent = 0)
+            val latest = "只保留在最新一轮"
+            chat.finished(TurnRef(who, chat.send(page.stamp, "newest", latest, off)))
+            val seen = chat.page(who)
+            val run = chat.compact(seen.stamp, "manual", off)
+            chat.finished(TurnRef(who, run), "Compacted")
+            assertEquals(run, chat.compact(seen.stamp, "manual", off))
+            assertEquals(before + 2, calls.size)
+            val writer = calls.last()
+            assertTrue(writer.url.startsWith(summaries.baseUrl))
+            assertTrue(writer.body.contains(next))
+            assertFalse(writer.body.contains(latest))
+            assertFalse(writer.body.contains(first))
+            assertEquals(seen.turns, chat.page(who).turns)
+        }
+        home(false).use { h ->
+            val chat = AndroidResident { h }.chat
+            val page = chat.page(who)
+            assertEquals(page.turns[1].seq, page.checkpoint?.number("through"))
+            assertEquals("Compacted", chat.status(who, chat.lookup(who, "manual")).string("phase"))
+            assertEquals(before + 2, calls.size)
         }
     }
 
@@ -227,7 +432,7 @@ data: [DONE]
         val question = "整理会议纪要".repeat(380)
         val messages = UiMessages()
         fun PhoneHome.models() = AssistantModels(AndroidResident { this }, messages)
-        fun AssistantModels.editor() = ProvidersViewModel(this, GenerationState(), messages)
+        fun AssistantModels.editor() = ProvidersViewModel(this, messages)
         lateinit var a: String
         lateinit var b: String
         home(true).use { h ->
@@ -300,6 +505,13 @@ data: [DONE]
 
         home(false).use { h ->
             val vm = h.models().editor()
+            val resident = AndroidResident { h }
+            val chat = resident.chat
+            val lines = chat.page(a).turns.single().lines
+            assertEquals(listOf(question, "收到"), lines.map { it.content })
+            assertEquals(2200, lines.last().usage?.promptTokens)
+            assertEquals(4, lines.last().usage?.completionTokens)
+            assertTrue(chat.page(b).turns.isEmpty())
             assertEquals(ReasoningLevel.XHIGH, h.selection(b).effort)
             val selected = vm.uiState(a).first()
             assertEquals(other.id, selected.activePresetId)
@@ -326,12 +538,32 @@ data: [DONE]
             // This generic provider supports up to high, not xhigh.
             assertEquals("high", Json.parseToJsonElement(outbound.body).jsonObject.string("reasoning_effort"))
             assertEquals(2, calls.size)
+            val page = chat.page(b)
+            val original = page.turns.single()
+            val edited = chat.prepare(page.stamp, checkNotNull(original.version), "edit-on-phone", "就在上海查", CompressionPreference())
+            assertEquals("Prepared", chat.status(b, edited).string("phase"))
+            assertTrue(runCatching { resident.deletePrivateHistory(b, page.stamp.history) }.isFailure)
+            assertTrue(runCatching { chat.locate(page.stamp, original.seq) }.isFailure)
+            val saved = chat.page(b, search = "沪")
+            assertTrue(saved.turns.isEmpty())
+            assertEquals("就在上海查", chat.locate(saved.stamp, original.seq).turns.single().lines.single().content)
         }
         home(false).use { h ->
             val vm = h.models().editor()
             assertNull(vm.uiState(a).first().activePresetId)
             assertEquals(first.id, vm.uiState().first().profiles.single().id)
             assertEquals(shared.id, vm.uiState(b).first().activePresetId)
+            val resident = AndroidResident { h }
+            val chat = resident.chat
+            val saved = chat.page(b, search = "上海")
+            val run = checkNotNull(saved.turns.single().version)
+            assertEquals("Interrupted", saved.turns.single().phase)
+            assertTrue(runCatching { chat.start(b, run) }.isFailure)
+            assertTrue(chat.page(b, search = "仅回复").turns.isEmpty())
+            assertEquals(2, calls.size)
+            resident.deletePrivateHistory(b, saved.stamp.history)
+            assertTrue(chat.page(b).turns.isEmpty())
+            assertEquals(question, chat.page(a).turns.single().lines.first().content)
         }
     }
 }

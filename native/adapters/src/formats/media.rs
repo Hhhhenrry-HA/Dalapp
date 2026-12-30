@@ -1,3 +1,4 @@
+mod gif;
 use super::mp4;
 use dalapp_kernel::{Error, Result, resources::MAX_FILE_BYTES};
 use serde_json::{Value, json};
@@ -10,15 +11,16 @@ pub(super) fn inspect(kind: &str, bytes: &[u8]) -> Result<Value> {
         return Err(Error::Content);
     }
     match kind {
+        "image" if bytes.starts_with(b"GIF") => gif::inspect(bytes),
         "image" => image(bytes),
-        "audio" => wave(bytes),
+        "audio" => wave(bytes).or_else(|| mp3(bytes)),
         "video" => mp4::inspect(bytes),
         _ => return Err(Error::Invalid),
     }
     .ok_or(Error::Content)
 }
 
-fn image(bytes: &[u8]) -> Option<Value> {
+pub(super) fn image(bytes: &[u8]) -> Option<Value> {
     let mut options = png::DecodeOptions::default();
     options.set_ignore_checksums(false);
     options.set_skip_ancillary_crc_failures(false);
@@ -40,18 +42,80 @@ fn image(bytes: &[u8]) -> Option<Value> {
     {
         return None;
     }
+    let alpha = matches!(
+        reader.info().color_type,
+        png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
+    ) || reader.info().trns.is_some();
     while reader.next_row().ok()?.is_some() {}
     reader.finish().ok()?;
     if input.position() != bytes.len() as u64 {
         return None;
     }
     Some(
-        json!({"mime":"image/png", "extension":"png", "width":width, "height":height, "duration_ms":null}),
+        json!({"mime":"image/png", "extension":"png","hasAlpha":alpha, "width":width, "height":height, "duration_ms":null}),
     )
 }
 
 fn le32(data: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(data.get(..4)?.try_into().ok()?))
+}
+
+// Layer III frames, optionally enclosed by ID3 tags. A signature alone is
+// insufficient: the whole file must consist of complete, playable frames.
+fn mp3(mut data: &[u8]) -> Option<Value> {
+    if data.starts_with(b"ID3") {
+        let head = data.get(..10)?;
+        if !(2..=4).contains(&head[3]) || head[6..].iter().any(|b| b & 128 != 0) {
+            return None;
+        }
+        let size = head[6..]
+            .iter()
+            .fold(0usize, |n, &b| (n << 7) | usize::from(b));
+        let footer = head[3] == 4 && head[5] & 16 != 0;
+        data = data.get(10 + size + if footer { 10 } else { 0 }..)?;
+    }
+    let mut format = None;
+    let mut samples = 0u64;
+    while !data.is_empty() {
+        if data.len() == 128 && data.starts_with(b"TAG") {
+            break;
+        }
+        let [a, b, c, d] = *data.first_chunk::<4>()?;
+        if a != 255 || b & 0xe6 != 0xe2 {
+            return None;
+        }
+        let shift = match (b >> 3) & 3 {
+            3 => 0,
+            2 => 1,
+            0 => 2,
+            _ => return None,
+        };
+        let rate = *[44100usize, 48000, 32000].get(usize::from(c >> 2 & 3))? >> shift;
+        let channels = if d >> 6 == 3 { 1 } else { 2 };
+        if format
+            .replace((rate, channels))
+            .is_some_and(|prev| prev != (rate, channels))
+        {
+            return None;
+        }
+        let kbps = if shift == 0 {
+            [
+                32usize, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+            ]
+        } else {
+            [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+        };
+        let bitrate = *kbps.get(usize::from((c >> 4).checked_sub(1)?))?;
+        let count = if shift == 0 { 1152usize } else { 576 };
+        let size = count * 125 * bitrate / rate + usize::from(c >> 1 & 1);
+        data = data.get(size..)?;
+        samples += count as u64;
+    }
+    let (rate, channels) = format?;
+    Some(
+        json!({"mime":"audio/mpeg","extension":"mp3","channels":channels,"sample_rate":rate,
+        "width":null,"height":null,"duration_ms": samples * 1000 / rate as u64}),
+    )
 }
 
 fn wave(bytes: &[u8]) -> Option<Value> {

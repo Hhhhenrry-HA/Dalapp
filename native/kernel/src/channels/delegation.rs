@@ -30,10 +30,28 @@ pub struct Followup {
     pub answer: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct DelegationCard {
+    id: i64,
+    target: String,
+    title: String,
+    status: HandoffStatus,
+    work: Option<WorkHead>,
+    answer: Option<String>,
+    audience: Option<crate::resources::Audience>,
+}
+
+#[derive(Serialize)]
+pub struct DelegationPanel {
+    cards: Vec<DelegationCard>,
+    followup: Option<Followup>,
+    live: bool,
+}
+
 fn sender(db: &Connection, source: i64) -> Result<(String, Authority, Phase)> {
     let (id,policy,selection,phase):(String,i64,i64,Phase)=db.query_row(
         "SELECT r.assistant,r.policy,t.selection,r.phase FROM runs r JOIN grants g ON g.id=r.origin
-        JOIN chat_turns t ON t.run=r.id WHERE r.id=? AND r.scope=0 AND g.scope='owner' AND t.current=1",
+        JOIN chat_turns t ON t.run=r.id WHERE r.id=? AND r.scope=0 AND g.scope='owner'",
         [source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.ok_or(Error::Denied)?;
     let stamp = authority(db, &id)?;
     crate::chat::check_resources(db, &id, source)?;
@@ -94,6 +112,21 @@ fn card(db: &Connection, id: i64, issuer: &str) -> Result<Handoff> {
         }
         Ok(handoff)
     })
+}
+
+fn issued(db: &Connection, issuer: &str, source: i64) -> Result<Vec<Handoff>> {
+    let mut query = db.prepare_cached(
+        "SELECT h.id FROM ch_handoffs h JOIN runs s ON s.id=h.source
+         WHERE h.source=? AND s.assistant=? ORDER BY h.id",
+    )?;
+    let ids = query.query_map(params![source, issuer], |r| r.get(0))?;
+    ids.map(|id| card(db, id?, issuer)).collect()
+}
+
+fn followup(db: &Connection, issuer: &str, source: i64) -> Result<Option<Followup>> {
+    Ok(db.query_row("SELECT f.run,r.phase,c.answer FROM ch_followups f JOIN runs r ON r.id=f.run JOIN ch_runs c ON c.run=f.run
+            WHERE f.source=? AND r.assistant=?",params![source,issuer],
+        |r|Ok(Followup{run:r.get(0)?,phase:r.get(1)?,answer:r.get(2)?})).optional()?)
 }
 
 impl Home {
@@ -183,16 +216,60 @@ impl Home {
         let db = &state.db;
         Grant::owner(db, owner)?;
         self.check_target(db, issuer)?;
-        let ids = db
-            .prepare(
-                "SELECT h.id FROM ch_handoffs h JOIN runs s ON s.id=h.source
-                WHERE h.source=? AND s.assistant=? ORDER BY h.id",
-            )?
-            .query_map(params![source, issuer.assistant], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-        ids.into_iter()
-            .map(|id| card(db, id, &issuer.assistant))
-            .collect()
+        issued(db, &issuer.assistant, source)
+    }
+
+    /// Visible cards belong to a specific question, not to the most recent
+    /// page of work. A continuation never replaces the original delivery.
+    pub fn delegation_panel(
+        &self,
+        owner: &Credential,
+        issuer: &Target,
+        source: i64,
+    ) -> Result<DelegationPanel> {
+        let state = self.state()?;
+        let db = &state.db;
+        Grant::owner(db, owner)?;
+        self.check_target(db, issuer)?;
+        live(db)?;
+        let mut cards = Vec::new();
+        let mut active = false;
+        for entry in issued(db, &issuer.assistant, source)? {
+            let work = match entry.status {
+                HandoffStatus::Worker(_) => {
+                    let id = entry.worker.ok_or(Error::Storage)?;
+                    let work = background::attempt(db, &entry.target, id, Some(id))?;
+                    active |= work.active;
+                    Some(work)
+                }
+                other => {
+                    active |= other == HandoffStatus::Pending;
+                    None
+                }
+            };
+            cards.push(DelegationCard {
+                id: entry.id,
+                target: entry.target,
+                title: entry.instruction.chars().take(80).collect(),
+                status: entry.status,
+                work,
+                answer: entry.answer,
+                audience: (!entry.parts.is_empty())
+                    .then_some(crate::resources::Audience::Delegated(entry.id)),
+            });
+        }
+        let followup = followup(db, &issuer.assistant, source)?;
+        active |= followup.as_ref().is_some_and(|f| f.phase.running());
+        if !cards.is_empty() {
+            active |= db
+                .prepare_cached("SELECT 1 FROM ch_waiting WHERE source=?")?
+                .exists([source])?;
+        }
+        Ok(DelegationPanel {
+            cards,
+            followup,
+            live: active,
+        })
     }
 
     /// Canceling a notification/wakeup has no authority to stop a worker or an
@@ -302,9 +379,7 @@ impl Home {
         let state = self.state()?;
         Grant::owner(&state.db, owner)?;
         self.check_target(&state.db, issuer)?;
-        state.db.query_row("SELECT f.run,r.phase,c.answer FROM ch_followups f JOIN runs r ON r.id=f.run JOIN ch_runs c ON c.run=f.run
-            WHERE f.source=? AND r.assistant=?",params![source,issuer.assistant],
-            |r|Ok(Followup{run:r.get(0)?,phase:r.get(1)?,answer:r.get(2)?})).optional()?.ok_or(Error::Missing)
+        followup(&state.db, &issuer.assistant, source)?.ok_or(Error::Missing)
     }
 
     pub fn delete_handoffs(&self, owner: &Credential, source: i64) -> Result<()> {
@@ -312,10 +387,15 @@ impl Home {
         let tx = state.db.transaction()?;
         Grant::owner(&tx, owner)?;
         live(&tx)?;
+        let threads = tx
+            .prepare("SELECT worker FROM ch_handoffs WHERE source=? AND worker IS NOT NULL")?
+            .query_map([source], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
         let runs = tx
             .prepare(
                 "SELECT worker FROM ch_handoffs WHERE source=?1 AND worker IS NOT NULL
-            UNION ALL SELECT run FROM ch_followups WHERE source=?1",
+            UNION ALL SELECT w.run FROM ch_work w JOIN ch_handoffs h ON h.worker=w.thread WHERE h.source=?1
+            UNION ALL SELECT run FROM ch_followups WHERE source=?1 ORDER BY 1 DESC",
             )?
             .query_map([source], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
@@ -327,7 +407,7 @@ impl Home {
         tx.execute("DELETE FROM ch_handoffs WHERE source=?", [source])?;
         forget_runs(&tx, &runs)?;
         tx.commit()?;
-        Ok(())
+        crate::device::forget_threads(self, &mut state, &threads)
     }
 }
 
@@ -359,6 +439,20 @@ pub(super) fn preview(db: &Connection, id: i64) -> Result<Action> {
         instruction,
         follow,
     })
+}
+
+pub(super) fn expire_pending(db: &Connection, id: i64) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE ch_handoffs SET decision='expired' WHERE id=? AND decision IS NULL",
+        [id],
+    )?;
+    tx.execute(
+        "DELETE FROM ch_approvals WHERE item=? AND subject=?",
+        params![id, approvals::DELEGATE],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub(super) fn decide(db: &Connection, id: i64, accept: bool) -> Result<Option<i64>> {

@@ -85,8 +85,6 @@ private val working = setOf("Accepted", "Requesting", "AwaitingApproval", "Writi
     var revision by remember { mutableLongStateOf(0L) }
     var policy by remember { mutableLongStateOf(0L) }
     var historyEpoch by remember { mutableLongStateOf(0L) }
-    var compression by remember(window, focused, cursor) { mutableStateOf<JSONObject?>(null) }
-    var compressionSummary by remember(compression) { mutableStateOf(compression?.optString("draft").orEmpty()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableIntStateOf(0) }
     var uncertain by remember { mutableStateOf(false) }
@@ -205,28 +203,6 @@ private val working = setOf("Accepted", "Requesting", "AwaitingApproval", "Writi
         DocumentPanel(phone, who) { files = false }
         return
     }
-    val plan = compression
-    if (plan != null && window != null && focused) {
-        BackHandler { compression = null }
-        TextButton(enabled = !busy, onClick = { compression = null }) { Text(stringResource(R.string.panel_back)) }
-        Text(stringResource(R.string.panel_compress_title), style = MaterialTheme.typography.titleLarge)
-        Text(stringResource(R.string.panel_compress_hint), Modifier.padding(vertical = 8.dp))
-        OutlinedTextField(compressionSummary, { compressionSummary = it }, modifier = Modifier.fillMaxWidth().weight(1f),
-            enabled = !busy)
-        if (error != 0) Problem(error)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
-            TextButton(enabled = !busy, onClick = { compression = null }) { Text(stringResource(R.string.panel_cancel)) }
-            Button(modifier = Modifier.action(PanelAction.CONFIRM_COMPRESS),
-                enabled = !busy && compressionSummary.isNotBlank(), onClick = {
-                    val text = compressionSummary
-                    perform {
-                        phone.request("apply_compression") { put("plan", plan); put("summary", text) }
-                        compression = null
-                    }
-                }) { Text(stringResource(R.string.panel_compress_confirm)) }
-        }
-        return
-    }
     val chat = rememberChatWindow(phone, who, last?.takeIf {
         focused && cursor == null && request == null && !selecting && !listening &&
             (phase == "Accepted" || phase == "Requesting")
@@ -240,17 +216,6 @@ private val working = setOf("Accepted", "Requesting", "AwaitingApproval", "Writi
     Row(verticalAlignment = Alignment.CenterVertically) {
         TextButton(onClick = back) { Text(stringResource(R.string.panel_back)) }
         Text(who.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, modifier = Modifier.weight(1f))
-        if (chosen != null && cursor == null && !inFlight) {
-            TextButton(modifier = Modifier.action(PanelAction.COMPRESS), enabled = !busy && !listening && focused,
-                onClick = { perform {
-                    try {
-                        compression = phone.request("preview_compression", who) { put("keep", 2) } as JSONObject
-                    } catch (e: Rejected) {
-                        if (e.code == "missing") { error = R.string.panel_compress_nothing; return@perform }
-                        throw e
-                    }
-                } }) { Text(stringResource(R.string.panel_compress)) }
-        }
         TextButton(modifier = Modifier.action(PanelAction.WORK_FILES), enabled = !busy && !listening,
             onClick = { files = true }) { Text(stringResource(R.string.panel_work)) }
     }

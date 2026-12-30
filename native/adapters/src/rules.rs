@@ -1,6 +1,18 @@
 //! Cross-provider protocol rules: model family detection, reasoning mode/effort
 //! projection, and output-limit clamping without inflating user-selected caps.
-use dalapp_kernel::chat::{ReasoningEffort, Settings};
+use dalapp_kernel::chat::{Message, ReasoningEffort, Settings};
+
+/// In-turn compaction can replace the final tool batch with a continuation
+/// note. It is data for the pending question, never a request by itself.
+pub(crate) fn has_input(messages: &[Message]) -> bool {
+    match messages.split_last() {
+        Some((Message::User(_) | Message::Image { .. } | Message::Tool { .. }, _)) => true,
+        Some((Message::Summary(_), previous)) => {
+            matches!(previous.last(), Some(Message::User(_)))
+        }
+        _ => false,
+    }
+}
 
 pub const ANTHROPIC_MIN_BUDGET: u32 = 1024;
 pub const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 4096;
@@ -84,7 +96,7 @@ fn has_openai_prefix(normalized: &str) -> bool {
 impl ModelFamily {
     pub fn resolve(model_id: &str) -> Self {
         let name = normalize_model(model_id);
-        if name.contains("deepseek") {
+        if dalapp_kernel::chat::is_deepseek(model_id) {
             Self::DeepSeek
         } else if name.contains("kimi") || name.contains("moonshot") {
             Self::Kimi
@@ -97,6 +109,51 @@ impl ModelFamily {
         } else {
             Self::Other
         }
+    }
+}
+
+/// Initial editor suggestions only. Saved presets, including switches the
+/// owner turned off, never pass through this path on load or generation.
+#[derive(serde::Serialize)]
+pub struct ModelSuggestion<'a> {
+    name: &'a str,
+    vision: bool,
+    tools: bool,
+    reasoning: bool,
+    reasoning_effort: ReasoningEffort,
+}
+
+pub fn suggest(model_id: &str) -> ModelSuggestion<'_> {
+    let name = model_id.trim();
+    let family = ModelFamily::resolve(name);
+    let normalized = normalize_model(name);
+    let word = |token: &str| {
+        normalized.match_indices(token).any(|(at, _)| {
+            !normalized[..at].ends_with(char::is_alphanumeric)
+                && !normalized[at + token.len()..].starts_with(char::is_alphanumeric)
+        })
+    };
+    let supported = match family {
+        ModelFamily::Gemini => word("gemini-4") || word("gemini4"),
+        ModelFamily::OpenAi => word("gpt-6") || word("gpt6"),
+        ModelFamily::Claude => ClaudeModel::parse(name).is_some_and(|m| m.at_least(4, 5)),
+        ModelFamily::DeepSeek => ["deepseek-", "deepseek"].iter().any(|prefix| {
+            ["4", "v4", "flash"]
+                .iter()
+                .any(|tag| word(&format!("{prefix}{tag}")))
+        }),
+        ModelFamily::Kimi | ModelFamily::Other => false,
+    };
+    ModelSuggestion {
+        name,
+        vision: supported && (family != ModelFamily::DeepSeek || word("flash")),
+        reasoning: supported,
+        tools: supported,
+        reasoning_effort: if supported {
+            ReasoningEffort::Auto
+        } else {
+            ReasoningEffort::Off
+        },
     }
 }
 

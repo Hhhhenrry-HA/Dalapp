@@ -1,0 +1,8 @@
+<resources>
+    <string name="reply_pending_title">这条通知回复没有发出</string>
+    <string name="reply_pending_accept">追加到草稿</string>
+    <string name="share_target_failed">更新系统分享菜单失败，请稍后重试。</string>
+    <string name="share_target_order">只显示勾选的聊天。名额有限时，优先显示先勾选的聊天。</string>
+    <string name="workspace_roots_refresh_failed">共享设置已保存，系统文件列表未能刷新。请重新打开文件选择器。</string>
+    <string name="workspace_grant_load_failed">无法读取工作区共享设置，请重试。</string>
+</resources>

@@ -4,6 +4,8 @@
 mod effects;
 #[path = "resources/products.rs"]
 mod products;
+#[path = "resources/shell.rs"]
+mod shell;
 #[path = "formats/samples.rs"]
 mod samples;
 #[path = "resources/support.rs"]
@@ -296,6 +298,14 @@ fn approval_binds_version_resource_epoch_and_reviewer_not_model_text() -> Result
     Ok(())
 }
 
+const OWNER_TOOLS: &[&str] = &[
+    "history_search",
+    "history_read",
+    "memory_create",
+    "update_profile",
+    "skill_save",
+];
+
 #[test]
 fn a_full_mcp_service_cannot_crowd_out_another_domains_fixed_tools() -> Result<()> {
     use dalapp_kernel::channels::ChannelTools;
@@ -312,7 +322,7 @@ fn a_full_mcp_service_cannot_crowd_out_another_domains_fixed_tools() -> Result<(
     let model = Script(|req: &chat::Request| {
         let names: Vec<_> = req.tools.iter().map(|s| s.name.as_str()).collect();
         assert!(names.iter().all(|n| !n.starts_with("mcp_")));
-        for fixed in ["memory_create", "skill_create", "delegation_status"] {
+        for fixed in OWNER_TOOLS.iter().copied().chain(["delegation_status"]) {
             assert!(names.contains(&fixed));
         }
         vec![]

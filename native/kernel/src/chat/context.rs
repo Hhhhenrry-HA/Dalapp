@@ -1,69 +1,50 @@
 //! Projection and compaction change model input, never the original transcript.
 use super::{Message, Request, Selection, history, plan, services};
-use crate::{Credential, Error, Grant, Home, Phase, Result, Target, archive, work};
+use crate::{Credential, Error, Grant, Home, Phase, Result, Target, archive};
+use crate::{
+    channels::ChannelTools,
+    resources::{Audience, Resources},
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::VecDeque, path::Path};
+use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Compression {
-    target: Target,
-    revision: i64,
-    selection: i64,
-    through: i64,
-    keep: usize,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    draft: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    prefix: Vec<Message>,
-}
-impl Compression {
-    pub fn prefix(&self) -> &[Message] {
-        &self.prefix
-    }
-
-    pub fn through(&self) -> i64 {
-        self.through
-    }
-
-    /// Local extractive draft built from the previewed prefix (including
-    /// confirmed tool outcomes and unfinished plan goals) for owner review.
-    pub fn draft(&self) -> &str {
-        &self.draft
-    }
-}
-
-fn checkpoint(db: &Connection, assistant: &str) -> Result<(i64, Option<String>)> {
-    Ok(db
-        .query_row(
-            "SELECT through_seq,summary FROM chat_checkpoints WHERE assistant=?",
-            [assistant],
-            |r| Ok((r.get(0)?, Some(r.get(1)?))),
-        )
-        .optional()?
+fn checkpoint(
+    db: &Connection,
+    assistant: &str,
+    thread: Option<i64>,
+) -> Result<(i64, Option<String>)> {
+    Ok(super::Checkpoint::latest(db, assistant, thread)?
+        .map(|c| (c.through, (!c.text.is_empty()).then_some(c.text)))
         .unwrap_or_default())
 }
 
-fn save(db: &Connection, assistant: &str, through: i64, summary: &str) -> Result<()> {
+pub(super) fn save(
+    db: &Connection,
+    assistant: &str,
+    thread: Option<i64>,
+    through: i64,
+    summary: &str,
+) -> Result<()> {
     db.execute(
-        "INSERT INTO chat_checkpoints VALUES (?1,?2,?3)
-        ON CONFLICT(assistant) DO UPDATE SET through_seq=?2,summary=?3",
-        params![assistant, through, summary],
+        "INSERT INTO chat_checkpoints(assistant,thread,through_seq,summary) VALUES (?,?,?,?)",
+        params![assistant, thread, through, summary],
     )?;
     Ok(())
 }
 
 struct Exchange {
     seq: i64,
+    run: Option<i64>,
     pinned: bool,
     messages: Vec<Message>,
-    tools: Vec<String>,
-    goal: Option<String>,
     cost: usize,
+    prelude: std::ops::Range<usize>,
+    covered: usize,
 }
 
+const MORE: &str = "…";
 fn compact_value(value: &Value) -> String {
     // Never turn a partial ID, amount or path into a different receipt.
     match value {
@@ -92,10 +73,10 @@ fn compact_value(value: &Value) -> String {
 }
 
 fn extract_batch_highlights(db: &Connection, run: i64) -> Result<(Vec<String>, Option<String>)> {
-    let batches = history::batch_messages(db, run)?;
-    if batches.is_empty() {
-        return Ok((Vec::new(), None));
-    }
+    let batches: Vec<_> = history::batches(db, run)?
+        .into_iter()
+        .flat_map(|batch| batch.messages)
+        .collect();
     let goal = plan::Tracker::recover(&batches).unfinished_summary();
     let mut tools = Vec::new();
     let mut pending: &[super::ToolCall] = &[];
@@ -127,25 +108,93 @@ fn each(
     db: &Connection,
     root: &Path,
     assistant: &str,
+    selected: &Selection,
     before: i64,
     from: i64,
+    thread: Option<i64>,
     mut emit: impl FnMut(Exchange) -> Result<()>,
 ) -> Result<()> {
-    let mut stmt = db.prepare(
-        "SELECT seq,run,question,answer,pinned,phase FROM chat_history WHERE assistant=?1
-        AND seq<?2 AND (pinned OR seq>?3) AND (run IS NULL OR phase IN (?4,?5)) ORDER BY seq",
-    )?;
+    // A single "pinned OR seq>?" scans the whole archive even when the
+    // checkpoint is fresh. Both ranges below have a matching index.
+    let mut stmt = db.prepare_cached(if thread.is_some() {
+        "SELECT h.seq,h.run,h.question,h.answer,0,h.phase,h.tool_run,h.has_inputs,h.review_reply
+         FROM ch_work_turns w JOIN chat_journal h ON h.run=w.run
+         WHERE w.thread=?6 AND h.assistant=?1 AND h.seq<?2 AND h.seq>?3
+           AND w.run>coalesce((SELECT run FROM messages WHERE seq=?3),0)
+         ORDER BY w.run"
+    } else {
+        "SELECT seq,run,question,answer,pinned,phase,tool_run,has_inputs,review_reply
+         FROM chat_history WHERE assistant=?1 AND pinned AND seq<=?3 AND seq<?2
+           AND seq>coalesce((SELECT max(through_seq) FROM chat_checkpoints INDEXED BY chat_topics
+               WHERE assistant=?1 AND thread IS NULL AND summary=''),0)
+           AND (run IS NULL OR phase IN (?4,?5))
+         UNION ALL
+         SELECT position,run,question,answer,pinned,phase,tool_run,has_inputs,review_reply
+         FROM private_page WHERE owner=?1 AND position>?3 AND position<?2 AND ?6 IS NULL
+           AND (run IS NULL OR phase IN (?4,?5)) ORDER BY 1"
+    })?;
     let mut rows = stmt.query(params![
         assistant,
         before,
         from,
         Phase::Answered,
-        Phase::Delivered
+        Phase::Delivered,
+        thread
     ])?;
     while let Some(r) = rows.next()? {
-        let mut messages = vec![Message::User(r.get(2)?)];
         let run: Option<i64> = r.get(1)?;
-        let answer = if r.get::<_, Option<Phase>>(5)? == Some(Phase::Delivered) {
+        let phase: Option<Phase> = r.get(5)?;
+        let incomplete = thread.is_some() && phase != Some(Phase::Answered);
+        // The original assignment lives outside the foldable prefix.
+        let mut messages = vec![];
+        if thread.is_none() || run != thread {
+            super::attachments::append(db, r.get(0)?, None, r.get(2)?, None, &mut messages)?;
+        }
+        let prelude_start = messages.len();
+        if r.get::<_, bool>(8)?
+            && let Some(id) = run
+        {
+            messages.extend(super::reply::prelude(id));
+        }
+        let prelude = prelude_start..messages.len();
+        let mut covered = 0;
+        let tool_run: Option<i64> = r.get(6)?;
+        if let Some(id) = run {
+            let additions = if r.get::<_, bool>(7)? {
+                super::input::read(db, id)?
+            } else {
+                vec![]
+            };
+            if thread.is_none() && tool_run.is_some() {
+                covered = super::compact::append_history(
+                    db,
+                    id,
+                    r.get(0)?,
+                    additions,
+                    selected,
+                    &mut messages,
+                )?;
+            } else {
+                for mut item in additions {
+                    if incomplete {
+                        item.fragment = None;
+                    }
+                    item.present(db, r.get(0)?, None, &mut messages)?;
+                }
+            }
+        }
+        if incomplete && let Some(id) = tool_run {
+            let (confirmed, plan) = extract_batch_highlights(db, id)?;
+            if !confirmed.is_empty() || plan.is_some() {
+                messages.push(Message::Summary(
+                    serde_json::json!({
+                        "unfinished":true, "confirmed_tools":confirmed, "plan":plan,
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+        let answer = if phase == Some(Phase::Delivered) {
             let version = archive::version(db, run.ok_or(Error::Storage)?, assistant)?;
             Some(String::from_utf8(archive::sealed(root, &version)?).map_err(|_| Error::Content)?)
         } else {
@@ -158,399 +207,289 @@ fn each(
                 calls: vec![],
             });
         }
-        let (tools, goal) = match run {
-            Some(run_id) => extract_batch_highlights(db, run_id)?,
-            None => (Vec::new(), None),
-        };
         let cost = cost(&messages)?;
         emit(Exchange {
             seq: r.get(0)?,
+            run,
             pinned: r.get(4)?,
             messages,
-            tools,
-            goal,
             cost,
+            prelude,
+            covered,
         })?;
     }
     Ok(())
 }
 
-fn measure<T: serde::Serialize>(input: &T) -> Result<usize> {
-    Ok(serde_json::to_vec(input).map_err(|_| Error::Invalid)?.len())
+pub(crate) fn measure<T: serde::Serialize>(input: &T) -> Result<usize> {
+    // Measuring a long request must not allocate another copy of the request.
+    #[derive(Default)]
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Counter::default();
+    serde_json::to_writer(&mut bytes, input).map_err(|_| Error::Invalid)?;
+    Ok(bytes.0)
 }
 
 /// Exact growth of a non-empty message array: each element plus its comma.
-fn cost(messages: &[Message]) -> Result<usize> {
+pub(crate) fn cost(messages: &[Message]) -> Result<usize> {
     messages.iter().map(|m| Ok(measure(m)? + 1)).sum()
 }
 
-/// Serialized size of text inside a JSON string, quotes excluded.
-fn escaped(text: &str) -> Result<usize> {
-    Ok(measure(&text)? - 2)
-}
+const HEADER: &str = "Notes on the earlier conversation, written when it was compacted. Each entry cites record numbers that history tools can open.
+The approaches taken so far are part of the record, not a plan. Each new message is a fresh start for your own judgment and ideas.";
 
-/// The summary is conversation data, never an instruction; the header says what it is.
-const HEADER: &str = "Earlier chat:";
-const MORE: &str = "\u{2026}";
-/// Escaped "\n" between lines.
-const SEP: usize = 2;
-/// Prefer complete statements to equal-size fragments. Repeated list rows
-/// have a common shape after abstracting numbers; a note in the middle
-/// must not compete with hundreds of instances of the same template.
-fn statements(input: &str) -> impl Iterator<Item = &str> {
-    input
-        .split_inclusive(['\n', '。', '！', '？', '；', '!', '?', ';'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-fn shape(text: &str) -> String {
-    let mut out = String::new();
-    let mut digit = false;
-    for c in text.chars() {
-        if !c.is_ascii_digit() {
-            out.push(c);
-            digit = false;
-        } else if !digit {
-            out.push('#');
-            digit = true;
-        }
-    }
-    out
-}
-
-fn excerpt(input: &str, budget: usize) -> Result<Option<String>> {
-    if escaped(input)? <= budget {
-        return Ok(Some(input.to_owned()));
-    }
-    let mut count = std::collections::HashMap::new();
-    let parts: Vec<_> = statements(input)
-        .map(|s| {
-            let key = shape(s);
-            *count.entry(key.clone()).or_insert(0usize) += 1;
-            (s, key)
-        })
-        .collect();
-    let mut order: Vec<usize> = (0..parts.len()).collect();
-    order.sort_by_key(|&i| (count[&parts[i].1], i.min(parts.len() - 1 - i), i));
-    let mut chosen = vec![false; parts.len()];
-    let mut left = budget;
-    for i in order {
-        // Account for a separator and possible omission markers on both sides.
-        let bytes = escaped(parts[i].0)? + 1 + 2 * MORE.len();
-        if bytes <= left {
-            chosen[i] = true;
-            left -= bytes;
-        }
-    }
-    let mut out = String::new();
-    for ((s, _), keep) in parts.into_iter().zip(chosen) {
-        if keep {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(s);
-        } else if !out.ends_with(MORE) {
-            out.push_str(MORE);
-        }
-    }
-    Ok((!out.is_empty() && out != MORE).then_some(out))
-}
-
-/// Collapse long runs of the same repeated character (>= 12) so padding or
-/// dividers do not crowd out substantive tokens at any position in a message.
-fn compact_runs(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        let mut count = 1usize;
-        while chars.peek() == Some(&c) {
-            chars.next();
-            count += 1;
-        }
-        if count >= 12
-            && !c.is_numeric()
-            && (out.is_empty() || out.ends_with(char::is_whitespace))
-            && chars.peek().is_none_or(|next| next.is_whitespace())
-        {
-            if !out.is_empty() && !out.ends_with(' ') && chars.peek().is_some() {
-                out.push(' ');
-            }
-        } else {
-            for _ in 0..count {
-                out.push(c);
-            }
-        }
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() && !input.trim().is_empty() {
-        MORE.into()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn framed(body: &str) -> Message {
+pub(crate) fn framed(body: &str) -> Message {
     Message::Summary(format!("{HEADER}\n{body}"))
 }
 
-/// Bytes a framed summary costs in the request besides its body.
-fn frame_cost() -> Result<usize> {
-    Ok(cost(&[Message::Summary(String::new())])? + escaped(HEADER)? + SEP)
+/// The resident installs these same hosts for dispatch. Looking up the
+/// local tool menu must never acquire the home lock while calling the host.
+pub struct ContextMeter<'a> {
+    pub resources: Resources<'a>,
+    pub channels: ChannelTools<'a>,
+    pub place: Option<&'a str>,
 }
 
-/// One summary line. `group` ties a user line to its answer; prior lines stand alone.
-struct Piece {
-    label: &'static str,
-    text: String,
-    len: usize,
-    group: usize,
-    prior: bool,
+pub(crate) struct NextRequest {
+    pub run: i64,
+    delivery: Option<(i64, String)>,
 }
 
-impl Piece {
-    fn new(label: &'static str, text: &str, group: usize, prior: bool) -> Result<Option<Self>> {
-        let text = compact_runs(text);
-        if text.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            label,
-            len: escaped(&text)?,
-            text,
-            group,
-            prior,
-        }))
-    }
-
-    fn need(&self) -> usize {
-        self.label.len() + self.len.min(64)
-    }
-}
-
-/// One folded exchange as role-labelled lines, including confirmed tool
-/// outcomes and any unfinished plan goal from that turn.
-fn exchange_pieces(exchange: &Exchange, group: usize) -> Result<Vec<Piece>> {
-    let mut out = Vec::new();
-    for message in &exchange.messages {
-        out.extend(match message {
-            Message::User(text) => Piece::new("U:", text, group, false)?,
-            Message::Assistant { text, .. } => Piece::new("A:", text, group, false)?,
-            _ => None,
-        });
-    }
-    for tool in &exchange.tools {
-        out.extend(Piece::new("T:", tool, group, false)?);
-    }
-    if let Some(goal) = &exchange.goal {
-        out.extend(Piece::new("G:", goal, group, false)?);
-    }
-    Ok(out)
-}
-
-/// Body bytes of these lines, each followed by a separator; `least` uses minimal shares.
-fn lines(pieces: &[Piece], least: bool) -> usize {
-    pieces
-        .iter()
-        .map(|p| {
-            SEP + if least {
-                p.need()
-            } else {
-                p.label.len() + p.len
-            }
+impl NextRequest {
+    pub(crate) fn new(db: &Connection) -> Result<Self> {
+        Ok(Self {
+            run: db.query_row(
+                "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='runs'),0)+1",
+                [],
+                |r| r.get(0),
+            )?,
+            delivery: super::reply::preview(db)?,
         })
-        .sum()
+    }
+
+    fn delivery(&self, model: &super::Preset) -> Option<&(i64, String)> {
+        self.delivery.as_ref().filter(|_| model.tools)
+    }
+
+    pub(crate) fn units(
+        &self,
+        home: &Home,
+        meter: &ContextMeter<'_>,
+        target: &Target,
+        audience: Audience,
+        model: &super::Preset,
+        files: bool,
+        messages: usize,
+    ) -> Result<usize> {
+        let (mut frame, extensions) = self.frame(home, meter, target, audience, model, files)?;
+        let messages = messages.saturating_add(cost(&frame.messages)?);
+        frame.messages.clear();
+        // Empty brackets are already in the frame. Only a nonempty
+        // sequence has a final comma to remove from cost().
+        Ok(model.units(
+            measure(&frame)?
+                .saturating_add(extensions)
+                .saturating_add(messages.saturating_sub(1)),
+        ))
+    }
+
+    pub(super) fn frame(
+        &self,
+        home: &Home,
+        meter: &ContextMeter<'_>,
+        target: &Target,
+        audience: Audience,
+        model: &super::Preset,
+        files: bool,
+    ) -> Result<(Request, usize)> {
+        let mut tools = Vec::new();
+        let mut prelude = Vec::new();
+        let mut extensions = 0;
+        if model.tools {
+            let mut catalog = super::catalog::Catalog::default();
+            if let Some((_, rules)) = self.delivery(model) {
+                catalog.install(
+                    &super::reply::Protocol,
+                    super::reply::specs(rules),
+                    &mut tools,
+                )?;
+                prelude = super::reply::prelude(self.run);
+            }
+            let channels = meter.channels.draft_specs(target, audience)?;
+            let slots = super::catalog::remaining(&tools).saturating_sub(channels.len());
+            let (resources, bytes) = meter
+                .resources
+                .draft_specs(target, audience, files, slots)?;
+            extensions = bytes;
+            catalog.install(&meter.resources, resources, &mut tools)?;
+            catalog.install(&meter.channels, channels, &mut tools)?;
+            super::catalog::finish(&mut tools)?;
+        }
+        let mut frame = super::prompt::frame(
+            &home.state()?.db,
+            &target.assistant,
+            super::prompt::Source::Draft(audience),
+            meter.place,
+            model,
+            tools,
+        )?;
+        frame.messages = prelude;
+        Ok((frame, extensions))
+    }
 }
 
-/// Keep a checkpoint intact when possible; never parse arbitrary owner
-/// text as a command, receipt or new role.
-fn prior_pieces(prior: &str) -> Result<Vec<Piece>> {
-    Ok(vec![Piece {
-        label: "",
-        text: prior.to_owned(),
-        len: escaped(prior)?,
-        group: 0,
-        prior: true,
-    }])
+// One estimate of the current window, separate from summed usage across calls.
+// A draft edit carries the last reading; no archived queries on each keystroke.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reading {
+    target: Target,
+    thread: Option<i64>,
+    latest: Option<i64>,
+    phase: Option<Phase>,
+    rule: Option<i64>,
+    policy: i64,
+    through: i64,
+    selection: i64,
+    history: i64,
+    history_bytes: usize,
+    cache: Option<f64>,
+    units: usize,
 }
 
-/// Keep concise facts in full. Share the rest among oversized entries,
-/// redistributing space returned by complete statements. Render chronologically.
-fn condense(pieces: Vec<Piece>, budget: usize) -> Result<Option<String>> {
-    if pieces.is_empty() {
-        return Ok(None);
+impl Reading {
+    pub(crate) fn units(&self) -> usize {
+        self.units
     }
-    let mut result = vec![None; pieces.len()];
-    let mut left = budget + SEP;
-    let mut order: Vec<usize> = (0..pieces.len()).collect();
-    order.sort_by_key(|&i| {
-        let p = &pieces[i];
-        let edge = p.group == 0 || p.group == pieces.last().unwrap().group;
-        (!p.prior, !edge, p.len, i)
-    });
-    let mut oversized = Vec::new();
-    for i in order {
-        let p = &pieces[i];
-        let size = p.label.len() + p.len + SEP;
-        if size <= left && (p.len <= 256 || p.prior) {
-            left -= size;
-            result[i] = Some(format!("{}{}", p.label, p.text));
-        } else {
-            oversized.push(i);
-        }
-    }
-    let mut remaining = oversized.len();
-    for i in oversized {
-        let p = &pieces[i];
-        let overhead = p.label.len() + SEP;
-        let share = (left / remaining).saturating_sub(overhead);
-        remaining -= 1;
-        if let Some(text) = excerpt(&p.text, share)? {
-            left -= overhead + escaped(&text)?;
-            result[i] = Some(format!("{}{text}", p.label));
-        }
-    }
-    // Do not replace a whole instruction with the answer alone. An earlier
-    // checkpoint can itself carry owner edits, and must remain represented.
-    if pieces.iter().zip(&result).any(|(piece, line)| {
-        line.is_none() && (piece.prior || (piece.group == 0 && piece.label == "U:"))
-    }) {
-        return Ok(None);
-    }
-    let mut lines = Vec::new();
-    let mut gap = false;
-    for line in result {
-        match line {
-            Some(s) => {
-                lines.push(s);
-                gap = false;
-            }
-            None if !gap && left >= MORE.len() + SEP => {
-                lines.push(MORE.to_owned());
-                left -= MORE.len() + SEP;
-                gap = true;
-            }
-            None => {}
-        }
-    }
-    Ok(lines.iter().any(|s| s != MORE).then(|| lines.join("\n")))
-}
-
-fn collect_prefix(
-    db: &Connection,
-    root: &Path,
-    assistant: &str,
-    keep: usize,
-) -> Result<(i64, Vec<Message>, Vec<Piece>)> {
-    if keep == 0 || keep > 4096 {
-        return Err(Error::Invalid);
-    }
-    let (from, prior) = checkpoint(db, assistant)?;
-    let mut prefix: Vec<_> = prior.as_deref().map(framed).into_iter().collect();
-    let mut pieces = prior
-        .as_deref()
-        .map(prior_pieces)
-        .transpose()?
-        .unwrap_or_default();
-    let mut group = pieces.len();
-    let mut latest = VecDeque::new();
-    let mut bytes = measure(&prefix)?;
-    let mut through = from;
-    each(db, root, assistant, i64::MAX, from, |entry| {
-        if !entry.pinned {
-            bytes += entry.cost;
-            if bytes > 8 << 20 {
-                return Err(Error::Budget);
-            }
-            latest.push_back(entry);
-            if latest.len() > keep {
-                let first = latest.pop_front().ok_or(Error::Storage)?;
-                through = first.seq;
-                pieces.extend(exchange_pieces(&first, group)?);
-                group += 1;
-                prefix.extend(first.messages);
-            }
-        }
-        Ok(())
-    })?;
-    if through <= from {
-        return Err(Error::Missing);
-    }
-    Ok((through, prefix, pieces))
 }
 
 impl Home {
-    /// Preview never contains the tail, pinned exchanges or an unsubmitted user draft.
-    /// The summarizer runs outside the connection mutex; committing uses an exact CAS.
-    pub fn compression_preview(
+    pub fn context_reading(
         &self,
         owner: &Credential,
         target: &Target,
-        keep: usize,
-    ) -> Result<Compression> {
+        thread: Option<i64>,
+        draft: crate::inbox::Draft,
+        base: Option<Reading>,
+        inputs: &ContextMeter<'_>,
+    ) -> Result<Option<Reading>> {
         let state = self.state()?;
         let db = &state.db;
         Grant::owner(db, owner)?;
         self.check_target(db, target)?;
-        let assistant = &target.assistant;
-        work::idle(db, assistant)?;
-        let model = services::selection(db, assistant)?.ok_or(Error::Missing)?;
-        let (through, prefix, pieces) = collect_prefix(db, &self.root, assistant, keep)?;
-        let cap = ((model.model.input_bytes()) / 4)
-            .min(16 << 10)
-            .saturating_sub(frame_cost()?);
-        let draft = if cap > 0 {
-            condense(pieces, cap)?.unwrap_or_default()
-        } else {
-            String::new()
+        let who = &target.assistant;
+        let Some(selected) = services::selection(db, who)? else {
+            return Ok(None);
         };
-        Ok(Compression {
-            target: target.clone(),
-            revision: history::epoch(db, assistant)?,
-            selection: model.revision,
-            through,
-            keep,
-            draft,
-            prefix,
-        })
-    }
-
-    /// `summary` replaces the previewed prefix, prior checkpoint included.
-    pub fn apply_compression(
-        &self,
-        owner: &Credential,
-        plan: &Compression,
-        summary: &str,
-    ) -> Result<()> {
-        let mut state = self.state()?;
-        let tx = state.db.transaction()?;
-        Grant::owner(&tx, owner)?;
-        self.check_target(&tx, &plan.target)?;
-        let assistant = &plan.target.assistant;
-        work::idle(&tx, assistant)?;
-        let model = services::selection(&tx, assistant)?.ok_or(Error::Stale)?;
-        if model.revision != plan.selection || history::epoch(&tx, assistant)? != plan.revision {
-            return Err(Error::Stale);
-        }
-        let (actual_through, actual_prefix, _) =
-            collect_prefix(&tx, &self.root, assistant, plan.keep).map_err(|e| match e {
-                Error::Missing => Error::Stale,
-                other => other,
+        let model = &selected.model;
+        let next = NextRequest::new(db)?;
+        let rule = next.delivery(model).map(|(id, _)| *id);
+        let policy: i64 =
+            db.query_row("SELECT policy FROM assistants WHERE id=?", [who], |row| {
+                row.get(0)
             })?;
-        if actual_through != plan.through {
-            return Err(Error::Stale);
-        }
-        let length = measure(&framed(summary))?;
-        if summary.trim().is_empty()
-            || length >= measure(&actual_prefix)?
-            || length > model.model.input_bytes()
-        {
-            return Err(Error::Budget);
-        }
-        save(&tx, assistant, actual_through, summary)?;
-        super::invalidate(&tx, assistant, false)?;
-        tx.commit()?;
-        Ok(())
+        let history = history::epoch(db, who)?;
+        let (latest, phase): (Option<i64>, Option<Phase>) = if let Some(id) = thread {
+            db.query_row(
+                "SELECT run,phase FROM ch_inbox WHERE thread=? AND assistant=?",
+                params![id, who],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::Denied)?
+        } else {
+            db.query_row(
+                "SELECT run,phase FROM private_page WHERE owner=? ORDER BY position DESC LIMIT 1",
+                [who],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default()
+        };
+        let through=db.query_row("SELECT coalesce(max(through_seq),0) FROM chat_checkpoints WHERE assistant=? AND thread IS ?",params![who,thread],|r|r.get::<_,i64>(0))?;
+        let mut meter = if let Some(old) = base.filter(|r| {
+            r.target == *target
+                && r.thread == thread
+                && r.latest == latest
+                && r.phase == phase
+                && r.rule == rule
+                && r.policy == policy
+                && !phase.is_some_and(Phase::running)
+                && r.through == through
+                && r.selection == selected.revision
+                && r.history == history
+                && r.history_bytes <= 1 << 30
+        }) {
+            old
+        } else {
+            let (from, prior) = checkpoint(db, who, thread)?;
+            let cache: Option<f64> = db.query_row(
+                "SELECT 1.0*cached_tokens/nullif(input_tokens,0) FROM chat_turns t JOIN runs r ON r.id=t.run
+                 WHERE t.run=? AND selection=? AND service=? AND model=? AND reply_rule IS ? AND r.policy=?",
+                params![latest,selected.revision,selected.service,model.name,rule,policy], |r| r.get(0)).optional()?.flatten();
+            let mut bytes = 0usize;
+            if let Some(summary) = prior {
+                bytes += cost(&[framed(&summary)])?;
+                if thread.is_none() {
+                    bytes += cost(&preserved(db, who, from)?)?;
+                }
+            }
+            if let Some(id) = thread {
+                let (_, goal) = assignment(db, who, id)?;
+                bytes += cost(&[Message::User(goal)])?;
+            }
+            each(
+                db,
+                &self.root,
+                who,
+                &selected,
+                i64::MAX,
+                from,
+                thread,
+                |exchange| {
+                    bytes = bytes.saturating_add(exchange.cost);
+                    Ok(())
+                },
+            )?;
+            let cache = cache.filter(|v| (0.0..=1.0).contains(v));
+            Reading {
+                target: target.clone(),
+                thread,
+                latest,
+                phase,
+                rule,
+                policy,
+                through,
+                selection: selected.revision,
+                history,
+                history_bytes: bytes,
+                cache,
+                units: 0,
+            }
+        };
+        drop(state);
+        let audience = thread.map_or(Audience::Private, Audience::Work);
+        meter.units = next.units(
+            self,
+            inputs,
+            target,
+            audience,
+            model,
+            !draft.files.is_empty(),
+            meter
+                .history_bytes
+                .saturating_add(super::attachments::draft_bytes(self, model, draft)?),
+        )?;
+        Ok(Some(meter))
     }
 }
 
@@ -561,116 +500,142 @@ pub(super) fn fits(request: &Request, model: &Selection) -> Result<()> {
     Ok(())
 }
 
-/// Mandatory input is decided first: the system context, tools, the pending
-/// question with all its batches, and pinned exchanges. Only if that alone
-/// exceeds the window is the request refused. History then fills newest to
-/// oldest, after reserving room for a summary of whatever does not fit; the
-/// older remainder is folded, with the prior checkpoint, into a local summary.
+pub(super) fn assignment(db: &Connection, assistant: &str, id: i64) -> Result<(i64, String)> {
+    Ok(db.query_row(
+        "SELECT seq,content FROM messages WHERE run=? AND assistant=? AND reply=0",
+        params![id, assistant],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+/// A final checkpoint leaves the owner's last input outside its text. Read
+/// the actual stored line (including a mid-turn correction), never infer it
+/// from the assistant's notes. Empty checkpoints start new topics.
+fn preserved(db: &Connection, who: &str, through: i64) -> Result<Vec<Message>> {
+    let Some((run, question)) = db
+        .query_row(
+            "SELECT run,question FROM chat_history WHERE assistant=?1 AND seq=?2 AND NOT pinned AND run IS NOT NULL",
+            params![who, through],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(vec![]);
+    };
+    // A later answer does not consume this line. Only the next successful
+    // checkpoint can do that. A rejected tail may have a confirmed first
+    // attempt and a separately accepted earlier checkpoint in the same run.
+    if !db
+        .prepare_cached(
+            "SELECT 1 FROM chat_operations o CROSS JOIN runs r ON o.run=r.id
+         WHERE r.assistant=?1 AND r.phase=?2 AND r.id>?3 AND o.summary_key=?4
+           AND o.outcome='confirmed' AND NOT EXISTS (
+              SELECT 1 FROM chat_operations retry WHERE retry.run=r.id
+              AND retry.summary_key=?4 AND retry.summary_rejection IS NOT NULL)",
+        )?
+        .exists(params![
+            who,
+            Phase::Compacted,
+            run,
+            super::compact::terminal_key(who, run)
+        ])?
+    {
+        return Ok(vec![]);
+    }
+    let mut message = Vec::new();
+    if let Some(mut last) = super::input::read(db, run)?.pop() {
+        last.fragment = None;
+        last.present(db, through, None, &mut message)?;
+    } else {
+        super::attachments::append(db, through, None, question, None, &mut message)?;
+    }
+    Ok(message)
+}
+
+/// Project real history before choosing any summary. Pins, the work contract
+/// and the latest owner's input are outside the replaceable ranges.
 pub(super) fn project(
     db: &Connection,
     root: &Path,
-    assistant: &str,
+    active: &super::runner::Active,
     seq: i64,
     request: &mut Request,
-    model: &Selection,
-) -> Result<()> {
-    let limit = model.model.input_bytes();
-    let (from, prior) = checkpoint(db, assistant)?;
-    let mut pinned = vec![];
-    let mut rows = vec![];
-    each(db, root, assistant, seq, from, |entry| {
-        if entry.pinned {
-            pinned.push(entry);
-        } else {
-            rows.push(entry);
+) -> Result<super::compact::Window> {
+    let assistant = &active.target.assistant;
+    let thread = active.thread;
+    let (from, prior) = checkpoint(db, assistant, thread)?;
+    let manual = seq == i64::MAX;
+    let mut messages = Vec::new();
+    let mut rows = Vec::new();
+    let mut pinned = Vec::new();
+    if let Some(id) = thread {
+        let (first, goal) = assignment(db, assistant, id)?;
+        if first < seq {
+            messages.push(Message::User(goal));
         }
-        Ok(())
-    })?;
-    let mandatory = measure(request)? + pinned.iter().map(|p| p.cost).sum::<usize>();
-    let room = limit.checked_sub(mandatory).ok_or(Error::Budget)?;
-    let total: usize = rows.iter().map(|r| r.cost).sum();
-    let prior_cost = prior
-        .as_deref()
-        .map(|s| cost(&[framed(s)]))
-        .transpose()?
-        .unwrap_or(0);
-    let (summary, tail, through) = if total + prior_cost <= room {
-        (prior, rows, from)
-    } else {
-        let cap = (limit / 2).min(16 << 10);
-        let frame = frame_cost()?;
-        let body_cap = cap.saturating_sub(frame);
-        let prior_pieces = prior
-            .as_deref()
-            .map(prior_pieces)
-            .transpose()?
-            .unwrap_or_default();
-        let base = prior_pieces.len();
-        let folded: Vec<Vec<Piece>> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, row)| exchange_pieces(row, base + i))
-            .collect::<Result<_>>()?;
-        // Summary sizes of everything before each split: unclipped, and at minimal shares.
-        let (mut full, mut least) = (vec![lines(&prior_pieces, false)], vec![]);
-        least.push(lines(&prior_pieces, true));
-        for pieces in &folded {
-            full.push(full[full.len() - 1] + lines(pieces, false));
-            least.push(least[least.len() - 1] + lines(pieces, true));
-        }
-        // Newest first. The newest exchange needs only room for a minimal summary of
-        // the rest; older ones stay verbatim only while the rest still fits in full.
-        let mut kept = 0;
-        let mut start = rows.len();
-        while start > 0 {
-            let rest = start - 1;
-            let summary = if start == rows.len() {
-                least[rest]
-            } else {
-                full[rest]
-            };
-            let reserve = if summary == 0 {
-                0
-            } else {
-                frame + summary.min(body_cap)
-            };
-            if kept + rows[rest].cost + reserve > room {
-                break;
-            }
-            kept += rows[rest].cost;
-            start = rest;
-        }
-        let tail = rows.split_off(start);
-        let summary_cap = if tail.is_empty() {
-            room.min(16 << 10)
-        } else {
-            cap.min(room - kept)
-        };
-        let budget = summary_cap.checked_sub(frame).ok_or(Error::Budget)?;
-        let mut pieces = prior_pieces;
-        pieces.extend(folded.into_iter().take(start).flatten());
-        let summary = condense(pieces, budget)?.ok_or(Error::Budget)?;
-        let through = rows.last().map_or(from, |r| r.seq);
-        (Some(summary), tail, through)
-    };
-    let mut messages: Vec<_> = summary.as_deref().map(framed).into_iter().collect();
-    let mut history = pinned;
-    history.extend(tail);
-    history.sort_by_key(|item| item.seq);
-    for pair in history {
-        messages.extend(pair.messages);
     }
+    let start = messages.len();
+    let mut carry = None;
+    if let Some(text) = prior.as_deref() {
+        messages.push(framed(text));
+        if thread.is_none() {
+            let owner = preserved(db, assistant, from)?;
+            if !owner.is_empty() {
+                messages.extend(owner);
+                carry = Some((from, messages.len()));
+            }
+        }
+    }
+    each(
+        db,
+        root,
+        assistant,
+        &active.chosen,
+        seq,
+        from,
+        thread,
+        |entry| {
+            rows.push(entry);
+            Ok(())
+        },
+    )?;
+    let final_seq = manual.then(|| rows.last().map(|r| r.seq)).flatten();
+    let mut spans = vec![];
+    for mut row in rows {
+        if row.pinned || (thread.is_some() && final_seq == Some(row.seq)) {
+            pinned.extend(row.messages);
+            continue;
+        }
+        let terminal = final_seq == Some(row.seq);
+        if terminal
+            && let Some(index) = row
+                .messages
+                .iter()
+                .rposition(|m| matches!(m, Message::User(_)))
+        {
+            if index < row.prelude.start {
+                row.prelude.start -= 1;
+                row.prelude.end -= 1;
+            }
+            pinned.push(row.messages.remove(index));
+        }
+        if row.messages.is_empty() {
+            continue;
+        }
+        messages.extend(row.messages);
+        spans.push(super::compact::Span {
+            seq: row.seq,
+            end: messages.len(),
+            terminal: row.run.filter(|_| terminal),
+            prelude: row.prelude,
+            covered: row.covered,
+        });
+    }
+    messages.extend(pinned);
+    let current = messages.len();
     messages.append(&mut request.messages);
     request.messages = messages;
-    fits(request, model)?;
-    if through > from {
-        save(
-            db,
-            assistant,
-            through,
-            summary.as_deref().ok_or(Error::Storage)?,
-        )?;
-        super::invalidate(db, assistant, false)?;
-    }
-    Ok(())
+    Ok(super::compact::Window::history(
+        start, spans, current, seq, prior, carry,
+    ))
 }

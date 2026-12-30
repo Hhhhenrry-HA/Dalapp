@@ -6,7 +6,15 @@ use dalapp_adapters::{
     anthropic::Messages,
     openai::{ChatCompletions, Responses},
 };
-use dalapp_kernel::Result;
+use dalapp_kernel::{
+    Result,
+    chat::{Delta, Request, Turn, Usage},
+};
+use serde_json::Value;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU16, Ordering},
+};
 use std::{
     io::BufRead,
     sync::{Arc, atomic::AtomicBool},
@@ -27,6 +35,68 @@ pub struct Upload<'a> {
     /// Only generateContent addresses a specific model in the resource path.
     pub model: Option<&'a str>,
     pub body: &'a [u8],
+}
+
+#[derive(Default)]
+pub(super) struct ResponseInfo {
+    pub status: AtomicU16,
+    pub detail: Mutex<Option<String>>,
+}
+
+impl ResponseInfo {
+    fn reset(&self) {
+        self.status.store(0, Ordering::Release);
+        *self.detail.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+struct Observed {
+    model: super::Model,
+    info: Arc<ResponseInfo>,
+}
+impl dalapp_kernel::chat::ChatModel for Observed {
+    fn response_status(&self) -> Option<u16> {
+        match self.info.status.load(Ordering::Acquire) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+    fn response_error(&self) -> Option<String> {
+        self.info
+            .detail
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+    fn generate(
+        &self,
+        op: &str,
+        request: &Request,
+        progress: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<Turn> {
+        self.info.reset();
+        self.model.generate(op, request, progress)
+    }
+    fn generate_step(
+        &self,
+        op: &str,
+        request: &Request,
+        replay: &[Option<Value>],
+        progress: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Turn, Option<Value>)> {
+        self.info.reset();
+        self.model.generate_step(op, request, replay, progress)
+    }
+    fn generate_reported(
+        &self,
+        op: &str,
+        request: &Request,
+        replay: &[Option<Value>],
+        progress: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Turn, Option<Value>, Option<Usage>)> {
+        self.info.reset();
+        self.model.generate_reported(op, request, replay, progress)
+    }
 }
 
 impl Ports {
@@ -56,41 +126,61 @@ impl Ports {
         vision: Option<String>,
         send: impl Fn(Upload<'_>, Arc<AtomicBool>) -> Result<R> + Send + Sync + 'static,
     ) -> Result<()> {
+        self.measured_stream(
+            service,
+            revision,
+            protocol,
+            vision,
+            move |upload, cancel, _| send(upload, cancel),
+        )
+    }
+
+    pub(super) fn measured_stream<R: BufRead>(
+        &mut self,
+        service: &str,
+        revision: i64,
+        protocol: Protocol,
+        vision: Option<String>,
+        send: impl Fn(Upload<'_>, Arc<AtomicBool>, &Arc<ResponseInfo>) -> Result<R>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<()> {
         let send = Arc::new(send);
         self.factory(service, revision, vision, move |cancel| {
+            let info = Arc::new(ResponseInfo::default());
+            let observed = info.clone();
             let send = send.clone();
-            #[cfg(feature = "gemini")]
-            if protocol == Protocol::GenerateContent {
-                return Arc::new(dalapp_adapters::gemini::Gemini::new(
-                    move |operation, input| {
-                        send(
-                            Upload {
-                                operation,
-                                model: Some(input.model),
-                                body: input.body,
-                            },
-                            cancel.clone(),
-                        )
-                    },
-                ));
-            }
-            let post = move |operation: &str, body: &[u8]| {
-                send(
-                    Upload {
-                        operation,
-                        model: None,
-                        body,
-                    },
-                    cancel.clone(),
-                )
-            };
-            match protocol {
-                Protocol::ChatCompletions => Arc::new(ChatCompletions::new(post)),
-                Protocol::Responses => Arc::new(Responses::new(post)),
-                Protocol::Messages => Arc::new(Messages::new(post)),
+            let send = move |upload: Upload<'_>| send(upload, cancel.clone(), &observed);
+            let model: super::Model = match protocol {
                 #[cfg(feature = "gemini")]
-                Protocol::GenerateContent => unreachable!(),
-            }
+                Protocol::GenerateContent => Arc::new(dalapp_adapters::gemini::Gemini::new(
+                    move |operation, input| {
+                        send(Upload {
+                            operation,
+                            model: Some(input.model),
+                            body: input.body,
+                        })
+                    },
+                )),
+                _ => {
+                    let post = move |operation: &str, body: &[u8]| {
+                        send(Upload {
+                            operation,
+                            model: None,
+                            body,
+                        })
+                    };
+                    match protocol {
+                        Protocol::ChatCompletions => Arc::new(ChatCompletions::new(post)),
+                        Protocol::Responses => Arc::new(Responses::new(post)),
+                        Protocol::Messages => Arc::new(Messages::new(post)),
+                        #[cfg(feature = "gemini")]
+                        Protocol::GenerateContent => unreachable!(),
+                    }
+                }
+            };
+            Arc::new(Observed { model, info })
         })
     }
 }

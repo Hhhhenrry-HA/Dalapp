@@ -524,7 +524,7 @@ fn mode_and_service_revisions_invalidate_old_approval_and_suspended_work_without
     let ticket = h.channel_approvals(k)?.pop().unwrap().ticket;
     assert!(h.suspend_task(k, run).is_err());
     l.automatic(&l.a)?;
-    h.set_channel_mode(k, &l.a, ApprovalMode::Ask)?;
+    h.set_channel_mode(k, &l.a, h.composer(k, &l.a)?.policy, ApprovalMode::Ask)?;
     assert!(h.decide_channel(k, &ticket, true).is_err());
     h.stop(k, run)?;
     let stale = h.plan(k, p.id)?;
@@ -634,5 +634,108 @@ fn unknown_effect_is_not_a_miss_or_a_safe_cursor_even_after_restart() -> Result<
     }
     assert_eq!(h.task_log(k, run)?.outcome, TaskOutcome::Interrupted);
     assert_eq!(l.claim(&p, T0 + 20)?, Claim { run, fresh: false });
+    Ok(())
+}
+
+// Losing a reminder or replaying a release check after restart is invisible to
+// the owner. An old notification must never acknowledge the next occurrence.
+#[test]
+fn clock_receipts_survive_restart_but_a_read_in_flight_is_not_repeated() -> Result<()> {
+    let l = Lab::new()?;
+    let (h, k) = (&l.home, &l.owner);
+    let mut edit = PlanEdit {
+        previous: None,
+        title: "服药".into(),
+        instruction: "早餐后".into(),
+        timing: spec(TaskKind::Work).timing,
+        notice: TaskNotice::All,
+        assignment: Assignment::Reminder,
+    };
+    let id = h.save_plan(k, &edit, &Fixed, T0)?;
+    assert_eq!(h.tick_timers(k, T0, &Fixed)?, Some(STEP));
+    assert_eq!(h.tick_timers(k, T0, &Fixed)?, Some(STEP));
+    let first = h.task_signals(k, false)?;
+    assert_eq!(first.alerts.len(), 1);
+    assert!(matches!(first.alerts[0].kind, AlertType::Reminder));
+    assert!(h.ready(k, 10)?.is_empty());
+
+    let l = l.reopen()?;
+    let (h, k) = (&l.home, &l.owner);
+    let hit = h.task_entry(k, first.alerts[0].link)?;
+    assert!(hit.assistant.is_none() && hit.run.is_none());
+    assert_eq!(hit.instruction, "早餐后");
+    assert_eq!(h.tick_timers(k, STEP, &Fixed)?, Some(STEP * 2));
+    h.shown_task_alerts(k, false, &first.alerts)?;
+    let next = h.task_signals(k, true)?;
+    assert_eq!(next.alerts.len(), 1);
+    assert!(next.alerts[0].link != first.alerts[0].link);
+    h.shown_task_alerts(k, true, &next.alerts)?;
+    assert!(h.task_signals(k, false)?.alerts.is_empty());
+
+    edit.previous = Some(PlanStamp { id, revision: 1 });
+    edit.assignment = Assignment::Release;
+    edit.instruction = "owner/..".into();
+    assert!(matches!(
+        h.save_plan(k, &edit, &Fixed, STEP),
+        Err(Error::Invalid)
+    ));
+    edit.instruction = "owner/demo".into();
+    assert_eq!(h.save_plan(k, &edit, &Fixed, STEP + 1)?, id);
+    assert!(matches!(
+        h.save_plan(k, &edit, &Fixed, STEP + 1),
+        Err(Error::Stale)
+    ));
+    let stamp = PlanStamp { id, revision: 2 };
+    let read = |request: &str| {
+        h.change_timer(
+            k,
+            &stamp,
+            ClockChange::Run {
+                request: request.into(),
+            },
+            &Fixed,
+            STEP + 1,
+        )
+    };
+    let baseline = read("first")?.unwrap();
+    assert_eq!(read("first")?, Some(baseline));
+    assert_eq!(h.next_release(k)?.unwrap().id, baseline);
+    assert!(h.next_release(k)?.is_none());
+    h.record_release(k, baseline, Ok("v1"))?;
+    assert!(h.task_signals(k, false)?.alerts.is_empty());
+    let same = read("same")?.unwrap();
+    assert_eq!(h.next_release(k)?.unwrap().id, same);
+    h.record_release(k, same, Ok("v1"))?;
+    assert!(h.task_signals(k, false)?.alerts.is_empty());
+    let updated = read("changed")?.unwrap();
+    assert_eq!(h.next_release(k)?.unwrap().id, updated);
+    h.record_release(k, updated, Ok("v2"))?;
+    let changes = h.task_signals(k, false)?;
+    assert!(matches!(changes.alerts[0].kind, AlertType::Change));
+    h.shown_task_alerts(k, false, &changes.alerts)?;
+    let interrupted = read("working")?.unwrap();
+    assert_eq!(h.next_release(k)?.unwrap().id, interrupted);
+    assert!(matches!(
+        h.change_timer(k, &stamp, ClockChange::Delete, &Fixed, STEP + 2),
+        Err(Error::Busy)
+    ));
+    let l = l.reopen()?;
+    let (h, k) = (&l.home, &l.owner);
+    assert!(h.next_release(k)?.is_none());
+    assert!(matches!(
+        h.task_signals(k, false)?.alerts[0].kind,
+        AlertType::Failure
+    ));
+    assert!(h.task_entries(k, true, None, 3)?.entries.is_empty());
+    assert_eq!(
+        h.task_entries(k, false, None, 1)?.entries[0].clock,
+        Some(interrupted)
+    );
+    h.change_timer(k, &stamp, ClockChange::Delete, &Fixed, STEP + 2)?;
+    assert!(matches!(
+        h.task_entry(k, first.alerts[0].link),
+        Err(Error::Missing)
+    ));
+    assert!(h.task_signals(k, false)?.alerts.is_empty());
     Ok(())
 }

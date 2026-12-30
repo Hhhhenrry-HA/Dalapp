@@ -9,6 +9,24 @@ const MAX_BODY: usize = 4 << 20;
 const MAX_PAGES: usize = 64;
 const MAX_MODELS: usize = 16_384;
 
+/// `/v1`, `/v1beta`, `/v2alpha1`... as a path segment.
+pub fn is_version_segment(segment: &str) -> bool {
+    let segment = segment.to_ascii_lowercase();
+    let Some(rest) = segment.strip_prefix('v') else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let tail = &rest[digits..];
+    let suffix = tail
+        .strip_prefix("alpha")
+        .or_else(|| tail.strip_prefix("beta"))
+        .unwrap_or(tail);
+    tail.is_empty() || (suffix.len() < tail.len() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Query parameter name used to fetch the next page of models.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorParam {

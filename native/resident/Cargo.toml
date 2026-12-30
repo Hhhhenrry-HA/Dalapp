@@ -10,6 +10,8 @@ default = ["gemini"]
 gemini = ["dalapp-adapters/gemini"]
 
 [dependencies]
+base64 = "0.23"
+percent-encoding = "2"
 dalapp-adapters = { path = "../adapters" }
 dalapp-kernel = { path = "../kernel" }
 serde.workspace = true

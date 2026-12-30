@@ -4,15 +4,22 @@ use super::{FileVersion, Kind, Resources, access, files};
 use crate::{CHUNK_BYTES, Error, Grant, Phase, Result, Target};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Audience {
     Private,
+    Work(i64),
     Group(i64),
     Scheduled(i64),
     Delegated(i64),
+}
+
+impl Audience {
+    fn files_only(self, db: &Connection, run: i64) -> Result<bool> {
+        Ok(matches!(self, Self::Group(_)) && crate::work::phase(db, run)? != Phase::Answered)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +29,12 @@ pub enum Part {
     File(FileVersion),
 }
 
+impl Part {
+    pub(crate) fn is_file(&self) -> bool {
+        matches!(self, Self::File(_))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reply {
@@ -29,6 +42,8 @@ pub struct Reply {
     pub receipt: String,
     pub audience: Audience,
     pub parts: Vec<Part>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transcripts: BTreeMap<String, String>,
 }
 
 fn actual(db: &Connection, run: i64, release: bool) -> Result<Audience> {
@@ -57,6 +72,15 @@ pub(super) fn route(db: &Connection, run: i64, release: bool) -> Result<Option<A
     Ok(Some(audience))
 }
 
+/// The transcript provides the original address, never a download grant.
+/// Withdrawal or a change of scope removes the button, not the conversation.
+pub(crate) fn published_to(db: &Connection, run: i64) -> Result<Option<Audience>> {
+    match route(db, run, true) {
+        Err(Error::Denied) => Ok(None),
+        other => other,
+    }
+}
+
 pub(super) fn check(
     db: &Connection,
     target: &Target,
@@ -78,7 +102,7 @@ pub(super) fn check(
                 }
             }
             Part::File(v) => {
-                if !files.insert(&v.id) || files.len() > 8 {
+                if !files.insert(&v.id) || files.len() > super::MAX_REPLY_FILES {
                     return Err(Error::Invalid);
                 }
                 access::permit(db, target, run, &v.project, Kind::Project, false)?;
@@ -91,7 +115,10 @@ pub(super) fn check(
                 {
                     return Err(Error::Denied);
                 }
-                if files::load(db, &v.project, &v.id, None)?.version != *v {
+                if !files::load(db, &v.project, &v.id, None)?
+                    .version
+                    .matches_receipt(v)
+                {
                     return Err(Error::Stale);
                 }
             }
@@ -211,7 +238,16 @@ impl Resources<'_> {
         run: i64,
         audience: Audience,
     ) -> Result<String> {
-        self.authorize(db, target)?;
+        // A delegated or scheduled result belongs to its recipient even after
+        // the sender is removed. This read grants no access to their workspace.
+        if matches!(audience, Audience::Delegated(_) | Audience::Scheduled(_)) {
+            Grant::owner(db, self.owner)?;
+            if target.home != self.home.id {
+                return Err(Error::Denied);
+            }
+        } else {
+            self.authorize(db, target)?;
+        }
         if !db
             .prepare("SELECT 1 FROM runs WHERE id=? AND assistant=? AND (phase=? OR scope=1)")?
             .exists(params![run, target.assistant, Phase::Answered])?
@@ -229,13 +265,43 @@ impl Resources<'_> {
         let state = self.home.state()?;
         let db = &state.db;
         let receipt = self.released(db, target, run, audience)?;
-        let parts = preview_parts(db, run)?;
+        let mut parts = preview_parts(db, run)?;
+        if audience.files_only(db, run)? {
+            parts.retain(Part::is_file);
+        }
+        let mut clips = db.prepare_cached(
+            "SELECT f.id,f.spoken_text FROM res_parts p
+            JOIN res_files f ON f.id=p.file WHERE p.run=? AND f.spoken_text IS NOT NULL",
+        )?;
+        let transcripts = clips
+            .query_map([run], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
         Ok(Reply {
             run,
             receipt,
             audience,
             parts,
+            transcripts,
         })
+    }
+
+    /// Reading a delivered message has exactly the release gate of opening
+    /// it. Neither a saved voice transcript nor a recovered file-only reply
+    /// contributes text. This does not fetch the file bytes.
+    pub fn written_reply(&self, target: &Target, run: i64, audience: Audience) -> Result<String> {
+        let state = self.home.state()?;
+        let db = &state.db;
+        self.released(db, target, run, audience)?;
+        if audience.files_only(db, run)? {
+            return Ok(String::new());
+        }
+        let mut parts = db.prepare_cached(
+            "SELECT text FROM res_parts WHERE run=? AND text IS NOT NULL ORDER BY position",
+        )?;
+        Ok(parts
+            .query_map([run], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+            .join("\n"))
     }
 
     /// Every chunk rechecks the recipient, release receipt, ordinal and complete immutable version.
@@ -254,14 +320,23 @@ impl Resources<'_> {
         let Some(Part::File(wanted)) = reply.parts.get(position) else {
             return Err(Error::Invalid);
         };
-        if !db
-            .prepare("SELECT 1 FROM res_parts WHERE run=? AND position=? AND file=?")?
-            .exists(params![reply.run, position as i64, wanted.id])?
-        {
+        // Recovery exposes file ordinals, never the withheld text parts. The
+        // stored release and producer receipts keep their original positions.
+        let by_ordinal = if reply.audience.files_only(db, reply.run)? {
+            "SELECT file FROM res_parts WHERE run=? AND file IS NOT NULL ORDER BY position LIMIT 1 OFFSET ?"
+        } else {
+            "SELECT file FROM res_parts WHERE run=? AND position=? AND file IS NOT NULL"
+        };
+        let file_id = db
+            .query_row(by_ordinal, params![reply.run, position as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        if file_id.as_ref() != Some(&wanted.id) {
             return Err(Error::Stale);
         }
         let file = files::load(db, &wanted.project, &wanted.id, None)?;
-        if &file.version != wanted
+        if !file.version.matches_receipt(wanted)
             || offset >= file.bytes.len() && (offset != 0 || !file.bytes.is_empty())
         {
             return Err(Error::Stale);

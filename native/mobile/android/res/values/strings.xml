@@ -150,11 +150,6 @@
     <string name="panel_file_stale">项目重名、权限或文件有变化。请核对项目，用未占用的文件名再试。</string>
     <string name="panel_file_invalid">请换一个不含路径的文件名。</string>
     <string name="panel_status_changed">对话有变化，请核对后再继续。</string>
-    <string name="panel_compress">整理对话</string>
-    <string name="panel_compress_title">预览整理后的摘要</string>
-    <string name="panel_compress_hint">较早的对话将整理为下面这段摘要，原有记录仍可搜索查看。</string>
-    <string name="panel_compress_confirm">确认整理</string>
-    <string name="panel_compress_nothing">当前对话较短，还不需要整理。</string>
     <string name="panel_review_large_write">%1$s 请求写入大文件或覆盖非文本原件</string>
     <string name="panel_review_media_reply">%1$s 请求向当前私聊发送媒体或大内容</string>
     <string name="panel_review_read_failed">未能完整读取文件。请返回聊天重新核对，或拒绝这次操作。</string>

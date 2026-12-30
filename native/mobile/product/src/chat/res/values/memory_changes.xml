@@ -1,0 +1,33 @@
+<resources>
+    <string name="history_tool_search">搜索聊天记录</string>
+    <string name="history_tool_read">读取聊天原文</string>
+    <string name="memory_changed_total">已整理 %1$d 条记忆</string>
+    <string name="memory_shared_total">共享 %1$d 条</string>
+    <string name="memory_created_path">新建 %1$s</string>
+    <string name="memory_updated_path">修改 %1$s</string>
+    <string name="memory_shared_change">共享 · %1$s</string>
+    <string name="memory_changes_title">最近整理的记忆</string>
+    <string name="memory_changes_paused">%1$d 次记忆整理已暂停</string>
+    <string name="memory_paused_range">截至 #%1$d 的整理只完成了一部分，或结果不明。重试可能重复计费。</string>
+    <string name="memory_retry_title">重新整理到 #%1$d 的记录？</string>
+    <string name="memory_retry_body">上次整理可能已有部分请求完成并计费，或仍有结果不明的请求。请先向模型服务商核实。确认后会重新整理这段记录，可能重复计费。</string>
+    <string name="memory_retry_confirm">允许重试一次</string>
+    <string name="memory_retry_failed">未能重新安排这次整理。请重新打开列表核对。</string>
+    <string name="memory_changes_back">返回改动列表</string>
+    <string name="memory_changes_hint">自动整理后 7 天内可逐条撤销。后来又改过的记忆会保留最新版本。</string>
+    <string name="memory_changes_retry">读取记忆改动失败，点此重试</string>
+    <string name="memory_change_stale">这条记忆已变更或超过 7 天，无法撤销。当前内容已保留。</string>
+    <string name="memory_change_failed">操作未完成，请重试。</string>
+    <string name="memory_change_before">修改前</string>
+    <string name="memory_change_after">整理后</string>
+    <string name="memory_source_chat">出处 · 私聊</string>
+    <string name="memory_source_work">出处 · 分身工作</string>
+    <string name="memory_view_source">查看原话 #%1$d</string>
+    <string name="memory_view_range">查看原话 #%1$d–%2$d</string>
+    <string name="memory_source_missing">未找到对应原话，请检查记录是否已删除。</string>
+    <string name="memory_change_undo">撤销这条改动</string>
+    <string name="memory_confirm_undo">确认撤销</string>
+    <string name="memory_remove_created">将删除这次新建的记忆：%1$s。</string>
+    <string name="memory_restore_updated">将把 %1$s 恢复到这次整理之前的内容。</string>
+    <string name="memory_undo_shared">这是共享记忆，撤销会影响有权读取它的其他好友。</string>
+</resources>

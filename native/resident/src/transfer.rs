@@ -1,0 +1,72 @@
+//! One bounded, volatile receiver per owner. A new transfer supersedes
+//! an interrupted one. A late continuation cannot commit the new bytes.
+use crate::Core;
+use dalapp_kernel::{
+    Error, Result,
+    resources::{ImportTarget, MAX_INPUT_BYTES},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Delivery {
+    id: String,
+    choice: ImportTarget,
+    size: usize,
+    digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Block {
+    transfer: Delivery,
+    offset: usize,
+    bytes: Vec<u8>,
+}
+
+pub(super) struct Incoming {
+    transfer: Delivery,
+    data: Vec<u8>,
+}
+
+impl Core {
+    pub(super) fn receive(&self, block: Block) -> Result<Value> {
+        let Block {
+            transfer,
+            offset,
+            bytes,
+        } = block;
+        if transfer.id.is_empty()
+            || transfer.size > MAX_INPUT_BYTES
+            || offset
+                .checked_add(bytes.len())
+                .is_none_or(|n| n > transfer.size)
+            || (bytes.is_empty() && transfer.size != 0)
+        {
+            return Err(Error::Invalid);
+        }
+        let mut slot = self.delivery.lock().map_err(|_| Error::Poisoned)?;
+        if offset == 0 {
+            *slot = Some(Incoming {
+                transfer,
+                data: Vec::new(),
+            });
+        } else if !slot
+            .as_ref()
+            .is_some_and(|v| v.transfer == transfer && v.data.len() == offset)
+        {
+            return Err(Error::Stale);
+        }
+        let file = slot.as_mut().ok_or(Error::Stale)?;
+        file.data.extend(bytes);
+        if file.data.len() < file.transfer.size {
+            return Ok(json!({"offset":file.data.len()}));
+        }
+        let file = slot.take().ok_or(Error::Stale)?;
+        drop(slot);
+        Ok(
+            json!({"file":self.resources().receive(&file.transfer.choice,&file.data,&file.transfer.digest)?}),
+        )
+    }
+}

@@ -127,6 +127,31 @@ pub enum Intent {
         post: dalapp_kernel::outbox::Post,
     },
     CompressionPreference {},
+    PeerDialog {
+        target: Target,
+        after: Option<chat::Cursor>,
+    },
+    Commission {
+        target: Target,
+        request: String,
+        title: String,
+        text: String,
+        selection: i64,
+        policy: i64,
+    },
+    CommissionReceipt {
+        target: Target,
+        request: String,
+    },
+    PublicFeed {
+        room: i64,
+        revision: i64,
+        after: i64,
+    },
+    PostReceipt {
+        room: i64,
+        request: String,
+    },
     MaintenanceDue {},
     MaintenanceWake {},
     SetCompressionPreference {
@@ -966,6 +991,9 @@ pub enum Intent {
         choice: dalapp_kernel::resources::ImportTarget,
         bytes: Vec<u8>,
     },
+    Receive {
+        block: crate::transfer::Block,
+    },
     UploadText {
         choice: dalapp_kernel::resources::ImportTarget,
         text: String,
@@ -980,21 +1008,83 @@ impl Intent {
     /// Same allow-list on the phone and in the Linux owner client.
     /// None = not a management operation. Only reads can be retried on disconnect.
     pub fn phone_read(&self) -> Option<bool> {
-        use dalapp_kernel::resources::WorkspaceAction as W;
         use Intent::*;
+        use dalapp_kernel::resources::WorkspaceAction as W;
         match self {
-            Contacts { .. } | Profile { .. } | Models { .. } | ProviderCatalog {}
-            | ServiceDefinition { .. } | Skills { .. } | Skill { .. }
-            | ProjectPermissions { .. } | Plans { .. } | PlanRuns { .. }
-            | Resources { kind: Kind::Web | Kind::Retrieval | Kind::Mcp | Kind::Command, .. } => Some(true),
+            PeerDialog { .. }
+            | Lookup { origin: None, .. }
+            | CommissionReceipt { .. }
+            | WorkList { .. }
+            | WorkPage { .. }
+            | LookupWork { .. }
+            | Group { .. }
+            | Groups { .. }
+            | Posts { .. }
+            | PublicFeed { .. }
+            | PostReceipt { .. }
+            | OwnerProfile {}
+            | CompressionPreference {}
+            | Memories {
+                book: MemoryBook::Paired,
+                ..
+            }
+            | Memory {
+                book: MemoryBook::Paired,
+                ..
+            }
+            | Released { .. }
+            | Download { .. }
+            | Contacts { .. }
+            | Profile { .. }
+            | Models { .. }
+            | ProviderCatalog {}
+            | ServiceDefinition { .. }
+            | Skills { .. }
+            | Skill { .. }
+            | ProjectPermissions { .. }
+            | Plans { .. }
+            | PlanRuns { .. }
+            | Resources {
+                kind: Kind::Web | Kind::Retrieval | Kind::Mcp | Kind::Command,
+                ..
+            } => Some(true),
             Workspace { operation, .. } => match operation {
-                W::List { .. } | W::Preview { .. } | W::Edit { .. } | W::New { .. } => Some(true),
+                W::List { .. }
+                | W::Preview { .. }
+                | W::Edit { .. }
+                | W::New { .. }
+                | W::Export { .. } => Some(true),
                 W::Folder { .. } | W::Remove { .. } | W::Relocate { .. } => Some(false),
                 W::Quote { .. } => None,
             },
-            Create { .. } | SetProfile { .. } | DeleteContact { .. } | ChoosePreset { .. }
-            | EnableSkill { .. } | DeleteSkill { .. } | SaveSkill { .. } | Project { .. }
-            | UploadText { .. } | Pause { .. } | ResumePlan { .. } => Some(false),
+            Send { base: None, .. }
+            | Commission { .. }
+            | ContinueWork { .. }
+            | CreateGroup { .. }
+            | SendGroup { .. }
+            | Post { .. }
+            | SetOwnerProfile { .. }
+            | SetCompressionPreference { .. }
+            | SaveMemory {
+                book: MemoryBook::Paired,
+                ..
+            }
+            | DeleteMemory {
+                book: MemoryBook::Paired,
+                ..
+            }
+            | Create { .. }
+            | SetProfile { .. }
+            | DeleteContact { .. }
+            | ChoosePreset { .. }
+            | EnableSkill { .. }
+            | DeleteSkill { .. }
+            | SaveSkill { .. }
+            | Project { .. }
+            | Receive { .. }
+            | UploadText { .. }
+            | Pause { .. }
+            | ResumePlan { .. } => Some(false),
             _ => None,
         }
     }
@@ -1151,6 +1241,59 @@ impl Core {
                 }
             }
             CompressionPreference {} => return output(h.compression_preference(k)?),
+            PeerDialog { target, after } => {
+                let page = h.history(k, &target, "", after.as_ref(), 8)?;
+                let view = h.composer(k, &target)?;
+                if page.revision != view.history_epoch {
+                    return Err(Error::Stale);
+                }
+                let records=page.records.into_iter().map(|record| {
+                    let additions=record.additions.iter().map(|v|json!({"text":v.text,"fragment":v.fragment})).collect::<Vec<_>>();
+                    let files=match record.version{
+                        Some(run) if record.has_reply=>self.resources().released_files(&target,run,Audience::Private)?,
+                        _=>false,
+                    };
+                    let phase=match record.version{
+                        Some(run) if record.answer.is_none() && !record.has_reply => Some(h.status(k,run)?.phase),
+                        _=>None,
+                    };
+                    Ok(json!({"seq":record.seq,"run":record.version,"question":record.question,"additions":additions,
+                        "files":files,"phase":phase,"answer":record.answer,"answered":record.has_reply || record.answer.is_some()}))
+                }).collect::<Result<Vec<_>>>()?;
+                return Ok(
+                    json!({"records":records,"next":page.next,"selection":view.revision,
+                    "policy":view.policy,"history":page.revision,"ready":view.selected.is_some()}),
+                );
+            }
+            Commission {
+                target,
+                request,
+                text,
+                title,
+                selection,
+                policy,
+            } => output(h.commission(
+                k,
+                &Submission {
+                    target,
+                    request,
+                    text,
+                    base: None,
+                },
+                &title,
+                selection,
+                policy,
+                &self.models()?.installed(),
+            )?)?,
+            CommissionReceipt { target, request } => {
+                return output(h.commission_receipt(k, &target, &request)?);
+            }
+            PublicFeed {
+                room,
+                revision,
+                after,
+            } => return output(h.public_feed(k, &self.group_at(room, revision)?, after)?),
+            PostReceipt { room, request } => return output(h.post_receipt(k, room, &request)?),
             MaintenanceDue {} => return output(self.maintenance_due()?),
             MaintenanceWake {} => {
                 self.signal()?;
@@ -2482,6 +2625,7 @@ impl Core {
                     base.as_deref(),
                 )?);
             }
+            Receive { block } => return self.receive(block),
             NewUpload { choice, bytes } => {
                 return output(self.resources().import(&choice, &bytes)?);
             }

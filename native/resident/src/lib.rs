@@ -15,6 +15,7 @@ mod pump;
 mod releases;
 mod stream;
 mod tools;
+mod transfer;
 mod zones;
 pub use api::{Code, Envelope, Intent, PROTOCOL, Response};
 use approvals::Inbox;
@@ -301,6 +302,7 @@ struct Core {
     id: String,
     ports: Ports,
     inbox: Inbox,
+    delivery: Mutex<Option<transfer::Incoming>>,
     live: Mutex<BTreeMap<i64, pump::Live>>,
     maintenance: pump::Maintenance,
     wake: SyncSender<()>,
@@ -357,6 +359,7 @@ impl Resident {
             id,
             ports,
             inbox: Inbox::default(),
+            delivery: Mutex::default(),
             live: Mutex::default(),
             maintenance: pump::Maintenance::default(),
             wake,

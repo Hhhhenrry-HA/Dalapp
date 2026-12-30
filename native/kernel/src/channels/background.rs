@@ -614,3 +614,81 @@ impl Home {
         crate::device::forget_threads(self, &mut state, &[id])
     }
 }
+
+// A cross-home commission is addressed by the recipient's own work thread.
+// Never mint a local assistant or a private conversation for the sender.
+fn commissioned(
+    db: &Connection,
+    who: &str,
+    request: &str,
+) -> Result<Option<(i64, String, String)>> {
+    if !valid(request, 128) {
+        return Err(Error::Invalid);
+    }
+    Ok(db.query_row(
+        "SELECT w.thread,w.title,m.content FROM runs r JOIN ch_work w ON w.run=r.id
+         JOIN messages m ON m.run=r.id AND m.reply=0 WHERE r.scope=1 AND w.thread=r.id
+         AND r.origin=(SELECT id FROM grants WHERE scope='owner') AND r.request=? AND r.assistant=?",
+        params![format!("work:peer:{request}"),who], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+    ).optional()?)
+}
+
+impl Home {
+    pub fn commission_receipt(
+        &self,
+        key: &Credential,
+        target: &Target,
+        request: &str,
+    ) -> Result<i64> {
+        let state = self.state()?;
+        Grant::owner(&state.db, key)?;
+        self.check_target(&state.db, target)?;
+        commissioned(&state.db, &target.assistant, request)?
+            .map(|r| r.0)
+            .ok_or(Error::Missing)
+    }
+
+    pub fn commission(
+        &self,
+        key: &Credential,
+        input: &crate::Submission,
+        title: &str,
+        selection: i64,
+        policy: i64,
+        installed: &[(&str, i64)],
+    ) -> Result<i64> {
+        let target = &input.target;
+        let mut state = self.state()?;
+        Grant::owner(&state.db, key)?;
+        self.check_target(&state.db, target)?;
+        let choice = crate::chat::preference(state.device(self)?)?;
+        let tx = state.db.transaction()?;
+        let who = &target.assistant;
+        if let Some((id, label, content)) = commissioned(&tx, who, &input.request)? {
+            return if label == title && content == input.text {
+                Ok(id)
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        live(&tx)?;
+        work::require_transport(&tx, who, installed)?;
+        if authority(&tx, who)?.selection != selection
+            || crate::chat::conditions(&tx, who)?.0 != policy
+        {
+            return Err(Error::Stale);
+        }
+        let work = start(
+            &tx,
+            who,
+            None,
+            Some(title),
+            &format!("work:peer:{}", input.request),
+            &input.text,
+            false,
+        )?;
+        choice.bind(&tx, work.run)?;
+        tx.commit()?;
+        Ok(work.id)
+    }
+}

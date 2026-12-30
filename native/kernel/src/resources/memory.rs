@@ -12,6 +12,7 @@ pub(crate) mod organizer;
 pub enum MemoryBook {
     Private { target: Target },
     Shared,
+    Paired,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -143,7 +144,19 @@ impl From<Item> for MemoryDoc {
     }
 }
 
-fn checked(db: &Connection, owner: Option<&str>, key: &MemoryKey) -> Result<Item> {
+fn checked(
+    db: &Connection,
+    owner: Option<&str>,
+    key: &MemoryKey,
+    book: &MemoryBook,
+) -> Result<Item> {
+    if matches!(book, MemoryBook::Paired)
+        && !db
+            .prepare("SELECT 1 FROM res_items WHERE id=? AND share_new=1")?
+            .exists([&key.id])?
+    {
+        return Err(Error::Denied);
+    }
     let item = access::by_id(db, &key.id)?;
     if item.kind != Kind::Memory || item.owner.as_deref() != owner {
         return Err(Error::Denied);
@@ -162,7 +175,7 @@ impl Resources<'_> {
                 self.home.check_target(db, target)?;
                 Ok(Some(&target.assistant))
             }
-            MemoryBook::Shared => Ok(None),
+            MemoryBook::Shared | MemoryBook::Paired => Ok(None),
         }
     }
 
@@ -237,7 +250,7 @@ impl Resources<'_> {
     pub fn memory(&self, book: &MemoryBook, key: &MemoryKey) -> Result<MemoryDoc> {
         let state = self.home.state()?;
         let owner = self.book(&state.db, book)?;
-        checked(&state.db, owner, key).map(Into::into)
+        checked(&state.db, owner, key, book).map(Into::into)
     }
 
     pub fn save_memory(&self, book: &MemoryBook, edit: &MemoryEdit) -> Result<MemoryDoc> {
@@ -245,7 +258,7 @@ impl Resources<'_> {
         let tx = state.db.transaction()?;
         let owner = self.book(&tx, book)?;
         let saved = if let Some(key) = &edit.key {
-            let item = checked(&tx, owner, key)?;
+            let item = checked(&tx, owner, key, book)?;
             if item.name != edit.path {
                 return Err(Error::Stale);
             }
@@ -278,7 +291,7 @@ impl Resources<'_> {
         let mut state = self.home.state()?;
         let tx = state.db.transaction()?;
         let owner = self.book(&tx, book)?;
-        checked(&tx, owner, key)?;
+        checked(&tx, owner, key, book)?;
         access::remove(&tx, &key.id, key.revision)?;
         tx.commit()?;
         Ok(())

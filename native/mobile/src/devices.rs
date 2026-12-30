@@ -2,6 +2,7 @@
 //! requires an explicit account grant. Secrets stay out of tool definitions.
 pub(super) mod dsh;
 mod files;
+mod peers;
 mod ssh;
 mod terminal;
 mod vps;
@@ -125,6 +126,7 @@ struct Active {
 }
 #[derive(Default)]
 struct Editor {
+    invite: Option<peers::Invite>,
     nonce: u64,
     shell_epoch: u64,
     probe: Option<Account>,
@@ -489,6 +491,7 @@ impl Settings<'_, '_, '_> {
             let mut accounts = Vec::with_capacity(self.accounts.len());
             for account in self.accounts.values() {
                 let mut row = account.public();
+                row["paired"] = json!(account.management.is_some());
                 row["shell"] = self
                     .shell_state(res, &items, account, editor.shell_epoch)?
                     .1;
@@ -531,6 +534,9 @@ impl Settings<'_, '_, '_> {
             return self.list(editor);
         }
         if op == "vps" {
+            if req["method"] == "collaborate" {
+                return peers::request(self, editor, req);
+            }
             return vps::request(self, req);
         }
         if op == "ssh_grant" {

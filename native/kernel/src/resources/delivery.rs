@@ -261,6 +261,22 @@ impl Resources<'_> {
             .optional()?.ok_or(Error::Missing)
     }
 
+    pub fn released_files(&self, target: &Target, run: i64, audience: Audience) -> Result<bool> {
+        let state = self.home.state()?;
+        let db = &state.db;
+        if !db
+            .prepare("SELECT 1 FROM res_parts WHERE run=? AND file IS NOT NULL")?
+            .exists([run])?
+        {
+            return Ok(false);
+        }
+        match self.released(db, target, run, audience) {
+            Ok(_) => Ok(true),
+            Err(Error::Denied | Error::Missing | Error::Stale) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn reply(&self, target: &Target, run: i64, audience: Audience) -> Result<Reply> {
         let state = self.home.state()?;
         let db = &state.db;

@@ -53,7 +53,13 @@ class AndroidResident internal constructor(factory: () -> PhoneHome) {
     }
 
     internal suspend fun vps(assets: AssetManager, request: JsonObject) = withContext(Dispatchers.IO) {
-        runInterruptible { home.vps(assets, request) }
+        runInterruptible {
+            if (request["method"] == JsonPrimitive("collaborate") &&
+                (request["data"] as? JsonObject)?.get("op")?.jsonPrimitive?.content in
+                    setOf("submit", "create_room", "transfer", "room", "sync", "resolve")) {
+                changed { vps(assets, request) }
+            } else home.vps(assets, request)
+        }
     }
 
     // SSH waits outside the phone UI mutex. Rust reacquires the owner gate for each commit.
@@ -148,6 +154,9 @@ internal class ProfileSlots(
     // The native transaction selects the active slot, including on restart.
     private val active = mutableMapOf<String, ByteArray>()
 
+    fun forPairedHost(slot: ByteArray): ByteArray? =
+        vault.load(slot)?.json()?.jsonObject?.getValue("connection")?.toString()?.encodeToByteArray()
+
     override fun load(slot: ByteArray): ByteArray? {
         val bytes = vault.load(slot) ?: return null
         if (bytes.isEmpty()) return bytes
@@ -194,10 +203,25 @@ internal fun Exception.bindingCode() = when (this) {
 
 // JNI only borrows the current call's APK reader; credentials stay in the normal vault.
 private class VpsVault(
-    vault: ServiceConnections.Editable, private val assets: AssetManager,
+    vault: ServiceConnections.Editable, private val assets: AssetManager, private val slots: ProfileSlots,
 ) : ServiceConnections.Editable by vault {
     fun open(arch: String): java.io.InputStream = AndroidLinuxPackages.upload(assets, arch)
     fun cancelled(): Boolean = Thread.currentThread().isInterrupted
+    fun modelSlot(slot: ByteArray) = slots.forPairedHost(slot)
+
+    fun memberKey(): ByteArray {
+        val pair = com.jcraft.jsch.KeyPair.genKeyPair(
+            com.jcraft.jsch.JSch(), com.jcraft.jsch.KeyPair.ECDSA, 256,
+        )
+        try {
+            val key = java.io.ByteArrayOutputStream()
+            pair.writePrivateKey(key)
+            return buildJsonObject {
+                put("private", key.toString("US-ASCII"))
+                put("public", android.util.Base64.encodeToString(pair.publicKeyBlob, android.util.Base64.NO_WRAP))
+            }.toString().encodeToByteArray()
+        } finally { pair.dispose() }
+    }
 }
 
 internal class PhoneHome(
@@ -292,7 +316,7 @@ internal class PhoneHome(
             put("op", "vps")
             put("manifest", AndroidLinuxPackages.manifestPin())
         }.toString().encodeToByteArray()
-        return try { session.toolSettings(bytes, VpsVault(resources, assets)).json().jsonObject }
+        return try { session.toolSettings(bytes, VpsVault(resources, assets, slots)).json().jsonObject }
         finally { bytes.fill(0) }
     }
 

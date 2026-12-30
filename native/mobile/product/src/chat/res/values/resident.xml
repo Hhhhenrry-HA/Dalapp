@@ -47,7 +47,7 @@
     <string name="resident_project">项目：%1$s</string>
     <string name="resident_public_project">共享项目：%1$s</string>
     <string name="resident_empty_file">（空文件）</string>
-    <string name="resident_family">受邀访问</string>
+    <string name="resident_family">跨设备协作</string>
     <string name="resident_services">模型服务</string>
     <string name="resident_check_receipt">核对这次操作</string>
     <string name="resident_summary_receipt">请先向压缩模型的服务商核实这次请求。登记后不会再次压缩。</string>

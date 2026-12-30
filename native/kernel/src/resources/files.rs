@@ -691,6 +691,22 @@ impl Resources<'_> {
 
     /// Revocation, regrant, project change or a concurrent edit defeats the old
     /// selection. Check them inside the same transaction as the new version.
+    /// Cross-home delivery may only create a new version at a vacant path.
+    pub fn receive(
+        &self,
+        choice: &ImportTarget,
+        bytes: &[u8],
+        expected: &str,
+    ) -> Result<FileVersion> {
+        if choice.base.is_some() {
+            return Err(Error::Conflict);
+        }
+        if digest(bytes) != expected {
+            return Err(Error::Content);
+        }
+        self.import(choice, bytes)
+    }
+
     pub fn import(&self, choice: &ImportTarget, bytes: &[u8]) -> Result<FileVersion> {
         let mut state = self.home.state()?;
         let tx = state.db.transaction()?;

@@ -141,7 +141,7 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
             is Route.Chat, is Route.Group, is Route.Tasks, is Route.Contact, is Route.Persona, is Route.Presets, Route.CompactionSettings,
             Route.MyProfile, is Route.PrivateMemory, Route.SharedMemory, is Route.Skills, is Route.Workspace,
             Route.Network, Route.Settings, Route.About, Route.Appearance, Route.Diagnostics, Route.Speech, Route.DeliverResponse,
-            Route.ImageGeneration, Route.WebSearch, Route.Mcp, Route.Environments, Route.Ssh, Route.Dsh,
+            Route.ImageGeneration, Route.WebSearch, Route.Mcp, Route.Environments, Route.Ssh, Route.Dsh, Route.Family,
             Route.BrowserSettings, Route.TaskAlerts, Route.System, Route.Backup -> stack.add(next)
 
             else -> warn(R.string.resident_not_open)
@@ -371,6 +371,7 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
                     Route.BrowserSettings -> com.henry.dalapp.network.BrowserSettingsScreen(resident, back, names)
                     Route.Environments -> DevicesScreen(inbox, ::navigate, back)
                     Route.Ssh -> SshAccountsScreen(resident, inbox, back)
+                    Route.Family -> FamilyScreen(resident, { navigate(Route.Ssh) }, back)
                     Route.Dsh -> DshDevices(resident, back)
                     is Route.DshNotice -> DshDevices(resident, back, route.deviceKey)
                     Route.WebSearch, Route.Mcp, Route.ImageGeneration -> ExternalToolScreen(resident, route, inbox, back)

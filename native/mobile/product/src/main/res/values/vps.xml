@@ -38,7 +38,7 @@
     <string name="vps_upgrade">换用手机内的版本</string>
     <string name="vps_current">已与手机内的服务版本一致</string>
     <string name="vps_revoke">撤销管理授权</string>
-    <string name="vps_revoke_info">这部手机将失去 Dalapp 管理权限。助手继续运行，SSH 登录权限单独管理。</string>
+    <string name="vps_revoke_info">这部手机和受邀成员将失去访问权限。若要收回已同步的服务，请先在跨设备协作里撤回。助手继续运行，SSH 登录单独管理。</string>
     <string name="vps_uninstall">卸载服务</string>
     <string name="vps_uninstall_info">停止服务、关闭开机启动并撤销管理授权。保留助手、聊天、工作区和已保存的连接凭据。</string>
     <string name="vps_recheck">重新核对</string>

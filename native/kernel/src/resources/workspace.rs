@@ -63,6 +63,10 @@ pub enum WorkspaceAction {
     Preview {
         entry: EntryKey,
     },
+    Export {
+        entry: EntryKey,
+        offset: usize,
+    },
     New {
         directory: EntryKey,
         name: String,
@@ -129,7 +133,12 @@ impl Resources<'_> {
         let tx = state.db.transaction()?;
         let project = &space.project;
         let grant = self.workspace_grant(&tx, space)?;
-        if !grant.write && !matches!(op, List { .. } | Quote { .. } | Preview { .. }) {
+        if !grant.write
+            && !matches!(
+                op,
+                List { .. } | Quote { .. } | Preview { .. } | Export { .. }
+            )
+        {
             return Err(Error::Denied);
         }
         let prepare = |name: String, base: Option<String>| -> Result<Value> {
@@ -154,6 +163,12 @@ impl Resources<'_> {
             }))
         };
         let result = match op {
+            Export { entry, offset } => {
+                let current = tree::file(&tx, project, &entry)?;
+                let file = files::load(&tx, project, &current.id, None)?;
+                let data = file.bytes.get(offset..).ok_or(Error::Stale)?;
+                json!({"file":file.version,"bytes":&data[..data.len().min(128*1024)]})
+            }
             List {
                 path,
                 query,

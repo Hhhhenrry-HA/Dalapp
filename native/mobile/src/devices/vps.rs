@@ -17,8 +17,10 @@ use std::{
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Grant {
-    secret: String,
-    home: String,
+    pub(super) secret: String,
+    pub(super) home: String,
+    #[serde(default)]
+    pub(super) book: super::peers::Book,
 }
 
 impl Grant {
@@ -31,6 +33,7 @@ impl Grant {
         Ok(Self {
             secret,
             home: home.to_owned(),
+            book: Default::default(),
         })
     }
 }
@@ -49,12 +52,13 @@ pub(super) fn sources() -> String {
         "hostctl.py",
         "phone_switch.py",
         "phone.py",
+        "family.py",
         "dalapp-host.service.in"
     )
     .to_string()
 }
 
-fn persist(s: &mut Settings<'_, '_, '_>, account: &Account) -> Result<()> {
+pub(super) fn persist(s: &mut Settings<'_, '_, '_>, account: &Account) -> Result<()> {
     s.accounts.insert(account.id(), account.clone());
     local(s.handle, s.home, |_| {
         save(s.env, s.vault, &s.key, &s.accounts)

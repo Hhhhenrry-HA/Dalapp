@@ -31,12 +31,13 @@ internal class VpsConfirmation(val label: Int, val reason: Int, val subject: Str
 
 internal class Vps(
     private val devices: DeviceList,
-    private val account: JsonObject,
+    private val account: JsonObject?,
     private val scope: CoroutineScope,
+    first: VpsPage? = null,
 ) {
-    val id = account.string("id")
+    val id = account?.string("id").orEmpty()
     private val pages = mutableStateListOf(
-        VpsPage(R.string.vps_manage, { call("inspect").also { seen = it.jsonObject } }) { Overview(it.jsonObject) }
+        first ?: VpsPage(R.string.vps_manage, { inspectHost() }) { Overview(it.jsonObject) }
     )
     private var seen: JsonObject? = null
     val page get() = pages.last()
@@ -55,7 +56,7 @@ internal class Vps(
     suspend fun call(method: String, data: JsonObject = buildJsonObject {}): JsonElement {
         val reply = devices.connect("vps", buildJsonObject {
             put("account", id)
-            put("pin", account.string("pin"))
+            account?.let { put("pin", it.string("pin")) }
             put("method", method)
             seen?.let { put("seen", it) }
             put("data", data)
@@ -67,10 +68,12 @@ internal class Vps(
         }
     }
 
+    suspend fun inspectHost() = call("inspect").jsonObject.also { seen = it }
+
     suspend fun intent(action: String, fields: JsonObjectBuilder.() -> Unit = {}) =
         call("request", buildJsonObject { put("action", action); fields() })
 
-    private fun launch(action: suspend Vps.() -> Unit) {
+    fun launch(action: suspend Vps.() -> Unit) {
         if (busy) return
         busy = true
         issue = 0
@@ -132,7 +135,14 @@ internal class Vps(
     }
 }
 
-private fun vpsIssue(code: String?) = when (code) {
+internal fun vpsIssue(code: String?) = when (code) {
+    "EXPIRED" -> R.string.peer_expired
+    "MEMBER", "MEMBER_KEYS", "MEMBER_LIMIT" -> R.string.peer_key_problem
+    "MEMBER_REVOKED" -> R.string.peer_revoked
+    "RECEIPT" -> R.string.peer_receipt_issue
+    "ROSTER" -> R.string.peer_roster_changed
+    "PAIRED" -> R.string.peer_taken
+    "CONFIG_CHANGED" -> R.string.peer_external_change
     "CHANGED", "stale", "missing", "PENDING_SWITCH" -> R.string.vps_changed
     "AUTH", "denied" -> R.string.vps_auth
     "INACTIVE", "UNCLEAN_EXIT", "ACTIVE", "BOOT" -> R.string.vps_inactive
@@ -157,6 +167,11 @@ private fun vpsIssue(code: String?) = when (code) {
 internal fun VpsScreen(devices: DeviceList, account: JsonObject, exit: () -> Unit) {
     val scope = rememberCoroutineScope()
     val ui = remember(account) { Vps(devices, account, scope) }
+    VpsPages(ui, exit)
+}
+
+@Composable
+internal fun VpsPages(ui: Vps, exit: () -> Unit) {
     val back = { ui.back(exit) }
     BackHandler(onBack = back)
     LaunchedEffect(ui) { ui.refresh() }
@@ -166,7 +181,7 @@ internal fun VpsScreen(devices: DeviceList, account: JsonObject, exit: () -> Uni
         }
     }) { padding ->
         Column(Modifier.dalappPageWidth().fillMaxSize().padding(padding).imePadding()) {
-            Text(ui.id, Modifier.padding(horizontal = DalappSpacing.Page),
+            if (ui.id.isNotEmpty()) Text(ui.id, Modifier.padding(horizontal = DalappSpacing.Page),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
             if (ui.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
             if (ui.issue != 0) {
@@ -265,6 +280,7 @@ private fun Vps.Overview(state: JsonObject) {
     if (!allowed) return
     if (active) {
         PreferenceBlock {
+            Menu(R.string.peer_title) { collaborate() }
             Menu(R.string.vps_assistants) { assistants() }
             Menu(R.string.vps_providers) { providers() }
             Menu(R.string.vps_skills) { skills() }

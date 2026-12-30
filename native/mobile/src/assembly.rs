@@ -24,7 +24,7 @@ const RESOURCE_BINDING: usize = 1 << 20;
 // A disabled registry entry keeps its grants and encrypted binding but has
 // no transport. Service edits append the revision to the registry key.
 const DISABLED: &str = "mobile_disabled";
-fn enabled(item: &dalapp_kernel::resources::Item) -> bool {
+pub(super) fn enabled(item: &dalapp_kernel::resources::Item) -> bool {
     item.body != DISABLED
         && !item
             .body
@@ -139,7 +139,7 @@ pub(super) fn stage(env: &mut JNIEnv, vault: &JObject, key: &str, bytes: &[u8]) 
     Ok(())
 }
 
-fn slot_key(id: &str, revision: i64) -> String {
+pub(super) fn slot_key(id: &str, revision: i64) -> String {
     // At most two slots: even when interrupted, a stage never overwrites
     // the slot selected by the committed revision.
     if revision % 2 == 0 {

@@ -283,7 +283,7 @@ impl Pipe {
         Ok((pipe, status))
     }
 
-    fn connect(
+    pub(super) fn connect(
         network: &Arc<Network>,
         account: &Account,
         program: Option<&str>,
@@ -357,11 +357,20 @@ impl Pipe {
     }
 
     pub(super) fn request(&mut self, request: &Value, cancel: &dyn Fn() -> bool) -> Result<Value> {
+        self.request_bounded(request, cancel, 1 << 20)
+    }
+
+    pub(super) fn request_bounded(
+        &mut self,
+        request: &Value,
+        cancel: &dyn Fn() -> bool,
+        limit: usize,
+    ) -> Result<Value> {
         if cancel() {
             return Err(Error::Stale);
         }
         self.send(request.to_string().as_bytes())?;
-        let line = self.line(cancel)?;
+        let line = self.bounded_line(cancel, limit)?;
         serde_json::from_slice(&line).map_err(|_| Error::Content)
     }
 
@@ -404,6 +413,9 @@ impl Pipe {
     }
 
     pub(super) fn line(&mut self, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+        self.bounded_line(cancel, 1 << 20)
+    }
+    fn bounded_line(&mut self, cancel: &dyn Fn() -> bool, limit: usize) -> Result<Vec<u8>> {
         let mut scanned = 0;
         loop {
             if Instant::now() >= self.timeout {
@@ -413,10 +425,13 @@ impl Pipe {
                 return Err(Error::Unconfirmed);
             }
             if let Some(n) = self.pending[scanned..].iter().position(|&b| b == b'\n') {
+                if scanned + n > limit {
+                    return Err(Error::Budget);
+                }
                 return Ok(self.pending.drain(..=scanned + n).collect());
             }
             scanned = self.pending.len();
-            if scanned > 1 << 20 {
+            if scanned > limit {
                 return Err(Error::Budget);
             }
             let bytes = self.poll()?.ok_or(Error::Unconfirmed)?;

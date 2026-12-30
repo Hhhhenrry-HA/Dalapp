@@ -166,6 +166,8 @@ def manage(user, action):
 
 
 def revoke_phone(user):
+    import family
+    family.clear(user)
     record = user / layout.PHONE
     if os.path.lexists(record):
         private_file(record, r.MAX_MANIFEST, 0o600)

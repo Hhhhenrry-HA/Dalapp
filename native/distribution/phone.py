@@ -7,6 +7,7 @@ import sys
 import uuid
 
 import hostctl
+import family
 import layout
 import phone_switch as switch
 import release as r
@@ -22,6 +23,7 @@ def verifier(secret):
 
 
 def authorize(user, home, secret):
+    family.clear(user)
     data = {"home": home, "verifier": verifier(secret), "generation": uuid.uuid4().hex}
     layout.atomic_file(user / layout.INSTALL, layout.PHONE.name, r.canonical(data))
 
@@ -130,6 +132,35 @@ def logs():
     return events[::-1]
 
 
+def binding(user, view, data):
+    # One outstanding change per management generation. Retain only its
+    # operation id and the new resource version, never the submitted secret.
+    saved = json.loads(private_file(user / layout.PHONE, r.MAX_MANIFEST, 0o600))
+    token = data["id"]
+    r.require(layout.HOME_ID.fullmatch(token), "INPUT")
+    last = saved.get("binding", {})
+    if last.get("id") == token:
+        return last
+    if "method" not in data:
+        return None
+    op = data["method"]
+    r.require(op in SETTINGS, "INPUT")
+    pending = {"id": token}
+    saved["binding"] = pending
+    layout.atomic_file(user / layout.INSTALL, layout.PHONE.name, r.canonical(saved))
+    try:
+        result = run_host(user, view, op, data["input"])
+    except Failure as exc:
+        if exc.code not in ("UNCONFIRMED", "CHECK_EDIT", "COMMAND"):
+            pending["error"] = exc.code
+            layout.atomic_file(user / layout.INSTALL, layout.PHONE.name, r.canonical(saved))
+        raise
+    pending["result"] = ({"id": result["id"], "revision": result["revision"]}
+                         if op == "configure-resource" else None)
+    layout.atomic_file(user / layout.INSTALL, layout.PHONE.name, r.canonical(saved))
+    return pending
+
+
 def execute(user, req, view, payload):
     action, secret = req["method"], req.get("secret")
     home = view["home"]
@@ -161,6 +192,10 @@ def execute(user, req, view, payload):
             switch.finish(user, plan)
         else:
             r.require(view["authorized"] and view["slot"], "AUTH")
+            if action == "family":
+                return family.manage(user, view, req["data"])
+            if action == "binding":
+                return binding(user, view, req["data"])
             if action in SETTINGS or action == "request":
                 return run_host(user, view, action, req["data"])
             if action == "uninstall":
@@ -175,11 +210,12 @@ def execute(user, req, view, payload):
     return inspect(user, secret)
 
 
-def main():
+def single():
     os.umask(0o077)
     try:
         user = hostctl.user_directory()
         raw = sys.stdin.buffer.readline((6 << 20) + 1)
+        signal.alarm(0)
         r.require(raw.endswith(b"\n"), "INPUT")
         req = json.loads(raw)
         action, secret = req["method"], req.get("secret")
@@ -197,7 +233,7 @@ def main():
             result = inspect(user, None)
         else:
             with hostctl.management_lock(user):
-                probe = action == "inspect" or action == "request" or action in SETTINGS
+                probe = action in ("inspect", "request", "family", "binding") or action in SETTINGS
                 result = execute(user, req, inspect(user, secret, probe), payload)
         reply = {"status": "ok", "value": result}
     except Failure as exc:
@@ -206,3 +242,11 @@ def main():
         reply = {"status": "error", "code": str(exc) if isinstance(exc, r.Invalid) else "UNCONFIRMED"}
     sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
     sys.stdout.buffer.flush()
+    return reply["status"] == "ok" and action == "request" and req.get("more") is True
+
+
+def main():
+    # Reuse the pinned SSH channel for pages and chunks. No lock or
+    # authorization survives an individual operation.
+    while single():
+        signal.alarm(90)

@@ -128,12 +128,12 @@ internal class DeviceList(private val resident: AndroidResident, private val sco
 }
 
 @Composable
-internal fun rememberDevices(resident: AndroidResident): DeviceList {
+internal fun rememberDevices(resident: AndroidResident, load: Boolean = true): DeviceList {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val devices = remember(resident) { DeviceList(resident, scope, context) }
     devices.permission?.let { (host, answer) -> LocalDeviceAccess(host, answer) }
-    LaunchedEffect(devices) { devices.request("list") }
+    LaunchedEffect(devices, load) { if (load) devices.request("list") }
     return devices
 }
 

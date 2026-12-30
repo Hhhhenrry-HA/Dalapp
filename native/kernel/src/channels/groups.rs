@@ -235,6 +235,42 @@ fn read_posts(db: &Connection, mut rows: rusqlite::Rows<'_>) -> Result<Vec<Post>
 }
 
 impl Home {
+    /// Only published text on this roster. Mirrored posts never re-enter
+    /// the outbound feed; member notes and unapproved replies are private.
+    pub fn public_feed(
+        &self,
+        owner: &Credential,
+        group: &Group,
+        after: i64,
+    ) -> Result<Vec<serde_json::Value>> {
+        let state = self.state()?;
+        let db = &state.db;
+        Grant::owner(db, owner)?;
+        current(db, &self.id, group)?;
+        let mut stmt = db.prepare(
+            "SELECT id,author_name,body FROM ch_posts WHERE room=? AND revision=?
+             AND id>? AND profile=0 AND body<>'' AND coalesce(request,'') NOT LIKE 'bridge:%'
+             ORDER BY id LIMIT 8",
+        )?;
+        Ok(stmt.query_map(params![group.id,group.revision,after],|r|Ok(serde_json::json!({
+            "id":r.get::<_,i64>(0)?, "name":r.get::<_,Option<String>>(1)?, "body":r.get::<_,String>(2)?
+        })))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn post_receipt(&self, owner: &Credential, room: i64, request: &str) -> Result<i64> {
+        let state = self.state()?;
+        Grant::owner(&state.db, owner)?;
+        state
+            .db
+            .query_row(
+                "SELECT id FROM ch_posts WHERE room=? AND request=?",
+                params![room, request],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Missing)
+    }
+
     pub fn create_group(
         &self,
         owner: &Credential,

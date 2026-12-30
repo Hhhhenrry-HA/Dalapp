@@ -4,6 +4,11 @@
 
 ## 当前交接
 
+- **第四批：跨设备协作，候选云端交接。** 基于 `verify/linux-host-20261230` 的 `0369b8c`（[第二、三批联合云端已通过](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52751286885)）。接通[首页、VPS 管理和助手入口](MOBILE_UX.md#原页候选跨设备协作)，移除家庭访问落到未开放提示的分支；[边界](ARCHITECTURE.md#手机与-vps-跨设备协作)和[决定 #308](DECISIONS.md#308-手机与-linux-助手协作2026-12-30)。仅改切换后保留的界面和平台接入，无新包依赖，不维护待退役 Kotlin 业务。
+- **核对范围**：Rust 静态解析、Kotlin PSI、Python 语法、Android XML 与资源引用、差异和回执路径复核。按主人要求沿用[联合供包](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/verify.yml?query=branch%3Averify%2Flinux-host-20261230)的 `vps-candidate`，接单即交接；本地未构建、运行测试、实连 VPS 或使用真实模型。原七项代表旅程、依赖图、成品残留沿用先前证据。[第四批契约](../../native/mobile/EVIDENCE.md#跨设备协作待验)的真机和真实 VPS 联合验收另列；Windows、DSH、自有 Web 及正式切换均不在本轮范围。
+
+### 第三批云端交接
+
 - **第三批：手机管理 VPS，与第二批修复合批交接。** 在第二批 `2015614` 上接通[设备 → SSH 账号 → 管理 VPS](MOBILE_UX.md#原页候选手机管理-vps)，含双架构选包、服务管理及中断恢复、助手与资源、工作区、任务和日志、授权与撤销。[边界](ARCHITECTURE.md#手机管理-vps)与[决定 #307](DECISIONS.md#307-手机通过-ssh-管理-vps2026-12-30)。仅修改切换后保留的 Android 界面和系统绑定；移除原页候选拒绝 Linux 供包的限制，不维护待退役 Kotlin 业务。
 - **证据**：本机仅静态核对，无新依赖，不增加七项原入口落盘重开证据或编译、运行图与成品残留结论。按主人要求交给 [vps-candidate 云端联合供包](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/verify.yml?query=branch%3Averify%2Flinux-host-20261230)，接单即交接；[第三批契约](../../native/mobile/EVIDENCE.md#手机管理-vps-待验)中的真机、实际 VPS 与中断恢复另验。Windows、DSH 和跨设备协作未动。
 

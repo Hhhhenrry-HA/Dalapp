@@ -1,4 +1,10 @@
 # A5 JNI keep rules for libdalapp_mobile.so when release minification is enabled.
+-keepclassmembers class com.henry.dalapp.mobile.VpsVault {
+    byte[] memberKey();
+    byte[] modelSlot(byte[]);
+    java.io.InputStream open(java.lang.String);
+    boolean cancelled();
+}
 -keep class com.henry.dalapp.mobile.NativeBinding {
     native <methods>;
 }

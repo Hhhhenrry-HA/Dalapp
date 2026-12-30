@@ -34,6 +34,7 @@ internal fun Vps.assistants(after: String? = null) {
             val target = contact.obj("target")
             SectionCard(contact.string("name"), target.string("assistant").takeLast(8)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Action(R.string.peer_dialog) { dialog(true, contact) }
                     Action(R.string.vps_profile) { profile(contact) }
                     Action(R.string.vps_choose_model) { models(target) }
                     Action(R.string.vps_tools) { tools(target) }

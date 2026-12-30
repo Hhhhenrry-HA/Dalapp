@@ -1,0 +1,253 @@
+package com.henry.dalapp.ui.screens
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import com.henry.dalapp.R
+import com.henry.dalapp.mobile.*
+import com.henry.dalapp.ui.components.*
+import kotlinx.serialization.json.*
+
+import androidx.compose.foundation.text.selection.SelectionContainer
+
+internal fun submission(action: String, target: JsonObject? = null, id: Long? = null) = buildJsonObject {
+    put("action", action)
+    target?.let { put("target", it) }
+    if (action == "send_group") put("room", id)
+    if (action == "continue_work") putJsonObject("input") { put("id", id) }
+}
+
+internal suspend fun Vps.receipt(remote: Boolean, input: JsonObject, member: String? = null): JsonElement =
+    if (member != null) guest("receipt", member)
+    else peer("receipt") { put("remote", remote); put("input", input) }
+
+internal suspend fun Vps.sendAt(remote: Boolean, request: JsonObject, member: String? = null) {
+    val result = if (member == null) peer("submit") { put("remote", remote); put("input", request) }
+        else guest("send", member) { put("input", request) }
+    if ((result as? JsonObject)?.let { "pending" in it || "found" in it } == true) throw HomeFailure("RECEIPT")
+}
+
+@Composable
+internal fun Vps.Checked(receipt: JsonElement, remote: Boolean, input: JsonObject,
+    member: String? = null, content: @Composable () -> Unit) {
+    val request = (receipt as? JsonObject)?.text("pending").orEmpty()
+    if (request.isEmpty()) {
+        content()
+        return
+    }
+    SectionCard(stringResource(R.string.peer_pending), stringResource(R.string.peer_pending_tip)) {
+        Action(R.string.vps_recheck) { refresh() }
+        Action(R.string.peer_dismiss) {
+            confirm(R.string.peer_dismiss, R.string.peer_dismiss_tip, request.takeLast(8)) {
+                change {
+                    if (member != null) guest("dismiss", member) { put("request", request) }
+                    else peer("dismiss") {
+                        put("remote", remote); put("input", input); put("request", request)
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun Vps.dialog(remote: Boolean, contact: JsonObject, member: String? = null, after: JsonObject? = null) {
+    val target = contact.obj("target")
+    val key = submission("send", target)
+    open(R.string.peer_dialog, {
+        val seen = if (after == null) receipt(remote, key, member) else JsonNull
+        val page = if (member != null) guest("read", member) {
+            putJsonObject("input") { after?.let { put("after", it) } }
+        } else readAt(remote, "peer_dialog") {
+            put("target", target); after?.let { put("after", it) }
+        }
+        buildJsonObject { put("chat", page); put("receipt", seen) }
+    }) { result ->
+        val chat = result.jsonObject.obj("chat")
+        val name = contact.string("name")
+        if (after == null) Reconnect()
+        Text(contact.summary(), style = MaterialTheme.typography.titleMedium)
+        if (member == null) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Action(R.string.peer_work) { work(remote, contact) }
+                Action(R.string.peer_delegate) { composeAt(remote, contact, "", true) }
+            }
+        }
+
+        (chat["next"] as? JsonObject)?.let { older ->
+            Action(R.string.peer_older) { dialog(remote, contact, member, older) }
+        }
+        chat.rows("records").asReversed().forEach { record ->
+            SectionCard(stringResource(R.string.peer_you)) {
+                SelectionContainer { Text(record.string("question")) }
+                record.rows("additions").forEach { line ->
+                    if (line.text("fragment").isNotBlank()) Text(line.text("fragment"))
+                    Text(line.string("text"))
+                }
+            }
+            val answer = record.text("answer")
+            SectionCard(name) {
+                if (answer.isNotBlank()) SelectionContainer { Text(answer) }
+                else Text(stringResource(when (record.text("phase")) {
+                    "AwaitingApproval" -> R.string.peer_approval
+                    "Failed", "Stopped", "Rejected", "Interrupted", "Suspended", "Changed" -> R.string.peer_stopped
+                    "Unconfirmed" -> R.string.peer_receipt_issue
+                    else -> if (record.on("answered")) R.string.peer_parts else R.string.peer_wait
+                }))
+                if (member == null && record.on("answered")) {
+                    Handoff(remote, name, answer)
+                    if (record.on("files")) record.text("run").toLongOrNull()?.let { run ->
+                        Action(R.string.peer_output) { delivery(remote, target, run, JsonPrimitive("private")) }
+                    }
+                }
+            }
+        }
+        if (after == null && (member == null || chat.on("send"))) {
+            Checked(result.jsonObject.getValue("receipt"), remote, key, member) {
+                ComposeAt(remote, key, chat, "", member)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Vps.Handoff(remote: Boolean, name: String, text: String) {
+    if (text.isBlank()) return
+    Action(R.string.peer_forward) {
+        open(R.string.peer_forward, { people(!remote) }) { list ->
+            Text(stringResource(if (remote) R.string.peer_phone else R.string.peer_server))
+            if (list.jsonArray.isEmpty()) Text(stringResource(R.string.vps_empty))
+            list.jsonArray.map { it.jsonObject }.forEach { other ->
+                SectionCard(other.summary()) {
+                    val excerpt = stringResource(R.string.peer_excerpt, name, text)
+                    Action(R.string.peer_send) { composeAt(!remote, other, excerpt, false) }
+                    Action(R.string.peer_delegate) { composeAt(!remote, other, excerpt, true) }
+                }
+            }
+        }
+    }
+}
+
+private fun Vps.composeAt(remote: Boolean, contact: JsonObject, text: String, task: Boolean) {
+    val target = contact.obj("target")
+    val key = submission(if (task) "commission" else "send", target)
+    open(if (task) R.string.peer_delegate else R.string.peer_send, {
+        val seen = receipt(remote, key)
+        val chat = readAt(remote, "peer_dialog") { put("target", target) }
+        buildJsonObject { put("chat", chat); put("receipt", seen) }
+    }) { result ->
+        SectionCard(contact.summary(), stringResource(if (remote) R.string.peer_server else R.string.peer_phone)) {
+            val chat = result.jsonObject.obj("chat")
+            Checked(result.jsonObject.getValue("receipt"), remote, key) {
+                ComposeAt(remote, key, chat, text, null, true)
+            }
+            if (task) Action(R.string.peer_work) { work(remote, contact) }
+        }
+    }
+}
+
+@Composable
+private fun Vps.ComposeAt(remote: Boolean, key: JsonObject, page: JsonObject, initial: String,
+    member: String?, separate: Boolean = false) {
+    val task = key.string("action") == "commission"
+    var title by remember { mutableStateOf("") }
+    var text by remember { mutableStateOf(initial) }
+    if (!page.on("ready")) Text(stringResource(R.string.peer_model))
+    if (task) PlainField(stringResource(R.string.peer_subject), title) { title = it }
+    MultilineField(stringResource(R.string.peer_message), text) { text = it }
+    Action(if (task) R.string.peer_delegate else R.string.peer_send,
+        page.on("ready") && text.isNotBlank() && (!task || title.isNotBlank())) {
+        val request = buildJsonObject {
+            key.forEach { (k, v) -> put(k, v) }
+            put("selection", page.number("selection")); put("policy", page.number("policy"))
+            if (task) put("title", title.trim()) else put("history", page.number("history"))
+            put("text", text)
+        }
+        change(up = separate) {
+            sendAt(remote, request, member)
+            text = ""
+        }
+    }
+}
+
+internal fun Vps.work(remote: Boolean, contact: JsonObject, before: Long? = null) {
+    val target = contact.obj("target")
+    val key = submission("commission", target)
+    open(R.string.peer_work, {
+        val seen = receipt(remote, key)
+        val list = readAt(remote, "work_list") {
+            put("target", target); put("before", before); put("limit", 20)
+        }
+        buildJsonObject { put("entries", list); put("receipt", seen) }
+    }) { result ->
+        Text(contact.summary(), style = MaterialTheme.typography.titleMedium)
+        Checked(result.jsonObject.getValue("receipt"), remote, key) {
+            Action(R.string.peer_delegate) { composeAt(remote, contact, "", true) }
+        }
+        val tasks = result.jsonObject.rows("entries")
+        if (tasks.isEmpty()) Text(stringResource(R.string.vps_empty))
+        tasks.forEach { row ->
+            SectionCard(row.string("title"), stringResource(when {
+                row.on("approval") -> R.string.peer_approval
+                row.on("active") -> R.string.peer_active
+                else -> R.string.peer_record
+            })) {
+                Action(R.string.vps_open) { thread(remote, contact, row.number("id")) }
+            }
+        }
+        if (tasks.size == 20) Action(R.string.vps_next) { work(remote, contact, tasks.last().number("run")) }
+    }
+}
+
+private fun Vps.thread(remote: Boolean, contact: JsonObject, id: Long, before: Long? = null) {
+    val target = contact.obj("target")
+    val key = submission("continue_work", target, id)
+    open(R.string.peer_work, {
+        val seen = receipt(remote, key)
+        val page = readAt(remote, "work_page") {
+            put("target", target); put("id", id); put("before", before); put("limit", 6)
+        }
+        buildJsonObject { put("page", page); put("receipt", seen) }
+    }) { result ->
+        val data = result.jsonObject.obj("page")
+        val head = data.obj("work")
+        if (before == null) Reconnect()
+        Text(head.string("title"), style = MaterialTheme.typography.titleMedium)
+        data.text("next").toLongOrNull()?.let { next ->
+            Action(R.string.peer_older) { thread(remote, contact, id, next) }
+        }
+        data.rows("turns").asReversed().forEach { turn ->
+            turn.rows("lines").forEach { line ->
+                val message = line.obj("message")
+                val text = (message["Assistant"] as? JsonObject)?.text("text")
+                if ("User" in message) Text(message.string("User"), color = MaterialTheme.colorScheme.primary)
+                if (!text.isNullOrBlank()) {
+                    SelectionContainer { Text(text) }
+                    Handoff(remote, contact.string("name"), text)
+                }
+            }
+            turn.text("version").toLongOrNull()?.let { run ->
+                turn["audience"]?.takeIf { it is JsonObject }?.let { audience ->
+                    Action(R.string.peer_output) { delivery(remote, target, run, audience) }
+                }
+            }
+        }
+        if (head.on("active")) Text(stringResource(if (head.on("approval")) R.string.peer_approval else R.string.peer_active))
+        else if (before == null) Checked(result.jsonObject.getValue("receipt"), remote, key) {
+            var note by remember { mutableStateOf("") }
+            MultilineField(stringResource(R.string.peer_followup), note) { note = it }
+            Action(R.string.peer_continue, note.isNotBlank()) {
+                val request = buildJsonObject {
+                    put("action", "continue_work"); put("target", target)
+                    putJsonObject("input") {
+                        put("id", id); put("text", note); put("expected", data.number("latest"))
+                        put("selection", data.number("selection")); put("policy", data.number("policy"))
+                    }
+                }
+                change { sendAt(remote, request); note = "" }
+            }
+        }
+    }
+}

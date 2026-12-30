@@ -436,3 +436,12 @@ Windows 桌面工程（Tauri）→ 薄壳 + 独立宿主 → 按用户安装的 
 - **分发**：[按用户安装和登录自启](DECISIONS.md#212-windows-分发和登录启动2026-12-26)。运行环境与客户端跟随程序，不在用户数据目录安装。[桌面入口](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/Desktop.kt)通过 [WindowsLocalHost](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsLocalHost.kt) 核验管道并连接，不打开宿主数据库。
 - **手机接入**：[HostFleet](../../core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt) 分开连接方式与宿主操作。VPS 使用现有 SSH 桥，Windows 使用[局域网 TLS 连接](../../core/environment/src/main/kotlin/com/henry/dalapp/env/DalappLanHost.kt)；两者传递同一套 `HostWire` 请求和回复，复用宿主认证、配置同步和助手分派。[首次登记](../../server/src/main/kotlin/com/henry/dalapp/server/ServerSharing.kt)由传输来源决定准入；登记顺序和信任边界见[决策 #213](DECISIONS.md#213-局域网登记与本机配对页2026-12-26)。
 - **桌面窗口**：[消息页](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/Messages.kt)使用 Kotlin/JVM 与 Swing，按[自有配对](#设备通信2026-12-22)或[受邀使用端授权](#使用端授权)和原助手编号持有[当前窗口的对话](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/Conversation.kt)。手机和桌面共用 `:core:host` 的[分页与游标](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostedChatPages.kt)、[待定操作核对](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostedActionReconciliation.kt)及 `:core:environment` 的[文件变更预览](../../core/environment/src/main/kotlin/com/henry/dalapp/env/FileApprovalPreview.kt)。[文件传输](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/DesktopFiles.kt)沿用宿主附件与取件协议，下载核对完整摘要后才交给[只读预览](../../desktop/src/main/kotlin/com/henry/dalapp/desktop/DesktopPreview.kt)。窗口状态、身份和交付边界见[决策 #214](DECISIONS.md#214-桌面私聊沿用宿主回执2026-12-26)。
+
+## 手机与 VPS 跨设备协作
+
+[第四批决策](DECISIONS.md#308-手机与-linux-助手协作2026-12-30)适用于隔离候选。
+
+- [手机协调器](../../native/mobile/src/devices/peers.rs)只从原设备设置入口接收操作。同一通道可连续翻页、取块，每一笔重新取得管理锁核对服务身份、代次和程序槽。读操作有限退避，发送先记请求号，写结果不明先查原回执。服务更新保留最后一笔回执，执行中断且没有结果时须核对管理页。
+- [成员入口](../../native/distribution/family.py)使用 OpenSSH 标准受限公钥和固定命令，要求当前普通用户的私有 .ssh 目录及标准 authorized_keys。仅重组当前助手的原私聊文字、受限发送和回执查询，不接受外部管理指令。管理时只增删自身生成的完整行，保留其他记录。
+- [原工作通道](../../native/kernel/src/channels/background.rs)和[群聊](../../native/kernel/src/channels/groups.rs)是唯一历史。管理手机在线打开已关联群时双向补齐；新成员或资料版本需要重新确认，不转发工作笔记、私聊或附件。[文件接收](../../native/resident/src/transfer.rs)复用原目录、权限代次及文件版本校验。
+- [同步](../../native/mobile/src/devices/peers/sync.rs)按配对和路径比较内容，逐项保留冲突；资料、压缩设置、已启用技能与[明确选定的服务](../../native/mobile/src/devices/peers/bindings.rs)从手机发布，具体助手选模仍在执行端。管理手机不在线时，已接手任务在原宿主继续执行，不进行跨端搬运。

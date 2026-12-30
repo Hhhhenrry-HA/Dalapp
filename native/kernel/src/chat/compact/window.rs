@@ -203,12 +203,24 @@ impl Staged {
 
 /// Start from the tail, crossing the retention target by at most one whole
 /// record. Further passes consume only the earliest still-unfolded records.
-fn archive_count(costs: &[usize], keep: usize, excess: usize, first: bool) -> usize {
+fn archive_count(
+    costs: &[usize],
+    keep: usize,
+    excess: usize,
+    overflow: usize,
+    first: bool,
+) -> usize {
     if first {
         let mut kept = 0;
         for (i, cost) in costs.iter().enumerate().rev() {
             if kept >= keep {
-                return i + 1;
+                // Keeping a single large result can exceed the entire input
+                // limit. Don't buy a summary of just the tiny receipt before
+                // it when even removing that prefix would not free enough.
+                if costs[..=i].iter().sum::<usize>() > overflow {
+                    return i + 1;
+                }
+                break;
             }
             kept += cost;
         }
@@ -501,7 +513,13 @@ impl Window {
                     self.spans.len()
                 }
             } else {
-                archive_count(&sizes, keep, bytes.saturating_sub(target), first)
+                archive_count(
+                    &sizes,
+                    keep,
+                    bytes.saturating_sub(target),
+                    bytes.saturating_sub(model.input_bytes()),
+                    first,
+                )
             };
             if count == 0 {
                 break;

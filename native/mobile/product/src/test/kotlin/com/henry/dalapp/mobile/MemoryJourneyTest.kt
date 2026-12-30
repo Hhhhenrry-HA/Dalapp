@@ -43,6 +43,11 @@ internal class TopicJourneyTest : LibraryJourney() {
         val first = "只在旧话题出现的蓝色纸鹤"
         val second = "改谈红色风筝"
         val note = "常用纸张"
+        val answers = mapOf(first to "纸鹤已记录", second to "风筝已记录")
+        respond = { upload ->
+            val turn = Json.parseToJsonElement(upload.body).jsonObject.getValue("messages").jsonArray.last().jsonObject
+            frame(buildJsonObject { put("content", answers.getValue(turn.string("content"))) }, "stop")
+        }
         val owner = home(true).use { h ->
             val resident = AndroidResident { h }
             val models = AssistantModels(resident, UiMessages())
@@ -57,10 +62,12 @@ internal class TopicJourneyTest : LibraryJourney() {
             screen(resident) {
                 button(name)
                 val prefix = getString(R.string.context_usage_percent).substringBefore('%')
-                for (question in listOf(first, second)) {
+                for ((question, answer) in answers) {
                     type(question)
                     icon(getString(R.string.composer_send))
-                    await { runBlocking { resident.chat.page(id).turns.firstOrNull()?.let {
+                    // The journal commits before the screen observes the new
+                    // history stamp. Opening the old sheet would invalidate confirmation.
+                    await { has(answer) && runBlocking { resident.chat.page(id).turns.firstOrNull()?.let {
                         it.phase == "Answered" && it.lines.first().content == question
                     } == true } }
                     click { config -> config.getOrNull(SemanticsProperties.ContentDescription)?.any {
@@ -136,7 +143,7 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
         val groupNote = "会议选了三号"
         val evidence = "报告依据".repeat(6000)
         val reader = ProviderModel(modelId = "reader", contextLength = 65536, maxOutputTokens = 1024, supportsReasoning = false)
-        val writer = reader.copy(id = "note", modelId = "note-model", supportsTools = false)
+        val writer = reader.copy(id = "note", modelId = "note-model", displayName = "资料整理", supportsTools = false)
         val choice = CompressionPreference(autoCompactPercent = 0, compactionPresetId = writer.id)
         lateinit var prior: WorkPage
         fun reply(text: String) = frame(buildJsonObject { put("content", text) }, "stop")
@@ -213,7 +220,7 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
                 icon(getString(R.string.composer_send))
                 await { has("已保留要求") }
                 prior = runBlocking { resident.chat.work(id, resident.chat.works(id).single().id) }
-                compact(writer.modelId, false)
+                compact(writer.effectiveDisplayName(), false)
                 await { runBlocking { resident.chat.work(id, prior.work.id).checkpoint?.string("text") == workNote } }
             }
             screen(resident) {
@@ -226,7 +233,7 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
                 type(last)
                 icon(getString(R.string.composer_send))
                 await { has(last) }
-                compact(writer.modelId, true)
+                compact(writer.effectiveDisplayName(), true)
                 button(getString(R.string.group_context_summary))
                 await { has(groupNote) }
             }

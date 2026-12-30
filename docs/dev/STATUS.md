@@ -4,7 +4,7 @@
 
 ## 当前交接
 
-- **交付分开核对**：`main` 的 `9d44bef` [正式测试通过并进入签名构建](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52692808209)。后续修复在 `verify/android-candidate-20261230`，见[云端合批证据](../../native/mobile/EVIDENCE.md#云端合批离线验证)。内核、桌面 JNI 和四架构打包通过，已按真实界面与请求修正原页离线样本，待完整候选复测及成品核查。
+- **交付分开核对**：`main` 的 `9d44bef` [正式测试通过并进入签名构建](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52692808209)。后续修复在 `verify/android-candidate-20261230`，见[云端合批证据](../../native/mobile/EVIDENCE.md#云端合批离线验证)。待复测[超限回执的压缩范围](DECISIONS.md#302-超出输入上限的大块回执2026-12-30)、群成员摘要和连续开启新话题，并核对完整成品。
 
 - **本轮交付**：主人授权全部提交、云端发布、构建与离线测试、修复。按 [v0.0.37](../releases/v0.0.37.md) 交付现用版本，同一提交另跑[隔离候选合批验证](DECISIONS.md#300-候选合批离线测试2026-12-30)。以前各批的“仅静态核对”“待授权”描述的是施工时状态；本轮结果以对应提交的云端报告为准。真机、外部服务与真实数据迁移另计。
 

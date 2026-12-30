@@ -1,5 +1,14 @@
 # P3 Android 离线平台证据 · 2026-12-29
 
+## 云端合批离线验证
+
+2026-12-30，GitHub 托管 Windows，选择[候选合批目标](../../docs/dev/DECISIONS.md#300-候选合批离线测试2026-12-30)。以下均为独立测试目录，模型和外部服务使用本地样本；实际手机、真实连接、长期负载另验。
+
+- [首轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52692825321)及[第二轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52693542411)定位数据库整数类型、并行工具引用、手机网络共享对象及分流规则指纹编码问题。[第三轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52694439154)四架构 Rust 库通过检查，编译与运行图均仅应用和设计系统；系统入口资源类和设备单选回调报错，未产出通过检查的 APK。
+- [首次离线复测](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52696659663)通过空头像目录清理、命令禁止输入不启动子进程、委托续问只通知新轮次。审批用例取错历史问题，已改按最近一次提问核对；主聊短回执误触发摘要，按[决定 #301](../../docs/dev/DECISIONS.md#301-私聊本轮短回执保留原文2026-12-30)处理。
+- [`ab631de` 离线复测](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52697864600)通过 Rust 工作区及 JVM 连接层。主聊原样收件、分身多段摘要每段保留交办和所选模型；未发送和已执行但输出超限分别向助手回传，重开核对底层动作仍失败。SSH 丢回执只续读原命令、撤权即停；中断、输入、审批、备份篡改和恢复检查通过。未单独执行大型私聊压力项，两个子进程入口仅由父用例拉起。
+- [`0add49b` 安卓构建](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52697037300)完成页面编译，DEX 转换在设备 MCP 操作框的 `return@key` 失败。改为按所选动作显示对话框；云端使用 Gradle 的 `--continue` 保留独立任务的失败证据，任一失败仍阻止候选包上传。
+
 ## 原入口与共享内核
 
 2026-12-29，本机临时家、Windows x64 桌面 JNI、Robolectric API 35。用[原页面旅程](product/src/test/kotlin/com/henry/dalapp/mobile/AndroidJourneyTest.kt)驱动生产入口 `Dalapp`，OkHttp 在联网前提供样本字节。只记录主机覆盖的路径。构建图由 [checkProductGraph](product/build.gradle.kts) 检查，编译、运行均只出现应用自身和设计系统。

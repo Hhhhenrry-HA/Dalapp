@@ -71,8 +71,8 @@ internal fun DeviceServices(devices: DeviceList, inbox: Inbox, update: (JsonObje
                         }
                     }
                 }
-                val active = dialog ?: return@key
-                AlertDialog(onDismissRequest = { dialog = null },
+                val active = dialog
+                if (active != null) AlertDialog(onDismissRequest = { dialog = null },
                     title = { Text(stringResource(active.title)) },
                     text = {
                         DalappDialogBody {

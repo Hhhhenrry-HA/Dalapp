@@ -148,6 +148,22 @@ def verify_recovery(ctl, user, unit, assistant, memory, project, version, exchan
         }))
 
 
+def refuse_legacy_home(user, ctl, source, pin, unit):
+    # Fixed location of the historical user service. Exclusive creation in
+    # the disposable account: never read or remove an existing directory.
+    original = hostctl.ensure(user, Path(".local/share")) / "dalapp-server"
+    original.mkdir(mode=0o700)
+    marker = original / "fixture"
+    contents = secrets.token_bytes(32)
+    layout.exclusive(marker, contents)
+    ctl("install", source, pin, "--init", error="OLD_WRITER")
+    r.require(not os.path.lexists(user / layout.INSTALL) and not os.path.lexists(unit)
+              and private_file(marker, len(contents), 0o600) == contents, "LEGACY_DATA_CHANGED")
+    marker.unlink()
+    original.rmdir()
+    print("legacy-home=refused original=unchanged candidate=absent")
+
+
 def accept(apk, pin, report, joint):
     user = runner()
     r.verify_assets(apk, pin)
@@ -156,6 +172,8 @@ def accept(apk, pin, report, joint):
     unit = user / layout.UNIT_DIR / layout.UNIT
     arch = native_arch()
     evidence = {"arch": arch, "manifest": pin}
+    if joint:
+        refuse_legacy_home(user, ctl, source, pin, unit)
     try:
         setup = ctl("install", source, pin, "--init")
         home = setup["home"]

@@ -131,10 +131,22 @@ def accept():
     account = Path(os.environ["LOCALAPPDATA"])
     program = account / "Programs/Dalapp Desktop/dalapp-host.exe"
     root = account / "Dalapp/Native/resident"
-    require(not os.path.lexists(program.parent) and not os.path.lexists(root.parent), "nonempty account")
+    require(not os.path.lexists(program.parent) and not os.path.lexists(root.parent.parent), "nonempty account")
+    legacy = account / "Dalapp/data"
+    legacy.mkdir(parents=True)
+    original = legacy / "fixture"
+    token = os.urandom(32)
+    with original.open("xb") as marker:
+        marker.write(token)
+
+    def original_untouched():
+        require(list(legacy.iterdir()) == [original] and original.read_bytes() == token,
+                "legacy data changed")
+
     root.parent.mkdir(parents=True)
     installed(msi, True)
     try:
+        original_untouched()
         actual = sorted((p.relative_to(program.parent).as_posix().casefold(), p.stat().st_size)
                         for p in program.parent.rglob("*") if p.is_file())
         require(expected == actual, "installed files differ from the package")
@@ -159,20 +171,25 @@ def accept():
         running(program, root, identity)
     finally:
         installed(msi, False)
+    original_untouched()
     require(not program.exists() and root.is_dir(), "uninstall lost data or left the executable")
     installed(msi, True)
     try:
+        original_untouched()
         require(host(program, "check-home", root) == identity, "home changed after reinstall")
         check_export(program, root, sample, home)
         subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File",
                         Path(__file__).with_name("verify_window.ps1"), "-ExpectedHome", home],
                        timeout=300, check=True)
         require(host(program, "check-home", root) == identity, "desktop did not release the restored home")
+        original_untouched()
         check_export(program, root, sample, home)
     finally:
         installed(msi, False)
+    original_untouched()
 
     report = {"commit": sample["commit"], "linux_manifest": sample["manifest"],
+              "legacy_marker_intact": True,
               "frontend": info["frontend"], "protocol": info["protocol"], "images": images,
               "archive_sha256": digest(packet), "inspection": os.environ["GITHUB_SHA"],
               "windows_reinstall": True, "desktop_hide_and_reopen": True, "apk": phone["apk"],

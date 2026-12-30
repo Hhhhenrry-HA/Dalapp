@@ -481,6 +481,16 @@ impl Window {
                 exhausted = true;
                 break;
             }
+            // The fixed prompt and tool catalogue alone can exceed the trigger.
+            // With no older turns left, let the model see this turn's small
+            // receipts verbatim instead of buying a summary of its own handoff.
+            if !active.scoped
+                && self.spans.is_empty()
+                && bytes <= model.input_bytes()
+                && sizes.iter().sum::<usize>() <= keep
+            {
+                break;
+            }
             if !first && bytes <= target {
                 break;
             }

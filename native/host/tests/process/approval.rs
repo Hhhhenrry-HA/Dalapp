@@ -81,7 +81,7 @@ fn only_the_registered_project_and_empty_arguments_can_run_after_approval() -> R
         let (delta,finish)=if last["role"]=="tool" {
             let result:Value=serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
             let question = request["messages"].as_array().unwrap().iter()
-                .find(|m| m["role"] == "user").unwrap();
+                .rfind(|m| m["role"] == "user").unwrap();
             match question["content"].as_str().unwrap() {
                 "other" | "args" =>
                     assert_eq!(result,json!({"ok":false,"error":"tool_not_sent","sent":false})),

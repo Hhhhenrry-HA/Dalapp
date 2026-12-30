@@ -18,6 +18,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.henry.dalapp.*
+import com.henry.dalapp.R
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.screens.InboxRow
 import kotlinx.coroutines.*

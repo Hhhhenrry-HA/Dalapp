@@ -150,7 +150,7 @@ internal fun LocalDeviceAccess(host: String, answer: CompletableDeferred<Boolean
 
 @Composable
 private fun Choice(label: String, selected: Boolean, enabled: Boolean, choose: () -> Unit) {
-    Row(Modifier.fillMaxWidth().selectable(selected, enabled, Role.RadioButton, choose).padding(vertical = 10.dp),
+    Row(Modifier.fillMaxWidth().selectable(selected, enabled, Role.RadioButton, onClick = choose).padding(vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
         RadioButton(selected, null, enabled = enabled)
         Text(label, style = MaterialTheme.typography.bodyMedium)

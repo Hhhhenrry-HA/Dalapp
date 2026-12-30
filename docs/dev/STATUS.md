@@ -4,6 +4,8 @@
 
 ## 当前交接
 
+- **四架构和原页编译**：[第三轮候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52694439154)的四种架构均通过 Rust 库检查，编译图和运行图的受限项目均为 0。Kotlin 编译暴露系统入口的资源类歧义和设备工具单选回调参数错误，现已修正。该轮没有可交付 APK；[独立离线复测](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52696659663)与下一轮合批分开核对。
+
 - **候选复测**：[第二轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52693542411)继续修复移动端共享代理和规则校验编码。[第三轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52694439154)已过桌面 JNI，Rust 用例发现空头像目录清理遗漏、命令失败回传与委托续问通知仍按旧约定核对、分身交付等待超时。修复后按新工作回执和持久化动作分别检查，先单独复测离线任务；分段验证不替代同一提交的合批结果。
 
 - **云端合批修复**：`main` 的 `9d44bef` [正式测试通过并进入签名构建](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52692808209)。同一提交的[候选首轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52692825321)在内核编译报错。修正数据库大小和偏移类型、并行工具读取引用、历史版本变量与授权参数类型，后续只在 `verify/android-candidate-20261230` 跑候选验证，不重复发布现用应用。

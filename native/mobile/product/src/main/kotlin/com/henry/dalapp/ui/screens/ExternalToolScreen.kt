@@ -58,6 +58,7 @@ private class ToolForm(
     var limit by mutableStateOf(config.textFor("max_results"))
     var fields by mutableStateOf((profile ?: config).mapValues { it.value.jsonPrimitive.contentOrNull.orEmpty() })
     var prompt by mutableStateOf("")
+    val preview = PreviewAction()
     val headers = mutableStateListOf<HeaderDraft>().apply {
         row?.get("header_names")?.jsonArray?.forEach { add(HeaderDraft(it.jsonPrimitive.content, saved = true)) }
     }
@@ -122,13 +123,12 @@ internal fun JsonObject.toolStatus(): String = when (string("status")) {
     else -> stringResource(R.string.ext_error)
 }
 
-private fun Exception.toolIssue() = when (bindingCode()) {
+private fun Exception.toolIssue(image: Boolean = false) = when (bindingCode()) {
     "invalid" -> R.string.ext_invalid
     "stale" -> R.string.network_edit_stale
     "denied" -> R.string.ext_key_change
     "unavailable" -> R.string.ext_unavailable
-    "unconfirmed" -> R.string.ext_check
-    else -> R.string.ext_error
+    else -> if (image) R.string.ext_check else R.string.ext_error
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -147,7 +147,7 @@ internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: I
     var removing by remember { mutableStateOf<JsonObject?>(null) }
     var issue by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
-    var waiting by remember { mutableStateOf(false) }
+    val waiting = form?.preview?.busy == true
     val scope = rememberCoroutineScope()
     val selected = channels?.textFor("selected").orEmpty()
     suspend fun refresh(keepDraft: Boolean = false) {
@@ -163,7 +163,7 @@ internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: I
         }
     }
     fun write(exit: Boolean = false, keepDraft: Boolean = false, change: PhoneHome.() -> Unit) {
-        if (busy || waiting) return
+        if (busy || form?.preview?.busy == true) return
         busy = true
         issue = 0
         scope.launch {
@@ -209,14 +209,13 @@ internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: I
     fun leave() {
         if (busy) return
         if (form == null) back()
-        else if (isMcp) { issue = 0; form = null; waiting = false }
-        else if (!waiting) select(selected, exit = true)
+        else if (isMcp) { issue = 0; form = null }
+        else if (form?.preview?.busy != true) select(selected, exit = true)
     }
     val devices = if (isMcp) rememberDevices(resident) else null
     if (devices != null && install != null) InstallDeviceMcp(devices, install!!, { install = null }) {
         install = null
         form = null
-        waiting = false
         issue = 0
     }
     BackHandler(form != null || busy) { leave() }
@@ -227,7 +226,7 @@ internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: I
             }
             if (issue != 0) Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(issue), Modifier.weight(1f).padding(16.dp), color = MaterialTheme.colorScheme.error)
-                if (!isMcp && form != null) TextButton(onClick = back, enabled = !busy) {
+                if (!isMcp && form != null) TextButton(onClick = back, enabled = !busy && !waiting) {
                     Text(stringResource(R.string.ext_discard))
                 }
             }
@@ -266,7 +265,7 @@ internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: I
                         }
                     }
                     if (current != null) key(current) {
-                        ToolEditor(resident, kind, current, inbox, busy, waiting, { waiting = it },
+                        ToolEditor(resident, kind, current, inbox, busy,
                             save = { save(current) }, remove = { removing = current.item }, install = { install = it })
                     }
                 }
@@ -336,8 +335,9 @@ internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: I
 @Composable
 private fun ToolEditor(
     resident: AndroidResident, kind: String, form: ToolForm, inbox: Inbox,
-    busy: Boolean, waiting: Boolean, setWaiting: (Boolean) -> Unit, save: () -> Unit, remove: () -> Unit, install: (JsonObject) -> Unit,
+    busy: Boolean, save: () -> Unit, remove: () -> Unit, install: (JsonObject) -> Unit,
 ) {
+    val waiting = form.preview.busy
     val provider = if (kind == "mcp") kind else form.row!!.string("provider")
     SectionCard(stringResource(provider.providerLabel)) {
         val controls = if (form.profile != null) drawingControls(resident, form.fields, form.endpoint) else null
@@ -383,7 +383,7 @@ private fun ToolEditor(
         }
     }
     if (kind != "web") {
-        PreviewTool(resident, form, kind, inbox, waiting || busy, setWaiting)
+        PreviewTool(resident, form, kind, inbox, waiting || busy)
     }
     SectionCard(stringResource(R.string.ext_grant), stringResource(R.string.ext_notice)) {
         inbox.friends.forEach { friend ->
@@ -495,7 +495,7 @@ private fun McpFields(resident: AndroidResident, form: ToolForm, install: (JsonO
 
 @Composable
 private fun PreviewTool(
-    resident: AndroidResident, form: ToolForm, kind: String, inbox: Inbox, busy: Boolean, setBusy: (Boolean) -> Unit
+    resident: AndroidResident, form: ToolForm, kind: String, inbox: Inbox, busy: Boolean
 ) {
     val scope = rememberCoroutineScope()
     val image = kind == "image"
@@ -518,27 +518,30 @@ private fun PreviewTool(
     SectionCard(label, if (image) stringResource(R.string.ext_paid) else null) {
         if (image) PlainField(stringResource(R.string.ext_text), form.prompt) { form.prompt = it }
         OutlinedButton(enabled = !busy && (!image || form.prompt.isNotBlank()), onClick = {
-            setBusy(true)
-            issue = 0
-            tools = null
             val body = form.body(kind)
             val draft = buildJsonObject {
                 body.forEach { (k,v) -> put(k,v) }
                 put("prompt", form.prompt)
             }
-            scope.launch {
+            form.preview.start(scope) {
+                issue = 0
+                tools = null
                 try {
                     if (image) drawings = resident.trial(draft, cache)
                     else {
                         val reply = resident.previewTool(draft)
                         if (body == form.body(kind)) tools = reply.json().jsonArray
                     }
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { if (image || body == form.body(kind)) issue = e.toolIssue() }
-                finally { setBusy(false) }
+                } catch (e: CancellationException) {
+                    if (image) issue = R.string.friend_trial_stopped
+                    throw e
+                } catch (e: Exception) { if (image || body == form.body(kind)) issue = e.toolIssue(image) }
             }
         }) { Text(label) }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (image && form.preview.busy) TextButton(onClick = { form.preview.stop() }) {
+            Text(stringResource(R.string.friend_trial_stop))
+        }
         if (issue != 0) Text(stringResource(issue), color = MaterialTheme.colorScheme.error)
         for (drawing in drawings) {
             val targets = inbox.friends.associate { friend ->

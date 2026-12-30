@@ -1614,6 +1614,67 @@ fn phone_reply_rechecks_settings_and_keeps_the_editor_draft() -> Result<()> {
     s.close()
 }
 
+// A revoked or locked phone must not dispatch a paid request. Only its owner
+// can recover the original input once, even after discarding or reopening.
+#[test]
+fn retained_phone_reply_cannot_later_send_or_overwrite_another_chat() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let calls = Arc::default();
+    let (s, key) = start(dir.path(), &calls)?;
+    let target = choose(&s);
+    let other = ok(&s, json!({"action":"create","name":"小白"}));
+    let address = &target["assistant"];
+    let controls = |enabled: bool| {
+        let seen = ok(&s, json!({"action":"phone_controls"}));
+        let next = json!({"alerts":true,"inline_reply":enabled,"assistant":false,"share":[]});
+        ok(&s, json!({"action":"phone_controls","edit":[seen,next]}));
+    };
+    let card = |request: &str| {
+        let run = admitted(&s, &send_live(&s, &target, request, "hello"));
+        status(&s, &target, run, "Answered");
+        let signals = ok(&s, json!({"action":"phone_signals","foreground":false}));
+        let notice = &signals["cards"][0]["reply"];
+        assert_eq!(notice["run"], run);
+        ok(
+            &s,
+            json!({"action":"acknowledge_notices","foreground":false,"handled":signals["pending"]}),
+        );
+        notice.clone()
+    };
+    let keep = |notice: &Value| json!({"action":"keep_phone_reply","notice":notice,"text":"draft"});
+    let read = json!({"action":"reply_draft","address":address});
+    controls(true);
+    let first = card("first");
+    let send = json!({"action":"phone_reply","notice":first,"text":"draft"});
+    let mut wrong = first.clone();
+    wrong["kind"]["Answer"]["target"] = other.clone();
+    assert_eq!(ok(&s, keep(&wrong)), false);
+    controls(false);
+    assert_eq!(ok(&s, keep(&first)), true);
+    controls(true);
+    assert_eq!(call(&s, send.clone())["error"], "stale");
+    let discard =
+        json!({"action":"reply_draft","address":address,"run":first["run"],"accept":false});
+    ok(&s, discard);
+    assert_eq!(call(&s, send)["error"], "stale");
+    assert_eq!(ok(&s, keep(&first)), false);
+    assert!(ok(&s, read.clone()).is_null());
+    let second = card("second");
+    assert_eq!(ok(&s, keep(&second)), true);
+    assert_eq!(ok(&s, read.clone())["run"], second["run"]);
+    s.close()?;
+    let owner = Credential::restore(key);
+    let reopened = Resident::start(
+        Home::open(&dir.path().join("home"), &owner)?,
+        owner,
+        Ports::default(),
+    )?;
+    assert!(ok(&reopened, read).is_null());
+    assert_eq!(ok(&reopened, keep(&second)), false);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    reopened.close()
+}
+
 #[test]
 fn only_the_posted_private_card_can_reply_once_to_its_unchanged_conversation() -> Result<()> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;

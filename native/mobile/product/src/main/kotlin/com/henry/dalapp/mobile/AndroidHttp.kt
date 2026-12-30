@@ -30,8 +30,8 @@ internal class AndroidHttp(
         .build(),
     private val context: Context? = null,
 ) : HttpChannel {
-    // JNI entry point: the caller supplies the pinned destination and fixed command.
-    fun ssh(): AndroidSsh = AndroidSsh(context)
+    // JNI entry point. Rust selects the pinned destination and channel type.
+    fun ssh(): AndroidSsh = JschChannel(context)
 
     private val client = base.newBuilder()
         .retryOnConnectionFailure(false)

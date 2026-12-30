@@ -14,11 +14,18 @@ import java.security.MessageDigest
 import java.util.Base64
 import kotlinx.serialization.json.*
 
-/** One SSH exec channel. No shell arguments or saved credentials are assembled here. */
-internal class AndroidSsh(private val context: Context?) : Closeable {
+/** One channel per connection. A null program requests the owner's interactive PTY. */
+internal interface AndroidSsh : Closeable {
+    fun prepare(settings: ByteArray): Boolean
+    fun connect(settings: ByteArray, command: ByteArray?): ByteArray
+    fun write(frame: ByteArray)
+    fun poll(): ByteArray?
+}
+
+internal class JschChannel(private val context: Context?) : AndroidSsh {
     private val client = JSch()
     private var session: Session? = null
-    private var channel: ChannelExec? = null
+    private var channel: Channel? = null
     private var directSocket: Socket? = null
     private var gatewayProxy: com.jcraft.jsch.Proxy? = null
     private var lease: AndroidProxy.Lease? = null
@@ -43,17 +50,17 @@ internal class AndroidSsh(private val context: Context?) : Closeable {
         throw java.net.SocketTimeoutException()
     }
 
-    private fun Session.route(route: JsonObject, destinationPort: Int) {
+    private fun Session.route(route: JsonObject?, destination: String, destinationPort: Int) {
         fun proxy(value: com.jcraft.jsch.Proxy) {
             gatewayProxy = value
             setProxy(value)
         }
-        when (route.string("mode")) {
+        when (val mode = route?.string("mode")) {
             "http", "socks" -> {
-                val server = route.getValue("config").jsonObject
+                val server = checkNotNull(route).getValue("config").jsonObject
                 val address = server.string("server")
                 val port = server.getValue("port").jsonPrimitive.int
-                if (route.string("mode") == "socks") proxy(ProxySOCKS5(address, port))
+                if (mode == "socks") proxy(ProxySOCKS5(address, port))
                 else proxy(ProxyHTTP(address, port).apply {
                     if ("username" in server || "password" in server) setUserPasswd(
                         server["username"]?.jsonPrimitive?.contentOrNull.orEmpty(),
@@ -62,13 +69,18 @@ internal class AndroidSsh(private val context: Context?) : Closeable {
                 })
             }
             "core" -> {
-                val gateway = AndroidProxy.acquire(checkNotNull(context), route) { false }
+                val gateway = AndroidProxy.acquire(checkNotNull(context), checkNotNull(route)) {
+                    Thread.currentThread().isInterrupted
+                }
                 lease = gateway
                 proxy(ProxyHTTP(gateway.address.hostString, gateway.address.port).apply {
                     setUserPasswd("app", gateway.password)
                 })
             }
-            "direct" -> route["addresses"]?.jsonArray?.let { pins ->
+            null, "direct" -> {
+                // Own the underlying socket even for a plain host or a literal IP.
+                // A blocked channel write cannot be cancelled by disconnecting SSH first.
+                val pins = route?.get("addresses")?.jsonArray ?: JsonArray(listOf(JsonPrimitive(destination)))
                 val connected = connectPinned(pins, destinationPort)
                 directSocket = connected
                 setSocketFactory(object : SocketFactory {
@@ -83,21 +95,23 @@ internal class AndroidSsh(private val context: Context?) : Closeable {
 
     // Only prepare the approved transport. Account credentials arrive after
     // Rust rechecks cancellation and the active route.
-    fun prepare(settings: ByteArray): Boolean {
+    override fun prepare(settings: ByteArray): Boolean {
         val options = try { settings.json().jsonObject } finally { settings.fill(0) }
         val account = options.getValue("account").jsonObject
         val port = account.getValue("port").jsonPrimitive.int
-        val link = client.getSession(account.string("user"), account.string("host").removeSurrounding("[", "]"), port)
+        val host = account.string("host").removeSurrounding("[", "]")
+        val link = client.getSession(account.string("user"), host, port)
         session = link
         return try {
-            (options["route"] as? JsonObject)?.let { link.route(it, port) }
-            true
+            if (Thread.currentThread().isInterrupted) return false
+            link.route(options["route"] as? JsonObject, host, port)
+            !Thread.currentThread().isInterrupted
         } catch (_: IOException) {
             false
         }
     }
 
-    fun connect(settings: ByteArray, command: ByteArray): ByteArray {
+    override fun connect(settings: ByteArray, command: ByteArray?): ByteArray {
         val account = try { settings.json().jsonObject } finally { settings.fill(0) }
         val expected = account.string("pin")
         var observed: String? = null
@@ -131,6 +145,7 @@ internal class AndroidSsh(private val context: Context?) : Closeable {
                 }
             } finally { password.fill(0); key.fill(0) }
         }
+        if (Thread.currentThread().isInterrupted) return status("connection")
         try { link.connect(15000) }
         catch (failure: JSchException) {
             return status(when {
@@ -142,16 +157,22 @@ internal class AndroidSsh(private val context: Context?) : Closeable {
             })
         }
         check(expected.isNotEmpty() && expected == observed)
-        val exec = link.openChannel("exec") as ChannelExec
-        channel = exec
-        exec.setCommand(command)
-        input = exec.inputStream
-        output = exec.outputStream
-        exec.connect(15000)
+        if (Thread.currentThread().isInterrupted) return status("connection")
+        val stream: Channel = if (command == null) {
+            (link.openChannel("shell") as ChannelShell).apply {
+                setPtyType("xterm-256color")
+                setPtySize(80, 24, 0, 0)
+            }
+        } else (link.openChannel("exec") as ChannelExec).apply { setCommand(command) }
+        channel = stream
+        input = stream.inputStream
+        output = stream.outputStream
+        try { stream.connect(15000) }
+        catch (_: JSchException) { return status(if (command == null) "no_shell" else "connection") }
         return status("connected")
     }
 
-    fun write(frame: ByteArray) {
+    private inline fun boundWrite(send: () -> Unit) {
         // A socket read timeout does not bound a blocked SSH channel write.
         val alarm = object : java.util.TimerTask() {
             override fun run() {
@@ -159,26 +180,26 @@ internal class AndroidSsh(private val context: Context?) : Closeable {
                     (directSocket ?: gatewayProxy?.socket)?.close()
                 } catch (_: IOException) {
                     // The writer also observes a concurrent close.
-                } finally {
-                    session?.disconnect()
                 }
             }
         }
         writes.schedule(alarm, 15_000L)
-        try {
-            output.write(frame)
-            output.flush()
-        } finally {
+        try { send() } finally {
             alarm.cancel()
             writes.purge()
         }
+    }
+
+    override fun write(frame: ByteArray) = boundWrite {
+        output.write(frame)
+        output.flush()
     }
 
     private companion object {
         val writes = java.util.Timer("ssh-write-timeout", true)
     }
 
-    fun poll(): ByteArray? {
+    override fun poll(): ByteArray? {
         val size = input.available().coerceAtMost(32768)
         if (size == 0) return if ((channel?.isClosed == true || session?.isConnected != true) &&
             input.available() == 0) null else byteArrayOf()
@@ -188,13 +209,13 @@ internal class AndroidSsh(private val context: Context?) : Closeable {
     }
 
     override fun close() {
-        try { channel?.disconnect() }
-        finally {
-            try { session?.disconnect() }
-            finally {
-                try { directSocket?.close() }
-                finally { try { client.removeAllIdentity() } finally { lease?.close() } }
+        try {
+            boundWrite {
+                try { channel?.disconnect() } finally { session?.disconnect() }
             }
+        } finally {
+            try { directSocket?.close() }
+            finally { try { client.removeAllIdentity() } finally { lease?.close() } }
         }
     }
 }

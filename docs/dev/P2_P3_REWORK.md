@@ -196,7 +196,7 @@ K3、K5 与 A2 合批交付 [#255](DECISIONS.md#255-私聊长期保存原文分�
 - **A2 正式 Compose 入口。** 按[原版接合方案](#a2-原版接合方案)从现用 Android 页面改接业务。无可选模型时从原聊天能找到服务设置，设置完成原路返回。接推理和审批模式、草稿、流式思考和工具进展、Markdown、历史搜索、编辑、重答与继续、附件和交付、手动压缩，再接资料、记忆、技能、MCP、项目、群、委托、任务和备份。复用[同一提问操作](../../native/kernel/src/chat/question.rs)，不在页面重写内核。返回和切窗保留草稿、位置；过期操作提示回原聊天核对。
 - **A3 浏览器工具。** [现有用例](../../native/mobile/tests/android/PanelScreenTest.kt#L571)直接调 [present](../../native/mobile/android/kotlin/ForegroundBrowser.kt#L38)。先让一次真实的隔离工作从工具发起，在原私聊展示离线页：后台时告诉主人回哪条聊天；前台可跳过、打开、关闭、交回。只有本人看见并主动交回才继续；失焦、撤权、停止或换窗后旧页面失效。再按 [BrowserTools](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/browser/BrowserTools.kt#L22) 与 [BrowserHost](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/browser/BrowserHost.kt#L141)接回标签、交互接管、登录、读页、操作、上传、WebView 与 JavaScript；[静态文件预览](../../native/mobile/android/kotlin/StaticPage.kt#L74)保持隔离。
 - **A4 系统入口。** [现有 Worker](../../native/mobile/android/src/com/henry/dalapp/mobile/MobileWakeJob.java#L31)定期唤醒。按[原任务入口](../../app/src/main/kotlin/com/henry/dalapp/tasks/AndroidTasks.kt#L139)和 K8 接日历到期、改期撤销、安全让出与继续；接回前台长工作、通知定位、快捷回复、面板和异地接单的本机入口。锁屏、停止、进程回收和通知重复投递不重领。补应用内录音与消息附件、相机和文件授权。听写只生成草稿，朗读只读已完成答复，拍照保存副本不自动发消息。
-- **A5 发行构建。** 对照[现有代理的四种 ABI](../../app/build.gradle.kts#L44)与[候选两种](../../native/mobile/android/build.gradle.kts#L19)，补齐 `armeabi-v7a`、`x86` 的 Rust 目标、构建和包内校验，不能擅自缩减支持范围。接正式混淆压缩配置后核对 JNI 入口、原生库、权限和启动。带 Linux 双包的部分与 L1 共交。
+- **A5 发行构建。** 按[决定 #303](DECISIONS.md#303-安卓仅支持-64-位2026-12-30)核对正式包与候选包内的架构，缺目标或混入表外原生库都不通过。接正式混淆压缩配置后核对 JNI 入口、原生库、权限和启动。带 Linux 双包的部分与 L1 共交。
 
 #### A2 原版接合方案
 

@@ -3,6 +3,7 @@
 pub(super) mod dsh;
 mod files;
 mod ssh;
+mod terminal;
 use crate::{
     Bridge,
     assembly::{load_bytes, stage},
@@ -133,6 +134,7 @@ pub(super) struct Devices(Arc<State>);
 struct State {
     network: Arc<Network>,
     editor: Mutex<Editor>,
+    terminal: Mutex<Option<terminal::Terminal>>,
     active: RwLock<BTreeMap<String, Arc<Active>>>,
     shells: RwLock<BTreeMap<String, (Item, Account)>>,
     log: Mutex<BTreeMap<String, Vec<Value>>>,
@@ -143,6 +145,7 @@ impl Devices {
         Self(Arc::new(State {
             network,
             editor: Mutex::default(),
+            terminal: Mutex::default(),
             active: RwLock::default(),
             shells: RwLock::default(),
             log: Mutex::default(),
@@ -373,6 +376,9 @@ pub(super) fn request(
         }
         slot.devices.clone().ok_or(Code::Denied)?
     };
+    if req["op"] == "terminal" {
+        return terminal::exchange(&devices, req).map_err(Code::from);
+    }
     let mut editor = devices.0.editor.try_lock().map_err(|_| Code::Busy)?;
     let key = accounts_key(home);
     let accounts = load_accounts(env, vault, &key).map_err(Code::from)?;
@@ -533,6 +539,7 @@ impl Settings<'_, '_, '_> {
                 | "start"
                 | "uninstall"
                 | "files"
+                | "terminal_open"
                 | "test_account"
         ) {
             if self.devices.0.network.channel().is_err() {
@@ -545,7 +552,7 @@ impl Settings<'_, '_, '_> {
                     "login" => &editor.probe.as_ref().ok_or(Error::Stale)?.host,
                     _ => {
                         let plan = match op {
-                            "inspect" | "files" | "test_account" => req,
+                            "inspect" | "files" | "test_account" | "terminal_open" => req,
                             "install" => editor.plan.as_ref().ok_or(Error::Stale)?,
                             _ => {
                                 let id = field(req, "id")?;
@@ -564,6 +571,13 @@ impl Settings<'_, '_, '_> {
                     return Ok(permission);
                 }
             }
+        }
+        if op == "terminal_open" {
+            let id = field(req, "account")?;
+            let account = installed_account(&self.accounts, req)
+                .filter(|a| a.verified(id))
+                .ok_or(Error::Stale)?;
+            return terminal::open(self.devices, account, req);
         }
         if op == "files" || op == "test_account" {
             let account = installed_account(&self.accounts, req).ok_or(Error::Stale)?;
@@ -672,6 +686,7 @@ impl Settings<'_, '_, '_> {
                 self.accounts.insert(id.clone(), account);
                 save(self.env, self.vault, &self.key, &self.accounts)
             })?;
+            terminal::retire(self.devices, &id)?;
             editor.shell_epoch += 1;
             editor.probe = None;
             editor.plan = None;
@@ -699,6 +714,7 @@ impl Settings<'_, '_, '_> {
                 }
                 save(self.env, self.vault, &self.key, &self.accounts)
             })?;
+            terminal::retire(self.devices, id)?;
             editor.shell_epoch += 1;
             editor.plan = None;
             editor.probe = None;

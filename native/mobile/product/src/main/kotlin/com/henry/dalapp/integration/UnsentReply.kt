@@ -14,9 +14,9 @@ import kotlinx.serialization.json.*
 internal fun UnsentReply(draft: EditorDraft) {
     val scope = rememberCoroutineScope()
     val changes by draft.resident.changes.collectAsState()
-    var entry by remember { mutableStateOf<JsonObject?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var later by remember { mutableStateOf(false) }
+    var entry by remember(draft) { mutableStateOf<JsonObject?>(null) }
+    var busy by remember(draft) { mutableStateOf(false) }
+    var later by remember(draft) { mutableStateOf(false) }
     LaunchedEffect(draft, changes, draft.loading, busy) {
         if (draft.loading || busy || later) return@LaunchedEffect
         try {
@@ -49,7 +49,7 @@ internal fun UnsentReply(draft: EditorDraft) {
             }
         },
         dismissButton = {
-            TextButton({ decide(false) }, enabled = !busy) {
+            TextButton({ decide(false) }, enabled = !busy && !draft.importing) {
                 Text(stringResource(R.string.integration_capture_discard))
             }
         }

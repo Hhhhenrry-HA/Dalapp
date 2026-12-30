@@ -196,6 +196,15 @@ fn timed<T>(label: &str, action: impl FnOnce() -> Result<T>) -> Result<T> {
     Ok(value)
 }
 
+fn finish(root: &std::path::Path, scenario: &str, events: i64) -> Result<()> {
+    clean(root)?;
+    if let Some(path) = std::env::var_os("DALAPP_CODING_RECEIPT") {
+        let receipt = json!({"scenario": scenario, "events": events});
+        fs::write(path, receipt.to_string())?;
+    }
+    Ok(())
+}
+
 // Four visible events in each private turn. Keep the same active suffix at
 // both sizes, with many old checkpoints instead of one artificial cutoff.
 #[test]
@@ -209,6 +218,7 @@ fn private_coding_window() -> Result<()> {
     let turns = days * 750;
     let (root, key, home, t) = fixture()?;
     let data = payload();
+    let mut pending = None;
     for start in (0..turns).step_by(100) {
         let mut state = home.state()?;
         let tx = state.db.transaction()?;
@@ -219,17 +229,24 @@ fn private_coding_window() -> Result<()> {
                 "核对代码片段"
             };
             let seq = seed_turn(&tx, &t.assistant, n, false, question, &data)?;
-            if (turns - n - 1) % 24 == 12 {
+            let tail = turns - n - 1;
+            if tail % 24 == 12 {
                 tx.execute("INSERT INTO chat_checkpoints(assistant,through_seq,summary) VALUES(?,?,'记录')",params![t.assistant,seq])?;
-                tx.execute("UPDATE chat_memory_progress SET through_seq=pending,pending=NULL WHERE assistant=? AND lane=0",[&t.assistant])?;
+                if tail == 12 {
+                    // The last fold committed just before shutdown. Its
+                    // originals still need organizing; newer turns do not.
+                    pending = Some(seq);
+                } else {
+                    tx.execute("UPDATE chat_memory_progress SET through_seq=pending,pending=NULL WHERE assistant=? AND lane=0",[&t.assistant])?;
+                }
             }
         }
         tx.commit()?;
     }
     drop(home);
+    let events = turns * 4;
     println!(
-        "private events={} bytes={}",
-        turns * 4,
+        "private events={events} bytes={}",
         fs::metadata(root.join(crate::home::DB))?.len()
     );
     let h = timed("reopen", || Home::open(&root, &key))?;
@@ -256,11 +273,18 @@ fn private_coding_window() -> Result<()> {
             count
         );
     }
-    timed("idle seek", || {
+    let idle = timed("idle seek", || {
         h.next_idle(&key, &[("local", 1)], |_| false)
-    })?;
-    assert!(timed("memory seek", || h.memory_jobs(&key))?.is_empty());
-    timed("send", || {
+    })?
+    .ok_or(crate::Error::Missing)?;
+    assert_eq!(idle.target, t);
+    let jobs = timed("memory seek", || h.memory_jobs(&key))?;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].assistant, t.assistant);
+    assert_eq!(jobs[0].thread, None);
+    assert_eq!(Some(jobs[0].through), pending);
+    assert_eq!(page.checkpoint.map(|mark| mark.through), pending);
+    let receipt = timed("send", || {
         h.submit_chat_checked(
             &key,
             &Submission {
@@ -275,8 +299,9 @@ fn private_coding_window() -> Result<()> {
             page.revision,
         )
     })?;
+    assert!(matches!(receipt, Receipt::Admitted { .. }));
     drop(h);
-    clean(&root)
+    finish(&root, "private", events)
 }
 
 #[test]
@@ -293,9 +318,9 @@ fn coding_history_window() -> Result<()> {
     let group = home.create_group(&key, "project", std::slice::from_ref(&t), false)?;
     let [private, work, post] = seed(&home, &t, &group, cycles)?;
     drop(home);
+    let events = cycles * 10;
     println!(
-        "events={} bytes={}",
-        cycles * 10,
+        "events={events} bytes={}",
         fs::metadata(root.join(crate::home::DB))?.len()
     );
     let h = timed("reopen", || Home::open(&root, &key))?;
@@ -369,10 +394,11 @@ fn coding_history_window() -> Result<()> {
     assert!(hidden.hits.is_empty());
 
     let installed = &[("local", 1)];
-    timed("post group", || {
+    let posted = timed("post group", || {
         h.post_to_group(&key, &group, "post", "progress", &[])
     })?;
-    timed("continue work", || {
+    assert!(posted > public.last().unwrap().id);
+    let resumed = timed("continue work", || {
         h.continue_work(
             &key,
             &t,
@@ -391,7 +417,8 @@ fn coding_history_window() -> Result<()> {
             installed,
         )
     })?;
-    timed("send private", || {
+    assert!(resumed > job.work.run);
+    let receipt = timed("send private", || {
         h.submit_chat_checked(
             &key,
             &Submission {
@@ -406,6 +433,7 @@ fn coding_history_window() -> Result<()> {
             first.revision,
         )
     })?;
+    assert!(matches!(receipt, Receipt::Admitted { .. }));
     drop(h);
-    clean(&root)
+    finish(&root, "mixed", events)
 }

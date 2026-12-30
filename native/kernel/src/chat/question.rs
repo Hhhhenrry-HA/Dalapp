@@ -56,7 +56,11 @@ pub(super) fn may_replace(db: &Connection, assistant: &str, current: i64) -> Res
 // dispatch the owner saw, not to whichever step next happens to fail.
 fn next_model_step(db: &Connection, assistant: &str, run: i64) -> Result<String> {
     work::idle(db, assistant)?;
-    if super::effects::unsettled(db, run)? { return Err(Error::Stale); }
+    // Background compression has its own receipt, but it never supersedes
+    // the owner's failed turn. Use the same head as the private timeline.
+    if work::latest_private(db, assistant)? != Some(run) || super::effects::unsettled(db, run)? {
+        return Err(Error::Stale);
+    }
     let revision = services::selection(db, assistant)?
         .ok_or(Error::Stale)?
         .revision;
@@ -67,8 +71,7 @@ fn next_model_step(db: &Connection, assistant: &str, run: i64) -> Result<String>
          JOIN assistants a ON a.id=r.assistant JOIN chat_operations o ON o.run=r.id AND o.id=r.operation
          WHERE c.run=?1 AND c.selection=?2 AND c.run=?3
          AND r.assistant=?4 AND c.resume_epoch=?5 AND r.phase=?6 AND r.policy=a.policy
-         AND o.kind='model' AND o.outcome='failed'
-         AND r.id=(SELECT max(id) FROM runs WHERE assistant=?4 AND scope=0)",
+         AND o.kind='model' AND o.outcome='failed'",
         params![run,revision,current,assistant,epoch,Phase::Failed], |r| r.get(0),
     ).optional()?.ok_or(Error::Stale)?;
     crate::resources::settled(db, run)?;

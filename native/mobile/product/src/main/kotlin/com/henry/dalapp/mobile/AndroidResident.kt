@@ -9,6 +9,7 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -54,10 +55,13 @@ class AndroidResident internal constructor(factory: () -> PhoneHome) {
     internal suspend fun deviceMcp(op: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonObject =
         withContext(Dispatchers.IO) {
             val request = buildJsonObject(fields)
-            val result = home.tools("device_mcp") {
+            fun dispatch() = home.tools("device_mcp") {
                 put("op", op)
                 request.forEach { (key, value) -> put(key, value) }
             }.jsonObject
+            // The PTY handshake calls the platform on this same thread. Signal
+            // dismissal while the socket is opening, before authentication.
+            val result = if (op == "terminal_open") runInterruptible { dispatch() } else dispatch()
             if (result["removed"] != null && result["removed"] == request["id"] &&
                 (op == "forget" || op == "uninstall") && result.string("status") == "ok") {
                 home.forgetResource(request.string("id"))

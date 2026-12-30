@@ -8,6 +8,7 @@ import com.henry.dalapp.agent.*
 import com.henry.dalapp.designsystem.R as Design
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.CompressionPreference
+import com.henry.dalapp.storage.PrivateTurn
 import com.henry.dalapp.storage.WorkPage
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
@@ -33,6 +34,14 @@ internal abstract class LibraryJourney : OriginalScreenJourney() {
         }
     }
 
+    protected fun ComponentActivity.startTopic() {
+        val prefix = getString(R.string.context_usage_percent).substringBefore('%')
+        click { config -> config.getOrNull(SemanticsProperties.ContentDescription)?.any {
+            it.startsWith(prefix) || it == getString(R.string.context_usage_unavailable)
+        } == true }
+        button(getString(R.string.context_topic))
+        button(getString(R.string.context_topic_start))
+    }
 }
 
 internal class TopicJourneyTest : LibraryJourney() {
@@ -61,7 +70,6 @@ internal class TopicJourneyTest : LibraryJourney() {
             }
             screen(resident) {
                 button(name)
-                val prefix = getString(R.string.context_usage_percent).substringBefore('%')
                 for ((question, answer) in answers) {
                     type(question)
                     icon(getString(R.string.composer_send))
@@ -70,11 +78,7 @@ internal class TopicJourneyTest : LibraryJourney() {
                     await { has(answer) && runBlocking { resident.chat.page(id).turns.firstOrNull()?.let {
                         it.phase == "Answered" && it.lines.first().content == question
                     } == true } }
-                    click { config -> config.getOrNull(SemanticsProperties.ContentDescription)?.any {
-                        it.startsWith(prefix) || it == getString(R.string.context_usage_unavailable)
-                    } == true }
-                    button(getString(R.string.context_topic))
-                    button(getString(R.string.context_topic_start))
+                    startTopic()
                     await { runBlocking { resident.chat.page(id).turns.first().topicAfter } }
                 }
             }
@@ -106,6 +110,122 @@ internal class TopicJourneyTest : LibraryJourney() {
                 assertEquals(note, book.read(book.page("", null).entries.single().key).body)
             }
         }
+    }
+}
+
+internal class AutomaticMemoryJourneyTest : LibraryJourney() {
+    // A paid but unfinished edit must neither publish half a note nor repeat
+    // on restart. The owner can check the original and undo a shared creation.
+    @Test fun retryFromChatThenCheckSourceAndUndoAcrossReopens() {
+        val name = "资料员"
+        val question = "各项目的报告都用简体中文"
+        val answer = "已确认报告语言"
+        val path = "reports/language.md"
+        lateinit var turn: PrivateTurn
+        fun note() = "报告：简体中文 [#${turn.seq}]"
+        fun reply(text: String) = frame(buildJsonObject { put("content", text) }, "stop")
+        respond = { upload ->
+            val body = Json.parseToJsonElement(upload.body).jsonObject
+            val line = body.getValue("messages").jsonArray.last().jsonObject
+            val content = line.string("content")
+            responseCode = 200
+            when {
+                content == question -> reply(answer)
+                line["tool_call_id"]?.jsonPrimitive?.content == "call-memory_create" -> {
+                    if (calls.size == 3) {
+                        // Reject the step *after* a confirmed call. Even this
+                        // definite failure cannot authorize repurchasing it.
+                        responseCode = 400
+                        """{"error":{"message":"rejected follow-up"}}"""
+                    } else reply("整理完毕")
+                }
+                else -> {
+                    check("#${turn.seq} " in content && question in content && answer in content)
+                    tool("memory_create", buildJsonObject {
+                        put("name", path)
+                        put("body", note())
+                        put("shared", true)
+                    })
+                }
+            }
+        }
+        val who = home(true).use { h ->
+            val resident = AndroidResident { h }
+            val models = AssistantModels(resident, UiMessages())
+            val id = runBlocking {
+                val id = models.create(name)
+                models.saveProfile(ProviderProfile(name = "笔记", baseUrl = "https://memory.invalid", apiKey = "sample",
+                    models = listOf(ProviderModel(modelId = "writer", supportsReasoning = false))))
+                models.choose(resident.chat.page(id).stamp, models.directory(id).first.single().toPresets().single())
+                id
+            }
+            val changes = AutomaticMemories(resident, id)
+            screen(resident) {
+                button(name)
+                type(question)
+                icon(getString(R.string.composer_send))
+                await { has(answer) && runBlocking { resident.chat.page(id).turns.singleOrNull()?.phase == "Answered" } }
+                turn = runBlocking { resident.chat.page(id).turns.single() }
+                startTopic()
+                await { runBlocking { changes.list().paused == listOf(turn.seq) } }
+            }
+            id
+        }
+        home(false).use { h ->
+            val resident = AndroidResident { h }
+            val changes = AutomaticMemories(resident, who)
+            assertTrue(runBlocking { MemoryBinding(resident, null).page("", null).entries.isEmpty() })
+            screen(resident) {
+                button(name)
+                button(getString(R.string.memory_changes_paused, 1))
+                button(getString(R.string.memory_retry))
+                await { has(getString(R.string.memory_retry_body)) }
+                assertEquals(3, calls.size)
+                button(getString(R.string.memory_retry_confirm))
+                await { runBlocking { changes.list().entries.singleOrNull()?.shared == true } }
+            }
+        }
+        home(false).use { h ->
+            val resident = AndroidResident { h }
+            val book = MemoryBinding(resident, null)
+            runBlocking {
+                val doc = book.read(book.page("", null).entries.single().key)
+                assertEquals(note(), doc.body)
+                val changes = AutomaticMemories(resident, who)
+                val row = changes.list().entries.single()
+                assertTrue(row.created && row.shared)
+                assertEquals(question, changes.detail(row.id).source)
+            }
+            screen(resident) {
+                button(name)
+                val label = getString(R.string.memory_shared_change, getString(R.string.memory_created_path, path))
+                fun inspect() {
+                    click { it.getOrNull(SemanticsProperties.Text)?.any { text -> label in text.text } == true }
+                    button(label)
+                    await { has(note()) }
+                }
+                inspect()
+                button(getString(R.string.memory_view_source, turn.seq))
+                await { has(question) && has(getString(R.string.resident_bottom)) }
+                button(getString(R.string.resident_bottom))
+                inspect()
+                button(getString(R.string.memory_change_undo))
+                await { has(getString(R.string.memory_undo_shared)) }
+                assertEquals(1, runBlocking { book.page("", null).entries.size })
+                button(getString(R.string.memory_confirm_undo))
+                await { runBlocking { book.page("", null).entries.isEmpty() } }
+            }
+        }
+        home(false).use { h ->
+            val resident = AndroidResident { h }
+            runBlocking {
+                val changes = AutomaticMemories(resident, who).list()
+                assertTrue(changes.entries.isEmpty() && changes.paused.isEmpty())
+                assertTrue(MemoryBinding(resident, null).page("", null).entries.isEmpty())
+                assertEquals(turn.seq, resident.chat.page(who).turns.single().seq)
+            }
+        }
+        assertEquals(5, calls.size)
     }
 }
 
@@ -143,7 +263,7 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
         val groupNote = "会议选了三号"
         val evidence = "报告依据".repeat(6000)
         val reader = ProviderModel(modelId = "reader", contextLength = 65536, maxOutputTokens = 1024, supportsReasoning = false)
-        val writer = reader.copy(id = "note", modelId = "note-model", displayName = "资料整理", supportsTools = false)
+        val writer = reader.copy(id = "note", modelId = "note-model", displayName = "资料整理")
         val choice = CompressionPreference(autoCompactPercent = 0, compactionPresetId = writer.id)
         lateinit var prior: WorkPage
         fun reply(text: String) = frame(buildJsonObject { put("content", text) }, "stop")
@@ -174,7 +294,21 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
                 when {
                     body.string("model") == writer.modelId -> {
                         check(privateAsk !in upload.body && follow !in upload.body && last !in upload.body)
-                        if (goal in upload.body) {
+                        val organizing = body["tools"]?.jsonArray?.any {
+                            it.jsonObject.getValue("function").jsonObject.string("name") == "memory_create"
+                        } == true
+                        if (organizing) {
+                            // Only the assistant's own assignment may make a
+                            // note. It needs the original, not the short fold.
+                            check(goal in upload.body && workAnswer in upload.body && evidence in upload.body)
+                            check(workNote !in upload.body && publicAsk !in upload.body && publicAnswer !in upload.body)
+                            if (toolId == "call-memory_create") reply("整理完毕")
+                            else tool("memory_create", buildJsonObject {
+                                put("name", "report.md")
+                                put("body", "蓝色封面对应三号文件 [#${prior.turns.minOf { it.seq }}]")
+                                put("shared", false)
+                            })
+                        } else if (goal in upload.body) {
                             check(workAnswer in upload.body && publicAsk !in upload.body)
                             reply(workNote)
                         } else {
@@ -222,6 +356,8 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
                 prior = runBlocking { resident.chat.work(id, resident.chat.works(id).single().id) }
                 compact(writer.effectiveDisplayName(), false)
                 await { runBlocking { resident.chat.work(id, prior.work.id).checkpoint?.string("text") == workNote } }
+                val changes = AutomaticMemories(resident, id)
+                await { runBlocking { changes.list().entries.singleOrNull()?.thread == prior.work.id } }
             }
             screen(resident) {
                 button(group)
@@ -248,6 +384,13 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
                 assertEquals(prior.turns, current.turns)
                 assertEquals(workNote, current.checkpoint?.string("text"))
                 assertNull(resident.chat.page(who).checkpoint)
+                val changes = AutomaticMemories(resident, who)
+                val row = changes.list().entries.single()
+                assertFalse(row.shared)
+                assertEquals(prior.work.id, row.thread)
+                val detail = changes.detail(row.id)
+                assertEquals(goal, detail.source)
+                assertEquals(prior.turns.minOf { it.seq }, detail.location.seq)
                 assertTrue(runCatching { resident.chat.compact(prior, "old", choice) }.isFailure)
             }
             screen(resident) {

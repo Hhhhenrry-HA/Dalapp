@@ -75,13 +75,13 @@ private class Tab(
     fun visible() = !disposed && view.isAttachedToWindow && view.isShown && view.hasWindowFocus() &&
         view.getGlobalVisibleRect(android.graphics.Rect()) && view.width > 0 && view.height > 0
 
-    fun dispose() {
+    fun dispose(rendererGone: Boolean = false) {
         if (disposed) return
         disposed = true
         resources.close()
-        loaded.completeExceptionally(IllegalStateException())
+        loaded.completeExceptionally(if (rendererGone) WebIssue("renderer") else IllegalStateException())
         (view.parent as? ViewGroup)?.removeView(view)
-        view.stopLoading()
+        if (!rendererGone) view.stopLoading()
         view.destroy()
     }
 }
@@ -115,7 +115,7 @@ private class Window(private val resident: AndroidResident, private val context:
     var confirmation by mutableStateOf<CompletableDeferred<String>?>(null)
     var permission by mutableStateOf<Pair<String, CompletableDeferred<Boolean>>?>(null)
     var transfer by mutableStateOf<Transfer?>(null)
-    var picker: ((Any) -> Boolean)? = null
+    var picker: ((token: Any, multiple: Boolean) -> Boolean)? = null
     fun finishUpload(data: Transfer, approved: Boolean) {
         if (data !== transfer) return
         transfer = null
@@ -134,13 +134,13 @@ private class Window(private val resident: AndroidResident, private val context:
         }
     }
 
-    private fun release(tab: Tab) {
+    private fun release(tab: Tab, rendererGone: Boolean = false) {
         transfer?.takeIf { it.tab === tab }?.let { finishUpload(it, false) }
         tabs.remove(tab.id)
         tab.manual = false
         tab.handoff?.complete(false)
         if (active == tab) active = null
-        tab.dispose()
+        tab.dispose(rendererGone)
     }
 
     private fun navigated(tab: Tab, address: String?) {
@@ -165,7 +165,7 @@ private class Window(private val resident: AndroidResident, private val context:
                 }
                 if (tabs[tab.id] !== tab) return@launch
                 when (action) {
-                    "close_page", "close_task" -> result.jsonArray.forEach { tabs[it.jsonPrimitive.content]?.let(::release) }
+                    "close_page", "close_task" -> result.jsonArray.forEach { id -> tabs[id.jsonPrimitive.content]?.let { release(it) } }
                     "take" -> {
                         check(tab === active && tab.revision == seen && tab.visible())
                         tab.revision = result.jsonPrimitive.long
@@ -227,7 +227,7 @@ private class Window(private val resident: AndroidResident, private val context:
                     if (work == null) { delay(250); continue }
                     val closed = work["closed"] as? JsonArray
                     if (closed != null) {
-                        closed.forEach { id -> tabs[id.jsonPrimitive.content]?.let(::release) }
+                        closed.forEach { id -> tabs[id.jsonPrimitive.content]?.let { release(it) } }
                         continue
                     }
                     val retired = work["retired"] as? JsonArray
@@ -264,7 +264,7 @@ private class Window(private val resident: AndroidResident, private val context:
                 }
             }
         } finally {
-            tabs.values.toList().forEach(::release)
+            tabs.values.toList().forEach { release(it) }
             withContext(NonCancellable) {
                 try {
                     command("detach").jsonArray.forEach { retireBrowserProfile(it.jsonPrimitive.content) }
@@ -500,6 +500,16 @@ private class Window(private val resident: AndroidResident, private val context:
                 }
                 override fun shouldInterceptRequest(v: WebView, request: WebResourceRequest) = resources.response(request)
                 override fun onPageStarted(v: WebView, address: String?, icon: Bitmap?) {
+                    // Redirects can bypass shouldOverrideUrlLoading. Never let a
+                    // newly committed document inherit control of the old page.
+                    if (url != null && (address == null || !resources.allowsMainFrame(address))) {
+                        tab.loaded.completeExceptionally(WebIssue("denied"))
+                        if (!running(tab) || tab.handoff != null) {
+                            android.widget.Toast.makeText(context, R.string.web_address_denied, android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                        release(tab)
+                        return
+                    }
                     navigated(tab, address)
                     if (tab.loaded.isCompleted) tab.loaded = CompletableDeferred()
                 }
@@ -507,8 +517,23 @@ private class Window(private val resident: AndroidResident, private val context:
                     navigated(tab, address)
                 }
                 override fun onPageFinished(v: WebView, address: String) {
+                    if (url != null && address != v.url) return
                     if (url == null || resources.allowsMainFrame(address)) tab.loaded.complete(Unit)
                     else tab.loaded.completeExceptionally(IllegalStateException())
+                }
+                override fun onReceivedSslError(v: WebView, handler: SslErrorHandler, error: android.net.http.SslError) {
+                    handler.cancel()
+                    // A certificate failure on an embedded resource must not
+                    // replace the result for the main document.
+                    if (error.url == v.url || error.url == v.originalUrl) {
+                        tab.loaded.completeExceptionally(WebIssue("web_tls"))
+                    }
+                }
+                override fun onRenderProcessGone(v: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    val notify = !running(tab) || tab.handoff != null
+                    release(tab, rendererGone = true)
+                    if (notify) android.widget.Toast.makeText(context, R.string.web_renderer_gone, android.widget.Toast.LENGTH_SHORT).show()
+                    return true
                 }
                 override fun onReceivedError(v: WebView, request: WebResourceRequest, error: WebResourceError) {
                     resources.event("error " + error.errorCode)
@@ -542,14 +567,16 @@ private class Window(private val resident: AndroidResident, private val context:
                     onJsAlert(view, url, message, result)
                 override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
                     val address = view.url
-                    if (active != tab || !tab.manual || transfer != null || !tab.visible() || address == null ||
+                    val multiple = params.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                    if ((!multiple && params.mode != FileChooserParams.MODE_OPEN) || active != tab ||
+                        !tab.manual || transfer != null || !tab.visible() || address == null ||
                         !resources.allowsMainFrame(address)) {
                         callback.onReceiveValue(null)
                         return true
                     }
                     val data = Transfer(tab, address, callback)
                     transfer = data
-                    if (picker?.invoke(data.token) != true) finishUpload(data, false)
+                    if (picker?.invoke(data.token, multiple) != true) finishUpload(data, false)
                     return true
                 }
             }
@@ -708,7 +735,7 @@ internal fun ChatBrowser(
     SideEffect { exit.busy = { window.busy } }
     val lifecycle = LocalLifecycleOwner.current
     var picking by remember { mutableStateOf<Any?>(null) }
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+    fun selected(uris: List<Uri>) {
         val token = picking
         picking = null
         window.transfer?.takeIf { it.token === token }?.let { pending ->
@@ -717,11 +744,13 @@ internal fun ChatBrowser(
             } else window.finishUpload(pending, false)
         }
     }
+    val pickOne = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { selected(listOfNotNull(it)) }
+    val pickMany = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), ::selected)
     SideEffect {
-        window.picker = { token ->
+        window.picker = { token, multiple ->
             if (picking != null) false else try {
                 picking = token
-                pick.launch(arrayOf("*/*"))
+                if (multiple) pickMany.launch(arrayOf("*/*")) else pickOne.launch(arrayOf("*/*"))
                 true
             } catch (_: android.content.ActivityNotFoundException) {
                 picking = null

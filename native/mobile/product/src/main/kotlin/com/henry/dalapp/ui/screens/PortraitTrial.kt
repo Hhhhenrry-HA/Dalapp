@@ -28,12 +28,12 @@ internal fun PortraitTrial(
     var textOnly by remember { mutableStateOf(false) }
     var issue by remember { mutableIntStateOf(0) }
     var results by remember { mutableStateOf(emptyList<TrialDrawing>()) }
-    var running by remember { mutableStateOf<Job?>(null) }
+    val preview = remember(owner) { PreviewAction() }
     DisposableEffect(results) {
         val batch = results
         onDispose { batch.forEach { it.discard() } }
     }
-    OutlinedButton({ open = true }, enabled = running == null) { Text(stringResource(R.string.friend_trial)) }
+    OutlinedButton({ open = true }, enabled = !preview.busy) { Text(stringResource(R.string.friend_trial)) }
     if (!open) return
     LaunchedEffect(collection, owner) {
         issue = 0
@@ -59,8 +59,8 @@ internal fun PortraitTrial(
     val photos = collection.getValue("photos").jsonArray
     val count = minOf(photos.size, available?.number("portrait_limit")?.toInt() ?: 0)
     val usePhotos = photos.isNotEmpty() && !textOnly
-    val busy = running != null
-    fun dismiss() { if (!busy) { open = false; results = emptyList() } }
+    val busy = preview.busy
+    fun dismiss() { if (!preview.busy) { open = false; results = emptyList() } }
     AlertDialog(
         onDismissRequest = ::dismiss,
         title = { Text(stringResource(R.string.friend_trial)) },
@@ -99,7 +99,7 @@ internal fun PortraitTrial(
             TextButton(enabled = !busy && scene.isNotBlank() && available != null && (!usePhotos || count > 0), onClick = {
                 val config = checkNotNull(available)
                 issue = 0
-                running = scope.launch {
+                preview.start(scope) {
                     try {
                         val request = resident.read {
                             buildJsonObject {
@@ -113,13 +113,19 @@ internal fun PortraitTrial(
                         }
                         results = resident.trial(request, cache)
                     } catch (e: CancellationException) { issue = R.string.friend_trial_stopped; throw e }
-                    catch (_: Exception) { issue = R.string.friend_trial_failed }
-                    finally { running = null }
+                    catch (e: Exception) {
+                        issue = when (e.bindingCode()) {
+                            "stale" -> R.string.network_edit_stale
+                            "denied" -> R.string.draw_allow_friend
+                            "unconfirmed" -> R.string.ext_check
+                            else -> R.string.friend_trial_failed
+                        }
+                    }
                 }
             }) { Text(stringResource(R.string.friend_trial_start)) }
         },
         dismissButton = {
-            TextButton({ if (busy) running?.cancel() else dismiss() }) {
+            TextButton({ if (preview.busy) preview.stop() else dismiss() }) {
                 Text(stringResource(if (busy) R.string.friend_trial_stop else android.R.string.cancel))
             }
         }

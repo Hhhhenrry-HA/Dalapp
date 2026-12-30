@@ -1,0 +1,21 @@
+{
+  "Ndk": "28.2.13676358",
+  "BuildTools": "36.0.0",
+  "ProxyVersion": "v1.19.27",
+  "Targets": {
+    "aarch64-linux-android": {
+      "Abi": "arm64-v8a",
+      "Machine": "AArch64",
+      "Proxy": "arm64-v8",
+      "ArchiveSha256": "1e2f2490f732cb1bc9e359f9212a3e5ed614a3589e313053b03f07147513806a",
+      "BinarySha256": "aa6acb8d8e0233be10ac221afd9bbbfa238b8775c7440eb843ac0d77bd600477"
+    },
+    "x86_64-linux-android": {
+      "Abi": "x86_64",
+      "Machine": "Advanced Micro Devices X86-64",
+      "Proxy": "amd64",
+      "ArchiveSha256": "405d6c8e52944c250328277618292827b5fbe81b4340f59623c847c30d9f45ab",
+      "BinarySha256": "92bd7338869038da49a13d0f3c417c6cf8e7194b5f3c6ccf02f80bcf3d5d424e"
+    }
+  }
+}

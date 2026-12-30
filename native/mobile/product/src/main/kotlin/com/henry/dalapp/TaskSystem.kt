@@ -52,6 +52,7 @@ internal class TaskSystem(private val app: Application, private val resident: An
     private val chat = com.henry.dalapp.integration.ChatNotifications(app, resident)
     private var job: JobParameters? = null
     private var finish: ((Boolean) -> Unit)? = null
+    private var clockWarning = false
     private val windows = mutableSetOf<Activity>()
     internal val visible get() = windows.isNotEmpty()
 
@@ -86,6 +87,8 @@ internal class TaskSystem(private val app: Application, private val resident: An
     }
 
     fun refreshWork() { refresh.trySend(Unit) }
+
+    suspend fun receiveReply(intent: Intent, received: Long) = chat.receiveReply(intent, received)
 
     fun start(params: JobParameters, complete: (Boolean) -> Unit) {
         job = params
@@ -123,6 +126,20 @@ internal class TaskSystem(private val app: Application, private val resident: An
         check(scheduler.schedule(request) == JobScheduler.RESULT_SUCCESS)
     }
 
+    // A rejected wake must not block a live answer's service, its stop
+    // action, or a pending approval. Retry only the system registration.
+    private fun schedule(next: Long?): Boolean = try {
+        arm(next)
+        clockWarning = false
+        true
+    } catch (_: Exception) {
+        if (visible && !clockWarning) {
+            Toast.makeText(app, R.string.resident_task_clock, Toast.LENGTH_LONG).show()
+            clockWarning = true
+        }
+        false
+    }
+
     private suspend fun sync(): Long? {
         val current = job
         val foreground = visible
@@ -136,7 +153,7 @@ internal class TaskSystem(private val app: Application, private val resident: An
         val now = System.currentTimeMillis()
         val waiting = next != null && next <= now
         val running = state.flag("running") || waiting
-        if (current == null) arm(if (!visible && running) 0 else next)
+        var armed = current != null || schedule(if (!foreground && running) 0 else next)
 
         val alerts = state.getValue("alerts").jsonArray
         if (alerts.isNotEmpty()) {
@@ -155,10 +172,14 @@ internal class TaskSystem(private val app: Application, private val resident: An
         if (running) return 750
         if (current != null) {
             done(false)
-            arm(next)
+            armed = schedule(next)
         }
         val delay = next?.let { (it - now).coerceAtLeast(1) }
-        return if (phone.getValue("running").jsonArray.isEmpty()) delay else minOf(delay ?: 750L, 750L)
+        return when {
+            phone.getValue("running").jsonArray.isNotEmpty() -> minOf(delay ?: 750L, 750L)
+            !armed -> minOf(delay ?: 60_000L, 60_000L)
+            else -> delay
+        }
     }
 
     @SuppressLint("MissingPermission")

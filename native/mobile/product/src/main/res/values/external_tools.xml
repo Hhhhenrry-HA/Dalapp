@@ -100,7 +100,7 @@
     <string name="ext_ssh_refresh">重新读取账号</string>
     <string name="ext_ssh_remove">移除账号</string>
     <string name="ext_ssh_remove_confirm">移除 %1$s 的登录信息并撤销该账号的命令授权？</string>
-    <string name="ext_ssh_scope">登录后可浏览远程文件。好友使用远程命令和已安装的 MCP 工具需要分别授权。</string>
+    <string name="ext_ssh_scope">登录后可打开文件和终端。好友使用远程命令和已安装的 MCP 工具需要分别授权。</string>
     <string name="ext_ssh_shell_summary">远程命令 · %1$s</string>
     <string name="ext_ssh_shell_title">远程命令授权</string>
     <string name="ext_ssh_shell_warning">授权后，好友可用上面的账号执行命令，权限与你登录时相同，包括修改和删除文件。建议使用专用低权限账号。</string>

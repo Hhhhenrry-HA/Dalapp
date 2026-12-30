@@ -40,6 +40,7 @@ internal class WebIssue(
         if (http != null) return context.getString(R.string.web_http_status, http)
         return context.getString(when (kind) {
             "profile" -> R.string.web_unsupported
+            "renderer" -> R.string.web_renderer_gone
             "web_dns" -> R.string.web_dns_failed
             "web_tls" -> R.string.web_tls_failed
             "web_timeout" -> R.string.web_timed_out

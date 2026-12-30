@@ -89,10 +89,13 @@ android {
         // Exact ABI set is selected and checked by android.ps1. Never silently
         // package only the host's installed targets or the AAR's other ABIs.
         mobileInput.orNull?.let { root ->
-            val targets = file(root).resolve("lib").listFiles().orEmpty()
-                .filter { it.isDirectory && it.resolve("libdalapp_mobile.so").isFile }
-            require(targets.isNotEmpty()) { "Missing Android resident libraries" }
-            ndk.abiFilters.addAll(targets.map { it.name })
+            val targets = providers.gradleProperty("mobileAbis").get().split(',')
+            for (abi in targets) {
+                require(file(root).resolve("lib/$abi/libdalapp_mobile.so").isFile) {
+                    "Missing Android resident library: $abi"
+                }
+            }
+            ndk.abiFilters.addAll(targets)
         }
         versionCode = 1
         versionName = "0.0.1-local"

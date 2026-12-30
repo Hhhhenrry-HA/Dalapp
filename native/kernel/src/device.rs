@@ -66,7 +66,7 @@ fn open(home: &Home, primary: &Connection) -> Result<Connection> {
             revision INTEGER NOT NULL, epoch INTEGER NOT NULL
         ) STRICT;
         CREATE TEMP TABLE phone_unsent (
-            run INTEGER PRIMARY KEY, address TEXT NOT NULL, body TEXT NOT NULL
+            run INTEGER PRIMARY KEY, address TEXT NOT NULL, body TEXT
         ) STRICT;
         CREATE TABLE IF NOT EXISTS compression_preference (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),

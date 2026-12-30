@@ -2,7 +2,7 @@
 
 ## 原版应用入口
 
-云端验证按[决定 #281](../../docs/dev/DECISIONS.md#281-安卓候选云端验证2026-12-30)，手动目标 `android-candidate` 使用[候选入口脚本](verify-product.ps1)。下文独立面板的本机双架构说明不适用于原页产品候选。
+云端验证按[决定 #281](../../docs/dev/DECISIONS.md#281-安卓候选云端验证2026-12-30)，手动目标 `android-candidate` 使用[候选入口脚本](verify-product.ps1)。架构范围按[决定 #303](../../docs/dev/DECISIONS.md#303-安卓仅支持-64-位2026-12-30)。
 
 [隔离装配](product/build.gradle.kts)使用 `com.henry.dalapp.localcandidate`，入口为原 MainActivity。构建与验证按[仓库规则](../../AGENTS.md#构建与验证)执行，历史离线命令仅供获准时复现。[候选入口](product/src/main/kotlin/com/henry/dalapp/MainActivity.kt)引用原设计系统及原页面资源。编译与运行依赖图由 `checkProductGraph` 检查。参见[安卓终态](../../docs/dev/ANDROID_END_STATE.md)及[本轮证据](EVIDENCE.md#原入口与共享内核)。
 
@@ -124,4 +124,4 @@ New-Item -ItemType Directory -Force $out | Out-Null
 
 [Android 脚本](android.ps1)构建未签名 Release，核对 Kotlin/Java 入口、APK 内两种 ABI 的原生字节和对齐、DEX 不含测试替身。`-Tests` 同时从本次源码构建 Windows JNI 供主机联合测试。独立 [JVM 探针](jvm.ps1)开启 `-Xcheck:jni`，使用临时家与本地协议帧，不调用真实推理。
 
-[既有代理 ABI 表](../../app/build.gradle.kts#L44-L49)列出 `arm64-v8a`、`x86_64`、`armeabi-v7a`、`x86`。本机只装了前两种 Rust Android 目标；后两种缺目标库，未打包、未确认能否退役。未实测 Android 系统的加载、密钥失效与解封、强停/回收、锁屏、JobScheduler、SystemUI、文件授权、语音服务和硬件。尚未接异地接单、应用内录音上传、代理和完整的[前台浏览器工具](#前台网页交接)；无真实模型、跨设备和正式应用权限 UX 验收。未启用 R8，正式接合时须核对 JNI 入口保留。没有安装、签名、部署或联网。
+未实测 Android 系统的加载、密钥失效与解封、强停/回收、锁屏、JobScheduler、SystemUI、文件授权、语音服务和硬件。尚未接异地接单、应用内录音上传、代理和完整的[前台浏览器工具](#前台网页交接)；无真实模型、跨设备和正式应用权限 UX 验收。未启用 R8，正式接合时须核对 JNI 入口保留。没有安装、签名、部署或联网。

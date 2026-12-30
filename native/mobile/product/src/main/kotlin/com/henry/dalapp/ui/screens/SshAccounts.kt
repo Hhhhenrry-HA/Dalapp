@@ -50,6 +50,11 @@ internal fun SshAccountsScreen(resident: AndroidResident, inbox: Inbox, back: ()
     val devices = rememberDevices(resident)
     val context = LocalContext.current
     var files by remember { mutableStateOf<JsonObject?>(null) }
+    var terminal by remember { mutableStateOf<JsonObject?>(null) }
+    terminal?.let { server ->
+        SshTerminal(devices, server) { terminal = null }
+        return
+    }
     files?.let { server ->
         RemoteFiles(devices, server) { files = null; devices.issue = 0 }
         return
@@ -84,9 +89,13 @@ internal fun SshAccountsScreen(resident: AndroidResident, inbox: Inbox, back: ()
                             else stringResource(R.string.ext_authorized, count)
                         Text(stringResource(R.string.ext_ssh_shell_summary, summary))
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton(enabled = !devices.busy, onClick = { files = row }) {
                             Text(stringResource(R.string.devices_files))
+                        }
+                        FilledTonalButton(enabled = !devices.busy, onClick = { devices.issue = 0; terminal = row }) {
+                            Icon(Icons.Rounded.Terminal, null, Modifier.padding(end = 6.dp).size(20.dp))
+                            Text(stringResource(R.string.devices_terminal))
                         }
                         TextButton(enabled = !devices.busy, onClick = {
                             devices.request("test_account", { put("account", row.string("id")); put("pin", row.string("pin")) }) {

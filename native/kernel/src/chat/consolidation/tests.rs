@@ -6,6 +6,7 @@ use crate::chat::{Delta, Preset, Service, ToolCall, Turn};
 use serde_json::json;
 
 enum Provider {
+    Unavailable,
     Unknown,
     Create,
     Edit,
@@ -19,6 +20,7 @@ impl ChatModel for Provider {
             ["memory_search", "memory_create", "memory_save"]
         );
         let call = match (self, q.messages.last()) {
+            (Self::Unavailable, _) => return Err(Error::Retryable),
             (Self::Unknown | Self::Create, Some(Message::User(original))) => {
                 assert!(original.contains("#1") && original.contains("owner-record"));
                 assert!(!original.contains("later-record") && !original.contains("summary-only"));
@@ -71,8 +73,7 @@ impl ChatModel for Provider {
     }
 }
 
-#[test]
-fn only_committed_prefixes_survive_restart_and_undo_checks_versions() -> Result<()> {
+fn queued_prefixes() -> Result<(std::path::PathBuf, Credential, Home, Target)> {
     let root = std::env::current_exe()?
         .parent()
         .ok_or(Error::Missing)?
@@ -109,30 +110,44 @@ fn only_committed_prefixes_survive_restart_and_undo_checks_versions() -> Result<
             [&t.assistant],
         )?;
     }
-    let pending = |h: &Home| -> Result<_> {
-        h.memory_jobs(&key)?
-            .into_iter()
-            .next()
-            .ok_or(Error::Missing)
-    };
-    let run = |h: &Home, p: &Provider| -> Result<_> {
-        let job = pending(h)?;
-        let (service, revision) = h.memory_model(&key, &job)?;
-        h.consolidate(&key, &job, &service, revision, p, &|| false)
-    };
+    Ok((root, key, h, t))
+}
+
+fn pending(h: &Home, key: &Credential) -> Result<MemoryJob> {
+    h.memory_jobs(key)?.into_iter().next().ok_or(Error::Missing)
+}
+
+fn run(h: &Home, key: &Credential, model: &Provider) -> Result<usize> {
+    let job = pending(h, key)?;
+    let (service, revision) = h.memory_model(key, &job)?;
+    h.consolidate(key, &job, &service, revision, model, &|| false)
+}
+
+#[test]
+fn only_committed_prefixes_survive_restart_and_undo_checks_versions() -> Result<()> {
+    let (root, key, h, t) = queued_prefixes()?;
     h.allow_writes(&key, &t, false)?;
     assert!(h.memory_jobs(&key)?.is_empty());
     h.allow_writes(&key, &t, true)?;
+    // A failed first request has no paid prefix to protect. It must leave
+    // the very same originals eligible for a later wake.
+    let initial = pending(&h, &key)?;
+    assert!(matches!(
+        run(&h, &key, &Provider::Unavailable),
+        Err(Error::Retryable)
+    ));
+    assert_eq!(pending(&h, &key)?, initial);
     // A completed model request containing a forbidden tool did not
     // write anything but may be billable. Reject, pause and require consent.
     assert!(matches!(
-        run(&h, &Provider::Forbidden),
+        run(&h, &key, &Provider::Forbidden),
         Err(Error::Unconfirmed)
     ));
     assert!(h.memory_jobs(&key)?.is_empty());
     h.retry_memory(&key, &t, 1)?;
+    assert!(matches!(h.retry_memory(&key, &t, 1), Err(Error::Stale)));
     assert!(matches!(
-        run(&h, &Provider::Unknown),
+        run(&h, &key, &Provider::Unknown),
         Err(Error::Unconfirmed)
     ));
     drop(h);
@@ -143,7 +158,7 @@ fn only_committed_prefixes_survive_restart_and_undo_checks_versions() -> Result<
     assert_eq!(changes["entries"], json!([]));
 
     h.retry_memory(&key, &t, 1)?;
-    assert_eq!(run(&h, &Provider::Create)?, 1);
+    assert_eq!(run(&h, &key, &Provider::Create)?, 1);
     let change = |h: &Home| -> Result<i64> {
         let current = json!(h.memory_changes(&key, &t, None)?);
         assert_eq!(current["counts"]["shared"], 1);
@@ -152,8 +167,8 @@ fn only_committed_prefixes_survive_restart_and_undo_checks_versions() -> Result<
     let creation = change(&h)?;
     drop(h);
     let h = Home::open(&root, &key)?;
-    assert_eq!(pending(&h)?.through, 2);
-    assert_eq!(run(&h, &Provider::Edit)?, 1);
+    assert_eq!(pending(&h, &key)?.through, 2);
+    assert_eq!(run(&h, &key, &Provider::Edit)?, 1);
     let edit = change(&h)?;
     let detail = json!(h.memory_change(&key, &t, edit)?);
     assert_eq!(detail["from"], 2);
@@ -193,4 +208,72 @@ fn only_committed_prefixes_survive_restart_and_undo_checks_versions() -> Result<
     );
     drop(h);
     crate::home::clean_sample(&root)
+}
+
+// Stale views must not overwrite a later owner edit or expose an expired
+// before-image, even before the next housekeeping pass after restart.
+#[test]
+fn stale_undo_preserves_the_current_shared_note_and_retires_the_old_body() -> Result<()> {
+    use crate::resources::{MemoryBook, MemoryEdit, ResourceHost, Resources};
+    struct Local;
+    impl ResourceHost for Local {}
+    for expired in [false, true] {
+        let (root, key, h, t) = queued_prefixes()?;
+        for model in [Provider::Create, Provider::Edit] {
+            assert_eq!(run(&h, &key, &model)?, 1);
+        }
+        let notice = json!(h.memory_changes(&key, &t, None)?)["entries"][0]["id"]
+            .as_i64()
+            .ok_or(Error::Missing)?;
+        let book = MemoryBook::Shared;
+        let current = {
+            let resources = Resources::new(&h, &key, &Local);
+            let entry = resources.memories(&book, "", None)?.entries.remove(0);
+            if expired {
+                h.state()?.db.execute(
+                    "UPDATE res_memory_undo SET created_ms=created_ms-? WHERE id=?",
+                    params![super::super::retention::WEEK_MS, notice],
+                )?;
+                resources.memory(&book, &entry.key)?
+            } else {
+                resources.save_memory(
+                    &book,
+                    &MemoryEdit {
+                        key: Some(entry.key),
+                        path: entry.path,
+                        description: String::new(),
+                        body: "owner's new wording".into(),
+                    },
+                )?
+            }
+        };
+        drop(h);
+        let h = Home::open(&root, &key)?;
+        assert_eq!(
+            json!(h.memory_changes(&key, &t, None)?)["entries"],
+            json!([])
+        );
+        assert!(matches!(
+            h.memory_change(&key, &t, notice),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(h.undo_memory(&key, &t, notice), Err(Error::Stale)));
+        h.reduce_history(&key)?;
+        assert!(
+            !h.state()?
+                .db
+                .prepare("SELECT 1 FROM res_memory_undo")?
+                .exists([])?
+        );
+        assert_eq!(
+            Resources::new(&h, &key, &Local)
+                .memory(&book, &current.key)?
+                .body,
+            current.body
+        );
+        assert!(h.memory_jobs(&key)?.is_empty());
+        drop(h);
+        crate::home::clean_sample(&root)?;
+    }
+    Ok(())
 }

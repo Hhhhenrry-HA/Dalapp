@@ -15,6 +15,8 @@
 
 ## 下载安装
 
+新版需要支持 64 位应用的 Android 8.0 或更高版本。
+
 🔗 [前往 GitHub Releases 下载最新签名 APK](https://github.com/Hhhhenrry-HA/Dalapp/releases/latest)
 
 安装后可在应用内检查和下载更新。开发版的当前数据格式及不支持旧版时的处理见[存储与便携备份](docs/dev/ARCHITECTURE.md#存储与便携备份)；遇到本机数据无法打开的提示，不要清除应用数据或卸载。

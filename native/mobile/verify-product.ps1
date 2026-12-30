@@ -5,7 +5,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or !$env:RUNNER_TEMP) {
     throw 'Use the Android candidate job in Verify Dalapp.'
 }
-$platform = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'android-targets.psd1')
+$platform = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../gradle/android-targets.json') | ConvertFrom-Json -AsHashtable
 $sdkManager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
 1..30 | ForEach-Object { 'y' } | & $sdkManager --licenses | Out-Null
 & $sdkManager --install 'platforms;android-37.2' "build-tools;$($platform.BuildTools)" "ndk;$($platform.Ndk)"

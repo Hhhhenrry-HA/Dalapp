@@ -16,7 +16,7 @@ android {
         minSdk = 26
         targetSdk = 37
         // AndroidX bundles additional ABIs; do not advertise a device without our resident.
-        ndk.abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
+        ndk.abiFilters.addAll(providers.gradleProperty("mobileAbis").get().split(','))
         versionCode = 1
         versionName = "0.0.1-isolated"
     }

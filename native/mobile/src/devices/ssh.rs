@@ -5,7 +5,7 @@ use dalapp_kernel::{Error, Result};
 use dalapp_resident::McpExchange;
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JByteArray, JValue},
+    objects::{GlobalRef, JByteArray, JObject, JValue},
 };
 use serde_json::{Value, json};
 use std::{
@@ -17,6 +17,7 @@ use std::{
 pub(super) struct Pipe {
     vm: Arc<JavaVM>,
     channel: GlobalRef,
+    closed: bool,
     network: Arc<Network>,
     epoch: u64,
     timeout: Instant,
@@ -170,7 +171,7 @@ impl RemoteShell for Devices {
             let mut pipe = match Pipe::connect(
                 &self.0.network,
                 &account,
-                include_str!("commands.py"),
+                Some(include_str!("commands.py")),
                 &cancel,
             ) {
                 Ok((pipe, reply)) if reply["status"] == "connected" => pipe,
@@ -211,14 +212,22 @@ impl RemoteShell for Devices {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        let _ = self.io(|env| {
-            env.call_method(self.channel.as_obj(), "close", "()V", &[])?;
-            Ok(())
-        });
+        let _ = self.close();
     }
 }
 
 impl Pipe {
+    pub(super) fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        self.io(|env| {
+            env.call_method(self.channel.as_obj(), "close", "()V", &[])?;
+            Ok(())
+        })
+    }
+
     fn io<T>(&self, call: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<T>) -> Result<T> {
         let mut env = self
             .vm
@@ -238,7 +247,8 @@ impl Pipe {
         request: &Value,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Self, Value)> {
-        let (mut pipe, status) = Self::connect(network, account, include_str!("linux.py"), cancel)?;
+        let (mut pipe, status) =
+            Self::connect(network, account, Some(include_str!("linux.py")), cancel)?;
         if status["status"] != "connected" {
             return Ok((pipe, status));
         }
@@ -246,10 +256,14 @@ impl Pipe {
         Ok((pipe, response))
     }
 
+    pub(super) fn terminal(network: &Arc<Network>, account: &Account) -> Result<(Self, Value)> {
+        Self::connect(network, account, None, &|| false)
+    }
+
     fn connect(
         network: &Arc<Network>,
         account: &Account,
-        program: &str,
+        program: Option<&'static str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Self, Value)> {
         let epoch = network.route_epoch().map_err(|_| Error::Denied)?;
@@ -262,6 +276,7 @@ impl Pipe {
         let pipe = Self {
             vm,
             channel,
+            closed: false,
             network: network.clone(),
             epoch,
             timeout: Instant::now() + Duration::from_secs(155),
@@ -288,11 +303,16 @@ impl Pipe {
             return Ok((pipe, json!({"status":"connection"})));
         }
         let options = serde_json::to_vec(account).map_err(|_| Error::Invalid)?;
-        // Only a constant program goes into the shell. The first stdin frame is data.
-        let command = format!("python3 -I -u -c '{}'", program.replace('\'', "'\\''"));
+        // Only a constant program can open an exec channel. A PTY starts with no input.
         let reply = pipe.io(|env| {
             let settings = env.byte_array_from_slice(&options)?;
-            let script = env.byte_array_from_slice(command.as_bytes())?;
+            let script: JObject = match program {
+                Some(source) => {
+                    let command = format!("python3 -I -u -c '{}'", source.replace('\'', "'\\''"));
+                    env.byte_array_from_slice(command.as_bytes())?.into()
+                }
+                None => JObject::null(),
+            };
             let value = env
                 .call_method(
                     pipe.channel.as_obj(),
@@ -319,18 +339,22 @@ impl Pipe {
         serde_json::from_slice(&line).map_err(|_| Error::Content)
     }
 
-    fn retired(&self) -> bool {
+    pub(super) fn retired(&self) -> bool {
         self.network.route_epoch().ok() != Some(self.epoch)
     }
 
     fn send(&self, body: &[u8]) -> Result<()> {
+        let mut data = body.to_vec();
+        data.push(b'\n');
+        self.write(&data)
+    }
+
+    pub(super) fn write(&self, data: &[u8]) -> Result<()> {
         if self.retired() {
             return Err(Error::Stale);
         }
-        let mut data = body.to_vec();
-        data.push(b'\n');
         self.io(|env| {
-            let frame = env.byte_array_from_slice(&data)?;
+            let frame = env.byte_array_from_slice(data)?;
             env.call_method(
                 self.channel.as_obj(),
                 "write",
@@ -338,6 +362,18 @@ impl Pipe {
                 &[JValue::Object(&frame)],
             )?;
             Ok(())
+        })
+    }
+
+    pub(super) fn poll(&self) -> Result<Option<Vec<u8>>> {
+        self.io(|env| {
+            let data = env
+                .call_method(self.channel.as_obj(), "poll", "()[B", &[])?
+                .l()?;
+            if data.is_null() {
+                return Ok(None);
+            }
+            env.convert_byte_array(JByteArray::from(data)).map(Some)
         })
     }
 
@@ -357,17 +393,7 @@ impl Pipe {
             if scanned > 1 << 20 {
                 return Err(Error::Budget);
             }
-            let bytes = self
-                .io(|env| {
-                    let data = env
-                        .call_method(self.channel.as_obj(), "poll", "()[B", &[])?
-                        .l()?;
-                    if data.is_null() {
-                        return Ok(None);
-                    }
-                    env.convert_byte_array(JByteArray::from(data)).map(Some)
-                })?
-                .ok_or(Error::Unconfirmed)?;
+            let bytes = self.poll()?.ok_or(Error::Unconfirmed)?;
             if bytes.is_empty() {
                 std::thread::sleep(Duration::from_millis(30));
             } else {

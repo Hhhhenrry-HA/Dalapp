@@ -25,7 +25,7 @@ import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 
-private fun deviceMessage(code: String?, files: Boolean = false) = when (code) {
+internal fun deviceMessage(code: String?, files: Boolean = false) = when (code) {
     "login" -> R.string.ext_ssh_login
     "changed" -> R.string.ext_ssh_changed
     "connection" -> R.string.ext_ssh_connection
@@ -64,6 +64,27 @@ internal class DeviceList(private val resident: AndroidResident, private val sco
     var busy by mutableStateOf(false)
         private set
 
+    // Only retry the initial permission challenge. No bytes have been sent to the device.
+    suspend fun connect(op: String, input: JsonObject): JsonObject? {
+        suspend fun send() = resident.deviceMcp(op) {
+            input.forEach { (key, value) -> put(key, value) }
+            put("lan", context.localDevicesAllowed())
+        }
+        val reply = send()
+        if (reply["status"] != JsonPrimitive("permission")) return reply
+        val answer = CompletableDeferred<Boolean>()
+        permission = reply.string("host") to answer
+        val allowed = try { answer.await() } finally { permission = null }
+        return if (allowed) send() else null
+    }
+
+    suspend fun terminal(visit: String, method: String, input: String? = null) =
+        resident.deviceMcp("terminal") {
+            put("visit", visit)
+            put("method", method)
+            if (input != null) put("input", input)
+        }
+
     fun request(op: String, fields: JsonObjectBuilder.() -> Unit = {}, done: (JsonObject) -> Unit = {}) {
         if (busy) return
         val input = buildJsonObject(fields)
@@ -71,18 +92,7 @@ internal class DeviceList(private val resident: AndroidResident, private val sco
         issue = 0
         scope.launch {
             try {
-                suspend fun send() = resident.deviceMcp(op) {
-                    input.forEach { (key, value) -> put(key, value) }
-                    put("lan", context.localDevicesAllowed())
-                }
-                var reply = send()
-                if (reply["status"] == JsonPrimitive("permission")) {
-                    val answer = CompletableDeferred<Boolean>()
-                    permission = reply.string("host") to answer
-                    if (!answer.await()) return@launch
-                    permission = null
-                    reply = send()
-                }
+                val reply = connect(op, input) ?: return@launch
                 if (op != "list") {
                     when (val code = reply.string("status")) {
                         "ok", "probe" -> done(reply)
@@ -103,7 +113,7 @@ internal class DeviceList(private val resident: AndroidResident, private val sco
                     } catch (cancel: CancellationException) { throw cancel }
                     catch (refreshFailure: Exception) { issue = deviceMessage(refreshFailure.bindingCode()) }
                 }
-            } finally { permission = null; busy = false }
+            } finally { busy = false }
         }
     }
 

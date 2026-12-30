@@ -232,6 +232,10 @@ pub enum Intent {
         notice: channels::Notice,
         text: String,
     },
+    KeepPhoneReply {
+        notice: channels::Notice,
+        text: String,
+    },
     ReplyDraft {
         address: String,
         run: Option<i64>,
@@ -1261,6 +1265,7 @@ impl Core {
             PhoneReply { notice, text } => {
                 h.phone_reply(k, &notice, text, &self.models()?.installed())?
             }
+            KeepPhoneReply { notice, text } => return output(h.keep_reply(k, &notice, &text)?),
             ReplyDraft {
                 address,
                 run,

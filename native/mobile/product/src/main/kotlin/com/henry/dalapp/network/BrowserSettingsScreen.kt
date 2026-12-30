@@ -30,7 +30,7 @@ internal fun BrowserSettingsScreen(resident: AndroidResident, onBack: () -> Unit
     val supported = remember { profileSupport() }
     val scope = rememberCoroutineScope()
     var settings by remember { mutableStateOf<BrowserProfiles?>(null) }
-    var busy by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
     val grants = settings?.grants.orEmpty()
     var change by remember { mutableStateOf<Change?>(null) }
     var selected by remember { mutableStateOf<SiteGrant?>(null) }
@@ -43,16 +43,18 @@ internal fun BrowserSettingsScreen(resident: AndroidResident, onBack: () -> Unit
         catch (_: Exception) { settings = null; result = false }
     }
     LaunchedEffect(resident) { refresh() }
-    val ready = busy == null && settings != null
+    val ready = !busy && settings != null
     val clearing = settings?.clearing?.site
-    fun perform(action: suspend () -> BrowserProfiles) {
-        busy = title
+    fun perform(action: suspend (BrowserProfiles) -> BrowserProfiles) {
+        if (busy) return
+        val before = settings ?: return
+        busy = true
         change = null
         scope.launch {
-            try { settings = action(); result = true }
+            try { settings = action(before); result = true }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { result = false; refresh() }
-            finally { busy = null }
+            finally { busy = false }
         }
     }
     SubPageScaffold(title, onBack) { padding ->
@@ -61,22 +63,21 @@ internal fun BrowserSettingsScreen(resident: AndroidResident, onBack: () -> Unit
             contentPadding = PaddingValues(DalappSpacing.Page),
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
-            if (!supported) {
-                item { Text(stringResource(R.string.web_unsupported)) }
-                return@LazyColumn
-            }
-            item {
+            // Only login storage needs a working WebView. Existing grants
+            // belong to the phone and remain revocable while it is unavailable.
+            if (!supported) item { Text(stringResource(R.string.web_unsupported)) }
+            if (supported) item {
                 SectionCard(stringResource(R.string.browser_keep)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(R.string.browser_keep_hint), Modifier.weight(1f).padding(end = 12.dp))
                         Switch(checked = (settings?.enabled == true), enabled = ready,
                             onCheckedChange = { save ->
-                                if (save) perform { resident.changeLogin(checkNotNull(settings), "save_login", enabled = true) } else change = Change.DISABLE
+                                if (save) perform { resident.changeLogin(it, "save_login", enabled = true) } else change = Change.DISABLE
                             })
                     }
                 }
             }
-            item {
+            if (supported) item {
                 SectionCard(stringResource(R.string.browser_data)) {
                     TextButton(onClick = { change = Change.SITE }, enabled = ready && clearing == null && settings?.enabled == true) {
                         Text(stringResource(R.string.browser_clear_site))
@@ -84,22 +85,23 @@ internal fun BrowserSettingsScreen(resident: AndroidResident, onBack: () -> Unit
                     TextButton(onClick = { change = Change.CLEAR }, enabled = ready) {
                         Text(stringResource(R.string.browser_clear_all), color = MaterialTheme.colorScheme.error)
                     }
-                    when {
-                        busy != null -> Text(stringResource(R.string.browser_clearing, busy.orEmpty()))
-                        clearing != null -> {
-                            Text(stringResource(R.string.web_clear_interrupted, clearing), color = MaterialTheme.colorScheme.error)
-                            TextButton(onClick = { perform { resident.finishSiteClear(checkNotNull(settings)) } }) {
-                                Text(stringResource(R.string.web_clear_resume))
-                            }
+                    if (!busy && clearing != null) {
+                        Text(stringResource(R.string.web_clear_interrupted, clearing), color = MaterialTheme.colorScheme.error)
+                        TextButton(onClick = { perform { resident.finishSiteClear(it) } }) {
+                            Text(stringResource(R.string.web_clear_resume))
                         }
-                        result == false -> Text(stringResource(R.string.web_problem), color = MaterialTheme.colorScheme.error)
-                        result == true -> Text(stringResource(R.string.browser_updated))
                     }
                 }
             }
             item {
+                when {
+                    busy -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                    result == false -> Text(stringResource(R.string.web_problem), color = MaterialTheme.colorScheme.error)
+                    result == true -> Text(stringResource(R.string.browser_updated))
+                }
                 Text(stringResource(R.string.browser_access), style = MaterialTheme.typography.titleMedium)
-                if (grants.isEmpty()) Text(stringResource(R.string.browser_access_empty))
+                if (settings != null && grants.isEmpty()) Text(stringResource(
+                    if (supported) R.string.browser_access_empty else R.string.web_no_grants))
             }
             items(grants.sortedWith(compareBy<SiteGrant>({ it.origin }, { assistants[it.assistant] }))) { grant ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -159,12 +161,12 @@ internal fun BrowserSettingsScreen(resident: AndroidResident, onBack: () -> Unit
         },
         confirmButton = {
             TextButton(enabled = ready && (pending != Change.SITE || site != null), onClick = {
-                perform {
+                perform { before ->
                     when (pending) {
-                        Change.DISABLE -> resident.changeLogin(checkNotNull(settings), "save_login", enabled = false)
-                        Change.CLEAR -> resident.changeLogin(checkNotNull(settings), "clear")
-                        Change.SITE -> resident.changeLogin(checkNotNull(settings), "erase", site = checkNotNull(site), input = input)
-                        Change.REVOKE -> resident.changeLogin(checkNotNull(settings), "revoke", grant = checkNotNull(selected))
+                        Change.DISABLE -> resident.changeLogin(before, "save_login", enabled = false)
+                        Change.CLEAR -> resident.changeLogin(before, "clear")
+                        Change.SITE -> resident.changeLogin(before, "erase", site = checkNotNull(site), input = input)
+                        Change.REVOKE -> resident.changeLogin(before, "revoke", grant = checkNotNull(selected))
                     }
                 }
             }) { Text(if (pending == Change.SITE) stringResource(R.string.browser_clear_confirm) else label) }

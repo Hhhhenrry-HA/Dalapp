@@ -1,0 +1,26 @@
+<resources>
+    <string name="terminal_connecting">连接中…</string>
+    <string name="terminal_connected">已连接</string>
+    <string name="terminal_closing">正在断开…</string>
+    <string name="terminal_closed">已断开</string>
+    <string name="terminal_close_unconfirmed">未能确认连接已关闭，请先检查服务器上的会话。</string>
+    <string name="terminal_reconnect">重新连接</string>
+    <string name="terminal_confirm_reconnect">断开当前终端并重新连接？</string>
+    <string name="terminal_confirm_close">关闭终端会话？</string>
+    <string name="terminal_leave">关闭并离开</string>
+    <string name="terminal_stay">留在终端</string>
+    <string name="terminal_disconnect_note">断开连接后，服务器上的命令可能仍在运行。重新连接不会重发命令。</string>
+    <string name="terminal_discard">离开将丢弃未发送的输入。</string>
+    <string name="terminal_lost">连接已中断。请重新连接，先核对服务器上的执行结果。</string>
+    <string name="terminal_unsure">发送中断，服务器可能已收到输入。请在重新发送前核对结果。</string>
+    <string name="terminal_busy">另一个连接还在使用中，请稍后再连接。</string>
+    <string name="terminal_route">线路已变化，请重新连接。</string>
+    <string name="terminal_stale">账号已变化，请返回服务器列表重新选择。</string>
+    <string name="terminal_denied">已登录，服务器未能打开交互式终端。请检查账号的终端权限。</string>
+    <string name="terminal_clear">清屏</string>
+    <string name="terminal_input">输入命令…</string>
+    <string name="terminal_send">执行</string>
+    <string name="terminal_waiting">等待终端输出…</string>
+    <string name="terminal_ctrl_c" translatable="false">Ctrl+C</string>
+    <string name="terminal_tab" translatable="false">Tab</string>
+</resources>

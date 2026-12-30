@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+import java.io.Serializable
 import java.util.Properties
 import java.net.URI
 import java.security.MessageDigest
@@ -30,8 +32,11 @@ val serverAssets = tasks.register<PackageServerAssets>("packageServerAssets") {
 }
 
 // Separate, unmodified CLI. Do not link it to Dalapp or load it as a JNI library.
+data class ProxyAsset(val arch: String, val sha256: String) : Serializable
+
 abstract class PackageProxy : DefaultTask() {
     @get:Input abstract val version: Property<String>
+    @get:Input abstract val assets: MapProperty<String, ProxyAsset>
     @get:OutputDirectory abstract val binaries: DirectoryProperty
     @get:OutputDirectory abstract val notices: DirectoryProperty
 
@@ -41,13 +46,7 @@ abstract class PackageProxy : DefaultTask() {
             connectTimeout = 30_000
             readTimeout = 120_000
         }.getInputStream().use { it.readBytes() }
-        val assets = mapOf(
-            "arm64-v8a" to ("arm64-v8" to "1e2f2490f732cb1bc9e359f9212a3e5ed614a3589e313053b03f07147513806a"),
-            "armeabi-v7a" to ("armv7" to "e77ff7081a182b37b450375733682aa7160cfde2bf36562b2d4cd9b94662976f"),
-            "x86_64" to ("amd64" to "405d6c8e52944c250328277618292827b5fbe81b4340f59623c847c30d9f45ab"),
-            "x86" to ("386" to "6b55c5c3c2f12ec2d020c64548d3e313a39aceacc4e2471b33041fe7cb9e2f10"),
-        )
-        assets.forEach { (abi, asset) ->
+        assets.get().forEach { (abi, asset) ->
             val (arch, expected) = asset
             val bytes = fetch("https://github.com/MetaCubeX/mihomo/releases/download/$tag/mihomo-android-$arch-$tag.gz")
             check(MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) } == expected)
@@ -62,8 +61,17 @@ abstract class PackageProxy : DefaultTask() {
     }
 }
 
-val proxyVersion = "v1.19.27"
-val packageProxy = tasks.register<PackageProxy>("packageProxy") { version.set(proxyVersion) }
+val platformFile = rootProject.layout.projectDirectory.file("gradle/android-targets.json")
+val androidPlatform = JsonSlurper().parseText(providers.fileContents(platformFile).asText.get()) as Map<*, *>
+val proxyVersion = androidPlatform["ProxyVersion"] as String
+val proxyAssets = (androidPlatform["Targets"] as Map<*, *>).values.associate { value ->
+    val target = value as Map<*, *>
+    (target["Abi"] as String) to ProxyAsset(target["Proxy"] as String, target["ArchiveSha256"] as String)
+}
+val packageProxy = tasks.register<PackageProxy>("packageProxy") {
+    version.set(proxyVersion)
+    assets.set(proxyAssets)
+}
 
 androidComponents {
     onVariants { variant ->
@@ -86,6 +94,7 @@ android {
         keepDebugSymbols += "**/libmihomo.so"
     }
     defaultConfig {
+        ndk.abiFilters.addAll(proxyAssets.keys)
         buildConfigField("String", "MIHOMO_VERSION", "\"$proxyVersion\"")
         val catalog = providers.gradleProperty("dalappCatalog").getOrElse("https://raw.githubusercontent.com/Hhhhenrry-HA/dsh-plugins/main/catalog.json")
         require(catalog.isEmpty() || catalog.matches(Regex("https://[a-zA-Z0-9.:-]+/[a-zA-Z0-9._/-]*catalog[.]json")))

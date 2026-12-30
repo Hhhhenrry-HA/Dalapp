@@ -41,6 +41,25 @@ jobs:
       - name: Test Rust workspace offline
         shell: pwsh
         run: cargo test --manifest-path native/Cargo.toml --target-dir native/mobile/target/jvm --workspace --release --locked --offline --no-fail-fast
+      - name: Reopen one day of private and mixed coding sessions offline
+        if: inputs.target == 'android-candidate'
+        shell: pwsh
+        env:
+          DALAPP_CODING_DAYS: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $build = Get-Item -LiteralPath native/mobile/target/jvm
+          if ($build.PSDrive.Free -lt 2GB) { throw 'Insufficient space for the isolated chat archives' }
+          $cases = @{ private = 'private_coding_window'; mixed = 'coding_history_window' }
+          foreach ($scenario in $cases.Keys) {
+            $env:DALAPP_CODING_RECEIPT = Join-Path $env:RUNNER_TEMP "coding-$scenario.json"
+            $testFilter = @("chat::scale::coding::$($cases[$scenario])", '--', '--exact', '--nocapture')
+            if ($scenario -eq 'private') { $testFilter += '--ignored' }
+            cargo test --manifest-path native/Cargo.toml --target-dir $build.FullName -p dalapp-kernel --lib --release --locked --offline @testFilter
+            $receipt = Get-Content -LiteralPath $env:DALAPP_CODING_RECEIPT -Raw | ConvertFrom-Json
+            if ($receipt.scenario -cne $scenario -or $receipt.events -ne 3000) { throw "Incomplete $scenario archive" }
+          }
       - name: Check the desktop JNI bridge offline
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -115,6 +134,23 @@ jobs:
         run: |
           ./gradlew test :app:assembleRelease -PverifyUnsigned=true --console=plain --stacktrace
           test -s app/build/outputs/apk/release/app-release-unsigned.apk
+      - name: Check the release APK against the Android targets
+        shell: pwsh
+        run: |
+          $platform = Get-Content -LiteralPath gradle/android-targets.json -Raw | ConvertFrom-Json -AsHashtable
+          $apk = [IO.Compression.ZipFile]::OpenRead((Resolve-Path 'app/build/outputs/apk/release/app-release-unsigned.apk').Path)
+          try {
+            $libs = @($apk.Entries | Where-Object FullName -like 'lib/*/*.so')
+            $actual = @($libs | ForEach-Object { $_.FullName.Split('/')[1] } | Sort-Object -Unique)
+            if (Compare-Object -CaseSensitive $platform.Targets.Values.Abi $actual) { throw "Unexpected APK architectures: $actual" }
+            foreach ($target in $platform.Targets.Values) {
+              $proxy = $apk.GetEntry("lib/$($target.Abi)/libmihomo.so").Open()
+              try {
+                $digest = (Get-FileHash -Algorithm SHA256 -InputStream $proxy).Hash
+                if ($digest -ne $target.BinarySha256) { throw "Unexpected network binary: $($target.Abi)" }
+              } finally { $proxy.Dispose() }
+            }
+          } finally { $apk.Dispose() }
       # A successful Gradle run can still skip Linux isolation tests. Preserve the JUnit outcomes either way.
       - name: Upload test reports including skips
         if: ${{ !cancelled() }}

@@ -238,9 +238,10 @@ impl Home {
         serde_json::to_value(draft).map_err(|_| Error::Storage)
     }
 
-    // Only a definitely unaccepted reply to a card from this session is
-    // eligible for manual recovery. Never turn an unknown dispatch into a draft.
-    pub(crate) fn keep_reply(&self, key: &Credential, notice: &Notice, text: &str) -> Result<bool> {
+    /// Only a definitely unaccepted reply to a card from this session is
+    /// eligible for manual recovery. Revoking permission to send does not
+    /// prevent the owner from retrieving the input in the original chat.
+    pub fn keep_reply(&self, key: &Credential, notice: &Notice, text: &str) -> Result<bool> {
         let NoticeKind::Answer {
             target,
             can_reply: true,
@@ -273,11 +274,10 @@ impl Home {
         {
             return Ok(false);
         }
-        self.allow_phone_reply(&mut state, address)?;
         let db = state.device(self)?;
         Ok(db.execute(
             "INSERT INTO phone_unsent(run,address,body)
-            SELECT ?,?,? WHERE (SELECT count(*) FROM phone_unsent)<32 ON CONFLICT(run) DO NOTHING",
+            SELECT ?,?,? WHERE (SELECT count(body) FROM phone_unsent)<32 ON CONFLICT(run) DO NOTHING",
             params![notice.run, address, text],
         )? == 1)
     }
@@ -298,7 +298,7 @@ impl Home {
         if run.is_none() && accept.is_none() {
             return Ok(tx
                 .query_row(
-                    "SELECT run,body FROM phone_unsent WHERE address=? ORDER BY run LIMIT 1",
+                    "SELECT run,body FROM phone_unsent WHERE address=? AND body IS NOT NULL ORDER BY run LIMIT 1",
                     [address],
                     |r| Ok(json!({"run":r.get::<_,i64>(0)?,"body":r.get::<_,String>(1)?})),
                 )
@@ -310,7 +310,7 @@ impl Home {
         };
         let text = tx
             .query_row(
-                "DELETE FROM phone_unsent WHERE address=? AND run=? RETURNING body",
+                "SELECT body FROM phone_unsent WHERE address=? AND run=? AND body IS NOT NULL",
                 params![address, run],
                 |r| r.get::<_, String>(0),
             )
@@ -321,6 +321,9 @@ impl Home {
         } else {
             Value::Null
         };
+        // Keep only the consumed ticket for this process. A delayed delivery
+        // cannot send or reinsert the input after an accept or discard.
+        tx.execute("UPDATE phone_unsent SET body=NULL WHERE run=?", [run])?;
         tx.commit()?;
         Ok(result)
     }
@@ -335,11 +338,18 @@ impl Home {
         &self,
         state: &mut crate::home::Inner,
         address: &str,
+        run: i64,
     ) -> Result<()> {
         let device = state.device(self)?;
         let prefs = controls(device)?;
         if !prefs.alerts || !prefs.inline_reply || muted(device, address)? {
             return Err(Error::Denied);
+        }
+        if device
+            .prepare_cached("SELECT 1 FROM phone_unsent WHERE run=?")?
+            .exists([run])?
+        {
+            return Err(Error::Stale);
         }
         Ok(())
     }

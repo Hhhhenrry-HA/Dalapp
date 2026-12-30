@@ -18,6 +18,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import androidx.core.content.FileProvider
@@ -26,11 +27,13 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 import com.henry.dalapp.agent.MessageAttachment
+import com.henry.dalapp.integration.assistantDeviceUnlocked
 import com.henry.dalapp.mobile.PhoneHome
 import java.io.File
 import java.io.InputStream
 import java.util.UUID
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 
 /** Android grants may expire on process death. Finish the private copy before
  * exposing an attachment to the editor. Labels are never filesystem paths. */
@@ -133,10 +136,26 @@ internal fun rememberComposerMedia(draft: EditorDraft, leave: () -> Unit): Compo
     }
     val audio = LocalAudio.current
     val scope = rememberCoroutineScope()
-    var loadingVoice by remember { mutableStateOf(false) }
+    val state by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val window = LocalWindowInfo.current
+    var startingVoice by remember(draft) { mutableStateOf<Job?>(null) }
+    var microphone by remember(draft) { mutableStateOf<CompletableDeferred<Boolean>?>(null) }
     val permission = rememberLauncherForActivityResult(RequestPermission()) { granted ->
-        address = null
-        if (!granted) draft.error = R.string.chat_speech_error_mic_permission
+        microphone?.complete(granted)
+    }
+    // The permission dialog can pause this editor. Leaving the app or the
+    // conversation must instead discard the click, including after recreation.
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { if (microphone == null) startingVoice?.cancel() }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { startingVoice?.cancel() }
+    fun focused() = state == Lifecycle.State.RESUMED && window.isWindowFocused
+    fun canRecord() = focused() && audio.visible && !audio.busy &&
+        !draft.loading && !draft.importing && assistantDeviceUnlocked(context)
+    suspend fun readyForVoice(): Boolean {
+        // The menu or Android's permission dialog can still hold focus.
+        if (!focused() && assistantDeviceUnlocked(context)) {
+            withTimeoutOrNull(2_000) { snapshotFlow { focused() }.first { it } }
+        }
+        return canRecord()
     }
     val voice = rememberLauncherForActivityResult(StartActivityForResult()) { result ->
         if (accept() && result.resultCode == Activity.RESULT_OK) {
@@ -146,7 +165,7 @@ internal fun rememberComposerMedia(draft: EditorDraft, leave: () -> Unit): Compo
     }
     fun start(issue: Int, action: () -> Unit) {
         leave()
-        if (address != null || audio.busy || loadingVoice) {
+        if (address != null || audio.busy || startingVoice != null) {
             draft.error = R.string.composer_capture_busy
             return
         }
@@ -174,40 +193,63 @@ internal fun rememberComposerMedia(draft: EditorDraft, leave: () -> Unit): Compo
             }
         },
         {
-            if (!loadingVoice && !audio.busy && address == null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                loadingVoice = true
+            if (startingVoice == null && !audio.busy && address == null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                startingVoice = currentCoroutineContext().job
                 try {
+                    when (draft.error) {
+                        R.string.chat_speech_error_mic_permission, R.string.composer_retry_voice_capture,
+                        R.string.chat_speech_recording_error, R.string.composer_system_voice_unavailable -> draft.error = null
+                    }
                     val config = audio.binding.load()
-                    if (!audio.visible) return@launch
+                    if (!readyForVoice()) {
+                        draft.error = R.string.composer_retry_voice_capture
+                        return@launch
+                    }
                     leave()
                     audio.player.stopPlayback()
-                    when {
-                        config.input == AsrProvider.SYSTEM -> {
-                            loadingVoice = false
-                            start(R.string.composer_system_voice_unavailable) {
-                                voice.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM))
-                            }
+                    if (config.input == AsrProvider.SYSTEM) {
+                        startingVoice = null
+                        start(R.string.composer_system_voice_unavailable) {
+                            voice.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM))
                         }
-                        context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED -> {
-                            address = draft.address
-                            permission.launch(Manifest.permission.RECORD_AUDIO)
-                        }
-                        else -> audio.mic.start(config.revision)
+                        return@launch
                     }
+                    fun granted() = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    if (!granted()) {
+                        val answer = CompletableDeferred<Boolean>()
+                        microphone = answer
+                        val allowed = try {
+                            permission.launch(Manifest.permission.RECORD_AUDIO)
+                            answer.await()
+                        } finally { microphone = null }
+                        if (!allowed) {
+                            draft.error = R.string.chat_speech_error_mic_permission
+                            return@launch
+                        }
+                        if (!readyForVoice() || audio.binding.load().revision != config.revision || !canRecord()) {
+                            draft.error = R.string.composer_retry_voice_capture
+                            return@launch
+                        }
+                        if (!granted()) {
+                            draft.error = R.string.chat_speech_error_mic_permission
+                            return@launch
+                        }
+                        audio.player.stopPlayback()
+                    }
+                    audio.mic.start(config.revision)
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { address = null; draft.error = R.string.chat_speech_recording_error }
-                finally { loadingVoice = false }
+                finally { startingVoice = null }
             }
         },
     )
     val request = LocalCapture.current
     if (request != null && request.entry.target == draft.address) {
         var dispatched by remember(request.entry) { mutableStateOf(false) }
-        val state by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
         val mic by audio.mic.recording.collectAsState()
-        val available = state == Lifecycle.State.RESUMED && LocalWindowInfo.current.isWindowFocused &&
-            !draft.loading && !draft.importing && address == null && !loadingVoice &&
+        val available = focused() &&
+            !draft.loading && !draft.importing && address == null && startingVoice == null &&
             mic.phase == com.henry.dalapp.speech.RecordingPhase.IDLE
         LaunchedEffect(request.entry, available, dispatched) {
             if (!available) return@LaunchedEffect

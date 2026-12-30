@@ -519,6 +519,91 @@ fn revoked_memory_never_reaches_the_next_dispatch_or_a_restored_model_step() -> 
     Ok(())
 }
 
+// Waiting past an idle fold must not force a new answer that could buy
+// the same external action twice. Only the failed model step may resume.
+#[test]
+fn idle_fold_keeps_the_failed_step_and_its_tool_receipt_after_reopen() -> Result<()> {
+    use dalapp_kernel::{
+        channels::ChannelTools,
+        resources::{ResourceHost, Resources},
+    };
+    struct Local;
+    impl ResourceHost for Local {}
+
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let history = ["a".repeat(4096), "b".repeat(4096), "c".repeat(4096)];
+    let (h, k, t) = setup(dir.path(), &history, 32768)?;
+    let run = submit(&h, &k, &t, "unfinished")?;
+    let counter = Counter::default();
+    let model = Model(|req: &Request| match req.messages.last() {
+        Some(Message::User(text)) if text == "unfinished" => Ok(Turn {
+            calls: vec![call("once")],
+            ..answer("")
+        }),
+        Some(Message::Tool { id, .. }) if id == "once" => Err(Error::Retryable),
+        _ => panic!("unexpected step"),
+    });
+    assert!(matches!(
+        h.converse(
+            run,
+            &Runtime::new("local", &model)
+                .with_tools(&counter)
+                .retry_delays(&[])
+        ),
+        Err(Error::Retryable)
+    ));
+    let step = h.resume_step(&k, &t, run)?.ok_or(Error::Missing)?;
+    {
+        let installed = &[("local", 1)];
+        let due = h
+            .next_idle(&k, installed, |_| false)?
+            .ok_or(Error::Missing)?;
+        let meter = ContextMeter {
+            resources: Resources::new(&h, &k, &Local),
+            channels: ChannelTools::new(&h, &k),
+            place: None,
+        };
+        let ready = h
+            .claim_idle(&k, &due, due.due, installed, &meter)?
+            .ok_or(Error::Missing)?;
+        let summary = Model(|req: &Request| {
+            assert!(!json!(req.messages).to_string().contains("unfinished"));
+            Ok(answer("archived"))
+        });
+        assert_eq!(
+            h.converse(
+                ready.run,
+                &Runtime::new("local", &summary).with_context_meter(&meter)
+            )?,
+            Phase::Compacted
+        );
+    }
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    let page = h.timeline(&k, &t, "", None, 8)?;
+    assert!(page.checkpoint.is_some());
+    assert_eq!(page.latest, Some(run));
+    assert_eq!(h.resume_step(&k, &t, run)?.as_ref(), Some(&step));
+    h.resume_model(&k, &t, run, &step)?;
+    let reply = Model(|req: &Request| {
+        assert!(
+            matches!(req.messages.last(), Some(Message::Tool { id, value })
+            if id == "once" && value == &json!({"v":"once"}))
+        );
+        Ok(answer("done"))
+    });
+    assert_eq!(
+        h.converse(run, &Runtime::new("local", &reply).with_tools(&counter))?,
+        Phase::Answered
+    );
+    assert_eq!(counter.effects.borrow().as_slice(), ["once"]);
+    assert!(matches!(
+        h.resume_model(&k, &t, run, &step),
+        Err(Error::Stale)
+    ));
+    Ok(())
+}
+
 #[test]
 fn history_change_invalidates_continuation_even_if_the_same_question_is_still_last() -> Result<()> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;

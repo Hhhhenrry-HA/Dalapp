@@ -510,7 +510,7 @@ impl Home {
         let mut state = self.state()?;
         let seen = if phone {
             Grant::owner(&state.db, owner)?;
-            self.allow_phone_reply(&mut state, &target.assistant)?;
+            self.allow_phone_reply(&mut state, &target.assistant, notice.run)?;
             Some(self.phone_choice(&mut state, &target.assistant)?)
         } else {
             None

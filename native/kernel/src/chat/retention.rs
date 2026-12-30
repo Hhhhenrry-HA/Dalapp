@@ -263,6 +263,10 @@ fn reduction_requires_an_old_covered_settled_read_and_preserves_write_receipts()
         "UPDATE chat_operations SET outcome='reconciled',receipt='verified'",
         [],
     )?;
+    db.execute("UPDATE messages SET pinned=1 WHERE seq=1", [])?;
+    assert_eq!(reduce(&db, now)?, 0);
+    assert!(indexed("仅中段")?);
+    db.execute("UPDATE messages SET pinned=0 WHERE seq=1", [])?;
     assert_eq!(reduce(&db, now)?, 1);
     assert!(!indexed("仅中段")? && indexed("开头")? && indexed("结尾")? && indexed("写入")?);
     crate::search::rebuild_home(&db)?;

@@ -5,6 +5,7 @@ import android.app.*
 import android.content.*
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
@@ -17,6 +18,7 @@ import com.henry.dalapp.MainActivity
 import com.henry.dalapp.MaintenanceWorker
 import com.henry.dalapp.R
 import com.henry.dalapp.mobile.*
+import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 
@@ -25,6 +27,7 @@ private const val REPLY = "dalapp.chat.REPLY"
 private const val RESULT = "text"
 private const val MESSAGE = 4730
 private const val ATTENTION = 4731
+private const val BROADCAST_BUDGET = 7_000L
 
 internal fun uriForRun(item: JsonObject) = Uri.Builder().scheme("dalapp-run").authority("local")
     .appendPath(item.string("run")).build()
@@ -41,6 +44,9 @@ internal fun JsonObject.location() = chatLocation(string("address"), this["threa
 
 internal class ChatNotifications(private val app: Application, private val resident: AndroidResident) {
     private val manager = checkNotNull(app.getSystemService(NotificationManager::class.java))
+    private fun permitted() = manager.areNotificationsEnabled() && (Build.VERSION.SDK_INT < 33 ||
+        app.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED)
     private var running = JsonArray(emptyList())
     private var checks: Set<String>? = null
     private var enabled: Boolean? = null
@@ -109,7 +115,7 @@ internal class ChatNotifications(private val app: Application, private val resid
         replies = allowReplies
         val pending = state.getValue("pending").jsonArray
         if (pending.isEmpty()) return false
-        if (manager.areNotificationsEnabled()) {
+        if (permitted()) {
             for (card in state.getValue("cards").jsonArray) show(card.jsonObject)
         }
         resident.read {
@@ -119,16 +125,70 @@ internal class ChatNotifications(private val app: Application, private val resid
     }
 
     @SuppressLint("MissingPermission")
-    private fun retireReply(tag: String, card: Notification) {
+    private fun retireReply(tag: String, card: Notification, feedback: Int? = null) {
         val actions = card.actions ?: return
         if (actions.isEmpty()) return
         // A reply ticket lives only in the session that posted it. Keep
         // the outcome and its navigation, without an unusable input box.
         for (action in actions) action.actionIntent?.cancel()
-        if (manager.areNotificationsEnabled()) {
-            manager.notify(tag, MESSAGE, Notification.Builder.recoverBuilder(app, card)
-                .setActions().setOnlyAlertOnce(true).build())
+        if (permitted()) {
+            val original = card.clone().apply {
+                this.actions = null
+                extras.remove(REPLY)
+            }
+            val updated = Notification.Builder.recoverBuilder(app, original).setOnlyAlertOnce(true)
+            if (feedback != null) updated.setContentText(app.getString(feedback))
+            manager.notify(tag, MESSAGE, updated.build())
         }
+    }
+
+    internal suspend fun receiveReply(intent: Intent, received: Long): Int {
+        val text = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(RESULT)?.toString()
+        val uri = checkNotNull(intent.data)
+        val ticket = checkNotNull(uri.getQueryParameter(REPLY))
+        val tag = checkNotNull(intent.getStringExtra("chat"))
+        val notice = Json.parseToJsonElement(checkNotNull(intent.getStringExtra("notice"))).jsonObject
+        check(notice.number("run") == uri.lastPathSegment?.toLongOrNull())
+        fun posted() = manager.activeNotifications.firstOrNull {
+            it.id == MESSAGE && it.tag == tag && it.notification.extras.getString(REPLY) == ticket &&
+                it.notification.actions.orEmpty().any { action -> !action.remoteInputs.isNullOrEmpty() }
+        }?.notification
+        fun allowed() = assistantDeviceUnlocked(app) && permitted() &&
+            manager.getNotificationChannel(chatResult.id)?.let { it.importance != NotificationManager.IMPORTANCE_NONE } == true &&
+            posted() != null && SystemClock.elapsedRealtime() - received < BROADCAST_BUDGET
+
+        val feedback = if (text.isNullOrBlank()) R.string.notification_reply_expired else try {
+            // The phone can lock or the card can be dismissed while waiting
+            // for the resident. Only keep the input if either check fails.
+            val live = allowed()
+            resident.change {
+                val input: JsonObjectBuilder.() -> Unit = { put("notice", notice); put("text", text) }
+                fun retain() = if (command("keep_phone_reply", input).jsonPrimitive.boolean)
+                    R.string.notification_reply_retained else R.string.notification_reply_expired
+                if (!live || !allowed()) return@change retain()
+                val reply = try { command("phone_reply", input).jsonObject }
+                catch (e: HomeFailure) {
+                    if (e.code == "denied") return@change retain()
+                    throw e
+                }
+                when {
+                    reply["retained"] == JsonPrimitive(true) -> R.string.notification_reply_retained
+                    reply["Admitted"] is JsonObject -> R.string.notification_reply_sent
+                    else -> R.string.notification_reply_unknown
+                }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            when (e.bindingCode()) {
+                "stale", "denied", "conflict" -> R.string.notification_reply_expired
+                "invalid", "busy", "missing", "budget" -> R.string.notification_reply_not_saved
+                else -> R.string.notification_reply_unknown
+            }
+        }
+        // Keep the original navigation on failure. Never replace a newer
+        // answer or re-post a card the user already dismissed.
+        posted()?.let { retireReply(tag, it, feedback) }
+        return feedback
     }
 
     @SuppressLint("MissingPermission")
@@ -141,18 +201,22 @@ internal class ChatNotifications(private val app: Application, private val resid
         val title = app.getString(type.label)
         val card = Notification.Builder(app, type.id)
             .setContentTitle(item.string("name")).setSubText(title)
-            .setExtras(android.os.Bundle().apply { putLong("run", item.number("run")) })
             .setContentText(app.getString(if (input) R.string.generation_approval_body else R.string.task_notice_local_body))
             .setSmallIcon(android.R.drawable.ic_dialog_info).setVisibility(Notification.VISIBILITY_SECRET)
             .setOnlyAlertOnce(true).setContentIntent(app.openChat(link))
         if (reply != null) {
-            val intent = Intent(app, ChatReplyReceiver::class.java).setAction(REPLY).setData(uriForRun(item))
+            val ticket = UUID.randomUUID().toString()
+            card.setExtras(android.os.Bundle().apply { putString(REPLY, ticket) })
+            val intent = Intent(app, ChatReplyReceiver::class.java).setAction(REPLY)
+                .setData(uriForRun(item).buildUpon().appendQueryParameter(REPLY, ticket).build())
                 .putExtra("notice", reply.toString()).putExtra("chat", link.toString())
             val token = PendingIntent.getBroadcast(app, 0, intent,
                 PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_MUTABLE)
             val label = app.getString(R.string.notification_reply_action)
             val action = Notification.Action.Builder(null, label, token)
                 .addRemoteInput(RemoteInput.Builder(RESULT).setLabel(label).build())
+                .setAllowGeneratedReplies(false)
+            if (Build.VERSION.SDK_INT >= 28) action.setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
             if (Build.VERSION.SDK_INT >= 31) action.setAuthenticationRequired(true)
             card.addAction(action.build())
         }
@@ -182,8 +246,15 @@ class ChatReplyReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext as DalappApplication
         val run = intent.data?.lastPathSegment?.toLongOrNull() ?: return
+        val received = SystemClock.elapsedRealtime()
+        val uncertain = if (intent.action == STOP_RUN) R.string.task_notice_failed else R.string.notification_reply_unknown
         val result = goAsync()
-        CoroutineScope(Dispatchers.Main).launch {
+        CoroutineScope(Dispatchers.Main.immediate).launch {
+            val release = launch {
+                delay(BROADCAST_BUDGET)
+                result.finish()
+                Toast.makeText(app, uncertain, Toast.LENGTH_LONG).show()
+            }
             try {
                 val feedback = when (intent.action) {
                     STOP_RUN -> {
@@ -191,40 +262,19 @@ class ChatReplyReceiver : BroadcastReceiver() {
                         app.tasks.refreshWork()
                         return@launch
                     }
-                    REPLY -> {
-                        val text = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(RESULT)?.toString()
-                        if (text.isNullOrBlank()) return@launch
-                        if (!assistantDeviceUnlocked(app)) R.string.notification_reply_expired
-                        else {
-                            val notice = Json.parseToJsonElement(checkNotNull(intent.getStringExtra("notice"))).jsonObject
-                            check(notice.number("run") == run)
-                            val result = app.resident.change {
-                                command("phone_reply") { put("notice", notice); put("text", text) }.jsonObject
-                            }
-                            app.tasks.refreshWork()
-                            if ("retained" in result) R.string.notification_reply_retained
-                            else R.string.notification_reply_sent
-                        }
-                    }
+                    REPLY -> app.tasks.receiveReply(intent, received)
                     else -> return@launch
                 }
                 Toast.makeText(app, feedback, Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {
-                val message = if (intent.action == STOP_RUN) R.string.task_notice_failed else when (e.bindingCode()) {
-                    "stale", "denied", "conflict" -> R.string.notification_reply_expired
-                    "invalid", "busy", "missing" -> R.string.notification_reply_not_saved
-                    else -> R.string.notification_reply_unknown
-                }
-                Toast.makeText(app, message, Toast.LENGTH_LONG).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                Toast.makeText(app, uncertain, Toast.LENGTH_LONG).show()
             } finally {
-                if (intent.action == REPLY) {
-                    val tag = intent.getStringExtra("chat")
-                    val manager = app.getSystemService(NotificationManager::class.java)
-                    if (manager != null && manager.activeNotifications.any {
-                            it.id == MESSAGE && it.tag == tag && it.notification.extras.getLong("run") == run
-                        }) manager.cancel(tag, MESSAGE)
+                if (release.isActive) {
+                    release.cancel()
+                    result.finish()
                 }
-                result.finish()
             }
         }
     }

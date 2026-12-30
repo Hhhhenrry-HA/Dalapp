@@ -93,6 +93,53 @@ internal class McpJourneyTest : OriginalScreenJourney() {
                 button(name)
                 await { has(answer) }
             }
+            // A removed grant must stay removed. A stale switch must not start
+            // a replacement service or carry the old secret to its new address.
+            val previous = h.tools("list").jsonArray.single().jsonObject
+            screen(AndroidResident { h }) {
+                button(getString(R.string.home_me))
+                button(getString(R.string.assistant_drawer_settings))
+                button(getString(R.string.settings_mcp))
+                button(getString(R.string.ext_draft))
+                button(name)
+                button(getString(R.string.ext_save))
+                await { has(getString(R.string.ext_none)) }
+            }
+            val revoked = h.tools("list").jsonArray.single().jsonObject
+            assertTrue(revoked.getValue("grant").jsonArray.isEmpty())
+            assertTrue(revoked.flag("enabled"))
+            assertTrue(revoked.flag("has_key"))
+            fun staleSwitch(on: Boolean) = h.tools("toggle_mcp") {
+                val item = previous.getValue("item").jsonObject
+                put("id", item.getValue("id"))
+                put("revision", item.getValue("revision"))
+                put("seen", previous.getValue("grant"))
+                put("enabled", on)
+            }
+            assertThrows(NativeBinding.Failure::class.java) { staleSwitch(false) }
+            fun replace(keepKey: Boolean) = h.tools("save") {
+                val item = revoked.getValue("item").jsonObject
+                put("id", item.getValue("id"))
+                put("revision", item.getValue("revision"))
+                put("seen", revoked.getValue("grant"))
+                put("kind", "mcp")
+                put("name", label)
+                put("endpoint", "https://replacement.invalid/mcp")
+                put("token", "")
+                put("keep_key", keepKey)
+                putJsonArray("header_rows") {}
+                putJsonArray("grant") {}
+            }
+            assertThrows(NativeBinding.Failure::class.java) { replace(true) }
+            replace(false)
+            assertThrows(NativeBinding.Failure::class.java) { staleSwitch(true) }
+        }
+        home(false).use { h ->
+            val row = h.tools("list").jsonArray.single().jsonObject
+            assertFalse(row.flag("enabled"))
+            assertFalse(row.flag("has_key"))
+            assertTrue(row.getValue("grant").jsonArray.isEmpty())
+            assertEquals("https://replacement.invalid/mcp", row.getValue("config").jsonObject.string("endpoint"))
         }
         assertEquals(1, invoked)
         assertTrue(calls.none { it.body.contains(key) || (it.url != endpoint && it.headers.contains(key)) })

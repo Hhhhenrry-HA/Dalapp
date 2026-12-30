@@ -23,7 +23,7 @@ $bundle = $PSBoundParameters.ContainsKey('LinuxApkRoot')
 if ($Cloud -and (!$Product -or !$Tests -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {
     throw 'Cloud mode is limited to hosted product verification'
 }
-$platform = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'android-targets.psd1')
+$platform = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../gradle/android-targets.json') | ConvertFrom-Json -AsHashtable
 if (!$Ndk) { $Ndk = Join-Path $Sdk "ndk/$($platform.Ndk)" }
 if (!$Tools) { $Tools = $platform.BuildTools }
 if ($ProxyArchive -and !$Product) { throw 'Proxy input belongs to the product candidate only' }
@@ -95,28 +95,19 @@ $toolsDir = (Resolve-Path -LiteralPath (Join-Path $Sdk "build-tools/$Tools")).Pa
 $expectedSymbols = 'start','startWith','browser','networkSettings','previewTool','toolSettings','editService','retireService','configureResource','removeResource','discoverModels','configureService','removeService','startBound','provisionService','importDocument','workspaceDocument','exchange','issueForwarder','forward','destroyForwarder','close','wake','readable','sample'
 $expectedSymbols += 'speech','portraits','documentText'
 $abis = $platform.Targets
-if (!$Product) {
-    foreach ($key in @($abis.Keys)) {
-        if ($abis[$key].Bits -ne 64) { $abis.Remove($key) }
-    }
-}
 
-function Assert-AndroidElf($headers, $target, [string]$label, [switch]$Resident) {
+function Assert-AndroidElf($headers, $target, [string]$label) {
     $machine = [regex]::Escape($target.Machine)
-    if (!($headers -match "Machine:\s+$machine\s*$") -or !($headers -match "Class:\s+ELF$($target.Bits)\s*$")) {
+    if (!($headers -match "Machine:\s+$machine\s*$") -or !($headers -match "Class:\s+ELF64\s*$")) {
         throw "Unexpected ELF architecture: $label"
     }
-    # Our own Rust libraries always use 16 KiB. Android's system page-size
-    # requirement is for 64-bit ABIs; 32-bit vendor libraries can use 4 KiB.
-    $alignment = if ($Resident -or $target.Bits -eq 64) { '0x4000' } else { '0x(?:1000|4000)' }
     $segments = @($headers -match '^\s*LOAD\s')
-    if (!$segments -or ($segments -notmatch "\s$alignment\s*$")) { throw "ELF alignment: $label" }
+    if (!$segments -or ($segments -notmatch '\s0x4000\s*$')) { throw "ELF alignment: $label" }
 }
 
 foreach ($triple in $abis.Keys) {
     $prefix = $triple.Replace('-', '_')
-    $clang = $abis[$triple].Clang ?? $triple
-    $cc = (Resolve-Path -LiteralPath (Join-Path $bin "${clang}26-clang.cmd")).Path
+    $cc = (Resolve-Path -LiteralPath (Join-Path $bin "${triple}26-clang.cmd")).Path
     Set-Item "env:CC_$prefix" $cc
     Set-Item "env:AR_$prefix" (Join-Path $bin 'llvm-ar.exe')
     Set-Item "env:CARGO_TARGET_$($prefix.ToUpperInvariant())_LINKER" $cc
@@ -124,7 +115,7 @@ foreach ($triple in $abis.Keys) {
     & $Cargo build --manifest-path $manifest --offline --locked --release --target $triple -p dalapp-mobile
     $lib = Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "$triple/release/libdalapp_mobile.so")
     $elf = & (Join-Path $bin 'llvm-readelf.exe') --file-header --program-headers --dynamic --dyn-syms --wide $lib.FullName
-    Assert-AndroidElf $elf $abis[$triple] $triple -Resident
+    Assert-AndroidElf $elf $abis[$triple] $triple
     $jni = @($elf -match 'Java_com_henry_dalapp_mobile_NativeBinding_')
     if ($jni.Count -ne $expectedSymbols.Count) { throw "Unexpected JNI export count: $triple" }
     foreach ($symbol in $expectedSymbols) {
@@ -199,7 +190,8 @@ foreach ($triple in $abis.Keys) {
         Size = (Get-Item -LiteralPath $lib).Length; Sha256 = (Get-FileHash -LiteralPath $lib).Hash.ToLowerInvariant()
     }
 }
-$flags = @('--no-configuration-cache','--console=plain','-p',$android,"-PmobileInput=$work",':packageRelease')
+$flags = @('--no-configuration-cache','--console=plain','-p',$android,"-PmobileInput=$work",
+    "-PmobileAbis=$($abis.Values.Abi -join ',')",':packageRelease')
 if ($Cloud) {
     $flags += @('-PverifyCandidate=true','--continue','--stacktrace')
 } else {
@@ -302,7 +294,8 @@ try {
         if ($descriptors -match '/(agent/(AgentRunner|AgentControl|ContextCompactor|DirectLlmClient|LlmAdapter|LlmChatRequest|LlmTurn|GroupTurn|TaskPlanTool)|storage/(DalappDatabase[^/;]*|DalappRepository|MailEvent|WorkDesk|LiveHistory|TurnHandle|TurnBridge|GroupStore|GroupStoreKt|ChangedPositions)|feature/chat/(RunLog|PhoneOutbox|WorkToolsKt)|tasks/TaskStore)[;$]') {
             throw 'Retired Kotlin execution or storage in Android shell'
         }
-        'MainActivity','feature/chat/LocalChat','feature/chat/ChatScreenKt','feature/chat/ContextControlsKt',
+        'MainActivity','ui/screens/SshTerminalKt','mobile/JschChannel',
+        'feature/chat/LocalChat','feature/chat/ChatScreenKt','feature/chat/ContextControlsKt',
         'feature/chat/GroupChatScreenKt','feature/chat/GroupBinding','feature/chat/GroupDetailsScreenKt',
         'feature/chat/TaskEditorScreenKt','feature/chat/TaskBinding','TaskWakeJob','TaskSystem',
         'MaintenanceWorker','feature/chat/TaskCenterScreenKt','feature/providers/PresetsScreenKt','feature/providers/ProviderDetailScreenKt',

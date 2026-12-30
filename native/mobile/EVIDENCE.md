@@ -1,4 +1,4 @@
-# P3 Android 离线平台证据 · 2026-12-29
+# P3 Android 离线平台证据 · 2026-12-30
 
 ## 云端合批离线验证
 
@@ -10,6 +10,19 @@
 - [`0add49b` 安卓构建](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52697037300)完成页面编译，DEX 转换在设备 MCP 操作框的 `return@key` 失败。改为按所选动作显示对话框；云端使用 Gradle 的 `--continue` 保留独立任务的失败证据，任一失败仍阻止候选包上传。
 - [`f075b22` 合批](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52700340463)内核、JVM、四架构库、DEX 与打包通过，编译图和运行图各 0 个受限旧模块。原页测试在未选模型的圆环、摘要正文、分身收件地址、群里被点名的消息四处失败，成品检查未执行。复测按实际入口和请求取值：核对单行样本的原文和真实派工地址，按群请求的 `self` 和 `respondTo` 核对被点名的成员和原帖，不改正式提示、权限或收件规则。
 - [`6b7b249` 合批](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52705877377)从圆环选模型到主聊收件、手动整理、重开和跨会话定位通过，独立分身压缩后续问通过。群聊读技能并公开答复后，确认页显示了测试样本复制来的聊天模型别名；新话题用例在页面读回新回复前操作；另有[短派工单后收到超限读件](../../docs/dev/DECISIONS.md#302-超出输入上限的大块回执2026-12-30)失败。复测使用不同的模型显示名，等对应答复可见才切话题，核对实际收件地址。
+
+- [`7d5a881` 合批完成](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52711464088)：Rust 默认工作区、JVM 连接层、原页面离线旅程和成品检查均成功。超限读件压缩后能收件，群成员按自己的模型摘要，连续开新话题可重开回看。[检查报告](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52711464088/artifacts/18226480625)的编译图和运行图受限模块均为 0，DEX 受检旧业务、独立面板与测试类无残留。[未签名 APK](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52711464088/artifacts/18224669594) 为 `com.henry.dalapp.localcandidate`，SHA-256 `efbe0c94c487064af6671e6fada690e0330566a0d79df4306593745ace54f588`。这是原四架构快照，不覆盖后续 [#303](../../docs/dev/DECISIONS.md#303-安卓仅支持-64-位2026-12-30) 及以下增量。
+
+### 安卓本机收尾待验
+
+本次仅静态核对。下列验收使用临时家和隔离服务，结果需与上述旧版快照分开。
+
+- [手动终端](product/src/test/kotlin/com/henry/dalapp/mobile/TerminalJourneyTest.kt)：核对账号后重开，从设备页连接，输入已到达但回执丢失时，重新连接、返回、重开均不能自动发第二次，也不能授权好友（重复执行、越权）。实机另验局域网拒绝与恢复、指纹变化、切线路、中途离开、键盘和输出滚动。
+- [失败后空闲压缩](../probe/tests/chat.rs)、[原聊天自动整理](product/src/test/kotlin/com/henry/dalapp/mobile/MemoryJourneyTest.kt)：后台整理后只继续原失败步骤，已执行工具不重做；费用待核对时重开仍暂停，确认后才能重新整理；私聊和分身各自按原文定位，[撤销](../kernel/src/chat/consolidation/tests.rs)不覆盖后来编辑，[精简](../kernel/src/chat/retention.rs)保住仍需留存的原件（重复扣费、丢失或串用历史）。
+- [通知回复](product/src/test/kotlin/com/henry/dalapp/mobile/NotificationJourneyTest.kt)、[内核回执](../resident/tests/lifecycle.rs)：排队期间锁屏、撤权、卡片失效不得发送；原聊天手动接回一次，保留原草稿，重复投递和重开不再发（泄露、重复扣费）。实机另验系统唤醒失败与恢复、进程被回收和后台通知返回。
+- [语音输入](product/src/test/kotlin/com/henry/dalapp/mobile/MicrophoneJourneyTest.kt)：申请麦克风后锁屏时不得开麦；在原聊天解锁授权后，取消录音、重开仍保留草稿，不能外发转写（隐私泄露、重复扣费）。
+- [试画](product/src/test/kotlin/com/henry/dalapp/mobile/DrawingJourneyTest.kt)、[网站许可](product/src/test/kotlin/com/henry/dalapp/mobile/BrowserJourneyTest.kt)、[MCP](product/src/test/kotlin/com/henry/dalapp/mobile/SearchServiceJourneyTest.kt)：连续点击及坏回执不能再次购买；网页组件不可用仍能撤销单个好友，写入失败不伪报成功，旧页面不能覆盖新授权；改地址后原密钥和授权不随迁（重复扣费、泄露）。实机另验 WebView 退出、上传中换页、代理断开和麦克风授权后切换聊天。
+- [云端核验](../../.github/workflows/verify.yml)：候选核对精确架构、对齐、两张依赖图、DEX 和原页面重开；原应用单验时比对 APK 实际架构和代理摘要（安装失败、旧执行器回流）。
 
 ## 原入口与共享内核
 
@@ -68,7 +81,7 @@
 
 #### 写代码长聊待验
 
-[两组写代码负载](../kernel/src/chat/scale/coding.rs)均按每天 3,000 个可见事件计数，与下方已测的[短消息基线](#历史规模与原页接合)分列。单日和十年规模、耗时与内存峰值采集均待授权，尚无实测数值。
+[两组写代码负载](../kernel/src/chat/scale/coding.rs)均按每天 3,000 个可见事件计数，与下方已测的[短消息基线](#历史规模与原页接合)分列。[候选合批](../../.github/workflows/verify.yml)在 Rust 默认检查通过后核对目标卷剩余空间，单日两组各用独立进程，读取清理完成时写出的场景名和事件数，防止未选中用例也当通过。耗时和内存峰值留在对应步骤日志。本次仅静态核对，单日与十年规模均无实测数值。
 
 - **独立私聊** `private_coding_window`：同一位助手每天 750 轮，每轮含提问、工具调用、回执、答复，带长代码、附件和多次压缩点，重开后应能翻页、查原话与工具结果、定位待压缩和待整理范围并继续发送，私有推理不可搜（卡死、漏记、泄露）。
 - **混合长聊** `coding_history_window`：每天 300 组私聊、分身和群聊事件，每组 10 个，重开后首页、上翻、跨页检索与命中跳转不漏项不串线，工具结果可搜、私有推理不可搜，群发帖、分身续聊与私聊发送仍可用（丢记录、串会话、泄露）。

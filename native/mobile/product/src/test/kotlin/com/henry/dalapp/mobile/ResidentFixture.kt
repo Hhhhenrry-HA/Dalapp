@@ -45,6 +45,7 @@ internal abstract class ResidentFixture {
     protected var responseCode = 200
     protected val resources = mutableMapOf<String, ByteArray>()
     protected var respondGet: ((Upload) -> String)? = null
+    protected var sshChannel: () -> AndroidSsh = { error("Unexpected SSH connection") }
 
     // Intercept below the real Android transport, before DNS or socket creation.
     protected val http = AndroidHttp(OkHttpClient.Builder().addInterceptor { chain ->
@@ -90,6 +91,9 @@ data: [DONE]
                 resources.keys.removeAll { it.substringBefore('\u0000') == id }
             }
         }, object : HttpChannel by http {
+            // Invoked by the same JNI entry as AndroidHttp. Never create a real socket.
+            fun ssh(): AndroidSsh = sshChannel()
+
             override fun prepare(method: ByteArray, url: ByteArray, headers: ByteArray, body: ByteArray,
                 proxy: ByteArray?): HttpChannel.Request {
                 routes.add(proxy?.decodeToString())

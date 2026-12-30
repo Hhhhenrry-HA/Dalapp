@@ -354,6 +354,8 @@ Windows x64；缓存 Rust 1.101.0、JBR 21.0.10、NDK 28.2.13676358、Android SD
 - [Windows 实装及联合回执](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518/artifacts/18270843884)：同一 Linux 备份经 Android JNI 和 Windows 实装恢复，三份家身份互异；页面版本与双架构服务一致。V5 冻结样本盘点通过；旧 Windows 安装清单只读核对，安装新版后模拟旧资料原件不变，缺密钥或恢复未发布拒绝接管，放回后重开原身份。候选卸载重装、登录快捷方式后台运行、开窗、隐藏及重开均核对原进程和原件。
 - [手机实装对照](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518/artifacts/18273265882)：API 35、x86_64、断网，从系统选件恢复同一 Linux 合成包，重启应用后找到原助手。原账户再导出可读 ZIP（2,039 字节），逐文件校验内容和清单，未混入恢复资料，原包未改。v0.0.37 空账户从实际设置页导出 V6（6,458 字节），无凭据，逐项盘点通过。只留计数及摘要。
 
+**同批原物复核**：[分段](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52828298627)、[首页实点](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52829865650)、[先装候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52831783568)、[统一完整安装](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52833520401)均成功。最后一轮[联合回执](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52833520401/artifacts/18274494459)的 APK、MSI、Linux 清单、页面、协议及归档均与第五轮产品一致。[安卓回执](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52833520401/artifacts/18273964196)实点新建并找到菜单，原版导出、候选恢复、重开、再导出隔离与源文件校验均通过。计时及各组安装方式见[同机记录](../../docs/dev/P0_BASELINE.md#第五轮两包完整安装)。原物复核不重建产品，原页、工作区及 JNI 结果归第五轮原始运行。
+
 | 证据 | 核对内容 |
 |---|---|
 | `dalapp-host-linux-*`、`linux-acceptance-*` | 两种架构的实际服务、重启与重装、运行中拒绝备份、停机离线恢复、重开重导记忆和文件、网页版本和错误来源拒绝 |

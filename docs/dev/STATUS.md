@@ -12,7 +12,8 @@
 - **[第三轮联验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52809404159)**：`6197e4e` 完成双架构 Linux、Chrome 和 MSI 打包。[Windows 离线工作区](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52809404159/job/163466979215)中后台摘要用例五秒到期，读件、九段摘要及末次请求已确认，工作仍为 `Requesting`；JNI 通过，长聊取样及三家回执未取得。保留用例内并发、五秒上限、原断言和完整离线工作区，分开执行无关用例以排除云盘竞争；并用安装成品补[恢复故障演练](../../tools/cutover/recovery_faults.py)，重新完整联验。
 - **[第四轮联验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52812196535)**：`4d8509a` 的[同场景离线复验与双架构故障演练](../../native/mobile/EVIDENCE.md#联合候选的证据边界)通过。第三轮的安卓任务由这轮完整联验接替。另用同版本原物复核手机系统选件、恢复后实际重开、再导出隔离，以及 Windows 版本、升级系列和安装文件；不接管旧设备。
   - [安卓原页报告](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52812196535/artifacts/18268859105)中编译和运行图旧业务为 0 / 0。新加的单站清理重开场景在调用站点查询时返回 `unavailable`，其他原页无失败或跳过；未生成 APK。按本仓库同版 OkHttp 在 Robolectric 的用法补测试应用上下文，让离线公共后缀资源可读。保留真实查询、清除操作和全部断言。重新整轮构建，包含同版手机恢复、旧资料保全和安装清单核对。
-- **[第五轮联验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518)**：产品 `f564e6f` 四端离线通过。[云端记录](../../native/mobile/EVIDENCE.md#联合候选的证据边界)包含单站清理重开、原页与 JNI、实装恢复隔离、双架构服务与同版网页、Windows 重装和原件保全。[同机对照](P0_BASELINE.md#第七批第五轮云端对照)内存下降，冷启动仍退步。追加原物交替次序和分段计时，预编译诊断单列。
+- **[第五轮联验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518)**：产品 `f564e6f` 四端离线通过。[云端记录](../../native/mobile/EVIDENCE.md#联合候选的证据边界)包含单站清理重开、原页与 JNI、实装恢复隔离、双架构服务与同版网页、Windows 重装和原件保全。[同机对照](P0_BASELINE.md#第七批第五轮云端对照)内存下降，冷启动仍退步。按下条补验安装条件和可操作时间。
+- **[原物最终复核](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52833520401)**：`903e69b` 对同一批产品完整安装复核通过。[同机完整安装](P0_BASELINE.md#第五轮两包完整安装)两端系统校验状态一致，新版首页可操作、打开菜单及个人页内存改善，系统首帧与回前台尾部仍慢。实测仅限云端空账户；真机及长聊成品体验待验。**未切正式版**，`main` 与 `v0.0.37` 仍为 `9d44bef`，下一步见下方切换条件。
 - **接通与修复。** [按家导出、备份与隔离恢复](ARCHITECTURE.md#数据与升级)，手机增加单独确认的可读副本、保存后回读和防误发，Linux / Windows 增加[所有者入口和旧包盘点说明](../../native/distribution/README.md#离线导出与恢复演练)。[新旧对照](P0_BASELINE.md#第七批切换前对照)定位安卓包体退步，调整安装时解压的原生库打包方式，[新包已核对](P0_BASELINE.md#第七批第五轮云端对照)。
 - **复核。** 原 APK 归档带一层随机目录，按唯一 APK 和原摘要定位；补 Windows 安装快捷方式、关窗恢复与唯一宿主，Chrome 中文截图，原正式版 V6 空账户导出盘点。按[原物复核](DECISIONS.md#314-联验原物复核2026-12-31)保留原始记录，产品输入变更则重新全量构建。本机只做静态检查。
 - **安卓口径。** [七项原入口](ANDROID_END_STATE.md)的 Agent 循环、模型请求与流、上下文压缩、私聊历史、工具与审批、群聊、定时任务沿用第六批[主机原页、落盘与重开记录及成品核验](../../native/mobile/EVIDENCE.md#联合候选的证据边界)。本轮未新增完成项、未删正式旧业务；第五轮编译和运行图旧业务 0 / 0，受检 DEX 未见旧执行器、面板或测试替身，真机现场待验。保留正式应用、Swing、旧服务端及真实设备原件。
@@ -20,6 +21,7 @@
   - **升级资料。** [手机候选](../../native/mobile/product/src/main/kotlin/com/henry/dalapp/mobile/AndroidResident.kt)读取独立目录，不会接管旧业务库和服务库；[旧 Windows 数据](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsEndpoint.kt)与[新宿主](../../native/windows/shell/src/host.rs)分开；[Linux 安装器](../../native/distribution/hostctl.py)遇旧目录或原服务拒装。空样本导出、独立恢复与保护原件均不能替代正式交接。按[资料处置](ARCHITECTURE_AUDIT.md#数据处置)指定设备、独立测试账号及旧资料保留范围。
   - **跨端。** [电脑连接](../../native/mobile/src/devices/pc/transport.rs)仅直连和局域网寻址，[桌面配对](../../native/host/src/local/desktop/pairing/mod.rs)只接管理手机。[H02–H05](WINDOWS_DESIGN.md#验收)的 VPS 中继与回直连、受邀电脑、电脑与 VPS 独立委托仍须接通和实走；原生 ARM64 手机上安装、后台、扫码、离线换端及真实系统升级待验。
   - **供包。** [安卓候选](../../native/mobile/product/build.gradle.kts)包名独立，[桌面开发版本](../../native/windows/shell/src/update/mod.rs)禁用更新。[当前发布工作流](../../.github/workflows/release.yml)仍指向原安卓模块和旧服务端安装包。完成上面两项后，按[决定 #311](DECISIONS.md#311-第七批分两步交付2026-12-30)切换供包、退役旧路径并复核最终成品。
+  - **退场边界。** 候选旧业务依赖为零，仍保留[安卓原生入口与资源](../../native/mobile/product/build.gradle.kts)、[显示与外观类型](../../native/mobile/product/design/build.gradle.kts)、[Rust 引用的网络规则](../../native/mobile/src/network/route.rs)。正式退役前先归位这些文件和仍适用的验收资源，再删被替代的业务、专用依赖和测试。旧版按 Git 标签留档。
 
 ### 第六批云端交接
 
